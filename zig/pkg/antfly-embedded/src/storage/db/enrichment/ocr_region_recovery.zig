@@ -303,6 +303,77 @@ pub const Photo = struct { box: Box, sideways: bool };
 
 const detail_tile = 48;
 
+/// Source boxes describe evidence and stable retry slots. Widening one
+/// after planning can import a neighbor's text or an excluded footer.
+/// Give thin strips a neutral margin at the transport boundary instead.
+/// Keep one detail tile on each axis and a bounded long-to-short ratio
+/// even at the maximum render size. No resampling or model-specific IDs.
+pub const ReaderCanvas = struct {
+    width: u32,
+    height: u32,
+
+    pub fn forCrop(w: u32, h: u32) ReaderCanvas {
+        const short = @max(detail_tile, std.math.divCeil(u32, @max(w, h), 128) catch unreachable);
+        return .{ .width = @max(w, short), .height = @max(h, short) };
+    }
+
+    pub fn copy(self: ReaderCanvas, dst: []u8, src: []const u8, w: u32, h: u32, pitch: usize, owner: anytype) !void {
+        const stride = @as(usize, self.width) * 4;
+        const row = @as(usize, w) * 4;
+        const left = (self.width - w) / 2 * 4;
+        const top = (self.height - h) / 2;
+        for (0..self.height) |y| {
+            if (y % 32 == 0) try owner.check();
+            const line = dst[y * stride ..][0..stride];
+            if (y < top or y >= top + h) {
+                @memset(line, 255);
+                continue;
+            }
+            @memset(line[0..left], 255);
+            @memcpy(line[left..][0..row], src[(y - top) * pitch ..][0..row]);
+            @memset(line[left + row ..], 255);
+        }
+    }
+};
+
+test "content aware OCR keeps thin recovery strips isolated in the reader canvas" {
+    const Owner = struct {
+        canceled: bool = false,
+        pub fn check(self: @This()) !void {
+            if (self.canceled) return error.Canceled;
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_][2]u32{ .{ 841, 24 }, .{ 23, 139 }, .{ 3, 2 }, .{ 193, 57 }, .{ 8192, 1 } }) |size| {
+        const w, const h = size;
+        const canvas = ReaderCanvas.forCrop(w, h);
+        try std.testing.expect(@min(canvas.width, canvas.height) >= detail_tile);
+        try std.testing.expect(@max(canvas.width, canvas.height) <= 128 * @min(canvas.width, canvas.height));
+        try std.testing.expectEqual(@max(w, h, @as(u32, detail_tile)), @max(canvas.width, canvas.height));
+        const pitch = w * 4 + 8;
+        const src = try a.alloc(u8, (h - 1) * pitch + w * 4);
+        defer a.free(src);
+        @memset(src, 0);
+        for (0..h) |y| @memset(src[y * pitch ..][0 .. w * 4], @intCast(y + 1));
+        const buf = try a.alloc(u8, canvas.width * canvas.height * 4);
+        defer a.free(buf);
+        try std.testing.expectError(error.Canceled, canvas.copy(buf, src, w, h, pitch, Owner{ .canceled = true }));
+        try canvas.copy(buf, src, w, h, pitch, Owner{});
+        const x0 = (canvas.width - w) / 2;
+        const y0 = (canvas.height - h) / 2;
+        for (0..canvas.height) |y| {
+            const line = buf[y * canvas.width * 4 ..][0 .. canvas.width * 4];
+            if (y < y0 or y >= y0 + h) {
+                try std.testing.expect(std.mem.allEqual(u8, line, 255));
+            } else {
+                try std.testing.expect(std.mem.allEqual(u8, line[0 .. x0 * 4], 255));
+                try std.testing.expect(std.mem.allEqual(u8, line[x0 * 4 ..][0 .. w * 4], @intCast(y - y0 + 1)));
+                try std.testing.expect(std.mem.allEqual(u8, line[(x0 + w) * 4 ..], 255));
+            }
+        }
+    }
+}
+
 /// Prefer a short printed heading inside a dark frame over texture elsewhere
 /// in a photograph. Sample an uninterrupted light margin, dark surround and
 /// several rows of separated strokes below it. Bound candidate work even on

@@ -35,7 +35,10 @@ const (
 
 // A worker retains at most one source window per frozen producer. Neither a generated
 // description nor a stamp establishes that the literal page survived.
+type literalVisitor func(page int, text string, legacyHybrid bool) error
+
 type literalBaseline struct {
+	hybrids      map[int]bool
 	snapshot     ocrSnapshot
 	manifestHash string
 	endpoint     string
@@ -60,7 +63,7 @@ func (r *failureReport) includes(page int) bool {
 
 func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (*literalBaseline, error) {
 	ref := &literalBaseline{endpoint: tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + name + "?detail=raw"}
-	raw, err := corpusRequestWithContext(manifestCtx, client, "GET", ref.endpoint, nil)
+	raw, err := qualificationGet(manifestCtx, client, ref.endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -96,15 +99,21 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 	ref.manifestHash = reviewHash([]byte(ref.snapshot.Raw))
 	ref.failures = len(old.Pages)
 	remaining := 8 << 20
-	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string) error {
+	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string, hybrid bool) error {
 		// Bound both backing bytes and per-page entries, including blank pages.
 		if len(text)+16 > remaining {
 			return fmt.Errorf("%s: baseline window too large", record.ID)
 		}
 		remaining -= len(text) + 16
+		if hybrid {
+			if ref.hybrids == nil {
+				ref.hybrids = make(map[int]bool)
+			}
+			ref.hybrids[n] = true
+		}
 		ref.pages = append(ref.pages, text)
 		return nil
-	})
+	}, comparisonSet{report: report})
 	if err != nil {
 		return nil, fmt.Errorf("baseline %s: %w", name, err)
 	}
@@ -132,7 +141,7 @@ func (ref *literalBaseline) compare(n int, text string) error {
 }
 
 func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) error {
-	raw, err := corpusRequestWithContext(ctx, client, "GET", ref.endpoint, nil)
+	raw, err := qualificationGet(ctx, client, ref.endpoint)
 	if err != nil {
 		return err
 	}

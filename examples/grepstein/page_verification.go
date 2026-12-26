@@ -178,7 +178,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		manifestCtx = context.WithValue(ctx, reviewCredential{}, key)
 	}
 	endpoint := tableURL + "/documents/" + url.PathEscape(id) + "/artifacts/" + artifact + "?detail=raw"
-	raw, err := corpusRequestWithContext(manifestCtx, client, "GET", endpoint, nil)
+	raw, err := qualificationGet(manifestCtx, client, endpoint)
 	if err != nil {
 		return nil, "", err
 	}
@@ -239,7 +239,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	if err := refs.verify(manifestCtx, client); err != nil {
 		return nil, "", err
 	}
-	latest, err := corpusRequestWithContext(manifestCtx, client, "GET", endpoint, nil)
+	latest, err := qualificationGet(manifestCtx, client, endpoint)
 	if err != nil {
 		return nil, "", err
 	}
@@ -256,12 +256,20 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 // Only flagged pages consult the private journal. Hold keys and versions for
 // one window, never transcripts or the corpus-wide decision history.
 type verificationChecks struct {
-	snapshot ocrSnapshot
-	versions map[string]string
-	pages    int
+	readError error
+	snapshot  ocrSnapshot
+	versions  map[string]string
+	pages     int
 }
 
 func (c *verificationChecks) check(ctx context.Context, client *http.Client, tableURL, id, version string, raw []byte, first, last, n int, text, reason string, proof reviewProof) error {
+	// Diagnostic scans collect several pages even after a missing decision.
+	// Losing the journal read or the source binding invalidates the window,
+	// not just the page. Never reuse a partly initialized snapshot.
+	if c.readError != nil {
+		return c.readError
+	}
+
 	endpoint, encoded, ok := strings.Cut(tableURL, "/tables/")
 	table, err := url.PathUnescape(encoded)
 	journal := os.Getenv("GREPSTEIN_REVIEW_TABLE")
@@ -273,10 +281,12 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	page := first + n - 1
 	lookup := func(base, key string, value any) (string, error) {
 		v, err := lookupReview(ctx, client, tableURL, base, key, value)
-		if err == nil {
-			c.versions[base+"/documents/"+url.PathEscape(key)] = v
+		if err != nil {
+			c.readError = err
+			return "", err
 		}
-		return v, err
+		c.versions[base+"/documents/"+url.PathEscape(key)] = v
+		return v, nil
 	}
 	if c.versions == nil {
 		c.versions = make(map[string]string)
@@ -286,7 +296,8 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 		}
 		start, valid := doc.window(page)
 		if json.Unmarshal(raw, &c.snapshot) != nil || !valid || doc.Version != version || doc.URL != c.snapshot.URL || start != first || doc.Metadata.First != first || doc.Metadata.Last != last || last-first >= 100 || c.snapshot.ID != id {
-			return errors.New("unverified source window")
+			c.readError = errors.New("unverified source window")
+			return c.readError
 		}
 	}
 	source, _ := json.Marshal([]any{table, id, version, page})
@@ -342,9 +353,12 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 }
 
 func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) error {
+	if c.readError != nil {
+		return c.readError
+	}
 	for endpoint, version := range c.versions {
 		var h http.Header
-		_, err := corpusRequestHeaders(ctx, client, "GET", endpoint+"?fields=version", nil, nil, &h)
+		_, err := qualificationGetHeaders(ctx, client, endpoint+"?fields=version", &h)
 		var upstream *corpusHTTPError
 		if errors.As(err, &upstream) && upstream.StatusCode == 404 && version == "0" {
 			continue

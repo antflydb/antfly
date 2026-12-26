@@ -25855,13 +25855,18 @@ fn failedStampReview(config: document_extraction_mod.Config, unit: document_extr
         !std.mem.eql(u8, unit.method, "pdf_text") or !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
         !std.mem.eql(u8, unit.ocr_trigger_reasons orelse "", "too_short")) return false;
     const failure = extraction_completion.unitFailureCode(unit.extraction_warning orelse "");
-    if (extraction_completion.permitsRegionRecovery(failure) and document_extraction_mod.sparseHiddenStamp(unit) != null) return true;
+    if (!extraction_completion.permitsRegionRecovery(failure)) return false;
+    if (document_extraction_mod.sparseHiddenStamp(unit) != null or document_extraction_mod.marginOnlyStamp(unit)) return true;
     if (!std.mem.eql(u8, failure, "ReadOutputTruncated")) return false;
     const text = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
     const id = pdf_evidence.nativeStamp(text) orelse return false;
     if (!std.mem.endsWith(u8, text, id)) return false;
     const fragment = std.mem.trim(u8, text[0 .. text.len - id.len], &std.ascii.whitespace);
-    return document_extraction_mod.shortStampFragment(fragment);
+    // A truncated grounding can be a diagram with labels far apart.
+    // With only a stamp there is no safe basis to choose one detail.
+    // Use the same alternate slot for the page, with the stamp required
+    // in the result. An empty or contradictory read stays failed.
+    return fragment.len == 0 or document_extraction_mod.shortStampFragment(fragment);
 }
 
 fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) ?@FieldType(document_extraction_mod.Recovery, "route") {
@@ -26382,10 +26387,19 @@ fn readRecoveryView(
             break :flip buf;
         } else null;
         defer if (rotated) |buf| work.free(buf);
-        const width = if (quarter) crop_height else crop_width;
-        const height = if (quarter) crop_width else crop_height;
+        const content_w = if (quarter) crop_height else crop_width;
+        const content_h = if (quarter) crop_width else crop_height;
         const bytes = rotated orelse plane;
-        const crop_stride = if (rotated != null) @as(usize, width) * 4 else pitch;
+        const crop_stride = if (rotated != null) @as(usize, content_w) * 4 else pitch;
+        // Full-page grounding coordinates belong to the original page.
+        // Crops only contribute literal text, bound to the source box.
+        const canvas = if (full_page and localized == null)
+            recovery.ReaderCanvas{ .width = content_w, .height = content_h }
+        else
+            recovery.ReaderCanvas.forCrop(content_w, content_h);
+        const width = canvas.width;
+        const height = canvas.height;
+        if (@as(u64, width) * height > @min(policy.max_pixels, recovery_config.ocr_max_rendered_pixels)) return .attachment_limit;
         const id = try std.fmt.allocPrint(work, "{s}/crop/{d}-{d}-{d}-{d}", .{ unit.unit_id, box.left, box.top, box.right, box.bottom });
         defer work.free(id);
         req.item_id = id;
@@ -26393,18 +26407,17 @@ fn readRecoveryView(
         var encoded: ?[]u8 = null;
         defer if (encoded) |value| work.free(value);
         var raster: [1]antfly_image.BorrowedRasterAttachment = undefined;
+        const tight = if (borrowed or width != content_w or height != content_h) blk: {
+            const buf = try work.alloc(u8, @as(usize, width) * height * 4);
+            errdefer work.free(buf);
+            try canvas.copy(buf, bytes, content_w, content_h, crop_stride, owner);
+            break :blk buf;
+        } else null;
+        defer if (tight) |buf| work.free(buf);
         if (borrowed) {
-            // Native providers require tightly owned image rows for the full attachment.
-            const tight = try work.alloc(u8, @as(usize, width) * height * 4);
-            encoded = tight;
-            const row_len = @as(usize, width) * 4;
-            for (0..height) |y| {
-                if (y % 32 == 0) try owner.check();
-                @memcpy(tight[y * row_len ..][0..row_len], bytes[y * crop_stride ..][0..row_len]);
-            }
-            raster[0] = .{ .bytes = tight, .width = width, .height = height, .stride_bytes = row_len, .item_id = id, .source_fingerprint = fingerprint, .page_number = unit.page_number };
+            raster[0] = .{ .bytes = tight.?, .width = width, .height = height, .stride_bytes = @as(usize, width) * 4, .item_id = id, .source_fingerprint = fingerprint, .page_number = unit.page_number };
         } else {
-            encoded = antfly_image.png.encodeRgbaViewWithOptions(work, work, .{ .data = bytes, .width = width, .height = height, .row_stride_bytes = crop_stride, .format = .rgba8 }, .{ .max_output_bytes = encoded_cap, .cancellation = .{ .context = &owner, .is_cancelled_fn = regionEncodeCancelled } }) catch |err| switch (err) {
+            encoded = antfly_image.png.encodeRgbaViewWithOptions(work, work, .{ .data = tight orelse bytes, .width = width, .height = height, .row_stride_bytes = if (tight != null) @as(usize, width) * 4 else crop_stride, .format = .rgba8 }, .{ .max_output_bytes = encoded_cap, .cancellation = .{ .context = &owner, .is_cancelled_fn = regionEncodeCancelled } }) catch |err| switch (err) {
                 error.ImageTooLarge => return .attachment_limit,
                 else => return err,
             };
@@ -62526,6 +62539,46 @@ test "content aware OCR hidden marks cannot prevent review of a grounded footer"
     }
 }
 
+test "PDF evidence margin-only native spans cannot corroborate bands in the body" {
+    const doc = document_extraction_mod;
+    const conf = doc.Config{ .pinned_ocr_reader = true, .ocr_recovery_model = "reader@1", .content_aware = true, .ocr_prompt = "grounding", .max_ocr_recovery_regions = 1 };
+    var regions = [_]doc.TextRegion{
+        .{ .span = .{ 0, 5 }, .bbox = .{ 644, 540, 666, 550 } },
+        .{ .span = .{ 5, 9 }, .bbox = .{ 667, 540, 683, 550 } },
+        .{ .span = .{ 10, 20 }, .bbox = .{ 700, -14, 784, 2 } },
+    };
+    var unit = doc.Unit{
+        .unit_id = @constCast("page:5"),
+        .unit_type = @constCast("page"),
+        .page_number = 5,
+        .text = @constCast("Page 5 47\nAB00000012\n"),
+        .method = @constCast("pdf_text"),
+        .page_bbox = .{ 0, -18, 792, 612 },
+        .text_regions = &regions,
+        .ocr_attempted = true,
+        .ocr_trigger_reasons = @constCast("too_short"),
+        .extraction_status = @constCast("failed_ocr"),
+        .extraction_warning = @constCast("DocumentUnresolved"),
+        .native_text_diagnostics = .{ .source_run_count = 3, .emitted_run_count = 3, .invisible_runs = 2, .semantic_coverage = .partial, .has_nontext_visual = true, .glyph_mappings = .{ .fallback = 18 } },
+    };
+    try std.testing.expect(failedStampReview(conf, unit));
+    try std.testing.expect(recoveryRoute(conf, unit) == .quality_retry);
+    unit.page_rotation = 90;
+    try std.testing.expect(!failedStampReview(conf, unit));
+    unit.page_rotation = 0;
+    unit.text_regions = regions[0..2];
+    try std.testing.expect(!failedStampReview(conf, unit));
+    unit.text_regions = &regions;
+    regions[0].span[1] = 3;
+    try std.testing.expect(!failedStampReview(conf, unit));
+    regions[0].span[1] = 5;
+    regions[1].bbox[1] = 300;
+    try std.testing.expect(recoveryRoute(conf, unit) == .regions);
+    regions[1].bbox[1] = 540;
+    unit.native_text_diagnostics.?.invisible_runs = 0;
+    try std.testing.expect(recoveryRoute(conf, unit) == .regions);
+}
+
 test "PDF evidence truncated grounding with a native stamp and short fragment requests only a review" {
     const a = std.testing.allocator;
     const conf = document_extraction_mod.Config{ .pinned_ocr_reader = true, .ocr_recovery_model = "reader@1", .content_aware = true, .ocr_prompt = "grounding", .max_ocr_recovery_regions = 1 };
@@ -62533,6 +62586,17 @@ test "PDF evidence truncated grounding with a native stamp and short fragment re
     var unit = try cloneDocumentExtractionUnit(a, .{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .page_number = 1, .text = @constCast(original), .method = @constCast("pdf_text"), .extraction_status = @constCast("failed_ocr"), .extraction_warning = @constCast("ReadOutputTruncated"), .ocr_attempted = true, .ocr_trigger_reasons = @constCast("too_short") });
     defer unit.deinit(a);
     try std.testing.expect(recoveryRoute(conf, unit) == .quality_retry);
+    var footer = unit;
+    footer.text = @constCast("AB00000012\n");
+    try std.testing.expect(failedStampReview(conf, footer));
+    try std.testing.expect(recoveryRoute(conf, footer) == .quality_retry);
+    footer.extraction_warning = @constCast("DocumentUnresolved");
+    try std.testing.expect(!failedStampReview(conf, footer));
+    footer.extraction_warning = @constCast("ReadTransientFailure");
+    try std.testing.expect(recoveryRoute(conf, footer) == null);
+    footer.extraction_warning = unit.extraction_warning;
+    footer.tables_json = @constCast("[]");
+    try std.testing.expect(!failedStampReview(conf, footer));
     var other = unit;
     for ([_][]const u8{ "cell 1\nAB00000012", "two\nrows\nAB00000012", "[REDACTED]\nAB00000012", "no stamp", "AB00000012\nmore" }) |text| {
         other.text = @constCast(text);

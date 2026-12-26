@@ -28,6 +28,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -721,6 +722,22 @@ type corpusHTTPError struct {
 	RetryAfter   time.Duration
 }
 
+// Classify the transport failure separately from the caller's decision
+// about whether the operation can safely be repeated.
+func transientCorpusError(err error) bool {
+	var response *corpusHTTPError
+	if errors.As(err, &response) {
+		return response.StatusCode == 429 || response.StatusCode == 502 || response.StatusCode == 503 || response.StatusCode == 504
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var network net.Error
+	return errors.As(err, &network) && network.Timeout()
+}
+
 func (e *corpusHTTPError) Error() string {
 	return fmt.Sprintf("%s %s: HTTP %d: %.4096s", e.Method, e.Path, e.StatusCode, e.Body)
 }
@@ -774,10 +791,12 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 		*headers = resp.Header.Clone()
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
-	if err != nil {
-		return nil, err
-	}
+	// A broken error body cannot turn a conflict or permission failure
+	// into a retryable timeout. Never interpret a partial problem detail.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if err != nil {
+			data = nil
+		}
 		var retryAfter time.Duration
 		if seconds, e := time.ParseDuration(resp.Header.Get("Retry-After") + "s"); e == nil {
 			retryAfter = seconds
@@ -785,6 +804,9 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 			retryAfter = time.Until(deadline)
 		}
 		return nil, &corpusHTTPError{Method: method, Path: req.URL.Path, StatusCode: resp.StatusCode, Body: data, RetryAfter: retryAfter}
+	}
+	if err != nil {
+		return nil, err
 	}
 	if len(data) > 16<<20 {
 		return nil, fmt.Errorf("%w from %s (limit 16 MiB)", errCorpusResponseTooLarge, req.URL.Path)

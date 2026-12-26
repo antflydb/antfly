@@ -443,6 +443,23 @@ A footer alone can trigger a search for localized strokes above the footer.
 For a framed heading, measure strokes in a shallow probe and include at least
 one detail tile (48 pixels) of vertical context for transcription. Shift the
 crop within the admitted raster above the footer. Record that exact geometry.
+
+Every crop passes through the same size check after rotation. For short or
+narrow bands, center the unchanged pixels on an opaque white canvas with
+at least 48 pixels on each axis and an aspect ratio at most 128 to one.
+Keep the admitted page and retry coordinates unchanged. This prevents a
+thin band from pulling in a neighboring cell or a separated stamp.
+Charge the actual input pixels to the reader budget. Ordinary encoded
+views continue to borrow their rows directly from the admitted raster.
+
+When grounding truncates and only a native stamp remains, request one
+plain full-page reading in the existing alternate slot. A failed grounding
+with an unverified hidden header and a stamp can use this path only when
+all native spans map to opposite margins and no table is present.
+A visible row between large redactions can lie outside either margin.
+A suggestion must contain the matching stamp and additional literal text.
+It stays private and the original failed status remains until review.
+
 When a model rejects image dimensions or aspect ratio, report a terminal
 HTTP 400 with the specific error code. An optional recovery rejection keeps
 the primary reading for review and consumes no further attempts. Recognize

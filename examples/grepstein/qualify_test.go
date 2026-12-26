@@ -514,7 +514,7 @@ func TestLegacyPartialOCRProjectsOnlySyntheticMarkers(t *testing.T) {
 			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":%q,"page_number":1,"ocr_attempted":true,"ocr_used":%t,"extraction_status":"completed","tasks":{"ocr":"partial"}}}}]}}]}`, original, source, digest, method, method == "ocr_text")
 		}))
 		var got string
-		_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", source, 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, 1, true, nil, &ocrInventory{PDFDigest: digest}, nil, func(n int, text string) error { got = text; return nil })
+		_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", source, 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, 1, true, nil, &ocrInventory{PDFDigest: digest}, nil, func(n int, text string, _ bool) error { got = text; return nil })
 		srv.Close()
 		want := original
 		if method == "ocr_text" {
@@ -617,7 +617,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
 	record := corpusRecord{ID: "pdf", Document: map[string]any{"url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0}}}
 	profile, _ := processingProfile("pdf")
-	for _, problem := range []string{"", "retryable", "changed", "bad_page", "unexpected_failure"} {
+	for _, problem := range []string{"", "hybrid", "retryable", "changed", "bad_page", "unexpected_failure"} {
 		t.Run(problem, func(t *testing.T) {
 			loads := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -660,6 +660,18 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 							}
 						}
 						p := map[string]any{"method": method, "source_url": source, "source_sha256": digest, "page_number": page, "ocr_attempted": true, "ocr_used": used, "extraction_status": state, "tasks": map[string]any{"ocr": task}, "quality": map[string]any{"status": "accepted"}}
+						if problem == "hybrid" && page == 2 {
+							text = "IMG_01.CR2 IMG_02.JPG IMG_03.CR2 IMG_04.psd"
+							if !candidate {
+								if !strings.Contains(string(payload), "provenance.extraction_warning") {
+									t.Error("missing baseline warnings")
+								}
+								text = "<table>" + strings.Repeat("<td>![image](image_1.png)</td>", 4) + "<td>" + text + "</td></table>" + embeddedRows + text
+								if strings.Contains(string(payload), corpusUnits) {
+									p["extraction_warning"] = "ocr_selected_low_quality;ocr_numeric_table_hybrid"
+								}
+							}
+						}
 						hits = append(hits, map[string]any{"_id": fmt.Sprint(page), "_source": map[string]any{"text": text, "provenance": p}})
 					}
 					json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
@@ -670,6 +682,13 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 			defer srv.Close()
 			var issues []literalIssue
 			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, false, corpusUnits, &issues)
+			if problem == "hybrid" {
+				if err != nil || q.Complete || len(issues) != 2 || issues[1].V1Labels != "repeated_layer_labels" ||
+					issues[1].V2Labels != "" || issues[1].Reason != "literal_comparison_unsupported" {
+					t.Fatalf("unbound label hint or lost gate: %+v, %v", issues, err)
+				}
+				return
+			}
 			if problem != "" {
 				if err == nil {
 					t.Fatalf("invalid window passed %+v", issues)
