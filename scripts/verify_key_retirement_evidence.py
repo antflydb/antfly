@@ -3605,7 +3605,15 @@ def reconcile(
                         require_rolling_drills(reports, recoveries)
                     files = None
                     if recovery.get("verify_restart_files"):
-                        files = RestartFiles(plan_path.parent, entries)
+
+                        def verified_report(entry):
+                            return reports[entry["id"]][1], roster.observations(
+                                entry["report"]
+                            )
+
+                        files = RestartFiles(
+                            plan_path.parent, entries, verified_report=verified_report
+                        )
                         mounted_checkpoints = MountedCheckpoints(
                             partial(files.data_checkpoints, sources=recovery_sources),
                             previous if resume_from is not None else None,

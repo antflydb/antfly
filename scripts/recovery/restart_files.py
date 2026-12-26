@@ -16,14 +16,20 @@
 """Recheck the physical inputs of a verified rolling checkpoint before stopping a voter."""
 
 import hashlib
+import json
 import re
 import stat
 from pathlib import Path
 
 from .authority import pin_file, read_bytes
-from .evidence import enrollment_envelopes, file_generation, pin_inventory_file
+from .evidence import (
+    enrollment_envelopes,
+    file_generation,
+    pin_inventory_file,
+    unique_fields,
+)
 from .generations import ReservedDirectories, current_generations, path_absent
-from .key_dependency import validate_wal_owner
+from .key_dependency import quepaxa_package_digest, validate_wal_owner
 from .quepaxa import (
     Shard,
     applied_checkpoint,
@@ -31,6 +37,7 @@ from .quepaxa import (
     require_install_claim,
 )
 from .quepaxa_journals import (
+    HISTORY_PACKAGE,
     SELECTOR_NAME,
     SNAPSHOT_NAME,
     TRANSFER_NAMES,
@@ -41,7 +48,7 @@ from .replica_directories import (
     replica_table_path,
     replica_wal_path,
 )
-from .retained_inventory import inventory, table_sibling_snapshot
+from .retained_inventory import inventory, match_history_pin, table_sibling_snapshot
 
 
 def _check_raft_directory(directory, files, observed, *, retained=False):
@@ -61,7 +68,7 @@ def _check_raft_directory(directory, files, observed, *, retained=False):
             raise ValueError("unlisted Raft restart snapshot")
 
 
-def _sealed_predecessor(root, owner, histories, expect):
+def _sealed_predecessor(root, owner, histories, expect, packages):
     """A sealed WAL on a different disk cannot account for this directory."""
     incarnation, app, group, epoch, node, _ = parse_consensus_owner(owner)
     if epoch == 1:
@@ -75,6 +82,11 @@ def _sealed_predecessor(root, owner, histories, expect):
         return None
     expect(key, archive["sha256"])
     expect(folder / "archive.v1.json", archive["quepaxa_history"]["manifest_sha256"])
+    # The archive's transfer image has its own wrapping key. A full WAL
+    # may omit it, in which case its absence must survive until restart.
+    for name in TRANSFER_NAMES:
+        digest = packages.get(archive["ref"]) if name == HISTORY_PACKAGE else None
+        expect(folder / name, digest)
     return (disk / prior.wal_path(group, node, prior.epoch)).parent
 
 
@@ -236,9 +248,11 @@ class RestartFiles:
     selector, package or envelope requires fresh evidence, even on a peer.
     """
 
-    def __init__(self, directory, scopes):
+    def __init__(self, directory, scopes, *, verified_report=None):
+        self.verified_report = verified_report
         self.scopes = {}
         self.loaded = {}
+        self.packages = {}
         self.cache = {}
         for entry in scopes:
             if entry["audit"] != "retained-backup-keys":
@@ -249,6 +263,19 @@ class RestartFiles:
             self.scopes[scope] = entry
 
         self.directory = Path(directory)
+
+    def _report(self, entry):
+        # The fleet verifier already checked the report digest and holds its
+        # original generations. Standalone restart probes read the same pin.
+        if not entry.get("report") or not entry.get("report_sha256"):
+            raise ValueError("missing QuePaxa restart report pin")
+        if self.verified_report is not None:
+            return self.verified_report(entry)
+        pins = pin_file(self.directory / entry["report"])
+        data = read_bytes(pins)
+        if hashlib.sha256(data).hexdigest() != entry["report_sha256"]:
+            raise ValueError("QuePaxa restart report differs from plan")
+        return json.loads(data, object_pairs_hook=unique_fields), pins
 
     def _scope(self, scope):
         if scope not in self.loaded:
@@ -261,6 +288,31 @@ class RestartFiles:
             if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
                 raise ValueError("restart inventory differs from plan")
             copies = {item["ref"]: item for item in inventory(raw)}
+            sealed = {
+                ref: row
+                for ref, row in copies.items()
+                if "snapshot_index" in row.get("quepaxa_history", {})
+            }
+            packages = {}
+            if sealed:
+                # Only the native replay receipt carries the digest. Load
+                # once per scope and retain both file generations together.
+                report, pins = self._report(entry)
+                observations += pins
+                for row in report["copies"]:
+                    ref = row["ref"]
+                    if ref not in sealed:
+                        continue
+                    if (
+                        ref in packages
+                        or row.get("expected_sha256") != sealed[ref]["sha256"]
+                    ):
+                        raise ValueError("mismatched QuePaxa archive receipt")
+                    match_history_pin(sealed[ref], row)
+                    packages[ref] = quepaxa_package_digest(row)
+                if packages.keys() != sealed.keys():
+                    raise ValueError("missing QuePaxa archive receipt")
+            self.packages[scope] = packages
             self.loaded[scope] = path.parent, copies, observations
         return self.loaded[scope]
 
@@ -477,7 +529,11 @@ class RestartFiles:
                             and row["format"] == "directory_key"
                         }
                     prior = _sealed_predecessor(
-                        root, item["owner"], histories[scope], expect
+                        root,
+                        item["owner"],
+                        histories[scope],
+                        expect,
+                        self.packages[scope],
                     )
                     if prior is not None:
                         reclaimed.add(prior)

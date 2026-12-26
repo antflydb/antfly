@@ -2575,6 +2575,15 @@ def test_raft_restart_replays_surviving_quorum(fault):
         "other_disk",
         "key",
         "lock",
+        "package",
+        "package_added",
+        "partial",
+        "report_changed",
+        "wrong_manifest",
+        "missing_receipt",
+        "duplicate_receipt",
+        "wrong_envelope",
+        "wrong_report",
     ],
 )
 def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
@@ -2625,8 +2634,37 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             ),
         ),
     )
+    package = archive / "quepaxa-handoff-archive.v1"
+    report = tmp_path / "audit.json"
+    invalid = {
+        "wrong_manifest",
+        "missing_receipt",
+        "duplicate_receipt",
+        "wrong_envelope",
+        "wrong_report",
+    }
+    pins = {}
+    if fault in invalid | {"package", "report_changed"}:
+        history["quepaxa_history"].update(snapshot_index=32, transfer_scope="ab" * 16)
+        receipt = dict(
+            ref="history",
+            expected_sha256=history["sha256"],
+            quepaxa_history=history["quepaxa_history"].copy(),
+            quepaxa_package_sha256=write(package, b"snapshot"),
+        )
+        if fault == "wrong_manifest":
+            receipt["quepaxa_history"]["manifest_sha256"] = "ef" * 32
+        elif fault == "wrong_envelope":
+            receipt["expected_sha256"] = "ef" * 32
+        count = {"missing_receipt": 0, "duplicate_receipt": 2}.get(fault, 1)
+        digest = write(report, json.dumps(dict(copies=[receipt] * count)).encode())
+        pins = dict(
+            report=report.name,
+            report_sha256="ef" * 32 if fault == "wrong_report" else digest,
+        )
     rows = [active] if fault == "missing" else [active, history]
     scope = dict(
+        **pins,
         id="local",
         audit="retained-backup-keys",
         inventory="inventory.json",
@@ -2651,7 +2689,7 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
     def check():
         return files.check("primary", ["1"], index)
 
-    if fault not in ("missing", "other_disk"):
+    if fault not in invalid | {"missing", "other_disk"}:
         observed = check()
         if fault == "wal":
             (retired / "wal").mkdir()
@@ -2661,6 +2699,12 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             (retired / "quepaxa-applied.v1").symlink_to(manifest)
         elif fault == "lock":
             (retired / "quepaxa-applied.lock").write_bytes(b"unexpected")
+        elif fault in ("package", "package_added"):
+            package.write_bytes(b"changed")
+        elif fault == "partial":
+            package.with_name(package.name + ".partial").touch()
+        elif fault == "report_changed":
+            report.write_bytes(b"changed")
         elif fault == "key":
             sealed.write_bytes(b"changed")
         elif fault == "changed":
@@ -2668,5 +2712,7 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
         else:
             (retired.parent / "node-1-quepaxa-epoch-3").mkdir()
         assert not current_generations(observed)
-    with pytest.raises(ValueError, match="QuePaxa|restart file"):
+    with pytest.raises(
+        ValueError, match="QuePaxa|restart file|restart inputs|restart selector"
+    ):
         check()
