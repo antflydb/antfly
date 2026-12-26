@@ -420,7 +420,11 @@ def snap(n, phase):
     if kind == "ours":
         best = (0, pid)
         for p in subprocess.run(
-            ["pgrep", "-f", "run --host 127.0.0.1 --port 18461 --models-dir"],
+            [
+                "pgrep",
+                "-f",
+                f"run --host 127.0.0.1 --port {url.rsplit(':', 1)[1]} --models-dir",
+            ],
             capture_output=True,
             text=True,
         ).stdout.split():
