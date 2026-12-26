@@ -20,6 +20,36 @@ const message = @import("message.zig");
 const ready_mod = @import("ready.zig");
 const storage_mod = @import("storage.zig");
 
+test "apply byte estimate follows persistence and in-flight application of the committed prefix" {
+    var store = storage_mod.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var node = try RawNode.init(std.testing.allocator, .{
+        .id = 1,
+        .group_id = 9,
+        .peers = &.{ 1, 2, 3 },
+        .election_tick = 5,
+        .heartbeat_tick = 1,
+        .async_storage_writes = true,
+    }, store.storage());
+    defer node.deinit();
+    var payload: [512]u8 = @splat('x');
+    var entries = [_]types.Entry{
+        .{ .term = 1, .index = 1, .data = &payload },
+        .{ .term = 1, .index = 2, .data = &payload },
+    };
+    try node.step(.{ .msg_type = .append_entries, .from = 2, .to = 1, .term = 1, .log_term = 0, .log_index = 0, .commit_index = 2, .entries = &entries });
+    try std.testing.expectEqual(@as(types.Index, 2), node.raft.log.committed);
+    // Committed but not yet persisted: nothing is appliable asynchronously.
+    try std.testing.expectEqual(@as(usize, 0), node.nextApplyBytes());
+    // Persistence completes without moving applied or committed.
+    node.raft.log.stableTo(2, 1);
+    const ready_bytes = node.nextApplyBytes();
+    try std.testing.expect(ready_bytes >= 2 * payload.len);
+    // Handing the prefix to application leaves nothing further to charge.
+    node.raft.log.acceptApplying(2);
+    try std.testing.expectEqual(@as(usize, 0), node.nextApplyBytes());
+}
+
 test "durability-independent heartbeat extraction respects persisted term and queue budget" {
     var store = storage_mod.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
@@ -303,10 +333,15 @@ pub const RawNode = struct {
     pub fn nextApplyBytes(self: *RawNode) usize {
         // Unchanged log positions, reads and snapshot give the same answer;
         // paused groups are re-evaluated often, so do not rescan their logs.
+        // `applying` and `stable_index` bound the asynchronous committed
+        // prefix; the read generation changes with any queue edit.
         const key: ApplyBytesKey = .{
             .applied = self.raft.log.applied,
+            .applying = self.raft.log.applying,
+            .stable = self.raft.log.stable_index,
             .committed = self.raft.log.committed,
             .reads = self.raft.read_states.items.len,
+            .read_generation = self.raft.read_states_generation,
             .snapshot = if (self.raft.pending_snapshot) |snap| snap.metadata.index else 0,
             .in_progress = self.raft.snapshot_in_progress,
             .budget = self.max_ready_apply_bytes,
@@ -317,7 +352,7 @@ pub const RawNode = struct {
         return bytes;
     }
 
-    const ApplyBytesKey = struct { applied: types.Index, committed: types.Index, reads: usize, snapshot: types.Index, in_progress: bool, budget: usize };
+    const ApplyBytesKey = struct { applied: types.Index, applying: types.Index, stable: types.Index, committed: types.Index, reads: usize, read_generation: u64, snapshot: types.Index, in_progress: bool, budget: usize };
 
     fn computeNextApplyBytes(self: *const RawNode) usize {
         const limit = self.raft.cfg.max_committed_size_per_ready;
@@ -510,6 +545,7 @@ pub const RawNode = struct {
             }
         }
         self.raft.read_states.shrinkRetainingCapacity(retained);
+        self.raft.read_states_generation +%= 1;
         return result;
     }
 
@@ -613,6 +649,7 @@ pub const RawNode = struct {
             for (self.raft.read_states.items[0..rd.read_states.len]) |*read_state| read_state.deinit(self.raft.alloc);
             std.mem.copyForwards(types.ReadState, self.raft.read_states.items, self.raft.read_states.items[rd.read_states.len..]);
             self.raft.read_states.shrinkRetainingCapacity(self.raft.read_states.items.len - rd.read_states.len);
+            self.raft.read_states_generation +%= 1;
         }
         // Configuration application may emit new messages between preparation
         // and admission. Only the prefix captured in storage_append.responses

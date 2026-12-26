@@ -175,3 +175,31 @@ test "SQL prepared transaction notification queue retains native WAL cuts escrow
         }
     }
 }
+
+test "SQL prepared transaction notification queue releases database and group reservations on a constraint abort" {
+    const a_backing = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a_backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/notifications-constraint-abort", .{tmp.sub_path});
+    var store = try Store.init(a_backing, .{ .root_dir = path });
+    defer store.deinit();
+    const prepared = @import("../../system_catalog/prepared_transactions.zig");
+    const plan: notifications.types.Plan = .{ .connection = connection, .generation = 1, .sender_pid = 42, .commands = &.{.{ .notify = .{ .channel = "events", .payload = "rolled back" } }} };
+    var buffer: [128]u8 = undefined;
+    const budget_key = try std.fmt.allocPrint(a, "{s}budget", .{try notifications.prefixForGroup(&buffer, group)});
+    const actions = [_]prepared.Action{ .{ .abort = 21 }, .{ .abort_constraint = .{ .version = 21, .reason = .unique_constraint_violation } } };
+    for (actions, 0..) |action, i| {
+        const serial: u8 = @intCast(20 + 2 * i);
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        try notifications.reserve(a, &txn, scope, @splat(serial), @splat(serial + 1), plan);
+        try std.testing.expect((try notifications.head(a, &txn, scope)).reserved != 0);
+        try std.testing.expect((try notifications.decodeRecord(notifications.Budget, a, try txn.get(budget_key))).reserved != 0);
+        try Store.applySqlNotificationAdvance(a, &txn, scope, @splat(serial), @splat(serial + 1), plan, action, .aborted);
+        try std.testing.expectEqual(@as(u64, 0), (try notifications.head(a, &txn, scope)).reserved);
+        try std.testing.expectEqual(@as(u64, 0), (try notifications.decodeRecord(notifications.Budget, a, try txn.get(budget_key))).reserved);
+    }
+}

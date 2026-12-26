@@ -3420,11 +3420,11 @@ pub const DurableSessionStore = struct {
         return std.mem.eql(u8, bytes, "settled-v1");
     }
 
-    fn delete(self: *DurableSessionStore, txn_id: db_mod.types.TxnId, expected: Version, cutoff: ?u64, guard: ?Mutation, sql_commit: ?bool) !void {
-        return self.deleteControlled(txn_id, expected, cutoff, guard, sql_commit, .{});
+    fn delete(self: *DurableSessionStore, txn_id: db_mod.types.TxnId, expected: Version, cutoff: ?u64, guard: ?Mutation, sql_commit: ?bool, abort_reason: ?CommitConflictReason) !void {
+        return self.deleteControlled(txn_id, expected, cutoff, guard, sql_commit, abort_reason, .{});
     }
 
-    fn deleteControlled(self: *DurableSessionStore, txn_id: db_mod.types.TxnId, expected: Version, cutoff: ?u64, guard: ?Mutation, sql_commit: ?bool, context: RoutingContext) !void {
+    fn deleteControlled(self: *DurableSessionStore, txn_id: db_mod.types.TxnId, expected: Version, cutoff: ?u64, guard: ?Mutation, sql_commit: ?bool, abort_reason: ?CommitConflictReason, context: RoutingContext) !void {
         const mutation = self.mutationMutex();
         while (!mutation.tryLock()) {
             try context.ensureActive();
@@ -3439,7 +3439,7 @@ pub const DurableSessionStore = struct {
             .docstore => |store| {
                 var txn = try store.beginWriteTxn();
                 errdefer txn.abort();
-                try deleteSessionAndExpiryTxn(self, &txn, key, txn_id, expected, cutoff, guard, sql_commit);
+                try deleteSessionAndExpiryTxn(self, &txn, key, txn_id, expected, cutoff, guard, sql_commit, abort_reason);
                 try context.ensureActive();
                 try txn.commit();
             },
@@ -3453,7 +3453,7 @@ pub const DurableSessionStore = struct {
                     try context.ensureActive();
                     var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
                     errdefer txn.abort();
-                    self.deleteSessionAndExpiryTxn(&txn, key, txn_id, expected, cutoff, guard, sql_commit) catch |err| {
+                    self.deleteSessionAndExpiryTxn(&txn, key, txn_id, expected, cutoff, guard, sql_commit, abort_reason) catch |err| {
                         if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
                         return err;
                     };
@@ -3484,7 +3484,7 @@ pub const DurableSessionStore = struct {
     /// A connection-owned rollback has one durable decision: retire the
     /// unexecuted transaction and detach its exact connection in the same
     /// native transaction. Neither side may become visible alone.
-    fn deleteAndDetachConnection(self: *DurableSessionStore, txn_id: db_mod.types.TxnId, connection_id: [32]u8, commit_settings: bool, expected: Version, condition: DetachCondition, guard: ?Mutation, separate_receipt: bool) !void {
+    fn deleteAndDetachConnection(self: *DurableSessionStore, txn_id: db_mod.types.TxnId, connection_id: [32]u8, commit_settings: bool, abort_reason: ?CommitConflictReason, expected: Version, condition: DetachCondition, guard: ?Mutation, separate_receipt: bool) !void {
         const mutation = self.mutationMutex();
         platform_sync.lockYielding(mutation);
         defer mutation.unlock();
@@ -3495,7 +3495,7 @@ pub const DurableSessionStore = struct {
             .docstore => |store| {
                 var txn = try store.beginWriteTxn();
                 errdefer txn.abort();
-                try self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, expected, condition, guard, separate_receipt);
+                try self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, abort_reason, expected, condition, guard, separate_receipt);
                 try txn.commit();
             },
             .runtime => |store| {
@@ -3504,7 +3504,7 @@ pub const DurableSessionStore = struct {
                 while (true) : (attempt += 1) {
                     var txn = try store.beginWrite();
                     errdefer txn.abort();
-                    self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, expected, condition, guard, separate_receipt) catch |err| {
+                    self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, abort_reason, expected, condition, guard, separate_receipt) catch |err| {
                         if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
                         return err;
                     };
@@ -3515,7 +3515,7 @@ pub const DurableSessionStore = struct {
         self.volatile_payloads.forget(txn_id);
     }
 
-    fn deleteAndDetachConnectionTxn(self: *DurableSessionStore, txn: anytype, key: []const u8, txn_id: db_mod.types.TxnId, connection_id: [32]u8, commit_settings: bool, expected: Version, condition: DetachCondition, guard: ?Mutation, separate_receipt: bool) !void {
+    fn deleteAndDetachConnectionTxn(self: *DurableSessionStore, txn: anytype, key: []const u8, txn_id: db_mod.types.TxnId, connection_id: [32]u8, commit_settings: bool, abort_reason: ?CommitConflictReason, expected: Version, condition: DetachCondition, guard: ?Mutation, separate_receipt: bool) !void {
         const raw = txn.get(key) catch |err| switch (err) {
             error.NotFound => return error.SqlTransactionOutcomeUnknown,
             else => return err,
@@ -3524,6 +3524,10 @@ pub const DurableSessionStore = struct {
         defer session.deinit(self.alloc);
         if (session.connection_id == null or !std.mem.eql(u8, &session.connection_id.?, &connection_id) or
             session.commit_execution_started or session.terminal_commit != null or session.terminal_abort) return error.SqlTransactionOutcomeUnknown;
+        // A typed constraint abort is written into the same terminal receipt.
+        if (!commit_settings) if (abort_reason) |reason| {
+            session.terminal_abort_reason = reason;
+        };
         var connection = try sql_connection_record.loadTxn(txn, self.alloc, &connection_id);
         defer connection.deinit();
         if (!condition.matches(connection.value, session.owner_node_id) or connection.value.active_txn == null or
@@ -4128,12 +4132,19 @@ pub const DurableSessionStore = struct {
         return true;
     }
 
-    fn deleteSessionAndExpiryTxn(self: *DurableSessionStore, txn: anytype, key: []const u8, txn_id: db_mod.types.TxnId, expected: Version, cutoff: ?u64, guard: ?Mutation, sql_commit: ?bool) !void {
+    fn deleteSessionAndExpiryTxn(self: *DurableSessionStore, txn: anytype, key: []const u8, txn_id: db_mod.types.TxnId, expected: Version, cutoff: ?u64, guard: ?Mutation, sql_commit: ?bool, abort_reason: ?CommitConflictReason) !void {
         const raw = txn.get(key) catch |err| if (err == error.NotFound) return error.SessionLeaseLost else return err;
         var previous = try self.decodeDurableSession(self.alloc, txn_id, raw);
         defer previous.deinit(self.alloc);
         try self.deleteLoadedSessionTxn(txn, key, previous, expected, cutoff, guard);
-        if (sql_commit) |committed| if (previous.prepared_completion_only) try self.putSqlCommitDecision(txn, previous, committed);
+        if (sql_commit) |committed| if (previous.prepared_completion_only) {
+            // The terminal receipt and its constraint reason commit together.
+            var decided = previous;
+            if (!committed) if (abort_reason) |reason| {
+                decided.terminal_abort_reason = reason;
+            };
+            try self.putSqlCommitDecision(txn, decided, committed);
+        };
     }
 
     fn putAuthorizationProjection(self: *DurableSessionStore, txn: anytype, session: Session, session_bytes: usize) !void {
@@ -6786,7 +6797,7 @@ pub const SessionRegistry = struct {
         // The abort is durable even when an attached connection or a concurrent
         // operation prevents immediate retirement.
         if (terminal.retain) return;
-        _ = self.removeMode(alloc, txn_id, false, false, .active, terminal.version, if (publication) |first| first.guard else guard) catch false;
+        _ = self.removeMode(alloc, txn_id, false, false, .active, terminal.version, if (publication) |first| first.guard else guard, null) catch false;
     }
 
     pub fn getExecutionPlan(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation) !?ExecutionPlan {
@@ -8519,7 +8530,7 @@ pub const SessionRegistry = struct {
     }
 
     pub fn remove(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) bool {
-        return self.removeMode(alloc, txn_id, false, false, .active, null, null) catch false;
+        return self.removeMode(alloc, txn_id, false, false, .active, null, null, null) catch false;
     }
 
     /// A no-participant COMMIT still publishes non-LOCAL setting mutations.
@@ -8528,16 +8539,16 @@ pub const SessionRegistry = struct {
     /// variant above and leave the idle overlay unchanged.
     pub fn removeBeforeExecution(self: *SessionRegistry, alloc: std.mem.Allocator, id: db_mod.types.TxnId) bool {
         defer self.snapshot_retirement.drain();
-        return self.removeMode(alloc, id, true, false, .active, null, null) catch false;
+        return self.removeMode(alloc, id, true, false, .active, null, null, null) catch false;
     }
 
     pub fn commitBeforeExecution(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) bool {
         defer self.snapshot_retirement.drain();
-        return self.removeMode(alloc, txn_id, true, true, .commit, null, null) catch false;
+        return self.removeMode(alloc, txn_id, true, true, .commit, null, null, null) catch false;
     }
 
     pub fn retireBeforeExecution(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, expected: DurableSessionStore.Version, commit_settings: bool) !bool {
-        return self.removeMode(alloc, guard.id, true, commit_settings, .active, expected, guard);
+        return self.removeMode(alloc, guard.id, true, commit_settings, .active, expected, guard, null);
     }
 
     pub fn retireHttpCommitConflict(self: *SessionRegistry, guard: Mutation, expected: DurableSessionStore.Version, context: RoutingContext) !bool {
@@ -8550,7 +8561,7 @@ pub const SessionRegistry = struct {
         if (!std.meta.eql(try guard.version(current), expected)) return false;
         if (current.graph_receipt or current.connection_id != null or current.commit_execution_started or current.terminal_commit != null or current.terminal_abort) return false;
         try context.ensureActive();
-        if (self.durable) |durable| try durable.deleteControlled(guard.id, expected, null, guard, null, context);
+        if (self.durable) |durable| try durable.deleteControlled(guard.id, expected, null, guard, null, null, context);
         // A separate lease cannot change this durable deletion. Let its
         // existing TTL expire instead of running network cleanup on the stripe.
         self.mutex.lock();
@@ -8562,8 +8573,10 @@ pub const SessionRegistry = struct {
         return true;
     }
 
-    pub fn finishSqlCommitBeforeExecution(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, expected: DurableSessionStore.Version, commit_settings: bool) !bool {
-        return self.removeMode(alloc, guard.id, true, commit_settings, .commit, expected, guard);
+    /// `abort_reason` records a definite constraint abort in the terminal
+    /// receipt written by this retirement, so COMMIT replay keeps its SQLSTATE.
+    pub fn finishSqlCommitBeforeExecution(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, expected: DurableSessionStore.Version, commit_settings: bool, abort_reason: ?CommitConflictReason) !bool {
+        return self.removeMode(alloc, guard.id, true, commit_settings, .commit, expected, guard, abort_reason);
     }
 
     pub fn evictDetachedSqlSession(self: *SessionRegistry, id: db_mod.types.TxnId) void {
@@ -8584,7 +8597,7 @@ pub const SessionRegistry = struct {
         session_lock.lock();
         defer session_lock.unlock();
         const durable = self.durable orelse return error.SqlConnectionUnavailable;
-        try durable.deleteAndDetachConnection(txn_id, connection_id, false, expected, condition, null, self.durable_scope != .cluster_shared);
+        try durable.deleteAndDetachConnection(txn_id, connection_id, false, null, expected, condition, null, self.durable_scope != .cluster_shared);
         if (!self.hasColocatedLease()) self.releaseLease(txn_id, expected.owner) catch {};
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -8594,7 +8607,7 @@ pub const SessionRegistry = struct {
         }
     }
 
-    fn removeMode(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, before_execution_only: bool, commit_settings: bool, condition: DurableSessionStore.DetachCondition, observed: ?DurableSessionStore.Version, guard: ?Mutation) !bool {
+    fn removeMode(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, before_execution_only: bool, commit_settings: bool, condition: DurableSessionStore.DetachCondition, observed: ?DurableSessionStore.Version, guard: ?Mutation, abort_reason: ?CommitConflictReason) !bool {
         const session_lock = self.sessionLock(txn_id);
         session_lock.lock();
         defer session_lock.unlock();
@@ -8613,11 +8626,11 @@ pub const SessionRegistry = struct {
             // must share one native commit, regardless of which caller asked.
             if (current.commit_execution_started or current.terminal_commit != null or current.terminal_abort) return false;
             const durable = self.durable orelse return false;
-            try durable.deleteAndDetachConnection(txn_id, connection_id, commit_settings, expected, condition, guard, false);
+            try durable.deleteAndDetachConnection(txn_id, connection_id, commit_settings, abort_reason, expected, condition, guard, false);
         } else {
             if (before_execution_only and (current.commit_execution_started or current.terminal_commit != null or current.terminal_abort)) return false;
             if (condition == .commit and current.prepared_completion_only and self.durable != null) {
-                try self.durable.?.delete(txn_id, expected, null, guard, commit_settings);
+                try self.durable.?.delete(txn_id, expected, null, guard, commit_settings, abort_reason);
             } else try self.deletePersistent(txn_id, expected, null, guard);
         }
         self.releaseLease(txn_id, current.owner_node_id) catch {};
@@ -8709,7 +8722,7 @@ pub const SessionRegistry = struct {
 
     fn deletePersistent(self: *SessionRegistry, txn_id: db_mod.types.TxnId, expected: DurableSessionStore.Version, cutoff: ?u64, guard: ?Mutation) !void {
         if (self.durable) |durable| {
-            try durable.delete(txn_id, expected, cutoff, guard, null);
+            try durable.delete(txn_id, expected, cutoff, guard, null, null);
         }
     }
 
@@ -13321,6 +13334,33 @@ test "distributed txn replayed COMMIT keeps its constraint reason after reopenin
     }
 }
 
+test "distributed txn unscoped UNIQUE abort keeps its reason in the retirement receipt" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "unscoped-constraint-retirement" });
+    defer store.deinit();
+    for ([_]?CommitConflictReason{ .unique_constraint_violation, null }) |reason| {
+        var id: db_mod.types.TxnId = undefined;
+        {
+            var durable = DurableSessionStore.initRuntime(a, &store);
+            var registry = SessionRegistry.init(&durable);
+            defer registry.deinit(a);
+            const info = try registry.begin(a, .{ .prepared_completion_only = true, .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 0);
+            id = info.txn_id;
+            const guard = try registry.mutation(a, id, info.version.owner);
+            // Retirement deletes the live session; the reason must already be
+            // in the receipt it writes, since nothing remains to amend later.
+            try std.testing.expect(try registry.finishSqlCommitBeforeExecution(a, guard, info.version, false, reason));
+            try std.testing.expect((try durable.load(id)) == null);
+        }
+        var reopened = DurableSessionStore.initRuntime(a, &store);
+        const decision = (try reopened.sqlCommitDecisionStatus(a, id, null, "")).?;
+        try std.testing.expectEqual(SessionDisposition.aborted, decision.disposition);
+        try std.testing.expectEqual(reason, decision.constraint);
+    }
+}
+
 test "distributed txn tagged expiry advances past a corrupt completion directory" {
     const a = std.testing.allocator;
     var backend = mem_backend.Backend.init(a, .{});
@@ -13713,9 +13753,9 @@ test "distributed txn expired publisher cannot overwrite an adopted execution pl
     try std.testing.expect(!try next.adoptIfLeaseExpired(a, id, 10, nextTxnTimestamp()));
     try std.testing.expect(try next.adoptIfLeaseExpired(a, id, 10, nextTxnTimestamp() + 2 * std.time.ns_per_s));
     try std.testing.expect(!(old.retireBeforeExecution(a, old_guard, staged.session_version.?, false) catch false));
-    try std.testing.expectError(error.SessionLeaseLost, durable.delete(id, staged.session_version.?, std.math.maxInt(u64), null, null));
+    try std.testing.expectError(error.SessionLeaseLost, durable.delete(id, staged.session_version.?, std.math.maxInt(u64), null, null, null));
     const adopted = next.getInfo(id).?;
-    try std.testing.expectError(error.SessionLeaseLost, durable.delete(id, adopted.version, adopted.version.touched, null, null));
+    try std.testing.expectError(error.SessionLeaseLost, durable.delete(id, adopted.version, adopted.version.touched, null, null, null));
     var winner = (try next.sealExecutionPlan(a, try next.mutation(a, id, 10), &.{.{ .table_name = "docs" }})).?;
     defer winner.deinit();
     try std.testing.expect(winner.firstAttempt());

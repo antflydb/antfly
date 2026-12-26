@@ -483,6 +483,7 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     try std.testing.expectEqual(@as(usize, 1), raft.read_states.items.len);
     for (raft.read_states.items) |*read_state| read_state.deinit(std.testing.allocator);
     raft.read_states.clearRetainingCapacity();
+    raft.read_states_generation +%= 1;
 
     // Queue an unrelated read, followed by a retry using the original caller context.
     try raft.readIndex("unrelated-context");

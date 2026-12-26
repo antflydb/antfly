@@ -181,6 +181,9 @@ pub const Raft = struct {
     read_sequence: u64 = 0,
     pending_reads: std.ArrayListUnmanaged(PendingRead) = .empty,
     read_states: std.ArrayListUnmanaged(types.ReadState) = .empty,
+    /// Bumped on every change to `read_states`, so cached sizes of the queue
+    /// see a drain followed by an append of the same count.
+    read_states_generation: u64 = 0,
     messages: std.ArrayListUnmanaged(message.Message) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, cfg: Config, storage: storage_mod.Storage) !Raft {
@@ -768,6 +771,7 @@ pub const Raft = struct {
                 self.read_states.items[rd.read_states.len..],
             );
             self.read_states.shrinkRetainingCapacity(self.read_states.items.len - rd.read_states.len);
+            self.read_states_generation +%= 1;
         }
         for (self.messages.items[0..rd.messages.len]) |*msg| msg.deinit(self.alloc);
         std.mem.copyForwards(
@@ -1992,6 +1996,7 @@ pub const Raft = struct {
             .index = index,
             .request_ctx = try self.alloc.dupe(u8, context),
         });
+        self.read_states_generation +%= 1;
     }
 
     fn handleReadAck(self: *Raft, from: types.NodeId, context: []const u8) !void {

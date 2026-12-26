@@ -322,7 +322,7 @@ pub const Registry = struct {
             if (!std.mem.eql(u8, &record.identity.metadata_incarnation, &std.fmt.bytesToHex(anchor.incarnation, .lower))) return error.CatalogGenerationChanged;
             var nonce: [16]u8 = undefined;
             try self.server.embedding_provider_runtime.io.randomSecure(&nonce);
-            const request: registry.Mutation = .{ .notification_control = if (record.identity.notification_plan != null) true else null, .admission = .{ .nonce = nonce, .head = anchor.head }, .incarnation = anchor.incarnation, .actor = if (action == .commit or action == .abort) self.actor else .{ .session_user = .bootstrap, .credential = "" }, .native_admin = self.native_admin, .standalone = anchor.standalone, .database_id = self.database_id, .operation = .{ .advance = .{ .owner = owner, .expected_revision = record.revision, .action = action } } };
+            const request: registry.Mutation = .{ .notification_control = if (record.identity.notification_plan != null) true else null, .admission = .{ .nonce = nonce, .head = anchor.head }, .incarnation = anchor.incarnation, .actor = if (action == .commit or action == .abort or action == .abort_constraint) self.actor else .{ .session_user = .bootstrap, .credential = "" }, .native_admin = self.native_admin, .standalone = anchor.standalone, .database_id = self.database_id, .operation = .{ .advance = .{ .owner = owner, .expected_revision = record.revision, .action = action } } };
             self.mutate(a, request) catch |err| {
                 if (err == error.CatalogPublicationProofPending and publication_receipt and publication_retries < 8) {
                     // This attempt retained a rejection for its nonce. The

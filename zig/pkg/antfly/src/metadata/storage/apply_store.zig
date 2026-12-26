@@ -52441,6 +52441,28 @@ pub const ApplyStore = struct {
         }
     }
 
+    /// Notification effect of one prepared-transaction decision action. Every
+    /// abort form, including a constraint vote's typed abort, releases the
+    /// database and group reservation taken at admission.
+    pub fn applySqlNotificationAdvance(
+        a: std.mem.Allocator,
+        txn: anytype,
+        scope: @import("../../system_catalog/sql_notifications.zig").Scope,
+        operation: [16]u8,
+        transaction: [16]u8,
+        plan: @import("../../system_catalog/sql_notifications.zig").types.Plan,
+        action: PreparedTransactions.Action,
+        decided: ?@FieldType(PreparedTransactions.Decision, "status"),
+    ) !void {
+        const notifications = @import("../../system_catalog/sql_notifications.zig");
+        switch (action) {
+            .commit => try notifications.commit(a, txn, scope, operation, transaction, plan),
+            .abort, .abort_constraint => try notifications.abort(a, txn, scope, operation, transaction, plan),
+            .handoff => if (decided == .committed) try notifications.ready(a, txn, scope, operation, transaction, plan),
+            else => {},
+        }
+    }
+
     fn applySqlNotificationsTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: PreparedTransactions.Mutation) !void {
         const notifications = @import("../../system_catalog/sql_notifications.zig");
         if (request.operation == .admit) {
@@ -52451,12 +52473,7 @@ pub const ApplyStore = struct {
             const record = (try PreparedTransactions.readOperation(a, txn, group, change.owner.operation_id)) orelse return error.InvalidCatalogRecord;
             const plan = record.identity.notification_plan orelse return;
             const scope = try notifications.decisionScope(a, group, request.incarnation, record.identity);
-            switch (change.action) {
-                .commit => try notifications.commit(a, txn, scope, record.identity.operation_id, record.identity.txn_id, plan),
-                .abort => try notifications.abort(a, txn, scope, record.identity.operation_id, record.identity.txn_id, plan),
-                .handoff => if (record.decision.?.status == .committed) try notifications.ready(a, txn, scope, record.identity.operation_id, record.identity.txn_id, plan),
-                else => {},
-            }
+            try applySqlNotificationAdvance(a, txn, scope, record.identity.operation_id, record.identity.txn_id, plan, change.action, if (record.decision) |decision| decision.status else null);
         } else if (request.operation == .acknowledge_receipt) {
             // A terminal private ACK performs the same handoff in this writer.
             // Publish its already-committed notification decision before the

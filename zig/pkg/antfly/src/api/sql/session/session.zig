@@ -300,8 +300,8 @@ pub const Coordinator = struct {
         }
     }
 
-    fn retire(self: *Coordinator, guard: transactions.Mutation, version: transactions.DurableSessionStore.Version, commit_settings: bool) !sql.CommitResult {
-        const retired = self.server.txn_sessions.finishSqlCommitBeforeExecution(self.server.alloc, guard, version, commit_settings) catch |err| switch (err) {
+    fn retire(self: *Coordinator, guard: transactions.Mutation, version: transactions.DurableSessionStore.Version, commit_settings: bool, abort_reason: ?transactions.CommitConflictReason) !sql.CommitResult {
+        const retired = self.server.txn_sessions.finishSqlCommitBeforeExecution(self.server.alloc, guard, version, commit_settings, abort_reason) catch |err| switch (err) {
             error.SessionLeaseLost => return err,
             else => false,
         };
@@ -326,14 +326,14 @@ pub const Coordinator = struct {
         lake_validation.validateAcceptedSerializable(alloc, id) catch |err| {
             if (err != error.SqlWriteConflict) return err;
             if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, guard, &.{}, true);
-            return self.retire(guard, info.version, false);
+            return self.retire(guard, info.version, false, null);
         };
         var request = (if (self.context.sql_command_fence) |fence| try server.txn_sessions.cloneScopedSqlCommitRequest(alloc, id, self.sync_level, fence) else server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null) catch |err| switch (err) {
             error.SessionWriteOutcomeUnknown => return .{ .outcome = .unknown, .reconciliation_id = id },
             else => return err,
         }) orelse {
             if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, guard, &.{}, false);
-            return self.retire(guard, info.version, true);
+            return self.retire(guard, info.version, true, null);
         };
         defer request.deinit(alloc);
         const frozen = server.txn_sessions.getInfo(id) orelse return error.SqlTransactionNotActive;
@@ -359,17 +359,14 @@ pub const Coordinator = struct {
                 if (unique) return @import("prepared_coordinator.zig").abortScopedForConstraint(server, self.identity.*, commit_context, guard, .unique_constraint_violation);
                 return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, true);
             }
-            var outcome = try self.retire(guard, request.session_version.?, false);
-            if (outcome.outcome == .aborted and unique) {
-                outcome.constraint_failure = .unique_constraint_violation;
-                // Unscoped sessions keep the reason with their terminal abort.
-                _ = server.txn_sessions.recordAdoptedAbortReason(server.alloc, id, .unique_constraint_violation) catch {};
-            }
+            // The reason commits atomically with the terminal receipt.
+            var outcome = try self.retire(guard, request.session_version.?, false, if (unique) .unique_constraint_violation else null);
+            if (outcome.outcome == .aborted and unique) outcome.constraint_failure = .unique_constraint_violation;
             return outcome;
         }
         if (tables.len == 0) {
             if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, false);
-            return self.retire(guard, request.session_version.?, true);
+            return self.retire(guard, request.session_version.?, true, null);
         }
         const source = server.table_writes orelse return error.UnsupportedSqlExecution;
         var prepared = try server.preparePublicCommitWithIntegrity(alloc, tables, commit_context);
@@ -600,7 +597,7 @@ pub const Adapter = struct {
         }
         if (self.failed_commit_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
         const retirement = if (self.rollback_for_commit)
-            self.registry.finishSqlCommitBeforeExecution(self.alloc, self.admitted.?, state.version, false)
+            self.registry.finishSqlCommitBeforeExecution(self.alloc, self.admitted.?, state.version, false, null)
         else
             self.registry.retireBeforeExecution(self.alloc, self.admitted.?, state.version, false);
         const retired = retirement catch |err| switch (err) {

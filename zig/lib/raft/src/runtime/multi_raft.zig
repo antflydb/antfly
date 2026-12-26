@@ -1273,15 +1273,23 @@ pub const MultiRaft = struct {
 
     /// Whether a paused group already holds its limit of read requests.
     /// Requests still awaiting quorum count too: one acknowledgement can
-    /// release all of them into read states at once.
+    /// release all of them into read states at once. So do a follower's
+    /// requests queued for its leader, which sit in the outbound messages
+    /// until transport takes them.
     fn readBacklogFull(self: *const MultiRaft, grp: *const group_mod.Group, new_context_len: usize) bool {
         if (!grp.raw_node.apply_paused) return false;
-        const retained = grp.raw_node.raft.read_states.items;
-        const awaiting = grp.raw_node.raft.pending_reads.items;
-        if (retained.len +| awaiting.len >= self.cfg.max_paused_read_states) return true;
+        const raft = &grp.raw_node.raft;
+        const retained = raft.read_states.items;
+        const awaiting = raft.pending_reads.items;
+        var count = retained.len +| awaiting.len;
         var bytes: usize = 0;
         for (retained) |read| bytes +|= 16 + read.request_ctx.len;
         for (awaiting) |read| bytes +|= 16 + read.context.len;
+        for (raft.messages.items) |msg| if (msg.msg_type == .read_index and msg.from == raft.cfg.id) {
+            count +|= 1;
+            bytes +|= 16 + msg.context.len;
+        };
+        if (count >= self.cfg.max_paused_read_states) return true;
         return bytes +| 16 +| new_context_len > self.cfg.max_paused_read_state_bytes;
     }
 

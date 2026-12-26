@@ -86,9 +86,28 @@ pub const RaftLog = struct {
 
     pub fn term(self: *const RaftLog, index: types.Index) ?types.Term {
         if (index == self.snapshot_index) return self.snapshot_term;
-        for (self.entries.items) |entry| {
-            if (entry.index == index) return entry.term;
-        }
+        const slot = self.position(index) orelse return null;
+        return self.entries.items[slot].term;
+    }
+
+    /// Slot of `index` in `entries`. Appends extend the log one index at a
+    /// time, so this is direct; the scan only runs if a gap ever appears.
+    fn position(self: *const RaftLog, index: types.Index) ?usize {
+        const items = self.entries.items;
+        if (items.len == 0 or index < items[0].index or index > items[items.len - 1].index) return null;
+        const offset = index - items[0].index;
+        if (offset < items.len and items[@intCast(offset)].index == index) return @intCast(offset);
+        for (items, 0..) |entry, i| if (entry.index == index) return i;
+        return null;
+    }
+
+    /// Slot of the first entry at or after `from`, or null past the end.
+    fn positionAtOrAfter(self: *const RaftLog, from: types.Index) ?usize {
+        const items = self.entries.items;
+        if (items.len == 0 or from > items[items.len - 1].index) return null;
+        if (from <= items[0].index) return 0;
+        if (self.position(from)) |slot| return slot;
+        for (items, 0..) |entry, i| if (entry.index >= from) return i;
         return null;
     }
 
@@ -195,10 +214,8 @@ pub const RaftLog = struct {
 
     pub fn unstableEntries(self: *const RaftLog) []const types.Entry {
         const start = @max(self.stable_index, self.persisting_index) + 1;
-        for (self.entries.items, 0..) |entry, i| {
-            if (entry.index >= start) return self.entries.items[i..];
-        }
-        return &.{};
+        const slot = self.positionAtOrAfter(start) orelse return &.{};
+        return self.entries.items[slot..];
     }
 
     pub fn hasNextUnstableEntries(self: *const RaftLog) bool {
@@ -222,17 +239,10 @@ pub const RaftLog = struct {
         const end = if (allow_unstable) self.committed else @min(self.committed, self.stable_index);
         if (start > end) return &.{};
 
-        var low: ?usize = null;
-        var high: ?usize = null;
-        for (self.entries.items, 0..) |entry, i| {
-            if (entry.index == start and low == null) low = i;
-            if (entry.index == end) {
-                high = i + 1;
-                break;
-            }
-        }
-        if (low == null or high == null) return &.{};
-        const entries = self.entries.items[low.?..high.?];
+        const low = self.position(start) orelse return &.{};
+        const high = (self.position(end) orelse return &.{}) + 1;
+        if (high <= low) return &.{};
+        const entries = self.entries.items[low..high];
         if (max_bytes == 0) return entries;
         return types.limitEntriesByBytes(entries, max_bytes);
     }
@@ -260,10 +270,8 @@ pub const RaftLog = struct {
     }
 
     pub fn entriesFrom(self: *const RaftLog, from: types.Index) []const types.Entry {
-        for (self.entries.items, 0..) |entry, i| {
-            if (entry.index >= from) return self.entries.items[i..];
-        }
-        return &.{};
+        const slot = self.positionAtOrAfter(from) orelse return &.{};
+        return self.entries.items[slot..];
     }
 
     pub fn entriesFromMax(self: *const RaftLog, from: types.Index, max_bytes: usize) []const types.Entry {

@@ -4434,6 +4434,42 @@ test "multi raft paused group bounds the read requests it retains" {
     try std.testing.expect(host.group(74).?.raw_node.raft.read_states.items.len <= 16);
 }
 
+test "multi raft paused follower counts reads queued for its leader against the read bound" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    store.setHardState(.{ .current_term = 1, .voted_for = 2 });
+    try store.append(&.{.{ .index = 1, .term = 1 }});
+    try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    var apply = ContendedApplyRecorder{};
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 1,
+        .max_paused_read_states = 16,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try host.addGroup(.{ .group_id = 79, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 79, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
+    // Leader 2 commits an entry the contended state machine cannot apply.
+    try host.step(79, .{ .msg_type = .append_entries, .from = 2, .to = 1, .term = 1, .log_index = 1, .log_term = 1, .commit_index = 2, .entries = @constCast(&[_]core.Entry{.{ .index = 2, .term = 1, .data = @constCast("blocked") }}) });
+    for (0..4) |_| _ = try host.drainReady(8);
+    const grp = host.group(79).?;
+    try std.testing.expect(grp.raw_node.apply_paused);
+    try std.testing.expectEqual(@as(?u64, 2), grp.raw_node.raft.soft_state.leader_id);
+    // Transport does not run: forwarded requests stay in outbound messages.
+    var refused: usize = 0;
+    for (0..64) |_| {
+        host.readIndex(79, "follower-read") catch |err| switch (err) {
+            error.ReadUnavailable => refused += 1,
+            else => return err,
+        };
+    }
+    var queued: usize = 0;
+    for (grp.raw_node.raft.messages.items) |msg| {
+        if (msg.msg_type == .read_index) queued += 1;
+    }
+    try std.testing.expect(queued <= 16);
+    try std.testing.expect(refused >= 48);
+}
+
 test "multi raft burst of heartbeats before a drain fits the outbound message ceiling" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
@@ -4565,6 +4601,7 @@ test "raw node checkpoint read delivery never exceeds its byte budget" {
     const node = &host.group(77).?.raw_node;
     const alloc = node.raft.alloc;
     for (0..4) |_| try node.raft.read_states.append(alloc, .{ .index = 1, .request_ctx = try alloc.dupe(u8, "0123456789abcdef0123") });
+    node.raft.read_states_generation +%= 1;
     // 36 bytes per state; a 50-byte budget takes one, a 20-byte budget none
     // (no oversized first state on this unquarantined path).
     node.max_ready_apply_bytes = 50;
