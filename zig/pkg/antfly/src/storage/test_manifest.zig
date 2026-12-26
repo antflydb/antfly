@@ -583,6 +583,9 @@ comptime {
     _ = @import("antfly_local_sources").storage_posting_segment_store;
     _ = @import("persistent_vopr.zig");
     _ = @import("antfly_local_sources").storage_portable_backup;
+    _ = @import("antfly_local_sources").storage_lifetime_memory;
+    _ = @import("antfly_local_sources").storage_linked_allocation_probe;
+    _ = @import("antfly_local_sources").storage_owner_slabs;
     _ = @import("antfly_local_sources").storage_resource_manager;
     _ = @import("antfly_local_sources").storage_retained_effects;
     _ = @import("antfly_local_sources").storage_source_proof_registry;
