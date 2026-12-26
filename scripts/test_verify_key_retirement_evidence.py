@@ -8685,6 +8685,68 @@ def test_rotation_resume_binds_pending_store_dependencies(
         reconcile(rotation_progress=True, resume_from=checkpoint)
 
 
+@pytest.mark.parametrize(
+    "field", ["snapshot_pins", "raft_packages", "decoder_pins", "data_owners"]
+)
+@pytest.mark.parametrize("retained", [False, True])
+def test_restart_evidence_requires_live_owner_in_same_scope(field, retained):
+    pins = {"cluster": {"order": ["1"]}}
+    member = ("cluster", "1")
+    planned = {member: {"scope_id": "live", "stores": {"wal": "new"}}}
+    copy = dict(object_id="wal", expected_sha256="a" * 64, wrapping_key_id="new")
+    stale = ("old", "wal")
+    with pytest.raises(ValueError, match="restart evidence"):
+        evidence.voter_key_index(
+            pins,
+            planned,
+            {"live": {"wal": copy}},
+            history={member: {stale: copy}} if retained else None,
+            **{field: {stale: object()}},
+        )
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "retained", "key"])
+def test_restart_index_requires_single_owner_and_audited_key(fault):
+    pins = {"cluster": {"order": ["1", "2"]}}
+    planned = {
+        ("cluster", node): {"scope_id": "local", "stores": {node: "new"}}
+        for node in ("1", "2")
+    }
+    stores = {
+        node: dict(object_id=node, expected_sha256="a" * 64, wrapping_key_id="new")
+        for node in ("1", "2")
+    }
+    history = {}
+    if fault == "key":
+        stores["2"]["wrapping_key_id"] = "old"
+    elif fault == "duplicate":
+        planned["cluster", "2"]["stores"]["1"] = "new"
+    else:
+        history["cluster", "2"] = {("local", "1"): stores["1"]}
+    with pytest.raises(ValueError, match="restart"):
+        evidence.voter_key_index(pins, planned, {"local": stores}, history=history)
+
+
+@pytest.mark.parametrize("fault", ["missing", "empty", "mixed"])
+def test_restart_wal_requires_consistent_snapshot_dependencies(fault):
+    wal = ("local", "wal")
+    packages = {}
+    if fault == "empty":
+        packages[wal] = []
+    if fault == "mixed":
+        packages[wal] = [("snapshot", {"snapshot_ref": "package"})]
+    copy = dict(object_id="wal", expected_sha256="a" * 64, wrapping_key_id="new")
+    with pytest.raises(ValueError, match="snapshot dependencies|mixed consensus"):
+        evidence.voter_key_index(
+            {"cluster": {"order": ["1"]}},
+            {("cluster", "1"): {"scope_id": "local", "stores": {"wal": "new"}}},
+            {"local": {"wal": copy}},
+            snapshot_pins={wal: {"plan_sha256": "b" * 64}},
+            raft_packages=packages,
+            data_owners={wal: "quepaxa-wal/1/2/3"} if fault == "mixed" else None,
+        )
+
+
 def test_rotation_index_uses_cluster_order_and_every_store():
     pins = {"b": {"order": ["1"]}, "a": {"order": ["2", "1"]}}
     planned = {

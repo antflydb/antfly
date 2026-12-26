@@ -3361,6 +3361,25 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         ):
             position = publish.index(operation, position) + len(operation)
 
+    def test_ha_absent_key_retries_require_standby_confirmation(self):
+        manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()
+        delete = function_flow(
+            manager[manager.index("pub const UserManager = struct") :], "deleteApiKey"
+        )
+        self.assertIn("publisher.confirm_absent(publisher.ptr)", delete)
+        self.assertIn(".uncertain=>error.KeyWithdrawalOutcomeUnknown", delete)
+        source = (ROOT / "antfly/src/usermgr/ha_withdrawal.zig").read_text()
+        policy = function_flow(source, "enabled")
+        self.assertIn("validateSyncPolicyNames(policy.standby_names)", policy)
+        confirm = function_flow(source, "confirmAbsent")
+        self.assertNotIn("appendHotStandbyCatalogCreate", confirm)
+        self.assertLess(
+            confirm.index(
+                "acknowledgeHotStandbyExistingCatalog()catchreturn.uncertain"
+            ),
+            confirm.index("return.applied"),
+        )
+
     def test_standby_and_direct_restore_install_the_checked_auth_seed(self):
         root = ROOT / "antfly/src"
         standby = root / "storage/hot_standby"

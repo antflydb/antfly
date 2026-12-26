@@ -3642,6 +3642,13 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         delete_key=True,
     )
     assert _primary_lsn(cluster) > before_lsn
+    # A retry can report absence once the synchronous receiver has applied
+    # the withdrawal. The promoted receiver must still reject this credential.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    retry = api.request_raw(
+        "DELETE", f"{credentials}/{streamed_key['key_id']}", timeout=60
+    )
+    assert retry.status_code == 404, retry.text
     check_streamed_withdrawal(api)
     check_revoked(api, denied)
     promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)

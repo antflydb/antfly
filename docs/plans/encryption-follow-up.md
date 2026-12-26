@@ -1416,3 +1416,20 @@ The exact derived-data inventory now requires both regrant and API key
 withdrawal during lineage waits on each backend. All 567 local runner
 tests passed, including collection against the 26 volume, 40 Raft and
 30 QuePaxa cases. Collection does not establish runtime enforcement.
+
+### Restart dependency ownership
+
+The shared voter key index now checks each scoped reference once across
+live and retained stores. It rejects a different audited wrapping key,
+unassigned snapshot, decoder or QuePaxa owner evidence, a rotation without
+Raft snapshot dependencies, and conflicting consensus roles for one WAL.
+References may repeat in distinct inventory scopes.
+
+Starting from `0202a1458a`, 2,729 local retirement, rolling recovery,
+compaction, Raft snapshot and voter rotation tests passed with the existing
+CLI `6d7a4a1181e9` and embedded library. After adding the final snapshot
+and mixed-consensus checks, 36 focused restart tests passed. The architecture
+suite passed 185 tests and 865 subtests. The additional absent-key retry
+guard and existing withdrawal guard then passed together. The ranked graph
+standby test now checks HTTP 404 on retry after synchronous withdrawal.
+It collected successfully and still requires a rebuilt CLI for execution.

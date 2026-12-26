@@ -667,12 +667,40 @@ def voter_key_index(
         pin = pins[cluster]
         if not isinstance(pin, dict) or string_set(pin.get("order")) != voters:
             raise ValueError("invalid rolling cluster plan")
+    # Each scoped envelope has exactly one restart owner. Auxiliary evidence
+    # is a claim on a live store, never a free-standing historical dependency.
+    pending = set()
+    for claims in (snapshot_pins, raft_packages, decoder_pins, data_owners):
+        if claims:
+            pending.update(claims)
+    assigned = set()
     uses = {}
     for cluster in sorted(pins):
         for position, voter in enumerate(pins[cluster]["order"]):
             member = planned[cluster, voter]
 
             def record(scope, ref, copy, *, retained=False):
+                identity = scope, ref
+                if identity in assigned:
+                    raise ValueError("duplicate voter restart store")
+                assigned.add(identity)
+                if retained:
+                    if identity in pending:
+                        raise ValueError(
+                            "live restart evidence targets a retained store"
+                        )
+                else:
+                    if member["stores"][ref] != copy["wrapping_key_id"]:
+                        raise ValueError("restart key differs from audited envelope")
+                    if identity in pending:
+                        packages = (raft_packages or {}).get(identity)
+                        if identity in (snapshot_pins or {}) and not packages:
+                            raise ValueError(
+                                "Raft rotation lacks snapshot dependencies"
+                            )
+                        if packages and identity in (data_owners or {}):
+                            raise ValueError("mixed consensus evidence for one WAL")
+                        pending.remove(identity)
                 use = {
                     "cluster": cluster,
                     "voter": voter,
@@ -729,6 +757,8 @@ def voter_key_index(
                     history.get((cluster, voter), {}).items()
                 ):
                     record(source, ref, copy, retained=True)
+    if pending:
+        raise ValueError("restart evidence lacks a live voter store")
     return uses
 
 
