@@ -1769,7 +1769,14 @@ fn recoverEmptyCohort(source: *Registry, a: A, before: registry.Record, now_ns: 
 /// durable before native admission; every later error is reconciliation debt,
 /// never permission to run the ordinary commit coordinator under the same ID.
 pub fn commitScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, guard: transactions.Mutation, tables: []const distributed.TableCommitRequest, abort: bool) !sql_session.CommitResult {
-    return completeScoped(server, user, context, guard.id, tables, abort, false, guard);
+    return completeScoped(server, user, context, guard.id, tables, abort, false, guard, null);
+}
+
+/// Aborts a scoped transaction whose commit preflight already proved a
+/// constraint violation. The reason is written into the durable abort
+/// decision, so a lost reply or a session reload reports the same violation.
+pub fn abortScopedForConstraint(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, guard: transactions.Mutation, reason: transactions.CommitConflictReason) !sql_session.CommitResult {
+    return completeScoped(server, user, context, guard.id, &.{}, true, false, guard, reason);
 }
 
 /// Retire an effect-free producer's unused admission, not its parent command.
@@ -1783,7 +1790,7 @@ pub fn retirePopulationRead(server: *http.ApiHttpServer, user: ?http.Authenticat
     var state = (try durable.loadInto(server.alloc, id)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
     if (!try execution.Adapter.populationReadOnly(server.alloc, state)) return error.UnsupportedSqlExecution;
-    return completeScoped(server, user, context, id, &.{}, false, true, null);
+    return completeScoped(server, user, context, id, &.{}, false, true, null, null);
 }
 
 fn dagDiscovery(server: *http.ApiHttpServer, transaction: sql_session.Id, context: local.api_operation.RequestContext) distributed.DagOwnerDiscovery.Request {
@@ -1794,7 +1801,7 @@ fn dagDiscovery(server: *http.ApiHttpServer, transaction: sql_session.Id, contex
     };
 }
 
-fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool, guard: ?transactions.Mutation) !sql_session.CommitResult {
+fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool, guard: ?transactions.Mutation, abort_reason: ?transactions.CommitConflictReason) !sql_session.CommitResult {
     const frame = context.sql_command_fence orelse return error.InvalidLockScope;
     if (abort and tables.len != 0) return error.InvalidTxnRequest;
     if (server.txn_sessions.durable == null) return error.SqlPreparedDurabilityUnavailable;
@@ -1914,7 +1921,11 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     // A zero-row transaction can still own transaction locks. It traverses the
     // same durable decision and release barriers, without requiring a fictitious
     // table participant or constructing a transport that will never be called.
-    var constraint_failure: ?sql_session.ConstraintFailure = null;
+    var constraint_failure: ?sql_session.ConstraintFailure = if (abort_reason) |reason| switch (reason) {
+        .unique_constraint_violation => .unique_constraint_violation,
+        .foreign_key_parent_missing => .foreign_key_parent_missing,
+        .foreign_key_referenced => .foreign_key_referenced,
+    } else null;
     deliver: {
         if (retire_read) break :deliver;
         if (generation_cohort) |*owned| {
@@ -1951,13 +1962,13 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
             };
         if (cohort.manifest.len == 0) {
             if (abort) {
-                record = Registry.advance(&source, a, record, .{ .abort = distributed.commitVersion(info.begin_timestamp) catch break :deliver }) catch break :deliver;
+                record = Registry.advance(&source, a, record, scopedAbortAction(distributed.commitVersion(info.begin_timestamp) catch break :deliver, abort_reason)) catch break :deliver;
             } else {
                 record = Registry.advance(&source, a, record, .prepare) catch break :deliver;
             }
             _ = recoverEmptyCohort(&source, a, record, now) catch break :deliver;
         } else {
-            if (abort) record = Registry.advance(&source, a, record, .{ .abort = distributed.commitVersion(info.begin_timestamp) catch break :deliver }) catch break :deliver;
+            if (abort) record = Registry.advance(&source, a, record, scopedAbortAction(distributed.commitVersion(info.begin_timestamp) catch break :deliver, abort_reason)) catch break :deliver;
             _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, participant_options) catch break :deliver;
         }
     }
@@ -2011,6 +2022,10 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .committed_repair_required => .committed_repair_required,
         .unknown => unreachable,
     }, .reconciliation_id = id, .constraint_failure = if (terminal == .aborted) constraint_failure else null };
+}
+
+fn scopedAbortAction(version: u64, reason: ?transactions.CommitConflictReason) registry.Action {
+    return if (reason) |value| .{ .abort_constraint = .{ .version = version, .reason = value } } else .{ .abort = version };
 }
 
 /// Session ownership, current schema/RLS, predicates and FK/UNIQUE preparation

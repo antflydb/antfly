@@ -1416,6 +1416,9 @@ pub const SqlAbortAcknowledgement = enum {
 pub const SqlStoredDecision = struct {
     disposition: SessionDisposition,
     abort_acknowledgement: SqlAbortAcknowledgement,
+    /// A constraint vote's typed reason. A replayed COMMIT reports the same
+    /// UNIQUE or foreign-key violation, not a retryable conflict.
+    constraint: ?CommitConflictReason = null,
 };
 
 pub const Session = struct {
@@ -2697,7 +2700,7 @@ pub const DurableSessionStore = struct {
         if (!std.meta.eql(receipt.connection_id, connection) or
             !std.mem.eql(u8, receipt.principal orelse "", principal) or receipt.external_preparation_prepared or
             (receipt.terminal_commit == null and !receipt.terminal_abort)) return .{};
-        return .{ .decision = .{ .disposition = sessionDisposition(receipt), .abort_acknowledgement = receipt.sql_abort_acknowledgement } };
+        return .{ .decision = .{ .disposition = sessionDisposition(receipt), .abort_acknowledgement = receipt.sql_abort_acknowledgement, .constraint = if (receipt.terminal_abort) receipt.terminal_abort_reason else null } };
     }
 
     fn sqlAbortReceiptAcceptsLatePin(self: *DurableSessionStore, txn: anytype, id: db_mod.types.TxnId) !bool {
@@ -3570,6 +3573,7 @@ pub const DurableSessionStore = struct {
             .sync_level = session.sync_level,
             .commit_execution_started = true,
             .terminal_abort = !committed,
+            .terminal_abort_reason = if (committed) null else session.terminal_abort_reason,
             .sql_abort_acknowledgement = if (session.sql != null and session.sql.?.failed and !session.commit_execution_started) .rollback else session.sql_abort_acknowledgement,
             .terminal_commit = if (committed) .{ .status = .committed } else null,
         };
@@ -13286,6 +13290,35 @@ test "distributed txn backfills and expires tagged terminal sessions" {
     try std.testing.expectEqual(@as(usize, 0), try registry.cleanupExpiredTaggedSqlDecisions(a, std.math.maxInt(u64)));
     try registry.migrateLegacySqlAbortReceipts(a);
     try std.testing.expectEqual(@as(usize, 1), try registry.cleanupExpiredTaggedSqlDecisions(a, std.math.maxInt(u64)));
+}
+
+test "distributed txn replayed COMMIT keeps its constraint reason after reopening the store" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "replayed-constraint-commit" });
+    defer store.deinit();
+    for (std.enums.values(CommitConflictReason)) |reason| {
+        var id: db_mod.types.TxnId = undefined;
+        {
+            var durable = DurableSessionStore.initRuntime(a, &store);
+            var registry = SessionRegistry.init(&durable);
+            defer registry.deinit(a);
+            id = (try registry.begin(a, .{ .prepared_completion_only = true, .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 0)).txn_id;
+            var session = (try durable.load(id)).?;
+            defer session.deinit(a);
+            session.terminal_abort = true;
+            session.commit_execution_started = true;
+            session.terminal_abort_reason = reason;
+            try durable.saveForTest(session, null);
+            // The compact terminal receipt keeps the reason too.
+            try std.testing.expectEqual(reason, DurableSessionStore.sqlCommitDecision(session, false).terminal_abort_reason.?);
+        }
+        var reopened = DurableSessionStore.initRuntime(a, &store);
+        const decision = (try reopened.sqlCommitDecisionStatus(a, id, null, "")).?;
+        try std.testing.expectEqual(SessionDisposition.aborted, decision.disposition);
+        try std.testing.expectEqual(reason, decision.constraint.?);
+    }
 }
 
 test "distributed txn tagged expiry advances past a corrupt completion directory" {

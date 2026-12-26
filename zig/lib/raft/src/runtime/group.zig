@@ -137,6 +137,10 @@ pub const Group = struct {
     /// recovering task as applied. Atomic: store-status workers read it
     /// without the Raft owner's lock.
     completed_applied: std.atomic.Value(core.types.Index) = .init(0),
+    /// Bytes of log entries after completed_applied, kept incrementally for
+    /// the paused-group lag limit: proposals add their entries; an apply or
+    /// a truncation recomputes. Owned by the Raft owner thread.
+    lag_cache: struct { completed: core.types.Index = 0, last: core.types.Index = 0, last_term: core.types.Term = 0, bytes: usize = 0, valid: bool = false } = .{},
 
     pub fn validateConfig(cfg: GroupConfig) !void {
         if (cfg.group_id == 0) return error.InvalidGroupId;

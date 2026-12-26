@@ -352,13 +352,19 @@ pub const Coordinator = struct {
             tables_view.tables;
         try server.validateCommitTablesAgainstSchema(self.context, tables);
         if (try server.validateCommitReadSet(request)) |conflict| {
+            const unique = conflict.reason == .unique_constraint_violation;
             if (self.context.sql_command_fence != null) {
-                var outcome = try @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, true);
-                if (outcome.outcome == .aborted and conflict.reason == .unique_constraint_violation) outcome.constraint_failure = .unique_constraint_violation;
-                return outcome;
+                // A preflight UNIQUE violation goes into the durable abort
+                // decision, so COMMIT replay keeps 23505 instead of 40001.
+                if (unique) return @import("prepared_coordinator.zig").abortScopedForConstraint(server, self.identity.*, commit_context, guard, .unique_constraint_violation);
+                return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, true);
             }
             var outcome = try self.retire(guard, request.session_version.?, false);
-            if (outcome.outcome == .aborted and conflict.reason == .unique_constraint_violation) outcome.constraint_failure = .unique_constraint_violation;
+            if (outcome.outcome == .aborted and unique) {
+                outcome.constraint_failure = .unique_constraint_violation;
+                // Unscoped sessions keep the reason with their terminal abort.
+                _ = server.txn_sessions.recordAdoptedAbortReason(server.alloc, id, .unique_constraint_violation) catch {};
+            }
             return outcome;
         }
         if (tables.len == 0) {

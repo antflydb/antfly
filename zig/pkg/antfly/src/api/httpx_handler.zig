@@ -9405,6 +9405,7 @@ pub const AntflyApiHandler = struct {
         fn reportCommitDecision(self: *@This(), txn_id: [16]u8, decision: transactions_api.SqlStoredDecision) !bool {
             self.reportsCommitResult(txn_id);
             const disposition = decision.disposition;
+            if (disposition == .aborted) if (storedConstraintError(decision)) |err| return err;
             if (disposition == .aborted) if (decision.abort_acknowledgement.diagnostic()) |err| return err;
             self.result = try sql_runtime.Result.empty(std.heap.page_allocator, if (disposition == .aborted) "ROLLBACK" else "COMMIT");
             self.result.?.output.mutation_outcome = switch (disposition) {
@@ -9908,7 +9909,9 @@ pub const AntflyApiHandler = struct {
         if (probe.owner) |node| owners.handles[2] = node;
         const decision = probe.decision orelse return null;
         const encoded = std.fmt.bytesToHex(id, .lower);
-        if (decision.disposition == .aborted) if (decision.abort_acknowledgement.diagnostic()) |err| {
+        // Bind first: `if (a orelse b) |err|` over `?anyerror` types as an error union.
+        const aborted_error: ?anyerror = if (decision.disposition == .aborted) storedConstraintError(decision) orelse decision.abort_acknowledgement.diagnostic() else null;
+        if (aborted_error) |err| {
             var message: [256]u8 = undefined;
             return try ctx.status(sql_execution.httpStatus(err)).json(sql_wire.SQLDiagnostic{
                 .code = sql_execution.sqlState(err),
@@ -9916,7 +9919,7 @@ pub const AntflyApiHandler = struct {
                 .transaction_id = &encoded,
                 .retryable = sql_execution.diagnostic(err).retryable,
             });
-        };
+        }
         const outcome: ?sql_wire.SQLMutationOutcome = switch (decision.disposition) {
             .committed => .committed,
             .committed_pending => .committed_pending,
@@ -29990,4 +29993,15 @@ test "httpx source scope retirement control refuses missing and invalid authorit
             try std.testing.expectEqual(@as(u16, 401), response.status.code);
         }
     }
+}
+
+/// A replayed COMMIT whose abort came from a constraint vote reports that
+/// violation (23505 or 23503), exactly as the original reply did.
+fn storedConstraintError(decision: transactions_api.SqlStoredDecision) ?anyerror {
+    const reason = decision.constraint orelse return null;
+    return switch (reason) {
+        .unique_constraint_violation => error.UniqueConstraintViolation,
+        .foreign_key_parent_missing => error.ForeignKeyParentMissing,
+        .foreign_key_referenced => error.ForeignKeyReferenced,
+    };
 }

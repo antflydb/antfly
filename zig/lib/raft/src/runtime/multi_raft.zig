@@ -609,6 +609,9 @@ pub const MultiRaft = struct {
     /// group's apply wakes every one of them, not just the group that drained.
     apply_paused_groups: std.AutoHashMapUnmanaged(core.types.GroupId, void) = .empty,
     apply_paused_scratch: std.ArrayListUnmanaged(core.types.GroupId) = .empty,
+    /// Set when a queued task leaves, so paused groups are re-evaluated only
+    /// after capacity actually changed.
+    apply_capacity_freed: bool = false,
     /// One snapshot install per group waiting for apply room. A newer
     /// snapshot replaces it; the group stays paused until it is queued.
     deferred_snapshots: std.AutoHashMapUnmanaged(core.types.GroupId, core.types.Snapshot) = .empty,
@@ -1226,21 +1229,63 @@ pub const MultiRaft = struct {
             self.metrics.paused_apply_lag_drops +|= 1;
             return .applied;
         }
+        // Forwarded reads (to a leader) and their responses (to a follower)
+        // obey the same paused-group read limits as local requests; the
+        // sender times out and retries.
+        if ((msg.msg_type == .read_index or msg.msg_type == .read_index_response) and self.readBacklogFull(grp, msg.context.len)) {
+            self.metrics.paused_apply_lag_drops +|= 1;
+            return .applied;
+        }
         try grp.step(msg);
         return .applied;
     }
 
-    fn applyLagExceeded(self: *const MultiRaft, grp: *const group_mod.Group) bool {
+    fn applyLagExceeded(self: *const MultiRaft, grp: *group_mod.Group) bool {
         if (!grp.raw_node.apply_paused) return false;
         const completed = grp.completedApplied();
         if (grp.raw_node.raft.log.lastIndex() -| completed > self.cfg.max_paused_apply_lag_entries) return true;
         // Bytes as well as entries: a few large entries can retain as much as
-        // many small ones. The scan stops at the ceiling.
-        const lagging = grp.raw_node.raft.log.entriesFromMax(completed + 1, self.cfg.max_paused_apply_lag_bytes +| 1);
-        return core.types.entriesApproxEncodedSize(lagging) > self.cfg.max_paused_apply_lag_bytes;
+        // many small ones.
+        return applyLagBytes(grp) > self.cfg.max_paused_apply_lag_bytes;
     }
 
-    fn admitProposal(self: *const MultiRaft, grp: *const group_mod.Group) !void {
+    /// Bytes of every log entry after the completed-apply watermark. New
+    /// entries are added incrementally; an apply or a truncation recomputes,
+    /// bounded by the lag limits that stop the log from growing further.
+    fn applyLagBytes(grp: *group_mod.Group) usize {
+        const completed = grp.completedApplied();
+        const last = grp.raw_node.raft.log.lastIndex();
+        const cache = &grp.lag_cache;
+        const log = &grp.raw_node.raft.log;
+        // A higher-term leader can replace an uncommitted suffix at the same
+        // indexes; the counted last entry then has a different term.
+        const replaced = cache.valid and cache.last > completed and (log.term(cache.last) orelse 0) != cache.last_term;
+        if (!cache.valid or cache.completed != completed or last < cache.last or replaced) {
+            cache.* = .{ .completed = completed, .last = last, .last_term = log.term(last) orelse 0, .valid = true };
+            if (last > completed) cache.bytes = core.types.entriesApproxEncodedSize(log.entriesFromMax(completed + 1, std.math.maxInt(usize)));
+        } else if (last > cache.last) {
+            cache.bytes +|= core.types.entriesApproxEncodedSize(log.entriesFromMax(cache.last + 1, std.math.maxInt(usize)));
+            cache.last = last;
+            cache.last_term = log.term(last) orelse 0;
+        }
+        return cache.bytes;
+    }
+
+    /// Whether a paused group already holds its limit of read requests.
+    /// Requests still awaiting quorum count too: one acknowledgement can
+    /// release all of them into read states at once.
+    fn readBacklogFull(self: *const MultiRaft, grp: *const group_mod.Group, new_context_len: usize) bool {
+        if (!grp.raw_node.apply_paused) return false;
+        const retained = grp.raw_node.raft.read_states.items;
+        const awaiting = grp.raw_node.raft.pending_reads.items;
+        if (retained.len +| awaiting.len >= self.cfg.max_paused_read_states) return true;
+        var bytes: usize = 0;
+        for (retained) |read| bytes +|= 16 + read.request_ctx.len;
+        for (awaiting) |read| bytes +|= 16 + read.context.len;
+        return bytes +| 16 +| new_context_len > self.cfg.max_paused_read_state_bytes;
+    }
+
+    fn admitProposal(self: *const MultiRaft, grp: *group_mod.Group) !void {
         if (self.applyLagExceeded(grp)) return error.ProposalDropped;
     }
 
@@ -1373,13 +1418,7 @@ pub const MultiRaft = struct {
     pub fn readIndex(self: *MultiRaft, group_id: core.types.GroupId, request_ctx: []const u8) !void {
         try self.resumeOnActivity(group_id);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
-        if (grp.raw_node.apply_paused) {
-            const retained = grp.raw_node.raft.read_states.items;
-            if (retained.len >= self.cfg.max_paused_read_states) return error.ReadUnavailable;
-            var bytes: usize = 0;
-            for (retained) |read| bytes +|= 16 + read.request_ctx.len;
-            if (bytes +| 16 +| request_ctx.len > self.cfg.max_paused_read_state_bytes) return error.ReadUnavailable;
-        }
+        if (self.readBacklogFull(grp, request_ctx.len)) return error.ReadUnavailable;
         try grp.readIndex(request_ctx);
     }
 
@@ -1705,7 +1744,9 @@ pub const MultiRaft = struct {
             if (pending.kind != .ready and !grp.raw_node.apply_paused and grp.raw_node.raft.read_states.items.len != 0 and
                 self.hasApplyCapacity(1, 0) and self.groupHasApplyCapacity(group_id))
             {
-                grp.raw_node.max_ready_apply_bytes = self.cfg.max_single_apply_ready_bytes;
+                // No quarantine on this path: size the prefix to the host's
+                // remaining apply budget and the hard per-Ready ceiling.
+                grp.raw_node.max_ready_apply_bytes = @min(self.cfg.max_single_apply_ready_bytes, self.cfg.max_pending_apply_bytes -| self.pending_apply_bytes);
                 const reads = try grp.raw_node.takeDurableReadStates(self.alloc, pending.operation.durable_index);
                 defer {
                     for (reads) |*read| read.deinit(self.alloc);
@@ -1737,6 +1778,11 @@ pub const MultiRaft = struct {
         // Decide before hasReady: a stale pause would hide committed work.
         self.promoteDeferredSnapshot(group_id);
         const group_apply_full = self.refreshApplyPause(group_id, grp);
+        // Count one denial per visit that leaves application waiting.
+        if (grp.raw_node.apply_paused and (grp.raw_node.hasPendingApplication() or self.deferred_snapshots.contains(group_id))) {
+            if (group_apply_full) self.metrics.blocked_group_apply_denials += 1 else self.metrics.apply_queue_denials += 1;
+            if (diagnostics) |diag| diag.denied_by_apply_capacity = true;
+        }
         if (!grp.hasReady()) {
             self.scheduler.completeReady(group_id, false);
             return false;
@@ -1747,10 +1793,12 @@ pub const MultiRaft = struct {
         // not count against this Ready's admission ceilings.
         grp.raw_node.coalesceRetainedResponses();
         grp.raw_node.max_ready_apply_bytes = self.cfg.max_single_apply_ready_bytes;
+        // Carry only as many Raft messages as the outbound queue has room for;
+        // the rest drain in later Readies. With no room at all, the ordinary
+        // transport denial below applies.
+        const outbound_room = self.cfg.max_pending_outbound_messages -| self.pending_outbox.len() -| outbox.len();
+        grp.raw_node.max_ready_messages = if (outbound_room == 0) std.math.maxInt(usize) else outbound_room;
         var ready = grp.raw_node.prepareReady();
-        if (grp.raw_node.apply_paused and grp.raw_node.raft.hasReady()) {
-            if (group_apply_full) self.metrics.blocked_group_apply_denials += 1 else self.metrics.apply_queue_denials += 1;
-        }
         if (diagnostics) |diag| diag.ready_build_elapsed_ns = clock.elapsedSinceNs(ready_build_start_ns);
         if (ready.isEmpty()) {
             self.scheduler.completeReady(group_id, false);
@@ -2768,6 +2816,7 @@ pub const MultiRaft = struct {
         load.bytes -|= task.approx_bytes;
         if (task.snapshot != null) load.snapshots -|= 1;
         if (load.tasks == 0) _ = self.apply_group_loads.remove(task.group_id);
+        self.apply_capacity_freed = true;
         // Paused groups are re-evaluated after the flush (resumePausedGroups),
         // never here: this can run inside a drain that is compacting the queue.
     }
@@ -2785,7 +2834,8 @@ pub const MultiRaft = struct {
         // actually carry, so asynchronous persistence never completes into a
         // queue without room for it, while a small group is never paused
         // merely because another could carry a large slice.
-        const prospective = grp.raw_node.nextCommittedBytes();
+        grp.raw_node.max_ready_apply_bytes = self.cfg.max_single_apply_ready_bytes;
+        const prospective = grp.raw_node.nextApplyBytes();
         const host_full = !(self.hasApplyCapacity(1, prospective) or self.hostAdmitsOneReady());
         // A snapshot about to come out of Raft needs a slot too: one queued
         // snapshot per group, and room in the host queue. Pausing keeps the
@@ -2821,7 +2871,6 @@ pub const MultiRaft = struct {
         entry.value_ptr.* = owned;
         grp.raw_node.apply_paused = true;
         self.apply_paused_groups.put(self.alloc, group_id, {}) catch {};
-        self.metrics.blocked_group_apply_denials += 1;
         return null;
     }
 
@@ -2844,6 +2893,10 @@ pub const MultiRaft = struct {
     /// by host-wide capacity would wait for its own next event.
     fn resumePausedGroups(self: *MultiRaft) void {
         if (self.apply_paused_groups.count() == 0) return;
+        // Only freed capacity can lift a pause; skip rounds where nothing
+        // completed (for example during retry backoff).
+        if (!self.apply_capacity_freed) return;
+        self.apply_capacity_freed = false;
         self.apply_paused_scratch.clearRetainingCapacity();
         self.apply_paused_scratch.ensureTotalCapacity(self.alloc, self.apply_paused_groups.count()) catch return;
         var keys = self.apply_paused_groups.keyIterator();

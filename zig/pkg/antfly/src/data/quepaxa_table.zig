@@ -926,7 +926,7 @@ pub const TableHost = struct {
         batch catch |err| return switch (err) {
             // Read repair and profile activation precede the caller's row.
             // The mount wraps uncertainty from the row proposal separately.
-            error.TableNotMounted, error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.StorageReadTemporarilyUnavailable,
+            error.TableNotMounted, error.PreDispatchDecisionAdmissionUnavailable, error.PreDecisionDeadlineExceeded, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.StorageReadTemporarilyUnavailable,
             error.ConfigurationSealed, error.PreDispatchCatalogGenerationChanged => error.TopologyChanged,
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion => error.InvalidBatchRequest,
             else => err,
@@ -3793,7 +3793,7 @@ const WriteQueue = struct {
     /// the owner has released all borrowed request memory and set its result.
     fn acquire(self: *WriteQueue, waiter: *Waiter) !bool {
         const budget = waiter.work.quorum;
-        _ = try budget.nextWait();
+        _ = budget.nextWait() catch |err| return preDispatchQueueError(err);
         const io = budget.io;
         try self.mutex.lock(io);
         if (!self.held) {
@@ -3808,9 +3808,10 @@ const WriteQueue = struct {
         self.mutex.lockUncancelable(io);
         switch (waiter.state) {
             .pending => {
+                // Removed while still queued: no proposal carries this row.
                 self.pending.remove(&waiter.node);
                 self.mutex.unlock(io);
-                try woke;
+                woke catch |err| return preDispatchQueueError(err);
                 unreachable;
             },
             .owner => {
@@ -3845,6 +3846,16 @@ const WriteQueue = struct {
             self.pending.remove(node);
             next.state = .selected;
         }
+    }
+
+    /// A deadline reached while queued, before any dispatch, is the caller's
+    /// definite pre-decision timeout rather than general unavailability or an
+    /// unknown outcome.
+    fn preDispatchQueueError(err: anyerror) anyerror {
+        return switch (err) {
+            error.CatalogRoutingSnapshotTimeout => error.PreDecisionDeadlineExceeded,
+            else => err,
+        };
     }
 
     fn complete(self: *WriteQueue, io: std.Io, waiter: *Waiter, failure: ?anyerror) void {
@@ -4022,6 +4033,37 @@ const RowBatch = struct {
         return false;
     }
 };
+
+test "QuePaxa write queue deadline before dispatch is a definite pre-decision timeout" {
+    const io = std.testing.io;
+    const rows: QueuedRows = .{
+        .required_protocol = row_protocol,
+        .req = .{ .writes = &.{.{ .key = "k", .value = "{}" }}, .sync_level = .write },
+        .fence = .{ .metadata_group_id = 1, .catalog_revision = 2, .table_id = 3, .topology_epoch = 4, .route = .{
+            .group_id = 5,
+            .range_id = 6,
+            .identity_namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 6 },
+        } },
+        .deadline = 100,
+        .quorum = .{ .io = io, .clock = catalog.RoutingBudget.initIo(100, io), .cancellation = .none },
+    };
+    var queue: WriteQueue = .{};
+    // Expired before joining the queue.
+    var early: WriteQueue.Waiter = .{ .work = rows };
+    try std.testing.expectError(error.PreDecisionDeadlineExceeded, queue.acquire(&early));
+    try std.testing.expect(!queue.held);
+
+    // Expires while parked behind another owner, so no proposal carries it.
+    queue.held = true;
+    const clock = catalog.RoutingBudget.initIo(null, io);
+    var parked: WriteQueue.Waiter = .{ .work = rows };
+    parked.work.quorum.clock = catalog.RoutingBudget.initIo(clock.nowNs() + 20 * std.time.ns_per_ms, io);
+    try std.testing.expectError(error.PreDecisionDeadlineExceeded, queue.acquire(&parked));
+    try std.testing.expect(queue.pending.first == null);
+    try std.testing.expect(parked.state == .pending);
+    queue.release(io);
+    try std.testing.expect(!queue.held);
+}
 
 test "QuePaxa coalesces ordered counter transforms without crossing a same-key barrier" {
     const io = std.testing.io;

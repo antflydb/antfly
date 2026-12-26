@@ -151,6 +151,31 @@ pub fn main(init: std.process.Init.Minimal) void {
         std.process.exit(1);
     }
 
+    // Each suite alternative must still select a test of its own, in real
+    // runs as well as validation: one live alternative must not hide another
+    // whose tests were renamed or deleted. Explicit cross-shard ownership (an
+    // allowed empty filter or owner) opts out, since that alternative may
+    // live in another shard.
+    // A caller narrowing the suite with its own test or skip filters may
+    // exclude whole alternatives on purpose, so only the suite itself is
+    // checked here; the caller's filters keep their own match check above.
+    if (!allow_empty_test_filter and !allow_empty_owner and test_filters.len == 0 and skip_test_filters.len == 0) {
+        var stale = false;
+        for (suite_filters) |filter| {
+            var selected = false;
+            for (test_fns) |test_fn| {
+                if (matchesSingleFilter(test_fn.name, filter)) {
+                    selected = true;
+                    break;
+                }
+            }
+            if (!selected) {
+                std.debug.print("suite filter matched no runnable tests: {s}\n", .{filter});
+                stale = true;
+            }
+        }
+        if (stale) std.process.exit(1);
+    }
     if (validate_selection) return;
     if (list_tests) {
         for (test_fns) |test_fn| {

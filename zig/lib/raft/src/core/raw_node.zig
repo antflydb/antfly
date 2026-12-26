@@ -73,6 +73,12 @@ pub const RawNode = struct {
     /// paused never arrives as one oversized Ready. At least one is always
     /// delivered.
     max_ready_apply_bytes: usize = std.math.maxInt(usize),
+    /// Raft messages one Ready may carry. The rest stay queued, in order, for
+    /// the next Ready, so a backlog larger than the host's outbound message
+    /// ceiling (for example distinct ReadIndex heartbeats, which cannot
+    /// coalesce) drains in bounded prefixes instead of never fitting.
+    max_ready_messages: usize = std.math.maxInt(usize),
+    apply_bytes_cache: ?struct { key: ApplyBytesKey, bytes: usize } = null,
     /// Reused by coalesceRetainedResponses.
     coalesce_scratch: std.AutoHashMapUnmanaged(CoalesceKey, CoalesceChoice) = .empty,
     prev_soft_state: types.SoftState,
@@ -226,6 +232,8 @@ pub const RawNode = struct {
     pub fn prepareReady(self: *RawNode) ready_mod.Ready {
         if (!self.async_storage_writes) {
             var rd = self.raft.ready();
+            // advance() releases exactly the messages this Ready carried.
+            rd.messages = rd.messages[0..@min(rd.messages.len, self.max_ready_messages)];
             if (self.apply_paused) {
                 rd.committed_entries = &.{};
                 rd.read_states = &.{};
@@ -241,7 +249,7 @@ pub const RawNode = struct {
             .entries = self.raft.log.unstableEntries(),
             .committed_entries = if (self.apply_paused) &.{} else self.raft.log.nextCommittedEntriesMaxAllow(self.raft.cfg.max_committed_size_per_ready, false),
             .read_states = &.{},
-            .messages = self.raft.messages.items,
+            .messages = self.raft.messages.items[0..@min(self.raft.messages.items.len, self.max_ready_messages)],
         };
         if (!self.apply_paused and self.raft.read_states.items.len > 0) {
             const deliver = self.raft.read_states.items[0..self.readStatePrefix(self.raft.read_states.items, rd.committed_entries, if (rd.snapshot) |snap| snap.data.len else 0)];
@@ -289,14 +297,45 @@ pub const RawNode = struct {
         };
     }
 
-    /// Bytes of committed entries the next Ready would hand to application.
-    pub fn nextCommittedBytes(self: *const RawNode) usize {
+    /// Bytes the next unpaused Ready would hand to application: its committed
+    /// prefix, the read states that fit beside it, and any pending snapshot.
+    /// Admission charges this combined size against the host budget.
+    pub fn nextApplyBytes(self: *RawNode) usize {
+        // Unchanged log positions, reads and snapshot give the same answer;
+        // paused groups are re-evaluated often, so do not rescan their logs.
+        const key: ApplyBytesKey = .{
+            .applied = self.raft.log.applied,
+            .committed = self.raft.log.committed,
+            .reads = self.raft.read_states.items.len,
+            .snapshot = if (self.raft.pending_snapshot) |snap| snap.metadata.index else 0,
+            .in_progress = self.raft.snapshot_in_progress,
+            .budget = self.max_ready_apply_bytes,
+        };
+        if (self.apply_bytes_cache) |cached| if (std.meta.eql(cached.key, key)) return cached.bytes;
+        const bytes = self.computeNextApplyBytes();
+        self.apply_bytes_cache = .{ .key = key, .bytes = bytes };
+        return bytes;
+    }
+
+    const ApplyBytesKey = struct { applied: types.Index, committed: types.Index, reads: usize, snapshot: types.Index, in_progress: bool, budget: usize };
+
+    fn computeNextApplyBytes(self: *const RawNode) usize {
         const limit = self.raft.cfg.max_committed_size_per_ready;
         const entries = if (self.async_storage_writes)
             self.raft.log.nextCommittedEntriesMaxAllow(limit, false)
         else
             self.raft.log.nextCommittedEntriesMax(limit);
-        return types.entriesApproxEncodedSize(entries);
+        const snapshot_bytes: usize = if (self.raft.pending_snapshot) |snap| (if (self.raft.snapshot_in_progress) 0 else snap.data.len) else 0;
+        const reads = self.raft.read_states.items[0..self.readStatePrefix(self.raft.read_states.items, entries, snapshot_bytes)];
+        var read_bytes: usize = 0;
+        for (reads) |read| read_bytes +|= 16 + read.request_ctx.len;
+        return types.entriesApproxEncodedSize(entries) +| snapshot_bytes +| read_bytes;
+    }
+
+    /// Committed work, read states or a snapshot is waiting for application.
+    pub fn hasPendingApplication(self: *const RawNode) bool {
+        return self.raft.log.hasNextCommittedEntriesAllow(!self.async_storage_writes) or self.raft.read_states.items.len != 0 or
+            (self.raft.pending_snapshot != null and !self.raft.snapshot_in_progress);
     }
 
     /// The longest prefix of `read_states` that fits the per-Ready apply
@@ -330,14 +369,16 @@ pub const RawNode = struct {
     /// - rejections: one per probed index, the latest.
     /// - leader appends with the same term and previous entry: the one with
     ///   the most entries (latest on a tie).
-    /// Heartbeat responses are left alone: each can carry a distinct
-    /// ReadIndex context. Kept messages leave with the same Ready, so no
-    /// durability promise changes.
+    /// - heartbeats and heartbeat responses identical in peer, term and
+    ///   ReadIndex context: the latest. A burst of plain heartbeats then
+    ///   fits the outbound message ceiling; distinct contexts are all kept.
+    /// Kept messages leave with the same Ready, so no durability promise
+    /// changes.
     pub fn coalesceRetainedResponses(self: *RawNode) void {
         const msgs = self.raft.messages.items;
         var coalescible: usize = 0;
         for (msgs) |msg| switch (msg.msg_type) {
-            .append_entries_response, .append_entries => coalescible += 1,
+            .append_entries_response, .append_entries, .heartbeat, .heartbeat_response => coalescible += 1,
             else => {},
         };
         if (coalescible < 2) return;
@@ -352,7 +393,12 @@ pub const RawNode = struct {
         var retained: usize = 0;
         for (msgs, 0..) |msg, index| {
             if (coalesceKey(msg, index)) |found| {
-                if (scratch.get(found[0]).?.index != index) {
+                const kept = scratch.get(found[0]).?.index;
+                // A hash collision between different heartbeat contexts must
+                // not drop a ReadIndex acknowledgement.
+                // Heartbeats keep the last occurrence, so `kept` is still
+                // unmoved when it is compared here.
+                if (kept != index and (found[0].kind < 3 or std.mem.eql(u8, msgs[kept].context, msg.context))) {
                     var dropped = msg;
                     dropped.deinit(self.raft.alloc);
                     continue;
@@ -366,6 +412,10 @@ pub const RawNode = struct {
 
     fn coalesceKey(msg: message.Message, index: usize) ?struct { CoalesceKey, u64 } {
         return switch (msg.msg_type) {
+            // Identical heartbeats and responses (same peer, term and
+            // ReadIndex context) carry nothing new; keep the latest. Distinct
+            // contexts never share a key (see the context check below).
+            .heartbeat, .heartbeat_response => .{ .{ .kind = if (msg.msg_type == .heartbeat) 3 else 4, .to = msg.to, .term = msg.term, .a = std.hash.Wyhash.hash(0, msg.context), .b = msg.context.len }, index },
             .append_entries_response => if (msg.reject)
                 .{ .{ .kind = 1, .to = msg.to, .term = msg.term, .a = msg.log_index, .b = 0 }, index }
             else
@@ -425,15 +475,17 @@ pub const RawNode = struct {
             for (out.items) |*read| read.deinit(alloc);
             out.deinit(alloc);
         }
-        // Same per-Ready apply budget as ordinary delivery; the rest stays
-        // queued for the next round. At least one state is delivered.
+        // Bounded by max_ready_apply_bytes, which the caller sizes to the
+        // remaining host capacity; the rest stays queued.
         var used: usize = 0;
         var taken = std.ArrayListUnmanaged(usize).empty;
         defer taken.deinit(alloc);
         for (self.raft.read_states.items, 0..) |read, position| {
             if (read.index > durable_index) continue;
             const size = 16 + read.request_ctx.len;
-            if (out.items.len != 0 and used +| size > self.max_ready_apply_bytes) break;
+            // Unlike an ordinary Ready, this path has no quarantine: never
+            // hand over more than the budget, not even one oversized state.
+            if (used +| size > self.max_ready_apply_bytes) break;
             used +|= size;
             try taken.append(alloc, position);
             const owned = try read.clone(alloc);
