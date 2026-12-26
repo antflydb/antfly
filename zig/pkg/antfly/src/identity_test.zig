@@ -141,7 +141,7 @@ test "directories reject duplicate credentials, IDs and ambiguous verifiers" {
     two.directory = first;
     try std.testing.expectError(error.InvalidConfig, model.Config.parse(a, try model.encode(a, [_]Spec{ one, two })));
     const fetch = struct {
-        fn get(_: std.mem.Allocator, _: std.Io, _: S, _: ?S) anyerror!S {
+        fn get(_: std.mem.Allocator, _: std.Io, _: S, _: ?S, _: oauth.JwksTls) anyerror!S {
             return error.Unexpected;
         }
     }.get;

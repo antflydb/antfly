@@ -185,6 +185,7 @@ pub fn Peer(comptime Log: type) type {
             batch_read_probes: bool = false,
             /// Maximum application command version this binary can decode.
             decoder_version: u16 = 0,
+            maintenance_decoder_version: ?u16 = null,
             /// Reversible read features, independent of durable command versions.
             read_capabilities: u64 = 0,
         };
@@ -1293,6 +1294,15 @@ pub fn Peer(comptime Log: type) type {
             return self.commandResultByDigest(index, Log.digest(request_id, bytes), sink);
         }
 
+        /// A timed-out caller may still have a completed application receipt.
+        /// Do not queue behind an active apply or attempt to advance the log.
+        pub fn trySlotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes);
+            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            defer self.mutex.unlock(self.io);
+            return self.commandResultLocked(index, value, sink);
+        }
+
         pub fn slotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
             const request = Log.slotBoundRequest(index, nonce);
             return self.commandResultByDigest(index, Log.slotBoundDigest(request, bytes), sink);
@@ -1301,6 +1311,10 @@ pub fn Peer(comptime Log: type) type {
         pub fn commandResultByDigest(self: *Self, index: u64, value: u256, sink: anytype) !replicated.CommandResult {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
+            return self.commandResultLocked(index, value, sink);
+        }
+
+        fn commandResultLocked(self: *Self, index: u64, value: u256, sink: anytype) !replicated.CommandResult {
             return sink.commandResult(self.log.config.group, index, value, try self.log.prefixHash(index));
         }
 
@@ -1534,6 +1548,13 @@ pub fn Peer(comptime Log: type) type {
             return got.message.read_bound;
         }
 
+        /// An application capability is independent of the numeric decoder
+        /// floor. A newer snapshot codec does not imply a new command handler.
+        pub fn requireAllCapabilities(self: *Self, required: u64) !void {
+            if (required == 0) return error.ReadCapabilityUnavailable;
+            _ = try self.readQuorumWithLocal(null, required, true);
+        }
+
         /// Query one member using the normal authenticated read probe. Its
         /// response is a liveness hint, never a quorum proof.
         pub fn probeVoter(self: *Self, node: u64) !u64 {
@@ -1639,7 +1660,7 @@ pub fn Peer(comptime Log: type) type {
                 others[count] = node;
                 count += 1;
             }
-            try self.requireProbeQuorum(self.config.decoder_version, &others, .maintenance);
+            try self.requireProbeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance);
         }
 
         fn readQuorum(self: *Self) !u64 {

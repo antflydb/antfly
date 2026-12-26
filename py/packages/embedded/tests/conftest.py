@@ -24,12 +24,25 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+WHEEL_SITE = os.environ.get("ANTFLY_TEST_WHEEL_SITE")
+sys.path.insert(0, WHEEL_SITE or str(Path(__file__).parent.parent / "src"))
 
 import antfly_embedded  # noqa: E402
 from antfly_embedded._library import LibraryNotFoundError  # noqa: E402
 
-REQUIRE_LIBRARY = os.environ.get("ANTFLY_LITE_REQUIRE_LIBRARY") == "1"
+REQUIRE_LIBRARY = bool(WHEEL_SITE) or os.environ.get("ANTFLY_LITE_REQUIRE_LIBRARY") == "1"
+
+if WHEEL_SITE:
+    from antfly_embedded import _ffi, _library
+
+    package = Path(WHEEL_SITE).resolve() / "antfly_embedded"
+    if Path(antfly_embedded.__file__).resolve() != package / "__init__.py":
+        raise pytest.UsageError("expected antfly_embedded from the installed wheel")
+    expected = package / "_lib" / _library.library_file_names()[0]
+    if not expected.is_file() or _library.find_library() != expected:
+        raise pytest.UsageError("expected the wheel's bundled libantfly")
+    if Path(_ffi.get_lib()._name).resolve() != expected:
+        raise pytest.UsageError("loaded libantfly outside the installed wheel")
 
 
 class BackgroundProgressDeadline:

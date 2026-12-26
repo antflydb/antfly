@@ -25,7 +25,40 @@ const value_identity = @import("source_value_identity.zig");
 // A commit that advances the revision without a qualified content proof
 // (artifact/TTL-only writes, or an older-writer compatibility fence) simply
 // writes the revision-only encoding; `loadContent` then reports no proof.
-const prefix = "\x00\x00__metadata__:document_revision_v2:";
+pub const prefix = "\x00\x00__metadata__:document_revision_v2:";
+pub const released_prefix = "\x00\x00__metadata__:document_mutation_revision_v1:";
+
+/// A v0.3 database archive contains the revision counter but no content
+/// proof. Preserve its SHA-256 document identity and tombstone counter.
+/// Mixed versions could alias after conversion. Reject them per image,
+/// including a version change across bounded staging batches.
+pub const ArchiveRevisions = struct {
+    seen: enum { none, released, current } = .none,
+
+    pub fn check(self: *ArchiveRevisions, key: []const u8, value: []const u8) !void {
+        if (std.mem.startsWith(u8, key, prefix)) {
+            if (self.seen == .released or key.len != @sizeOf(Key))
+                return error.InvalidBackupRequest;
+            _ = decodeCombined(value) catch return error.InvalidBackupRequest;
+            self.seen = .current;
+        } else if (std.mem.startsWith(u8, key, released_prefix)) {
+            if (self.seen == .current or key.len != released_prefix.len + 32 or value.len != 8)
+                return error.InvalidBackupRequest;
+            self.seen = .released;
+        }
+    }
+
+    pub fn upgrade(self: *ArchiveRevisions, alloc: std.mem.Allocator, entry: anytype) !void {
+        try self.check(entry.key, entry.value);
+        if (!std.mem.startsWith(u8, entry.key, released_prefix)) return;
+        const key = keyFromHash(entry.key[released_prefix.len..][0..32].*);
+        var buf: [encoded_len_with_content]u8 = undefined;
+        const revision = std.mem.readInt(u64, entry.value[0..8], .little);
+        entry.key = try alloc.dupe(u8, &key);
+        entry.value = try alloc.dupe(u8, encodeCombined(&buf, .{ .revision = revision, .content = null }));
+    }
+};
+
 pub const Key = [prefix.len + 32]u8;
 pub const Content = struct { revision: u64, bytes: u64, kind: u8, digest: [32]u8 };
 

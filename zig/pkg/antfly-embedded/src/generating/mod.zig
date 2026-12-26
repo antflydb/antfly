@@ -62,6 +62,7 @@ pub const GeneratorConfig = lib.GeneratorConfig;
 pub const RetryConfig = lib.RetryConfig;
 pub const ChainCondition = lib.ChainCondition;
 pub const ChainLink = lib.ChainLink;
+pub const ChainControl = lib.ChainControl;
 pub const GeneratorFactory = lib.GeneratorFactory;
 pub const default_max_tokens = lib.default_max_tokens;
 pub const parseConfigFromSlice = lib.parseConfigFromSlice;
@@ -231,6 +232,7 @@ pub const BackendFactory = struct {
     source_table: []const u8 = "",
     execution: execution_context.Context = .{},
     request_context: ?RequestContext = null,
+    authorization: ChainControl = .{},
     limits: *provider_limits.Registry = &provider_limits.process_registry,
     usage_observer: ?provider_limits.UsageObserver = null,
     provider_runtime: ?*managed_embedder.ProviderRuntime = null,
@@ -261,6 +263,7 @@ pub const BackendFactory = struct {
         source_table: []const u8 = "",
         execution: execution_context.Context = .{},
         request_context: ?RequestContext = null,
+        authorization: ChainControl = .{},
         limits: *provider_limits.Registry = &provider_limits.process_registry,
         usage_observer: ?provider_limits.UsageObserver = null,
         provider_runtime: ?*managed_embedder.ProviderRuntime = null,
@@ -290,6 +293,7 @@ pub const BackendFactory = struct {
             .source_table = options.source_table,
             .execution = execution,
             .request_context = options.request_context,
+            .authorization = options.authorization,
             .limits = options.limits,
             .usage_observer = options.usage_observer,
             .provider_runtime = options.provider_runtime,
@@ -317,7 +321,7 @@ pub const BackendFactory = struct {
             state.* = .{ .alloc = alloc, .provider = .{ .http = self.http, .failure = self.chatgpt_failure, .pin = self.chatgpt_pin, .registrations = manager, .owner = owner, .connection_id = cfg.connection_id.?, .tools_json = cfg.tools_json, .tool_choice_json = cfg.tool_choice_json, .reasoning_effort = if (cfg.reasoning_effort) |effort| @tagName(effort) else null, .max_response_bytes = self.max_response_bytes orelse 16 * 1024 * 1024 }, .context = self.request_context };
             return .{ .ptr = state, .vtable = &.{ .generate = ChatGPTBackend.generate, .deinit = ChatGPTBackend.deinit } };
         }
-        return try BackendState.init(alloc, self.http, cfg, self.antfly_provider, self.secret_store, self.inference_api_key, self.max_response_bytes, self.execution, self.request_context, self.limits, self.usage_observer, self.provider_runtime, self.require_completion);
+        return try BackendState.init(alloc, self.http, cfg, self.antfly_provider, self.secret_store, self.inference_api_key, self.max_response_bytes, self.execution, self.request_context, self.authorization, self.limits, self.usage_observer, self.provider_runtime, self.require_completion);
     }
 };
 
@@ -346,7 +350,7 @@ const ManagedBackend = struct {
             .max_response_bytes = factory.max_response_bytes orelse 0,
         });
         errdefer state.client.deinit();
-        state.inner = try BackendState.init(alloc, &state.client, resolved_cfg, null, factory.secret_store, null, factory.max_response_bytes, factory.execution, factory.request_context, factory.limits, factory.usage_observer, factory.provider_runtime, factory.require_completion);
+        state.inner = try BackendState.init(alloc, &state.client, resolved_cfg, null, factory.secret_store, null, factory.max_response_bytes, factory.execution, factory.request_context, factory.authorization, factory.limits, factory.usage_observer, factory.provider_runtime, factory.require_completion);
         return .{ .ptr = state, .vtable = &.{ .generate = generate, .deinit = deinit } };
     }
 
@@ -399,6 +403,7 @@ const BackendState = struct {
     max_response_bytes: ?usize = null,
     execution: execution_context.Context = .{},
     request_context: ?RequestContext = null,
+    authorization: ChainControl = .{},
     require_completion: bool = false,
     provider: union(enum) {
         openai: openai_provider.Provider,
@@ -421,6 +426,7 @@ const BackendState = struct {
         max_response_bytes: ?usize,
         execution: execution_context.Context,
         request_context: ?RequestContext,
+        authorization: ChainControl,
         limits: *provider_limits.Registry,
         usage_observer: ?provider_limits.UsageObserver,
         provider_runtime: ?*managed_embedder.ProviderRuntime,
@@ -444,6 +450,7 @@ const BackendState = struct {
         if (cfg.provider == .apple) try lib.apple_native.checkAvailable();
         state.require_completion = require_completion;
         state.limits = limits;
+        state.authorization = authorization;
         state.usage_observer = usage_observer;
         _ = try provider_limits.Policy.fromConfig(cfg.rate_limit);
         state.io = http.io;
@@ -625,6 +632,35 @@ const BackendState = struct {
         };
     }
 
+    // Borrow both callbacks for one synchronous generation, including transport retries.
+    const AuthorizedAttempt = struct {
+        authorization: ChainControl,
+        inner: httpx.AttemptObserver,
+
+        fn observer(self: *@This()) httpx.AttemptObserver {
+            var result = self.inner;
+            if (self.authorization.check_fn == null) return result;
+            result.ptr = self;
+            result.before = before;
+            result.after = after;
+            return result;
+        }
+
+        fn before(raw: *anyopaque, ctx: httpx.AttemptObserver.Context) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.authorization.check();
+            try self.inner.before(self.inner.ptr, ctx);
+            // Quota admission can block. Balance it if permission changed during the wait.
+            errdefer self.inner.after(self.inner.ptr, null);
+            try self.authorization.check();
+        }
+
+        fn after(raw: *anyopaque, response: ?*const httpx.Response) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.inner.after(self.inner.ptr, response);
+        }
+    };
+
     fn observeSubmission(self: *BackendState, observer: httpx.AttemptObserver) httpx.AttemptObserver {
         var result = observer;
         if (self.request_context) |context| if (context.submission) |callback| {
@@ -679,7 +715,8 @@ const BackendState = struct {
         const quota = temporary orelse self.quota.?;
         const media = try generationMediaReservation(self.cfg, messages);
         var reservation = provider_limits.TokenReservation{ .limiter = quota.limiter(), .input_tokens = media.tokens, .include_body_bytes = true, .body_bytes_discount = media.inline_bytes, .output_tokens = try generationOutputBudget(self.cfg, 1), .usage_observer = self.usage_observer };
-        const observer = self.observeSubmission(if (media.tokens > 0 or self.usage_observer != null) reservation.observer() else quota.limiter().observer(try generationOutputBudget(self.cfg, 1)));
+        var gate = AuthorizedAttempt{ .authorization = self.authorization, .inner = self.observeSubmission(if (media.tokens > 0 or self.usage_observer != null) reservation.observer() else quota.limiter().observer(try generationOutputBudget(self.cfg, 1))) };
+        const observer = gate.observer();
         switch (self.provider) {
             inline .openai, .remote_antfly, .vertex, .gemini, .anthropic => |*provider| provider.attempt_observer = observer,
             .bedrock => |*provider| provider.options.attempt_observer = observer,
@@ -816,6 +853,7 @@ const BackendState = struct {
                         var remaining_budget_ns: u64 = repair_failure.default_admission_retry_budget_ns;
                         while (true) {
                             try repair_failure.checkAdmissionDispatch(linked_context);
+                            try self.authorization.check();
                             if (local.generateJson(alloc, body, self.request_context)) |value| break :admit_json value else |err| {
                                 if (!isEmbeddedGenerationAdmissionRefusal(err)) return err;
                                 const delay_ns = (try repair_failure.nextAdmissionRetryDelayNs(linked_context, attempt, &remaining_budget_ns)) orelse return err;
@@ -837,6 +875,7 @@ const BackendState = struct {
                         var remaining_budget_ns: u64 = repair_failure.default_admission_retry_budget_ns;
                         while (true) {
                             try repair_failure.checkAdmissionDispatch(linked_context);
+                            try self.authorization.check();
                             if (managed_embedder.AntflyProviderBoundary.call(
                                 "generate_messages_with_context",
                                 local.boundary_dispatch,
@@ -862,6 +901,7 @@ const BackendState = struct {
                         var remaining_budget_ns: u64 = repair_failure.default_admission_retry_budget_ns;
                         while (true) {
                             try repair_failure.checkAdmissionDispatch(linked_context);
+                            try self.authorization.check();
                             if (managed_embedder.AntflyProviderBoundary.call(
                                 "generate_messages",
                                 local.boundary_dispatch,
@@ -897,6 +937,7 @@ const BackendState = struct {
                     var remaining_budget_ns: u64 = repair_failure.default_admission_retry_budget_ns;
                     while (true) {
                         try repair_failure.checkAdmissionDispatch(linked_context);
+                        try self.authorization.check();
                         const attempt_result = if (local.generate_text_with_context) |generate_text|
                             managed_embedder.AntflyProviderBoundary.call(
                                 "generate_text_with_context",
@@ -1067,11 +1108,64 @@ pub fn executeChainWithOptions(
         options: BackendFactory.Options,
         fn check(raw: *const anyopaque) !void {
             const self: *const @This() = @ptrCast(@alignCast(raw));
+            try self.options.authorization.check();
             if (self.options.request_context) |context| try context.check() else try self.options.execution.check(platform_time.monotonicNs());
         }
     };
     const control = Control{ .options = effective };
-    return try lib.executeChainWithControl(alloc, http.io, chain, factory_impl.factory(), messages, .{ .context = &control, .check_fn = Control.check });
+    var result = lib.executeChainWithControl(alloc, http.io, chain, factory_impl.factory(), messages, .{ .context = &control, .check_fn = Control.check }) catch |err| {
+        try effective.authorization.check();
+        return err;
+    };
+    errdefer result.deinit();
+    try effective.authorization.check();
+    return result;
+}
+
+test "generating backend releases quota once when admission changes while waiting" {
+    const Fixture = struct {
+        revoked: bool = false,
+        starts: usize = 0,
+        finishes: usize = 0,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.revoked) return error.Forbidden;
+        }
+
+        fn before(raw: *anyopaque, _: httpx.AttemptObserver.Context) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.starts += 1;
+            self.revoked = true;
+        }
+
+        fn after(raw: *anyopaque, response: ?*const httpx.Response) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(response == null);
+            self.finishes += 1;
+        }
+
+        fn cancelled(_: *const anyopaque) bool {
+            return false;
+        }
+    };
+    var fixture = Fixture{};
+    var gate = BackendState.AuthorizedAttempt{
+        .authorization = .{ .context = &fixture, .check_fn = Fixture.check },
+        .inner = .{ .ptr = &fixture, .before = Fixture.before, .after = Fixture.after, .output_tokens = 17 },
+    };
+    const observer = gate.observer();
+    try std.testing.expectEqual(17, observer.output_tokens);
+    for (0..2) |_| try std.testing.expectError(error.Forbidden, observer.before(observer.ptr, .{
+        .io = std.testing.io,
+        .deadline_ms = null,
+        .cancellation_ptr = &fixture,
+        .is_cancelled = Fixture.cancelled,
+        .body_bytes = 10,
+        .output_tokens = observer.output_tokens,
+    }));
+    try std.testing.expectEqual(1, fixture.starts);
+    try std.testing.expectEqual(1, fixture.finishes);
 }
 
 test "generating backend binds each managed chain link and enforces attribution" {

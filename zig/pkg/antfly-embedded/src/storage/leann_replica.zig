@@ -378,8 +378,6 @@ pub const Replica = struct {
     }
 
     fn encodeGeneration(alloc: Allocator, kept: []const []const u8, digests: []const u64, index: *const leann.Index) ![]u8 {
-        const graph = try index.serialize(alloc);
-        defer alloc.free(graph);
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
         const wr = &w.writer;
@@ -390,7 +388,7 @@ pub const Replica = struct {
             try writeBytes(wr, k);
             try wr.writeInt(u64, dg, .little);
         }
-        try writeBytes(wr, graph);
+        try writeGraph(wr, index, try index.serializedSize());
         return w.toOwnedSlice();
     }
 
@@ -867,17 +865,44 @@ pub const Replica = struct {
     pub fn encodeState(self: *const Replica, alloc: Allocator) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
-        const wr = &w.writer;
+        try self.writeState(alloc, &w.writer, try self.graphSize());
+        return w.toOwnedSlice();
+    }
+
+    fn graphSize(self: *const Replica) !u64 {
+        return if (self.index) |*index| try index.serializedSize() else 0;
+    }
+
+    fn writeGraph(wr: *std.Io.Writer, index: *const leann.Index, size: u64) !void {
+        try wr.writeInt(u32, std.math.cast(u32, size) orelse return error.FileTooBig, .little);
+        try index.writeSerialized(wr);
+    }
+
+    /// Length-prefixed state for a replicated store. Only the key ordering
+    /// needs scratch space. The graph and buffered vectors go straight to wr.
+    pub fn writeFramedState(self: *const Replica, alloc: Allocator, wr: *std.Io.Writer) !void {
+        const graph_size = try self.graphSize();
+        // Magic, generation, version, three counts and the graph flag.
+        var size: u64 = 8 + 8 + 8 + 3 * 4 + 1;
+        for (self.keys.items) |key| size += 4 + key.len;
+        if (self.index != null) size += 4 + graph_size;
+        for (self.buffer_keys.items, self.buffer_vectors.items) |key, vector|
+            size += 4 + key.len + 4 * vector.len;
+        var it = self.digest_of.keyIterator();
+        while (it.next()) |key| size += 4 + key.*.len + 8;
+        try wr.writeInt(u32, std.math.cast(u32, size) orelse return error.FileTooBig, .little);
+        try self.writeState(alloc, wr, graph_size);
+    }
+
+    fn writeState(self: *const Replica, alloc: Allocator, wr: *std.Io.Writer, graph_size: u64) !void {
         try wr.writeAll("LEANNRPL");
         try wr.writeInt(u64, self.generation, .little);
         try wr.writeInt(u64, self.version, .little);
         try wr.writeInt(u32, @intCast(self.keys.items.len), .little);
         for (self.keys.items) |k| try writeBytes(wr, k);
         if (self.index) |*index| {
-            const graph = try index.serialize(alloc);
-            defer alloc.free(graph);
             try wr.writeByte(1);
-            try writeBytes(wr, graph);
+            try writeGraph(wr, index, graph_size);
         } else try wr.writeByte(0);
         try wr.writeInt(u32, @intCast(self.buffer_keys.items.len), .little);
         for (self.buffer_keys.items, self.buffer_vectors.items) |k, v| {
@@ -900,26 +925,36 @@ pub const Replica = struct {
             try writeBytes(wr, k);
             try wr.writeInt(u64, self.digest_of.get(k).?, .little);
         }
-        return w.toOwnedSlice();
     }
 
     pub fn decodeState(alloc: Allocator, opts: Options, bytes: []const u8) !Replica {
+        var input: std.Io.Reader = .fixed(bytes);
+        var r = leann.Frame{ .input = &input, .remaining = bytes.len };
+        return readState(alloc, opts, &r);
+    }
+
+    pub fn readFramedState(alloc: Allocator, opts: Options, parent: *leann.Frame) !Replica {
+        const len = try parent.takeInt(u32, .little);
+        try parent.reserve(len);
+        var r = leann.Frame{ .input = parent.input, .remaining = len };
+        return readState(alloc, opts, &r);
+    }
+
+    fn readState(alloc: Allocator, opts: Options, r: *leann.Frame) !Replica {
         var self = try Replica.init(alloc, opts);
         errdefer self.deinit();
-        var r: std.Io.Reader = .fixed(bytes);
-        const head = r.take(8) catch return error.InvalidState;
-        if (!std.mem.eql(u8, head, "LEANNRPL")) return error.InvalidState;
+        r.expectMagic("LEANNRPL") catch return error.InvalidState;
         self.generation = r.takeInt(u64, .little) catch return error.InvalidState;
         self.version = r.takeInt(u64, .little) catch return error.InvalidState;
         const n = r.takeInt(u32, .little) catch return error.InvalidState;
         for (0..n) |_| {
-            const k = try alloc.dupe(u8, try readBytes(&r));
+            const k = try r.readSized(alloc);
             errdefer alloc.free(k);
             try self.keys.append(alloc, k);
         }
         const has_graph = r.takeByte() catch return error.InvalidState;
         if (has_graph == 1) {
-            self.index = try leann.Index.deserialize(alloc, try readBytes(&r));
+            self.index = try leann.Index.readSerialized(alloc, r, try r.takeInt(u32, .little));
             if (self.index.?.node_count != n) return error.InvalidState;
             for (self.keys.items, 0..) |k, i| {
                 if (!self.index.?.isDeleted(@intCast(i))) try self.node_of.put(alloc, k, @intCast(i));
@@ -927,21 +962,22 @@ pub const Replica = struct {
         } else if (has_graph != 0 or n != 0) return error.InvalidState;
         const nb = r.takeInt(u32, .little) catch return error.InvalidState;
         for (0..nb) |_| {
-            const k = try alloc.dupe(u8, try readBytes(&r));
+            const k = try r.readSized(alloc);
             errdefer alloc.free(k);
             const v = try alloc.alloc(f32, opts.config.dims);
             errdefer alloc.free(v);
             for (v) |*f| f.* = @bitCast(r.takeInt(u32, .little) catch return error.InvalidState);
             try self.buffer_keys.append(alloc, k);
+            errdefer _ = self.buffer_keys.pop();
             try self.buffer_vectors.append(alloc, v);
         }
         const nd = r.takeInt(u32, .little) catch return error.InvalidState;
         for (0..nd) |_| {
-            const k = try alloc.dupe(u8, try readBytes(&r));
+            const k = try r.readSized(alloc);
             errdefer alloc.free(k);
             try self.digest_of.put(alloc, k, r.takeInt(u64, .little) catch return error.InvalidState);
         }
-        if (r.bufferedLen() != 0) return error.InvalidState;
+        if (r.remaining != 0) return error.InvalidState;
         return self;
     }
 

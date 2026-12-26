@@ -113,6 +113,9 @@ pub fn validate(alloc: std.mem.Allocator, public_tables: []const tables.TableRec
         var parsed = try std.json.parseFromSlice(staging.Job, alloc, bytes, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         try parsed.value.validateRetained(alloc);
+        // All owners in this job share the binding map for the lifetime of
+        // the projection arena, past the end of the temporary job decoder.
+        const audience_bindings = try alloc.dupe(@import("antfly_local_sources").storage_db_restore_staging_contract.AudienceBinding, parsed.value.plan.audience_bindings);
         switch (parsed.value.state) {
             .importing, .validating, .cutover, .activating, .canceling => {},
             .published, .canceled, .preparing_sources => return error.InvalidRestoreStaging,
@@ -172,6 +175,7 @@ pub fn validate(alloc: std.mem.Allocator, public_tables: []const tables.TableRec
                 bootstrap.read_schema_json = actual.read_schema_json;
                 bootstrap.indexes_json = actual.indexes_json;
                 bootstrap.byte_range = .{ .start = actual_range.start_key, .end = actual_range.end_key orelse "" };
+                if (bootstrap.scope.audience_bindings.len != 0) bootstrap.scope.audience_bindings = audience_bindings;
                 try owners.append(alloc, .{
                     .plan_id = parsed.value.plan.id,
                     .plan_digest = parsed.value.plan_digest,

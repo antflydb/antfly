@@ -406,6 +406,9 @@ export type PermissionType = components["schemas"]["PermissionType"];
 // Backup/Restore types
 export type BackupRequest = components["schemas"]["BackupRequest"];
 export type RestoreRequest = components["schemas"]["RestoreRequest"];
+export type ClusterBackupRequest = components["schemas"]["ClusterBackupRequest"];
+export type ClusterBackupResponse = components["schemas"]["ClusterBackupResponse"];
+export type TableBackupStatus = components["schemas"]["TableBackupStatus"];
 export type ClusterRestoreRequest = components["schemas"]["ClusterRestoreRequest"];
 export type RestoreJob = components["schemas"]["RestoreJob"];
 

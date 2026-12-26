@@ -22,6 +22,19 @@ relationships that Progenitor can't express. The generated code lands in
 antfly-sdk = "0.3.0"
 ```
 
+## Encrypted document restores
+
+Use `restore_table` or `restore_namespace_table` with a `RestoreRequest`
+containing the destination primary key policy ID and a stable idempotency key
+argument. Both methods reject the all-zero policy and check that the admitted
+job reports the requested backup and policy. Reconcile an uncertain response
+with the original request and key. Keep key material on the server.
+
+The [replay example](examples/restore_replay.rs) exercises this contract in
+the local signed restore drill. It uses a dedicated native HTTP client with
+redirects and retries disabled. Applications supplying their own reqwest
+client should use the same settings.
+
 ## Usage
 
 Search currently needs raw HTTP: the generated `QueryRequest` has `Default`,

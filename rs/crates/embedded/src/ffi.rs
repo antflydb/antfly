@@ -90,6 +90,28 @@ pub(crate) unsafe fn take_buffer(mut buffer: antfly_buffer) -> Vec<u8> {
     out
 }
 
+/// Borrow plaintext output until the consumer finishes, including on error.
+///
+/// # Safety
+/// Requires the same successful transfer of ownership as [`take_buffer`].
+pub(crate) unsafe fn with_sensitive_buffer<T>(
+    buffer: antfly_buffer,
+    consume: impl FnOnce(&[u8]) -> T,
+) -> T {
+    struct Wipe(antfly_buffer);
+    impl Drop for Wipe {
+        fn drop(&mut self) {
+            unsafe { antfly_embedded_sys::antfly_buffer_free_zero(&mut self.0) };
+        }
+    }
+    let guard = Wipe(buffer);
+    if guard.0.ptr.is_null() || guard.0.len == 0 {
+        consume(&[])
+    } else {
+        consume(unsafe { std::slice::from_raw_parts(guard.0.ptr, guard.0.len) })
+    }
+}
+
 /// Maps a raw `antfly_error_code` to `Result<()>`, per the ABI convention
 /// that `ANTFLY_OK` (0) is the only success value.
 pub(crate) fn check(code: antfly_error_code) -> Result<()> {

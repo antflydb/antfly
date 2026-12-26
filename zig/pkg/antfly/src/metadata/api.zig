@@ -54,6 +54,9 @@ pub const MetadataStatus = struct {
     reallocation_barrier_protocol_version: u16 = 0,
     /// Zero means the peer cannot decode atomic table-topology transitions.
     table_topology_protocol_version: u16 = 0,
+    /// Optional separate decoder ceiling for store registration. The owner
+    /// must also observe durable activation before advertising a capability.
+    store_registration_protocol_version: u16 = 0,
     /// Maximum embedded runtime-status record version this replica can apply;
     /// zero means the peer predates rolling-safe format negotiation.
     runtime_status_record_version: u16 = 0,
@@ -82,6 +85,7 @@ pub const MetadataStatus = struct {
     metadata_raft_leader_id: ?u64 = null,
     metadata_raft_term: u64 = 0,
     metadata_raft_commit_index: u64 = 0,
+    metadata_raft_applied_index: u64 = 0,
     metadata_raft_local_voter: bool = false,
     metadata_raft_voter_count: usize = 0,
     metadata_raft_voter_set_fingerprint: ?MetadataRaftVoterSetFingerprint = null,
@@ -269,6 +273,12 @@ pub const StoreDecoderReadiness = struct {
 };
 pub const StoreRootReadiness = StoreDecoderReadiness;
 
+pub const GraphPublicationJournalReadiness = struct {
+    activated_version: u16,
+    metadata_group_id: u64,
+    metadata_incarnation: @import("antfly_local_sources").metadata_incarnation.MetadataClusterIncarnation,
+};
+
 pub const AdminSnapshot = struct {
     /// Compact observational peer view. Never substitutes for a catalog view.
     peer_view: bool = false,
@@ -360,6 +370,22 @@ pub const OwnerReadiness = struct {
     status: enum { ready, topology_changed, identity_unavailable },
     metadata_group_id: u64 = 0,
     metadata_incarnation: ?MetadataClusterIncarnation = null,
+};
+
+/// Snapshot format selection from one linearizable range and table read.
+pub const RaftSnapshotPolicy = struct {
+    metadata_group_id: u64,
+    metadata_incarnation: MetadataClusterIncarnation,
+    group_id: u64,
+    table_id: u64,
+    format: enum { unassigned, ordinary, managed },
+
+    pub fn validate(self: @This(), expected_group: u64) !void {
+        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(expected_group) or
+            self.group_id != expected_group or self.metadata_group_id == 0 or self.metadata_group_id == self.group_id or
+            !@import("antfly_local_sources").metadata_incarnation.isValid(self.metadata_incarnation) or
+            ((self.format == .unassigned) != (self.table_id == 0))) return error.InvalidPrimaryKeyPolicyBinding;
+    }
 };
 
 /// Fixed-size authoritative privacy binding; no schema, producer or job bytes.

@@ -46,7 +46,7 @@ pub const TransportResponse = struct {
     content_type: ?[]u8 = null,
 
     pub fn deinit(self: *TransportResponse, alloc: Allocator) void {
-        alloc.free(self.body);
+        tokens.freeSensitive(alloc, self.body);
         if (self.content_type) |value| alloc.free(value);
         self.* = undefined;
     }
@@ -94,7 +94,8 @@ const HttpxTransport = struct {
     io_impl: ?*std.Io.Threaded,
     client: httpx.Client,
 
-    fn init(alloc: Allocator, shared_io: ?std.Io) !HttpxTransport {
+    fn init(alloc: Allocator, shared_io: ?std.Io, tls: tokens.TransportPolicy) !HttpxTransport {
+        const config = try tls.forIssuer("GOOGLE");
         const io_impl: ?*std.Io.Threaded = if (shared_io == null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
             owned.* = std.Io.Threaded.init(alloc, .{});
@@ -107,7 +108,7 @@ const HttpxTransport = struct {
         return .{
             .alloc = alloc,
             .io_impl = io_impl,
-            .client = httpx.Client.init(alloc, shared_io orelse io_impl.?.io()),
+            .client = httpx.Client.initWithConfig(alloc, shared_io orelse io_impl.?.io(), config),
         };
     }
 
@@ -148,8 +149,8 @@ const HttpxTransport = struct {
         defer response.deinit();
         try control.check();
 
-        const response_body = if (response.body) |value| try alloc.dupe(u8, value) else try alloc.alloc(u8, 0);
-        errdefer alloc.free(response_body);
+        const response_body = try response.takeBodyAlloc(alloc);
+        errdefer tokens.freeSensitive(alloc, response_body);
         return .{
             .status = response.status.code,
             .body = response_body,
@@ -162,11 +163,11 @@ test "google auth transport borrows a shared io runtime" {
     const alloc = std.testing.allocator;
     var shared = std.Io.Threaded.init(alloc, .{});
     defer shared.deinit();
-    var transport = try HttpxTransport.init(alloc, shared.io());
+    var transport = try HttpxTransport.init(alloc, shared.io(), .{});
     defer transport.deinit();
     try std.testing.expect(transport.io_impl == null);
 
-    var fallback = try HttpxTransport.init(alloc, null);
+    var fallback = try HttpxTransport.init(alloc, null, .{});
     defer fallback.deinit();
     try std.testing.expect(fallback.io_impl != null);
     try std.testing.expect(fallback.client.io.userdata == @as(?*anyopaque, @ptrCast(fallback.io_impl.?)));
@@ -203,7 +204,7 @@ pub const ServiceAccount = struct {
     pub fn deinit(self: *ServiceAccount, alloc: Allocator) void {
         if (self.project_id) |value| alloc.free(value);
         if (self.private_key_id) |value| alloc.free(value);
-        alloc.free(self.private_key_pem);
+        tokens.freeSensitive(alloc, self.private_key_pem);
         alloc.free(self.client_email);
         alloc.free(self.token_uri);
         self.* = undefined;
@@ -219,8 +220,8 @@ pub const AuthorizedUser = struct {
 
     pub fn deinit(self: *AuthorizedUser, alloc: Allocator) void {
         alloc.free(self.client_id);
-        alloc.free(self.client_secret);
-        alloc.free(self.refresh_token);
+        tokens.freeSensitive(alloc, self.client_secret);
+        tokens.freeSensitive(alloc, self.refresh_token);
         alloc.free(self.token_uri);
         if (self.quota_project_id) |value| alloc.free(value);
         self.* = undefined;
@@ -284,6 +285,7 @@ pub const Credentials = union(enum) {
 pub const Config = struct {
     credentials: Credentials,
     scope: []u8,
+    issuer_tls: tokens.TransportPolicy = .{},
 
     pub fn deinit(self: *Config, alloc: Allocator) void {
         self.credentials.deinit(alloc);
@@ -355,7 +357,7 @@ pub const CachedTokenSource = struct {
     ) !CachedTokenSource {
         const transport = try alloc.create(HttpxTransport);
         errdefer alloc.destroy(transport);
-        transport.* = try HttpxTransport.init(alloc, network_io);
+        transport.* = try HttpxTransport.init(alloc, network_io, cfg.issuer_tls);
         errdefer transport.deinit();
         const owned_filesystem_io: ?*std.Io.Threaded = if (filesystem_io == null and network_io != null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
@@ -415,7 +417,7 @@ pub const CachedTokenSource = struct {
 
     pub fn authorizationValueAllocWithControl(self: *CachedTokenSource, alloc: Allocator, control: RequestControl) ![]u8 {
         const token = try self.accessTokenAllocWithControl(alloc, control);
-        defer alloc.free(token);
+        defer tokens.freeSensitive(alloc, token);
         return try std.fmt.allocPrint(alloc, "Bearer {s}", .{token});
     }
 
@@ -424,15 +426,18 @@ pub const CachedTokenSource = struct {
     }
 
     /// Reuse the token of any other source in this process with the same
-    /// credentials and scope. For clients that live only as long as one
-    /// operation; call before the first token request.
+    /// credentials, scope and issuer policy. Private CA sources use their
+    /// own cache. Call before the first token request.
     pub fn shareToken(self: *CachedTokenSource) void {
         self.shareTokenIn(&tokens.process);
     }
 
     fn shareTokenIn(self: *CachedTokenSource, table: *tokens.SharedTokens) void {
         std.debug.assert(self.shared == null and self.own.cached == null);
-        self.shared = table.acquire(self.cfg.digest());
+        self.shared = if (self.owned_httpx) |transport|
+            table.acquireForIssuer("google", self.cfg.digest(), transport.client.config)
+        else
+            table.acquire(self.cfg.digest());
     }
 
     fn lockForRequest(self: *CachedTokenSource, slot: *tokens.TokenSlot, control: RequestControl) !void {
@@ -458,7 +463,7 @@ pub const CachedTokenSource = struct {
                         return err;
                     };
                     slot.mutex.unlock();
-                    errdefer alloc.free(result);
+                    errdefer tokens.freeSensitive(alloc, result);
                     try control.check();
                     return result;
                 }
@@ -487,7 +492,7 @@ pub const CachedTokenSource = struct {
             } else null;
             slot.mutex.unlock();
             if (fallback) |result| {
-                errdefer alloc.free(result);
+                errdefer tokens.freeSensitive(alloc, result);
                 try control.check();
                 return result;
             }
@@ -497,7 +502,7 @@ pub const CachedTokenSource = struct {
         try control.check();
         // Allocate and validate the caller's copy before publishing the cache.
         const result = try alloc.dupe(u8, minted.value);
-        errdefer alloc.free(result);
+        errdefer tokens.freeSensitive(alloc, result);
         try self.lockForRequest(slot, control);
         defer slot.mutex.unlock();
         try control.check();
@@ -517,14 +522,14 @@ pub const CachedTokenSource = struct {
 
     fn mintServiceAccountTokenAlloc(self: *CachedTokenSource, alloc: Allocator, account: ServiceAccount, now_s: u64, control: RequestControl) !AccessToken {
         const assertion = try signedJwtAssertionAlloc(alloc, account, self.cfg.scope, now_s);
-        defer alloc.free(assertion);
+        defer tokens.freeSensitive(alloc, assertion);
 
         const grant_type = try httpx.uri.encode(alloc, "urn:ietf:params:oauth:grant-type:jwt-bearer");
         defer alloc.free(grant_type);
         const assertion_encoded = try httpx.uri.encode(alloc, assertion);
-        defer alloc.free(assertion_encoded);
+        defer tokens.freeSensitive(alloc, assertion_encoded);
         const body = try std.fmt.allocPrint(alloc, "grant_type={s}&assertion={s}", .{ grant_type, assertion_encoded });
-        defer alloc.free(body);
+        defer tokens.freeSensitive(alloc, body);
 
         const headers = [_]HeaderPair{
             .{ "Accept", "application/json" },
@@ -558,15 +563,15 @@ pub const CachedTokenSource = struct {
         const client_id = try httpx.uri.encode(alloc, user.client_id);
         defer alloc.free(client_id);
         const client_secret = try httpx.uri.encode(alloc, user.client_secret);
-        defer alloc.free(client_secret);
+        defer tokens.freeSensitive(alloc, client_secret);
         const refresh_token = try httpx.uri.encode(alloc, user.refresh_token);
-        defer alloc.free(refresh_token);
+        defer tokens.freeSensitive(alloc, refresh_token);
         const body = try std.fmt.allocPrint(
             alloc,
             "grant_type=refresh_token&client_id={s}&client_secret={s}&refresh_token={s}",
             .{ client_id, client_secret, refresh_token },
         );
-        defer alloc.free(body);
+        defer tokens.freeSensitive(alloc, body);
         return try self.exchangeTokenRequestAlloc(alloc, user.token_uri, &.{.{ "Accept", "application/json" }}, body, now_s, control);
     }
 
@@ -587,13 +592,13 @@ pub const CachedTokenSource = struct {
 
     fn mintExternalAccountTokenAlloc(self: *CachedTokenSource, alloc: Allocator, account: ExternalAccount, now_s: u64, control: RequestControl) !AccessToken {
         const subject_token = try self.externalSubjectTokenAlloc(alloc, account, control);
-        defer alloc.free(subject_token);
+        defer tokens.freeSensitive(alloc, subject_token);
         const audience = try httpx.uri.encode(alloc, account.audience);
         defer alloc.free(audience);
         const subject_token_type = try httpx.uri.encode(alloc, account.subject_token_type);
         defer alloc.free(subject_token_type);
         const subject = try httpx.uri.encode(alloc, subject_token);
-        defer alloc.free(subject);
+        defer tokens.freeSensitive(alloc, subject);
         const scope = try httpx.uri.encode(alloc, self.cfg.scope);
         defer alloc.free(scope);
         const body = try std.fmt.allocPrint(
@@ -601,13 +606,13 @@ pub const CachedTokenSource = struct {
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&audience={s}&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&subject_token={s}&subject_token_type={s}&scope={s}",
             .{ audience, subject, subject_token_type, scope },
         );
-        defer alloc.free(body);
+        defer tokens.freeSensitive(alloc, body);
         var federated = try self.exchangeTokenRequestAlloc(alloc, account.token_url, &.{.{ "Accept", "application/json" }}, body, now_s, control);
         if (account.service_account_impersonation_url == null) return federated;
         defer federated.deinit(alloc);
 
         const authorization = try std.fmt.allocPrint(alloc, "Bearer {s}", .{federated.value});
-        defer alloc.free(authorization);
+        defer tokens.freeSensitive(alloc, authorization);
         const impersonation_body = try std.json.Stringify.valueAlloc(alloc, .{
             .scope = &.{self.cfg.scope},
             .lifetime = "3600s",
@@ -672,7 +677,7 @@ pub const CachedTokenSource = struct {
             if (response.status != 200) return error.UnexpectedHttpStatus;
             break :blk try alloc.dupe(u8, response.body);
         } else return error.MissingSubjectTokenSource;
-        defer alloc.free(raw);
+        defer tokens.freeSensitive(alloc, raw);
         try control.check();
         if (account.subject_token_field) |field| {
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
@@ -921,9 +926,9 @@ fn configFromAuthorizedUserJsonAlloc(alloc: Allocator, raw: []const u8, scope: [
     const client_id = try alloc.dupe(u8, parsed.value.client_id);
     errdefer alloc.free(client_id);
     const client_secret = try alloc.dupe(u8, parsed.value.client_secret);
-    errdefer alloc.free(client_secret);
+    errdefer tokens.freeSensitive(alloc, client_secret);
     const refresh_token = try alloc.dupe(u8, parsed.value.refresh_token);
-    errdefer alloc.free(refresh_token);
+    errdefer tokens.freeSensitive(alloc, refresh_token);
     const token_uri = try alloc.dupe(u8, parsed.value.token_uri orelse default_token_uri);
     errdefer alloc.free(token_uri);
     const quota_project_id = if (parsed.value.quota_project_id) |value| try alloc.dupe(u8, value) else null;
@@ -1048,7 +1053,7 @@ pub fn parseServiceAccountJsonAlloc(alloc: Allocator, raw: []const u8) !ServiceA
     const private_key_id = if (parsed.value.private_key_id) |value| try alloc.dupe(u8, value) else null;
     errdefer if (private_key_id) |value| alloc.free(value);
     const private_key_pem = try alloc.dupe(u8, parsed.value.private_key);
-    errdefer alloc.free(private_key_pem);
+    errdefer tokens.freeSensitive(alloc, private_key_pem);
     const client_email = try alloc.dupe(u8, parsed.value.client_email);
     errdefer alloc.free(client_email);
     const token_uri = try alloc.dupe(u8, parsed.value.token_uri orelse default_token_uri);
@@ -1209,7 +1214,7 @@ pub fn projectIdFromDefaultCredentialsAllocWithIoAndControl(alloc: Allocator, io
         .service_account => if (cfg.projectId()) |value| try alloc.dupe(u8, value) else null,
         .authorized_user, .external_account => null,
         .metadata => |metadata| blk: {
-            var transport = try HttpxTransport.init(alloc, io);
+            var transport = try HttpxTransport.init(alloc, io, cfg.issuer_tls);
             defer transport.deinit();
             var response = HttpxTransport.request(&transport, alloc, .GET, metadata.project_id_url, &.{.{ "Metadata-Flavor", "Google" }}, null, null, control) catch |err| {
                 try control.check();
@@ -1888,4 +1893,29 @@ test "sources with the same credentials and scope share one token" {
         try std.testing.expectEqualStrings(case.token, token);
     }
     try std.testing.expectEqual(@as(usize, 3), endpoint.calls);
+}
+
+test "google token sources enforce strict TLS before using metadata and isolate the shared cache" {
+    const alloc = std.testing.allocator;
+    var normal = try CachedTokenSource.initWithIo(alloc, try metadataConfigAlloc(alloc, default_scope), std.testing.io);
+    defer normal.deinit();
+    var strict_cfg = try metadataConfigAlloc(alloc, default_scope);
+    strict_cfg.issuer_tls = .{ .minimum = .require_mlkem1024_mldsa87 };
+    var strict = try CachedTokenSource.initWithIo(alloc, strict_cfg, std.testing.io);
+    defer strict.deinit();
+    try std.testing.expectEqual(httpx.tls.KeyExchangePolicy.require_mlkem1024_mldsa87, strict.owned_httpx.?.client.config.tls_key_exchange);
+    var table: tokens.SharedTokens = .{};
+    defer table.deinit();
+    normal.shareTokenIn(&table);
+    strict.shareTokenIn(&table);
+    defer {
+        if (normal.shared) |slot| table.release(slot);
+        if (strict.shared) |slot| table.release(slot);
+        normal.shared = null;
+        strict.shared = null;
+    }
+    if (!normal.owned_httpx.?.client.config.tls_key_exchange.requiresTls()) {
+        try std.testing.expect(normal.shared != strict.shared);
+    }
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.accessTokenAlloc(alloc));
 }

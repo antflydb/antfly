@@ -91,6 +91,9 @@ pub const Config = struct {
     random_seed: ?u64 = null,
     random_source: ?random_mod.RandomSource = null,
     applied: types.Index = 0,
+    /// The storage provider persists membership before acknowledging apply.
+    /// Snapshot-only storage must leave this false and replay the full suffix.
+    conf_state_covers_applied: bool = false,
     max_size_per_msg: usize = std.math.maxInt(usize),
     max_committed_size_per_ready: usize = 0,
     max_inflight_msgs: u32 = 256,
@@ -175,6 +178,7 @@ pub const Raft = struct {
     snapshot_in_progress: bool = false,
     next_snapshot_attempt_generation: u64 = 1,
     uncommitted_size: usize = 0,
+    batch_read_index_heartbeats: bool = false,
     // The election no-op commits the inherited prefix, including entries
     // acknowledged by the previous leader before its commit reached us.
     leader_start_index: types.Index = 0,
@@ -218,10 +222,16 @@ pub const Raft = struct {
             try (types.ConfState{ .voters = peers }).clone(alloc);
         errdefer conf_state.deinit(alloc);
 
-        if (hard_state.commit_index > initial_snapshot.metadata.index) {
+        // Replaying a previous learner admission over a later joint swap
+        // would treat the admission as a second overlapping configuration.
+        const replay_base = if (normalized_cfg.conf_state_covers_applied and initial_state.conf_state.voters.len != 0)
+            @max(initial_snapshot.metadata.index, normalized_cfg.applied)
+        else
+            initial_snapshot.metadata.index;
+        if (hard_state.commit_index > replay_base) {
             const committed_entries = try storage.entries(
                 alloc,
-                initial_snapshot.metadata.index + 1,
+                replay_base + 1,
                 hard_state.commit_index + 1,
                 0,
             );
@@ -629,6 +639,7 @@ pub const Raft = struct {
             .term = self.hard_state.current_term,
             .sequence = self.read_sequence,
         };
+        const start_round = self.pending_reads.items.len == 0;
         // Before the first commit even a valid lease cannot establish the
         // previous term's committed prefix. Queue those reads for a fresh
         // quorum heartbeat once the election entry has committed.
@@ -647,7 +658,7 @@ pub const Raft = struct {
             .read_context = read_context,
             .acks = acks,
         });
-        if (established) try self.bcastHeartbeat();
+        if (established and (start_round or !self.batch_read_index_heartbeats)) try self.bcastHeartbeat();
     }
 
     pub fn proposeConfChange(self: *Raft, conf_change: types.ConfChange) !void {
@@ -1987,6 +1998,7 @@ pub const Raft = struct {
                 self.pending_reads.items[release_count..],
             );
             self.pending_reads.shrinkRetainingCapacity(self.pending_reads.items.len - release_count);
+            if (self.batch_read_index_heartbeats and self.pending_reads.items.len != 0) try self.bcastHeartbeat();
             return;
         }
     }
@@ -2487,14 +2499,6 @@ fn confStateContainsTarget(conf_state: types.ConfState, node_id: types.NodeId) b
         containsNode(conf_state.learners_next, node_id);
 }
 
-fn confStateEq(a: types.ConfState, b: types.ConfState) bool {
-    return std.mem.eql(types.NodeId, a.voters, b.voters) and
-        std.mem.eql(types.NodeId, a.voters_outgoing, b.voters_outgoing) and
-        std.mem.eql(types.NodeId, a.learners, b.learners) and
-        std.mem.eql(types.NodeId, a.learners_next, b.learners_next) and
-        a.auto_leave == b.auto_leave;
-}
-
 fn replayProducesCurrentJointState(
     alloc: std.mem.Allocator,
     base_conf_state: types.ConfState,
@@ -2508,7 +2512,7 @@ fn replayProducesCurrentJointState(
     if (replayed) |replayed_next| {
         var next = replayed_next;
         defer next.deinit(alloc);
-        return confStateEq(next, current_conf_state);
+        return next.eql(current_conf_state);
     }
     return false;
 }

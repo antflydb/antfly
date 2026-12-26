@@ -28,9 +28,11 @@ const io_errors: checkpoints.Errors = .{ .invalid = error.InvalidRelationalIndex
 const Context = @import("../../../../api/operation.zig").RequestContext;
 const Allocator = std.mem.Allocator;
 const Digest = [32]u8;
-const magic = "AFRIA\x02\x00\x00";
+const progress_proof: checkpoints.Progress = .index;
+const overhead = checkpoints.Progress.overhead;
+const magic = "AFRIA\x03\x00\x00";
 const max_header = 8192;
-const max_checkpoint = 16 + max_header + generation.max_wire_bytes + 64;
+const max_checkpoint = overhead + max_header + generation.max_wire_bytes;
 
 pub const State = struct {
     inventory: claims.InventoryValidation.Audit,
@@ -88,15 +90,9 @@ fn hash(bytes: []const u8) Digest {
     std.crypto.hash.Blake3.hash(bytes, &digest, .{});
     return digest;
 }
-fn message(bytes: []const u8) Digest {
-    var digest = std.crypto.hash.Blake3.init(.{});
-    digest.update("antfly/private-index-root-local-checkpoint/v2");
-    digest.update(bytes);
-    var result: Digest = undefined;
-    digest.final(&result);
-    return result;
-}
-fn encode(alloc: Allocator, root: signing.State, physical_incarnation: u128, binding: jobs.Binding, expected: claims.TargetExpectation, state: State) ![]u8 {
+fn encode(guard: *const Guard, physical_incarnation: u128, binding: jobs.Binding, expected: claims.TargetExpectation, state: State) ![]u8 {
+    const root = guard.root;
+    const alloc = guard.alloc;
     try state.validate(root, physical_incarnation, binding, expected);
     const header: Header = .{ .signing_root_incarnation = root.root_incarnation, .binding_digest = hash(&try binding.encode()), .inventory = state.inventory, .generation_scope = if (state.generation) |value| .{ .canonical_digest = value.canonical_digest, .inventory_audit_digest = value.inventory_audit_digest } else null };
     const json = try std.json.Stringify.valueAlloc(alloc, header, .{});
@@ -106,23 +102,25 @@ fn encode(alloc: Allocator, root: signing.State, physical_incarnation: u128, bin
     defer if (progress) |bytes| alloc.free(bytes);
     const binary: []const u8 = progress orelse "";
     if (binary.len > generation.max_wire_bytes) return error.InvalidRelationalIndexValidation;
-    const bytes = try alloc.alloc(u8, 16 + json.len + binary.len + 64);
+    const bytes = try alloc.alloc(u8, overhead + json.len + binary.len);
     errdefer alloc.free(bytes);
     @memcpy(bytes[0..8], magic);
     std.mem.writeInt(u32, bytes[8..12], @intCast(json.len), .little);
     std.mem.writeInt(u32, bytes[12..16], @intCast(binary.len), .little);
     @memcpy(bytes[16..][0..json.len], json);
     @memcpy(bytes[16 + json.len ..][0..binary.len], binary);
-    @memcpy(bytes[bytes.len - 64 ..], &try root.sign(&message(bytes[0 .. bytes.len - 64])));
+    try progress_proof.seal(guard, bytes);
     return bytes;
 }
-fn decode(alloc: Allocator, root: signing.State, physical_incarnation: u128, binding: jobs.Binding, expected: claims.TargetExpectation, bytes: []const u8) !State {
-    if (bytes.len < 80 or bytes.len > max_checkpoint or !std.mem.eql(u8, bytes[0..8], magic)) return error.InvalidRelationalIndexValidation;
+fn decode(guard: *const Guard, physical_incarnation: u128, binding: jobs.Binding, expected: claims.TargetExpectation, bytes: []const u8) !State {
+    const root = guard.root;
+    const alloc = guard.alloc;
+    if (bytes.len < overhead or bytes.len > max_checkpoint or !std.mem.eql(u8, bytes[0..8], magic)) return error.InvalidRelationalIndexValidation;
     const json_len = std.mem.readInt(u32, bytes[8..12], .little);
     const binary_len = std.mem.readInt(u32, bytes[12..16], .little);
-    if (json_len > max_header or binary_len > generation.max_wire_bytes or @as(u64, json_len) + binary_len + 80 != bytes.len) return error.InvalidRelationalIndexValidation;
+    if (json_len > max_header or binary_len > generation.max_wire_bytes or @as(u64, json_len) + binary_len + overhead != bytes.len) return error.InvalidRelationalIndexValidation;
     // Authenticate before parsing or allocating a potentially large cursor.
-    signing.verify(root.public_key, &message(bytes[0 .. bytes.len - 64]), bytes[bytes.len - 64 ..][0..64].*) catch return error.InvalidRelationalIndexValidation;
+    progress_proof.authenticate(guard.pq_key_id, bytes) catch return error.InvalidRelationalIndexValidation;
     var parsed = try std.json.parseFromSlice(Header, alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 });
     defer parsed.deinit();
     const canonical = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
@@ -145,6 +143,7 @@ pub const Guard = struct {
     io: std.Io,
     root_dir: []const u8,
     root: signing.State,
+    pq_key_id: Digest,
     physical_incarnation: u128,
     binding: jobs.Binding,
     expected: claims.TargetExpectation,
@@ -160,7 +159,7 @@ pub const Guard = struct {
         self.checkpoint_digest = null;
         const bytes = (try checkpoints.read(self, max_checkpoint, io_errors)) orelse return null;
         defer self.alloc.free(bytes);
-        const result = decode(self.alloc, self.root, self.physical_incarnation, self.binding, self.expected, bytes) catch |err| switch (err) {
+        const result = decode(self, self.physical_incarnation, self.binding, self.expected, bytes) catch |err| switch (err) {
             // The canonical native job has one slot per namespace. A newly
             // authorized owner starts from scratch, never from the prior job's
             // authenticated prefix. Its first save atomically replaces this
@@ -172,7 +171,7 @@ pub const Guard = struct {
         return result;
     }
     pub fn save(self: *@This(), state: State) !void {
-        const bytes = try encode(self.alloc, self.root, self.physical_incarnation, self.binding, self.expected, state);
+        const bytes = try encode(self, self.physical_incarnation, self.binding, self.expected, state);
         defer self.alloc.free(bytes);
         try checkpoints.write(self, bytes, io_errors);
     }
@@ -189,6 +188,8 @@ pub fn open(alloc: Allocator, io: std.Io, root_dir: []const u8, root_incarnation
     try context.ensureActive();
     try expected.requireOwnerBinding(binding);
     if (physical_incarnation == 0) return error.PrivateIndexAuditScopeChanged;
-    const opened = try checkpoints.open(alloc, io, root_dir, root_incarnation, @import("../../online_source_contract.zig").namespaceBytes(binding.fence.namespace), ".relational-index-audits", context, io_errors);
-    return .{ .alloc = opened.alloc, .io = opened.io, .root_dir = opened.root_dir, .root = opened.root, .physical_incarnation = physical_incarnation, .binding = binding, .expected = expected, .path = opened.path, .directory = opened.directory, .lock = opened.lock, .context = opened.context };
+    var opened = try checkpoints.open(alloc, io, root_dir, root_incarnation, @import("../../online_source_contract.zig").namespaceBytes(binding.fence.namespace), ".relational-index-audits-v2", context, io_errors);
+    errdefer checkpoints.close(&opened);
+    const pq_key_id = try checkpoints.Progress.pin(&opened);
+    return .{ .pq_key_id = pq_key_id, .alloc = opened.alloc, .io = opened.io, .root_dir = opened.root_dir, .root = opened.root, .physical_incarnation = physical_incarnation, .binding = binding, .expected = expected, .path = opened.path, .directory = opened.directory, .lock = opened.lock, .context = opened.context };
 }

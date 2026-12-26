@@ -159,6 +159,18 @@ pub fn scan(alloc: std.mem.Allocator, txn: anytype, scope: Scope, checkpoint: ?C
         rows += 1;
         bytes +|= item.key.len +| item.value.len;
         entry = try cursor.next();
+        // Embeddings and media windows sort below their parent chunk.
+        // Seek past that subtree in one step so fan-out cannot change
+        // the manifest, page limits or the ordered verifier's row count.
+        // A child without its parent still fails the ordinal check above.
+        if (entry) |next_item| {
+            if (next_item.key.len > start.len and std.mem.startsWith(u8, next_item.key, prefix) and
+                std.mem.readInt(u32, next_item.key[prefix.len..][0..4], .big) == builder.count - 1)
+            {
+                std.mem.writeInt(u32, start[start.len - 4 ..][0..4], builder.count, .big);
+                entry = try cursor.seekAtOrAfter(start);
+            }
+        }
     }
     var next = previous;
     next.manifest = builder.finish();

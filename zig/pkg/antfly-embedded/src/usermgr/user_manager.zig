@@ -530,11 +530,56 @@ pub const UserManager = struct {
     // Local to this manager. Publish under the same lock as every credential
     // or policy write, including a multi-step write that fails partway through.
     authorization_revision: std.atomic.Value(u64) = .init(1),
+    // A process restart resets the local counter. Never accept a pre-restart
+    // conditional edit, even if the user instance survives the restart.
+    authorization_boot: [16]u8 = @splat(0),
     mapped_policy: ?*MappedPolicy = null,
     mapped_revision: std.atomic.Value(u64) = .init(1),
     watch_mutex: std.Io.Mutex = .init,
     watched: std.StringHashMapUnmanaged(struct { refs: usize, changed: u64 }) = .empty,
     lifecycle_hook: ?AuthLifecycleHook = null,
+
+    /// Entries borrow the issuing request only until its synchronous RPC ends.
+    /// The same mutex orders credential changes, confirmation and removal.
+    document_reads: std.AutoHashMapUnmanaged([32]u8, DocumentGrant) = .empty,
+    const DocumentGrant = struct {
+        revision: u64,
+        username: []const u8,
+        instance: [16]u8,
+        credential: []const u8,
+        digest: [32]u8,
+    };
+
+    pub fn registerDocumentGrant(self: *UserManager, revision: u64, username: []const u8, instance: [16]u8, credential: []const u8, digest: [32]u8) ![32]u8 {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        var id: [32]u8 = undefined;
+        try io.randomSecure(&id);
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        try self.confirmReadRevisionUnlocked(io, revision, username, instance, credential);
+        if (self.document_reads.contains(id)) return error.Forbidden;
+        try self.document_reads.put(self.alloc, id, .{ .revision = revision, .username = username, .instance = instance, .credential = credential, .digest = digest });
+        return id;
+    }
+
+    pub fn confirmDocumentGrant(self: *UserManager, id: [32]u8, digest: [32]u8) !void {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        const grant = self.document_reads.get(id) orelse return error.Forbidden;
+        if (!std.mem.eql(u8, &grant.digest, &digest)) return error.Forbidden;
+        try self.confirmReadRevisionUnlocked(io, grant.revision, grant.username, grant.instance, grant.credential);
+    }
+
+    pub fn releaseDocumentGrant(self: *UserManager, id: [32]u8) void {
+        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        _ = self.document_reads.remove(id);
+    }
 
     fn finishAuthorizationWrite(self: *UserManager, io: std.Io) void {
         self.finishSubjectWrite(io, null);
@@ -695,6 +740,7 @@ pub const UserManager = struct {
             .enforcer = enforcer,
         };
         errdefer manager.deinit();
+        try io.randomSecure(&manager.authorization_boot);
 
         const loaded = try store.loadUsers(alloc);
         defer {
@@ -735,6 +781,7 @@ pub const UserManager = struct {
     }
 
     pub fn deinit(self: *UserManager) void {
+        self.document_reads.deinit(self.alloc);
         std.debug.assert(self.watched.count() == 0);
         self.watched.deinit(self.alloc);
         if (self.mapped_policy) |graph| graph.release();
@@ -1204,15 +1251,45 @@ pub const UserManager = struct {
         try self.addPermissionToSubjectUnlocked(username, permission);
     }
 
+    pub fn userWithPolicyStamp(self: *UserManager, username: []const u8) !struct { user: User, stamp: [80]u8 } {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        const stamp = try self.policyStampUnlocked(username);
+        return .{ .user = try self.cloneUserUnlocked(username), .stamp = stamp };
+    }
+
+    fn policyStampUnlocked(self: *UserManager, username: []const u8) ![80]u8 {
+        var stamp: [40]u8 = undefined;
+        stamp[0..16].* = self.user_instances.get(username) orelse return error.UserNotFound;
+        stamp[16..32].* = self.authorization_boot;
+        std.mem.writeInt(u64, stamp[32..40], self.authorization_revision.load(.acquire), .big);
+        return std.fmt.bytesToHex(stamp, .lower);
+    }
+
+    fn lockPolicyEdit(self: *UserManager, io: std.Io, username: []const u8, expected: ?[]const u8) !void {
+        self.mutation_mutex.lockUncancelable(io);
+        errdefer self.mutation_mutex.unlock(io);
+        if (expected) |pin| {
+            const current = try self.policyStampUnlocked(username);
+            if (!std.mem.eql(u8, pin, &current)) return error.AuthorizationChanged;
+        }
+    }
+
     pub fn removePermissionFromUser(
         self: *UserManager,
         username: []const u8,
         resource_name: []const u8,
         resource_type: ResourceType,
     ) !void {
+        return self.removePermissionIfCurrent(username, resource_name, resource_type, null);
+    }
+
+    pub fn removePermissionIfCurrent(self: *UserManager, username: []const u8, resource_name: []const u8, resource_type: ResourceType, expected: ?[]const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockPolicyEdit(io, username, expected);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         const removed = if (std.mem.eql(u8, resource_name, "*"))
@@ -1368,9 +1445,13 @@ pub const UserManager = struct {
     }
 
     pub fn removeRoleFromUser(self: *UserManager, username: []const u8, role: []const u8) !void {
+        return self.removeRoleIfCurrent(username, role, null);
+    }
+
+    pub fn removeRoleIfCurrent(self: *UserManager, username: []const u8, role: []const u8, expected: ?[]const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
+        try self.lockPolicyEdit(io, username, expected);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.removeRoleFromSubjectUnlocked(username, role);
@@ -1485,7 +1566,7 @@ pub const UserManager = struct {
         scope: @import("row_policy_authority.zig").Scope,
         now_seconds: i64,
     ) ![]u8 {
-        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, null);
+        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, null, null);
     }
 
     /// Supplied only after the SQL owner has admitted an immutable view
@@ -1505,11 +1586,56 @@ pub const UserManager = struct {
 
     pub fn signRowPolicyViewRolesAuthorized(self: *UserManager, alloc: Allocator, caller: []const u8, credential: []const u8, logical_table: []const u8, delegation: ViewDelegation, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64) ![]u8 {
         if (scope.access != .read) return error.Forbidden;
-        return self.signRowPolicyRolesImpl(alloc, caller, credential, logical_table, .read, secret, issuer, scope, now_seconds, delegation, null);
+        return self.signRowPolicyRolesImpl(alloc, caller, credential, logical_table, .read, secret, issuer, scope, now_seconds, delegation, null, null);
     }
 
     pub fn signBoundRowPolicyRoles(self: *UserManager, alloc: Allocator, authenticated_username: []const u8, credential_principal: []const u8, logical_table: []const u8, permission_type: PermissionType, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64, expected_roles: ?[32]u8) ![]u8 {
-        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, expected_roles);
+        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, expected_roles, null);
+    }
+
+    fn containsManagedRole(roles: []const []const u8, required: []const u8) bool {
+        return for (roles) |role| {
+            if (std.mem.eql(u8, role, required)) break true;
+        } else false;
+    }
+
+    pub const ManagedGrant = struct {
+        document_projection: []const []const u8 = &.{},
+        revision: u64,
+        user_instance: [16]u8,
+        required_role: []const u8,
+        decrypt_role: ?[]const u8 = null,
+        decrypt_roles: []const []const u8 = &.{},
+    };
+
+    pub fn signManagedDocumentGrant(
+        self: *UserManager,
+        alloc: Allocator,
+        username: []const u8,
+        credential: []const u8,
+        logical_table: []const u8,
+        secret: []const u8,
+        issuer: []const u8,
+        scope: @import("row_policy_authority.zig").Scope,
+        now_seconds: i64,
+        expected_roles: ?[32]u8,
+        managed: ManagedGrant,
+    ) ![]u8 {
+        if (scope.managed_table == null or scope.partition != null or scope.purpose != .ordinary or
+            managed.revision == 0 or
+            (managed.document_projection.len != 0 and managed.decrypt_roles.len == 0 and managed.decrypt_role == null) or
+            (managed.decrypt_roles.len != 0 and managed.decrypt_role != null) or
+            ((managed.decrypt_role != null or managed.decrypt_roles.len != 0) and scope.access != .read))
+            return error.Forbidden;
+        const permission: PermissionType = if (scope.access == .write) .write else .read;
+        return self.signRowPolicyRolesImpl(alloc, username, credential, logical_table, permission, secret, issuer, scope, now_seconds, null, expected_roles, managed);
+    }
+
+    fn requireManagedLogicalTable(scope: @import("row_policy_authority.zig").Scope, logical_table: []const u8) !void {
+        const managed = scope.managed_table orelse return;
+        const target = catalog_names.Target.parse(logical_table) catch return error.Forbidden;
+        if (!std.mem.eql(u8, scope.database, target.database) or !std.mem.eql(u8, managed.namespace, target.namespace) or
+            !std.mem.eql(u8, scope.table, target.table)) return error.Forbidden;
     }
 
     fn checkAdmittedIdentity(self: *UserManager, username: []const u8, scope: @import("row_policy_authority.zig").Scope) !void {
@@ -1519,7 +1645,10 @@ pub const UserManager = struct {
             if (!std.meta.eql(instance, self.user_instances.get(username) orelse return error.Forbidden)) return error.Forbidden;
         }
         if (scope.admitted_metadata) |metadata| {
-            if (!std.mem.eql(u8, metadata, self.user_metadata.get(username) orelse "{}")) return error.Forbidden;
+            // Authenticated identities without metadata use an empty slice.
+            // Compare this as an empty object, never as an absent fence.
+            const admitted = if (metadata.len == 0) "{}" else metadata;
+            if (!std.mem.eql(u8, admitted, self.user_metadata.get(username) orelse "{}")) return error.Forbidden;
         }
     }
 
@@ -1536,7 +1665,9 @@ pub const UserManager = struct {
         now_seconds: i64,
         delegation: ?ViewDelegation,
         expected_roles: ?[32]u8,
+        managed: ?ManagedGrant,
     ) ![]u8 {
+        try requireManagedLogicalTable(scope, logical_table);
         const authority = @import("row_policy_authority.zig");
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
@@ -1544,6 +1675,17 @@ pub const UserManager = struct {
         defer self.mutation_mutex.unlock(io);
         if (!self.users.contains(authenticated_username)) return error.Forbidden;
         try self.checkAdmittedIdentity(authenticated_username, scope);
+        if (managed) |grant| {
+            const instance = self.user_instances.get(authenticated_username) orelse return error.Forbidden;
+            if (std.mem.allEqual(u8, &grant.user_instance, 0) or !std.mem.eql(u8, &instance, &grant.user_instance))
+                return error.Forbidden;
+            const filters = try self.getRowFilters(authenticated_username);
+            defer {
+                for (filters) |*entry| entry.deinit(self.alloc);
+                self.alloc.free(filters);
+            }
+            if (filters.len != 0) return error.Forbidden;
+        }
         if (delegation) |value| {
             if (value.intermediate.len > 63 or scope.access != .read or permission_type != .read or
                 !std.mem.eql(u8, &(self.user_instances.get(authenticated_username) orelse return error.Forbidden), &value.caller_instance) or
@@ -1558,6 +1700,7 @@ pub const UserManager = struct {
             const key_id = credential_principal["api-key:".len..];
             const record = self.api_keys.get(key_id) orelse return error.Forbidden;
             if (!std.mem.eql(u8, record.key.username, authenticated_username)) return error.Forbidden;
+            if (managed != null and record.key.row_filter.len != 0) return error.Forbidden;
             break :blk try self.effectiveApiKeyPermissionsUnlocked(key_id);
         } else return error.Forbidden;
         defer {
@@ -1654,7 +1797,30 @@ pub const UserManager = struct {
                 return std.mem.order(u8, left, right) == .lt;
             }
         }.less);
-        if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(role_views[0..role_count]))) return error.Forbidden;
+        const admitted_roles = role_views[0..role_count];
+        if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(admitted_roles))) return error.Forbidden;
+        // Compare the complete admission digest above, then narrow the signed
+        // document grant in place. Preserve canonical role order and include
+        // a shared field role only once even if several leaves require it.
+        if (managed) |grant| {
+            const legacy = [1][]const u8{grant.decrypt_role orelse ""};
+            const requested = if (grant.decrypt_role != null) &legacy else grant.decrypt_roles;
+            if (requested.len > @import("../storage/lite/protected_table_definition.zig").max_protected_fields or
+                containsManagedRole(requested, grant.required_role)) return error.Forbidden;
+            var has_required = false;
+            var has_decrypt = false;
+            role_count = 0;
+            for (admitted_roles) |role| {
+                if (std.mem.eql(u8, role, grant.required_role)) {
+                    has_required = true;
+                } else if (containsManagedRole(requested, role)) {
+                    has_decrypt = true;
+                } else continue;
+                role_views[role_count] = role;
+                role_count += 1;
+            }
+            if (!has_required or (requested.len != 0 and !has_decrypt)) return error.Forbidden;
+        }
         const tenant = try authority.tenantFromMetadata(alloc, self.user_metadata.get(authenticated_username) orelse "");
         defer if (tenant) |value| alloc.free(value);
         return authority.sign(alloc, secret, issuer, .{
@@ -1663,7 +1829,8 @@ pub const UserManager = struct {
             .policy_principal = if (delegation) |value| (if (value.invoker) null else value.owner) else null,
             .setting_principal = if (delegation != null and std.mem.startsWith(u8, credential_principal, "api-key:")) credential_principal else null,
             .roles = role_views[0..role_count],
-            .auth_revision = self.role_revision,
+            .document_projection = if (managed) |grant| grant.document_projection else &.{},
+            .auth_revision = if (managed) |grant| grant.revision else self.role_revision,
         }, scope, now_seconds);
     }
 
@@ -1957,6 +2124,45 @@ pub const UserManager = struct {
         return self.credentialSnapshotUnlocked(username, key);
     }
 
+    /// Resolve the owner and all restrictions of an authenticated stored
+    /// statement grant. Capture revision before checking the grant signature
+    /// and pass the same revision to confirmReadRevision before delivery.
+    pub fn producerReadSnapshot(self: *UserManager, revision: u64, principal: []const u8) !ValidatedApiKey {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (self.authorization_revision.load(.acquire) != revision) return error.Forbidden;
+        if (std.mem.startsWith(u8, principal, "basic:"))
+            return self.credentialSnapshotUnlocked(principal["basic:".len..], null);
+        if (!std.mem.startsWith(u8, principal, "api-key:")) return error.Forbidden;
+        const key_id = principal["api-key:".len..];
+        const record = self.api_keys.get(key_id) orelse return error.Forbidden;
+        return self.credentialSnapshotUnlocked(record.key.username, key_id);
+    }
+
+    /// Linearize a completed read against local policy writes. Do not hold
+    /// the mutation mutex across catalog I/O. Time alone may expire a key
+    /// even if there has been no change to the authorization revision.
+    pub fn confirmReadRevision(self: *UserManager, revision: u64, username: []const u8, instance: ?[16]u8, principal: []const u8) !void {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        try self.confirmReadRevisionUnlocked(io, revision, username, instance, principal);
+    }
+
+    fn confirmReadRevisionUnlocked(self: *UserManager, io: std.Io, revision: u64, username: []const u8, instance: ?[16]u8, principal: []const u8) !void {
+        if (self.authorization_revision.load(.acquire) != revision) return error.Forbidden;
+        if (instance) |id| {
+            if (!self.sqlCredentialPermitsUnlocked(io, username, id, principal, "", 0)) return error.Forbidden;
+        } else if (std.mem.startsWith(u8, principal, "api-key:")) {
+            const key = self.api_keys.get(principal["api-key:".len..]) orelse return error.Forbidden;
+            if (!std.mem.eql(u8, key.key.username, username)) return error.Forbidden;
+            if (key.key.expires_at_ns) |expires| if (nowNs(io) > expires) return error.Forbidden;
+        }
+    }
+
     fn credentialSnapshotUnlocked(self: *const UserManager, username: []const u8, key_id: ?[]const u8) !ValidatedApiKey {
         const instance = self.user_instances.get(username) orelse return error.UserNotFound;
         var result = ValidatedApiKey{
@@ -2077,10 +2283,109 @@ pub const UserManager = struct {
         roles: []const @import("../system_catalog/privileges.zig").Role,
     };
 
+    pub const ManagedSqlGrant = struct {
+        include_principal_instance: bool = false,
+        revision: u64,
+        required_role: []const u8,
+        decrypt_role: ?[]const u8 = null,
+        decrypt_roles: []const []const u8 = &.{},
+        sql_projection: ?u16 = null,
+    };
+
+    /// Managed relational grants carry immutable SQL role instances and the
+    /// durable revision installed at the enrolled owner.
+    pub fn signManagedSqlGrant(self: *UserManager, alloc: Allocator, username: []const u8, credential: []const u8, logical_table: []const u8, delegation: SqlDelegation, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64, managed: ManagedSqlGrant) ![]u8 {
+        const sql = @import("../system_catalog/privileges.zig");
+        const authority = @import("row_policy_authority.zig");
+        const max_fields = @import("../storage/lite/protected_table_definition.zig").max_protected_fields;
+        if (scope.managed_table == null or scope.partition != null or scope.purpose != .ordinary or managed.revision == 0 or
+            managed.decrypt_roles.len > max_fields or (managed.decrypt_roles.len != 0 and managed.decrypt_role != null))
+            return error.Forbidden;
+        const select = sql.Access.bit(.select);
+        const mutations = sql.Access.bit(.insert) | sql.Access.bit(.update) | sql.Access.bit(.delete);
+        switch (scope.access) {
+            .read => if (delegation.required != select) return error.Forbidden,
+            .write => if (managed.decrypt_role != null or managed.decrypt_roles.len != 0 or delegation.required & mutations == 0 or delegation.required & ~(mutations | select) != 0) return error.Forbidden,
+        }
+        try requireManagedLogicalTable(scope, logical_table);
+        const legacy = [1][]const u8{managed.decrypt_role orelse ""};
+        const decrypt_roles = if (managed.decrypt_role != null) &legacy else managed.decrypt_roles;
+        if (managed.sql_projection) |mask| {
+            if (mask == 0 or decrypt_roles.len == 0 or
+                (managed.decrypt_role == null and @popCount(mask) != decrypt_roles.len)) return error.Forbidden;
+        }
+        if (containsManagedRole(decrypt_roles, managed.required_role)) return error.Forbidden;
+        var storage: [max_fields + 1][sql.role_alias_prefix.len + 32]u8 = undefined;
+        var count: usize = 0;
+        var has_required = false;
+        var has_decrypt = false;
+        for (delegation.roles) |role| {
+            const hex = std.fmt.bytesToHex(role.instance, .lower);
+            const required = std.mem.eql(u8, managed.required_role, &hex);
+            if (!required and !containsManagedRole(decrypt_roles, &hex)) continue;
+            const alias = sql.role_alias_prefix.* ++ hex;
+            for (storage[0..count]) |existing| {
+                if (std.mem.eql(u8, &alias, &existing)) return error.Forbidden;
+            }
+            if (count == storage.len) return error.Forbidden;
+            try role.validate();
+            storage[count] = alias;
+            count += 1;
+            has_required = has_required or required;
+            has_decrypt = has_decrypt or !required;
+        }
+        if (!has_required or (decrypt_roles.len != 0 and !has_decrypt)) return error.Forbidden;
+        if (managed.sql_projection != null) for (decrypt_roles) |expected| {
+            for (storage[0..count]) |signed| {
+                if (std.mem.eql(u8, signed[sql.role_alias_prefix.len..], expected)) break;
+            } else return error.Forbidden;
+        };
+        const Alias = @TypeOf(storage[0]);
+        std.mem.sort(Alias, storage[0..count], {}, struct {
+            fn less(_: void, left: Alias, right: Alias) bool {
+                return std.mem.order(u8, &left, &right) == .lt;
+            }
+        }.less);
+        var role_ids: [storage.len][]const u8 = undefined;
+        var aliases: [storage.len][]const u8 = undefined;
+        for (storage[0..count], 0..) |*alias, i| {
+            aliases[i] = alias;
+            role_ids[i] = alias[sql.role_alias_prefix.len..];
+        }
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (!self.sqlCredentialPermitsUnlocked(io, username, delegation.principal_instance, credential, logical_table, delegation.required)) return error.Forbidden;
+        const filters = try self.getRowFilters(username);
+        defer {
+            for (filters) |*entry| entry.deinit(self.alloc);
+            self.alloc.free(filters);
+        }
+        if (hasRowFilters(filters)) return error.Forbidden;
+        if (std.mem.startsWith(u8, credential, "api-key:")) {
+            const record = self.api_keys.get(credential["api-key:".len..]) orelse return error.Forbidden;
+            if (hasRowFilters(record.key.row_filter)) return error.Forbidden;
+        }
+        try self.checkAdmittedIdentity(username, scope);
+        const tenant = try authority.tenantFromMetadata(alloc, self.user_metadata.get(username) orelse "");
+        defer if (tenant) |value| alloc.free(value);
+        return authority.sign(alloc, secret, issuer, .{
+            .principal = username,
+            .tenant_id = tenant,
+            .roles = aliases[0..count],
+            .sql_roles = role_ids[0..count],
+            .sql_projection = managed.sql_projection,
+            .managed_principal_instance = if (managed.include_principal_instance) delegation.principal_instance else null,
+            .auth_revision = managed.revision,
+        }, scope, now_seconds);
+    }
+
     /// Internal admission from the SQL owner after validating a catalog ACL
     /// cut. Rechecks credential incarnation and caps under the native lock;
     /// only metadata-verified SQL UUIDs can mint reserved policy role aliases.
     pub fn signRowPolicySqlRolesAuthorized(self: *UserManager, alloc: Allocator, username: []const u8, credential: []const u8, logical_table: []const u8, delegation: SqlDelegation, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64) ![]u8 {
+        if (scope.managed_table != null) return error.Forbidden;
         const sql = @import("../system_catalog/privileges.zig");
         const authority = @import("row_policy_authority.zig");
         const mutation_mask = sql.Access.bit(.insert) | sql.Access.bit(.update) | sql.Access.bit(.delete);
@@ -3416,6 +3721,54 @@ test "SQL privileges credential caps and policy aliases preserve native permissi
     try std.testing.expectEqual(@as(usize, 2), verified.value.roles.len);
     for (verified.value.roles) |name| try std.testing.expect(!std.mem.eql(u8, name, fake_alias));
     try std.testing.expect(std.mem.eql(u8, verified.value.roles[0], role_alias));
+    var managed = scope;
+    managed.table = "docs";
+    managed.database = "default";
+    managed.managed_table = .{ .namespace = "public", .physical_name = scope.table, .policy_id = @splat(17) };
+    const managed_grant: UserManager.ManagedSqlGrant = .{ .revision = 99, .required_role = role_alias[sql.role_alias_prefix.len..] };
+    const managed_token = try manager.signManagedSqlGrant(a, "alice", read_credential, "docs", delegation, secret, "cluster", managed, 100, managed_grant);
+    defer a.free(managed_token);
+    var managed_claims = try authority.verify(a, secret, "cluster", managed, 100, managed_token);
+    defer managed_claims.deinit();
+    try std.testing.expectEqual(@as(usize, 1), managed_claims.value.sql_roles.len);
+    try std.testing.expectEqualStrings(managed_grant.required_role, managed_claims.value.sql_roles[0]);
+    try std.testing.expectEqual(managed_grant.revision, managed_claims.value.auth_revision);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicySqlRolesAuthorized(a, "alice", read_credential, "docs", delegation, secret, "cluster", managed, 100));
+    try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "another", delegation, secret, "cluster", managed, 100, managed_grant));
+    var decrypt_grant = managed_grant;
+    decrypt_grant.decrypt_role = fake_alias[sql.role_alias_prefix.len..];
+    try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "docs", delegation, secret, "cluster", managed, 100, decrypt_grant));
+    const missing_role = fake_alias[sql.role_alias_prefix.len..];
+    const present_role: sql.Role = .{ .id = 2, .name = "doctor", .instance = @splat(2), .creator = .bootstrap };
+    const present_hex = std.fmt.bytesToHex(present_role.instance, .lower);
+    decrypt_grant.decrypt_role = null;
+    decrypt_grant.decrypt_roles = &.{ missing_role, &present_hex };
+    try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "docs", delegation, secret, "cluster", managed, 100, decrypt_grant));
+    var partial = delegation;
+    partial.roles = &.{ role, present_role };
+    const partial_token = try manager.signManagedSqlGrant(a, "alice", read_credential, "docs", partial, secret, "cluster", managed, 100, decrypt_grant);
+    defer a.free(partial_token);
+    var partial_claims = try authority.verify(a, secret, "cluster", managed, 100, partial_token);
+    defer partial_claims.deinit();
+    try std.testing.expectEqual(@as(usize, 2), partial_claims.value.sql_roles.len);
+    try std.testing.expectEqualStrings(&present_hex, partial_claims.value.sql_roles[0]);
+    try std.testing.expectEqualStrings(decrypt_grant.required_role, partial_claims.value.sql_roles[1]);
+    decrypt_grant.sql_projection = 3;
+    try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "docs", partial, secret, "cluster", managed, 100, decrypt_grant));
+    decrypt_grant.decrypt_roles = &.{&present_hex};
+    try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "docs", partial, secret, "cluster", managed, 100, decrypt_grant));
+    decrypt_grant.sql_projection = 2;
+    var complete = partial;
+    complete.roles = &.{ role, present_role, fake };
+    const projected_token = try manager.signManagedSqlGrant(a, "alice", read_credential, "docs", complete, secret, "cluster", managed, 100, decrypt_grant);
+    defer a.free(projected_token);
+    var projected_claims = try authority.verify(a, secret, "cluster", managed, 100, projected_token);
+    defer projected_claims.deinit();
+    try std.testing.expectEqual(@as(?u16, 2), projected_claims.value.sql_projection);
+    try std.testing.expectEqual(@as(usize, 2), projected_claims.value.sql_roles.len);
+    try std.testing.expectEqualStrings(&present_hex, projected_claims.value.sql_roles[0]);
+    try std.testing.expectEqualStrings(decrypt_grant.required_role, projected_claims.value.sql_roles[1]);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(a, "alice", read_credential, "another", .read, secret, "cluster", managed, 100));
     var mutation = delegation;
     mutation.required = sql.Access.bit(.insert);
     var normalization = scope;
@@ -3543,6 +3896,78 @@ test "row filter null api keys carry no durable restriction and single filters b
     try std.testing.expect(filter.allocation == null);
     try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"a\"}}", filter.json);
     try std.testing.expect(filter.json.ptr == restricted[0].filter.ptr);
+}
+
+test "usermgr conditional role and permission revocation reject stale regrants" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var permission = try Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try manager.createUser("alice", "secret", &.{permission});
+    defer user.deinit(a);
+    const role = "role:reader";
+    try manager.addRoleToUser("alice", role);
+    var first = try manager.userWithPolicyStamp("alice");
+    defer first.user.deinit(a);
+    try std.testing.expectEqual(user.instance_id, first.user.instance_id);
+    try manager.removeRoleIfCurrent("alice", role, &first.stamp);
+    try manager.addRoleToUser("alice", role);
+    try std.testing.expectError(error.AuthorizationChanged, manager.removeRoleIfCurrent("alice", role, &first.stamp));
+    try std.testing.expectError(error.AuthorizationChanged, manager.removePermissionIfCurrent("alice", "docs", .table, &first.stamp));
+    const roles = try manager.getRolesForUser("alice");
+    defer freeOwnedStrings(a, roles);
+    try std.testing.expectEqual(@as(usize, 1), roles.len);
+    try std.testing.expectEqualStrings(role, roles[0]);
+    try std.testing.expect(try manager.enforce("alice", .table, "docs", .read));
+    var current = try manager.userWithPolicyStamp("alice");
+    defer current.user.deinit(a);
+    try manager.removePermissionIfCurrent("alice", "docs", .table, &current.stamp);
+    try std.testing.expect(!try manager.enforce("alice", .table, "docs", .read));
+}
+
+test "usermgr.producer read snapshot fences policy changes between grant, execution and delivery" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var permission = try Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try manager.createUser("alice", "secret", &.{permission});
+    defer user.deinit(a);
+    var filter = try RowFilterEntry.initOwned(a, "docs", "{\"term\":{\"tenant\":\"a\"}}");
+    defer filter.deinit(a);
+    var key = try manager.createApiKey("alice", "producer", &.{permission}, &.{filter}, null);
+    defer key.deinit(a);
+    const principal = try std.fmt.allocPrint(a, "api-key:{s}", .{key.key.key_id});
+    defer a.free(principal);
+    const revision = manager.authorization_revision.load(.acquire);
+    try std.testing.expectError(error.Forbidden, manager.producerReadSnapshot(revision, "service:catalog"));
+    for ([_][]const u8{ "basic:alice", principal }, 0..) |credential, n| {
+        var snapshot = try manager.producerReadSnapshot(revision, credential);
+        defer snapshot.deinit(a);
+        try std.testing.expectEqualStrings("alice", snapshot.username);
+        try std.testing.expectEqual(user.instance_id, snapshot.user_instance_id);
+        try std.testing.expectEqual(n, snapshot.row_filter.len);
+        try manager.confirmReadRevision(revision, snapshot.username, snapshot.user_instance_id, credential);
+    }
+    try manager.setRowFilter("alice", "*", filter.filter);
+    try std.testing.expectError(error.Forbidden, manager.producerReadSnapshot(revision, principal));
+    try std.testing.expectError(error.Forbidden, manager.confirmReadRevision(revision, "alice", user.instance_id, principal));
+    const updated = manager.authorization_revision.load(.acquire);
+    var fresh = try manager.producerReadSnapshot(updated, principal);
+    defer fresh.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), fresh.row_filter.len);
+    try manager.deleteApiKey("alice", key.key.key_id);
+    try std.testing.expectError(error.Forbidden, manager.confirmReadRevision(updated, fresh.username, fresh.user_instance_id, principal));
+    try std.testing.expectError(error.Forbidden, manager.producerReadSnapshot(manager.authorization_revision.load(.acquire), principal));
 }
 
 test "inherited row filters preserve large same-scope policy boundaries" {

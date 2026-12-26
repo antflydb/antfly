@@ -809,6 +809,9 @@ test "read quorum replies are bound to the fresh challenge" {
     defer std.testing.allocator.free(response);
     const decoded = try W.decode(&key, 512, response);
     try W.verifyResponse(req, try W.tag(old), decoded);
+    // Preserve the published capability probe tag as range, snapshot and
+    // maintenance operations extend this protocol.
+    try std.testing.expectEqual(@as(u8, 44), @backingInt(W.Kind.capability_read_probe));
     var guarded = req;
     guarded.message = .{ .capability_read_probe = .{ .nonce = req.message.read_probe, .required = 1 } };
     const wire = try W.encode(std.testing.allocator, &key, 512, guarded);

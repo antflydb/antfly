@@ -124,11 +124,16 @@ fn identity(ptr: *anyopaque) replication_contract.Publisher.Identity {
 }
 
 fn admitRecord(mirror: ReplicationAsyncEffectMirror, request: replication_contract.Publisher.RecordAdmission) !void {
-    if (request.kind != .metadata_control or request.codec != .binary or
-        request.payload_bytes > replication_effects_mod.schema_owner_control.max_wire_bytes)
-        return error.UnsupportedReplicationRecordAdmission;
+    switch (request.kind) {
+        .metadata_control => if (request.codec != .binary or request.payload_bytes > replication_effects_mod.schema_owner_control.max_wire_bytes)
+            return error.UnsupportedReplicationRecordAdmission,
+        .restore_batch => if (request.codec != .json) return error.UnsupportedReplicationRecordAdmission,
+        else => return error.UnsupportedReplicationRecordAdmission,
+    }
     const primary = try runtimePrimary(mirror);
-    if (primary.identity.table_id != request.namespace.table_id or primary.identity.shard_id != request.namespace.shard_id)
+    const exact_namespace = request.kind == .metadata_control;
+    if (((exact_namespace or primary.identity.table_id != 0) and primary.identity.table_id != request.namespace.table_id) or
+        ((exact_namespace or primary.identity.shard_id != 0) and primary.identity.shard_id != request.namespace.shard_id))
         return error.IdentityNamespaceMismatch;
     const bytes = try @import("antfly_local_sources").storage_db_replication_record.encodedLen(request.payload_bytes);
     try primary.log.wal.admitAppendBytes(bytes);

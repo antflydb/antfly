@@ -1,0 +1,200 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import subprocess
+from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import requests
+
+import cluster_portable_backup as bench
+from cluster_portable_backup import seed_identified_batch
+
+
+def response(status, body):
+    result = requests.Response()
+    result.status_code = status
+    result._content = body.encode()
+    return result
+
+
+@pytest.fixture
+def cluster():
+    return SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://first-fixture", "http://second-fixture"],
+    )
+
+
+@pytest.mark.parametrize(
+    "interrupted",
+    [
+        requests.ConnectionError("response lost"),
+        response(503, "DeadlineExceeded"),
+        response(409, "write outcome unknown"),
+        response(500, '{"error":"Timeout","message":"batch failed"}'),
+        response(500, '{"error":"DeadlineExceeded","message":"batch failed"}'),
+    ],
+)
+def test_identified_seed_retries_keep_the_identity_and_body(
+    cluster, monkeypatch, interrupted
+):
+    monkeypatch.setattr("cluster_portable_backup.time.sleep", lambda _: None)
+    committed = response(201, '{"status":"committed","inserted":2}')
+    session = SimpleNamespace(post=Mock(side_effect=[interrupted, committed]))
+    documents = {"a": {"value": 1}, "b": {"value": 2}}
+
+    assert seed_identified_batch(cluster, session, "source", 17, 32, documents) == 1
+    assert session.post.call_count == 2
+    for coordinator, call in zip(
+        cluster.data_api_urls, session.post.call_args_list, strict=True
+    ):
+        assert call.args == (f"{coordinator}/tables/source/batch",)
+        assert call.kwargs["headers"] == {
+            "Idempotency-Key": "17:portable-benchmark-seed-32"
+        }
+        assert call.kwargs["json"] == {"sync_level": "write", "inserts": documents}
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (
+            response(409, "Idempotency-Key was already used for a different batch"),
+            "already used for a different batch",
+        ),
+        (
+            response(500, '{"error":"InternalFailure","message":"batch failed"}'),
+            "InternalFailure",
+        ),
+    ],
+)
+def test_identified_seed_surfaces_permanent_failures(cluster, failure, message):
+    session = SimpleNamespace(post=Mock(return_value=failure))
+    with pytest.raises(RuntimeError, match=message):
+        seed_identified_batch(cluster, session, "source", 17, 32, {"a": {"value": 1}})
+    assert session.post.call_count == 1
+
+
+def restore(tmp_path, receipt, backend="quepaxa"):
+    return bench.measure_restore(
+        SimpleNamespace(binary="antfly", restore_wait_seconds=30),
+        SimpleNamespace(backend=backend),
+        "http://first",
+        tmp_path / "copy.afe",
+        tmp_path / "scratch",
+        ["--keyring", tmp_path / "archive.key"],
+        tmp_path / "repository",
+        "restored",
+        receipt,
+    )
+
+
+def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch):
+    calls = []
+
+    def run(binary, *args, stdout, stderr, attempts):
+        calls.append(args)
+        attempts.append(
+            {"cpu_seconds": 1, "peak_rss_bytes": 10 if len(calls) == 1 else 5}
+        )
+        if len(calls) == 1:
+            stderr.write(bench.OWNER_REJECTION + b"\n")
+            raise subprocess.CalledProcessError(1, binary)
+        stdout.write(b'{"job_id":"12"}')
+        return attempts[-1]
+
+    monkeypatch.setattr(bench, "measure_cli", run)
+    monkeypatch.setattr(bench, "coordinator_url", lambda *a, **kw: "http://second")
+    receipt = BytesIO()
+    cost = restore(tmp_path, receipt)
+    first, second = calls
+    assert "--input" in first and "--keyring" in first
+    assert "--input" not in second and "--keyring" not in second
+    assert first[first.index("--backup-id") : -1] == second[1:-1]
+    assert second[second.index("--idempotency-key") + 1] == "paired-restore"
+    assert second[-1] == "http://second"
+    assert receipt.getvalue() == b'{"job_id":"12"}'
+    assert cost["admission_retries"] == 1
+    assert cost["cpu_seconds"] == 2
+    assert cost["peak_rss_bytes"] == 10
+
+
+@pytest.mark.parametrize(
+    "message,receipt,backend,count",
+    [
+        (bench.OWNER_REJECTION, b'{"job_id":"42"}', "quepaxa", 1),
+        (bench.OWNER_REJECTION, b"", "raft", 1),
+        (b"API error 503: unavailable", b"", "quepaxa", 1),
+        (b"connection reset", b"", "quepaxa", 1),
+        (bench.OWNER_REJECTION, b"", "quepaxa", 3),
+    ],
+)
+def test_restore_owner_handoff_is_bounded(
+    tmp_path, monkeypatch, message, receipt, backend, count
+):
+    def reject(binary, *args, stdout, stderr, attempts):
+        stderr.write(message)
+        stdout.write(receipt)
+        raise subprocess.CalledProcessError(1, binary)
+
+    run = Mock(side_effect=reject)
+    monkeypatch.setattr(bench, "measure_cli", run)
+    monkeypatch.setattr(bench, "coordinator_url", lambda *a, **kw: "http://second")
+    with pytest.raises(subprocess.CalledProcessError):
+        restore(tmp_path, BytesIO(), backend)
+    assert run.call_count == count
+
+
+@pytest.mark.parametrize("failure", [requests.ConnectionError(), requests.Timeout()])
+def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure):
+    cluster = SimpleNamespace(
+        backend="quepaxa",
+        metadata_public_urls=["http://a", "http://b"],
+        metadata_admin_urls=["http://admin-a", "http://admin-b"],
+    )
+    get = Mock(side_effect=[failure, response(200, "[]")])
+    monkeypatch.setattr(requests, "get", get)
+    assert bench.coordinator_url(cluster, restore=True) == "http://admin-b"
+    assert get.call_count == 2
+
+
+def test_verified_store_counts_cover_each_voter_and_group():
+    groups = {71, 72, 73}
+    voters = (4, 5, 6)
+    stores = {f"directory-{n}": n for n in range(30)}
+    for group in groups:
+        for voter in voters:
+            stores[f"quepaxa-wal/abcd/12/{group}/1/{voter}"] = len(stores)
+    assert bench.verified_store_counts(stores, groups, voters) == {
+        "consensus_wal": 9,
+        "other_directories": 30,
+    }
+    with pytest.raises(ValueError, match="duplicate protected"):
+        bench.verified_store_counts(stores | {"directory-1": 0}, groups, voters)
+    del stores["directory-1"]
+    with pytest.raises(ValueError, match="incomplete"):
+        bench.verified_store_counts(stores, groups, voters)
+    stores["directory-1"] = 1
+    del stores["quepaxa-wal/abcd/12/71/1/4"]
+    with pytest.raises(ValueError, match="missing consensus"):
+        bench.verified_store_counts(stores | {"other": 30}, groups, voters)
+    for wrong in ("71/2/4", "71/1/5", "74/1/4", "71/1/7"):
+        with pytest.raises(ValueError, match="unexpected or duplicate"):
+            bench.verified_store_counts(
+                stores | {f"quepaxa-wal/abcd/13/{wrong}": 30}, groups, voters
+            )

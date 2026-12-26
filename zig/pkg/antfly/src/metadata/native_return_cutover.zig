@@ -19,7 +19,8 @@ const handoff = @import("../replication/handoff.zig");
 pub const readiness = @import("../replication/return_readiness.zig");
 const group_ids = @import("antfly_local_sources").common_group_ids;
 
-pub const max_bytes = 512 * 1024;
+// Up to 255 destination voters, each with a base64 ML-DSA-87 proof.
+pub const max_bytes = 3 * 1024 * 1024;
 
 pub const Command = struct {
     plan: handoff.ReturnPlan,
@@ -40,8 +41,8 @@ pub const Command = struct {
         }
     }
 
-    pub fn destination(self: Command, node: u64) ?readiness.Receipt {
-        for (self.ready) |item| if (item.node_id == node) return item;
+    pub fn destination(self: Command, node: u64) ?*const readiness.Receipt {
+        for (self.ready) |*item| if (item.node_id == node) return item;
         return null;
     }
 

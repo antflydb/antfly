@@ -2010,7 +2010,7 @@ test "external lake cold ranked highlights survive restart with no provider byte
     denied.get_range_alloc_with_cancellation = null;
     var first_score: f32 = 0;
     for (0..2) |process| {
-        var cache = Cache.init(a);
+        var cache = Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         try cache.ensurePersistent(io_impl.io(), root, .{}, .{});
         if (process == 1) store.vtable = &denied;
@@ -2321,7 +2321,7 @@ test "external lake packed text ranges reduce requests and authenticate sparse r
     const cache_root = try std.fs.path.join(a, &.{ directory.path(), "range-cache" });
     defer a.free(cache_root);
     {
-        var restart_cache = local.serverless_query_lake_serving_cache.Cache.init(a);
+        var restart_cache = local.serverless_query_lake_serving_cache.Cache.initWithPersistence(a, null, .plaintext);
         defer restart_cache.deinit();
         try restart_cache.ensurePersistent(io_impl.io(), cache_root, .{}, .{});
         const cached: artifacts.CachedRead = .{ .cache = &restart_cache, .scope = @splat(4), .context = .{ .io = io_impl.io() } };
@@ -2332,7 +2332,7 @@ test "external lake packed text ranges reduce requests and authenticate sparse r
         try std.testing.expectEqual(@as(usize, 1), Observed.reads);
     }
     {
-        var restart_cache = local.serverless_query_lake_serving_cache.Cache.init(a);
+        var restart_cache = local.serverless_query_lake_serving_cache.Cache.initWithPersistence(a, null, .plaintext);
         defer restart_cache.deinit();
         try restart_cache.ensurePersistent(io_impl.io(), cache_root, .{}, .{});
         const cached: artifacts.CachedRead = .{ .cache = &restart_cache, .scope = @splat(4), .context = .{ .io = io_impl.io() } };

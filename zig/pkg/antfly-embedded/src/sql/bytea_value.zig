@@ -181,3 +181,16 @@ test "SQL bytea streaming hex and JSON preserve every octet across chunk boundar
         try std.testing.expectError(error.SqlProgramLimitExceeded, writeJson(&none, raw, expected.len + 2));
     }
 }
+
+/// The shared relational blob representation contains base64 for document
+/// and replication consumers. PostgreSQL binary and text bind parameters go
+/// through their own wire decoders.
+pub fn fromStorageAlloc(a: A, encoded: []const u8, limit: usize) ![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const len = decoder.calcSizeForSlice(encoded) catch return error.SqlInvalidTextRepresentation;
+    if (len > limit) return error.SqlProgramLimitExceeded;
+    const bytes = try a.alloc(u8, len);
+    errdefer a.free(bytes);
+    decoder.decode(bytes, encoded) catch return error.SqlInvalidTextRepresentation;
+    return bytes;
+}

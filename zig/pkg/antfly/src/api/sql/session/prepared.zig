@@ -62,11 +62,12 @@ pub const Binding = struct {
     revision: u64,
     /// Binds an immutable native lifetime independently of schema-version reuse.
     sql_persistence_fingerprint: ?[32]u8 = null,
+    managed_relational: ?@import("antfly_local_sources").system_catalog_domain.ManagedRelationalVersion = null,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "sql_persistence_fingerprint")) self.sql_persistence_fingerprint != null else true;
+            const emit = if (comptime std.mem.eql(u8, name, "sql_persistence_fingerprint")) self.sql_persistence_fingerprint != null else if (comptime std.mem.eql(u8, name, "managed_relational")) self.managed_relational != null else true;
             if (emit) {
                 try jw.objectField(name);
                 try jw.write(@field(self, name));
@@ -77,7 +78,7 @@ pub const Binding = struct {
 
     pub fn from(table: catalog.Table) !Binding {
         const scope = table.scope orelse return error.InvalidSqlBackendResponse;
-        return .{ .kind = if (table.graph != null) .graph else .table, .graph_pattern_hash = if (table.graph) |graph| std.hash.Wyhash.hash(0x67726170685f7371, graph.definition.query.source) else 0, .database = scope.database, .namespace = scope.namespace, .name = scope.name, .physical_name = table.physical_name, .id = table.id, .schema_version = table.schema_version, .revision = scope.revision, .sql_persistence_fingerprint = if (table.sql_persistence) |descriptor| try descriptor.fingerprint() else null };
+        return .{ .kind = if (table.graph != null) .graph else .table, .graph_pattern_hash = if (table.graph) |graph| std.hash.Wyhash.hash(0x67726170685f7371, graph.definition.query.source) else 0, .database = scope.database, .namespace = scope.namespace, .name = scope.name, .physical_name = table.physical_name, .id = table.id, .schema_version = table.schema_version, .revision = scope.revision, .managed_relational = table.managed_relational, .sql_persistence_fingerprint = if (table.sql_persistence) |descriptor| try descriptor.fingerprint() else null };
     }
 
     pub fn verify(bindings: []const Binding, table: catalog.Table) !void {
@@ -85,7 +86,7 @@ pub const Binding = struct {
         for (bindings) |entry| {
             if (entry.kind != current.kind or entry.graph_pattern_hash != current.graph_pattern_hash) continue;
             if (!std.mem.eql(u8, entry.database, current.database) or !std.mem.eql(u8, entry.namespace, current.namespace) or !std.mem.eql(u8, entry.name, current.name)) continue;
-            if (entry.id != current.id or entry.schema_version != current.schema_version or entry.revision != current.revision or !std.meta.eql(entry.sql_persistence_fingerprint, current.sql_persistence_fingerprint) or !std.mem.eql(u8, entry.physical_name, current.physical_name)) return error.CatalogGenerationChanged;
+            if (entry.id != current.id or entry.schema_version != current.schema_version or entry.revision != current.revision or !std.meta.eql(entry.sql_persistence_fingerprint, current.sql_persistence_fingerprint) or !std.meta.eql(entry.managed_relational, current.managed_relational) or !std.mem.eql(u8, entry.physical_name, current.physical_name)) return error.CatalogGenerationChanged;
             return;
         }
         return error.CatalogGenerationChanged;

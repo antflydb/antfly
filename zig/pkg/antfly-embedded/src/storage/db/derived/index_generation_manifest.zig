@@ -24,12 +24,37 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 
 const Allocator = std.mem.Allocator;
 const Storage = @import("../../lsm_backend.zig").Storage;
-const file_name = ".antfly-index-generation";
+const Protection = @import("../../lsm_backend/wal_cipher.zig").Protection;
+const frame = @import("../../lsm_backend/wal_checkpoint.zig");
+pub const file_name = ".antfly-index-generation";
 const magic = "AFIDXGN1";
 const legacy_version: u32 = 1;
 const version: u32 = 2;
 const max_index_name_bytes: usize = 4 * 1024;
-const max_manifest_bytes: usize = 8 * 1024;
+pub const max_manifest_bytes: usize = 8 * 1024;
+
+/// Bind the receipt to its published shadow root and logical index without
+/// coupling it to the absolute location of the database. Restore writes the
+/// receipt before it renames the canonical directory into its final place.
+pub const Context = struct {
+    files: ?Storage = null,
+    parent: ?*const Protection = null,
+    publication_path: ?[]const u8 = null,
+
+    fn derive(self: Context, path: []const u8) !?Protection {
+        const parent = self.parent orelse return null;
+        try parent.requireIndexMetadata();
+        const target = self.publication_path orelse path;
+        const indexes = std.fs.path.dirname(target) orelse return error.InvalidIndexGenerationManifest;
+        const shadow = std.fs.path.dirname(indexes) orelse return error.InvalidIndexGenerationManifest;
+        if (!std.mem.eql(u8, std.fs.path.basename(indexes), "indexes")) return error.InvalidIndexGenerationManifest;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(std.fs.path.basename(shadow));
+        hash.update("/");
+        hash.update(std.fs.path.basename(target));
+        return parent.deriveIndex(&hash.finalResult(), "antfly/directory/index-generation/v1");
+    }
+};
 
 pub const PhysicalFormat = enum(u16) {
     /// Generic LSM-backed physical generation used by pre-native indexes and
@@ -92,11 +117,11 @@ pub fn writeReadyForPhysicalFormat(
     ready_applied_sequence: u64,
     physical_format: PhysicalFormat,
 ) !void {
-    return writeReadyForPhysicalFormatWithStorage(null, alloc, index_path, generation_id, index_name, config_hash, ready_applied_sequence, physical_format);
+    return writeReadyForPhysicalFormatWithStorage(.{}, alloc, index_path, generation_id, index_name, config_hash, ready_applied_sequence, physical_format);
 }
 
 pub fn writeReadyForPhysicalFormatWithStorage(
-    storage: ?Storage,
+    context: Context,
     alloc: Allocator,
     index_path: []const u8,
     generation_id: u128,
@@ -110,9 +135,14 @@ pub fn writeReadyForPhysicalFormatWithStorage(
     }
     const path = try manifestPathAlloc(alloc, index_path);
     defer alloc.free(path);
-    const raw = try encode(alloc, generation_id, index_name, config_hash, ready_applied_sequence, physical_format);
-    defer alloc.free(raw);
-    if (storage) |files| {
+    const plain = try encode(alloc, generation_id, index_name, config_hash, ready_applied_sequence, physical_format);
+    defer alloc.free(plain);
+    defer if (context.parent != null) std.crypto.secureZero(u8, plain);
+    var scope = try context.derive(index_path);
+    defer if (scope) |*key| key.deinit();
+    const raw = if (scope) |*key| try frame.seal(alloc, key, plain) else plain;
+    defer if (context.parent != null) alloc.free(raw);
+    if (context.files) |files| {
         try files.createDirPath(index_path);
         const staging = try std.fmt.allocPrint(alloc, "{s}.tmp", .{path});
         defer alloc.free(staging);
@@ -154,17 +184,34 @@ pub fn writeReadyForPhysicalFormatWithStorage(
 }
 
 pub fn load(alloc: Allocator, index_path: []const u8) !Manifest {
-    return loadWithStorage(null, alloc, index_path);
+    return loadWithStorage(.{}, alloc, index_path);
 }
 
-pub fn loadWithStorage(storage: ?Storage, alloc: Allocator, index_path: []const u8) !Manifest {
+pub fn loadWithStorage(context: Context, alloc: Allocator, index_path: []const u8) !Manifest {
     const path = try manifestPathAlloc(alloc, index_path);
     defer alloc.free(path);
-    const raw = if (storage) |files|
+    const raw = if (context.files) |files|
         try files.readFileAlloc(alloc, path, max_manifest_bytes)
     else
         try readLocalManifestAlloc(alloc, path);
     defer alloc.free(raw);
+    return decodeWithContext(context, alloc, index_path, raw);
+}
+
+/// Verify an already pinned read without reopening the path during an audit.
+pub fn decodeWithContext(context: Context, alloc: Allocator, index_path: []const u8, raw: []const u8) !Manifest {
+    if (raw.len > max_manifest_bytes) return error.InvalidIndexGenerationManifest;
+    var scope = try context.derive(index_path);
+    if (scope) |*key| {
+        defer key.deinit();
+        const plain = frame.open(alloc, key, raw) catch |err| switch (err) {
+            error.InvalidManifest, error.LsmProtectionModeMismatch, error.AuthenticationFailed => return error.InvalidIndexGenerationManifest,
+            else => return err,
+        };
+        defer alloc.free(plain);
+        defer std.crypto.secureZero(u8, plain);
+        return decode(alloc, plain);
+    }
     return try decode(alloc, raw);
 }
 
@@ -186,11 +233,11 @@ pub fn validateReady(
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !u64 {
-    return validateReadyWithStorage(null, alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
+    return validateReadyWithStorage(.{}, alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
 }
 
 pub fn validateReadyWithStorage(
-    storage: ?Storage,
+    context: Context,
     alloc: Allocator,
     index_path: []const u8,
     expected_generation_id: ?u128,
@@ -198,7 +245,7 @@ pub fn validateReadyWithStorage(
     expected_config_hash: u64,
 ) !u64 {
     return switch (try certifyReadyWithStorage(
-        storage,
+        context,
         alloc,
         index_path,
         expected_generation_id,
@@ -219,18 +266,18 @@ pub fn certifyReady(
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !ReadyCertification {
-    return certifyReadyWithStorage(null, alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
+    return certifyReadyWithStorage(.{}, alloc, index_path, expected_generation_id, expected_index_name, expected_config_hash);
 }
 
 pub fn certifyReadyWithStorage(
-    storage: ?Storage,
+    context: Context,
     alloc: Allocator,
     index_path: []const u8,
     expected_generation_id: ?u128,
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !ReadyCertification {
-    var manifest = loadWithStorage(storage, alloc, index_path) catch |err| switch (err) {
+    var manifest = loadWithStorage(context, alloc, index_path) catch |err| switch (err) {
         error.FileNotFound => return .missing,
         error.InvalidIndexGenerationManifest,
         error.FileTooBig,
@@ -425,14 +472,62 @@ test "index generation manifest external storage preserves certification (#1210)
     var files = @import("../../lsm_backend/mod.zig").MemoryStorage.init(alloc);
     defer files.deinit();
     const path = "/virtual/shadow/indexes/img";
-    try writeReadyForPhysicalFormatWithStorage(files.storage(), alloc, path, 91, "img", 44, 123, .dense_native_v2);
-    try std.testing.expectEqual(@as(u64, 123), try validateReadyWithStorage(files.storage(), alloc, path, 91, "img", 44));
-    try std.testing.expectError(error.IndexGenerationManifestMismatch, validateReadyWithStorage(files.storage(), alloc, path, 92, "img", 44));
+    try writeReadyForPhysicalFormatWithStorage(.{ .files = files.storage() }, alloc, path, 91, "img", 44, 123, .dense_native_v2);
+    try std.testing.expectEqual(@as(u64, 123), try validateReadyWithStorage(.{ .files = files.storage() }, alloc, path, 91, "img", 44));
+    try std.testing.expectError(error.IndexGenerationManifestMismatch, validateReadyWithStorage(.{ .files = files.storage() }, alloc, path, 92, "img", 44));
     const manifest_path = try manifestPathAlloc(alloc, path);
     defer alloc.free(manifest_path);
     const raw = try files.storage().readFileAlloc(alloc, manifest_path, max_manifest_bytes);
     defer alloc.free(raw);
     raw[0] ^= 1;
     try files.storage().writeFileAbsolute(manifest_path, raw);
-    try std.testing.expectError(error.InvalidIndexGenerationManifest, validateReadyWithStorage(files.storage(), alloc, path, 91, "img", 44));
+    try std.testing.expectError(error.InvalidIndexGenerationManifest, validateReadyWithStorage(.{ .files = files.storage() }, alloc, path, 91, "img", 44));
+}
+
+test "index generation manifest inherits directory protection through staging and publication" {
+    const a = std.testing.allocator;
+    var files = @import("../../lsm_backend/mod.zig").MemoryStorage.init(a);
+    defer files.deinit();
+    const storage = files.storage();
+    var parent = Protection.initForDirectory(std.testing.io, &@splat(1), @splat(2));
+    defer parent.deinit();
+    var other = Protection.initForDirectory(std.testing.io, &@splat(1), @splat(3));
+    defer other.deinit();
+    const context = Context{ .files = storage, .parent = &parent };
+    const name = "sensitive-index-identifier";
+    const path = "/db/.repair-shadow-42/indexes/" ++ name;
+    const canonical = "/db/indexes/" ++ name;
+    const target = path ++ "/" ++ file_name;
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, writeReadyForPhysicalFormatWithStorage(context, a, path, 42, name, 44, 123, .dense_native_v2));
+    try std.testing.expectError(error.FileNotFound, storage.readFileAlloc(a, target, max_manifest_bytes));
+    parent.index_format = .graph;
+    other.index_format = .graph;
+    for ([_]@import("../../lsm_backend/wal_cipher.zig").Suite{.aes256_gcm}) |suite| {
+        parent.setWriteSuite(suite);
+        var staging = context;
+        staging.publication_path = path;
+        try writeReadyForPhysicalFormatWithStorage(staging, a, canonical, 42, name, 44, 123, .dense_native_v2);
+        const wire = try storage.readFileAlloc(a, canonical ++ "/" ++ file_name, max_manifest_bytes);
+        defer a.free(wire);
+        try std.testing.expectEqual(suite == .aes256_gcm, frame.isAesVersion(frame.version(wire)));
+        try std.testing.expect(std.mem.indexOf(u8, wire, name) == null);
+        try std.testing.expect(!std.mem.startsWith(u8, wire, magic));
+        try storage.createDirPath(path);
+        try storage.writeFileAbsolute(target, wire);
+        try std.testing.expectEqual(@as(u64, 123), try validateReadyWithStorage(context, a, path, 42, name, 44));
+        try std.testing.expectError(error.IndexGenerationManifestMismatch, validateReadyWithStorage(context, a, path, 43, name, 44));
+        try std.testing.expectError(error.InvalidIndexGenerationManifest, loadWithStorage(.{ .files = storage, .parent = &other }, a, path));
+        for ([_][]const u8{ "/db/.repair-shadow-43/indexes/" ++ name, "/db/.repair-shadow-42/indexes/other" }) |sibling| {
+            try storage.createDirPath(sibling);
+            const sibling_path = try manifestPathAlloc(a, sibling);
+            defer a.free(sibling_path);
+            try storage.writeFileAbsolute(sibling_path, wire);
+            try std.testing.expectError(error.InvalidIndexGenerationManifest, loadWithStorage(context, a, sibling));
+        }
+        wire[wire.len - 1] ^= 1;
+        try storage.writeFileAbsolute(target, wire);
+        try std.testing.expectError(error.InvalidIndexGenerationManifest, loadWithStorage(context, a, path));
+        try writeReadyForPhysicalFormatWithStorage(.{ .files = storage }, a, path, 42, name, 44, 123, .dense_native_v2);
+        try std.testing.expectError(error.InvalidIndexGenerationManifest, validateReadyWithStorage(context, a, path, 42, name, 44));
+    }
 }

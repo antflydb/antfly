@@ -38,7 +38,7 @@ pub const Entry = struct {
             owner.schema_json.len > 1024 * 1024 or owner.indexes_json.len > 1024 * 1024 or
             owner.restore != null or owner.restore_bootstrap_json.len != 0 or owner.initial_child_bootstrap_json.len != 0 or
             owner.restore_cancel_recovery or owner.restore_ha_replay) return error.InvalidReplicatedBatch;
-        if (owner.table_storage) |storage| if (storage.engine != .local) return error.InvalidReplicatedBatch;
+        try owner.requireRaftLocalPrimary();
     }
 
     pub fn rowBatch(self: Entry, a: std.mem.Allocator) !batch_api.OwnedBatchRequest {

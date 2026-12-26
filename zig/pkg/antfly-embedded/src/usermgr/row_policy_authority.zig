@@ -124,7 +124,21 @@ pub const Purpose = enum {
     }
 };
 
+pub const ManagedTable = struct {
+    policy_id: [16]u8,
+    namespace: []const u8,
+    physical_name: []const u8,
+
+    pub fn valid(self: ManagedTable) bool {
+        return !std.mem.allEqual(u8, &self.policy_id, 0) and validName(self.namespace) and
+            self.physical_name.len != 0 and self.physical_name.len <= 1024 and
+            std.mem.indexOfScalar(u8, self.physical_name, 0) == null and std.unicode.utf8ValidateSlice(self.physical_name);
+    }
+};
+
 pub const Scope = struct {
+    /// Immutable managed enrollment. Bound as authenticated data in m1 proofs.
+    managed_table: ?ManagedTable = null,
     // Admission-only fences. Never serialized as authority by the signer.
     admitted_instance: ?[16]u8 = null,
     admitted_metadata: ?[]const u8 = null,
@@ -163,6 +177,10 @@ pub const PinnedRoles = struct {
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
+    document_projection: []const []const u8 = &.{},
+    /// Bit i selects private column i in the signed policy generation.
+    sql_projection: ?u16 = null,
+    managed_principal_instance: ?[16]u8 = null,
     auth_revision: u64,
 };
 
@@ -176,6 +194,10 @@ pub const Payload = struct {
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
+    document_projection: []const []const u8 = &.{},
+    /// Bit i selects private column i in the signed policy generation.
+    sql_projection: ?u16 = null,
+    managed_principal_instance: ?[16]u8 = null,
     auth_revision: u64,
     table_id: u64,
     table: []const u8,
@@ -186,7 +208,44 @@ pub const Payload = struct {
     expires: i64,
     purpose: Purpose = .ordinary,
 
+    /// Protected document leaves are strings below object keys. Match the
+    /// same dotted prefixes and single-component wildcards as projectLookupView.
+    /// Exclusions run after all includes, regardless of their wire order.
+    pub fn selectsDocumentPath(self: *const Payload, path: []const u8) bool {
+        var has_include = false;
+        var included = false;
+        for (self.document_projection) |pattern| {
+            const exclude = std.mem.startsWith(u8, pattern, "-");
+            if (!exclude) has_include = true;
+            var parts = std.mem.tokenizeScalar(u8, if (exclude) pattern[1..] else pattern, '.');
+            var keys = std.mem.tokenizeScalar(u8, path, '.');
+            var matches = false;
+            while (parts.next()) |part| {
+                const key = keys.next() orelse {
+                    matches = false;
+                    break;
+                };
+                matches = std.mem.eql(u8, part, "*") or std.mem.eql(u8, part, key);
+                if (!matches) break;
+            }
+            if (!matches) continue;
+            if (exclude) return false;
+            included = true;
+        }
+        return !has_include or included;
+    }
+
     pub fn jsonStringify(self: Payload, writer: anytype) !void {
+        // A managed grant must bind both its tenant and its projection.
+        // Never let a narrower wire layout discard either claim.
+        if (self.tenant_id != null and (self.document_projection.len != 0 or self.sql_projection != null or self.managed_principal_instance != null)) {
+            try writer.beginObject();
+            inline for (comptime std.meta.fieldNames(Payload)) |name| {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+            return writer.endObject();
+        }
         // Preserve the canonical wire shape of existing proofs without
         // attributes. Older readers reject unknown claims.
         if (self.tenant_id != null) return writer.write(.{
@@ -206,6 +265,49 @@ pub const Payload = struct {
             .access = self.access,
             .expires = self.expires,
             .purpose = self.purpose,
+        });
+        // Strict older readers reject projected grants. Keep all ordinary
+        // proofs byte-compatible and never retry a projected read without it.
+        if (self.document_projection.len != 0) return writer.write(.{
+            .principal = self.principal,
+            .roles = self.roles,
+            .document_projection = self.document_projection,
+            .auth_revision = self.auth_revision,
+            .table_id = self.table_id,
+            .table = self.table,
+            .database = self.database,
+            .policy_generation = self.policy_generation,
+            .catalog_epoch = self.catalog_epoch,
+            .access = self.access,
+            .expires = self.expires,
+        });
+        if (self.sql_projection) |mask| return writer.write(.{
+            .principal = self.principal,
+            .roles = self.roles,
+            .sql_roles = self.sql_roles,
+            .sql_projection = mask,
+            .auth_revision = self.auth_revision,
+            .table_id = self.table_id,
+            .table = self.table,
+            .database = self.database,
+            .policy_generation = self.policy_generation,
+            .catalog_epoch = self.catalog_epoch,
+            .access = self.access,
+            .expires = self.expires,
+        });
+        if (self.managed_principal_instance) |instance| return writer.write(.{
+            .principal = self.principal,
+            .roles = self.roles,
+            .sql_roles = self.sql_roles,
+            .managed_principal_instance = instance,
+            .auth_revision = self.auth_revision,
+            .table_id = self.table_id,
+            .table = self.table,
+            .database = self.database,
+            .policy_generation = self.policy_generation,
+            .catalog_epoch = self.catalog_epoch,
+            .access = self.access,
+            .expires = self.expires,
         });
         if (self.partition != null) return writer.write(.{ .partition = self.partition, .principal = self.principal, .policy_principal = self.policy_principal, .setting_principal = self.setting_principal, .roles = self.roles, .sql_roles = self.sql_roles, .auth_revision = self.auth_revision, .table_id = self.table_id, .table = self.table, .database = self.database, .policy_generation = self.policy_generation, .catalog_epoch = self.catalog_epoch, .access = self.access, .expires = self.expires, .purpose = self.purpose });
         if (self.sql_roles.len != 0) return writer.write(.{
@@ -279,6 +381,9 @@ pub fn sign(
     now_seconds: i64,
 ) ![]u8 {
     if (secret.len < 32 or issuer.len == 0) return error.RowPolicyAuthorityUnavailable;
+    if (scope.managed_table) |managed| {
+        if (scope.partition != null or !managed.valid()) return error.InvalidRowPolicyPrincipal;
+    }
     if (scope.partition) |route| {
         route.validate() catch return error.InvalidRowPolicyPrincipal;
         if (scope.table_id != route.child_id) return error.InvalidRowPolicyPrincipal;
@@ -295,7 +400,12 @@ pub fn sign(
         role_bytes += role.len + 3;
         if (role_bytes > maximum_payload_bytes) return error.InvalidRowPolicyPrincipal;
     }
+    if (!validManagedProjection(pinned, scope)) return error.InvalidRowPolicyPrincipal;
     if (!validRoleClaims(pinned.roles, pinned.sql_roles)) return error.InvalidRowPolicyPrincipal;
+    if (pinned.managed_principal_instance) |instance| {
+        if (!validManagedPrincipal(instance, scope, pinned.sql_roles) or
+            pinned.policy_principal != null or pinned.setting_principal != null) return error.InvalidRowPolicyPrincipal;
+    }
     if (pinned.policy_principal) |principal| {
         if (!validName(principal) or scope.access != .read) return error.InvalidRowPolicyPrincipal;
     }
@@ -312,7 +422,10 @@ pub fn sign(
         .setting_principal = pinned.setting_principal,
         .tenant_id = pinned.tenant_id,
         .roles = pinned.roles,
+        .document_projection = pinned.document_projection,
+        .sql_projection = pinned.sql_projection,
         .sql_roles = pinned.sql_roles,
+        .managed_principal_instance = pinned.managed_principal_instance,
         .auth_revision = pinned.auth_revision,
         .table_id = scope.table_id,
         .table = scope.table,
@@ -330,9 +443,9 @@ pub fn sign(
     const encoded = try alloc.alloc(u8, payload_size);
     defer alloc.free(encoded);
     _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
-    const mac = digest(secret, issuer, encoded);
+    const mac = digest(secret, issuer, encoded, scope.managed_table);
     const hex = std.fmt.bytesToHex(mac, .lower);
-    return std.fmt.allocPrint(alloc, "{s}:{s}:{s}", .{ if (scope.partition != null) "p1" else "v1", encoded, &hex });
+    return std.fmt.allocPrint(alloc, "{s}:{s}:{s}", .{ proofPrefix(scope.partition != null, scope.managed_table), encoded, &hex });
 }
 
 /// The returned parsed value owns the verified principal and role slices.
@@ -344,14 +457,15 @@ pub fn verify(
     now_seconds: i64,
     token: []const u8,
 ) !std.json.Parsed(Payload) {
-    var parsed = try decodeAuthenticated(alloc, secret, issuer, token, scope.partition != null);
+    var parsed = try decodeAuthenticated(alloc, secret, issuer, token, scope.partition != null, scope.managed_table);
     errdefer parsed.deinit();
     try requireScope(parsed.value, scope, now_seconds);
     return parsed;
 }
 
 pub fn verifyPartition(alloc: std.mem.Allocator, secret: []const u8, issuer: []const u8, scope: Scope, member: @import("../system_catalog/table_partitions.zig").Membership, now_seconds: i64, token: []const u8) !std.json.Parsed(Payload) {
-    var parsed = try decodeAuthenticated(alloc, secret, issuer, token, true);
+    if (scope.managed_table != null) return error.Forbidden;
+    var parsed = try decodeAuthenticated(alloc, secret, issuer, token, true, null);
     errdefer parsed.deinit();
     const route = parsed.value.partition orelse return error.Forbidden;
     try route.require(member);
@@ -363,17 +477,22 @@ pub fn verifyPartition(alloc: std.mem.Allocator, secret: []const u8, issuer: []c
     return parsed;
 }
 
-fn decodeAuthenticated(alloc: std.mem.Allocator, secret: []const u8, issuer: []const u8, token: []const u8, partition: bool) !std.json.Parsed(Payload) {
+fn proofPrefix(partition: bool, managed_table: ?ManagedTable) []const u8 {
+    return if (managed_table != null) "m1" else if (partition) "p1" else "v1";
+}
+
+fn decodeAuthenticated(alloc: std.mem.Allocator, secret: []const u8, issuer: []const u8, token: []const u8, partition: bool, managed_table: ?ManagedTable) !std.json.Parsed(Payload) {
     if (secret.len < 32 or issuer.len == 0) return error.RowPolicyAuthorityUnavailable;
     if (token.len > maximum_token_bytes) return error.Forbidden;
+    if (managed_table) |managed| if (partition or !managed.valid()) return error.Forbidden;
     var parts = std.mem.splitScalar(u8, token, ':');
-    if (!std.mem.eql(u8, parts.next() orelse "", if (partition) "p1" else "v1")) return error.Forbidden;
+    if (!std.mem.eql(u8, parts.next() orelse "", proofPrefix(partition, managed_table))) return error.Forbidden;
     const encoded = parts.next() orelse return error.Forbidden;
     const signature = parts.next() orelse return error.Forbidden;
     if (parts.next() != null or signature.len != 64) return error.Forbidden;
     var provided: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&provided, signature) catch return error.Forbidden;
-    const expected = digest(secret, issuer, encoded);
+    const expected = digest(secret, issuer, encoded, managed_table);
     if (!std.crypto.timing_safe.eql([32]u8, expected, provided)) return error.Forbidden;
 
     const payload_size = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(encoded) catch return error.Forbidden;
@@ -402,12 +521,39 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
         value.expires < now_seconds or value.expires > now_seconds +| ttl_seconds)
         return error.Forbidden;
     for (value.roles) |role| if (!validName(role)) return error.Forbidden;
+    if ((value.document_projection.len != 0 or value.sql_projection != null) and value.purpose != .ordinary) return error.Forbidden;
+    if (!validManagedProjection(value, scope)) return error.Forbidden;
     if (!validRoleClaims(value.roles, value.sql_roles)) return error.Forbidden;
+    if (value.managed_principal_instance) |instance| {
+        if (!validManagedPrincipal(instance, scope, value.sql_roles) or
+            value.purpose != .ordinary or value.policy_principal != null or value.setting_principal != null) return error.Forbidden;
+    }
     if (value.policy_principal) |principal| {
         if (!validName(principal) or value.access != .read) return error.Forbidden;
     }
     if (value.tenant_id) |tenant| if (!validName(tenant)) return error.Forbidden;
     if (value.setting_principal) |principal| if (!validName(principal)) return error.Forbidden;
+}
+
+fn validManagedProjection(claims: anytype, scope: Scope) bool {
+    if (claims.document_projection.len == 0 and claims.sql_projection == null) return true;
+    if (scope.managed_table == null or scope.partition != null or scope.access != .read or
+        scope.purpose != .ordinary or claims.managed_principal_instance != null or
+        claims.policy_principal != null or claims.setting_principal != null) return false;
+    if (claims.sql_projection) |mask|
+        return mask != 0 and claims.sql_roles.len != 0 and claims.document_projection.len == 0;
+    if (claims.sql_roles.len != 0) return false;
+    var remaining: usize = maximum_token_bytes;
+    for (claims.document_projection) |field| {
+        if (field.len >= remaining or !std.unicode.utf8ValidateSlice(field)) return false;
+        remaining -= field.len + 1;
+    }
+    return true;
+}
+
+fn validManagedPrincipal(instance: [16]u8, scope: Scope, sql_roles: []const []const u8) bool {
+    return scope.managed_table != null and scope.partition == null and scope.purpose == .ordinary and
+        scope.access == .write and sql_roles.len != 0 and !std.mem.allEqual(u8, &instance, 0);
 }
 
 fn validRoleClaims(roles: []const []const u8, instances: []const []const u8) bool {
@@ -440,11 +586,19 @@ fn validName(name: []const u8) bool {
         std.mem.indexOfScalar(u8, name, 0) == null and std.unicode.utf8ValidateSlice(name);
 }
 
-fn digest(secret: []const u8, issuer: []const u8, payload: []const u8) [32]u8 {
+fn digest(secret: []const u8, issuer: []const u8, payload: []const u8, managed_table: ?ManagedTable) [32]u8 {
     var key: [32]u8 = undefined;
     std.crypto.auth.hmac.sha2.HmacSha256.create(&key, "antfly/row-policy-principal/key/v1", secret);
+    defer std.crypto.secureZero(u8, &key);
     var hmac = std.crypto.auth.hmac.sha2.HmacSha256.init(&key);
-    hmac.update("antfly/row-policy-principal/v1");
+    if (managed_table) |managed| {
+        hmac.update("antfly/managed-policy-principal/v1\x00");
+        hmac.update(&managed.policy_id);
+        hmac.update(managed.namespace);
+        hmac.update(&.{0});
+        hmac.update(managed.physical_name);
+        hmac.update(&.{0});
+    } else hmac.update("antfly/row-policy-principal/v1");
     hmac.update(issuer);
     hmac.update(&.{0});
     hmac.update(payload);
@@ -479,6 +633,36 @@ test "role proof binds principal, table, policy epoch, signer and expiry" {
     try std.testing.expectError(error.Forbidden, verify(alloc, key, "cluster-a", .{ .table_id = 41, .table = "orders", .database = "main", .policy_generation = 8, .catalog_epoch = 31, .access = .write }, 100, token));
     try std.testing.expectError(error.Forbidden, verify(alloc, key, "cluster-b", scope, 100, token));
     try std.testing.expectError(error.Forbidden, verify(alloc, key, "cluster-a", scope, 131, token));
+}
+
+test "managed statement grants require the enrolled immutable policy identity" {
+    const a = std.testing.allocator;
+    const key = "1234567890abcdef1234567890abcdef";
+    const ordinary: Scope = .{ .table_id = 7, .table = "records", .database = "main", .policy_generation = 1, .catalog_epoch = 4 };
+    var managed = ordinary;
+    managed.managed_table = .{ .policy_id = @splat(1), .namespace = "public", .physical_name = "table:7" };
+    const grants: PinnedRoles = .{ .principal = "alice", .roles = &.{"reader"}, .auth_revision = 1 };
+    const token = try sign(a, key, "hospital", grants, managed, 100);
+    defer a.free(token);
+    var authenticated = try verify(a, key, "hospital", managed, 100, token);
+    authenticated.deinit();
+    var separate = managed;
+    separate.managed_table.?.policy_id = @splat(2);
+    try std.testing.expectError(error.Forbidden, verify(a, key, "hospital", separate, 100, token));
+    separate = managed;
+    separate.managed_table.?.physical_name = "table:8";
+    try std.testing.expectError(error.Forbidden, verify(a, key, "hospital", separate, 100, token));
+    separate = managed;
+    separate.managed_table.?.namespace = "audit";
+    try std.testing.expectError(error.Forbidden, verify(a, key, "hospital", separate, 100, token));
+    try std.testing.expectError(error.Forbidden, verify(a, key, "hospital", ordinary, 100, token));
+    const old_token = try sign(a, key, "hospital", grants, ordinary, 100);
+    defer a.free(old_token);
+    try std.testing.expectError(error.Forbidden, verify(a, key, "hospital", managed, 100, old_token));
+    const relabeled = try a.dupe(u8, old_token);
+    defer a.free(relabeled);
+    @memcpy(relabeled[0..2], "m1");
+    try std.testing.expectError(error.Forbidden, verify(a, key, "hospital", managed, 100, relabeled));
 }
 
 test "view role proof authenticates policy selection separately and cannot authorize writes" {
@@ -528,7 +712,7 @@ test "SQL privileges signed role instances reject native aliases even from a val
     const encoded = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(payload.len));
     defer a.free(encoded);
     _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
-    const mac = std.fmt.bytesToHex(digest(secret, "cluster", encoded), .lower);
+    const mac = std.fmt.bytesToHex(digest(secret, "cluster", encoded, null), .lower);
     const legacy = try std.fmt.allocPrint(a, "v1:{s}:{s}", .{ encoded, &mac });
     defer a.free(legacy);
     try std.testing.expectError(error.Forbidden, verify(a, secret, "cluster", scope, 100, legacy));
@@ -599,6 +783,31 @@ test "SQL privileges signed tenant is a single validated metadata string" {
     var verified = try verify(a, key, "cluster-a", scope, 100, token);
     defer verified.deinit();
     try std.testing.expectEqualStrings("A", verified.value.tenant_id.?);
+}
+
+test "managed grants retain signed tenant and document or SQL projection together" {
+    const a = std.testing.allocator;
+    const graph = @import("../system_catalog/privileges.zig");
+    const alias = try graph.roleAlias(a, .{ .id = 3, .name = "reader", .instance = @splat(7), .creator = .bootstrap });
+    defer a.free(alias);
+    const instance = alias[graph.role_alias_prefix.len..];
+    const key = "1234567890abcdef1234567890abcdef";
+    var scope: Scope = .{ .table_id = 7, .table = "records", .database = "main", .policy_generation = 1, .catalog_epoch = 4, .managed_table = .{ .policy_id = @splat(1), .namespace = "public", .physical_name = "table:7" } };
+    for ([_]PinnedRoles{
+        .{ .principal = "alice", .tenant_id = "north", .roles = &.{"reader"}, .auth_revision = 1, .document_projection = &.{ "profile.*", "-profile.private" } },
+        .{ .principal = "alice", .tenant_id = "north", .roles = &.{alias}, .sql_roles = &.{instance}, .auth_revision = 1, .sql_projection = 1 },
+        .{ .principal = "alice", .tenant_id = "north", .roles = &.{alias}, .sql_roles = &.{instance}, .auth_revision = 1, .managed_principal_instance = @splat(4) },
+    }) |claims| {
+        scope.access = if (claims.managed_principal_instance != null) .write else .read;
+        const token = try sign(a, key, "cluster", claims, scope, 100);
+        defer a.free(token);
+        var verified = try verify(a, key, "cluster", scope, 100, token);
+        defer verified.deinit();
+        try std.testing.expectEqualStrings("north", verified.value.tenant_id.?);
+        try std.testing.expectEqualDeep(claims.document_projection, verified.value.document_projection);
+        try std.testing.expectEqual(claims.sql_projection, verified.value.sql_projection);
+        try std.testing.expectEqualDeep(claims.managed_principal_instance, verified.value.managed_principal_instance);
+    }
 }
 
 test "role proofs admit wide mapped closures within the wire budget" {
