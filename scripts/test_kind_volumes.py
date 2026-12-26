@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -491,6 +492,29 @@ def test_physical_volume_bindings_survive_replacement(monkeypatch, fault):
     else:
         after = drill.bound_volumes()
         assert after != before and after == drill.bound_volumes()
+        evidence = [
+            dict(
+                voter=n,
+                source_uid=before[n][0],
+                source_volume=before[n][1],
+                restored_uid=after[n][0],
+                restored_volume=after[n][1],
+            )
+            for n in before
+        ]
+        drill.record_backing_volumes(evidence)
+        assert "/local/" not in json.dumps(evidence)
+        for item in evidence:
+            for phase in ("source", "restored"):
+                name = item[phase + "_volume"]
+                assert item[phase + "_volume_uid"] == "id-" + name
+                assert (
+                    item[phase + "_path_sha256"]
+                    == hashlib.sha256(("/local/" + name).encode()).hexdigest()
+                )
+        evidence[0]["source_volume"] = evidence[1]["source_volume"]
+        with pytest.raises(RuntimeError, match="differs from observed binding"):
+            drill.record_backing_volumes(evidence)
         return
     with pytest.raises(RuntimeError):
         drill.bound_volumes()

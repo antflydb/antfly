@@ -305,6 +305,22 @@ class VolumeDrill(DataDrill):
         if self.bound_volumes() != expected:
             raise RuntimeError(f"{phase} volume bindings changed")
 
+    def record_backing_volumes(self, evidence):
+        # Replay needs to distinguish a new PVC and PV name from a new
+        # backing directory. Do not export host paths in the report.
+        for item in evidence:
+            for phase in ("source", "restored"):
+                identity = self.volume_history[item[phase + "_volume"]]
+                if (identity.voter, identity.claim_uid) != (
+                    item["voter"],
+                    item[phase + "_uid"],
+                ):
+                    raise RuntimeError("volume receipt differs from observed binding")
+                item[phase + "_volume_uid"] = identity.volume_uid
+                item[phase + "_path_sha256"] = hashlib.sha256(
+                    os.fsencode(identity.path)
+                ).hexdigest()
+
     def archive(self, node):
         # Limit bytes on the producer as well as when opening a retained copy.
         command = self.kube + [
@@ -425,6 +441,7 @@ class VolumeDrill(DataDrill):
                     )
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         self.check_bindings(evidence, "restored")
+        self.record_backing_volumes(evidence)
         return evidence
 
     def exercise(self):

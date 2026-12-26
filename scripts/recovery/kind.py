@@ -406,6 +406,16 @@ def _verify_volumes(report, claims):
     # sources of other voters. Check physical volumes independently of PVCs.
     string_set([row[k] for row in copies for k in ("source_uid", "restored_uid")])
     string_set([row[k] for row in copies for k in ("source_volume", "restored_volume")])
+    string_set(
+        [row[k] for row in copies for k in ("source_volume_uid", "restored_volume_uid")]
+    )
+    string_set(
+        [
+            binary_digest(row[k])
+            for row in copies
+            for k in ("source_path_sha256", "restored_path_sha256")
+        ]
+    )
     string_set([binary_digest(row["sha256"]) for row in copies])
     for row in copies:
         voter = row["voter"]
