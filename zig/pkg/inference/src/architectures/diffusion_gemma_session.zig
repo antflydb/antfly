@@ -33,6 +33,7 @@ const video_pipeline = @import("../pipelines/gemma4_video.zig");
 const MediaRequest = struct {
     images: std.ArrayList([]const u8) = .empty,
     rows: std.ArrayList(usize) = .empty,
+    geometries: std.ArrayList(projector_mod.Geometry) = .empty,
     video: ?[]const u8 = null,
     allowance: usize = 0,
     host: usize = 0,
@@ -42,6 +43,7 @@ const MediaRequest = struct {
     fn deinit(self: *@This(), a: std.mem.Allocator) void {
         self.images.deinit(a);
         self.rows.deinit(a);
+        self.geometries.deinit(a);
     }
 
     fn prepare(self: *@This(), a: std.mem.Allocator, messages: []const generation.Message, projector: ?*projector_mod.ProjectorStore, backend: media.ProjectionBackend, control: Control) !void {
@@ -69,9 +71,19 @@ const MediaRequest = struct {
                 const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes, backend);
                 try self.images.append(a, bytes);
                 try self.rows.append(a, plan.tokens);
-                self.host +|= plan.host;
-                self.workspace +|= plan.workspace;
+                try self.geometries.append(a, plan.geometry);
+                if (backend == .cuda) {
+                    self.host +|= plan.host;
+                    self.workspace +|= plan.workspace;
+                } else self.host +|= plan.pixels;
             }
+        }
+        // Metal charges the request's largest tower pass once, not a pass
+        // per image (8 images asked 22.3 GB against the 7.25 GB cap).
+        if (backend != .cuda and self.geometries.items.len != 0) {
+            const pass = try media.imagesWorkspace(projector.?, self.geometries.items, backend);
+            self.host +|= pass.host;
+            self.workspace +|= pass.device;
         }
     }
 };
@@ -124,6 +136,61 @@ test "DiffusionGemma resident video checks image attachments before projector ad
         try std.testing.expectError(error.UnsupportedMixedVideoInput, request.prepare(a, &.{.{ .role = "user", .content = "", .image_bytes = &.{"image"} }}, null, kind, .{}));
         request.video = null;
     }
+}
+
+/// The soft tokens an image may take: `ANTFLY_DIFFUSIONGEMMA_MAX_IMAGE_TOKENS`,
+/// else the checkpoint processor's `image_processor.max_soft_tokens`
+/// (`processor_config.json` beside the GGUF, where Transformers and vLLM read
+/// their default), else 280, that processor's default. Each must be one of
+/// the processor's budgets (70, 140, 280, 560, 1,120). CUDA serves 280: its
+/// source tower's padded planes and workspace are qualified at 280 only.
+fn imageTokenBudget(a: std.mem.Allocator, gguf_path: []const u8, kind: backends.BackendType) !usize {
+    const env = @import("antfly_platform").env;
+    const requested: usize = if (env.getenv("ANTFLY_DIFFUSIONGEMMA_MAX_IMAGE_TOKENS")) |text|
+        std.fmt.parseInt(usize, text, 10) catch return error.InvalidImageTokenBudget
+    else
+        try processorImageTokenBudget(a, std.fs.path.dirname(gguf_path) orelse ".") orelse projector_mod.default_max_image_tokens;
+    if (!projector_mod.isImageTokenBudget(requested)) return error.InvalidImageTokenBudget;
+    if (kind == .cuda and requested != projector_mod.default_max_image_tokens) {
+        std.log.warn("DiffusionGemma CUDA serves {d}-token images; the {d}-token budget is qualified on Metal only", .{ projector_mod.default_max_image_tokens, requested });
+        return projector_mod.default_max_image_tokens;
+    }
+    return requested;
+}
+
+fn processorImageTokenBudget(a: std.mem.Allocator, dir: []const u8) !?usize {
+    const path = try std.fs.path.join(a, &.{ dir, "processor_config.json" });
+    defer a.free(path);
+    const bytes = @import("../util/c_file.zig").readFile(a, path) catch return null;
+    defer a.free(bytes);
+    return parseProcessorImageTokenBudget(a, bytes);
+}
+
+fn parseProcessorImageTokenBudget(a: std.mem.Allocator, bytes: []const u8) !?usize {
+    const parsed = std.json.parseFromSlice(std.json.Value, a, bytes, .{}) catch return error.InvalidImageTokenBudget;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidImageTokenBudget;
+    const processor = parsed.value.object.get("image_processor") orelse return null;
+    if (processor != .object) return error.InvalidImageTokenBudget;
+    const tokens = processor.object.get("max_soft_tokens") orelse return null;
+    if (tokens != .integer or tokens.integer <= 0) return error.InvalidImageTokenBudget;
+    return @intCast(tokens.integer);
+}
+
+test "DiffusionGemma reads its image budget from the checkpoint processor" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(?usize, 280), try parseProcessorImageTokenBudget(a,
+        \\{"image_processor":{"max_soft_tokens":280,"patch_size":16},"video_processor":{"max_soft_tokens":70}}
+    ));
+    try std.testing.expectEqual(@as(?usize, 1120), try parseProcessorImageTokenBudget(a,
+        \\{"image_processor":{"max_soft_tokens":1120}}
+    ));
+    try std.testing.expectEqual(@as(?usize, null), try parseProcessorImageTokenBudget(a, "{}"));
+    try std.testing.expectError(error.InvalidImageTokenBudget, parseProcessorImageTokenBudget(a,
+        \\{"image_processor":{"max_soft_tokens":"280"}}
+    ));
+    for (projector_mod.image_token_budgets) |tokens| try std.testing.expect(projector_mod.isImageTokenBudget(tokens));
+    try std.testing.expect(!projector_mod.isImageTokenBudget(300));
 }
 
 /// The store directory the DiffusionGemma checkpoint tests read when the
@@ -402,6 +469,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (manifest.gguf_projector_path) |vision| {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
+                self.projector.?.max_image_tokens = try imageTokenBudget(a, path, backend_kind);
                 if (comptime backend_kind == .cuda) configureResidentVision(self.projector.?);
             }
             errdefer if (self.projector) |source| source.close();

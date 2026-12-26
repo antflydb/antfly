@@ -265,13 +265,17 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     const v = try paddedHeads(cb, a, value, batch, sequence, extent, heads, dim);
     defer cb.free(v);
     try cb.checkExecutionControl();
-    const probs = if (metal_source) probabilities: {
-        const scores = try mps.attentionDot(cb, q, k, operand_shape, operand_shape, false);
-        defer cb.free(scores);
-        break :probabilities try mps.softmaxPaddedWidth(cb, scores, extent, operand_shape[0], operand_shape[1], if (physical_mps) physical else extent);
-    } else try scoreProbabilities(cb, a, q, k, sequence, batch * heads * extent, extent);
-    defer cb.free(probs);
-    const mixed = if (metal_source) try mps.attentionDot(cb, probs, v, .{ operand_shape[0], operand_shape[1], operand_shape[1] }, operand_shape, true) else (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
+    const softmax_width = if (physical_mps) physical else extent;
+    const mixed = if (metal_source) mixed: {
+        const planes = batch * heads;
+        const chunk = scorePlaneChunk(heads, physical);
+        if (chunk >= planes) break :mixed try mpsPlanes(cb, q, k, v, operand_shape, softmax_width);
+        break :mixed try mpsPlaneChunks(cb, a, q, k, v, planes, chunk, extent, dim, softmax_width);
+    } else mixed: {
+        const probs = try scoreProbabilities(cb, a, q, k, sequence, batch * heads * extent, extent);
+        defer cb.free(probs);
+        break :mixed (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
+    };
     defer cb.free(mixed);
     const shape = [_]i64{ @intCast(batch), @intCast(heads), @intCast(extent), @intCast(dim) };
     const separated = try cb.primReshape(mixed, &shape);
@@ -285,4 +289,79 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     errdefer cb.free(result);
     for (0..batch) |b| if (!try cb.copyRows2D(a, result, b * sequence, rows, b * extent, sequence, heads * dim)) return error.SourceArithmeticUnavailable;
     return result;
+}
+
+/// Bound on the F32 score planes one Metal source attention call holds. Each
+/// call also stages its scores and probabilities on the host, so a call over
+/// every head of a 1,120-token image (sixteen 10,080-key planes) would hold
+/// about 26 GB at once. An image whose planes fit (every 280-token image:
+/// sixteen 2,520-key planes, 406 MB) keeps the single qualified call.
+pub const score_planes_bytes_limit: usize = 512 * 1024 * 1024;
+
+/// Planes (heads of one image) per Metal source attention call: all of them
+/// when one image's heads fit `score_planes_bytes_limit`, else as many as fit,
+/// at least one.
+pub fn scorePlaneChunk(heads: usize, physical: usize) usize {
+    const plane = std.math.mul(usize, std.math.mul(usize, physical, physical) catch return 1, @sizeOf(f32)) catch return 1;
+    const image = std.math.mul(usize, plane, heads) catch std.math.maxInt(usize);
+    if (image <= score_planes_bytes_limit) return std.math.maxInt(usize);
+    return @max(1, score_planes_bytes_limit / @max(plane, 1));
+}
+
+fn mpsPlanes(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, shape: [3]i64, softmax_width: usize) !CT {
+    const mps = @import("diffusion_gemma_mps_reference.zig");
+    const probs = probabilities: {
+        const scores = try mps.attentionDot(cb, q, k, shape, shape, false);
+        defer cb.free(scores);
+        break :probabilities try mps.softmaxPaddedWidth(cb, scores, @intCast(shape[1]), shape[0], shape[1], softmax_width);
+    };
+    defer cb.free(probs);
+    return mps.attentionDot(cb, probs, v, .{ shape[0], shape[1], shape[1] }, shape, true);
+}
+
+/// `mpsPlanes` over `chunk` planes at a time. Every plane's scores, softmax
+/// and value product are independent, so the chunks write disjoint rows.
+fn mpsPlaneChunks(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, v: CT, planes: usize, chunk: usize, extent: usize, dim: usize, softmax_width: usize) !CT {
+    const rows = try std.math.mul(usize, planes, extent);
+    const flat = [_]i64{ @intCast(rows), @intCast(dim) };
+    const q2 = try cb.primReshape(q, &flat);
+    defer cb.free(q2);
+    const k2 = try cb.primReshape(k, &flat);
+    defer cb.free(k2);
+    const v2 = try cb.primReshape(v, &flat);
+    defer cb.free(v2);
+    const out = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(dim) })) orelse return error.SourceArithmeticUnavailable;
+    defer cb.free(out);
+    var first: usize = 0;
+    while (first < planes) : (first += chunk) {
+        try cb.checkExecutionControl();
+        const count = @min(chunk, planes - first);
+        const shape = [3]i64{ @intCast(count), @intCast(extent), @intCast(dim) };
+        var parts: [3]CT = undefined;
+        var made: usize = 0;
+        defer for (parts[0..made]) |part| cb.free(part);
+        for ([_]CT{ q2, k2, v2 }) |source| {
+            const slice = try cb.sliceRows2D(a, source, first * extent, count * extent, dim);
+            defer cb.free(slice);
+            parts[made] = try cb.primReshape(slice, &shape);
+            made += 1;
+        }
+        const mixed = try mpsPlanes(cb, parts[0], parts[1], parts[2], shape, softmax_width);
+        defer cb.free(mixed);
+        const mixed_rows = try cb.primReshape(mixed, &.{ @intCast(count * extent), @intCast(dim) });
+        defer cb.free(mixed_rows);
+        if (!try cb.copyRows2D(a, out, first * extent, mixed_rows, 0, count * extent, dim)) return error.SourceArithmeticUnavailable;
+    }
+    return cb.primReshape(out, &.{ @intCast(planes), @intCast(extent), @intCast(dim) });
+}
+
+test "Metal source attention keeps one call for every 280-token image and splits larger budgets' heads" {
+    // 280 tokens: 2,520 patches, sixteen heads in one call at any cohort size.
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), scorePlaneChunk(16, 2520));
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), scorePlaneChunk(16, 630));
+    // 560 tokens: 5,040 patches, 101.6 MB a plane.
+    try std.testing.expectEqual(@as(usize, 5), scorePlaneChunk(16, 5040));
+    // 1,120 tokens: 10,080 patches, 406 MB a plane.
+    try std.testing.expectEqual(@as(usize, 1), scorePlaneChunk(16, 10080));
+    try std.testing.expectEqual(@as(usize, 1), scorePlaneChunk(16, 20000));
 }

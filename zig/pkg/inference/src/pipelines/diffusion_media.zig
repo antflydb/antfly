@@ -43,19 +43,32 @@ pub fn videoPlan(source: *projector.ProjectorStore, backend: ProjectionBackend) 
 }
 
 /// Includes the encoded image, decoded RGBA, model-sized F32 pixels and device projection workspace.
-pub fn imagePlan(source: *projector.ProjectorStore, bytes: []const u8, backend: ProjectionBackend) !struct { tokens: usize, host: usize, workspace: usize } {
-    const file = &source.gguf.parsed;
+/// On Metal a request charges every image's `pixels` and `imagesWorkspace` once,
+/// instead of summing `host` and `workspace` over its images.
+pub fn imagePlan(source: *projector.ProjectorStore, bytes: []const u8, backend: ProjectionBackend) !struct { tokens: usize, host: usize, workspace: usize, geometry: projector.Geometry, pixels: usize } {
     const info = try @import("image.zig").inspectEncodedForInference(bytes, null);
-    const shape = try projector.imageInputGeometry(file, @intCast(info.width), @intCast(info.height));
-    const staging = if (backend == .metal_mps)
-        try projector.diffusionMpsAttentionStaging(source, shape)
-    else
-        null;
-    return .{
+    const shape = try projector.storeImageGeometry(source, @intCast(info.width), @intCast(info.height));
+    const pixels = bytes.len +| @as(usize, info.width) *| info.height *| 4 +| shape.width *| shape.height *| 12;
+    if (backend == .cuda) return .{
         .tokens = shape.tokenCount(),
-        .host = bytes.len +| @as(usize, info.width) *| info.height *| 4 +| shape.width *| shape.height *| 12 +| (if (staging) |s| s.host else 0),
-        .workspace = if (backend == .cuda and source.diffusion_source) try projector.diffusionSourceVisionWorkspace(source, false) else (try projector.imageTensorWorkspace(file, shape.width, shape.height, 1)) +| (if (staging) |s| s.device else 0),
+        .host = pixels,
+        .workspace = if (source.diffusion_source) try projector.diffusionSourceVisionWorkspace(source, false) else try projector.imageTensorWorkspace(&source.gguf.parsed, shape.width, shape.height, 1),
+        .geometry = shape,
+        .pixels = pixels,
     };
+    const pass = try projector.imageCohortPlan(source, &.{shape}, backend == .metal_mps);
+    return .{ .tokens = shape.tokenCount(), .host = pixels +| pass.host, .workspace = pass.device, .geometry = shape, .pixels = pixels };
+}
+
+/// What a request's images hold at once on Metal: every image's encoded and
+/// prepared pixels (`pixels`, summed by the caller) and the largest tower
+/// pass's workspace and staging. The tower encodes images in passes of equal
+/// geometry (one 280-token image a pass on the source arithmetic) and frees
+/// each pass before the next, so the request needs its largest pass, not a
+/// workspace per image.
+pub fn imagesWorkspace(source: *projector.ProjectorStore, geometries: []const projector.Geometry, backend: ProjectionBackend) !projector.ImageCohortPlan {
+    std.debug.assert(backend != .cuda);
+    return projector.imageCohortPlan(source, geometries, backend == .metal_mps);
 }
 
 pub const PromptEncoding = struct {

@@ -3221,6 +3221,67 @@ fn projectCommittedMedia(cb: *const ops.ComputeBackend, projector: []const u8) !
     for (data) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
+test "DiffusionGemma Metal source tower projects an image at each budget and charges a request its largest pass" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const env = @import("antfly_platform").env;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    const vision = @import("gemma4_projector.zig");
+    const media = @import("../pipelines/diffusion_media.zig");
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+    defer store.close();
+    store.gguf.tensorStore().preserveFileCacheOnDeinit();
+    const image_bytes = if (env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE")) |path|
+        try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 << 20))
+    else
+        try allocator.dupe(u8, @embedFile("../models/testdata/lightonocr3/invoice.png"));
+    defer allocator.free(image_bytes);
+
+    // Accounting: equal images share one pass, so 8 charge what 1 does.
+    for ([_]usize{ 280, 1120 }) |budget| {
+        store.max_image_tokens = budget;
+        const plan = try media.imagePlan(store, image_bytes, .metal_mps);
+        const geometries: [8]vision.Geometry = @splat(plan.geometry);
+        const one = try media.imagesWorkspace(store, geometries[0..1], .metal_mps);
+        const eight = try media.imagesWorkspace(store, &geometries, .metal_mps);
+        std.debug.print("DiffusionGemma image budget {d}: {d} rows, pass workspace {d} MiB device {d} MiB host; 8 images {d} MiB (summed per image {d} MiB)\n", .{ budget, plan.tokens, one.device >> 20, one.host >> 20, eight.device >> 20, (8 * plan.workspace) >> 20 });
+        try std.testing.expectEqual(one.device, plan.workspace);
+        try std.testing.expectEqual(one.device, eight.device);
+        try std.testing.expectEqual(one.host, eight.host);
+    }
+
+    const budgets_text = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_IMAGE_BUDGETS") orelse return;
+    const metal = @import("../ops/metal_compute.zig");
+    var weights = @import("../ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
+    defer weights.lazy_weights.deinit(allocator);
+    var compute = try metal.MetalCompute.init(allocator, &weights, null);
+    defer compute.deinit();
+    var provider = (try mps_reference.Provider.openConfigured(allocator, .{ .path = "builtin", .use_qualified_defaults = true })) orelse return error.SkipZigTest;
+    defer provider.close();
+    try provider.activate();
+    const cb = compute.computeBackend();
+    var budgets = std.mem.tokenizeScalar(u8, budgets_text, ',');
+    while (budgets.next()) |text| {
+        const budget = try std.fmt.parseInt(usize, text, 10);
+        store.max_image_tokens = budget;
+        const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+        var projected = try vision.encodeProjectedImagesWithResample(&cb, allocator, store, &.{image_bytes}, .torchvision_bicubic);
+        defer projected.deinit();
+        const elapsed = std.Io.Clock.awake.now(std.testing.io).nanoseconds - start;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(projected.embeddings), &digest, .{});
+        std.debug.print("DiffusionGemma Metal source tower budget {d}: {d} rows x {d}, {d} ms, embeddings_sha256={x}\n", .{ budget, projected.tokens_per_image[0], projected.hidden_size, @divTrunc(elapsed, std.time.ns_per_ms), &digest });
+        for (projected.embeddings) |v| try std.testing.expect(std.math.isFinite(v));
+        if (env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_DUMP_DIR")) |dir| {
+            const path = try std.fmt.allocPrint(allocator, "{s}/embeddings-{d}-{d}x{d}.f32", .{ dir, budget, projected.tokens_per_image[0], projected.hidden_size });
+            defer allocator.free(path);
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(projected.embeddings) });
+        }
+    }
+}
+
 test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights, BF16 score planes and shared inputs" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const allocator = std.testing.allocator;
