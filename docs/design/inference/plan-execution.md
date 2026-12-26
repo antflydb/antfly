@@ -8391,7 +8391,9 @@ reverting the default.
   10.4 ms a token at about 163 GB/s in the previous section's profile,
   inferred), against about 216 GB/s for the projection and attention
   streams.
-- CUDA device memory 18% over llama.cpp at 132k (above). Candidates:
+- (The vision tower now loads on first use: 15% over llama.cpp at 132k;
+  see Allocation churn and memory on the GB10, which attributes the rest.)
+  CUDA device memory was 18% over llama.cpp at 132k (above). Candidates:
   loading the vision tower on first use (607 MiB), the request's 2,304-row
   prefill workspace, and the BF16 embedding table.
 - Metal decode at 136 tokens: 27.9 against llama.cpp's recorded 27.7,
@@ -8748,15 +8750,12 @@ on both.
 
 #### Not done (this section)
 
-- Ours is 2.9 to 5.3 times vLLM on every image and video case on the GB10,
-  most of it the vision tower in the CUDA source arithmetic (allocation
-  churn, F32 widening, padded score planes) and the rest prompt prefill
-  and refinement passes, which share text's gap. A tower that keeps its
-  BF16 weights, workspaces and score planes resident (or the ordinary
-  Gemma 4 tower, after requalifying its agreement with Transformers) is
-  the next step.
-- Image requests peak 33 to 34% over vLLM's derived memory; not
-  attributed.
+- (Done in Allocation churn and memory on the GB10: the tower is about
+  0.41 s an image instead of 2.8, same bits, and image requests peak within
+  3% of vLLM.) Ours was 2.9 to 5.3 times vLLM on every image and video case
+  on the GB10, most of it the vision tower in the CUDA source arithmetic
+  (allocation churn, F32 widening, padded score planes), and image requests
+  peaked 33 to 34% over vLLM's derived memory.
 - On Metal, 4 and 8 images exceed the default scratch cap and 32 frames
   are refused for a reason not traced. Charging the image workspace for
   the largest group of four instead of every image would halve the 8-image
@@ -8847,10 +8846,11 @@ of the reference PyTorch environment) and the vLLM server at
 
 ### Not done
 
-- DiffusionGemma's images and video: 2.9 to 5.3 times vLLM on the GB10,
-  image requests up to 34% over its memory, and on Metal 4 and 8 images
-  and 32 frames refused by default; see DiffusionGemma's image and video
-  inputs and its Not done.
+- (DiffusionGemma's images and video are now 1.35 to 2.9 times vLLM on the
+  GB10 and within 3% of its memory; see Allocation churn and memory on the
+  GB10.) They were 2.9 to 5.3 times vLLM with image requests up to 34% over
+  its memory; on Metal 4 and 8 images and 32 frames are still refused by
+  default (see DiffusionGemma's image and video inputs and its Not done).
 - (Prefill attention now streams through the flash kernels: 2.6x vLLM at
   3,480 and 2.4x at 31,770; see Attention at depth on the GB10 without
   cuDNN.) DiffusionGemma was 1.3x vLLM at 122 tokens, 3.5x at 3,480, 6.2x at
@@ -10506,6 +10506,291 @@ config tests check `half_precision_checkpoint`. `zig build check`
 (Metal and `-Dcuda=true`) passed on the laptop; tile codegen was run
 twice and the Metal artifacts regenerated (782 pipelines in each shader
 library, 41 in the tensor program library).
+
+## Allocation churn and memory on the GB10, 2026-12-26
+
+The CUDA gaps this round looked at came mostly from host-side allocation
+churn and excess device memory rather than kernel arithmetic: DiffusionGemma's image
+and video requests (2.9 to 5.3 times vLLM, image peaks 33 to 34% over it),
+Inkling 2 at 132k tokens (18% over llama.cpp) and Gemma 4 at its attention
+window (1.30 times llama.cpp on E2B in the earlier section). "Measured"
+means timed or traced on glowworm (GB10) in this round with ReleaseFast
+`-Dstrip=true` CUDA builds under the GPU lock; "inferred" means derived
+without a direct test.
+
+### A per-allocation memory breakdown
+
+`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1` logs the live CUDA device
+allocations each time the process reaches a new peak at least 256 MiB
+(`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN_STEP_MB`) above the last one
+logged: bytes and counts by site, by purpose, and the 16 largest groups of
+equal size. It reads the process allocation ledger, which already owns every
+`DeviceBuffer` allocation (cuMemAlloc spans), so the allocator gains only a
+site label per record; module images, the CUDA context and vendor-library private
+workspaces are outside it (about 215 to 255 MiB on the GB10, the difference
+from nvidia-smi below). A site is a label the allocating thread sets
+(`allocation_ledger.enterSite`): DiffusionGemma's and Inkling 2's CUDA
+sessions label weights, KV, media encoder, prefill and generation; other
+models show `unattributed` and are read by size. An idle temporary in the
+cache is a live allocation, so the breakdown shows what the cache holds too.
+The Inkling 2 and Gemma 4 subsections below set it against llama.cpp's own
+buffer accounting (`llama-server -lv 4`).
+
+### DiffusionGemma's vision tower
+
+What failed (measured, `rel2` and this round's `r1`): an invoice request
+took 4.3 s against vLLM's 1.15, a 4,032 x 3,024 card 4.2 against 1.3, and
+image requests peaked at 66 to 70 GB against vLLM's derived 52.1 to 52.3.
+The vision projection was 2.8 s of the invoice's 4.3.
+
+Verified causes, in the order they were found:
+
+1. **The projector was uploaded on every request.** The serving session runs
+   the tower in the CUDA source arithmetic, which widened each BF16 matrix to
+   F32 on upload (2.4 GB a request) and packed it back to BF16 in every
+   linear. The opt-in Gemma 4 projector cache did not help: its retain
+   declined inside the serving session (an nsys trace of r1 with it on still
+   showed 1.19 GB of host-to-device copies a request), and its 1 GiB ceiling
+   was below the tower anyway.
+2. **The temporary cache let small activations pin the score planes.** The
+   memory breakdown of an invoice request showed `media_encoder=20,154 MiB`
+   at the peak: 26 to 27 live copies each of the 387.6 MiB F32 score plane
+   (16 heads x 2,520 x 2,520) and the 204.9 MiB BF16 score arena, one per
+   tower layer. The cache's budget was 1 GiB, so these were not idle; with
+   `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=0` the media peak was 1,049 MiB.
+   The allocation trace (`ANTFLY_INFERENCE_CUDA_TEMP_TRACE=1`) showed why:
+   the cache hands a request any larger idle buffer, so a 4.6 KB or 10.7 MiB
+   activation that outlives its layer (the residual stream, a norm) took a
+   layer's 388 MiB plane or 205 MiB arena (`requested=11197440
+   buffer_len=406425600`), and the next layer allocated both again. This is
+   the A4B tower's 42 MiB case from 2026-12-19 at ten times the size.
+3. **A group of four images outgrows the cache.** Four 280-token images run
+   as one batch: a 1.6 GB score plane and a 0.9 GB arena per layer, more than
+   the 1 GiB cache, so every layer allocated and freed both (images4: 5,749
+   cuMemAlloc and 4.3 s of cuMemFree in two requests).
+4. **Every tower linear allocated its own packed-operand workspace.** The
+   source linears did not ask for the temporary cache, so each of the
+   tower's ~190 linears a request made a cuMemAlloc and a cuMemFree (r2
+   trace: 514 of each in two invoice requests; the temporary cache itself
+   missed only 19 times in the projection).
+5. **The attention kept an F32 score plane.** Per layer at 2,520 keys: the
+   score GEMM's BF16 output widened to F32 (3.0 ms), padding bias rows
+   (3.3 ms), F32 softmax (4.5 ms), a BF16 round (3.5 ms) and a BF16 pack for
+   the value GEMM (2.8 ms), about 17 of the layer's 20 ms of attention
+   (nsys kernel sums, two warm requests).
+
+Fixes, each with an off switch, all on by default:
+
+- The projector store owns one device copy of the tower: BF16 matrices as
+  stored, small tensors widened as before, uploaded by the first media
+  request and borrowed by the rest (`ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE=0`
+  restores the per-request F32 upload). 353 tensors, 1,049 MiB; the
+  session frees them before its device.
+- While the tower runs, a cached temporary serves a request only when it
+  wastes at most the request or 1 MiB, and the cache may keep 3 GiB; both go
+  back to the ordinary policy, and the cache is trimmed to its 1 GiB, once
+  the tower is done (`ANTFLY_DIFFUSIONGEMMA_CUDA_BOUNDED_TEMP_FIT=0`,
+  `ANTFLY_DIFFUSIONGEMMA_CUDA_MEDIA_TEMP_CACHE_MB=0`). The bounded fit set
+  for the whole request was measured first and slowed prompt prefill and
+  refinement (images8: 3.8 to 4.8–5.5 s of prefill), so it is scoped to the
+  tower.
+- The tower's source linears take their workspace from the temporary cache
+  (`ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE=0`).
+- The score GEMM publishes BF16 and one 1,024-thread row softmax over the
+  valid key prefix writes BF16 probabilities in place
+  (`..._COMPACT_VISION_SCORES=0`); without that kernel the F32 plane takes
+  the masked softmax and one direct pack (`..._MASKED_VISION_SOFTMAX=0`,
+  `..._PACKED_VISION_SOFTMAX=0`). Q/K/V and gate/up each share one packed
+  input (`..._SHARE_VISION_QKV_INPUT=0`, `..._SHARE_VISION_GATE_UP_INPUT=0`).
+  These switches existed as opt-ins; the earlier qualification had recorded
+  the BF16 prefix softmax as differing from upstream in 1,259 words, but on
+  this tree it gives the same bits (below).
+- The broadcast rotary planes are built once per tower instead of at every
+  query and key rotation (`ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE=0`).
+
+Outputs (measured, Debug CUDA test on the GB10, real projector, committed
+invoice and the four-second counting clip,
+`DiffusionGemma CUDA source vision tower keeps its projected bits ...`): the
+tower with every default on, on the first request (uploading the resident
+weights) and the second (borrowing them), and with each of the five
+attention and projection switches turned off alone, gives the same words as
+the earlier arithmetic (0 of 760,320 invoice words and 0 of 720,896 clip
+words differ); the earlier arithmetic itself matches the Transformers CUDA
+eager capture of the invoice (`goal-reference-cuda-invoice.safetensors`)
+with relative L2 0. An earlier run of the same test with each switch turned
+on alone over the old defaults also gave 0 differing words for all six
+switches, including the deferred probability round left off here. The
+second request makes 8 device allocations (114 before the linear workspace
+fix, 360 on the first request). Every served answer below is the expected
+one on every run.
+
+### Inkling 2 at 132k tokens
+
+The breakdown of a 132,634-token request (measured, r1, `--kv-budget-mb
+25088`) against llama.cpp v1.2.0's own accounting for its NVFP4 GGUF at
+`-c 140000` (measured, `-lv 4`, same session):
+
+| MiB | Ours (ledger at the peak) | llama.cpp |
+| --- | ---: | ---: |
+| Weights on the device | 19,120 | 16,331 (+469 on the host) |
+| KV | 4,668 (4,146 global, 523 sliding) | 4,616 (4,376 + 240) |
+| Prefill / compute workspace | 1,087 | 568 (+424 on the host) |
+| nvidia-smi peak / idle | 25,090 | 21,807 |
+
+The weights hold three copies of a 201k x 2,304 vocabulary matrix that
+llama.cpp keeps one of on the device: the BF16 input embedding (883 MiB;
+llama.cpp keeps its token embedding on the host), the packed output head
+(685 MiB), and the raw BF16 output head (883 MiB) that the decoder keeps
+only because the MTP draft shares it. The draft serves only requests that
+ask for speculation (`speculation_policy`; it is off by default and slower
+on its own: 2,808 against 2,524 ms in unified-execution.md).
+
+Fix: the vision tower loads with the first image request instead of at
+model load (607 MiB; `ANTFLY_INKLING2_EAGER_VISION=1` restores the old
+order). The first image request admits the tower's weights with its
+workspace and the session's measured resident bytes grow with it.
+
+Results (measured, r1 binary, the switch on and off back to back, 64
+greedy tokens, one request a depth, no other tenant):
+
+| Prompt tokens | Device MiB: eager tower → lazy | llama.cpp (KV preallocated for 140,000) | Decode ms a token: eager → lazy |
+| ---: | ---: | ---: | ---: |
+| 136 | 20,014 → **19,412** | 21,807 (idle, this session) | 22.9 → 23.3 |
+| 132,634 | 25,692 → **25,090** | 21,823 (2026-12-25 section) | 46.7 → 47.2 |
+
+132k is now 15% over llama.cpp (was 18%); decode and prefill (49.4 and
+49.9 s at 132k) did not change beyond run-to-run noise.
+
+Tried and dropped: loading the MTP draft and the raw head it shares with
+the first request that asks for speculation. It took the 132k peak from
+25,698 to 23,485 MiB (7.6% over llama.cpp; measured, r3, the eager switch
+back to back), but the second speculative request after the lazy load
+failed with `CUDA_ERROR_ILLEGAL_ADDRESS` and the first ran at 41.8 against
+26.3 ms a token eagerly loaded. The cause was not found (a decode
+structure prepared at load against the draft's or raw head's addresses is
+the likely kind, inferred), so the commit was dropped and the draft still
+loads with the model.
+
+Served requests (measured, r3: ReleaseFast `-Dstrip=true` CUDA from this
+branch; ours with every default on, then the same binary with all ten
+switches off, then vLLM 0.35 with the earlier section's flags, back to back
+in one session under the GPU lock; three requests a case after a warm-up,
+medians; media and requests from `cuda_reference/diffusion_media.py` and
+`diffusion_media_bench.py`):
+
+| Case | Prompt tokens | Switches off ms | Now ms | vLLM ms | Now / vLLM | Device MiB: off → now | vLLM derived |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| invoice (1,200 x 360) | 297 | 4,143 | 1,636 | **1,149** | 1.42x | 67,517 → **51,110** | 52,091 |
+| one 4,032 x 3,024 card | 295 | 4,054 | 1,883 | **1,275** | 1.48x | 67,639 → **51,044** | about 52,091 |
+| 4 images (768 x 512) | 1,081 | 8,660 | 3,295 | **1,731** | 1.90x | 70,122 → **51,819** | about 52,150 |
+| 8 images | 2,129 | 17,454 | 7,924 | **3,019** | 2.62x | 70,122 → **53,585** | 52,260 |
+| video, 4 frames | 326 | 2,862 | 1,216 | **899** | 1.35x | 57,710 → **51,224** | 52,093 |
+| video, 16 frames | 1,202 | 7,441 | 3,291 | **1,756** | 1.87x | 58,380 → **52,196** | about 52,180 |
+| video, 32 frames | 2,370 | 22,777 (another tenant at 41–57%) | 8,221 | **2,878** | 2.86x | 58,268 → **53,639** | 52,282 |
+
+vLLM rows marked "about" are inferred between the rows the earlier section
+derived. The switches-off column reproduces the earlier section's ours (4,303,
+9,019, 16,709, 2,676, 6,787 ms) except the disturbed 32-frame row; an r2
+run of the same switches had it at 14,194 ms. vLLM's derived memory is the
+earlier section's method (model, CUDA graphs, kept activations and the KV
+of prompt and canvas at its pool's rate); its nvidia-smi figure is its
+preallocated pool at `--gpu-memory-utilization 0.55`, 65,851 to 66,115 MiB.
+Every image and video request is now within 3% of vLLM's derived memory,
+from 30 to 34% over (the switches off).
+
+Where the time goes now (measured, phase markers, r3 medians, ms):
+
+| Case | Projection (was) | Prompt prefill | Refinement (passes) |
+| --- | ---: | ---: | ---: |
+| invoice | 431 (3,089) | 332 | 845 (3) |
+| 4 images | 1,632 (6,902) | 1,005 | 624 (2) |
+| 8 images | 3,299 (12,402) | 3,593 | 976 (3) |
+| video, 4 frames | 315 (1,844) | 335 | 551 (2) |
+| video, 32 frames | 2,367 (7,907) | 4,442 | 1,444 (4) |
+
+The tower is about 0.41 s an image and 74 ms a 70-token frame. An nsys
+trace of two warm invoice requests on r2 (before the linear workspace and
+BF16 score defaults) still showed 514 cuMemAlloc and 513 cuMemFree calls,
+traced to the per-call linear workspaces and fixed above; r3 was not traced.
+What separates the remaining requests from vLLM is now prompt prefill and
+refinement: media prompts keep the materialized attention path (image spans
+attend bidirectionally, so the causal flash kernels do not apply; the
+earlier attempt to patch the spans afterwards lost on video), and the
+refinement passes share text's gap.
+
+### Gemma 4 at the window
+
+The 1.30x (E2B) and 1.28x (E4B) of the 2026-12-24 section does not
+reproduce on this tree (measured, r1, ours alone with the breakdown on, one
+request; llama.cpp's figures are that section's at the same depth):
+
+| Model | Prompt tokens | Ours peak MiB (ledger at the peak) | llama.cpp | Ours / llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| E2B | 130,671 | 2,886 (2,631: KV 796) | 2,623 | 1.10x |
+| E4B | 130,671 | 5,857 (5,448: KV 2,143) | 5,345 | 1.10x |
+
+llama.cpp's own accounting for E2B at `-c 131072` (measured this session,
+`-lv 4`): CUDA0 model buffer 1,341.8 MiB, KV 768 + 12, compute 200.3,
+2,152.5 MiB of model buffer and 158.8 of compute on the host (its per-layer
+table), nvidia-smi 2,515 idle. Ours has the table on the host too (the
+2026-12-22 change); the remaining 10% is not attributed further.
+
+The same binary's 3,481-token one-token requests with 1,024-row chunks
+(measured, five requests, median): E4B 404 ms, E2B 153 ms, against
+llama.cpp's 471 to 475 and 180 to 182 in the earlier sections, so the
+server path is ahead on both; the E4B CLI path's separate Q/K/V
+quantization and unfused gate/up/down were not changed. With memory now
+inside 10% at 1,024-row chunks, the 512-row chunk overhead (8 to 11 ms a
+chunk) no longer decides memory and was not worked on.
+
+### Tests
+
+Debug CUDA builds on the GB10, filtered (`zig build test -Dstrip=true
+-Dcuda=true -Dmetal=false -- --test-filter ...`):
+
+- `DiffusionGemma CUDA source vision tower`, `DiffusionGemma CUDA session
+  bounds`, `CUDA temporary cache trims` on the final DiffusionGemma code:
+  3 passed (the source vision test prints the word counts above; the
+  invoice comparison ran with `ANTFLY_DIFFUSIONGEMMA_VISION_REFERENCE`
+  pointing at the Transformers CUDA capture).
+- `CUDA memory breakdown`, `Inkling 2 vision weight bytes`, `DiffusionGemma
+  projects the committed`, `manifest gguf discovery` on earlier trees of
+  this branch: passed.
+- On the final tree, filters `DiffusionGemma`, `manifest gguf discovery`,
+  `CUDA memory breakdown`, `CUDA temporary cache trims` and `Inkling 2`:
+  880 of 927 passed, 47 skipped, 1 failed. The failure is `DiffusionGemma
+  vision projector matches checkpoint image embeddings`, which skips unless
+  `ANTFLY_DIFFUSIONGEMMA_VISION_REFERENCE` is set; this run set it for the
+  source vision test without the fixture test's two companion variables, so
+  it stopped at `MissingCheckpoint` (an environment artifact, not a code
+  path). The finetune-tests binary exits 1 on filters it does not match.
+  The unfiltered suite and the CUDA kernel images were not rebuilt: no CUDA
+  kernel source changed in this round.
+
+### Not done (this section)
+
+- DiffusionGemma's media requests are still 1.35 to 2.9 times vLLM. The
+  tower is about a quarter of the invoice request; the rest is prompt
+  prefill and refinement. A flash prefill kernel that lets each image span
+  see its own later keys (a per-query key limit) would put media prompts on
+  the flash path; those kernels belong to the attention-at-depth work and
+  were not changed here.
+- The tower still keeps the reference schedule's padded 2,520-row planes
+  and BF16 publication after every operation (the qualified arithmetic).
+  An unpadded or fused tower would change bits and needs requalifying
+  against Transformers; not tried.
+- Inkling 2 at 132k is 15% over llama.cpp. Attributed but not changed: the
+  MTP draft and its raw head (2.2 GB, an opt-in feature loaded by default;
+  the lazy load above crashed), the BF16 input embedding on the device (883
+  MiB; llama.cpp keeps its token embedding on the host), and the 2,304-row
+  prefill workspace (1,087 MiB against llama.cpp's 568 MiB compute buffer).
+- Qwen3 0.6B on CUDA (28 / 57 / 75 / 268 ms against llama.cpp's 6.8 / 16.3
+  / 51.7 / 226) was not worked on: Qwen3 is tier 2 and DiffusionGemma's
+  media gap came first.
+- The memory breakdown labels only DiffusionGemma's and Inkling 2's
+  allocations by site; Gemma 4 and the rest are read by size.
+- The final tree's DiffusionGemma media numbers are from r3, which also
+  carried the dropped Inkling commit (no shared code).
 
 ## Not done
 
