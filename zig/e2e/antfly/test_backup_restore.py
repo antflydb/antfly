@@ -7085,9 +7085,8 @@ def _exercise_encrypted_leann(cluster, session):
         _check_vector_probes(cluster, session, table, probes)
 
 
-def _create_generated_index(session, api, table, provider, *, chunked):
+def _generated_index_definition(provider, *, chunked):
     index = {
-        "name": "generated",
         "type": "embeddings",
         "field": "content",
         "dimension": 3,
@@ -7104,6 +7103,14 @@ def _create_generated_index(session, api, table, provider, *, chunked):
             "store_chunks": True,
             "text": {"target_tokens": 4, "overlap_tokens": 1, "separator": " "},
         }
+    return index
+
+
+def _create_generated_index(session, api, table, provider, *, chunked):
+    index = {
+        "name": "generated",
+        **_generated_index_definition(provider, chunked=chunked),
+    }
     assert_created_index(
         _check_response(
             session.post(
@@ -7338,7 +7345,15 @@ def _create_external_index(cluster, session, table, name, settings):
 
 
 def _check_vector_probes(
-    cluster, session, table, probes, *, apis=None, fixture_seed=None, previous_hits=None
+    cluster,
+    session,
+    table,
+    probes,
+    *,
+    apis=None,
+    fixture_seed=None,
+    previous_hits=None,
+    timeout_s=45,
 ):
     def matches(api, name, vector, expected, observations):
         try:
@@ -7383,7 +7398,7 @@ def _check_vector_probes(
             observations = []
             if not wait_until(
                 lambda: matches(api, name, vector, expected, observations),
-                timeout_s=45,
+                timeout_s=timeout_s,
             ):
                 pytest.fail(
                     f"{api} {name} {fixture_seed=} rank, previous winner, scores "
@@ -7957,6 +7972,7 @@ def _assert_local_rows_at(
     voters=None,
     consistency="stale",
     rosters=None,
+    timeout_s=30,
 ):
     table_id, groups = topology
     assert snapshot is not None
@@ -8023,7 +8039,7 @@ def _assert_local_rows_at(
                     observations[reason] = observations.get(reason, 0) + 1
                     return False
 
-                assert wait_until(row_matches, timeout_s=30, interval_s=0.25), (
+                assert wait_until(row_matches, timeout_s=timeout_s, interval_s=0.25), (
                     f"group {group} row {key!r} unavailable ({consistency}) at {data_url}, "
                     f"observations={observations}\n"
                     f"{cluster.debug_logs()}"
@@ -8780,18 +8796,20 @@ def test_encrypted_raft_generated_replacement(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-@pytest.mark.parametrize("chunked", [False, True], ids=["generated", "chunked"])
+@pytest.mark.parametrize("kind", ["generated", "chunked"])
 @pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
 def test_encrypted_quepaxa_generated_replacement(
-    request, monkeypatch, rate_limited_openai_embedder, chunked, outage
+    request, monkeypatch, rate_limited_openai_embedder, kind, outage
 ):
     _run_vector_replacement(
-        request, monkeypatch, rate_limited_openai_embedder, "quepaxa", chunked, outage
+        request, monkeypatch, rate_limited_openai_embedder, "quepaxa", kind, outage
     )
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.parametrize("kind", ["generated", "chunked", "leann"])
+@pytest.mark.parametrize(
+    "kind", ["generated", "chunked", "leann", "mixed", "mixed-buffer"]
+)
 @pytest.mark.parametrize(
     "backend",
     [
@@ -8813,8 +8831,7 @@ def test_encrypted_vector_lost_volume(
         monkeypatch,
         rate_limited_openai_embedder,
         backend,
-        chunked=kind == "chunked",
-        leann=kind == "leann",
+        kind,
         outage=True,
         lose_volume=True,
     )
@@ -8843,7 +8860,7 @@ def test_encrypted_chained_replacement(
         monkeypatch,
         rate_limited_openai_embedder,
         backend,
-        chunked=True,
+        kind="chunked",
         outage=False,
         chained=True,
     )
@@ -8854,10 +8871,9 @@ def _run_vector_replacement(
     monkeypatch,
     provider,
     backend,
-    chunked,
+    kind,
     outage,
     *,
-    leann=False,
     lose_volume=False,
     chained=False,
 ):
@@ -8916,11 +8932,10 @@ def _run_vector_replacement(
                     cluster,
                     session,
                     provider,
-                    chunked,
+                    kind,
                     outage,
                     disks,
                     chained=chained,
-                    leann=leann,
                 )
         finally:
             cluster.stop()
@@ -9004,9 +9019,12 @@ def _restart_pending_handoff(
     return admitted
 
 
-def _replace_vector_voter(
-    cluster, session, provider, chunked, outage, disks, *, chained, leann
-):
+def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, chained):
+    mixed = kind in ("mixed", "mixed-buffer")
+    assert mixed or kind in ("generated", "leann", "chunked")
+    chunked = kind == "chunked"
+    generated = kind != "leann"
+    leann = mixed or kind == "leann"
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     table = f"vectors_{time.time_ns()}"
@@ -9019,6 +9037,13 @@ def _replace_vector_voter(
         )
 
         definition["indexes"] = {"profiles": _leann_index_definition()}
+        if generated:
+            # The catalog materializes this default for generated vectors.
+            # Request it explicitly so an uncertain create can be matched exactly.
+            definition["indexes"]["generated"] = {
+                **_generated_index_definition(provider, chunked=False),
+                "publication_policy": "progressive",
+            }
     _create_cluster_table_when_admitted(cluster, session, table, definition)
     topology = wait_until(
         lambda: cluster.fully_replicated_topology(
@@ -9043,7 +9068,7 @@ def _replace_vector_voter(
     outgoing = max(original)
     successors = original - {outgoing} | {incoming}
     writer = cluster.data_api_urls[incoming - 4]
-    if not leann:
+    if generated and not leann:
         _create_generated_index(session, writer, table, provider, chunked=chunked)
     keys = (secrets.token_hex(24), secrets.token_hex(24))
     docs = {
@@ -9059,28 +9084,51 @@ def _replace_vector_voter(
             docs[key]["title"] = term
         _create_graph_index(session, writer, table, with_field=True)
         docs[keys[0]]["parent_id"] = keys[1]
-    probes = [
-        ("generated", [1.0, 0.0, 0.0], keys[0]),
-        ("generated", [0.0, 1.0, 0.0], keys[1]),
-    ]
-
+    probes = (
+        [
+            ("generated", [1.0, 0.0, 0.0], keys[0]),
+            ("generated", [0.0, 1.0, 0.0], keys[1]),
+        ]
+        if generated
+        else []
+    )
+    profile_probes = []
     if leann:
-        provider.deny_requests()
-        profile_keys = [secrets.token_hex(24) for _ in range(300)]
-        result = _batch_cluster_docs_when_writable(
-            cluster,
-            session,
-            table,
-            inserts={
-                key: _leann_doc("profiles", i) for i, key in enumerate(profile_keys)
-            },
-            sync_level="full_index",
-            timeout_s=60,
-        )
-        assert result is not None and result["inserted"] == len(profile_keys)
-        probes = [("profiles", _leann_vector(i), profile_keys[i]) for i in (7, 299)]
+        if not generated:
+            provider.deny_requests()
+        # Exercise both LEANN's exact buffer and its persisted graph.
+        profile_count = 32 if kind == "mixed-buffer" else 300
+        profile_keys = [secrets.token_hex(24) for _ in range(profile_count)]
+        batch_size = 32 if generated else len(profile_keys)
+        for offset in range(0, len(profile_keys), batch_size):
+            page = profile_keys[offset : offset + batch_size]
+            result = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts={
+                    key: _leann_doc("profiles", i)
+                    for i, key in enumerate(page, start=offset)
+                },
+                sync_level="full_index",
+                timeout_s=60,
+            )
+            assert result is not None and result["inserted"] == len(page)
+            if generated:
+                _check_vector_probes(
+                    cluster,
+                    session,
+                    table,
+                    [("profiles", _leann_vector(offset), page[0])],
+                    apis=[writer],
+                    timeout_s=120,
+                )
+        profile_probes = [
+            ("profiles", _leann_vector(i), profile_keys[i])
+            for i in (7, len(profile_keys) - 1)
+        ]
 
-    def check(voters, expected):
+    def check(voters, expected, *, initial=False):
         apis = [cluster.data_api_urls[n - 4] for n in voters]
         _assert_local_rows_at(
             cluster,
@@ -9088,8 +9136,34 @@ def _replace_vector_voter(
             [cluster.data_urls[n - 4] for n in voters],
             topology,
             expected,
+            # Cold replicas replay both projection streams before local reads.
+            timeout_s=120 if mixed and cluster.backend == "quepaxa" else 30,
         )
-        _check_vector_probes(cluster, session, table, probes, apis=apis)
+        # The mixed fixture must settle both projections over the initial
+        # load. Subsequent checks keep the normal recovery budget.
+        _check_vector_probes(
+            cluster,
+            session,
+            table,
+            probes + profile_probes,
+            apis=apis,
+            timeout_s=180 if initial and mixed else 45,
+        )
+        if mixed:
+            # The deleted profile had no content and therefore no generated
+            # artifact. Its skip must still leave the active generation.
+            total = len(profile_keys) + len(expected)
+            produced = sum("content" in row for row in expected.values())
+            for api in apis:
+                coverage = _check_response(
+                    session.get(f"{api}/tables/{table}/indexes/generated", timeout=10)
+                )["status"]["coverage"]
+                assert coverage["source_total"] == coverage["covered"] == total, (
+                    coverage
+                )
+                assert coverage["produced"] == produced, coverage
+                assert coverage["skipped"] == total - produced, coverage
+                assert coverage["healthy"] is True, coverage
         if leann:
             filename = (
                 "leann.replica" if cluster.backend == "quepaxa" else "leann.store"
@@ -9119,10 +9193,10 @@ def _replace_vector_voter(
             return _generated_chunks(session, apis, table, keys, docs)
 
     _batch_cluster_docs_when_writable(cluster, session, table, inserts=docs)
-    chunks = check(original, docs)
+    chunks = check(original, docs, initial=True)
     provider.deny_requests()
     cut = provider.stats()
-    assert (cut["successful_requests"] > 0) == (not leann)
+    assert (cut["successful_requests"] > 0) == generated
     ring = Path(
         cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
     )
@@ -9131,7 +9205,7 @@ def _replace_vector_voter(
         markers.extend(_retained_row_markers(row))
 
     if leann:
-        for _, vector, key in probes:
+        for _, vector, key in profile_probes:
             markers.extend(embedded_markers(key.encode()))
             markers.extend(embedded_markers(struct.pack("<8f", *vector)))
 
@@ -9154,6 +9228,7 @@ def _replace_vector_voter(
                 "profiles",
                 replicated=cluster.backend == "quepaxa",
             )
+        if not generated:
             _assert_markers_absent(replica, markers)
             return []
         pending = verify_dense_postings(
@@ -9479,6 +9554,11 @@ def _replace_vector_voter(
             return False
         if cluster.backend == "raft":
             return all(_raft_roster_applied(s, {group: successors}) for s in snapshots)
+        if mixed and not all(
+            stable_voter_reports(s, {group: successors}, backend=cluster.backend)
+            for s in snapshots
+        ):
+            return False
         if not all(
             (
                 cluster.data_volumes[n - 4]
@@ -9563,10 +9643,11 @@ def _replace_vector_voter(
                 timeout_s=60,
             )
             assert result is not None and result["inserted"] == 1
-            probes[0] = ("profiles", _leann_vector(7), winner)
+            profile_probes[0] = ("profiles", _leann_vector(7), winner)
             markers.extend(embedded_markers(winner.encode()))
             updated = check(majority, docs | fresh)
-        else:
+            assert provider.stats() == cut
+        if generated:
             # Exercise new inference only for a deliberate source update. Swap
             # the ranking to distinguish the recovered cut from the new one.
             provider.allow_all_requests()
@@ -9611,16 +9692,30 @@ def _replace_vector_voter(
             proc.wait(timeout=10)
             audit(node)
         # Rejoin the survivor that missed the overwrite under the new roster.
-        cluster.restart_crashed_nodes(
-            metadata=False, indices=[n - 4 for n in successors]
-        )
+        if mixed and cluster.backend == "quepaxa":
+            # Establish the updated cut on the cold majority before the
+            # stale voter starts proposing work from its earlier checkpoint.
+            cluster.restart_crashed_nodes(
+                metadata=False, indices=[n - 4 for n in majority]
+            )
+            assert check(majority, docs | fresh) == updated
+            assert provider.stats() == cut
+            (returning,) = successors - majority
+            cluster.restart_crashed_node(metadata=False, index=returning - 4)
+        else:
+            cluster.restart_crashed_nodes(
+                metadata=False, indices=[n - 4 for n in successors]
+            )
         assert check(successors, docs | fresh) == updated
         assert not cluster.data_volumes[outgoing - 4].exists()
         # Finish the rollout against the admitted roster only.
+        # Require the same stable reports and admission budget as initial
+        # placement when both index families have to recover together.
+        rollout_timeout = 90 if mixed and cluster.backend == "quepaxa" else 30
         for node in [incoming, *sorted(successors - {incoming} - rotated.keys())]:
-            assert wait_until(admitted, timeout_s=30)
+            assert wait_until(admitted, timeout_s=rollout_timeout), cluster.debug_logs()
             rotate(node, successors, docs | fresh)
-            assert wait_until(admitted, timeout_s=30)
+            assert wait_until(admitted, timeout_s=rollout_timeout), cluster.debug_logs()
             assert check(successors, docs | fresh) == updated
             assert provider.stats() == cut
         assert rotated.keys() == successors
@@ -9657,7 +9752,13 @@ def _replace_vector_voter(
                 )
             inventories.append(json.loads(inspect("--inventory-profile", "rotated")))
         cold_plan = _audit_replacement_primaries(
-            cluster, inventories, successor, lost_scope, graph=graph, leann=leann
+            cluster,
+            inventories,
+            successor,
+            lost_scope,
+            graph=graph,
+            leann=leann,
+            generated=generated,
         )
         if cluster.backend == "quepaxa":
             full_audit = _audit_quepaxa_replacement(
@@ -9889,7 +9990,7 @@ def _audit_rotated_copies(
 
 
 def _audit_replacement_primaries(
-    cluster, inventories, successor, lost_scope, *, graph, leann
+    cluster, inventories, successor, lost_scope, *, graph, leann, generated
 ):
     """Reconcile all three new primary inventories, excluding the lost disk."""
     assert len(inventories) == 3
@@ -9908,7 +10009,7 @@ def _audit_replacement_primaries(
         verify_leann_inventory(
             primaries, copies, "profiles", replicated=cluster.backend == "quepaxa"
         )
-    else:
+    if generated:
         assert {
             Path(row["envelope"]).parent
             for row in copies
@@ -17648,7 +17749,18 @@ def _roll_recovered_voters(
             ids.extend(entry["id"] for entry in json.loads(path.read_bytes())["keys"])
         return sorted(ids)
 
-    placement, _ = wait_until(observe_placement, timeout_s=30)
+    def require_sample(observe, phase):
+        # Replacement voters may still be publishing their new incarnation.
+        # Retry whole observations within the placement admission budget.
+        timeout = 90 if not raft and admitted is not None else 30
+        sample = wait_until(observe, timeout_s=timeout)
+        assert sample is not None, (
+            f"{cluster.backend} group {group} has no stable membership sample "
+            f"during {phase} after {timeout}s"
+        )
+        return sample
+
+    placement, _ = require_sample(observe_placement, "initial placement")
     membership = placement_digest(name, groups, placement)
     voter_plan = settings["voter_recovery"]
     voter_plan["verify_restart_files"] = True
@@ -17748,7 +17860,9 @@ def _roll_recovered_voters(
 
         def observe_restart():
             ready = scan()
-            observed, reports = wait_until(observe_membership, timeout_s=30)
+            observed, reports = require_sample(
+                observe_membership, f"before restarting {node}"
+            )
             return dict(
                 **({} if raft else dict(data_checkpoints=data_sample())),
                 ready=ready,
@@ -17791,8 +17905,8 @@ def _roll_recovered_voters(
             row["raft_applied_index"]
             for row in sample["placement_reports"][str(group)].values()
         )
-        _, during_reports = wait_until(
-            lambda: observe_membership(node, floor=pre_cut), timeout_s=30
+        _, during_reports = require_sample(
+            lambda: observe_membership(node, floor=pre_cut), f"outage of {node}"
         )
         assert (
             sorted(during_reports[str(group)], key=int)
@@ -17809,8 +17923,9 @@ def _roll_recovered_voters(
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
         after = scan()
-        after_digest, after_reports = wait_until(
-            lambda: observe_membership(catch_up=node, floor=outage_cut), timeout_s=30
+        after_digest, after_reports = require_sample(
+            lambda: observe_membership(catch_up=node, floor=outage_cut),
+            f"catch-up of {node}",
         )
         assert after_digest == observed_membership
         if not raft:
@@ -17854,7 +17969,9 @@ def _roll_recovered_voters(
         keys = available(node)
         assert keys == voter_plan["rolling"][name]["keyrings"][str(node)]
         live_inputs[str(node)] = dict(stores=opened, available_keys=keys)
-    final_membership, final_reports = wait_until(observe_membership, timeout_s=30)
+    final_membership, final_reports = require_sample(
+        observe_membership, "final placement"
+    )
     assert final_membership == membership
     report["final"][name] = dict(
         membership_sha256=final_membership,
