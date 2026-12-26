@@ -3442,6 +3442,12 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     hosts[2] = null;
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchRoutingToken(uri, null));
     profile.mode = .recover;
+    const root = try std.Io.Dir.cwd().openDir(io, roots[0], .{});
+    defer root.close(io);
+    try std.Io.Dir.rename(root, "wal", root, "offline", io);
+    try std.testing.expectError(error.MissingReplicaLog, Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]));
+    try std.testing.expectError(error.FileNotFound, root.access(io, "wal", .{}));
+    try std.Io.Dir.rename(root, "offline", root, "wal", io);
     hosts[0] = try Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]);
     try std.testing.expectEqual(receipt.index, (try hosts[0].?.voter.catalog.waitForApplied(receipt)).applied_index);
     try std.testing.expectEqualDeep(token, try hosts[0].?.voter.catalog.acquireWork());
@@ -3478,6 +3484,25 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     for (first.value.ranges) |prior| for (recreated.value.ranges) |current| {
         try std.testing.expect(prior.group_id != current.group_id);
     };
+
+    // A compacted voter must also fail before the WAL backend can recreate
+    // a missing journal. Restore the original files and recover the same table.
+    hosts[0].?.deinit();
+    hosts[0] = null;
+    profile.compact_after_entries = 1;
+    hosts[0] = try Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]);
+    const selected = try (hosts[0].?.snapshot_dir orelse return error.MissingCatalogSnapshot).openDir(io, ".", .{});
+    defer selected.close(io);
+    hosts[0].?.deinit();
+    hosts[0] = null;
+    profile.compact_after_entries = null;
+    try std.Io.Dir.rename(selected, "wal", selected, "offline", io);
+    try std.testing.expectError(error.FileNotFound, Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]));
+    try std.testing.expectError(error.FileNotFound, selected.access(io, "wal", .{}));
+    try std.Io.Dir.rename(selected, "offline", selected, "wal", io);
+    hosts[0] = try Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]);
+    const restored = (try hosts[0].?.store.getTable(tmp, catalog_group, 7)) orelse return error.MissingTable;
+    try std.testing.expectEqualStrings("hosted", restored.name);
 }
 
 test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engine root" {
