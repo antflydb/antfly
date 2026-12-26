@@ -492,15 +492,28 @@ test "gemma4 CUDA text training excludes unreachable unified modality weights" {
 
 const seq2seq_policy = @import("../ops/cuda/runtime_policy.zig");
 
+/// Every published Whisper checkpoint: the large ones are released in
+/// float16, so F16 weights are their exact values; the float32 ones gave the
+/// same transcripts on the GB10 (see plan-execution.md, "Whisper on CUDA").
+fn whisperReducedByDefault(config: anytype) bool {
+    _ = config;
+    return true;
+}
+
 /// Compatibility names are resolved only by the model adapter, once before
 /// publication. Generic compute policy never consults model-named variables.
 fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2seq) seq2seq_policy.Seq2seq {
     var policy = initial;
     if (architecture != .whisper) return policy;
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null and
-        platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null)
-    {
-        const enabled = platform.env.getenvBool("ANTFLY_CUDA_WHISPER_F16_WEIGHTS");
+    // Whisper takes the reduced route (F16 weights, the row-pair decoder
+    // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
+    // a switch says otherwise: `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the
+    // older `ANTFLY_CUDA_WHISPER_F16_WEIGHTS=0`) keeps every stage F32.
+    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null) {
+        const enabled = if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null)
+            platform.env.getenvBool("ANTFLY_CUDA_WHISPER_F16_WEIGHTS")
+        else
+            whisperReducedByDefault(architecture.whisper);
         policy.projections = if (enabled) .f16 else .f32;
         policy.residual_sum = enabled;
         if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") == null) policy.im2col = enabled;
@@ -1737,4 +1750,13 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
     try std.testing.expect(!a4bPartitionedDecode(true, 12, 1, false));
     try std.testing.expect(!a4bPartitionedDecode(true, 8, 9, null));
     try std.testing.expect(!a4bPartitionedDecode(false, 12, 1, true));
+}
+
+test "CUDA Whisper takes the reduced seq2seq route unless a switch keeps F32" {
+    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") != null or platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
+        platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") != null) return error.SkipZigTest;
+    const Config = @import("whisper.zig").Config;
+    const cfg = Config{ .d_model = 384, .encoder_layers = 4, .decoder_layers = 4, .encoder_attention_heads = 6, .decoder_attention_heads = 6, .encoder_ffn_dim = 1536, .decoder_ffn_dim = 1536 };
+    const policy = resolveSeq2seqPolicy(.{ .whisper = cfg }, .{});
+    try std.testing.expectEqualDeep(seq2seq_policy.Seq2seq.reduced(), policy);
 }
