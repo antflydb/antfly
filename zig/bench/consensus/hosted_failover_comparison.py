@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from statistics import median
 
@@ -313,6 +314,33 @@ def trial_medians(samples):
     return {key: median(sample[key] for sample in samples) for key in sorted(common)}
 
 
+def catalog_totals(samples):
+    """Keep infrequent admission failures visible even when the median is zero."""
+    reasons = Counter()
+    affected = []
+    counts = Counter()
+    for label, row in samples:
+        retries = row["admission_retry_reasons"]
+        if sum(retries.values()) != row["admission_retries"]:
+            raise ValueError(f"{label} has inconsistent catalog admission accounting")
+        reasons.update(retries)
+        if row["admission_retries"] or row["dispatch_retries"]:
+            affected.append(label)
+        for key in (
+            "count",
+            "unconfirmed",
+            "admission_retries",
+            "dispatch_retries",
+            "recovered_commit_receipts",
+        ):
+            counts[key] += row[key]
+    return {
+        **counts,
+        "admission_retry_reasons": dict(sorted(reasons.items())),
+        "trials_with_retries": affected,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -354,6 +382,11 @@ def main():
     output.mkdir(parents=True)
     trials = []
     metrics = {profile: {"raft": [], "quepaxa": []} for profile in profiles}
+    catalogs = {
+        profile: {"raft": [], "quepaxa": []}
+        for profile in profiles
+        if profile != "public_voter_crash"
+    }
     for repeat in range(options.rounds):
         engines = ("raft", "quepaxa") if repeat % 2 == 0 else ("quepaxa", "raft")
         for profile in profiles:
@@ -397,6 +430,10 @@ def main():
                     options.pairs_per_client,
                     options.crash_payload_bytes,
                 )
+                if profile in catalogs:
+                    catalogs[profile][engine].append(
+                        (label, measured["catalog_creates"])
+                    )
                 metrics[profile][engine].append(
                     trial_metrics(profile, measured, storage)
                 )
@@ -416,7 +453,18 @@ def main():
     }
     (output / "comparison.json").write_text(
         json.dumps(
-            {"binary_sha256": expected, "trial_medians": summary, "trials": trials},
+            {
+                "binary_sha256": expected,
+                "trial_medians": summary,
+                "catalog_totals": {
+                    profile: {
+                        engine: catalog_totals(samples)
+                        for engine, samples in engines.items()
+                    }
+                    for profile, engines in catalogs.items()
+                },
+                "trials": trials,
+            },
             indent=2,
         )
         + "\n"

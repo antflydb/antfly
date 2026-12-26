@@ -33,6 +33,13 @@ flight. Data and catalog operations have separate timelines. Only confirmed
 catalog receipts contribute. A stream with fewer than two confirmations has
 no measurable gap. Neither metric measures the internal quorum commit time.
 
+Each matched report also includes `catalog_totals` for profiles that issue
+catalog DDL. Use `trials_with_retries` to find the corresponding trial logs.
+The totals separate dispatch failures, pre-admission retries by reason,
+commits recovered by receipt and unconfirmed operations. One operation
+may need more than one retry. Inspect these counts alongside the median
+of trial p99s, which can hide an isolated interruption.
+
 ### Repeated 256 KiB voter loss after checkpoint changes
 
 The December 25 stripped ReleaseFast server used production changes through

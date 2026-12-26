@@ -38,6 +38,7 @@ from hosted_catalog_recovery import (
 from hosted_failover_comparison import (
     PROFILES,
     arguments,
+    catalog_totals,
     retained_storage,
     trial_medians,
     trial_metrics,
@@ -46,6 +47,43 @@ from hosted_failover_comparison import (
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_catalog_totals_keep_rare_retries_and_unknowns_separate(self):
+        clean = {
+            "count": 64,
+            "unconfirmed": 0,
+            "admission_retry_reasons": {},
+            "admission_retries": 0,
+            "dispatch_retries": 0,
+            "recovered_commit_receipts": 0,
+        }
+        slow = dict(
+            clean,
+            count=63,
+            unconfirmed=1,
+            admission_retry_reasons={"statement_read": 1, "superseded": 2},
+            admission_retries=3,
+            recovered_commit_receipts=1,
+        )
+        totals = catalog_totals(
+            [
+                ("first", clean),
+                ("second", slow),
+                ("third", clean),
+                ("fourth", dict(clean, dispatch_retries=2)),
+            ]
+        )
+        self.assertEqual(totals["count"], 255)
+        self.assertEqual(totals["unconfirmed"], 1)
+        self.assertEqual(totals["recovered_commit_receipts"], 1)
+        self.assertEqual(totals["trials_with_retries"], ["second", "fourth"])
+        self.assertEqual(
+            totals["admission_retry_reasons"], slow["admission_retry_reasons"]
+        )
+        self.assertEqual(totals["admission_retries"], 3)
+        self.assertEqual(totals["dispatch_retries"], 2)
+        with self.assertRaisesRegex(ValueError, "second"):
+            catalog_totals([("second", dict(slow, admission_retries=2))])
+
     def test_catalog_fault_waits_for_request_body_and_keeps_original_reply(self):
         cut = CatalogFaultCut(2)
         stopped = Event()
