@@ -11848,6 +11848,75 @@ fn maybeDebugLayerTensorLastRow(
 
 // --- Attention with optional RoPE ---
 
+/// Whether a layer rotates its heads' leading `rope_dim` channels as one
+/// rotate-half block, channel j paired with j + rope_dim / 2 (Qwen 3.5's
+/// partial rotary, as its prompt keys are rotated by `partialMrope`).
+/// `ComputeBackend.rope` and `ropePerItem` pair a partial rotation across a
+/// head's halves instead (j with j + head_dim / 2, Gemma 4's proportional
+/// layout), so these layers rotate the prefix as a head of its own.
+fn rotatesHeadPrefix(config: Config, head_dim: usize, rope_dim: usize) bool {
+    return config.family == .qwen3_5 and rope_dim < head_dim and config.rope_layout != .consecutive_pairs;
+}
+
+const HeadPrefixPositions = union(enum) {
+    /// Every row of a batch-1 forward from one offset.
+    uniform: struct { seq_len: usize, position_offset: usize },
+    /// Rows of `batch` items of `max_q_len` rows, each from its own offset.
+    per_item: struct { batch: usize, max_q_len: usize, lengths: []const usize, offsets: []const usize },
+};
+
+/// Rotate the first `rope_dim` channels of each of `heads` heads in
+/// `rows` rows of `[rows, heads * head_dim]` and keep the rest.
+fn ropeHeadPrefix(cb: *const ComputeBackend, input: CT, rows: usize, heads: usize, head_dim: usize, rope_dim: usize, theta: f32, freq_scale: f32, positions: HeadPrefixPositions) !CT {
+    const head_rows = try std.math.mul(usize, rows, heads);
+    const per_head = (try cb.reshape2d(input, head_rows, head_dim)) orelse return error.UnsupportedOperation;
+    defer cb.free(per_head);
+    const prefix = try cb.sliceLastDim(per_head, 0, rope_dim);
+    defer cb.free(prefix);
+    const tail = try cb.sliceLastDim(per_head, rope_dim, head_dim);
+    defer cb.free(tail);
+    // The rope entries take a token's heads from a `[rows, heads * width]`
+    // shape; a `[rows * heads, width]` one would give each head its own row.
+    const shaped = (try cb.reshape2d(prefix, rows, heads * rope_dim)) orelse return error.UnsupportedOperation;
+    defer cb.free(shaped);
+    const rows_rotated = switch (positions) {
+        .uniform => |uniform| try cb.rope(shaped, uniform.seq_len, rope_dim, rope_dim, theta, freq_scale, uniform.position_offset, false),
+        .per_item => |items| try cb.ropePerItem(shaped, items.batch, items.max_q_len, rope_dim, rope_dim, theta, freq_scale, items.lengths, items.offsets, false),
+    };
+    defer cb.free(rows_rotated);
+    const rotated = (try cb.reshape2d(rows_rotated, head_rows, rope_dim)) orelse return error.UnsupportedOperation;
+    defer cb.free(rotated);
+    const joined = try cb.concat(rotated, tail, head_rows, rope_dim, head_dim - rope_dim);
+    defer cb.free(joined);
+    return (try cb.reshape2d(joined, rows, heads * head_dim)) orelse error.UnsupportedOperation;
+}
+
+/// `applyUniformBatchRope` in the layer's own rotary layout.
+fn applyUniformBatchRopeForLayer(
+    cb: *const ComputeBackend,
+    config: Config,
+    input: CT,
+    batch: usize,
+    seq_len: usize,
+    heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    theta: f32,
+    freq_scale: f32,
+    position_offset: usize,
+    consecutive_pairs: bool,
+) !CT {
+    if (!rotatesHeadPrefix(config, head_dim, rope_dim))
+        return applyUniformBatchRope(cb, input, batch, seq_len, head_dim, rope_dim, theta, freq_scale, position_offset, consecutive_pairs);
+    if (batch <= 1) return ropeHeadPrefix(cb, input, seq_len, heads, head_dim, rope_dim, theta, freq_scale, .{ .uniform = .{ .seq_len = seq_len, .position_offset = position_offset } });
+    const allocator = std.heap.page_allocator;
+    const arrays = try allocator.alloc(usize, batch * 2);
+    defer allocator.free(arrays);
+    @memset(arrays[0..batch], seq_len);
+    @memset(arrays[batch..], position_offset);
+    return ropeHeadPrefix(cb, input, try std.math.mul(usize, batch, seq_len), heads, head_dim, rope_dim, theta, freq_scale, .{ .per_item = .{ .batch = batch, .max_q_len = seq_len, .lengths = arrays[0..batch], .offsets = arrays[batch..] } });
+}
+
 fn applyUniformBatchRope(
     cb: *const ComputeBackend,
     input: CT,
@@ -12321,9 +12390,9 @@ fn applyAttentionWithSinkWithCleanup(
             if (dc.mrope_positions == null) {
                 if (!dc.qwen3vl_text_only) return error.Qwen3VlMropePositionsRequired;
                 const offset = positionOffset(seq_len, attention.query_sequence_len, decode_context);
-                const Q_rope = try cb.rope(Q, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false);
+                const Q_rope = if (rotatesHeadPrefix(config, head_dim, rope_dim)) try applyUniformBatchRopeForLayer(cb, config, Q, batch, attention.query_sequence_len, num_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false) else try cb.rope(Q, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false);
                 defer freeTensorWithCleanup(cb, Q_rope, cleanup);
-                const K_rope = try cb.rope(K, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false);
+                const K_rope = if (rotatesHeadPrefix(config, head_dim, rope_dim)) try applyUniformBatchRopeForLayer(cb, config, K, batch, attention.query_sequence_len, num_kv_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false) else try cb.rope(K, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false);
                 defer freeTensorWithCleanup(cb, K_rope, cleanup);
                 return runPreparedAttentionWithSinkMetadata(
                     cb,
@@ -12393,7 +12462,7 @@ fn applyAttentionWithSinkWithCleanup(
             const kv_batch_views = dc.kv_batch.?;
             const max_q_len = attention.query_sequence_len;
             const rope_started_at = monotonicNowNs();
-            const unscaled_q_rope = try applyPerItemRope(cb, Q, kv_batch_views, batch, max_q_len, num_heads * head_dim, head_dim, rope_dim, rope_theta, config.rope_freq_scale, rope_consecutive_pairs);
+            const unscaled_q_rope = try applyPerItemRope(cb, config, Q, kv_batch_views, batch, max_q_len, num_heads * head_dim, head_dim, rope_dim, rope_theta, config.rope_freq_scale, rope_consecutive_pairs);
             defer freeTensorWithCleanup(cb, unscaled_q_rope, cleanup);
             const scaled_q_rope: ?CT = if (attentionQueryRopeScale(config.global_head_dim, head_dim)) |scale| blk: {
                 if (try cb.multiplyScalar(unscaled_q_rope, scale)) |scaled| break :blk scaled;
@@ -12404,7 +12473,7 @@ fn applyAttentionWithSinkWithCleanup(
             } else null;
             defer if (scaled_q_rope) |scaled| freeTensorWithCleanup(cb, scaled, cleanup);
             const Q_rope = scaled_q_rope orelse unscaled_q_rope;
-            const K_rope = try applyPerItemRope(cb, K, kv_batch_views, batch, max_q_len, num_kv_heads * head_dim, head_dim, rope_dim, rope_theta, config.rope_freq_scale, rope_consecutive_pairs);
+            const K_rope = try applyPerItemRope(cb, config, K, kv_batch_views, batch, max_q_len, num_kv_heads * head_dim, head_dim, rope_dim, rope_theta, config.rope_freq_scale, rope_consecutive_pairs);
             defer freeTensorWithCleanup(cb, K_rope, cleanup);
             debug_timing_stats.attention_rope_nanos += @intCast(monotonicNowNs() - rope_started_at);
             try maybeDebugLayerTensorLastRow(cb, std.heap.page_allocator, layer, "q_rope", Q_rope, num_heads * head_dim);
@@ -12420,7 +12489,7 @@ fn applyAttentionWithSinkWithCleanup(
         const position_offset = positionOffset(seq_len, attention.query_sequence_len, decode_context);
         const rope_started_at = monotonicNowNs();
         const Q_rope = if (attentionQueryRopeScale(config.global_head_dim, head_dim)) |scale| blk: {
-            if (batch == 1) {
+            if (batch == 1 and !rotatesHeadPrefix(config, head_dim, rope_dim)) {
                 if (try cb.ropeScaled(Q, scale, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs)) |scaled_rope| break :blk scaled_rope;
             }
             const scaled = if (try cb.multiplyScalar(Q, scale)) |scaled_q|
@@ -12432,10 +12501,10 @@ fn applyAttentionWithSinkWithCleanup(
                 break :scaled_blk try cb.multiply(Q, scale_ct);
             };
             defer freeTensorWithCleanup(cb, scaled, cleanup);
-            break :blk try applyUniformBatchRope(cb, scaled, batch, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
-        } else try applyUniformBatchRope(cb, Q, batch, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
+            break :blk try applyUniformBatchRopeForLayer(cb, config, scaled, batch, attention.query_sequence_len, num_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
+        } else try applyUniformBatchRopeForLayer(cb, config, Q, batch, attention.query_sequence_len, num_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
         defer freeTensorWithCleanup(cb, Q_rope, cleanup);
-        const K_rope = try applyUniformBatchRope(cb, K, batch, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
+        const K_rope = try applyUniformBatchRopeForLayer(cb, config, K, batch, attention.query_sequence_len, num_kv_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
         defer freeTensorWithCleanup(cb, K_rope, cleanup);
         debug_timing_stats.attention_rope_nanos += @intCast(monotonicNowNs() - rope_started_at);
         try maybeDumpGatedLayerStageStats(cb, std.heap.page_allocator, layer, "q-rope", Q_rope, num_heads * head_dim);
@@ -12714,9 +12783,10 @@ pub fn applyAttentionResidualWithCleanup(
         const rope_consecutive_pairs = config.rope_layout == .consecutive_pairs;
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const position_offset = positionOffset(seq_len, attention.query_sequence_len, decode_context);
+        const prefix = rotatesHeadPrefix(config, head_dim, rope_dim);
         const rope_started_at = monotonicNowNs();
         const Q_rope = if (attentionQueryRopeScale(config.global_head_dim, head_dim)) |scale| blk: {
-            if (try cb.ropeScaled(Q, scale, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs)) |scaled_rope| break :blk scaled_rope;
+            if (!prefix) if (try cb.ropeScaled(Q, scale, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs)) |scaled_rope| break :blk scaled_rope;
             const scaled = if (try cb.multiplyScalar(Q, scale)) |scaled_q|
                 scaled_q
             else scaled_blk: {
@@ -12726,10 +12796,10 @@ pub fn applyAttentionResidualWithCleanup(
                 break :scaled_blk try cb.multiply(Q, scale_ct);
             };
             defer freeTensorWithCleanup(cb, scaled, cleanup);
-            break :blk try cb.rope(scaled, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
-        } else try cb.rope(Q, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
+            break :blk if (prefix) try applyUniformBatchRopeForLayer(cb, config, scaled, batch, attention.query_sequence_len, num_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs) else try cb.rope(scaled, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
+        } else if (prefix) try applyUniformBatchRopeForLayer(cb, config, Q, batch, attention.query_sequence_len, num_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs) else try cb.rope(Q, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
         defer freeTensorWithCleanup(cb, Q_rope, cleanup);
-        const K_rope = try cb.rope(K, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
+        const K_rope = if (prefix) try applyUniformBatchRopeForLayer(cb, config, K, batch, attention.query_sequence_len, num_kv_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs) else try cb.rope(K, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, position_offset, rope_consecutive_pairs);
         defer freeTensorWithCleanup(cb, K_rope, cleanup);
         debug_timing_stats.attention_rope_nanos += @intCast(monotonicNowNs() - rope_started_at);
         try maybeDumpGatedLayerStageStats(cb, std.heap.page_allocator, layer, "q-rope", Q_rope, num_heads * head_dim);
@@ -12882,6 +12952,7 @@ fn plainKvBatchAttention(
 
 fn applyPerItemRope(
     cb: *const ComputeBackend,
+    config: Config,
     input: CT,
     kv_batch_views: []const DecodeContext.KvBatchView,
     batch: usize,
@@ -12893,11 +12964,13 @@ fn applyPerItemRope(
     rope_freq_scale: f32,
     rope_consecutive_pairs: bool,
 ) !CT {
+    const prefix_heads: ?usize = if (rotatesHeadPrefix(config, head_dim, rope_dim)) num_heads_dim / head_dim else null;
     // Single-item fast path: delegate to the backend's rope() directly.
     if (batch == 1) {
         const item_q_len = kv_batch_views[0].per_item_query_len orelse max_q_len;
         const item_total_len = kv_batch_views[0].per_item_total_len orelse max_q_len;
         const item_offset = item_total_len - item_q_len;
+        if (prefix_heads) |heads| return ropeHeadPrefix(cb, input, max_q_len, heads, head_dim, rope_dim, rope_theta, rope_freq_scale, .{ .uniform = .{ .seq_len = max_q_len, .position_offset = item_offset } });
         return cb.rope(input, max_q_len, head_dim, rope_dim, rope_theta, rope_freq_scale, item_offset, rope_consecutive_pairs);
     }
 
@@ -12912,7 +12985,7 @@ fn applyPerItemRope(
         query_lengths[b] = item_q_len;
         position_offsets[b] = item_total_len - item_q_len;
     }
-    _ = num_heads_dim;
+    if (prefix_heads) |heads| return ropeHeadPrefix(cb, input, try std.math.mul(usize, batch, max_q_len), heads, head_dim, rope_dim, rope_theta, rope_freq_scale, .{ .per_item = .{ .batch = batch, .max_q_len = max_q_len, .lengths = query_lengths, .offsets = position_offsets } });
     return cb.ropePerItem(input, batch, max_q_len, head_dim, rope_dim, rope_theta, rope_freq_scale, query_lengths, position_offsets, rope_consecutive_pairs);
 }
 
@@ -16005,6 +16078,83 @@ test "final logit softcap greedy argmax fast path policy is Gemma-only" {
     try std.testing.expectEqual(@as(f32, 30.0), logits[0]);
     try std.testing.expectEqual(@as(f32, 30.0), logits[1]);
     try std.testing.expectEqual(@as(usize, 0), activations.argmax(&logits));
+}
+
+test "Qwen 3.5 decode RoPE rotates each head's leading channels as the prompt's partial M-RoPE does" {
+    const allocator = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(allocator, &store);
+    var compute = native_compute_mod.NativeCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute_mod.vtable_impl };
+
+    // Two rows of two heads of eight channels; the first four rotate.
+    const rows = 2;
+    const heads = 2;
+    const head_dim = 8;
+    const rope_dim = 4;
+    const theta: f32 = 10_000.0;
+    const offset = 5;
+    var values: [rows * heads * head_dim]f32 = undefined;
+    for (&values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(index % 13)) * 0.25 - 1.0;
+    const input = try cb.fromFloat32Shape(&values, &.{ rows, heads * head_dim });
+    defer cb.free(input);
+    const qwen35 = Config{ .family = .qwen3_5 };
+    try std.testing.expect(rotatesHeadPrefix(qwen35, head_dim, rope_dim));
+    try std.testing.expect(!rotatesHeadPrefix(qwen35, head_dim, head_dim));
+    try std.testing.expect(!rotatesHeadPrefix(.{ .family = .gemma }, head_dim, rope_dim));
+
+    const rotated = try applyUniformBatchRopeForLayer(&cb, qwen35, input, 1, rows, heads, head_dim, rope_dim, theta, 1.0, offset, false);
+    defer cb.free(rotated);
+    const got = try cb.toFloat32(rotated, allocator);
+    defer allocator.free(got);
+    // Channel j pairs with j + rope_dim / 2 inside the prefix; the rest is kept.
+    for (0..rows) |row| for (0..heads) |head| {
+        const base = (row * heads + head) * head_dim;
+        for (0..rope_dim / 2) |j| {
+            const frequency = 1.0 / std.math.pow(f32, theta, @as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(rope_dim)));
+            const angle = @as(f32, @floatFromInt(offset + row)) * frequency;
+            const x0 = values[base + j];
+            const x1 = values[base + j + rope_dim / 2];
+            try std.testing.expectApproxEqAbs(x0 * @cos(angle) - x1 * @sin(angle), got[base + j], 1e-5);
+            try std.testing.expectApproxEqAbs(x1 * @cos(angle) + x0 * @sin(angle), got[base + j + rope_dim / 2], 1e-5);
+        }
+        for (rope_dim..head_dim) |channel| try std.testing.expectEqual(values[base + channel], got[base + channel]);
+    };
+
+    // The prompt's keys: partial M-RoPE with all three axes at the text position.
+    var positions: [3 * rows]u32 = undefined;
+    for (0..3) |axis| for (0..rows) |row| {
+        positions[axis * rows + row] = @intCast(offset + row);
+    };
+    const prompt = (try cb.partialMrope(input, rows, heads, head_dim, theta, 1.0, &positions, .{ 1, 1, 0 })).?;
+    defer cb.free(prompt);
+    const expected = try cb.toFloat32(prompt, allocator);
+    defer allocator.free(expected);
+    for (expected, got) |want, actual| try std.testing.expectApproxEqAbs(want, actual, 1e-5);
+
+    // `ComputeBackend.rope` pairs across the head's halves (Gemma 4), which
+    // is what the planned Qwen 3.5 step used before.
+    const halves = try cb.rope(input, rows, head_dim, rope_dim, theta, 1.0, offset, false);
+    defer cb.free(halves);
+    const across = try cb.toFloat32(halves, allocator);
+    defer allocator.free(across);
+    try std.testing.expect(!std.mem.eql(f32, across, got));
+
+    // Per-item offsets: each item's one row at its own position.
+    const batched = try applyUniformBatchRopeForLayer(&cb, qwen35, input, 2, 1, heads, head_dim, rope_dim, theta, 1.0, offset, false);
+    defer cb.free(batched);
+    const per_item = try cb.toFloat32(batched, allocator);
+    defer allocator.free(per_item);
+    for (0..rows) |row| {
+        const single = try cb.fromFloat32Shape(values[row * heads * head_dim ..][0 .. heads * head_dim], &.{ 1, heads * head_dim });
+        defer cb.free(single);
+        const one = try applyUniformBatchRopeForLayer(&cb, qwen35, single, 1, 1, heads, head_dim, rope_dim, theta, 1.0, offset, false);
+        defer cb.free(one);
+        const want = try cb.toFloat32(one, allocator);
+        defer allocator.free(want);
+        for (want, per_item[row * heads * head_dim ..][0 .. heads * head_dim]) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
+    }
 }
 
 test "uniform batched RoPE restarts positions for each item" {
