@@ -37,6 +37,9 @@ const Case = struct {
     lengths: ?[]const u32 = null,
     segment_every: usize = 0,
     scale: f32 = 0.17,
+    /// Runtime head dimension for `head_dim = 0` descriptions.
+    head_dim: usize = 0,
+    bias_present: bool = true,
 };
 
 fn fill(rng: std.Random, x: []f32, comptime e: attention.Element) void {
@@ -49,7 +52,7 @@ fn compare(comptime att: Attention, c: Case) !f32 {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5eed ^ att.head_dim ^ c.tq);
     const rng = prng.random();
-    const d = att.head_dim;
+    const d: usize = if (att.head_dim == 0) c.head_dim else att.head_dim;
     const kv_heads = c.heads / att.kv_group;
     const q_rows = c.batch * c.tq;
     const k_rows = c.batch * c.tk;
@@ -118,6 +121,8 @@ fn compare(comptime att: Attention, c: Case) !f32 {
         .bias_strides = .{ c.heads * c.tq * c.tk, c.tq * c.tk, c.tk, 1 },
         .relative_max = c.relative_max,
         .window = c.window,
+        .head_dim = d,
+        .bias_present = c.bias_present,
     };
     attention.runScalar(att, args);
     args.out = want;
@@ -234,7 +239,6 @@ test "original descriptions keep the original lowering" {
 
 test "validation rejects descriptions renderers cannot honor" {
     const V = attention.validate;
-    try std.testing.expectError(error.LaneHeadDim, V(.{ .name = "x", .head_dim = 48, .schedule = .{ .row_block = .{} } }));
     try std.testing.expectError(error.MatrixOperand, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{} }, .softmax = .{ .finite_guard = true } }));
     try std.testing.expectError(error.MatrixProbabilities, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{} }, .storage = .{ .operand = .f16 }, .softmax = .{ .finite_guard = true } }));
     try std.testing.expectError(error.MatrixMaxInit, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{} }, .storage = .{ .operand = .f16, .probabilities = .f16 } }));
@@ -289,6 +293,15 @@ pub const rendered = struct {
     pub const row_ragged: Attention = .{ .name = "antfly_tile_attention_row_ragged_bf16", .head_dim = 64, .schedule = .{ .row_block = .{} }, .storage = .{ .q = .bf16, .k = .bf16, .v = .bf16, .out = .bf16, .probabilities = .bf16 }, .mask = .{ .causal = .none, .ragged = true, .segments = true }, .bias = .relative, .softmax = .{ .reduce = .serial, .normalize = .probabilities } };
     pub const matrix_f16: Attention = .{ .name = "antfly_tile_attention_matrix_f16", .head_dim = 64, .schedule = .{ .matrix_tile = .{} }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .none, .key_padding = .i64, .window = true }, .scale = .{ .source = .{ .constant = 0.125 }, .apply = .score }, .softmax = .{ .exp = .fast, .finite_guard = true }, .dot = .{ .shuffle = .down } };
     pub const matrix_f16_small: Attention = .{ .name = "antfly_tile_attention_matrix_f16_m16", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 16, .key_cols = 32, .warps = 4 } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .runtime, .key_padding = .i64 }, .scale = .{ .apply = .query }, .softmax = .{ .exp = .fast, .finite_guard = true } };
+    /// The block-local schedule: block-per-key dot, runtime head dim with
+    /// a 128-thread tree, optional bias.
+    pub const row_block_dot: Attention = .{ .name = "antfly_tile_attention_row_block_dot_f32", .head_dim = 0, .max_head_dim = 128, .schedule = .{ .row_block = .{ .warps = 4, .max_keys = 512, .dot = .block_per_key } }, .mask = .{ .causal = .runtime, .key_padding = .i64 }, .bias = .additive, .optional_bias = true, .scale = .{ .source = .rsqrt_head_dim, .apply = .score }, .softmax = .{ .reduce = .tree, .finite_guard = true } };
+    /// The eight-query BERT tile: staged K/V, separate rounded dots, the
+    /// 128-thread tree folded per lane.
+    pub const query_tile: Attention = .{ .name = "antfly_tile_attention_query_tile_f32", .head_dim = 64, .layout = .head_major, .schedule = .{ .query_tile = .{ .queries = 8, .key_tile = 32, .max_keys = 256 } }, .mask = .{ .causal = .none }, .dot = .{ .accumulate = .separate_rn, .shuffle = .down }, .scale = .{ .source = .{ .constant = 0.125 }, .apply = .score }, .softmax = .{ .reduce = .tree, .tree_threads = 128, .rn = true, .max_init = .lowest } };
+    /// Lane tails with a runtime head dim and a strided optional bias.
+    pub const row_tails: Attention = .{ .name = "antfly_tile_attention_row_tails_f32", .head_dim = 0, .max_head_dim = 256, .layout = .head_major, .key_order = .columns, .schedule = .{ .row_block = .{} }, .mask = .{ .causal = .none }, .bias = .additive, .optional_bias = true, .scale = .{ .apply = .score_rn }, .softmax = .{ .reduce = .serial, .normalize = .probabilities, .max_init = .lowest } };
+    pub const matrix_fragments: Attention = .{ .name = "antfly_tile_attention_matrix_fragments_f16", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 64, .key_cols = 64, .warps = 8, .accumulate = .fragments } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .none, .key_padding = .i64 }, .scale = .{ .source = .{ .constant = 0.125 }, .apply = .score }, .softmax = .{ .exp = .fast, .finite_guard = true }, .dot = .{ .shuffle = .down } };
     pub const matrix_registers: Attention = .{ .name = "antfly_tile_attention_matrix_registers_f16", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 64, .key_cols = 64, .warps = 8, .accumulate = .registers } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .none, .key_padding = .i64 }, .scale = .{ .source = .{ .constant = 0.125 }, .apply = .score }, .softmax = .{ .exp = .fast, .finite_guard = true } };
 };
 
@@ -357,4 +370,126 @@ test "the model-tile renderer routes extended descriptions to the attention rend
     try std.testing.expectEqualStrings(comptime gpu.renderKernel(rendered.row_window, .cuda), comptime gpu_model.renderAttention(rendered.row_window, .cuda));
     const original: Attention = .{ .name = "antfly_tile_attention_hd64", .head_dim = 64 };
     try std.testing.expect(!contains(comptime gpu_model.renderAttention(original, .cuda), "antfly_tile_attention_ex_params"));
+}
+
+test "block-per-key dots, runtime head dims, lane tails and optional bias match the F64 oracle" {
+    try expectClose(rendered.row_block_dot, .{ .head_dim = 40, .causal = true, .padded = 4 }, f32_tolerance);
+    try expectClose(rendered.row_block_dot, .{ .head_dim = 128, .bias_present = false }, f32_tolerance);
+    try expectClose(rendered.row_tails, .{ .head_dim = 72 }, f32_tolerance);
+    try expectClose(rendered.row_tails, .{ .head_dim = 200, .bias_present = false }, f32_tolerance);
+    const warp_tails: Attention = .{ .name = "wt", .head_dim = 48, .softmax = .{}, .split = .{ .keys = 16 } };
+    try expectClose(warp_tails, .{ .tk = 50 }, f32_tolerance);
+    const thread_runtime: Attention = .{ .name = "tr", .head_dim = 0, .max_head_dim = 96, .schedule = .{ .thread_per_output = .{} }, .softmax = .{} };
+    try expectClose(thread_runtime, .{ .head_dim = 96 }, f32_tolerance);
+}
+
+test "query tiles match the F64 oracle for every reduction and with masks" {
+    try expectClose(rendered.query_tile, .{ .tq = 256, .tk = 256, .heads = 2 }, f32_tolerance);
+    const masked = comptime blk: {
+        var x = rendered.query_tile;
+        x.layout = .token_major;
+        x.mask = .{ .causal = .runtime, .key_padding = .u8, .window = true };
+        x.softmax = .{ .reduce = .warp_partials, .finite_guard = true };
+        break :blk x;
+    };
+    try expectClose(masked, .{ .tq = 70, .tk = 70, .causal = true, .padded = 6, .window = 20 }, f32_tolerance);
+    const serial = comptime blk: {
+        var x = rendered.query_tile;
+        x.head_dim = 0;
+        x.max_head_dim = 96;
+        x.softmax = .{ .reduce = .serial, .normalize = .probabilities };
+        break :blk x;
+    };
+    try expectClose(serial, .{ .tq = 41, .tk = 41, .head_dim = 80 }, f32_tolerance);
+}
+
+test "fragment-accumulated matrix tiles keep the shared tile arithmetic" {
+    try expectClose(rendered.matrix_fragments, .{ .tq = 150, .tk = 150, .padded = 13 }, f16_tolerance);
+    const layout = attention.matrixShared(rendered.matrix_fragments);
+    // Q, K, V (64 x 72 halves each), then the 64 x 68 F32 scores aliasing the
+    // 64 x 72 half probabilities and the 32 x 68 F32 scratch after them.
+    try std.testing.expectEqual(@as(u32, 3 * 9216), layout.probabilities);
+    try std.testing.expectEqual(layout.probabilities, layout.scores);
+    try std.testing.expectEqual(@as(u32, 3 * 9216 + 9216), layout.output);
+    try std.testing.expectEqual(@as(u32, 3 * 9216 + 9216 + 32 * 68 * 4 + 3 * 256), layout.total);
+}
+
+test "score softmax matches the F64 oracle with masks and windows" {
+    const alloc = std.testing.allocator;
+    const sm: attention.ScoreSoftmax = .{ .name = "antfly_tile_score_softmax_f32", .key_padding = .i64, .query_padding = true, .window = true };
+    const batch = 2;
+    const heads = 3;
+    const width = 70;
+    const scores = try alloc.alloc(f32, batch * heads * width * width);
+    defer alloc.free(scores);
+    var prng = std.Random.DefaultPrng.init(7);
+    for (scores) |*x| x.* = prng.random().float(f32) * 8 - 4;
+    var mask: [batch * width]i64 = undefined;
+    for (&mask, 0..) |*m, n| m.* = if (n % width >= width - 9) 0 else 1;
+    const got = try alloc.alloc(f32, scores.len);
+    defer alloc.free(got);
+    const want = try alloc.alloc(f32, scores.len);
+    defer alloc.free(want);
+    inline for (.{ 0, 11 }) |window| {
+        const args: attention.ScoreSoftmaxArgs = .{ .scores = scores, .out = got, .batch = batch, .heads = heads, .rows = width, .width = width, .mask = &mask, .window = window };
+        attention.scoreSoftmaxRun(sm, args);
+        var oracle = args;
+        oracle.out = want;
+        attention.scoreSoftmaxReference(sm, oracle);
+        for (got, want) |a, b| try std.testing.expectApproxEqAbs(b, a, 2e-6);
+    }
+    try std.testing.expectEqual([3]u32{ 70, 3, 2 }, attention.scoreSoftmaxLaunch(sm, .{ .batch = 2, .heads = 3, .rows = 70, .width = 70 }).grid);
+}
+
+test "new schedules render their arithmetic for CUDA and Metal" {
+    const b = comptime gpu.renderKernel(rendered.row_block_dot, .cuda);
+    try std.testing.expect(contains(b, "dot_tree[tid] = (dot_tree[tid] + dot_tree[tid + stride])"));
+    try std.testing.expect(contains(b, "rsqrtf((float)p.head_dim)"));
+    try std.testing.expect(contains(b, "(p.bias_present != 0u ? bias["));
+    try std.testing.expect(contains(b, "x < p.head_dim; x += 128u"));
+    const t = comptime gpu.renderKernel(rendered.row_tails, .cuda);
+    try std.testing.expect(contains(t, "if (lane + 224u < p.head_dim) part += qv[7]"));
+    try std.testing.expect(contains(t, "* p.head_dim + lane + 0u) * p.tk + j"));
+    const q = comptime gpu.renderKernel(rendered.query_tile, .cuda);
+    try std.testing.expect(contains(q, "__shared__ float scores[8][256];"));
+    try std.testing.expect(contains(q, "tile[n][lane + 32u]"));
+    try std.testing.expect(contains(q, "tree_part[0] = __fadd_rn(tree_part[0], tree_part[2]);"));
+    try std.testing.expect(contains(q, "tree_part[1] = __fadd_rn(tree_part[1], tree_part[3]);"));
+    try std.testing.expect(contains(q, "r += 128u"));
+    try std.testing.expect(contains(q, "__syncwarp();"));
+    const f = comptime gpu.renderKernel(rendered.matrix_fragments, .cuda);
+    try std.testing.expect(contains(f, "nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> output[2];"));
+    try std.testing.expect(contains(f, "store_matrix_sync(scratch + local * 1088u + dc * 16u, output[1], 68"));
+    try std.testing.expect(contains(f, "*= alpha[32u + x / 64u]"));
+    try std.testing.expect(contains(f, "staged[rr][c] = pr;"));
+    const layouts = comptime gpu.renderLayouts(rendered.row_window, .cuda, false);
+    try std.testing.expect(contains(layouts, "antfly_tile_attention_row_window_f32_token_major("));
+    try std.testing.expect(contains(layouts, "antfly_tile_attention_row_window_f32_head_major("));
+    const sm32: attention.ScoreSoftmax = .{ .name = "antfly_tile_score_softmax_warp32_f32", .key_padding = .i64, .query_padding = true, .window = true };
+    const ws = comptime gpu.renderScoreSoftmax(sm32, .cuda);
+    try std.testing.expect(contains(ws, "__launch_bounds__(32) antfly_tile_score_softmax_warp32_f32("));
+    try std.testing.expect(contains(ws, "expf(__fsub_rn(scores[base + key], maximum))"));
+    try std.testing.expect(contains(ws, "__fdiv_rn(probabilities[base + key], sum)"));
+    try std.testing.expect(contains(ws, "maximum = __shfl_sync(0xffffffffu, maximum, 0);"));
+    const sm1024: attention.ScoreSoftmax = .{ .name = "antfly_tile_score_softmax_block1024_f32", .threads = 1024 };
+    const wb = comptime gpu.renderScoreSoftmax(sm1024, .cuda);
+    try std.testing.expect(contains(wb, "partial[32]"));
+    try std.testing.expect(contains(wb, "float y = lane < 32u ? partial[lane] : 0.0f;"));
+    const mq = comptime gpu.renderKernel(rendered.query_tile, .metal);
+    try std.testing.expect(contains(mq, "threadgroup float scores[8][256];"));
+    try std.testing.expect(contains(mq, "simdgroup_barrier(mem_flags::mem_threadgroup);"));
+    const ms = comptime gpu.renderScoreSoftmax(sm32, .metal);
+    try std.testing.expect(contains(ms, "kernel void antfly_tile_score_softmax_warp32_f32("));
+}
+
+test "validation covers the new schedules" {
+    const V = attention.validate;
+    try std.testing.expectError(error.QueryTileSplit, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .query_tile = .{} }, .split = .{ .keys = 64 } }));
+    try std.testing.expectError(error.TreeThreads, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .query_tile = .{} }, .softmax = .{ .reduce = .tree, .tree_threads = 16 } }));
+    try std.testing.expectError(error.RuntimeHeadDim, V(.{ .name = "x", .head_dim = 0, .max_head_dim = 64, .schedule = .{ .matrix_tile = .{} }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .softmax = .{ .finite_guard = true } }));
+    try std.testing.expectError(error.EmptyHeadDim, V(.{ .name = "x", .head_dim = 0 }));
+    try std.testing.expectError(error.OptionalBias, V(.{ .name = "x", .head_dim = 64, .optional_bias = true }));
+    try std.testing.expectError(error.FragmentsShape, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 16, .warps = 8, .accumulate = .fragments } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .softmax = .{ .finite_guard = true } }));
+    try std.testing.expectError(error.QueryPaddingWithoutMask, attention.validateScoreSoftmax(.{ .name = "x", .query_padding = true }));
+    try std.testing.expectEqual([3]u32{ 32, 4, 2 }, attention.launch(rendered.query_tile, .{ .batch = 2, .tq = 256, .tk = 256, .heads = 4 }).grid);
 }

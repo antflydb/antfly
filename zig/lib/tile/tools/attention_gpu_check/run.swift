@@ -31,7 +31,7 @@ for line in manifest.split(separator: "\n") {
     memset(out.contents(), 0, outBytes)
     let partials = device.makeBuffer(length: max(partialBytes, 4), options: .storageModeShared)!
     var named: [String: MTLBuffer] = ["out": out, "partials": partials]
-    for n in ["q", "k", "v", "mask", "segments", "seq_starts", "bias"] { named[n] = buffer(load(name, n)) }
+    for n in stage + merge where named[n] == nil { named[n] = buffer(load(name, n)) }
     let params = load(name, "params")
     let cmd = queue.makeCommandBuffer()!
     let enc = cmd.makeComputeCommandEncoder()!
