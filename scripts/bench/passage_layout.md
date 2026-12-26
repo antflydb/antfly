@@ -22,13 +22,13 @@ decision or extends the lifetime of a snapshot.
 From `zig/`, run the two focused checks and the independent CPU experiment.
 
 ```sh
-zig build antfly-cold-split-test -- --test-filter 'dense bulk-ingest populates primary ordinal'
-zig build antfly-cold-storage-test -- --test-filter 'projection page'
-zig test bench/ordinal_membership.zig -O ReleaseFast
+zig build -Dstrip=true antfly-cold-split-test -- --test-filter 'dense bulk-ingest populates primary ordinal'
+zig build -Dstrip=true antfly-cold-storage-test -- --test-filter 'projection page'
+zig test -fstrip bench/ordinal_membership.zig -O ReleaseFast
 ```
 
 To check Linux defaults from another host, build the focused test executable
-with `zig build install-cold-split-tests -Dtarget=aarch64-linux-musl`.
+with `zig build -Dstrip=true install-cold-split-tests -Dtarget=aarch64-linux-musl`.
 Run the following on the target in a writable directory. The first run
 checks the platform default with no overrides. The second checks the opt-out.
 
@@ -107,7 +107,7 @@ whole snapshot key. It also compares every returned ID. Run the companion
 update, deletion and retained reader checks with the same Zig checkout.
 
 ```sh
-zig build lsm-backend-test -- --test-filter 'lifetime scratch ordinal prefix'
+zig build -Dstrip=true lsm-backend-test -- --test-filter 'lifetime scratch ordinal prefix'
 ```
 
 To compare filtered results across restart with the same durable index,
@@ -152,7 +152,7 @@ It fails closed on unmatched membership. It uses no serialized ordinal column
 and makes no physical skip claim. Run with
 
 ```sh
-zig build antfly-cold-split-test -- --test-filter 'HBC ordinal plane filters'
+zig build -Dstrip=true antfly-cold-split-test -- --test-filter 'HBC ordinal plane filters'
 ```
 
 ## DB route controls
@@ -160,7 +160,7 @@ zig build antfly-cold-split-test -- --test-filter 'HBC ordinal plane filters'
 From `zig/`, run the standalone suite on the synthetic two-tenant fixture.
 
 ```sh
-zig build install-filtered-passage-bench
+zig build -Dstrip=true install-filtered-passage-bench
 for tiny in 0 1; do
   for callers in 1 8; do
     for route in auto hbc exact; do
@@ -361,7 +361,7 @@ activity, queued interactive I/O, latency-sensitive replay and shutdown.
 It stops after three unproductive turns. Idle reclamation still runs
 independently when searches stop.
 
-Run `cd zig && zig build resource-budget-test` to exercise continuous
+Run `cd zig && zig build -Dstrip=true resource-budget-test` to exercise continuous
 readers, real block eviction, active leases, refills and write fences.
 Compare the same binary with the flag off and on during uninterrupted
 post-ingest reads. Record `antfly_resource_post_ingest_read_trim_bytes`,
@@ -385,13 +385,13 @@ Build the diagnostic in a worktree with the repository Zig toolchain.
 
 ```sh
 cd zig
-zig build install-memory-cycle-bench
+zig build -Dstrip=true install-memory-cycle-bench
 python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
   --rows 1024 --cycles 8 --idle-ms 3000 > .zig-cache/memory-cycles.jsonl
 ```
 
 The standalone runner uses one fresh process per case. A small regression
-also runs with `zig build antfly-memory-cycle-test`. Its zero idle delay
+also runs with `zig build -Dstrip=true antfly-memory-cycle-test`. Its zero idle delay
 checks teardown only. Use the three-second interval above to exercise
 the ordinary two-second quiet period. Check `trim_pending` for deferred
 work at the end of that interval.
@@ -1019,7 +1019,7 @@ the phase scratch policy.
 
 #### Pressure and allocation attribution
 
-Use `zig build dense-replay-construction-test antfly-cold-split-test`
+Use `zig build -Dstrip=true dense-replay-construction-test antfly-cold-split-test`
 for the bounded replay, update, delete, reopen, pressure and cache tests.
 The replay test holds the sequence range fixed, constrains the builder
 to 128 KiB and checks that smaller matrices fit without spilling. It

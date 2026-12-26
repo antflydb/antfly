@@ -118,10 +118,10 @@ The empty index uses its normal builder. After ID assignment the worker separate
 Run from `zig/` with the normal repository toolchain.
 
 ```sh
-zig test lib/vectorindex/src/hbc_segments.zig
-zig build index-manager-test -- --test-filter 'dense replay subtrees'
-zig build dense-replay-construction-test
-ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 zig build dense-replay-construction-test
+zig test -fstrip lib/vectorindex/src/hbc_segments.zig
+zig build -Dstrip=true index-manager-test -- --test-filter 'dense replay subtrees'
+zig build -Dstrip=true dense-replay-construction-test
+ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 zig build -Dstrip=true dense-replay-construction-test
 ```
 
 Keep recall against exhaustive cosine search separate from restart equivalence. Changing the builder can change approximate results. Reopening a fixed generation must reproduce its ordered hits. The database regression uses a populated index, explicit embeddings, delayed replay, updates and deletion. The standalone fixture measures the HBC portion without text, primary-store or HTTP costs.
@@ -196,9 +196,9 @@ ingestion before considering deployment.
 From `zig/`, generate a separate synthetic fixture and run the comparison.
 
 ```sh
-zig test lib/vectorindex/src/hbc_geometry.zig
-zig test lib/vectorindex/src/hbc_segments.zig
-zig build dense-replay-construction-test
+zig test -fstrip lib/vectorindex/src/hbc_geometry.zig
+zig test -fstrip lib/vectorindex/src/hbc_segments.zig
+zig build -Dstrip=true dense-replay-construction-test
 zig build bench-hbc-segments -Doptimize=fast -Dstrip=true
 fixture=.zig-cache/geometry
 uv run --with numpy python ../scripts/bench/hbc_geometry.py "$fixture"

@@ -12504,8 +12504,8 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
     if (request.operation == .read_native_progress) {
         const staging = @import("antfly_local_sources").storage_db_restore_staging;
         if (std.mem.allEqual(u8, &request.scope, 0)) return error.InvalidRestoreStagingCommand;
-        const raw = (try db.core.getStoreValue(alloc, staging.key)) orelse return;
-        errdefer alloc.free(raw);
+        const raw = (try db.core.getStoreValue(owner_buffer_allocator, staging.key)) orelse return;
+        errdefer owner_buffer_allocator.free(raw);
         const progress = try staging.Progress.decode(alloc, raw);
         defer progress.deinit();
         if (!std.crypto.timing_safe.eql(staging.Digest, request.scope, progress.value.scope.digest()))
@@ -12803,8 +12803,15 @@ test "native restore progress returns the exact scoped ordered import marker" {
     try hiddenRestoreJson(a, &db, &request, &before);
     try std.testing.expectEqual(@as(u64, 0), before.len);
     try db.beginRestoreStaging(a, scope);
-    try hiddenRestoreJson(a, &db, &request, &before);
-    defer a.free(@constCast(before.slice()));
+    // A storage owner can use a borrowed allocator. The response crosses
+    // the ABI and must survive scratch reuse until the C buffer release.
+    const temporary = try a.alloc(u8, 128 * 1024);
+    defer a.free(temporary);
+    var fixed = std.heap.FixedBufferAllocator.init(temporary);
+    try hiddenRestoreJson(fixed.allocator(), &db, &request, &before);
+    try std.testing.expect(!fixed.ownsPtr(before.ptr.?));
+    defer storageOwnerBufferDestroy(&before);
+    @memset(temporary, 0);
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const writes: []const db_mod.types.BatchWrite = &.{.{ .key = "doc", .value = "{}" }};
@@ -12817,7 +12824,7 @@ test "native restore progress returns the exact scoped ordered import marker" {
     try db.applyOrderedCommittedMutation(batch, .{ .term = 1, .index = 1 }, false);
     var after: kernel_owner_abi.OwnedBytes = .{};
     try hiddenRestoreJson(a, &db, &request, &after);
-    defer a.free(@constCast(after.slice()));
+    defer storageOwnerBufferDestroy(&after);
     try std.testing.expectEqualSlices(u8, batch.restore_staging.?.import_page.next, after.slice());
     const repeated = try page.admitPage(scratch.allocator(), after.slice(), scope, writes, .{ .term = 2, .index = 4 });
     try std.testing.expect(repeated == .repeated);
@@ -12846,7 +12853,7 @@ test "native restore progress returns the exact scoped ordered import marker" {
     try db.applyOrderedCommittedMutation(terminal.batch, .{ .term = 1, .index = 2 }, false);
     var completed: kernel_owner_abi.OwnedBytes = .{};
     try hiddenRestoreJson(a, &db, &request, &completed);
-    defer a.free(@constCast(completed.slice()));
+    defer storageOwnerBufferDestroy(&completed);
     var verified = try staging.Progress.decode(a, completed.slice());
     defer verified.deinit();
     try std.testing.expectEqual(staging.Phase.imported, verified.value.phase);
