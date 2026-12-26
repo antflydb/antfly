@@ -827,6 +827,88 @@ def debt_sample(server):
     return values
 
 
+# These gauges describe work awaiting replay or flush, and L0 stall
+# pressure. Zero pressure does not imply that every compaction has run.
+DRAIN_GAUGES = (
+    "antfly_data_replay_debt_groups",
+    "antfly_data_replay_debt_sequences",
+    "antfly_async_index_workers_with_replay_debt",
+    "antfly_lsm_immutable_memtables",
+    "antfly_lsm_immutable_bytes",
+    "antfly_lsm_active_immutable_logical_bytes",
+    "antfly_lsm_write_stall_l0_run_debt",
+    "antfly_lsm_write_stall_l0_byte_debt",
+)
+
+
+def observe_drain(server, baseline, stopped_ns, timeout=30):
+    """Require two consecutive fresh publications after ingestion stops."""
+    previous = baseline.get("metrics_generation")
+    if previous is None:
+        return dict(state="missing_generation")
+    clean = 0
+    observations = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sample = debt_sample(server)
+        generation = sample.get("metrics_generation")
+        if generation is None or generation < previous:
+            return dict(state="discontinuity", observations=observations)
+        if generation > previous and sample["published_earliest_ns"] >= stopped_ns:
+            gauges = {key: sample.get(key) for key in DRAIN_GAUGES}
+            observations.append(
+                dict(
+                    generation=generation,
+                    gauges=gauges,
+                    observed_after_ns=time.monotonic_ns() - stopped_ns,
+                )
+            )
+            if None in gauges.values():
+                return dict(state="missing_gauge", observations=observations)
+            if generation != previous + 1 or any(gauges.values()):
+                clean = 0
+            previous = generation
+            if not any(gauges.values()):
+                clean += 1
+                if clean == 2:
+                    return dict(state="drained", observations=observations)
+        time.sleep(0.5)
+    return dict(state="timeout", observations=observations)
+
+
+def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
+    def sample(generation, debt=0):
+        return dict(
+            dict.fromkeys(DRAIN_GAUGES, 0),
+            metrics_generation=generation,
+            published_earliest_ns=100,
+            antfly_lsm_immutable_bytes=debt,
+        )
+
+    queue = iter(
+        [
+            sample(1),
+            sample(2),
+            sample(4),
+            sample(5, 1),
+            sample(6),
+            sample(6),
+            sample(7),
+            sample(1),
+            {},
+        ]
+    )
+    monkeypatch.setitem(observe_drain.__globals__, "debt_sample", lambda _: next(queue))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = observe_drain(None, sample(1), 100)
+    assert result["state"] == "drained"
+    assert [row["generation"] for row in result["observations"]] == [2, 4, 5, 6, 7]
+    assert observe_drain(None, sample(7), 100)["state"] == "discontinuity"
+    assert observe_drain(None, sample(1), 100)["state"] == "discontinuity"
+    assert observe_drain(None, {}, 100)["state"] == "missing_generation"
+    assert observe_drain(None, sample(1), 100, 0)["state"] == "timeout"
+
+
 def publication_interval(left, right, origin, slow):
     """Bound overlap with publication, without inferring causality or sample time."""
     if origin is None or any("published_earliest_ns" not in s for s in (left, right)):
@@ -1248,6 +1330,7 @@ class NativePhases:
         self.admission_counts = Counter()
         self.slowest_admission = None
         self.admission_paths = defaultdict(Counter)
+        self.slow_admission = Counter()
 
     def observe(self, result, elapsed_ns, shards):
         self.samples += 1
@@ -1269,6 +1352,24 @@ class NativePhases:
             path = "retried" if attempts > 1 else "first"
             path += "_repinned" if repins else "_no_repins"
         self.admission_paths[path][duration_bin_us(row["admission_elapsed_ns"])] += 1
+        # Compare each clock with that same request's wall time. Worker
+        # clocks may overlap, so never subtract their sum from elapsed.
+        elapsed = row["admission_elapsed_ns"]
+        if elapsed >= 20_000_000:
+            self.slow_admission["requests"] += 1
+            for phase in (
+                "alignment_backoff",
+                "capture_backoff",
+                "fence",
+                "pin",
+                "validate",
+            ):
+                value = row.get("admission_" + phase + "_ns")
+                if value is not None:
+                    self.slow_admission[phase + "_measured"] += 1
+                    self.slow_admission[phase + "_at_least_half"] += int(
+                        2 * value >= elapsed
+                    )
         self.complete += 1
         for field in (
             "attempts",
@@ -1343,6 +1444,7 @@ class NativePhases:
     def merge(self, other):
         self.keep_admission(other.slowest_admission)
         self.admission_counts.update(other.admission_counts)
+        self.slow_admission.update(other.slow_admission)
         for path, bins in other.admission_paths.items():
             self.admission_paths[path].update(bins)
         self.samples += other.samples
@@ -1361,6 +1463,7 @@ class NativePhases:
             "slowest": self.slowest,
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
+            "slow_admission": dict(self.slow_admission),
             "admission_paths": {
                 path: {
                     "samples": bins.total(),
@@ -1740,7 +1843,8 @@ def test_hourly_comparison(stateful_api):
     clock = []
     reader_mode = os.getenv("ANTFLY_COMPARISON_READERS", "mixed")
     assert reader_mode in ("mixed", "normal", "none")
-    diagnostic = os.getenv("ANTFLY_COMPARISON_DEBT") == "1"
+    check_drain = os.getenv("ANTFLY_COMPARISON_DRAIN") == "1"
+    diagnostic = check_drain or os.getenv("ANTFLY_COMPARISON_DEBT") == "1"
     pause_ms = int(os.getenv("ANTFLY_COMPARISON_PAUSE_MS", "0"))
     pause_every = int(os.getenv("ANTFLY_COMPARISON_PAUSE_EVERY", "200"))
     assert pause_every > 0 and pause_ms >= 0
@@ -2141,6 +2245,8 @@ def test_hourly_comparison(stateful_api):
     report["control_commits"] = slow_commit_breakdown(controls)
     report["control_delivery"] = delivery_breakdown(controls)
     report["p99_observations"] = p99_observations(report)
+    if check_drain and not stopped:
+        report["drain"] = observe_drain(api._server, snapshots[-1], end)
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)
     )
@@ -2166,6 +2272,8 @@ def test_hourly_comparison(stateful_api):
         assert native.complete == native.samples == outcomes["ok"], report[
             "native_phases"
         ]
+    if check_drain:
+        assert report["drain"]["state"] == "drained", report["drain"]
     assert not compiler_overlap, (
         f"Zig overlap invalidates timing comparison {compiler_overlap}"
     )
@@ -2347,3 +2455,27 @@ def test_admission_paths_partition_retries_and_alignment_without_double_counting
     assert paths["retried_no_repins"]["samples"] == 1
     assert paths["retried_repinned"] == dict(samples=2, p99_ms=31, at_least_20ms=2)
     assert paths["unknown"]["samples"] == 1
+
+
+def test_slow_admission_uses_matching_elapsed_and_excludes_missing_clocks():
+    total = NativePhases()
+    for elapsed in (19, 20, 42):
+        part = NativePhases()
+        row = dict(
+            shards=1,
+            worker_calls=1,
+            execution_ns=1,
+            admission=dict(
+                elapsed_ns=elapsed * 1000000, pin_ns=0, alignment_backoff_ns=10000000
+            ),
+        )
+        part.observe({"profile": {"execution_stats": row}}, 500000000, 1)
+        total.merge(part)
+    counts = total.report()["slow_admission"]
+    assert counts == dict(
+        requests=2,
+        alignment_backoff_measured=2,
+        alignment_backoff_at_least_half=1,
+        pin_measured=2,
+        pin_at_least_half=0,
+    )

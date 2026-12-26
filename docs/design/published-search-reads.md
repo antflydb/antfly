@@ -34,7 +34,7 @@ workloads and report outliers separately from correctness failures.
 - [x] Main 974830330c rotates workers within each class and the first
   class across capacity-limited passes. Run 1942 passed 85 tests including
   the deterministic starvation regression. Run 1943 passed 117 common
-  tests with one skip. The Python workload checks passed 78 with five
+  tests with one skip. The Python workload checks passed 80 with five
   skips. Repeated scrapes of one metrics generation count as one sample.
   The metrics cache age, millisecond rounding and client request duration
   bound publication time. The report separates writes between scrapes
@@ -52,6 +52,18 @@ workloads and report outliers separately from correctness failures.
   and 101 exact reads across 100 replacements. All 103 decisions retired.
   Five or six competing compilers invalidated 1951 for timing comparison.
   Recheck the admission distribution on the optimized workload.
+- [x] Sources 597c519138 passed the full Go module suite. Native text
+  selects the stream once and validates the returned proof. Index
+  comparisons remain isolated to compatibility paths.
+- [x] Run 1955 checked 255 reads and 20 replacements on the debug
+  fixture. With ANTFLY_COMPARISON_DRAIN=1, metrics generations 4 and 5
+  showed zero replay debt, immutable backlog and L0 stall pressure after
+  writes stopped. This check requires two consecutive new publications
+  within 30 seconds. Missing gauges, resets or a timeout fail the check.
+  It does not prove compaction completion or file reclamation.
+  Of 94 slow admissions, capture backoff occupied at least half the
+  request in 35 cases and alignment backoff in five. These categories
+  can overlap. The concurrent optimized build rules out timing comparisons.
 - [ ] Verify sustained worker progress and bounded debt for each class
   under saturation, including cancellation, replacement and shutdown.
 - [ ] Measure admission separately on the merged build. Coalesce repeated
