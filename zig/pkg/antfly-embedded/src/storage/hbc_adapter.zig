@@ -8809,6 +8809,8 @@ const ExperimentalPostingCheckpointBuild = struct {
     }
 
     fn run(self: *ExperimentalPostingCheckpointBuild) void {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.posting_checkpoint);
+        defer if (maintenance_io) |trace| trace.finish();
         const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.checkpoint);
         defer saved_origin.leave();
         const started_ns = nowNs();
@@ -8999,6 +9001,8 @@ const ExperimentalPostingCheckpointBuild = struct {
     }
 
     fn runRebase(self: *ExperimentalPostingCheckpointBuild) void {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.posting_rebase);
+        defer if (maintenance_io) |trace| trace.finish();
         const started = nowNs();
         defer {
             self.rebase_stage_ns = nowNs() -| started;

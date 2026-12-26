@@ -3624,6 +3624,8 @@ pub const Backend = struct {
     }
 
     pub fn runMaintenanceStep(self: *Backend) !bool {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        defer if (maintenance_io) |trace| trace.finish();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
         return try self.runMaintenanceStepLocked(false);
@@ -3633,12 +3635,16 @@ pub const Backend = struct {
     /// query traffic. It still uses ordinary I/O/memory admission and yields
     /// inside streaming work; only the optional idle-grace deferral is bypassed.
     pub fn runValueReclamationStep(self: *Backend) !bool {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        defer if (maintenance_io) |trace| trace.finish();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
         return try self.runMaintenanceStepLocked(true);
     }
 
     pub fn runMaintenanceStepBestEffort(self: *Backend) !bool {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        defer if (maintenance_io) |trace| trace.finish();
         if (!self.mu.tryLock()) return false;
         defer self.unlockWithReclamation();
         return try self.runMaintenanceStepLocked(false);
@@ -3647,6 +3653,8 @@ pub const Backend = struct {
     /// Keep the readiness recheck, attempt, and any stale-debt refresh in
     /// the same lock acquisition. Contention never falls through to scoring.
     pub fn runReadyMaintenanceStepBestEffort(self: *Backend, due_only: bool) !bool {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        defer if (maintenance_io) |trace| trace.finish();
         if (!self.mu.tryLock()) return false;
         defer self.unlockWithReclamation();
         if (self.readyMaintenanceScoreLocked(due_only) == 0) return false;

@@ -28828,6 +28828,8 @@ pub const IndexManager = struct {
     }
 
     pub fn executeTextMergeTask(alloc: Allocator, task: *const TextMergeTask) !TextMergeResult {
+        const maintenance_io = @import("../../benchmark_device_io.zig").Maintenance.begin(.text_merge);
+        defer if (maintenance_io) |trace| trace.finish();
         const started_ns = platform_time.monotonicNs();
         defer task.discardSourceCleanPages();
         logTextMergeTaskMemory("before", task, 0);

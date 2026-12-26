@@ -261,10 +261,21 @@ def summarize(
 
 
 def transition_summary(lines, count, release):
+    from passage_transition_io import maintenance_summary, verify_intervals
+
+    intervals = []
+    maintenance = []
+    truth = []
     passes = []
     event = None
     for line in lines:
-        if "memory_transition {" in line:
+        if "maintenance_io {" in line:
+            maintenance.append(line)
+        elif "memory_interval {" in line:
+            intervals.append(json.loads(line.split("memory_interval ", 1)[1]))
+        elif "memory_transition_truth {" in line:
+            truth.append(json.loads(line.split("memory_transition_truth ", 1)[1]))
+        elif "memory_transition {" in line:
             passes.append(json.loads(line.split("memory_transition ", 1)[1]))
         elif "memory_purge {" in line:
             if not release or len(passes) != 2 or event is not None:
@@ -297,8 +308,16 @@ def transition_summary(lines, count, release):
         if any(type(t) is not int or t < 0 for t in times) or times != sorted(times):
             raise ValueError("invalid transition latency")
     before, after = passes[1]["anon_after"], passes[2]["anon_before"]
+    measurements = verify_intervals(intervals, truth, count)
+    if maintenance:
+        bounds = {
+            phase: (event["start_unix_ns"], event["end_unix_ns"])
+            for phase, event in measurements.get("intervals", {}).items()
+        }
+        measurements["maintenance"] = maintenance_summary(maintenance, bounds)
     return {
         "passes": passes,
+        **measurements,
         "intervention": event,
         "anon_release_bytes": None
         if before is None or after is None

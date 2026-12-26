@@ -2535,6 +2535,8 @@ pub const Store = struct {
     }
 
     fn checkpointWithPolicy(self: *Store, online: bool) !void {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.vector_checkpoint);
+        defer if (maintenance_io) |trace| trace.finish();
         self.lock();
         defer self.mutex.unlock();
         if (self.collection != null or self.marking != null or self.checkpoint_running) return;

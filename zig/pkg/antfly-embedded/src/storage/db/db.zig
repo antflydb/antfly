@@ -9108,6 +9108,8 @@ pub const DB = struct {
     }
     const LocalGroupSourceContext = struct { db: *DB, state: *GroupSourceMaintenanceState };
     fn runGroupSourceSliceWithState(self: *DB, state: *GroupSourceMaintenanceState) !bool {
+        const maintenance_io = @import("../benchmark_device_io.zig").Maintenance.begin(.source);
+        defer if (maintenance_io) |trace| trace.finish();
         if (!state.slice_mutex.tryLock()) return false;
         defer state.slice_mutex.unlock();
         // The resident scheduler runs independently of foreground index DDL.
@@ -49900,6 +49902,8 @@ pub const DB = struct {
     pub const PostingRefreshProgress = hbc_mod.HBCIndex.PostingRefreshProgress;
 
     pub fn refreshDensePostingPayloadPageBestEffort(self: *DB) !PostingRefreshProgress {
+        const maintenance_io = @import("../benchmark_device_io.zig").Maintenance.begin(.posting_refresh);
+        defer if (maintenance_io) |trace| trace.finish();
         if (comptime storage_engine.enabled) return storage_engine.call("refreshDensePostingPayloadPageBestEffort", .{self});
         // Clean scanning needs only the catalog lifetime and per-index
         // mutation owner. It must not close query admission or queue behind

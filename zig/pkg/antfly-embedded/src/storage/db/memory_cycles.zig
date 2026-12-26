@@ -541,6 +541,77 @@ const Search = struct {
 const Transition = struct {
     reference: []Search,
 
+    // Device counters cover the entire container. Process counters include
+    // the storage workers. Neither attributes a read to one query or thread.
+    const Device = @import("../benchmark_device_io.zig").Device;
+    const Interval = struct {
+        started: u64,
+        start_unix_ns: u64,
+        disk: ?platform.process_memory.DiskBytes,
+        device: ?Device,
+
+        fn start() !Interval {
+            const device = if (builtin.os.tag == .linux and builtin.link_libc)
+                if (platform.env.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE")) |dev|
+                    try Device.baselineFile(std.testing.io, "/sys/fs/cgroup/io.stat", dev)
+                else
+                    null
+            else
+                null;
+            return .{
+                .started = platform.time.monotonicNs(),
+                .start_unix_ns = platform.time.realtimeNs(),
+                .disk = platform.process_memory.processDiskBytes(),
+                .device = device,
+            };
+        }
+
+        fn finish(self: Interval, name: []const u8) !void {
+            const elapsed = platform.time.monotonicNs() - self.started;
+            const end_unix_ns = platform.time.realtimeNs();
+            const disk = platform.process_memory.processDiskBytes();
+            const measured = self.disk != null and disk != null;
+            if (measured and (disk.?.read < self.disk.?.read or disk.?.written < self.disk.?.written))
+                return error.ProcessDiskCountersReset;
+            const device = if (self.device) |prior| blk: {
+                const current = try Device.sample() orelse return error.MissingBenchmarkDevice;
+                break :blk try current.difference(prior);
+            } else null;
+            std.debug.print("memory_interval {f}\n", .{std.json.fmt(.{
+                .phase = name,
+                .start_unix_ns = self.start_unix_ns,
+                .end_unix_ns = end_unix_ns,
+                .duration_ns = elapsed,
+                .process_read_bytes = if (measured) disk.?.read - self.disk.?.read else null,
+                .process_written_bytes = if (measured) disk.?.written - self.disk.?.written else null,
+                .device = device,
+            }, .{})});
+        }
+    };
+
+    fn begin(self: Transition) !?Interval {
+        return if (self.reference.len > 0) try Interval.start() else null;
+    }
+
+    fn quality(self: Transition, rows: usize, seed: usize) !void {
+        if (self.reference.len == 0) return;
+        var matches: usize = 0;
+        for (self.reference, 0..) |result, q| {
+            const truth = exactTopTen(rows, seed, rows + q);
+            for (result.rows, 0..) |maybe_id, rank| {
+                const id = maybe_id orelse return error.IncompleteDenseFixtureHits;
+                if (id >= rows or std.mem.indexOfScalar(?usize, result.rows[0..rank], id) != null)
+                    return error.InvalidDenseFixtureHit;
+                if (std.mem.indexOfScalar(usize, &truth, id) != null) matches += 1;
+            }
+        }
+        std.debug.print("memory_transition_truth {f}\n", .{std.json.fmt(.{
+            .queries = self.reference.len,
+            .matches = matches,
+            .total = self.reference.len * 10,
+        }, .{})});
+    }
+
     fn pass(self: Transition, fixture: Fixture, db: anytype, cycle: usize, phase: enum { indexed, idle, intervention, reopened, warm }) !void {
         if (self.reference.len == 0) return;
         const start = platform.process_memory.snapshot();
@@ -548,6 +619,7 @@ const Transition = struct {
         const faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
         var times: [512]u64 = undefined;
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        const window = try Interval.start();
         for (self.reference, 0..) |*ref, q| {
             const result = try fixture.runQuery(db, cycle, fixture.rows + q, 0.50) orelse return error.NoDenseFixtureHits;
             if (phase == .indexed) {
@@ -563,6 +635,7 @@ const Transition = struct {
             }
             times[q] = result.us;
         }
+        try window.finish(@tagName(phase));
         const n = self.reference.len;
         const first = times[0];
         const end_faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
@@ -1101,6 +1174,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             }, .{})});
             try transition.pass(f, &db, cycle, .indexed);
             try f.sample(&db, cycle, "indexed", try f.verify(&db, cycle));
+            const maintenance = try transition.begin();
             if (text) try db.forceCompactTextIndexes();
             try db.runUntilIdle();
             if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SYNC")) {
@@ -1108,9 +1182,11 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 try db.sync(collect);
                 if (collect and dense) try finishCollection(&db, rows, cycle);
             }
+            if (maintenance) |window| try window.finish("consolidation");
             try f.sample(&db, cycle, "consolidated", null);
             // Exercise the manager's ordinary deadlines. A bounded final
             // sample exposes any trim debt left at the idle deadline.
+            const quiet = try transition.begin();
             const start = platform.time.monotonicNs();
             const duration = wait * std.time.ns_per_ms;
             while (true) {
@@ -1119,6 +1195,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 if (elapsed >= duration) break;
                 platform.time.sleepNs(@min(duration - elapsed, 100 * std.time.ns_per_ms));
             }
+            if (quiet) |window| try window.finish("quiet");
             try f.sample(&db, cycle, "idle", null);
             try transition.pass(f, &db, cycle, .idle);
             if (counter.census) |ledger| {
@@ -1208,6 +1285,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try std.testing.expectEqual(initial.references, final.references);
     try std.testing.expectEqual(initial.retired, final.retired);
     // Keep exhaustive reference computation out of every measured phase.
+    try transition.quality(rows, seed_offset);
     if (dense and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH")) {
         for (0..cycles) |cycle| {
             std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, seed_offset + cycle, 0), .{})});
