@@ -127,7 +127,7 @@ whisper_models() {
     c=$store/openai/whisper-$size
     if [ ! -d "$c" ] && ! compgen -G "$c--antfly-*" >/dev/null; then
       "$HF" download "openai/whisper-$size" --local-dir "$c" \
-        --include '*.json' '*.txt' model.safetensors
+        --include '*.json' --include '*.txt' --include model.safetensors
     fi
   done
 }

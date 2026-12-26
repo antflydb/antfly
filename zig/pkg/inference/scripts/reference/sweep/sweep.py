@@ -171,6 +171,11 @@ def wait_http(url, proc, secs, ok=lambda code, body: code == 200):
             with urllib.request.urlopen(url, timeout=5) as r:
                 if ok(r.status, r.read()):
                     return
+        except (
+            urllib.error.HTTPError
+        ) as e:  # it answered: up unless the check wants a body
+            if ok(e.code, b""):
+                return
         except Exception:
             pass
         time.sleep(0.5)
@@ -234,16 +239,26 @@ class OursArm(Arm):
             "1",
         ] + self.g.get("ours_args", [])
         if self.nsys:
-            argv = [
-                "nsys",
-                "launch",
-                "--trace=cuda",
-                f"--session-new={self.nsys}",
-            ] + argv
+            argv = (
+                [
+                    "nsys",
+                    "launch",
+                    "--trace=cuda",
+                    "--cuda-graph-trace=node",  # replayed decode graphs: their kernels, not one graph row
+                    f"--session-new={self.nsys}",
+                ]
+                + argv
+            )
         env = {
             "ANTFLY_INFERENCE_REQUIRED_BACKEND": "cuda",
             "ANTFLY_INFERENCE_PREFERRED_BACKEND": "cuda",
             **self.g.get("ours_env", {}),
+            # SWEEP_OURS_ENV='{"NAME": "value"}' probes a route switch on our server (not main's)
+            **(
+                json.loads(os.environ.get("SWEEP_OURS_ENV", "{}"))
+                if self.name.startswith("ours")
+                else {}
+            ),
         }
         self.proc = Proc(
             argv, os.path.join(self.work, f"{self.g['name']}.{self.name}.log"), env
@@ -487,6 +502,8 @@ def time_arm(arm, cases, quick, log):
         arm.start()
     except Exception as e:
         log(f"  {arm.name}: start failed: {e}")
+        if getattr(arm, "proc", None):
+            arm.proc.stop()
         return {c["name"]: {"error": f"start failed: {e}"} for c in cases}, {}, util0
     for c in cases:
         if c.get("skip_" + arm.name):
@@ -587,8 +604,9 @@ def nsys_profile(g, case, binary, work, quick, log):
         top.append(
             {
                 "pct": float(r.get("Time (%)", 0) or 0),
-                "total_ms": float(r.get("Total Time (ns)", 0) or 0) / 1e6,
-                "calls": int(r.get("Instances", 0) or 0),
+                # per profiled request
+                "ms": float(r.get("Total Time (ns)", 0) or 0) / 1e6 / nreq,
+                "calls": round(int(r.get("Instances", 0) or 0) / nreq),
                 "kernel": (r.get("Name") or "")[:140],
             }
         )

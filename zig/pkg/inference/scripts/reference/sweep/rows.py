@@ -21,7 +21,8 @@ Inputs (--inputs DIR), prepared once:
                                  maximum-input rows' inputs)
   gemma/image.png, gemma/audio.wav, gemma/video.mp4
 prepare() derives audio/clip_{5,30}s.wav (the start of the 180 s clip) and
-audio/meeting_600s.wav (the 180 s, 60 s, 180 s and 180 s clips joined).
+audio/meeting_300s.wav (the 180 s, 60 s and 60 s clips joined, 9.6 MB: /ai/v1/chunk answers
+413 to 480 s and 600 s of WAV even with --http-max-body-mb 256).
 """
 
 import glob, itertools, json, math, os, re, wave
@@ -59,10 +60,10 @@ def prepare(inp):
         p = f"{a}/clip_{secs}s.wav"
         if not os.path.exists(p):
             _cut(s180, p, 0, secs)
-    p = f"{a}/meeting_600s.wav"
+    p = f"{a}/meeting_300s.wav"
     if not os.path.exists(p):
         raw = b""
-        for s in (180, 60, 180, 180):
+        for s in (180, 60, 60):
             with wave.open(os.path.join(inp, f"diar/speech_{s}s.wav")) as w:
                 raw += w.readframes(w.getnframes())
         with wave.open(p, "wb") as o:
@@ -158,13 +159,14 @@ def groups(inp):
             {"name": "10s", "audio": f"{D}/speech_10s.wav", "warm": 5, "n": 20},
             {"name": "60s", "audio": f"{D}/speech_60s.wav", "warm": 3, "n": 10},
             {"name": "180s", "audio": f"{D}/speech_180s.wav", "warm": 2, "n": 7},
-            {"name": "600s", "audio": f"{A}/meeting_600s.wav", "warm": 1, "n": 5},
+            {"name": "300s", "audio": f"{A}/meeting_300s.wav", "warm": 1, "n": 5},
         ],
     }
     gl = json.load(open(f"{T}/gliner.json"))
     G["gliner25"] = {
         "family": "gliner",
-        "model": "fastino/gliner2.5-base-v1",
+        # two store entries share these weights; the bare id answers AmbiguousModelIdentifier
+        "model": "fastino/" + os.path.basename(store_dir("fastino/gliner2.5-base-v1")),
         "refs": ["torch"],
         "torch": {
             "kind": "gliner",
@@ -278,8 +280,9 @@ def groups(inp):
                     "name": "dense 4,096 rows",
                     "image": f"{T}/ocr/dense4096_0.png",
                     "max_tokens": 8192,
-                    "warm": 1,
-                    "n": 2,
+                    # about 7,200 tokens: no warm-up for the 4B (six minutes a request in vLLM)
+                    "warm": 1 if size == "0.8B" else 0,
+                    "n": 2 if size == "0.8B" else 1,
                 },
             ],
         }
@@ -341,6 +344,7 @@ def groups(inp):
 
 # ---------------------------------------------------------------- requests
 _wav_cache = {}
+_SALT = tuple(os.urandom(2))
 
 
 def wav_bytes(path, i):
@@ -349,6 +353,8 @@ def wav_bytes(path, i):
         _wav_cache[path] = open(path, "rb").read()
     b = bytearray(_wav_cache[path])
     b[-2], b[-4] = i % 256, (i // 256) % 256
+    # and a per-process salt: the diarizer's result cache is on disk and outlives the server
+    b[-6], b[-8] = _SALT
     return bytes(b)
 
 
@@ -386,7 +392,9 @@ def ours_body(g, c, i):
         return {
             "model": model,
             "audio": "data:audio/wav;base64," + _b64(_wavb(c["audio"], i)),
-            "audio_options": {"language": "en", "timestamps": False},
+            # Parakeet answers UnsupportedAudioReadCapability to a forced language
+            "audio_options": {"timestamps": False}
+            | ({"language": "en"} if fam == "whisper" else {}),
         }
     if fam == "diar":
         return {
@@ -541,10 +549,12 @@ def ours_canon(fam, r):
         for item in r.get("data", []):
             for o in item.get("outputs", []):
                 for s in o.get("speaker_spans", []):
-                    if s.get("speaker_index") is not None:
-                        segs.append(
-                            (s["speaker_index"], s["start_ns"] / 1e9, s["end_ns"] / 1e9)
-                        )
+                    # "speaker": "SPEAKER_00" (older responses: "speaker_index": 0)
+                    spk = s.get("speaker_index")
+                    if spk is None and s.get("speaker"):
+                        spk = int(str(s["speaker"]).rsplit("_", 1)[-1])
+                    if spk is not None:
+                        segs.append((spk, s["start_ns"] / 1e9, s["end_ns"] / 1e9))
         return {"segments": segs}
     if fam == "gliner":
         return {"entities": _gliner_ours(r)}
@@ -658,9 +668,19 @@ def der(ours, ref, step=0.01):
             if o is not None:
                 used.add(o)
                 best += len(fr[r] & fo[o])
-    ours_speech = sum(len(v) for v in fo.values())
-    # missed + false alarm + confusion over reference speech
-    return (ref_speech + ours_speech - 2 * best) / ref_speech
+    # per frame max(reference speakers, our speakers) less the mapped matches: missed speech, false
+    # alarm and confusion together, over reference speech (the NIST frame definition, no collar)
+    count_r, count_o = {}, {}
+    for v in fr.values():
+        for f in v:
+            count_r[f] = count_r.get(f, 0) + 1
+    for v in fo.values():
+        for f in v:
+            count_o[f] = count_o.get(f, 0) + 1
+    worst = sum(
+        max(count_r.get(f, 0), count_o.get(f, 0)) for f in set(count_r) | set(count_o)
+    )
+    return (worst - best) / ref_speech
 
 
 def cosine(a, b):
@@ -799,12 +819,12 @@ def _ms(v):
 
 def table(g, rec):
     arms = [k for k in rec["arms"] if k not in ("ours", "main")]
-    head = (
-        "| Case | Ours ms | "
-        + " | ".join(f"{a} ms" for a in arms)
-        + (" | main ms" if "main" in rec["arms"] else "")
-        + " | Ours / fastest | Agreement |"
+    cols = (
+        ["Case", "Ours ms"]
+        + [f"{a} ms" for a in arms]
+        + (["main ms"] if "main" in rec["arms"] else [])
     )
+    head = "| " + " | ".join(cols + ["Ours / fastest", "Agreement"]) + " |"
     lines = [
         f"### {rec['group']} ({rec['time']})",
         "",

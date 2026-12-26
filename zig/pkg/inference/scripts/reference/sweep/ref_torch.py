@@ -184,7 +184,10 @@ with torch.inference_mode():
 
             def run(i):
                 x = proc(pcm(raw, i), sampling_rate=16000)
-                x = x.to(dev)
+                x = {
+                    k: (v.to(dev, dtype=dtype) if v.is_floating_point() else v.to(dev))
+                    for k, v in x.items()
+                }
                 logits = m(**x).logits.float().cpu()
                 segs = proc.extract_speaker_dict(
                     logits, x["attention_mask"].cpu() if "attention_mask" in x else None
