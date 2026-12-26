@@ -61,6 +61,7 @@ pub fn Genesis(comptime Log: type) type {
             }
             const dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => return error.MissingReplicaLog,
+                error.NotDir, error.SymLinkLoop => return error.InvalidReplicaEnrollment,
                 else => return err,
             };
             errdefer dir.close(io);

@@ -59,11 +59,20 @@ fn probeQuota(io: std.Io, path: []const u8, bytes: usize) !void {
     try tmp.file.sync(io);
 }
 
+// Distinguish a malformed replica layout from a missing file or an IO
+// failure. Only the affected voter must stay offline during reconciliation.
+fn openWalDirectory(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.Dir {
+    return parent.openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.NotDir, error.SymLinkLoop => error.InvalidVoterWalGeneration,
+        else => err,
+    };
+}
+
 /// Only an unfinished enrollment may create its initial journal. In
 /// particular, losing the selector and the original WAL must not recreate
 /// a directory that looks like the pre-compaction layout.
 pub fn checkInitialWal(io: std.Io, root: std.Io.Dir, pending: bool) !void {
-    const journal = root.openDir(io, wal_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const journal = openWalDirectory(io, root, wal_name) catch |err| switch (err) {
         error.FileNotFound => if (pending) return else return error.MissingReplicaLog,
         else => return err,
     };
@@ -85,19 +94,14 @@ pub const Generation = struct {
     }
 
     pub fn read(io: std.Io, root: std.Io.Dir) !?Generation {
-        const file = root.openFile(io, selected_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => {
-                // A dangling symlink can also report FileNotFound. It must
-                // never implicitly select a stale WAL.
-                if (root.statFile(io, selected_name, .{ .follow_symlinks = false })) |_| {
-                    return error.InvalidVoterWalGeneration;
-                } else |link_err| switch (link_err) {
-                    error.FileNotFound => return null,
-                    else => return link_err,
-                }
-            },
+        // Under the root lock only an absent entry permits the initial
+        // layout. Reject links, directories and special files before open.
+        const stat = root.statFile(io, selected_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
             else => return err,
         };
+        if (stat.kind != .file) return error.InvalidVoterWalGeneration;
+        const file = try root.openFile(io, selected_name, .{ .follow_symlinks = false });
         defer file.close(io);
         var bytes: [encoded_size]u8 = undefined;
         if (try file.length(io) != bytes.len or try file.readPositionalAll(io, &bytes, 0) != bytes.len)
@@ -155,7 +159,7 @@ pub const Generation = struct {
     }
 
     pub fn openDir(self: Generation, io: std.Io, root: std.Io.Dir) !std.Io.Dir {
-        return root.openDir(io, &self.name(), .{ .follow_symlinks = false });
+        return openWalDirectory(io, root, &self.name());
     }
 
     // WAL.open can create a new journal. A selected generation must already
@@ -164,7 +168,7 @@ pub const Generation = struct {
     pub fn openForReplay(self: Generation, io: std.Io, root: std.Io.Dir) !std.Io.Dir {
         const dir = try self.openDir(io, root);
         errdefer dir.close(io);
-        const journal = try dir.openDir(io, wal_name, .{ .follow_symlinks = false });
+        const journal = try openWalDirectory(io, dir, wal_name);
         defer journal.close(io);
         try checkSnapshot(io, dir);
         return dir;
@@ -197,7 +201,7 @@ pub const Generation = struct {
         try self.validate();
         const dir = try self.openDir(io, root);
         defer dir.close(io);
-        const journal = try dir.openDir(io, wal_name, .{ .follow_symlinks = false });
+        const journal = try openWalDirectory(io, dir, wal_name);
         defer journal.close(io);
         try checkSnapshot(io, dir);
         const snapshot = try dir.openFile(io, snapshot_name, .{ .follow_symlinks = false });

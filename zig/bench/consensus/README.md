@@ -779,9 +779,11 @@ It checks the lagging voter's local applied position and reads every inserted
 row, the updated value and the deletion through its API.
 
 Use `--voter-log-loss --quepaxa-data` in place of
-`--voter-rejoin --quepaxa-data` to take the lagging voter's journal offline,
-then repeat with its local serving marker also missing. A third restart
-flips one bit in the application cursor checksum. The durable admission
+`--voter-rejoin --quepaxa-data` to replace the lagging voter's replica and
+journal directories with regular files in separate restarts. A malformed
+replica directory used to stop the data server with `NotDir`. The fixture removes
+the journal alone, removes it with the local serving marker and flips one
+bit in the application cursor checksum in separate runs. The durable admission
 marker remains in place. During each fault the voter must preserve the
 affected files in their observed state and serve a strong read on a separate
 shard. Finally, the fixture takes the entire shard directory offline and
@@ -790,6 +792,15 @@ With just one healthy voter left for that shard, a strong read must fail.
 A separate shard on the same servers must still serve strong reads and
 acknowledge a write. The fixture returns the original shard directory and
 verifies catch-up.
+
+On December 26 the macOS arm64 stripped Debug server (SHA-256
+`540a5bdec3299f702ee2d7413fb6ad61932a3d81c5b238037f1a540ba293adad`)
+passed two runs with six restart faults each. The affected shard could not
+supply a vote, the companion shard acknowledged a write and the restored
+voter caught up. Two mounted compaction runs recovered 119 and 110
+acknowledged increments after 14 restart faults each. The earlier server
+exited with `NotDir` when a regular file replaced the replica directory
+or the selected WAL directory.
 
 A truncated application cursor previously caused the entire data process to
 exit during startup. With the December 25 macOS arm64 stripped Debug build
@@ -3315,10 +3326,12 @@ distinct documents with 8 KiB of generated payload each, stops a peer, and
 checks that the local voter defers cutover. Eight clients issue identified
 increments and strong reads against that voter while the peer comes back
 and compaction publishes. The harness then restarts the voter with one
-fault at a time. It removes the selected WAL, snapshot, application cursor,
-result journal and receipt archive in separate runs. It also corrupts the
-selector checksum, truncates the cursor, archive and snapshot, and appends
-more than one frame to the result journal. Each restart must leave the shard
+fault at a time. It replaces the selected generation and WAL directories
+with regular files in separate runs. It removes the selector, selected WAL,
+snapshot, application cursor, result journal and receipt archive individually.
+It also tests a bad selector checksum, truncation of the selector, cursor,
+archive and snapshot, and extra frames appended to the result journal.
+Each restart must leave the shard
 unavailable, preserve the on-disk evidence and avoid creating a fallback WAL.
 After restoring the files and cold-starting a data majority, the harness
 retries every client increment and checks both voters' counters and the

@@ -3512,6 +3512,13 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
     var router: Router = .{ .alloc = a, .io = io };
     defer router.deinit();
     try std.testing.expectError(error.MissingReplicaLog, Voter.openDirectory(io, dir.dir, "replica", cfg, .recover));
+    try dir.dir.writeFile(io, .{ .sub_path = "invalid", .data = "not a directory" });
+    try dir.dir.createDir(io, "target", .default_dir);
+    try dir.dir.symLink(io, "target", "alias", .{ .is_directory = true });
+    for ([_]Voter.Genesis.Mode{ .provision, .recover }) |mode| {
+        try std.testing.expectError(error.InvalidReplicaEnrollment, Voter.openDirectory(io, dir.dir, "invalid", cfg, mode));
+        try std.testing.expectError(error.InvalidReplicaEnrollment, Voter.openDirectory(io, dir.dir, "alias", cfg, mode));
+    }
 
     const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "durable" } };
     var receipt: catalog.CommittedReceipt = undefined;

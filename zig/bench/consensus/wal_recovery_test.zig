@@ -370,6 +370,37 @@ const PublicationFault = struct {
     }
 };
 
+test "QuePaxa rejects wrong WAL path types without falling back to initial enrollment" {
+    const io = std.testing.io;
+    const voter_wal = @import("wal").voter_wal;
+    const Generation = voter_wal.Generation;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = voter_wal.wal_name, .data = "invalid" });
+    for ([_]bool{ false, true }) |pending|
+        try std.testing.expectError(error.InvalidVoterWalGeneration, voter_wal.checkInitialWal(io, tmp.dir, pending));
+    try tmp.dir.createDir(io, voter_wal.selected_name, .default_dir);
+    try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.read(io, tmp.dir));
+    try tmp.dir.deleteDir(io, voter_wal.selected_name);
+    try tmp.dir.symLink(io, "absent-selector", voter_wal.selected_name, .{});
+    try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.read(io, tmp.dir));
+
+    const cut: qp.membership.Anchor = .{ .index = 1, .hash = @splat(7) };
+    const selected = try Generation.stage(io, tmp.dir, cut, cut);
+    {
+        const dir = try selected.openDir(io, tmp.dir);
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = voter_wal.wal_name, .data = "invalid" });
+        try std.testing.expectError(error.InvalidVoterWalGeneration, selected.openForReplay(io, tmp.dir));
+    }
+    try std.Io.Dir.rename(tmp.dir, &selected.name(), tmp.dir, "preserved", io);
+    try tmp.dir.symLink(io, "preserved", &selected.name(), .{ .is_directory = true });
+    try std.testing.expectError(error.InvalidVoterWalGeneration, selected.openDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, &selected.name());
+    try tmp.dir.writeFile(io, .{ .sub_path = &selected.name(), .data = "invalid" });
+    try std.testing.expectError(error.InvalidVoterWalGeneration, selected.openDir(io, tmp.dir));
+}
+
 test "QuePaxa voter WAL publication selects a complete generation" {
     const a = std.testing.allocator;
     const io = std.testing.io;

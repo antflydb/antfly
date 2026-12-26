@@ -8321,6 +8321,9 @@ def assert_initial_placement(
                     assert not path.exists(), path
                 else:
                     assert path.read_bytes() == replacement, path
+                    # A directory cannot atomically replace a regular file.
+                    if saved.is_dir():
+                        path.unlink()
                 saved.replace(path)
 
     def assert_mounted_compaction(stores, group, read_path, *, mode):
@@ -8556,6 +8559,10 @@ def assert_initial_placement(
             # Preserve every original file for the subsequent cold quorum.
             damaged = selection[:-1] + bytes([selection[-1] ^ 1])
             for path, expected_error, replacement in (
+                (selected / "wal", "InvalidVoterWalGeneration", b"not a WAL directory"),
+                (selected, "InvalidVoterWalGeneration", b"not a generation directory"),
+                (selector, "MissingReplicaLog", None),
+                (selector, "InvalidVoterWalGeneration", b"truncated"),
                 (selected / "wal", "MissingReplicaLog", None),
                 (snapshot, "MissingReplicaLog", None),
                 (cursor, "ApplicationSnapshotRecoveryRequired", None),
@@ -8574,9 +8581,12 @@ def assert_initial_placement(
                 with unavailable_voter(
                     local, group, (path,), expected_error, replacement=replacement
                 ):
-                    assert selector.read_bytes() == (
-                        damaged if path == selector else selection
-                    )
+                    if path != selector:
+                        assert selector.read_bytes() == selection
+                    elif replacement is None:
+                        assert not selector.exists()
+                    else:
+                        assert selector.read_bytes() == replacement
                     assert not (selector.parent / "wal").exists()
                 assert selector.read_bytes() == selection
 
@@ -11881,6 +11891,8 @@ def assert_initial_placement(
             damaged = original[:-1] + bytes([original[-1] ^ 1])
             journal = replica / "wal"
             for paths, expected_error, replacement in (
+                ((replica,), "InvalidReplicaEnrollment", b"not a replica directory"),
+                ((journal,), "InvalidVoterWalGeneration", b"not a WAL directory"),
                 ((journal,), "MissingReplicaLog", None),
                 (
                     (journal, replica / "quepaxa-serving.v1"),
