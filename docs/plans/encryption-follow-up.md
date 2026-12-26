@@ -1302,3 +1302,20 @@ over four boots, including a failed restart, a successful retry and a
 second restart after username reuse. These are orderly closes with
 injected errors. A failure before the first durable write still requires
 a retry and the test does not exercise distributed revocation.
+
+### API key owner identity on reopen
+
+New key records persist the 16-byte user instance. Startup validates
+all owners before writing any missing bindings. A missing account or a
+different instance stops admission with `InvalidApiKeyOwner`. For old
+records without an instance, the only available binding is the account
+present at upgrade. Historical username reuse before that point cannot
+be inferred. Upgrade writes are resumable per record. Older readers
+that reject unknown JSON fields require upgrade before reading the new
+records.
+
+The stripped Debug target passed 75 tests, including a synthetic
+pre-binding row, persistence of its upgraded identity, an orphan and
+a replacement owner. This does not qualify an actual released binary
+or mixed-version cluster. The architecture suite passed 183 tests and
+863 subtests before the owner identity change.

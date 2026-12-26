@@ -266,6 +266,8 @@ pub const CreatedApiKey = struct {
 };
 
 pub const ApiKeyRecord = struct {
+    // Absent only on credentials written before account binding.
+    owner_instance: ?[16]u8 = null,
     key: ApiKey,
     secret_hash: []u8,
     secret_salt: []u8,
@@ -277,6 +279,7 @@ pub const ApiKeyRecord = struct {
         errdefer alloc.free(secret_hash);
         return .{
             .key = key,
+            .owner_instance = self.owner_instance,
             .secret_hash = secret_hash,
             .secret_salt = try alloc.dupe(u8, self.secret_salt),
         };
@@ -797,16 +800,25 @@ pub const UserManager = struct {
             for (loaded_api_keys) |*record| record.deinit(alloc);
             alloc.free(loaded_api_keys);
         }
+        // Validate the complete set before upgrading a released store. An
+        // orphan must never become usable when its username is registered.
         for (loaded_api_keys) |record| {
+            const instance = manager.user_instances.get(record.key.username) orelse return error.InvalidApiKeyOwner;
+            if (record.owner_instance) |bound| {
+                if (!std.meta.eql(bound, instance)) return error.InvalidApiKeyOwner;
+            }
             const key = try alloc.dupe(u8, record.key.key_id);
             errdefer alloc.free(key);
             var copy = try record.clone(alloc);
             errdefer copy.deinit(alloc);
-            if (try manager.api_keys.fetchPut(alloc, key, copy)) |old| {
-                alloc.free(key);
-                var replaced = old.value;
-                replaced.deinit(alloc);
-            }
+            if (manager.api_keys.contains(key)) return error.InvalidApiKeyRecord;
+            try manager.api_keys.putNoClobber(alloc, key, copy);
+        }
+        var keys = manager.api_keys.valueIterator();
+        while (keys.next()) |record| {
+            if (record.owner_instance != null) continue;
+            record.owner_instance = manager.user_instances.get(record.key.username).?;
+            try store.saveApiKey(alloc, record);
         }
         manager.enforcer.enableAutoSave(true);
         // The policy store can be separate. Finish interrupted cleanup before
@@ -2126,7 +2138,12 @@ pub const UserManager = struct {
             errdefer self.alloc.free(map_key);
             if (self.api_keys.contains(key_id) or self.pending_key_deletes.contains(key_id)) return error.ApiKeyExists;
             try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
-            const record: ApiKeyRecord = .{ .key = cached_key, .secret_hash = secret_hash, .secret_salt = salt };
+            const record: ApiKeyRecord = .{
+                .key = cached_key,
+                .owner_instance = self.user_instances.get(username) orelse return error.UserNotFound,
+                .secret_hash = secret_hash,
+                .secret_salt = salt,
+            };
             try self.store.saveApiKey(self.alloc, &record);
             break :prepared .{ .map_key = map_key, .record = record };
         };

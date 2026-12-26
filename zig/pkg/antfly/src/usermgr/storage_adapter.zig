@@ -39,6 +39,7 @@ const PersistedRowFilterEntry = struct {
 };
 
 const PersistedApiKey = struct {
+    owner_instance: ?[16]u8 = null,
     key_id: []const u8,
     secret_hash: []const u8,
     secret_salt: []const u8,
@@ -600,6 +601,7 @@ fn encodePersistedApiKey(alloc: Allocator, record: user_manager.ApiKeyRecord) ![
 
     return try std.fmt.allocPrint(alloc, "{f}", .{
         std.json.fmt(PersistedApiKey{
+            .owner_instance = record.owner_instance,
             .key_id = record.key.key_id,
             .secret_hash = secret_hash,
             .secret_salt = secret_salt,
@@ -647,6 +649,7 @@ fn recordFromPersisted(alloc: Allocator, persisted: PersistedApiKey) !user_manag
             .created_at_ns = persisted.created_at_ns,
             .expires_at_ns = persisted.expires_at_ns,
         },
+        .owner_instance = persisted.owner_instance,
         .secret_hash = try decodeBase64Owned(alloc, persisted.secret_hash),
         .secret_salt = try decodeBase64Owned(alloc, persisted.secret_salt),
     };
@@ -1094,4 +1097,58 @@ test "usermgr.split disk stores resume interrupted account deletion before usern
         try std.testing.expect(!try manager.enforce("reader", .table, "docs", .read));
         try std.testing.expectEqual(@as(usize, 0), manager.enforcer.policies.items.len);
     }
+}
+
+test "usermgr.bind legacy API keys once and reject orphaned or reassigned records" {
+    const a = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var users = StorageUserStore.init(a, runtime);
+    var policies = StorageCasbinAdapter.init(a, runtime);
+    var source = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+    defer source.deinit();
+    var owner = try source.createUser("reader", "old", &.{});
+    defer owner.deinit(a);
+    var key = try source.createApiKey("reader", "ci", &.{}, &.{}, null);
+    defer key.deinit(a);
+    const id = key.key.key_id;
+    const original = source.api_keys.get(id).?;
+    try std.testing.expectEqual(owner.instance_id, original.owner_instance.?);
+    const raw = try encodePersistedApiKey(a, original);
+    defer a.free(raw);
+    var legacy = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer legacy.deinit();
+    try std.testing.expect(legacy.value.object.orderedRemove("owner_instance"));
+    const body = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(legacy.value, .{})});
+    defer a.free(body);
+    const row = try std.fmt.allocPrint(a, "apikey:{s}", .{id});
+    defer a.free(row);
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try txn.put(users_namespace, row, body);
+        try txn.commit();
+    }
+    {
+        var upgraded = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+        defer upgraded.deinit();
+        var identity = try upgraded.validateApiKey(id, key.key_secret);
+        defer identity.deinit(a);
+        try std.testing.expectEqualStrings("reader", identity.username);
+    }
+    const bound = try users.iface().loadApiKeys(a);
+    defer {
+        for (bound) |*record| record.deinit(a);
+        a.free(bound);
+    }
+    try std.testing.expectEqual(owner.instance_id, bound[0].owner_instance.?);
+    // Simulate a partial historical delete, then a different account using
+    // the same name. Neither state may publish the prior credential.
+    try std.testing.expect(try users.iface().deleteUser("reader"));
+    try std.testing.expectError(error.InvalidApiKeyOwner, user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface())));
+    owner.instance_id[0] ^= 1;
+    try users.iface().saveUser(a, &owner);
+    try std.testing.expectError(error.InvalidApiKeyOwner, user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface())));
 }
