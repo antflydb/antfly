@@ -38748,7 +38748,7 @@ pub const IndexManager = struct {
             const entry = dense_entry.?;
             primary_ids = try std.ArrayListUnmanaged(u64).initCapacity(alloc, primary_ordinals.len);
             observed_epoch = entry.ordinal_vector_ids.revision();
-            appendCachedPrimaryPrefix(entry, primary_ordinals, &primary_ids);
+            if (entry.ordinal_vector_ids.enabled()) appendCachedPrimaryPrefix(entry, primary_ordinals, &primary_ids);
             if (primary_ids.items.len == primary_ordinals.len and entry.ordinal_vector_ids.revision() == observed_epoch)
                 return primary_ids.toOwnedSlice(alloc);
         }
@@ -38803,11 +38803,13 @@ pub const IndexManager = struct {
 
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
         const reverse_epoch = entry.vector_ordinals.revision();
-        var complete = true;
+        const reverse = &entry.vector_ordinals.stripes[0];
+        const enabled = entry.vector_ordinals.enabled();
+        var complete = enabled;
+        if (!enabled) @memset(out, null);
         var pos: usize = 0;
-        while (pos < vector_ids.len) {
-            const end = pos + @min(vector_ids.len - pos, 128);
-            const reverse = &entry.vector_ordinals.stripes[0];
+        while (enabled and pos < vector_ids.len) {
+            const end = pos + @min(vector_ids.len - pos, dense_ordinal_probe_batch);
             reverse.gate.lockShared();
             defer reverse.gate.unlockShared();
             for (vector_ids[pos..end], out[pos..end]) |id, *slot| {
@@ -38818,7 +38820,8 @@ pub const IndexManager = struct {
         }
         // Hints never authorize visibility. The DB callback still applies
         // the request generation and live-document checks to every result.
-        if (!complete and !entry.memberBacked() and entry.embedding_names.len == 0)
+        const primary = !entry.memberBacked() and entry.embedding_names.len == 0;
+        if (!complete and primary and entry.ordinal_vector_ids.enabled())
             complete = try @import("filter_ordinals.zig").resolve(alloc, &entry.ordinal_vector_ids, hint, vector_ids, out);
         if (complete and reverse_epoch == entry.vector_ordinals.revision()) return out;
         var runtime_store = try initRuntimeStore(self.alloc, store);
@@ -38827,24 +38830,38 @@ pub const IndexManager = struct {
         defer txn.abort();
         // If a writer intervened, resolve the whole result at this snapshot.
         if (entry.vector_ordinals.revision() != reverse_epoch) @memset(out, null);
+        var admit = enabled and primary;
         pos = 0;
         while (pos < vector_ids.len) {
             const end = pos + @min(vector_ids.len - pos, dense_ordinal_probe_batch);
             const slots = out[pos..end];
+            const batch = vector_ids[pos..end];
+            pos = end;
+            if (std.mem.indexOfScalar(?doc_identity.DocOrdinal, slots, null) == null) continue;
             var missed: [dense_ordinal_probe_batch]bool = undefined;
-            for (slots, missed[0..slots.len]) |slot, *missing| missing.* = slot == null;
-            try readDenseVectorOrdinalMisses(alloc, &txn, index_name, vector_ids[pos..end], slots);
-            if (!entry.memberBacked() and entry.embedding_names.len == 0) {
-                for (vector_ids[pos..end], slots, missed[0..slots.len]) |vector_id, slot, missing| {
-                    if (!missing) continue;
-                    const ordinal = slot orelse continue;
-                    // Old vector IDs can still map to a document after its
-                    // primary vector changes. Only a forward lookup or a
-                    // committed write can establish the current vector ID.
-                    try entry.vector_ordinals.fill(self.alloc, reverse_epoch, vector_id, ordinal);
+            if (admit) {
+                for (slots, missed[0..slots.len]) |slot, *missing| missing.* = slot == null;
+            }
+            try readDenseVectorOrdinalMisses(alloc, &txn, index_name, batch, slots);
+            if (!admit) continue;
+            // One gate per batch. A writer or a full table ends admission
+            // for this request, without affecting the pinned read.
+            reverse.gate.lockExclusive();
+            defer reverse.gate.unlockExclusive();
+            if (entry.vector_ordinals.revision() != reverse_epoch) {
+                admit = false;
+                continue;
+            }
+            for (batch, slots, missed[0..slots.len]) |vector_id, slot, missing| {
+                if (!missing) continue;
+                const ordinal = slot orelse continue;
+                // Older vectors can point at this document too. Do not
+                // infer the current forward mapping from this direction.
+                if (!try entry.vector_ordinals.tryPutLocked(self.alloc, vector_id, ordinal)) {
+                    admit = false;
+                    break;
                 }
             }
-            pos = end;
         }
         return out;
     }
@@ -39178,14 +39195,16 @@ pub const IndexManager = struct {
         // space outside the stripe locks and never grow the result in them.
         std.debug.assert(out.capacity >= ordinals.len);
         const read_alloc = platform.allocator.reclaimingScratch(alloc);
+        const forward = &entry.ordinal_vector_ids;
+        const Cache = @TypeOf(forward.*);
+        const enabled = forward.enabled();
         var pos = out.items.len;
         var missing = try std.ArrayListUnmanaged(doc_identity.DocOrdinal).initCapacity(read_alloc, ordinals.len - pos);
         defer missing.deinit(read_alloc);
-        while (pos < ordinals.len and entry.ordinal_vector_ids.revision() == observed_epoch) {
-            const part = entry.ordinal_vector_ids.stripe(ordinals[pos]);
+        while (enabled and pos < ordinals.len and forward.revision() == observed_epoch) {
+            const part = forward.stripe(ordinals[pos]);
             part.gate.lockShared();
             defer part.gate.unlockShared();
-            const Cache = @TypeOf(entry.ordinal_vector_ids);
             const page = Cache.page(ordinals[pos]);
             while (pos < ordinals.len and Cache.page(ordinals[pos]) == page) : (pos += 1) {
                 const ordinal = ordinals[pos];
@@ -39196,7 +39215,7 @@ pub const IndexManager = struct {
                 }
             }
         }
-        if (entry.ordinal_vector_ids.revision() != observed_epoch) {
+        if (!enabled or forward.revision() != observed_epoch) {
             // A writer can invalidate the prefix before beginRead or race
             // any later stripe. Resolve the entire set at the pinned snapshot.
             out.clearRetainingCapacity();
@@ -39214,6 +39233,9 @@ pub const IndexManager = struct {
         const values = try read_alloc.alloc(?[]const u8, batch_size);
         defer read_alloc.free(values);
 
+        // An exhausted table cannot grow for the next missing row either.
+        // Remember refusals only for this snapshot lookup, never for writes.
+        var refused: u16 = if (enabled) 0 else Cache.all_stripes;
         var missing_count: usize = 0;
         {
             var range = if (useDenseOrdinalRange(lookup_ordinals)) try DenseOrdinalRange.open(read_alloc, txn, index_name, lookup_ordinals[0]) else null;
@@ -39231,11 +39253,12 @@ pub const IndexManager = struct {
                     try range.?.read(lookup_ordinals[start..end], values[0 .. end - start], storage[0 .. end - start], end < lookup_ordinals.len);
                 }
                 while (pos < end) {
-                    const part = entry.ordinal_vector_ids.stripe(lookup_ordinals[pos]);
-                    part.gate.lockExclusive();
-                    defer part.gate.unlockExclusive();
-                    const cache_current = entry.ordinal_vector_ids.revision() == observed_epoch;
-                    const Cache = @TypeOf(entry.ordinal_vector_ids);
+                    const part = forward.stripe(lookup_ordinals[pos]);
+                    const bit = Cache.stripeBit(lookup_ordinals[pos]);
+                    const admit = refused & bit == 0;
+                    if (admit) part.gate.lockExclusive();
+                    defer if (admit) part.gate.unlockExclusive();
+                    var cache_current = admit and forward.revision() == observed_epoch;
                     const page = Cache.page(lookup_ordinals[pos]);
                     while (pos < end and Cache.page(lookup_ordinals[pos]) == page) : (pos += 1) {
                         const raw = values[pos - start] orelse {
@@ -39245,7 +39268,10 @@ pub const IndexManager = struct {
                         };
                         if (raw.len != 8) return error.InvalidDenseVectorMetadata;
                         const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-                        if (cache_current) try entry.ordinal_vector_ids.putLocked(self.alloc, lookup_ordinals[pos], vector_id);
+                        if (cache_current and !try forward.tryPutLocked(self.alloc, lookup_ordinals[pos], vector_id)) {
+                            refused |= bit;
+                            cache_current = false;
+                        }
                         out.appendAssumeCapacity(vector_id);
                     }
                 }
@@ -39263,8 +39289,6 @@ pub const IndexManager = struct {
         defer read_alloc.free(key_storage);
         var legacy_hits: usize = 0;
         const linear_limit = 8;
-        const forward = &entry.ordinal_vector_ids;
-        var refused: u16 = if ((forward.shared orelse &forward.local).limit == 0) 0xffff else 0;
         pos = 0;
         while (pos < missing_count) {
             const end = pos + @min(dense_ordinal_probe_batch, missing_count - pos);
@@ -39292,7 +39316,7 @@ pub const IndexManager = struct {
                 out.appendAssumeCapacity(vector_id);
             }
             const added = out.items[first..];
-            if (added.len != 0 and refused != 0xffff and forward.revision() == observed_epoch)
+            if (added.len != 0 and refused != Cache.all_stripes and forward.revision() == observed_epoch)
                 try self.cacheLegacyOrdinalBatch(read_alloc, &scope, entry, index_name, observed_epoch, batch[0..added.len], added, &refused);
             pos = end;
         }
@@ -39347,8 +39371,7 @@ pub const IndexManager = struct {
             part.gate.lockExclusive();
             defer part.gate.unlockExclusive();
             if (forward.revision() != epoch) return;
-            try forward.putLocked(self.alloc, ordinal, id);
-            if (part.values.available == 0 and !part.values.contains(ordinal)) refused.* |= bit;
+            if (!try forward.tryPutLocked(self.alloc, ordinal, id)) refused.* |= bit;
         }
     }
 
@@ -44575,6 +44598,23 @@ test "ordinal map budget keeps mixed current and legacy probes bounded and disti
     std.mem.sort(u64, all, {}, std.sort.asc(u64));
     for (all, dense) |id, ordinal| try std.testing.expectEqual(ordinal, id);
 
+    // A nonzero budget can still be too small for a table. One refusal
+    // per stripe is enough until the next lookup, including for legacy rows.
+    const budget = &entry.ordinal_vector_ids.local;
+    budget.limit = 1;
+    const denied_before = budget.bypasses.load(.monotonic);
+    var capped = try std.ArrayListUnmanaged(u64).initCapacity(alloc, n);
+    defer capped.deinit(alloc);
+    try manager.resolvePrimaryDenseVectorIds(alloc, &next, &entry, "dense", dense, 0, &capped);
+    std.mem.sort(u64, capped.items, {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, all, capped.items);
+    const denied = budget.bypasses.load(.monotonic) - denied_before;
+    try std.testing.expect(denied > 0);
+    if (denied > entry.ordinal_vector_ids.stripes.len) {
+        std.debug.print("{} refused growth attempts for {} ordinals\n", .{ denied, n });
+        return error.ExcessiveCacheRetries;
+    }
+
     // With room for the whole selection, prove canonical legacy rows once
     // per sorted batch. Neither alias can enter a later filter's hot path.
     entry.ordinal_vector_ids.local.limit = 1024 * 1024;
@@ -44656,7 +44696,6 @@ const dense_ordinal_probe_batch = 128;
 /// Resolve a page in the ranking's original order at one transaction snapshot.
 /// Current keys shadow legacy decimal keys, including malformed current values.
 fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: *backend_erased.ReadTxn, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
-    if (std.mem.indexOfScalar(?doc_identity.DocOrdinal, out, null) == null) return;
     var scope = try txn.openReadScope(txn.allocator);
     defer scope.close();
     try readDenseVectorOrdinalBatch(platform.allocator.reclaimingScratch(alloc), &scope, index_name, ids, out);
@@ -51527,6 +51566,17 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     try Concurrent.check(&manager, &store);
     try std.testing.expectEqual(0, entry.ordinal_vector_ids.count());
     try std.testing.expectEqual(0, entry.vector_ordinals.count());
+
+    // Reverse order and multiplicity survive a refusal in the first batch.
+    const reverse_budget = &entry.vector_ordinals.local;
+    reverse_budget.limit = 1;
+    const previous = reverse_budget.bypasses.load(.monotonic);
+    var ranked: [2 * dense_ordinal_probe_batch + 1]u64 = undefined;
+    for (&ranked, 0..) |*id, i| id.* = deterministicDenseVectorId(doc_ids[2 - i % 3]);
+    const ords = try manager.lookupDenseOrdinalsForVectorIdsAlloc(alloc, &store, "dv_v1", &ranked);
+    defer alloc.free(ords);
+    for (ords, 0..) |ord, i| try std.testing.expectEqual(3 - i % 3, ord.?);
+    try std.testing.expectEqual(1, reverse_budget.bypasses.load(.monotonic) - previous);
 }
 
 test "dense embedding writes prefer inline vectors over artifact reloads" {

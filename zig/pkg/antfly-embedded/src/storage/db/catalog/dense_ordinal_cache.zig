@@ -65,7 +65,7 @@ fn MappingCache(comptime Key: type, comptime Value: type, comptime striped: bool
             values: std.AutoHashMapUnmanaged(Key, Value) = .empty,
             gate: Gate = .{},
         };
-        const all_stripes: u16 = if (striped) 0xffff else 1;
+        pub const all_stripes: u16 = if (striped) 0xffff else 1;
         shared: ?*budget.Budget = null,
         local: budget.Budget = .{},
 
@@ -76,24 +76,40 @@ fn MappingCache(comptime Key: type, comptime Value: type, comptime striped: bool
             return .{ .backing = alloc, .budget = self.shared orelse &self.local, .forward = striped };
         }
 
+        pub fn enabled(self: *Self) bool {
+            return (self.shared orelse &self.local).limit != 0;
+        }
+
         // Caller owns this stripe. Always overwrite an existing mapping,
         // even when there is no room for a new key. Uncached keys are
         // resolved from the same primary snapshot as other cold misses.
         pub fn putLocked(self: *Self, alloc: std.mem.Allocator, key: Key, value: Value) !void {
+            _ = try self.tryPutLocked(alloc, key, value);
+        }
+
+        // Return false only for a budget refusal. Cold readers can then
+        // bypass the rest of this stripe for the current request. Writers
+        // still visit every key to replace already-cached values.
+        pub fn tryPutLocked(self: *Self, alloc: std.mem.Allocator, key: Key, value: Value) !bool {
             const map = &self.stripe(key).values;
-            if (map.available != 0) return map.putAssumeCapacity(key, value);
+            if (map.available != 0) {
+                map.putAssumeCapacity(key, value);
+                return true;
+            }
             if (map.getPtr(key)) |ptr| {
                 ptr.* = value;
-                return;
+                return true;
             }
             var table = self.tableAllocator(alloc);
             if (table.budget.limit == 0) {
                 _ = table.budget.bypasses.fetchAdd(1, .monotonic);
-                return;
+                return false;
             }
             map.put(table.allocator(), key, value) catch |err| {
                 if (!table.refused) return err;
+                return false;
             };
+            return true;
         }
 
         pub fn page(key: Key) Key {
