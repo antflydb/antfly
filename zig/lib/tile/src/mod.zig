@@ -25,6 +25,7 @@ pub const gemm = @import("gemm.zig");
 pub const norm = @import("norm.zig");
 pub const layout = @import("layout.zig");
 pub const attention = @import("attention.zig");
+pub const attention_gpu = @import("attention_gpu.zig");
 pub const gpu_model = @import("gpu_model.zig");
 pub const wgsl = @import("wgsl.zig");
 pub const scoring = @import("scoring.zig");

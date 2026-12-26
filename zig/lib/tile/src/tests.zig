@@ -327,6 +327,7 @@ test "GEMM gate/up input and residual are independent in the CPU lowering" {
 }
 
 test {
+    _ = @import("attention_tests.zig");
     _ = @import("native_math.zig");
     _ = @import("decode_attention.zig");
     _ = @import("row_gemv.zig");

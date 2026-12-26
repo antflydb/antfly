@@ -26,10 +26,198 @@
 //! Flash-style: keys are visited in tiles with an online softmax (running
 //! max and sum, the same state as the RowReduce logsumexp channel), so the
 //! score matrix is never stored.
+//!
+//! The fields after `kv_group` extend the description to encoder and
+//! unmasked attention: physical layout, storage precisions with explicit
+//! rounding points, padding/segment/ragged/window masks, additive or relative
+//! bias, the score-scale association, dot-product and softmax arithmetic
+//! contracts, a thread/warp/row/matrix schedule and split-K with a merge.
+//! Their defaults are the original schedule above, which keeps its vector CPU
+//! lowering and its rendered source. `attention_gpu.zig` renders extended
+//! descriptions for CUDA and Metal, `runScalar` is their CPU lowering and
+//! `reference` is the independent F64 oracle for every description. The
+//! design is in docs/design/inference/attention-tile-descriptions.md.
 
 const std = @import("std");
 const vmath = @import("vmath.zig");
 const parallel = @import("parallel.zig");
+
+/// Storage precision of a buffer or of a value at a rounding point.
+pub const Element = enum { f32, f16, bf16 };
+
+/// Physical arrangement of Q, K, V and the output.
+pub const Layout = enum {
+    /// Token rows of `ld_*` elements, head h at column h * head_dim: the
+    /// projection output. Batch b's rows follow batch b - 1's.
+    token_major,
+    /// Dense [batch, heads, tokens, head_dim] planes. `ld_*` is unused.
+    head_major,
+};
+
+/// Head-major key storage: `rows` is [.., keys, head_dim]; `columns` is the
+/// transposed [.., head_dim, keys] plane a score GEMM consumes directly.
+pub const KeyOrder = enum { rows, columns };
+
+/// `runtime` reads `Params.causal`; `always` specializes it on.
+pub const Causal = enum { none, runtime, always };
+
+/// Integer type of a padding mask. A zero entry masks its token.
+pub const MaskElement = enum { i64, u32, u8 };
+
+/// Key visibility. Every predicate below is ANDed. Masks index token rows:
+/// `b * tk + j` (or `seq_starts[b] + j` with `ragged`).
+pub const Mask = struct {
+    causal: Causal = .runtime,
+    /// Symmetric band: |q_offset + i - j| <= `Params.window`. A window at
+    /// least as long as the keys admits every key.
+    window: bool = false,
+    key_padding: ?MaskElement = null,
+    /// Self-attention only: a query whose own token is masked sees no key and
+    /// writes zero. Reads the `key_padding` buffer at the query's token.
+    query_padding: bool = false,
+    /// Key j is visible to query i only within the same segment id
+    /// (`segments[token row]`, U32).
+    segments: bool = false,
+    /// Packed variable-length batches: `seq_starts[b] .. seq_starts[b + 1]`
+    /// are batch b's token rows; `tq`/`tk` are the longest length.
+    ragged: bool = false,
+};
+
+/// Score bias, added after the scale.
+pub const Bias = enum {
+    none,
+    /// `bias[b * bias_batch + h * bias_head + i * bias_query + j * bias_key]`.
+    additive,
+    /// `bias[h * (2R + 1) + clamp(j - (q_offset + i), -R, R) + R]` with
+    /// R = `Params.relative_max`.
+    relative,
+};
+
+pub const ScaleSource = union(enum) {
+    param,
+    rsqrt_head_dim,
+    constant: f32,
+};
+
+/// Where the scale multiplies: the query before the dot (`query`), the
+/// finished dot (`score`), or the dot with an unfused, round-to-nearest
+/// multiply (`score_rn`).
+pub const ScaleApply = enum { query, score, score_rn };
+
+pub const Scale = struct {
+    source: ScaleSource = .param,
+    apply: ScaleApply = .query,
+};
+
+/// Per-lane dot accumulation. `contract` writes `acc += a * b` and lets the
+/// compiler fuse it (NVCC does); `fma` is an explicit fused multiply-add;
+/// `separate_rn` rounds every product and every sum (`__fmul_rn`,
+/// `__fadd_rn`; Metal turns contraction off for the expression).
+pub const Accumulate = enum { contract, fma, separate_rn };
+
+/// Warp/SIMD-group reduction tree: butterfly (`xor`, result in every lane)
+/// or halving (`down`, result in lane 0, then broadcast).
+pub const Shuffle = enum { xor, down };
+
+pub const Dot = struct {
+    accumulate: Accumulate = .contract,
+    shuffle: Shuffle = .xor,
+};
+
+/// `precise` is `expf` / `precise::exp`; `fast` is `__expf` / `fast::exp`.
+/// The CPU lowering evaluates both with the same exponential.
+pub const Exp = enum { precise, fast };
+
+/// Row-block maximum and denominator reductions over the staged scores:
+/// thread 0 in key order (`serial`), lane-strided partials folded by warp
+/// shuffles then across warps (`warp_partials`), or a shared halving tree
+/// over `Softmax.tree_threads` threads (`tree`).
+pub const Reduce = enum { serial, warp_partials, tree };
+
+/// How `warp_partials` joins one partial per warp: a halving shuffle in warp
+/// 0 (`shuffle`), adjacent pairs ((p0 + p1) + (p2 + p3)) (`pairwise`), or
+/// left to right (`serial`).
+pub const Combine = enum { shuffle, pairwise, serial };
+
+/// `output` divides the accumulated P*V by the denominator at the store;
+/// `probabilities` divides each probability first (no zero guard).
+pub const Normalize = enum { output, probabilities };
+
+/// Store of an `output`-normalized row: `acc / l` or `acc * (1 / l)`.
+pub const Final = enum { divide, reciprocal };
+
+pub const MaxInit = enum { neg_inf, lowest };
+
+pub const Softmax = struct {
+    exp: Exp = .precise,
+    /// `isfinite(max) ? exp(x - max) : 0` for probabilities and corrections.
+    finite_guard: bool = false,
+    normalize: Normalize = .output,
+    final: Final = .divide,
+    max_init: MaxInit = .neg_inf,
+    reduce: Reduce = .warp_partials,
+    combine: Combine = .shuffle,
+    /// `tree` reductions: threads that own the strided partials (0: all).
+    tree_threads: u32 = 0,
+    /// Round-to-nearest, unfused subtract/add/divide in the softmax.
+    rn: bool = false,
+};
+
+/// Precisions. `q`/`k`/`v`/`out` are buffer element types. The two rounding
+/// points are explicit: `operand` rounds Q, K and V where a matrix schedule
+/// stages them (F16/BF16 MMA operands; F32 is no rounding), and
+/// `probabilities` rounds each probability before it multiplies V. The
+/// denominator always sums the unrounded F32 probabilities. Scores, the
+/// running maximum and sum, and the output accumulator are F32.
+pub const Storage = struct {
+    q: Element = .f32,
+    k: Element = .f32,
+    v: Element = .f32,
+    out: Element = .f32,
+    operand: Element = .f32,
+    probabilities: Element = .f32,
+};
+
+pub const ThreadPerOutput = struct { threads: u32 = 256 };
+
+/// One block per (query, head): warps score keys `warp, warp + warps, ..`
+/// into shared memory (at most `max_keys` per row), reduce, then threads
+/// own output elements.
+pub const RowBlock = struct {
+    warps: u32 = 4,
+    max_keys: u32 = 8192,
+};
+
+/// `shared`: WMMA (CUDA) or simdgroup matrices (Metal) with the output tile
+/// in shared memory, rescaled there between key tiles. `registers`: CUDA PTX
+/// m16n8k16 with `ldmatrix`, output fragments rescaled in registers.
+pub const MatrixAccumulate = enum { shared, registers };
+
+/// One block per `query_rows` queries of one head; keys in `key_cols`
+/// tiles with an online softmax. Rows in shared memory are padded by `skew`
+/// elements against bank conflicts.
+pub const MatrixTile = struct {
+    query_rows: u32 = 32,
+    key_cols: u32 = 64,
+    warps: u32 = 8,
+    skew: u32 = 8,
+    accumulate: MatrixAccumulate = .shared,
+};
+
+pub const Schedule = union(enum) {
+    /// The original schedule: one SIMD-group per query row, online softmax
+    /// per key, lanes own head-dim elements.
+    warp_per_query,
+    /// One thread per output element; scores recomputed in two passes.
+    thread_per_output: ThreadPerOutput,
+    row_block: RowBlock,
+    matrix_tile: MatrixTile,
+};
+
+/// Split-K: keys in chunks of `keys`; the stage publishes one record of
+/// `head_dim + 2` floats (unnormalized P*V, maximum, denominator) per
+/// (batch, query, head, split) and the merge joins them in split order.
+pub const Split = struct { keys: u32 };
 
 pub const Attention = struct {
     name: []const u8,
@@ -38,7 +226,196 @@ pub const Attention = struct {
     queries_per_block: u32 = 4,
     /// Query heads per key head (grouped-query attention).
     kv_group: u32 = 1,
+    layout: Layout = .token_major,
+    key_order: KeyOrder = .rows,
+    storage: Storage = .{},
+    mask: Mask = .{},
+    bias: Bias = .none,
+    scale: Scale = .{},
+    dot: Dot = .{},
+    softmax: Softmax = .{ .final = .reciprocal },
+    schedule: Schedule = .warp_per_query,
+    split: ?Split = null,
+
+    /// True when only the original fields are set: the vector CPU lowering
+    /// and the original rendered source apply.
+    pub fn isOriginal(comptime att: Attention) bool {
+        const d: Attention = .{ .name = att.name, .head_dim = att.head_dim, .queries_per_block = att.queries_per_block, .kv_group = att.kv_group };
+        return std.meta.eql(att.layout, d.layout) and std.meta.eql(att.key_order, d.key_order) and
+            std.meta.eql(att.storage, d.storage) and std.meta.eql(att.mask, d.mask) and att.bias == d.bias and
+            std.meta.eql(att.scale, d.scale) and std.meta.eql(att.dot, d.dot) and std.meta.eql(att.softmax, d.softmax) and
+            std.meta.eql(att.schedule, d.schedule) and att.split == null;
+    }
+
+    pub fn kvHeads(comptime att: Attention, heads: usize) usize {
+        return heads / att.kv_group;
+    }
 };
+
+pub const ValidationError = error{
+    EmptyHeadDim,
+    EmptyGroup,
+    LaneHeadDim,
+    MatrixHeadDim,
+    MatrixTileShape,
+    MatrixWarps,
+    MatrixOperand,
+    MatrixProbabilities,
+    MatrixMaxInit,
+    MatrixSplit,
+    RegistersShape,
+    SplitNormalize,
+    SplitKeys,
+    ThreadSplit,
+    ThreadNormalize,
+    RaggedLayout,
+    QueryPaddingWithoutMask,
+    KeyColumnsLayout,
+    RowBlockWarps,
+    TreeThreads,
+};
+
+/// Checks a description. Renderers call this at comptime.
+pub fn validate(att: Attention) ValidationError!void {
+    if (att.head_dim == 0) return error.EmptyHeadDim;
+    if (att.kv_group == 0) return error.EmptyGroup;
+    if (att.mask.ragged and att.layout != .token_major) return error.RaggedLayout;
+    if (att.mask.query_padding and att.mask.key_padding == null) return error.QueryPaddingWithoutMask;
+    if (att.key_order == .columns and att.layout != .head_major) return error.KeyColumnsLayout;
+    if (att.split) |s| {
+        if (s.keys == 0) return error.SplitKeys;
+        if (att.softmax.normalize != .output) return error.SplitNormalize;
+    }
+    switch (att.schedule) {
+        .warp_per_query => if (att.head_dim % 32 != 0) return error.LaneHeadDim,
+        .thread_per_output => {
+            if (att.split != null) return error.ThreadSplit;
+            if (att.softmax.normalize != .output) return error.ThreadNormalize;
+        },
+        .row_block => |r| {
+            if (att.head_dim % 32 != 0) return error.LaneHeadDim;
+            if (r.warps == 0 or r.warps > 32) return error.RowBlockWarps;
+            if (att.softmax.reduce == .tree) {
+                const t = if (att.softmax.tree_threads == 0) r.warps * 32 else att.softmax.tree_threads;
+                if (t > r.warps * 32 or !std.math.isPowerOfTwo(t)) return error.TreeThreads;
+            }
+        },
+        .matrix_tile => |m| {
+            if (att.head_dim % 16 != 0) return error.MatrixHeadDim;
+            if (m.query_rows % 16 != 0 or m.key_cols % 32 != 0 or m.query_rows == 0) return error.MatrixTileShape;
+            if (m.warps == 0 or m.warps > 32 or m.query_rows % m.warps != 0) return error.MatrixWarps;
+            if (att.storage.operand == .f32) return error.MatrixOperand;
+            if (att.storage.probabilities != att.storage.operand) return error.MatrixProbabilities;
+            if (att.softmax.max_init != .neg_inf or !att.softmax.finite_guard) return error.MatrixMaxInit;
+            if (att.split != null) return error.MatrixSplit;
+            if (m.accumulate == .registers and (att.storage.operand != .f16 or m.warps != 2 * (m.query_rows / 16) or att.head_dim % 32 != 0))
+                return error.RegistersShape;
+        },
+    }
+}
+
+/// Launch record shared by every rendered extended kernel: CUDA passes it by
+/// value, Metal as `constant&` after the buffers.
+pub const Params = extern struct {
+    batch: u32,
+    tq: u32,
+    tk: u32,
+    heads: u32,
+    ld_q: u32 = 0,
+    ld_k: u32 = 0,
+    ld_v: u32 = 0,
+    ld_o: u32 = 0,
+    causal: u32 = 0,
+    q_offset: u32 = 0,
+    window: u32 = 0,
+    relative_max: u32 = 0,
+    bias_batch: u32 = 0,
+    bias_head: u32 = 0,
+    bias_query: u32 = 0,
+    bias_key: u32 = 0,
+    splits: u32 = 1,
+    scale: f32 = 1,
+};
+
+pub const Launch = struct {
+    grid: [3]u32,
+    threads: u32,
+    /// Dynamic shared / threadgroup memory.
+    shared_bytes: u32,
+};
+
+fn ceilDiv(a: u32, b: u32) u32 {
+    return (a + b - 1) / b;
+}
+
+pub fn splitCount(comptime att: Attention, tk: u32) u32 {
+    return if (att.split) |s| @max(1, ceilDiv(tk, s.keys)) else 1;
+}
+
+/// Floats in the split-K partial buffer.
+pub fn partialFloats(comptime att: Attention, p: Params) usize {
+    return @as(usize, p.batch) * p.tq * p.heads * p.splits * (att.head_dim + 2);
+}
+
+/// Shared-memory layout of the `shared` matrix schedule, in bytes from the
+/// start of dynamic shared memory.
+pub const MatrixShared = struct {
+    pitch: u32,
+    q: u32,
+    k: u32,
+    v: u32,
+    probabilities: u32,
+    scores: u32,
+    output: u32,
+    maximum: u32,
+    denominator: u32,
+    alpha: u32,
+    total: u32,
+};
+
+pub fn matrixShared(comptime att: Attention) MatrixShared {
+    const m = att.schedule.matrix_tile;
+    const pitch = att.head_dim + m.skew;
+    // WMMA and simdgroup loads need 32-byte aligned tile origins.
+    const align32 = struct {
+        fn f(x: u32) u32 {
+            return (x + 31) & ~@as(u32, 31);
+        }
+    }.f;
+    const q: u32 = 0;
+    const k = align32(q + m.query_rows * pitch * 2);
+    const v = align32(k + m.key_cols * pitch * 2);
+    const probabilities = align32(v + m.key_cols * pitch * 2);
+    const prob_pitch: u32 = if (m.accumulate == .registers) m.key_cols + 8 else m.key_cols;
+    const scores = align32(probabilities + m.query_rows * prob_pitch * 2);
+    const scores_bytes: u32 = if (m.accumulate == .registers) 0 else m.query_rows * m.key_cols * 4;
+    const output = align32(scores + scores_bytes);
+    const output_bytes: u32 = if (m.accumulate == .registers) 0 else m.query_rows * att.head_dim * 4;
+    const maximum = align32(output + output_bytes);
+    const denominator = maximum + m.query_rows * 4;
+    const alpha = denominator + m.query_rows * 4;
+    return .{ .pitch = pitch, .q = q, .k = k, .v = v, .probabilities = probabilities, .scores = scores, .output = output, .maximum = maximum, .denominator = denominator, .alpha = alpha, .total = align32(alpha + m.query_rows * 4) };
+}
+
+/// Grid, threads and dynamic shared memory of the stage kernel. `p.splits`
+/// must be `splitCount(att, p.tk)`.
+pub fn launch(comptime att: Attention, p: Params) Launch {
+    return switch (att.schedule) {
+        .warp_per_query => .{ .grid = .{ ceilDiv(p.tq, att.queries_per_block), p.heads, p.batch * p.splits }, .threads = 32 * att.queries_per_block, .shared_bytes = 0 },
+        .thread_per_output => |t| .{ .grid = .{ ceilDiv(p.batch * p.tq * p.heads * att.head_dim, t.threads), 1, 1 }, .threads = t.threads, .shared_bytes = 0 },
+        .row_block => |r| blk: {
+            var span = if (att.split) |s| @min(p.tk, s.keys) else p.tk;
+            if (att.mask.window and p.window < p.tk) span = @min(span, 2 * p.window + 1);
+            break :blk .{ .grid = .{ p.tq, p.heads, p.batch * p.splits }, .threads = 32 * r.warps, .shared_bytes = 4 * @as(u32, @min(span, r.max_keys)) };
+        },
+        .matrix_tile => |m| .{ .grid = .{ ceilDiv(p.tq, m.query_rows), p.heads, p.batch }, .threads = 32 * m.warps, .shared_bytes = matrixShared(att).total },
+    };
+}
+
+/// Split-K merge: one SIMD-group per (query, head, batch).
+pub fn mergeLaunch(p: Params) Launch {
+    return .{ .grid = .{ p.tq, p.heads, p.batch }, .threads = 32, .shared_bytes = 0 };
+}
 
 pub const Args = struct {
     q: []const f32,
@@ -56,36 +433,355 @@ pub const Args = struct {
     causal: bool = false,
     /// Absolute position of query 0 (causal masking).
     q_offset: usize = 0,
+    batch: usize = 1,
+    key_mask: ?[]const i64 = null,
+    segments: ?[]const u32 = null,
+    seq_starts: ?[]const u32 = null,
+    bias: ?[]const f32 = null,
+    /// Batch, head, query and key strides of an additive bias.
+    bias_strides: [4]usize = .{ 0, 0, 0, 0 },
+    relative_max: usize = 0,
+    window: usize = 0,
 };
 
 fn keyLimit(a: Args, i: usize) usize {
     return if (a.causal) @min(a.tk, a.q_offset + i + 1) else a.tk;
 }
 
+/// Lengths and token-row bases of batch b.
+const Rows = struct { q_len: usize, k_len: usize, q_base: usize, k_base: usize };
+
+fn rows(comptime att: Attention, a: Args, b: usize) Rows {
+    if (att.mask.ragged) {
+        const s = a.seq_starts.?;
+        const n = s[b + 1] - s[b];
+        return .{ .q_len = n, .k_len = n, .q_base = s[b], .k_base = s[b] };
+    }
+    return .{ .q_len = a.tq, .k_len = a.tk, .q_base = b * a.tq, .k_base = b * a.tk };
+}
+
+fn qIndex(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, e: usize) usize {
+    return switch (att.layout) {
+        .token_major => (r.q_base + i) * a.ld_q + h * att.head_dim + e,
+        .head_major => ((b * a.heads + h) * a.tq + i) * att.head_dim + e,
+    };
+}
+
+fn kIndex(comptime att: Attention, a: Args, r: Rows, b: usize, g: usize, j: usize, e: usize) usize {
+    return switch (att.layout) {
+        .token_major => (r.k_base + j) * a.ld_k + g * att.head_dim + e,
+        .head_major => switch (att.key_order) {
+            .rows => ((b * att.kvHeads(a.heads) + g) * a.tk + j) * att.head_dim + e,
+            .columns => ((b * att.kvHeads(a.heads) + g) * att.head_dim + e) * a.tk + j,
+        },
+    };
+}
+
+fn vIndex(comptime att: Attention, a: Args, r: Rows, b: usize, g: usize, j: usize, e: usize) usize {
+    return switch (att.layout) {
+        .token_major => (r.k_base + j) * a.ld_v + g * att.head_dim + e,
+        .head_major => ((b * att.kvHeads(a.heads) + g) * a.tk + j) * att.head_dim + e,
+    };
+}
+
+fn oIndex(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, e: usize) usize {
+    return switch (att.layout) {
+        .token_major => (r.q_base + i) * a.ld_o + h * att.head_dim + e,
+        .head_major => ((b * a.heads + h) * a.tq + i) * att.head_dim + e,
+    };
+}
+
+fn visible(comptime att: Attention, a: Args, r: Rows, i: usize, j: usize) bool {
+    if (j >= r.k_len) return false;
+    const qpos = a.q_offset + i;
+    const causal = switch (att.mask.causal) {
+        .none => false,
+        .runtime => a.causal,
+        .always => true,
+    };
+    if (causal and j > qpos) return false;
+    if (att.mask.window and (if (qpos > j) qpos - j else j - qpos) > a.window) return false;
+    if (att.mask.key_padding != null) {
+        if (a.key_mask) |m| if (m[r.k_base + j] == 0) return false;
+    }
+    if (att.mask.query_padding) {
+        if (a.key_mask) |m| if (m[r.k_base + i] == 0) return false;
+    }
+    if (att.mask.segments and a.segments.?[r.q_base + i] != a.segments.?[r.k_base + j]) return false;
+    return true;
+}
+
+fn biasValue(comptime att: Attention, a: Args, b: usize, h: usize, i: usize, j: usize) f32 {
+    return switch (att.bias) {
+        .none => 0,
+        .additive => a.bias.?[b * a.bias_strides[0] + h * a.bias_strides[1] + i * a.bias_strides[2] + j * a.bias_strides[3]],
+        .relative => blk: {
+            const rmax: isize = @intCast(a.relative_max);
+            const d = std.math.clamp(@as(isize, @intCast(j)) - @as(isize, @intCast(a.q_offset + i)), -rmax, rmax);
+            break :blk a.bias.?[h * @as(usize, @intCast(2 * rmax + 1)) + @as(usize, @intCast(d + rmax))];
+        },
+    };
+}
+
+fn scaleValue(comptime att: Attention, a: Args) f32 {
+    return switch (att.scale.source) {
+        .param => a.scale,
+        .rsqrt_head_dim => 1.0 / @sqrt(@as(f32, @floatFromInt(att.head_dim))),
+        .constant => |c| c,
+    };
+}
+
+/// Independent F64 oracle: the logical attention of the description
+/// (layout, masks, bias, scale), with no schedule, rounding point or
+/// reduction order. A query with no visible key writes zero. Scores are
+/// recomputed per pass, so it needs no allocation.
 pub fn reference(comptime att: Attention, a: Args) !void {
     const d = att.head_dim;
-    const scores = try std.testing.allocator.alloc(f64, a.tk);
-    defer std.testing.allocator.free(scores);
-    for (0..a.heads) |h| for (0..a.tq) |i| {
-        const limit = keyLimit(a, i);
-        var hi: f64 = -std.math.inf(f64);
-        for (0..limit) |j| {
-            var s: f64 = 0;
-            for (0..d) |e| s += @as(f64, a.q[i * a.ld_q + h * d + e]) * a.k[j * a.ld_k + (h / att.kv_group) * d + e];
-            scores[j] = s * a.scale;
-            hi = @max(hi, scores[j]);
-        }
-        var total: f64 = 0;
-        for (scores[0..limit]) |*s| {
-            s.* = @exp(s.* - hi);
-            total += s.*;
-        }
-        for (0..d) |e| {
-            var o: f64 = 0;
-            for (0..limit) |j| o += scores[j] * a.v[j * a.ld_v + (h / att.kv_group) * d + e];
-            a.out[i * a.ld_o + h * d + e] = @floatCast(o / total);
+    const scale: f64 = scaleValue(att, a);
+    const Score = struct {
+        fn f(r: Rows, b: usize, h: usize, i: usize, j: usize, args: Args, s: f64) f64 {
+            const g = h / att.kv_group;
+            var acc: f64 = 0;
+            for (0..d) |e| acc += @as(f64, args.q[qIndex(att, args, r, b, h, i, e)]) * args.k[kIndex(att, args, r, b, g, j, e)];
+            return acc * s + biasValue(att, args, b, h, i, j);
         }
     };
+    for (0..a.batch) |b| {
+        const r = rows(att, a, b);
+        for (0..a.heads) |h| for (0..r.q_len) |i| {
+            const g = h / att.kv_group;
+            var hi: f64 = -std.math.inf(f64);
+            for (0..r.k_len) |j| if (visible(att, a, r, i, j)) {
+                hi = @max(hi, Score.f(r, b, h, i, j, a, scale));
+            };
+            var total: f64 = 0;
+            var o: [max_head_dim]f64 = undefined;
+            @memset(o[0..d], 0);
+            if (hi != -std.math.inf(f64)) for (0..r.k_len) |j| if (visible(att, a, r, i, j)) {
+                const w = @exp(Score.f(r, b, h, i, j, a, scale) - hi);
+                total += w;
+                for (0..d) |e| o[e] += w * a.v[vIndex(att, a, r, b, g, j, e)];
+            };
+            for (0..d) |e| a.out[oIndex(att, a, r, b, h, i, e)] = if (total > 0) @floatCast(o[e] / total) else 0;
+        };
+    }
+}
+
+/// Rounds an F32 value to `e` and back (round to nearest even).
+pub fn roundTo(comptime e: Element, x: f32) f32 {
+    return switch (e) {
+        .f32 => x,
+        .f16 => @floatCast(@as(f16, @floatCast(x))),
+        .bf16 => blk: {
+            var u: u32 = @bitCast(x);
+            u = if ((u & 0x7fffffff) > 0x7f800000) (u & 0xffff0000) | 0x00400000 else (u +% 0x7fff +% ((u >> 16) & 1)) & 0xffff0000;
+            break :blk @bitCast(u);
+        },
+    };
+}
+
+fn cpuExp(x: f32) f32 {
+    return vmath.vexp(1, @splat(x))[0];
+}
+
+fn stageRound(comptime att: Attention) Element {
+    return att.storage.operand;
+}
+
+/// The schedule's F32 score for (b, h, i, j): operand rounding, scale
+/// association, accumulation contract and bias. The dot runs in head-dim
+/// order; lane-split schedules reduce in a tree on the GPU.
+fn score(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, j: usize) f32 {
+    const g = h / att.kv_group;
+    const s = scaleValue(att, a);
+    var acc: f32 = 0;
+    for (0..att.head_dim) |e| {
+        var qv = roundTo(stageRound(att), a.q[qIndex(att, a, r, b, h, i, e)]);
+        if (att.scale.apply == .query) qv = if (att.schedule == .matrix_tile) roundTo(att.storage.operand, a.q[qIndex(att, a, r, b, h, i, e)] * s) else qv * s;
+        const kv = roundTo(stageRound(att), a.k[kIndex(att, a, r, b, g, j, e)]);
+        acc = switch (att.dot.accumulate) {
+            .contract, .fma => @mulAdd(f32, qv, kv, acc),
+            .separate_rn => if (e == 0) qv * kv else acc + qv * kv,
+        };
+    }
+    if (att.scale.apply != .query) acc *= s;
+    if (att.bias != .none) acc += biasValue(att, a, b, h, i, j);
+    return acc;
+}
+
+fn guardedExp(comptime att: Attention, x: f32, max: f32) f32 {
+    if (att.softmax.finite_guard and !std.math.isFinite(max)) return 0;
+    if (x == -std.math.inf(f32)) return 0;
+    return cpuExp(x - max);
+}
+
+fn initMax(comptime att: Attention) f32 {
+    return switch (att.softmax.max_init) {
+        .neg_inf => -std.math.inf(f32),
+        .lowest => -std.math.floatMax(f32),
+    };
+}
+
+/// Online or two-pass state of one (query, head) over a key range.
+const Partial = struct { m: f32, l: f32 };
+
+/// Accumulates keys [begin, end) into `o` (unnormalized) and returns the
+/// running maximum and denominator, in the order of the schedule.
+fn accumulate(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, begin: usize, end: usize, o: []f32) Partial {
+    const g = h / att.kv_group;
+    const P = att.storage.probabilities;
+    @memset(o, 0);
+    switch (att.schedule) {
+        .warp_per_query => {
+            var m = initMax(att);
+            var l: f32 = 0;
+            for (begin..end) |j| {
+                if (!visible(att, a, r, i, j)) continue;
+                const s = score(att, a, r, b, h, i, j);
+                const m_new = @max(m, s);
+                const corr = guardedExp(att, m, m_new);
+                const p = cpuExp(s - m_new);
+                l = @mulAdd(f32, l, corr, p);
+                const pv = roundTo(P, p);
+                for (o, 0..) |*x, e| x.* = @mulAdd(f32, pv, roundTo(stageRound(att), a.v[vIndex(att, a, r, b, g, j, e)]), x.* * corr);
+                m = m_new;
+            }
+            return .{ .m = m, .l = l };
+        },
+        .thread_per_output, .row_block => {
+            var m = initMax(att);
+            for (begin..end) |j| {
+                if (visible(att, a, r, i, j)) m = @max(m, score(att, a, r, b, h, i, j));
+            }
+            var l: f32 = 0;
+            for (begin..end) |j| {
+                if (!visible(att, a, r, i, j)) continue;
+                l += guardedExp(att, score(att, a, r, b, h, i, j), m);
+            }
+            for (begin..end) |j| {
+                if (!visible(att, a, r, i, j)) continue;
+                var p = guardedExp(att, score(att, a, r, b, h, i, j), m);
+                if (att.softmax.normalize == .probabilities) p /= l;
+                const pv = roundTo(P, p);
+                for (o, 0..) |*x, e| x.* = @mulAdd(f32, pv, roundTo(stageRound(att), a.v[vIndex(att, a, r, b, g, j, e)]), x.*);
+            }
+            return .{ .m = m, .l = l };
+        },
+        .matrix_tile => |mt| {
+            var m: f32 = -std.math.inf(f32);
+            var l: f32 = 0;
+            var t0 = begin;
+            while (t0 < end) : (t0 += mt.key_cols) {
+                const t1 = @min(end, t0 + mt.key_cols);
+                var tile_max: f32 = -std.math.inf(f32);
+                for (t0..t1) |j| if (visible(att, a, r, i, j)) {
+                    tile_max = @max(tile_max, score(att, a, r, b, h, i, j));
+                };
+                const m_new = @max(m, tile_max);
+                const corr = guardedExp(att, m, m_new);
+                var sum: f32 = 0;
+                for (o) |*x| x.* *= corr;
+                for (t0..t1) |j| {
+                    if (!visible(att, a, r, i, j)) continue;
+                    const p = guardedExp(att, score(att, a, r, b, h, i, j), m_new);
+                    sum += p;
+                    const pv = roundTo(P, p);
+                    for (o, 0..) |*x, e| x.* = @mulAdd(f32, pv, roundTo(stageRound(att), a.v[vIndex(att, a, r, b, g, j, e)]), x.*);
+                }
+                l = l * corr + sum;
+                m = m_new;
+            }
+            return .{ .m = m, .l = l };
+        },
+    }
+}
+
+/// Visible key range of query i in batch rows `r` (before per-key masks).
+fn keyRange(comptime att: Attention, a: Args, r: Rows, i: usize) [2]usize {
+    var begin: usize = 0;
+    var end: usize = r.k_len;
+    const qpos = a.q_offset + i;
+    const causal = switch (att.mask.causal) {
+        .none => false,
+        .runtime => a.causal,
+        .always => true,
+    };
+    if (causal) end = @min(end, qpos + 1);
+    if (att.mask.window and a.window < r.k_len) {
+        begin = qpos -| a.window;
+        end = @min(end, qpos + a.window + 1);
+    }
+    return .{ @min(begin, end), end };
+}
+
+fn store(comptime att: Attention, x: f32) f32 {
+    return roundTo(att.storage.out, x);
+}
+
+fn finish(comptime att: Attention, acc: f32, l: f32) f32 {
+    if (att.softmax.normalize == .probabilities and att.split == null) return acc;
+    if (!(l > 0)) return 0;
+    return switch (att.softmax.final) {
+        .divide => acc / l,
+        .reciprocal => acc * (1 / l),
+    };
+}
+
+const max_head_dim = 1024;
+
+fn scalarQuery(comptime att: Attention, a: Args, b: usize, h: usize, i: usize) void {
+    comptime std.debug.assert(att.head_dim <= max_head_dim);
+    const r = rows(att, a, b);
+    if (i >= r.q_len) return;
+    const range = keyRange(att, a, r, i);
+    var o: [att.head_dim]f32 = undefined;
+    if (att.split) |s| {
+        // Stage records joined in split order, as the merge kernel does.
+        const splits = @max(1, (a.tk + s.keys - 1) / s.keys);
+        var big_m: f32 = -std.math.inf(f32);
+        var part_o: [att.head_dim]f32 = undefined;
+        for (0..splits) |si| {
+            const lo = @max(range[0], si * s.keys);
+            const hi = @max(lo, @min(range[1], (si + 1) * s.keys));
+            const p = accumulate(att, a, r, b, h, i, lo, hi, &part_o);
+            big_m = @max(big_m, p.m);
+        }
+        var big_l: f32 = 0;
+        @memset(&o, 0);
+        for (0..splits) |si| {
+            const lo = @max(range[0], si * s.keys);
+            const hi = @max(lo, @min(range[1], (si + 1) * s.keys));
+            const p = accumulate(att, a, r, b, h, i, lo, hi, &part_o);
+            const w: f32 = if (std.math.isFinite(p.m) and std.math.isFinite(big_m)) cpuExp(p.m - big_m) else 0;
+            big_l = @mulAdd(f32, p.l, w, big_l);
+            for (&o, part_o) |*x, y| x.* = @mulAdd(f32, y, w, x.*);
+        }
+        for (0..att.head_dim) |e| a.out[oIndex(att, a, r, b, h, i, e)] = store(att, finish(att, o[e], big_l));
+        return;
+    }
+    const p = accumulate(att, a, r, b, h, i, range[0], range[1], &o);
+    for (0..att.head_dim) |e| a.out[oIndex(att, a, r, b, h, i, e)] = store(att, finish(att, o[e], p.l));
+}
+
+/// CPU lowering of every description: the schedule's softmax form (online
+/// per key, online per tile, or two-pass), scale association, operand,
+/// probability and output rounding points, masks, bias and split-K merge
+/// order, in F32. Warp reduction trees and the target exponential are the
+/// GPU's own; tests hold this lowering to the F64 `reference`.
+pub fn runScalar(comptime att: Attention, a: Args) void {
+    comptime validate(att) catch |e| @compileError(@errorName(e));
+    const Ctx = struct {
+        a: Args,
+        fn body(ctx: @This(), begin: usize, end: usize) void {
+            const n = ctx.a.heads;
+            for (begin..end) |item| {
+                const h = item % n;
+                const rest = item / n;
+                scalarQuery(att, ctx.a, rest / ctx.a.tq, h, rest % ctx.a.tq);
+            }
+        }
+    };
+    parallel.forRanges(a.batch * a.tq * a.heads, 1, Ctx{ .a = a }, Ctx.body);
 }
 
 const key_tile = 16;
@@ -93,7 +789,10 @@ const lanes = 16;
 const V = @Vector(lanes, f32);
 const S = @Vector(key_tile, f32);
 
+/// CPU lowering. The original schedule keeps its vector path; extended
+/// descriptions use `runScalar`.
 pub fn run(comptime att: Attention, a: Args) void {
+    if (comptime !att.isOriginal()) return runScalar(att, a);
     comptime std.debug.assert(att.head_dim % lanes == 0);
     const Ctx = struct {
         a: Args,
