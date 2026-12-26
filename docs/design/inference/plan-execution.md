@@ -819,7 +819,8 @@ and Metal backends are made per request, so a long-lived `Session` cannot
 hold the plan.
 - `plan.runOnce` runs one forward through a plan made for it.
 - The plans of one model share their recorded call sequences through
-  `plan.Guides`, so a model's requests are guided from its second one.
+  `plan.Guides`, so a model's requests are guided from its second one, and
+  idle plans are kept between requests in a bounded `plan.Cache`.
 - An architecture runs this way once it is declared plan-safe
   (`plan_safe_architectures`): it keeps no tensor of a request past it, and
   takes its fast paths through rewrites rather than regions.
@@ -844,10 +845,12 @@ Decisions by region:
 | `commands`, `plan_segment` | Frame control; the plan executor owns it. |
 | `token_selection.encodeLogitsStats`, `sequence_projection.prepareCrossKv`, `window_attention`, `action_scoring`, `audio_attention` | Plan-representable signatures; candidates for the same promotion as their models move onto plans. |
 - The resident encoder paths (BERT, ModernBERT, NomicBERT, EmbeddingGemma 2)
-  can run through `plan.runDetached`, but none does by default:
-  `plan_safe_architectures` in `architecture_session.zig` is empty, so an
+  can run through `plan.runDetached`. `plan_safe_architectures` in
+  `architecture_session.zig` lists architecture and backend pairs planned
+  by default (BERT on Metal, see Tier 1 encoders on plans); any other
   encoder is planned only when `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` or
-  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` names it. The encoder output is
+  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES` names it. Their plans are kept
+  between requests in the model's `plan.Cache`. The encoder output is
   detached back to the request's own backend (`PlanCompute.detach`), so the
   resident handoff to projection sessions is unchanged.
 - `ANTFLY_INFERENCE_PLAN_STATS=1` logs each per-request plan's counts, and
@@ -8551,6 +8554,219 @@ paged prefill selects strict F32 or a smaller workspace when required",
 output"). The kernel images changed (the staged stage one), and the four Q4
 receipts were re-bound with the strict SASS comparison exiting 0.
 
+## Tier 1 encoders on plans, 2026-12-26
+
+Goal: plan execution as the default for the tier 1 encoders, as fast as
+the eager path warm and cold with identical outputs, on Metal and CUDA.
+
+### Where a planned request's time went
+
+On the shared execution path every request makes its own backend, and it
+made its own `PlanCompute` too (`plan.runOnce`/`runDetached`), guided by
+the model's `Guides`. all-MiniLM-L6-v2 on an M4 Max (wolfspider, warm
+server, `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert`, medians of 20
+after 3 warm-up requests, request to response) took 10.3 ms planned
+against 6.6 eager for 32 texts, 9.3 against 6.0 for 8 texts of 50 tokens
+and 13.6 against 3.7 for one text, whose embedding also differed from the
+eager one. `ANTFLY_INFERENCE_PLAN_STATS=1` now times a plan's host stages
+(`plan host us:` forward, flush, segment preparation, rewrite matching,
+rewrites' backend calls and the share of those spent resolving resident
+slots, frame submission). Measured, per guided 32-text request:
+
+| Stage | Before | After |
+|---|---|---|
+| Whole forward on the host | 8.1–9.1 ms | 4.5 ms |
+| Rewrites' backend calls | 6.2–7.2 ms | 0.47–0.56 ms |
+| of which resolving slots | 6.5 ms | 8–10 µs |
+| Segment preparation | 1 µs after a full IR compile every request | 1 µs |
+| Frame submission (waiting for the GPU) | 1.6–1.8 ms | 3.9–4.4 ms |
+
+Three causes, each verified by the stage times:
+
+- **Layer norm slots were prepared again every request.** A rewrite asks
+  the backend for a resident slot per weight (`ensureLinearSlot`,
+  `ensureLayerNormSlot`). Mirrored linear slots already stayed on the
+  provider, but a layer norm slot belonged to the request's backend, so
+  each request uploaded every norm's scale and shift again (13 for BERT,
+  each a blit the caller waits for). The eager encoder prepares its norm
+  slots once. A rewrite now asks with `model_lifetime`, and Metal keeps a
+  slot over two immutable model weights on the provider
+  (`projector_layer_norm_slots`, keyed by their published value
+  identities, checked by declaration and retirement as the linear slots
+  are). Other callers are unchanged.
+- **The one-text request took no slots for Q/K/V.** `resident-linear-triple`
+  declined below 16 rows, so a short sequence's `linearTriple` ran through
+  three unmirrored request slots, prepared again every request (6.4 ms of
+  host time) and rounded differently from the eager encoder, which takes
+  its slots at any length. The rule now applies at every row count.
+- **The shared schedule never matched.** The first, unguided forward splits
+  segments where guided ones do not, and the schedule it shared under a
+  segment's place was never replaced, so every guided request compiled its
+  segment's IR again (`ir_compilations=1` each request). A schedule that no
+  longer matches is replaced, and a plan takes its own copy of a shared one,
+  so its next forward hits its local slot.
+
+### Plans kept between requests
+
+`plan.Cache` (`plan/cache.zig`) holds a model's plans between requests.
+A request checks out an idle plan for its forward key made over the same
+backend vtable and region policy, `PlanCompute.rebind`s it to its own
+backend, and checks it back in when the forward finished; a plan whose
+forward failed or needed an unrepresentable entry is destroyed. Before a
+plan is kept, `PlanCompute.unbind` drops every handle naming the request's
+backend (weights, adopted foreign tensors), so the backend may go. The plan
+keeps what it learned: local schedules, optional outcomes, frame declines,
+relaunch keys and the slots its rewrites resolved.
+
+- **Slots remembered.** `Match.linearSlot`/`layerNormSlot` resolve a slot
+  once per weight (keyed by the weights' name identities and dimensions)
+  and take it again while the backend reports the same binding generation
+  (`regions.decoder.preparedSlotGeneration`, 0 for a cleared or retired
+  slot; Metal implements it from the prepared-binding generation the Metal
+  partition executor already checks). A backend without the entry is asked
+  every time.
+- **Bounds.** At most 8 idle plans per model and 32 MiB of host memory for
+  all of them (`ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES`,
+  `ANTFLY_INFERENCE_PLAN_CACHE_MB`; 0 entries makes a plan per request as
+  before); a plan above 8 MiB has its arenas freed before it is kept; the
+  least recently used plan goes first. `Guides` now keeps at most 64
+  recorded sequences (least recently used out) and frees a replaced one at
+  once, because a plan copies the sequence it follows when its forward
+  begins; before, every sequence a model ever recorded (one per input
+  shape) stayed until the model closed, and replaced ones were retired, not
+  freed. Shared schedules stay capped at 64. Each BERT plan held about
+  90 KiB and each recorded sequence about 6 KiB (measured,
+  `plan cache:` stats line).
+- **Scope.** The built-in `plan_safe_architectures` list now names an
+  architecture and a backend, and applies only to the resident encoder
+  forward (`plannedResidentEncoder`). The classifier, extractor and raw
+  hidden-state forwards (`archRunImpl`) are planned only when an
+  environment list names the architecture, which keeps the leaked guides
+  and the admission-order test failure of the earlier trial out of the
+  default.
+
+Retaining the plan itself bought little on Metal: with the slot and
+schedule fixes, `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES=0` (a plan per
+request, the slot memo lost with it) measured within 0.1 ms of the kept
+plan, because the provider answers slot lookups cheaply once the norms are
+on it. The cache is what lets a backend relaunch or replay what an earlier
+request recorded without depending on the backend's own caches; on Metal
+the request is now bound by GPU time.
+
+### Results on Metal
+
+all-MiniLM-L6-v2 (BERT, F32 safetensors), wolfspider (M4 Max, 36 GB),
+ReleaseFast, warm server, the same binary and session for every column.
+Milliseconds, median of 20 after 3 warm-up requests (two rounds, both
+shown); cold is the first request of a shape on a freshly started server
+(the 32-text shape includes the model's first forward). Outputs: the md5 of
+the whole JSON response, identical between eager and planned at every
+shape (bit-identical embeddings).
+
+| Request | Eager warm | Planned warm | Eager cold | Planned cold |
+|---|---|---|---|---|
+| 32 texts of ~16 tokens | 7.76 / 7.88 | 7.06 / 7.09 | 99.7 / 105.7 | 105.6 / 104.1 |
+| 8 texts of ~56 tokens | 5.95 / 6.01 | 4.92 / 4.87 | 18.9 / 18.4 | 17.4 / 18.5 |
+| 1 text of ~16 tokens | 3.65 / 3.63 | 3.61 / 3.59 | 13.8 / 13.1 | 13.4 / 13.1 |
+
+Warm minima: 6.2 against 5.0 ms (32 texts), 5.7 against 4.7 (8 texts),
+3.4–3.5 against 2.9–3.0 (one text). Before (same host, earlier session,
+per-request plans): planned 10.3 / 9.3 / 13.6 against eager 6.6 / 6.0 /
+3.7.
+
+With BERT on the default list (no environment), a second session on the
+same host, two rounds each:
+
+| Request | Default (planned) warm | Eager warm | Default cold | Eager cold |
+|---|---|---|---|---|
+| 32 texts | 5.90 / 7.10 | 8.40 / 7.23 | 347.4 (first process) / 100.0 | 107.7 / 96.7 |
+| 8 x ~56 tokens | 4.88 / 4.88 | 6.01 / 6.04 | 19.2 / 17.6 | 19.1 / 17.6 |
+| 1 text | 3.40 / 3.60 | 4.76 / 3.66 | 13.2 / 12.9 | 15.4 / 13.4 |
+
+Same response hashes in every mode. Memory (vmmap physical footprint of
+the inference worker after the 69 requests): 239.7–241.6 MiB planned
+(peak 254–257) against 244.6 eager (peak 268–271); the supervisor is
+4 MiB in both. Each idle plan holds about 90 KiB and each recorded
+sequence about 6 KiB (`plan cache:` stats line); the provider keeps 13
+more layer norm slots (384 floats each, inferred from the slot sizes).
+
+BERT on Metal is now on `plan_safe_architectures` for checkpoints whose
+eager encoder takes the same F16 mirrors the rewrites ask for
+(`bert.metalPlannedSlotsMatchEager`: not BGE-M3's exact F32, no mirror
+override in the environment, mirrors within their budget). Quantized BERT
+checkpoints and BERT rerankers (classifier task) were not measured;
+rerankers stay eager by scope.
+
+### Results on CUDA
+
+all-MiniLM-L6-v2 on the GB10 (glowworm, CUDA 13.2, ReleaseFast, the GPU
+shared with other users' jobs, each server under `~/gpu-timing.lock`),
+same protocol, `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert` for the
+planned column:
+
+| Request | Eager warm | Planned warm | Plan per request warm | Eager cold | Planned cold |
+|---|---|---|---|---|---|
+| 32 texts | 8.24 / 8.12 | 8.16 / 8.36 | 8.25 / 8.10 | 851.9 (second process) | 854.6 |
+| 8 x ~56 tokens | 10.01 / 9.88 | 9.90 / 9.80 | 9.81 / 9.75 | 24.2 / 23.4 | 24.3 / 23.7 |
+| 1 text | 3.82 / 3.91 | 3.67 / 3.80 | 3.65 / 3.90 | 17.4 / 17.2 | 27.5 / 17.4 |
+
+Same response hashes eager and planned. Device memory (nvidia-smi, the
+worker): 293 MiB planned against 285 eager; host RSS 585 against 592 MiB.
+A guided forward spends 0.35 ms on the host, but the plan's segments run
+unframed (`0 as one submission` in every request; why the CUDA frames
+were not taken was not traced), so planned and eager launch the same
+kernels and are even within the noise of the shared GPU. BERT on CUDA is therefore not on the
+list: no gain, 8 MiB more device memory, and the one-text cold request
+was 27.5 ms in one of two rounds (17.4 in the other).
+
+### What the switch does not reach
+
+- **EmbeddingGemma 2** on Metal is served by its own path; with
+  `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=embedding_gemma2` the server
+  logged no plan at all and the times were the eager ones (34.2–34.5 ms for
+  32 texts, 30.3–30.6 for 8 x 50 tokens, 7.4–7.5 for one, footprint
+  1.1 GiB in both modes). Moving it onto plans means routing its compact
+  rows, masked-mean segments and frames through a plan first. On CUDA the
+  resident path declines it (`archRunResidentImpl`), so it is also eager.
+- **GLiNER2.5** (DeBERTa) runs the captured program path
+  (`archProgramForward`), not `archRunImpl`'s architecture dispatch, so a
+  plan switch does not apply.
+- **Parakeet's encoder and the Nemotron 3 diarizer** already run through
+  plans by default, through their models' long-lived `plan.Session`.
+- **The Decider** is a GLiDE decoder on CUDA only, not an encoder on this
+  path.
+- **LightOnOCR-3's vision tower** runs in the generation pipeline, not on
+  this path.
+- **ModernBERT and NomicBERT**: no checkpoint on the measurement hosts, not
+  measured, not listed.
+
+### Tests
+
+Debug on wolfspider: `zig build test-plan -Dstrip=true --summary all --
+--test-filter "plan compute"` ran 132 tests, 117 passed, 15 skipped
+(backend-specific), none failed. New: a kept plan rebound to a new
+backend per request with new inputs (`runOnce` and `runDetached`),
+least-recently-used eviction by count, the byte limits and trimming, a
+cache with retention off, the bounded guides with a running forward's
+copy surviving eviction, and remembered slots reused while their
+generation holds and asked again after it changes.
+
+### Not done
+
+- CUDA: find why the guided segments of BERT's plans run unframed and take
+  CUDA graphs (capture and relaunch exist), which is where a plan could beat
+  eager there.
+- EmbeddingGemma 2 on plans (its own path, above), GLiNER2.5's captured
+  program, ModernBERT and NomicBERT checkpoints, quantized BERT and BERT
+  rerankers (classifier task) were not measured.
+- Shape buckets: a plan is keyed by the exact input shape. Padding to a
+  bucket would let one recording guide more requests but changes the
+  rows every kernel sees, so it was not done; the bounded caches keep the
+  latest 64 shapes' sequences and 8 plans.
+- The slot memo trusts the backend's binding generation, as the Metal
+  partition executor does; no test exercises a slot rebound by another
+  model between two requests on a real Metal provider.
+
 ## Not done
 
 
@@ -9044,7 +9260,12 @@ receipts were re-bound with the strict SASS comparison exiting 0.
   `archRunImpl`'s plan wrapping, which leaked the plan guides of sessions
   that are not closed through `close()` and broke a native admission
   ordering test; a plan-safe default has to scope to the resident encoder
-  forward (`plannedResidentEncoder`) first.
+  forward (`plannedResidentEncoder`) first. Done on 2026-12-26 (see Tier 1
+  encoders on plans): the remaining host time was layer norm slots
+  prepared again every request, a Q/K/V rule that declined short sequences
+  and a shared schedule compiled again every request. BERT on Metal is now
+  on the list, scoped to the resident encoder forward, and faster than
+  eager with bit-identical embeddings.
 - **Regions.** Entries inside `VTable.regions` are not deferred. A forward
   that calls one under a plan reruns eagerly (`fallback`), or does not see
   it (`hidden`). The entries that only attribute work or pick a reduction
