@@ -977,3 +977,36 @@ in 78.01 seconds. A disposable encrypted APFS image also passed a local
 check of nested device rejection, multi-device retention and invalidation
 on detach. A device check cannot establish separate failure domains or
 detect every bind mount within a filesystem.
+
+### S3 transfer evidence and Zig proof inventory
+
+At `cdc114e5d2`, the offline S3 TLS verifier rejects conflicting event
+IDs even when an unrelated record precedes a scoped retry, range read
+or multipart upload part. Local tests include JSON and gzip inputs in
+both orders. All 19 AWS storage tests and 149 subtests passed in 2.17
+seconds with the packaged CLI used for the lineage tests. These fixtures
+include a protected Lite restore and make no hosted AWS claims.
+
+At `3c58221d73`, the shared proof inventory covers 420 additional Zig
+files outside package and library source directories in this checkout.
+The consensus benchmark's catalog boot request has an explicit check
+for the ML-DSA countersignature step. The local hybrid proof policy
+suite passed 73 tests and 164 subtests in 38.68 seconds. These source
+checks supplement runtime and historical verification tests.
+
+### Simultaneous QuePaxa mixed-index restart under local load
+
+With the lineage CLI above, the 300-profile `quepaxa-mixed-cold` APFS
+drill failed after 454.46 seconds on macOS during concurrent unrelated
+compilation. After volume replacement and source updates, one voter
+missed the 120-second local read deadline during simultaneous restart.
+It returned 13 HTTP 503 responses and 13 read timeouts. Deferred apply
+indexes advanced from 2,554 to 2,771 with 41 apply deferrals, 52
+publication admission deferrals and two publication rejections. The
+run stopped before rolling primary key replacement and final retirement
+verification. The counters alone do not establish the cause.
+
+At `c579426351`, the replay observer separately counts known admission,
+apply and rejection reasons without emitting producer names or row
+values. All four focused observer and vector probe tests passed. The
+drill keeps its original deadlines.
