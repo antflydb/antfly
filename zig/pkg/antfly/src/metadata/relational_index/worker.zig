@@ -195,6 +195,7 @@ const Job = struct {
     next_owner: u16 = 0,
     next_slot: usize = 0,
     executing: bool = false,
+    terminal: bool = false,
     canceled: std.atomic.Value(bool) = .init(false),
     closing: *const std.atomic.Value(bool),
     touched_ns: u64,
@@ -351,10 +352,11 @@ const Job = struct {
                     .releasing => .release,
                     .canceling => .cleanup,
                     .cancel_releasing => .cancel_release,
-                    else => {
-                        // Terminal history has no owner effect left to run.
-                        self.retireOwner(index);
-                        self.retry_at_ns = now_ns +| std.time.ns_per_s;
+                    .published, .canceled => {
+                        // This validated head covers every owner. Retrying a
+                        // finished job keeps its slot alive and can block
+                        // discovery until the full quantum budget expires.
+                        self.terminal = true;
                         return;
                     },
                 };
@@ -834,10 +836,10 @@ pub const Coordinator = struct {
             self.lane.lockUncancelable(io);
             locked = true;
             job.executing = false;
-            if (failure != null or job.canceled.load(.acquire) or !std.meta.eql(self.authority, @as(?Authority, fence)) or self.closing.load(.acquire)) {
+            if (failure != null or job.terminal or job.canceled.load(.acquire) or !std.meta.eql(self.authority, @as(?Authority, fence)) or self.closing.load(.acquire)) {
+                self.discover_at_ns = if (job.terminal) 0 else now_ns +| retry_ns;
                 job.deinit();
                 self.jobs[index] = null;
-                self.discover_at_ns = now_ns +| retry_ns;
                 if (failure) |err| return err;
             } else {
                 job.touched_ns = now_ns;
@@ -1031,8 +1033,15 @@ test "relational index publication scheduler keeps other lanes moving after an o
         visited: [2]u64 = undefined,
         calls: usize = 0,
 
-        pub fn workJson(_: *@This(), _: std.mem.Allocator, _: work.Query) ![]u8 {
-            return error.UnexpectedTestOperation;
+        finished: ?progress.Head = null,
+
+        pub fn currentAuthority(_: *@This()) !?Authority {
+            return .{ .metadata_incarnation = @splat('a'), .binding_digest = @splat(1), .writer_generation = 1 };
+        }
+
+        pub fn workJson(self: *@This(), a: std.mem.Allocator, query: work.Query) ![]u8 {
+            if (query != .head) return error.UnexpectedTestOperation;
+            return std.json.Stringify.valueAlloc(a, work.Response{ .head = self.finished orelse return error.UnexpectedTestOperation }, .{});
         }
 
         pub fn systemCatalog(_: *@This(), _: std.mem.Allocator, _: operation.RequestContext, _: calls.Call) ![]u8 {
@@ -1055,7 +1064,9 @@ test "relational index publication scheduler keeps other lanes moving after an o
     const closing = std.atomic.Value(bool).init(false);
     const head: progress.Head = .{ .table_id = 9, .plan_id = @splat(1), .plan_digest = @splat(2), .candidate_digest = @splat(3), .reservation_digest = @splat(4), .owner_count = 2 };
     const job = try Job.init(alloc, null, &closing, head, 1);
-    defer job.deinit();
+    var coordinator: Coordinator = .{};
+    defer coordinator.deinit(std.testing.io);
+    coordinator.jobs[0] = job;
     job.capture.?.deinit();
     job.capture = null;
     job.table_name = try alloc.dupe(u8, "indexed");
@@ -1078,6 +1089,20 @@ test "relational index publication scheduler keeps other lanes moving after an o
     try job.step(&host, &transport, 2);
     try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, host.visited[0..host.calls]);
     try std.testing.expect(job.owners[0] != null and job.owners[1] == null);
+
+    // A peer finished during the handoff. Even with a blocked lane, a
+    // terminal head must release the entire job on this scheduling turn.
+    job.owners[1] = .{ .ordinal = 1, .deadline_ns = std.math.maxInt(u64) };
+    host.finished = head;
+    host.finished.?.phase = .published;
+    host.finished.?.counts = .{ 2, 2, 2, 2, 2, 0, 0 };
+    host.finished.?.completed_sources = 2;
+    host.finished.?.completion_revision = 1;
+    coordinator.authority = try host.currentAuthority();
+    coordinator.discover_at_ns = retry_ns;
+    try std.testing.expect(try coordinator.step(std.testing.io, alloc, null, &host, &transport, 3));
+    try std.testing.expect(coordinator.jobs[0] == null);
+    try std.testing.expectEqual(@as(u64, 0), coordinator.discover_at_ns);
 }
 
 test "relational index publication scheduler bounds residency without evicting an executing job" {
