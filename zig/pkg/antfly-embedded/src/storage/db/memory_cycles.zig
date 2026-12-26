@@ -488,6 +488,7 @@ const Sample = struct {
     admitted_second: u64 = 0,
     trim_pending: bool = false,
     search_us: ?u64 = null,
+    search_route: ?[]const u8 = null,
     self_rank: ?usize = null,
     ordered_rows: ?[10]?usize = null,
 
@@ -531,6 +532,7 @@ const Sample = struct {
 
 const Search = struct {
     us: u64,
+    route: []const u8,
     scores: [10]?f32 = @splat(null),
     rank: usize = 0,
     rows: [10]?usize = @splat(null),
@@ -593,6 +595,8 @@ const Transition = struct {
 };
 
 const Fixture = struct {
+    const SearchMode = enum { unfiltered, filtered, filtered_hbc };
+
     counter: *Counter,
     manager: *Manager,
     cache: *Cache,
@@ -600,6 +604,7 @@ const Fixture = struct {
     seed_offset: usize,
     dense: bool,
     text: bool,
+    search_mode: SearchMode,
 
     fn sample(self: Fixture, db: anytype, cycle: usize, phase: []const u8, search: ?Search) !void {
         const text_stats = db.snapshotTextMemoryAttributionStats();
@@ -647,6 +652,7 @@ const Fixture = struct {
             .admitted_second = stats.lifetime.events[@backingInt(Event.reuse)],
             .trim_pending = self.manager.nextTrimDelayNs() != null,
             .search_us = if (search) |s| s.us else null,
+            .search_route = if (search) |s| s.route else null,
             .self_rank = if (search) |s| s.rank else null,
             .ordered_rows = if (search) |s| s.rows else null,
         };
@@ -855,22 +861,16 @@ const Fixture = struct {
         const query = vector(query_id, self.seed_offset + cycle);
         // Same request arena and predicate in the control and each treatment.
         // The synthetic allocation counter remains the owner of database state.
-        const filtered = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED");
+        const filtered = self.search_mode != .unfiltered;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        // The ordinary planner can legitimately switch between exhaustive
-        // search and HBC for a small filter. The geometry experiment must
-        // exercise the same ANN route on both sides of consolidation.
         const execution = @import("query/search_exec.zig");
         const previous_route = execution.passage_route;
         const previous_selected = execution.passage_selected;
         defer execution.passage_route = previous_route;
         defer execution.passage_selected = previous_selected;
-        const geometry = filtered and (effort != null or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH") or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED"));
-        if (geometry) {
-            execution.passage_route = "hbc";
-            execution.passage_selected = null;
-        }
+        execution.passage_route = if (self.search_mode == .filtered_hbc) "hbc" else "auto";
+        execution.passage_selected = null;
         const start = platform.time.monotonicNs();
         var result = try db.search(if (filtered) arena.allocator() else a, .{
             .index_name = "vec",
@@ -884,10 +884,11 @@ const Fixture = struct {
         });
         defer result.deinit();
         const us = (platform.time.monotonicNs() - start) / std.time.ns_per_us;
-        if (geometry) try std.testing.expectEqualStrings("hbc", execution.passage_selected orelse return error.MissingRouteDecision);
+        const route = execution.passage_selected orelse return error.MissingRouteDecision;
+        if (self.search_mode == .filtered_hbc) try std.testing.expectEqualStrings("hbc", route);
         if (result.hits.len == 0) return error.NoDenseFixtureHits;
         try std.testing.expect(result.hits.len <= 10);
-        var search: Search = .{ .us = us };
+        var search: Search = .{ .us = us, .route = route };
         for (result.hits, 1..) |hit, rank| {
             if (std.mem.eql(u8, hit.id, key)) search.rank = rank;
             const projected = try std.json.parseFromSlice(Expected, a, hit.stored_data orelse return error.MissingUpdatedProjection, opts);
@@ -1058,25 +1059,33 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     const a = counter.allocator();
     const dense = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_VECTOR");
     const text = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_TEXT");
+    const filtered = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED");
+    const paired = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED");
+    const truth = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH");
     const effort_queries = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_EFFORT_QUERIES") orelse 0;
     const transition_count = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_TRANSITION_QUERIES") orelse 0;
-    if (transition_count > 512 or (transition_count != 0 and (!dense or !text or
-        !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED") or cycles != 1 or
-        effort_queries != 0 or repeats != 0 or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED"))))
-        return error.InvalidFixture;
+    const sweep = transition_count != 0 or effort_queries != 0;
+    if ((sweep or paired) and (!dense or !text or !filtered)) return error.InvalidFixture;
+    if (transition_count > 512 or effort_queries > 512) return error.InvalidFixture;
+    if (transition_count != 0 and (cycles != 1 or effort_queries != 0 or repeats != 0 or paired)) return error.InvalidFixture;
+    // A small filter can switch between exact and approximate scoring as
+    // costs warm up. Compare like searches, including the per-cycle self
+    // match and fixed reads, while leaving ordinary runs on the planner.
+    const search_mode: Fixture.SearchMode = if (!filtered)
+        .unfiltered
+    else if (sweep or paired or truth or repeats != 0 or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_CHECK_ORDER"))
+        .filtered_hbc
+    else
+        .filtered;
     const transition: Transition = .{ .reference = try std.heap.page_allocator.alloc(Search, transition_count) };
     defer std.heap.page_allocator.free(transition.reference);
-    if (effort_queries > 512 or (effort_queries != 0 and
-        (!dense or !text or !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED")))) return error.InvalidFixture;
     std.debug.print("memory_config rows={} cycles={} dims={} dense={} text={} wait_ms={}\n", .{ rows, cycles, dims, dense, text, wait });
     var initial: Sample = .{ .phase = "baseline", .cycle = 0 };
     try initial.emit(&counter);
     {
         var manager = initCycleManager();
         defer manager.deinit(a);
-        const paired = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED");
         if (paired) {
-            if (!dense or !text or !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED")) return error.InvalidFixture;
             // This field is immutable once workers start. Only change the
             // atomic admission level between the two reads of each query.
             manager.lifetimes.adaptive_blocks = true;
@@ -1085,7 +1094,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
-        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text };
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode };
         var db = try DB.open(a, path, .{
             .resource_manager = &manager,
             .lsm_cache = &cache,
@@ -1166,7 +1175,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         try std.testing.expectEqual(0, manager.ordinal_maps.total.load(.monotonic));
         try std.testing.expectEqual(0, manager.lifetimes.current.load(.monotonic));
         const lifetime = manager.lifetimes.snapshot();
-        if (dense and text and manager.lifetimes.enabled[2] and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED") and lifetime.acquired[2] == 0)
+        if (dense and text and manager.lifetimes.enabled[2] and filtered and lifetime.acquired[2] == 0)
             return error.QueryScratchNotExercised;
         try std.testing.expectEqual([3]u64{ 0, 0, 0 }, lifetime.current);
         const remaining = manager.serving_wal.snapshot();
@@ -1193,7 +1202,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
-        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text };
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode };
         var db = try DB.open(a, path, .{
             .resource_manager = &manager,
             .lsm_cache = &cache,
@@ -1223,7 +1232,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try std.testing.expectEqual(initial.references, final.references);
     try std.testing.expectEqual(initial.retired, final.retired);
     // Keep exhaustive reference computation out of every measured phase.
-    if (dense and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH")) {
+    if (dense and truth) {
         for (0..cycles) |cycle| {
             std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, seed_offset + cycle, 0), .{})});
         }

@@ -178,9 +178,13 @@ def summarize(
         "idle": {
             k: [s[k] for s in idle]
             for k in idle[0]
-            if k not in ("phase", "cycle", "search_us")
+            if k not in ("phase", "cycle", "search_us", "search_route")
         },
         "resumed_search_us": [s["search_us"] for s in resumed],
+        "indexed_routes": [
+            s.get("search_route") for s in samples if s["phase"] == "indexed"
+        ],
+        "resumed_routes": [s.get("search_route") for s in resumed],
         "indexed_self_rank": [
             s["self_rank"] for s in samples if s["phase"] == "indexed"
         ],
@@ -306,7 +310,16 @@ def transition_summary(lines, count, release):
     }
 
 
-def check_order(samples, baseline):
+def check_order(samples, baseline, *, require_hbc=False):
+    if require_hbc and any(
+        s.get("search_route") != "hbc"
+        for s in samples
+        if s["phase"]
+        in ("indexed", "resumed", "fixed_start", "fixed_dense", "fixed_paired")
+    ):
+        raise ValueError(
+            "expected filtered HBC searches, rebuild memory-cycle-bench and check the route"
+        )
     indexed = [s.get("ordered_rows") for s in samples if s["phase"] == "indexed"]
     resumed = [s.get("ordered_rows") for s in samples if s["phase"] == "resumed"]
     if not indexed or any(not order or order[0] is None for order in indexed):
@@ -619,7 +632,7 @@ def main():
     parser.add_argument(
         "--check-order",
         action="store_true",
-        help="require identical ordered hits before and after trim and across dense cases",
+        help="require identical ordered hits before and after trim and across dense cases, using HBC for filtered searches",
     )
     parser.add_argument(
         "--sites",
@@ -730,6 +743,7 @@ def main():
         (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
     )
     for arm, name in cases:
+        compare_order = args.check_order or arm is not None
         config = dict(
             CASES[name],
             ROWS=str(args.rows),
@@ -752,6 +766,8 @@ def main():
             if "NO_TEXT" in config or "NO_VECTOR" in config:
                 parser.error("--filtered requires both indexes")
             config["FILTERED"] = "1"
+            if compare_order:
+                config["CHECK_ORDER"] = "1"
         if args.isolate_lexical:
             config["ISOLATE_LEXICAL"] = "1"
         if args.lexical_arena:
@@ -820,11 +836,13 @@ def main():
             summary["effort_sweep"] = effort_sweep(
                 result.stdout.splitlines(), args.effort_queries
             )
-        if (args.check_order or arm is not None) and "NO_VECTOR" not in config:
+        if compare_order and "NO_VECTOR" not in config:
             geometry = args.compare_geometry and bool(
                 pressure_counts(samples)["smaller_windows"]
             )
-            orders[geometry] = check_order(samples, orders.get(geometry))
+            orders[geometry] = check_order(
+                samples, orders.get(geometry), require_hbc=args.filtered
+            )
             # Include every held-out query in the same comparison as the
             # per-cycle self match, even for implicit scratch-arm checks.
             if args.transition_queries or args.effort_queries:
