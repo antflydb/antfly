@@ -23,6 +23,7 @@ const Wire = struct {
     extraction_review_mask: ?u8 = null,
     extraction_model_binding: ?@import("types.zig").ModelRotation.Binding = null,
     extraction_digest_only: bool = false,
+    extraction_guarded_all: bool = false,
     mode: @FieldType(publication.Command, "mode") = .publish,
     producer_kind: @FieldType(publication.Command, "producer_kind") = .index,
     namespace: publication.Namespace,
@@ -72,8 +73,8 @@ fn writeMode(command: publication.Command, stream: anytype, comptime compact: bo
             }
             continue;
         }
-        if (comptime std.mem.eql(u8, reflected_name, "extraction_digest_only")) {
-            if (command.extraction_digest_only) {
+        if (comptime std.mem.eql(u8, reflected_name, "extraction_digest_only") or std.mem.eql(u8, reflected_name, "extraction_guarded_all")) {
+            if (@field(command, reflected_name)) {
                 try stream.objectField(reflected_name);
                 try stream.write(true);
             }

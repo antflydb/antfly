@@ -62,6 +62,16 @@ pub fn request(token: *Token) !publication.Command {
     return command;
 }
 
+// Keep both publication guards during full model replacement. A guarded
+// request normally means incomplete-only, so encode the full-pass intent
+// explicitly and retain it through ordered admission.
+pub fn guardedAllRequest(token: *Token) !publication.Command {
+    var command = try request(token);
+    command.extraction_guarded_all = true;
+    command.publication_digest = command.digest();
+    return command;
+}
+
 pub fn modelRequest(token: *Token, binding: @import("types.zig").ModelRotation.Binding) !publication.Command {
     var command = try request(token);
     command.extraction_model_binding = binding;
@@ -155,8 +165,13 @@ pub const Prepared = struct {
         try publication.validateArtifactSources(a, txn, c.namespace, c.sources, c.mutation_preconditions);
         try publication.validateArtifactSources(a, txn, c.namespace, c.sources, c.artifact_sources);
         const source = c.sources[0];
+        if (c.extraction_guarded_all or c.extraction_model_binding != null) {
+            const marker = try @import("artifact_seed_chunks.zig").extractionKeyAlloc(a, source.document_key, c.producer_name);
+            defer a.free(marker);
+            if (try @import("artifact_seed_chunks.zig").protectsExtraction(a, try optional(txn, self.root_guard.key), try optional(txn, marker))) return error.EnrichmentSourceChanged;
+        }
         const receipt_key = c.artifact_sources[0].key;
-        var receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0, c.extraction_review_mask);
+        var receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0 and !c.extraction_guarded_all, c.extraction_review_mask);
         if (c.extraction_model_binding) |binding| intent.bindModel(&receipt, binding);
         if (!try @import("artifact_producer_obligations.zig").mark(a, txn, authority, source.document_key, source.input_position)) return error.ArtifactCatalogDrift;
         try txn.put(self.target_key, &self.target);

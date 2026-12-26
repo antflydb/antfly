@@ -447,8 +447,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						}
 						report := comparisons[0].report
 						if report != nil && report.preview != nil && comparisons[0].previewPage == units+1 {
-							// Only a private GET can inspect an incomplete window.
-							// Never construct a verification binding for this preview.
+							// A failure may authorize a repair only. It never passes
+							// through the verification callback or public export.
+							report.preview.comparison, report.preview.change = binding, change
+							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
 							report.preview.Suggestions = p.reviewCandidates()
 							units++
@@ -459,9 +461,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.
 							if report.add != nil {
-								report.add(units+1, "failed_ocr")
+								report.add(units+1, "failed_ocr", solidPanelHint(p.Trigger, text))
 								if change != "" {
-									report.add(units+1, change)
+									report.add(units+1, change, false)
 								}
 							}
 							units++
@@ -663,6 +665,29 @@ func incompleteLiteral(attempted bool, task, quality string, reasons []string) s
 		return "partial OCR task"
 	}
 	return ""
+}
+
+// Only the native router can record this hint, after checking the solid
+// interior and isolating a footer. It says nothing about the reason for
+// obscuration. Never use it to clear a failure or infer redaction.
+func solidPanelHint(trigger, text string) bool {
+	raw, ok := strings.CutPrefix(trigger, "too_short,panel_footer:")
+	if !ok || len(raw) > 48 || !literalStamp.MatchString(strings.TrimSpace(text)) {
+		return false
+	}
+	coords := strings.Split(raw, ":")
+	if len(coords) != 4 {
+		return false
+	}
+	var box [4]uint64
+	for i, part := range coords {
+		n, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return false
+		}
+		box[i] = n
+	}
+	return box[0] == 0 && box[1] > 0 && box[2] >= 512 && box[3] >= 512 && box[1]+(box[2]+3)/4 == box[3] && box[2]*box[3] <= 4*1024*1024
 }
 
 func candidateEvidence(id string, page int, text string) error {

@@ -83,9 +83,13 @@ fn requireUpstream(a: Allocator, command: publication.Command, config: catalog.E
 }
 
 pub fn extractionConfig(scratch: Allocator, command: publication.Command, catalogs: inventory.Catalogs) !catalog.EnrichmentConfig {
+    return namedExtractionConfig(scratch, command.producer_name, catalogs);
+}
+
+pub fn namedExtractionConfig(scratch: Allocator, name: []const u8, catalogs: inventory.Catalogs) !catalog.EnrichmentConfig {
     const configs = try catalog.deserializeCatalog(scratch, catalogs.enrichments);
     const config = for (configs) |value| {
-        if (value.kind == .asset and std.mem.eql(u8, value.name, command.producer_name)) break value;
+        if (value.kind == .asset and std.mem.eql(u8, value.name, name)) break value;
     } else return error.EnrichmentSourceChanged;
     const producer = try @import("enrichment/asset_producer.zig").parseProducerConfig(scratch, config.producer_json);
     if (producer.type != .document_extraction or config.neighbor_context_json.len != 0 or
@@ -898,6 +902,14 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     const review = try requests.reviewRequest(&token, 0x81);
     const binding = @import("types.zig").ModelRotation.bind(false, "old", "recipe", "new", "");
     const rotate = try requests.modelRequest(&token, binding);
+    const full = try requests.guardedAllRequest(&token);
+    const full_wire = try codec.encodeAlloc(a, full);
+    defer a.free(full_wire);
+    var decoded_full = try codec.decodeBorrowed(a, full_wire);
+    defer decoded_full.deinit();
+    try std.testing.expect(decoded_full.command.extraction_guarded_all);
+    try std.testing.expectEqual(2, decoded_full.command.mutation_preconditions.len);
+    try std.testing.expect(!std.meta.eql(guarded.publication_digest, decoded_full.command.publication_digest));
     const rotate_wire = try codec.encodeAlloc(a, rotate);
     defer a.free(rotate_wire);
     var rotated = try codec.decodeBorrowed(a, rotate_wire);

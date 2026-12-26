@@ -537,10 +537,23 @@ hex digests and at most 65,536 UTF-8 bytes of text. A stale command cannot
 overwrite a later generation. A future command or mismatch fails closed.
 The owner reopens the exact source, verifies the previous page inventory,
 digest, order and geometry, and republishes through the regular ordered unit
-and chunk path without inference. Conflicting native page reviews, failed
-pages, structured table payloads and changed standalone stamps prevent
-replacement. Corrections apply to a complete published window. Resolve
-outstanding extraction failures first.
+and chunk path without inference. Conflicting native page reviews, structured
+table payloads and changed standalone stamps prevent replacement.
+
+Ordinary corrections require a complete published window and a changed
+transcript. To resolve a terminal `failed_ocr` page with retained PDF text,
+include `disposition` in that page's `transcript` object and bind the choice
+in the journal event. Use `corrected` for a changed literal transcript.
+Use `obscured` or `redacted` only after inspecting the original and only with
+the exact retained text, including whitespace. Neither a solid panel nor
+a detector result establishes why content is hidden.
+
+The generation must be settled. Pending work, missing evidence or a stale
+binding blocks repair. Sibling failures keep their page numbers and failure
+state. Each repair republishes one page as `reviewed_transcript`, clears
+superseded failure diagnostics and requires a separate verification of the
+new generation. Reload between repairs. A repair event alone never verifies
+a transcript or authorizes cutover.
 
 A completed embedded text extraction can still contain errors in a scan's
 invisible text layer. The `unverified_text_layer` review reason identifies

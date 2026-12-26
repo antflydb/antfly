@@ -1796,6 +1796,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     });
                 }
                 try S.ownerField(self, "core").*.checkVersionPredicates(predicates.items, null);
+                if (opts.model_replay_guard) |guard| {
+                    const core = S.ownerField(self, "core").*;
+                    try guard.check(S.ownerField(self, "alloc").*, core.store, core.index_manager.writePlanGeneration());
+                }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.predicates_ns, predicates_start_ns);
             }
 

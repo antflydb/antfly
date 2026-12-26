@@ -142,6 +142,21 @@ The selection checks the outgoing binding before replay. A model digest
 identifies the configured dispatch, without attesting to provider internals.
 Never infer the historical model from the current configuration.
 
+Model replacement checks both the source and the selected output at
+admission. A seed or correction can change the output without advancing the
+source row version. Capture the output and provenance for one row at a time
+and recheck them under the write lock. Skip superseded work and stop using a
+selection after catalog drift. Release the read snapshot before dispatch.
+A reader named on an operator repair does not prove model execution.
+
+A model replay, including `all`, leaves a fully seeded extraction or
+caller-owned direct asset alone. Partial PDF seeds and reviewed pages stay
+bound while eligible machine pages can change. The ordered path carries
+a full-pass request with publication preconditions so a concurrent repair
+cannot turn it into an unconditional overwrite. A conflicting `keep` or
+identical seed preserves the existing producer receipt. An accepted
+replacement changes ownership.
+
 ### Named inference providers
 
 A deployment can replace query-time models as part of loading its next

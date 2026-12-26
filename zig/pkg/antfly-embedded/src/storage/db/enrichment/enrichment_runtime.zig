@@ -33412,7 +33412,11 @@ fn readOrderedExtractionUnit(runtime: *EnrichmentRuntime, a: Allocator, token: *
 }
 
 pub fn matchesPreviousModel(a: std.mem.Allocator, binding: types.ModelRotation.Binding, unit: document_extraction_mod.Unit) !bool {
-    if ((@hasField(document_extraction_mod.Unit, "page_review") and unit.page_review != null) or std.mem.eql(u8, unit.method, "reviewed_transcript")) return false;
+    // A supplied reader name describes the seed's origin. It cannot
+    // establish a dispatch by this producer, for any role.
+    if ((@hasField(document_extraction_mod.Unit, "page_review") and unit.page_review != null) or
+        std.mem.eql(u8, unit.method, "reviewed_transcript") or std.mem.eql(u8, unit.method, "seeded") or
+        std.mem.eql(u8, unit.method, "ocr_repair")) return false;
     if (binding[0] == types.ModelRotation.detector) {
         const page = try std.json.parseFromSlice(struct { detector: []const u8 = "" }, a, unit.grounded_page_json orelse return false, .{ .ignore_unknown_fields = true });
         defer page.deinit();
@@ -33478,8 +33482,12 @@ test "content aware OCR model rotation requires exact evidence for the selected 
     try std.testing.expect(try matchesPreviousModel(a, fallback, page));
     page.grounded_page_json = @constCast("{\"reader\":\"owner/read@2\"}");
     try std.testing.expect(!try matchesPreviousModel(a, primary, page));
-    page.method = @constCast("reviewed_transcript");
-    try std.testing.expect(!try matchesPreviousModel(a, fallback, page));
+    page.grounded_page_json = null;
+    for ([_][]const u8{ "reviewed_transcript", "seeded", "ocr_repair" }) |method| {
+        page.method = @constCast(method);
+        try std.testing.expect(!try matchesPreviousModel(a, primary, page));
+        try std.testing.expect(!try matchesPreviousModel(a, fallback, page));
+    }
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {

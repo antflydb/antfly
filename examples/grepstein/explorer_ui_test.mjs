@@ -218,6 +218,9 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3_preserved") && failed === "target") return reply({version:"fixture:1",row_version:"49",
+      repair_required:{generation:"7",failed_pages:[6],text:"Footer",binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
+      comparison:{v1:"Footer",v2:"Earlier"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed) return reply({version:"fixture:1",
       repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{candidates:[{text:"<script>unverified",box:[0,0,120,30]}]}},
       comparison:{v1:"Original",v2:"Earlier reading"}});
@@ -306,6 +309,21 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.ok(reviewButton("Read only. Repair OCR on original pages 7, 10 and reload before correcting or verifying this record."));
   assert.equal(reviewButton("Publish corrected transcript"), undefined);
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
+  failed = "target";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.equal(reviewButton("I verified the entire transcript"), undefined);
+  const retain = reviewButton("Keep visible text · obscured");
+  const repair = descendants(f.viewer).find(el => el.tagName === "textarea" && el.value === "Footer");
+  repair.value = "Edited";
+  repair.oninput();
+  assert.equal(retain.disabled, true);
+  repair.value = "Footer";
+  repair.oninput();
+  assert.equal(retain.disabled, false);
+  await retain.onclick();
+  assert.deepEqual(JSON.parse(f.calls.at(-1).options.body),{action:"correct",disposition:"obscured",transcript:"Footer",
+    version:"fixture:1",row_version:"49",previous:"",verification:{generation:"7",original_page:6,reason:"failed_ocr"}});
+  token.value = "secret";
   const fragments = [{text:"serial",bbox:[0,0,1,1]}];
   descendants(f.viewer).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);
   await named(f.viewer, "Publish fragments").onclick();

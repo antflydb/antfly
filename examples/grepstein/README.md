@@ -1954,12 +1954,24 @@ text anywhere on the page, including labels, signs and handwriting.
 If only the stamp is legible, the matching stamp is a complete transcript.
 Keep visual descriptions in the separate caption.
 
-If OCR failed on any page in a preserved window, **Review full
-v3_preserved transcript** opens a read-only comparison. Check the
-candidate, any unverified recovery suggestions and both frozen readings
-against the original. Repair the listed original pages and reload the
-record before correcting or verifying a whole transcript. A suggestion
-cannot clear an extraction failure.
+For a failed page, open **Review full v3_preserved transcript** on the
+listed original page. Compare the retained text, both frozen readings and
+any recovery suggestions against the whole original. When words are missing,
+publish the complete corrected transcript. If the text is already exact and
+the remainder is visibly redacted or obscured, choose the matching **Keep
+visible text** action. Leave ambiguous pages open. Never reconstruct hidden
+content. A solid panel hint only helps locate candidates.
+
+Each action records a private decision and republishes one transcript without
+inference. Reload after indexing. Other failed pages in that window still
+need their own repair, and successful siblings remain read-only until the
+window is complete. Then verify the republished generation separately.
+
+The private queue preserves `failed_ocr` and adds `solid_panel: true` for
+candidates. Compare `failed_solid_panel_candidates` with
+`pending_literal_verification_pages` and the verified disposition counts
+`reviewer_redacted_pages`, `reviewer_obscured_pages` and
+`reviewer_transcribed_failures`. A page may have multiple queue entries.
 
 For **Review full v3_preserved transcript**, compare the candidate, v1
 and v2 against the original page. The two frozen readings are visible only

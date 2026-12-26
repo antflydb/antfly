@@ -214,6 +214,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, repair_activation_tests).step);
     const db_enrichment_filters: []const []const u8 = selectTestFilters(b, &.{
         "content aware OCR",
+        "model replay rejects a seed-only change",
+        "model replay protects complete extraction seeds",
+        "db artifact seed preparation keeps the compared output",
+        "ordered artifact inventory staged extraction",
         "PDF evidence",
         "OCR timeout isolation",
         "ordered materialized chunk embeddings recover from shared transport pressure",

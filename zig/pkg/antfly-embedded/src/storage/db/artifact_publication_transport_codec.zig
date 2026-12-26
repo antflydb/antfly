@@ -42,7 +42,7 @@ pub fn baselineAdmissionHint(bytes: []const u8) bool {
     return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
 }
 comptime {
-    if (@typeInfo(publication.Command).@"struct".field_names.len != 23 or
+    if (@typeInfo(publication.Command).@"struct".field_names.len != 24 or
         @typeInfo(publication.Source).@"struct".field_names.len != 5 or
         @typeInfo(publication.ArtifactSource).@"struct".field_names.len != 4 or
         @typeInfo(publication.Mutation).@"struct".field_names.len != 4 or
@@ -80,6 +80,7 @@ pub fn encodedLength(command: publication.Command) !usize {
     var size: usize = 4 + 1 + 1 + 24 + 8 + 32 + 8 + 32 + 4 * 4 + 32 + 4;
     if (command.extraction_review_mask != null) try add(&size, 2);
     if (command.extraction_model_binding != null) try add(&size, 66);
+    if (command.extraction_guarded_all) try add(&size, 1);
     if (command.extraction_digest_only) try add(&size, 1);
     if (command.execution_identity != null) try add(&size, 32);
     try blobSize(&size, command.producer_name);
@@ -259,6 +260,7 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
         writer.write(&binding);
     }
     if (command.extraction_digest_only) writer.byte(4);
+    if (command.extraction_guarded_all) writer.byte(6);
     if (command.extraction_review_mask) |mask| {
         writer.byte(3);
         writer.byte(mask);
@@ -468,10 +470,12 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     var review_mask: ?u8 = null;
     var model_binding: ?@import("types.zig").ModelRotation.Binding = null;
     var digest_only = false;
+    var guarded_all = false;
     if (mode == .request_extraction and cursor.pos != cursor.bytes.len) {
         switch (try cursor.byte()) {
             3 => review_mask = try cursor.byte(),
             4 => digest_only = true,
+            6 => guarded_all = true,
             5 => model_binding = (try cursor.take(65))[0..65].*,
             else => return error.InvalidBatchRequest,
         }
@@ -496,6 +500,7 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         .mode = mode,
         .extraction_review_mask = review_mask,
         .extraction_model_binding = model_binding,
+        .extraction_guarded_all = guarded_all,
         .extraction_digest_only = digest_only,
         .producer_kind = kind,
         .namespace = namespace,

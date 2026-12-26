@@ -203,6 +203,13 @@ commit (`BatchExecutionOptions.seed_plan`). The response is
 would reject are reported as `rejected` with the error instead of failing the
 request. Embedded callers use `DB.planArtifactSeeds`.
 
+Direct producer input identity is independent of the model invocation
+receipt. Planning and applying a seed compare the input even after a model
+switch. An identical value or a conflicting `keep` retains the original
+value and its complete receipt. Only an accepted new value or replacement
+establishes seed ownership. See [model replay and retained results](artifact-pipeline-migrations.md)
+for the interaction with reprocessing.
+
 ### Field mappings
 
 An enrichment can accept existing record fields as seeds:

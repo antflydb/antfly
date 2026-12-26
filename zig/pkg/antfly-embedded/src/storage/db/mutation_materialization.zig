@@ -211,9 +211,13 @@ fn stageAssetSeed(
     seed: docstore_mod.KVPair,
     policy: artifact_seeds.ConflictPolicy,
 ) !struct { decision: artifact_seeds.Result, value: []const u8 } {
+    // Both slices are borrowed from the same probe. Preserve the complete
+    // invocation receipt on a no-op, including a conflicting keep.
+    var retained_state = state.value;
     const stored: ?[]const u8 = existing: {
         const current = read.get(state.key) catch |err| if (err == error.NotFound) break :existing null else return err;
-        if (!std.mem.eql(u8, current, state.value)) break :existing null;
+        if (!asset_producer_mod.ModelReceipt.sameInput(current, state.value)) break :existing null;
+        retained_state = current;
         break :existing read.get(seed.key) catch |err| if (err == error.NotFound) null else return err;
     };
     // Asset rows have no origin. A matching state means the producer
@@ -224,7 +228,10 @@ fn stageAssetSeed(
     } else null, policy);
     const selected = if (decision.outcome == .replaced) seed.value else stored orelse seed.value;
     try result_collectors.appendArtifact(alloc, writes, seed.key, selected);
-    return .{ .decision = decision, .value = writes.list.getLast().value };
+    const value = writes.list.getLast().value;
+    const keep = decision.outcome == .unchanged or decision.outcome == .conflict;
+    try result_collectors.appendArtifact(alloc, writes, state.key, if (keep) retained_state else state.value);
+    return .{ .decision = decision, .value = value };
 }
 
 test "db artifact seed preparation keeps the compared output when the next probe would miss" {
@@ -258,7 +265,7 @@ test "db artifact seed preparation keeps the compared output when the next probe
         @memset(&probe.value, 0);
         try std.testing.expectEqual(case.outcome, result.decision.outcome);
         try std.testing.expectEqual(1, probe.reads);
-        try std.testing.expectEqual(1, writes.items.len);
+        try std.testing.expectEqual(2, writes.items.len);
         try std.testing.expectEqualStrings(if (case.outcome == .replaced) "new" else "old", result.value);
         try std.testing.expectEqualStrings(result.value, writes.items[0].value);
     }
@@ -8234,7 +8241,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             try appendInlineFullTextDocument(alloc, documents, key, value, request.consumer_indexes);
             try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, state_value);
             const accepted = decision.outcome == .accepted or decision.outcome == .replaced;
             // An unprepared log entry has no format discriminator. It can
             // predate the upgrade or be applied by a v77 peer, so only a
@@ -8619,7 +8625,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             if (!try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json)) return error.ArtifactSeedNotAccepted;
                             try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(db, "core").*, request.doc_key, artifact_name, request.producer_json, from_generation, true);
                             if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
-                                !(try completion.snapshot(alloc, existing_manifest.?)).complete() or
+                                !try edit.acceptsManifest(published orelse return error.ArtifactSeedNotAccepted) or
                                 !std.mem.eql(u8, published.?.pdf_sha256 orelse return error.ArtifactSeedNotAccepted, edit.pdf_sha256)) return error.ArtifactSeedNotAccepted;
                             try edit.validatePage(alloc, bytes, request.doc_key, artifact_name, id, source_url);
                             continue;

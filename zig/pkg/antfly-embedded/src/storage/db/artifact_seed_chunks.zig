@@ -613,6 +613,32 @@ pub fn extractionBindingFingerprint(record: ?[]const u8, source_url: []const u8,
     return bytes[extraction_magic.len + 32 ..];
 }
 
+/// A metadata fingerprint used to suppress the separate full-seed
+/// binding. Rich imports still have a seeded route, and the legacy text
+/// route cannot contain a generated OCR or transcription result. A stale
+/// binding from a different generation must not suppress a generated PDF.
+pub fn protectsExtraction(a: Allocator, manifest: ?[]const u8, marker: ?[]const u8) !bool {
+    const raw = manifest orelse return false;
+    const parsed = try @import("enrichment/document_extraction_completion.zig").parseHeader(a, raw);
+    defer parsed.deinit();
+    const h = parsed.value;
+    const route = h.route_type orelse return false;
+    if (std.mem.eql(u8, route, "seeded") or std.mem.eql(u8, route, "text")) return true;
+    const bytes = marker orelse return false;
+    return bytes.len > extraction_magic.len + 32 and std.mem.startsWith(u8, bytes, extraction_magic) and
+        std.mem.eql(u8, bytes[extraction_magic.len + 32 ..], h.source_fingerprint);
+}
+
+test "model replay protects complete extraction seeds without trusting stale bindings" {
+    const a = std.testing.allocator;
+    const marker = try encodeExtractionBindingAlloc(a, "file", "{}", "prior");
+    defer a.free(marker);
+    try std.testing.expect(try protectsExtraction(a, "{\"route_type\":\"seeded\"}", null));
+    try std.testing.expect(try protectsExtraction(a, "{\"route_type\":\"text\"}", null));
+    try std.testing.expect(!try protectsExtraction(a, "{\"route_type\":\"pdf\",\"source_fingerprint\":\"current\"}", marker));
+    try std.testing.expect(!try protectsExtraction(a, null, marker));
+}
+
 test "seeded extraction bindings name their exact source" {
     const alloc = std.testing.allocator;
     const record = try encodeExtractionBindingAlloc(alloc, "gs://a/b.pdf", "{}", "seed-sha256:ab");
