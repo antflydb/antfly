@@ -7490,7 +7490,7 @@ def _check_vector_probes(
                 timeout_s=timeout_s,
             ):
                 pytest.fail(
-                    f"{api} {name} {fixture_seed=} rank, previous winner, scores "
+                    f"{api} {name} {fixture_seed=} {loaded_profiles=} rank, previous winner, scores "
                     f"{observations[-8:]}, replay={[_replay_observation(path) for path in logs]}"
                 )
 
@@ -8212,6 +8212,14 @@ def _replay_observation(path, offset=0):
                 if cause in _REPLAY_CAUSES[event]:
                     label = f"{event}_{cause.decode('ascii')}"
                     counts[label] = counts.get(label, 0) + 1
+                    if event == "publication_rejected" and (
+                        mode := re.search(
+                            rb"artifact publication rejected mode=(publish|census|complete_streams|reconcile_units|append_chunks|prune_chunks|request_extraction) producer=",
+                            line,
+                        )
+                    ):
+                        label += "_" + mode[1].decode("ascii")
+                        counts[label] = counts.get(label, 0) + 1
             counts[event] = counts.get(event, 0) + 1
     return counts
 
@@ -8234,6 +8242,7 @@ def test_replay_observation_classifies_only_known_causes(tmp_path):
         "publication_deferred_NotLeader": 1,
         "publication_rejected": 2,
         "publication_rejected_stale_source": 1,
+        "publication_rejected_stale_source_publish": 1,
     }
 
 
