@@ -217,7 +217,11 @@ policy.
 A hidden layer can contain only punctuation or bullets and up to three
 digits above a visible identifier. On a short page with suspect fallback
 glyphs, a grounded literal consisting solely of that exact identifier
-records `sparse_footer_match`. Preserve the native characters, flag
+records `sparse_footer_match`. When the reader describes an image but
+transcribes only its identifier, the same check applies to a single short
+nonnumeric fragment from that hidden layer. A caption cannot verify a
+label. Exclude explicit redactions, markup and structured fragments from
+this rule. Preserve the native characters, flag
 `garbled_text` and use the same bounded plain review as for a footer.
 When the primary instead truncates or returns `DocumentUnresolved`, use
 one alternate suggestion in place of band stitching. Require the matching

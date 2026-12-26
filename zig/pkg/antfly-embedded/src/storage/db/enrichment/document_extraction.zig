@@ -1635,6 +1635,17 @@ fn hasStampReceipt(u: Unit, comptime key: []const u8) bool {
     return @field(flags, key);
 }
 
+// A short native fragment cannot corroborate an entire image. Exclude
+// structured and numeric data, image markup and explicit redactions.
+pub fn shortStampFragment(prefix: []const u8) bool {
+    return prefix.len != 0 and prefix.len <= 48 and std.mem.indexOfAny(u8, prefix, "\r\n\t|<>0123456789") == null and
+        std.ascii.findIgnoreCase(prefix, "[redacted]") == null and !@import("pdf_evidence.zig").hasImageMarkup(prefix);
+}
+
+fn hasGroundedDescription(u: Unit) bool {
+    return std.mem.indexOf(u8, u.grounded_page_json orelse "", "\"generated\":[{") != null;
+}
+
 // Hidden marks can mask an otherwise isolated footer. Preserve the
 // native reading while deciding whether to request a review suggestion.
 pub fn sparseHiddenStamp(u: Unit) ?[]const u8 {
@@ -1647,6 +1658,9 @@ pub fn sparseHiddenStamp(u: Unit) ?[]const u8 {
     if (!std.mem.endsWith(u8, t, stamp)) return null;
     const prefix = std.mem.trim(u8, t[0 .. t.len - stamp.len], &std.ascii.whitespace);
     if (prefix.len == 0 or prefix.len > 48) return null;
+    // A caption with just the stamp as literal evidence cannot verify
+    // even a plausible word from the hidden layer. Keep that word intact.
+    if (hasGroundedDescription(u) and shortStampFragment(prefix)) return stamp;
     const view = std.unicode.Utf8View.init(prefix) catch return null;
     var it = view.iterator();
     var digits: usize = 0;
@@ -1915,7 +1929,7 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     }
     const native: PageTasks.Status = if (unit.native_text_diagnostics) |d| (if (d.extraction_complete and !d.actual_text_incomplete) .completed else .partial) else .unknown;
     const literal = std.mem.eql(u8, unit.method, "pdf_text") and hasMeaningfulOcrContent(unit.text);
-    const described = std.mem.indexOf(u8, unit.grounded_page_json orelse "", "\"generated\":[{") != null;
+    const described = hasGroundedDescription(unit);
     const captions: ?PageTasks.Status = if (hasRejectedVisual(unit))
         (if (described) .partial else .failed)
     else if (described) .completed else null;
