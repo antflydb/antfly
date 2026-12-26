@@ -749,6 +749,97 @@ RESTORE_SOURCE = re.compile(
 )
 
 
+RESTORE_DECODER_STAGE = re.compile(
+    r"table-db\.restore-source-([0-9a-f]{64})\.restore-stage-0-\1"
+)
+PRIMARY_SPOOL = ".restore-primary-spool"
+# FileCipher seals an empty scope marker with a 24-byte salt and a GCM tag.
+PRIMARY_MARKER_BYTES = 24 + 16
+
+
+def primary_spool_member(path):
+    """Track all encrypted parts, even outside a full payload walk."""
+    if PRIMARY_SPOOL in path.parts[-3:]:
+        return True
+    if path.name == "progress-primary.enc":
+        return path.parent.name.startswith("table-db.restore-source-")
+    if path.name not in {
+        "directory.key",
+        "restore-source.scope",
+        "restore-source.released",
+        "restore-source.native-manifest",
+    }:
+        return False
+    parent = path.parent
+    source = parent.parent if parent.name == "files" else parent
+    return source.name.startswith("table-db.restore-source-")
+
+
+def restore_primary_envelopes(generations):
+    """Bind physical decoder keys across the durable rename and publication.
+
+    The transfer progress key belongs to the live table. The encrypted LSM
+    parts have an independent directory key that moves with the files.
+    Only the engine can authenticate scope.enc and the payload on resume.
+    """
+    for tree in generations:
+        if tree.name != PRIMARY_SPOOL:
+            if tree.name == "progress-primary.enc" and tree.parent.name.startswith(
+                "table-db.restore-source-"
+            ):
+                # The tree may already have moved out of the work directory.
+                files = tree.parent / "files"
+                if files in generations and files / PRIMARY_SPOOL not in generations:
+                    raise ValueError("missing materializing primary spool")
+            continue
+        decoder = tree.parent
+        pending = decoder.name == "files"
+        source = decoder.parent if pending else decoder
+        match = RESTORE_SOURCE.fullmatch(source.name)
+        if pending:
+            if (
+                not match
+                or not match[2]
+                or (
+                    source in generations
+                    and source / "source.spool.key" not in generations
+                )
+            ):
+                raise ValueError("unbound materializing primary spool")
+        else:
+            if not match:
+                match = RESTORE_DECODER_STAGE.fullmatch(source.name)
+            elif match[2]:
+                raise ValueError("misplaced primary spool")
+        if not match or not live_table_root(source.parent / "table-db"):
+            raise ValueError("invalid primary spool location")
+
+        key = decoder / "directory.key"
+        marker = tree / "scope.enc"
+        active = decoder / "restore-source.scope"
+        if (
+            key not in generations
+            or decoder / "restore-source.released" in generations
+            or marker not in generations
+            or generations[marker][2] != PRIMARY_MARKER_BYTES
+            or not stat.S_ISREG(marker.lstat().st_mode)
+        ):
+            raise ValueError("incomplete primary spool enrollment")
+        if not pending or active in generations:
+            manifest = decoder / "restore-source.native-manifest"
+            if (
+                active not in generations
+                or generations[active][2] != 32
+                or pin_inventory_file(active, generations[active], {})[0]
+                != bytes.fromhex(match[1])
+                or manifest not in generations
+                or not generations[manifest][2]
+                or not stat.S_ISREG(manifest.lstat().st_mode)
+            ):
+                raise ValueError("invalid primary spool publication")
+        yield source.parent, match[1], key
+
+
 def _check_rewrite_frame(source, scope, generations):
     try:
         from blake3 import blake3
@@ -886,6 +977,9 @@ def table_sibling_snapshot(table):
     )
     expected = {path for _, _, _, path in _retained_table_roles({group}, generations)}
     expected.update(restore_source_envelopes(group, generations))
+    expected.update(
+        key for root, _, key in restore_primary_envelopes(generations) if root == group
+    )
     if restore_spool_inventory(generations).keys() - {table}:
         raise ValueError("unexpected nested restore spool")
     if envelopes != expected or not required <= envelopes:
@@ -991,6 +1085,7 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
+                    or primary_spool_member(member)
                     or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")
                     or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
@@ -1012,6 +1107,7 @@ def directory_envelope_members(
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
+    required.update(key for _, _, key in restore_primary_envelopes(generations))
     owners = set(rewrite_frame_owners(generations))
     if siblings_only:
         # The separate live-table audit covers this key. Pin it here too

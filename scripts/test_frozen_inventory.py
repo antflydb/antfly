@@ -1175,3 +1175,187 @@ def test_narrow_restore_walk_includes_retired_generations(tmp_path, key):
         ValueError, match="unlisted mounted directory key|unaccounted restore spool key"
     ):
         verify()
+
+
+def _physical_decoder(group, scope, state):
+    source = group / f"table-db.restore-source-{scope}"
+    if state == "materializing":
+        decoder = source.with_name(source.name + ".materializing") / "files"
+    elif state == "stage":
+        decoder = source.with_name(source.name + ".restore-stage-0-" + scope)
+    else:
+        decoder = source
+    tree = decoder / ".restore-primary-spool"
+    part = tree / ("ab" * 32)
+    part.mkdir(parents=True)
+    (decoder / "directory.key").write_bytes(b"decoder")
+    (tree / "scope.enc").write_bytes(bytes(40))
+    (part / "body.enc").write_bytes(bytes(512))
+    (part / "progress").write_bytes(bytes(128))
+    if state == "materializing":
+        (decoder.parent / "source.spool.key").write_bytes(b"transfer")
+        (decoder.parent / "progress-primary.enc").write_bytes(bytes(128))
+    else:
+        (decoder / "restore-source.scope").write_bytes(bytes.fromhex(scope))
+        (decoder / "restore-source.native-manifest").write_bytes(b"manifest")
+    return decoder, tree, part
+
+
+@pytest.mark.parametrize("state", ["materializing", "stage", "published"])
+def test_physical_decoder_pinned_in_sibling_and_full_walk(voter, state):
+    from recovery.generations import current_generations
+    from recovery.retained_inventory import (
+        directory_envelope_members,
+        restore_primary_envelopes,
+        table_sibling_snapshot,
+    )
+
+    _, group, collect = voter
+    table = group / "table-db"
+    scope = "a" * 64
+    decoder, tree, part = _physical_decoder(group, scope, state)
+    key = decoder / "directory.key"
+    digest, siblings = table_sibling_snapshot(table)
+    envelopes, required, full, _ = directory_envelope_members(group)
+    assert key in required & envelopes
+    for pins in (siblings, full):
+        assert list(restore_primary_envelopes(pins)) == [(group, scope, key)]
+        assert {
+            key,
+            tree / "scope.enc",
+            part / "body.enc",
+            part / "progress",
+        } <= pins.keys()
+        assert current_generations(pins.items())
+    # The ordinary table collector lacks a decoder audit and cannot clear it.
+    with pytest.raises(ValueError):
+        collect()
+    (part / "body.enc").write_bytes(bytes(512))
+    for pins in (siblings, full):
+        assert not current_generations(pins.items())
+    key.write_bytes(b"rewrapped")
+    assert table_sibling_snapshot(table)[0] != digest
+    key.unlink()
+    with pytest.raises(ValueError, match="primary spool"):
+        table_sibling_snapshot(table)
+
+
+@pytest.mark.parametrize("state", ["materializing", "stage", "published"])
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    ["valid", "unlisted", "wrong_owner", "missing", "marker", "scope", "manifest"],
+)
+def test_mounted_primary_spool_needs_separate_decoder_audit(
+    tmp_path, spool_row, state, narrow, fault
+):
+    from recovery.snapshots import (
+        MountedGenerations,
+        SnapshotPaths,
+        check_mounts,
+        verify_mounted_files,
+    )
+
+    group = tmp_path / "group-3"
+    table = group / "table-db"
+    table.mkdir(parents=True)
+    (table / "directory.key").write_bytes(b"live")
+    scope = "a" * 64
+    decoder, tree, part = _physical_decoder(group, scope, state)
+    proof = spool_row["restore_spools"][scope]
+    owner = proof["key_dependency"]["member"]
+    if state == "materializing":
+        proof["sha256"] = hashlib.sha256(b"transfer").hexdigest()
+    else:
+        del spool_row["restore_spools"]
+
+    paths = SnapshotPaths()
+    for root, member, audit in ((table, "primary", spool_row), (decoder, owner, {})):
+        if root == decoder and fault == "unlisted":
+            continue
+        key = root / "directory.key"
+        paths.register(
+            tmp_path,
+            dict(
+                path=str(key),
+                format="directory_key",
+                owner="another"
+                if root == decoder and fault == "wrong_owner"
+                else member,
+                sha256=hashlib.sha256(key.read_bytes()).hexdigest(),
+            ),
+            audit,
+        )
+    if fault == "missing":
+        (decoder / "directory.key").unlink()
+    elif fault == "marker":
+        (tree / "scope.enc").write_bytes(bytes(39))
+    elif fault == "scope":
+        (decoder / "restore-source.scope").write_bytes(bytes(32))
+    elif fault == "manifest":
+        (decoder / "restore-source.scope").write_bytes(bytes.fromhex(scope))
+        (decoder / "restore-source.native-manifest").unlink(missing_ok=True)
+
+    policy = dict(
+        directory_envelope_roots=[str(table if narrow else group)], repository_roots=[]
+    )
+    owners = check_mounts([("local", policy, paths.paths)], {"local"})
+    generations = MountedGenerations()
+    inventory = SnapshotPaths()
+    inventory.include(paths)
+
+    def verify():
+        return verify_mounted_files(
+            owners,
+            {"local"},
+            inventory.envelopes,
+            inventory=inventory,
+            generations=generations,
+        )
+
+    if fault != "valid":
+        with pytest.raises(ValueError):
+            verify()
+        return
+    assert verify()["verified_envelopes"] == 2
+    generations.check()
+    (part / "progress").write_bytes(bytes(128))
+    with pytest.raises(ValueError, match="changed during verification"):
+        generations.check()
+
+
+def test_primary_spool_uses_the_same_scope_across_both_renames(voter):
+    from recovery.retained_inventory import (
+        table_sibling_snapshot,
+        restore_primary_envelopes,
+    )
+
+    _, group, _ = voter
+    table = group / "table-db"
+    scope = "ac" * 32
+    files, tree, _ = _physical_decoder(group, scope, "materializing")
+    source = group / f"table-db.restore-source-{scope}"
+    stage = group / f"{source.name}.restore-stage-0-{scope}"
+
+    def check(root):
+        digest, pins = table_sibling_snapshot(table)
+        assert list(restore_primary_envelopes(pins)) == [
+            (group, scope, root / "directory.key")
+        ]
+        return digest
+
+    pending = check(files)
+    displaced = tree.rename(files / "unrecognized")
+    with pytest.raises(ValueError, match="missing materializing primary spool"):
+        check(files)
+    displaced.rename(tree)
+    (files / "restore-source.native-manifest").write_bytes(b"manifest")
+    (files / "restore-source.scope").write_bytes(bytes.fromhex(scope))
+    wrong = files.rename(group / f"{source.name}.restore-stage-0-{'ab' * 32}")
+    with pytest.raises(ValueError, match="primary spool location"):
+        check(wrong)
+    wrong.rename(stage)
+    staged = check(stage)
+    stage.rename(source)
+    published = check(source)
+    assert len({pending, staged, published}) == 3

@@ -1303,6 +1303,15 @@ def repository_descriptors(copy, *, required=False):
     return descriptors
 
 
+def restore_decoder_owner(scope, primary_owner):
+    """Match restore_spool.ownerForScope for transfer and physical decoder keys."""
+    return hashlib.sha256(
+        b"antfly/restore-portable-decoder/v1\x00"
+        + bytes.fromhex(scope)
+        + primary_owner.encode()
+    ).hexdigest()
+
+
 def restore_spool_descriptors(copy, *, owner=None):
     """Reconstruct every restore progress owner from its enrolled primary."""
     if "restore_spools" not in copy:
@@ -1326,11 +1335,7 @@ def restore_spool_descriptors(copy, *, owner=None):
             or not re.fullmatch("[0-9a-f]{64}", proof["sha256"])
         ):
             raise ValueError("invalid restore spool identity")
-        member = hashlib.sha256(
-            b"antfly/restore-portable-decoder/v1\x00"
-            + bytes.fromhex(scope)
-            + primary.member.encode()
-        ).hexdigest()
+        member = restore_decoder_owner(scope, primary.member)
         descriptors[scope] = EnvelopeDependency.read(
             proof,
             "restore_spool_key",

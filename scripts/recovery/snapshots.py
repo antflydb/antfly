@@ -47,6 +47,7 @@ from recovery.key_dependency import (
     apply_group_key_path,
     checkpoint_run_ids,
     quepaxa_package_digest,
+    restore_decoder_owner,
 )
 from recovery.quepaxa_journals import (
     HISTORY_PACKAGE,
@@ -57,8 +58,11 @@ from recovery.quepaxa_journals import (
 )
 from recovery.replica_directories import live_table_root
 from recovery.retained_inventory import (
+    RESTORE_DECODER_STAGE,
     RESTORE_SOURCE,
     match_history_pin,
+    primary_spool_member,
+    restore_primary_envelopes,
     restore_source_envelopes,
     restore_spool_inventory,
     rewrite_frame_owners,
@@ -459,6 +463,7 @@ class SnapshotPaths:
         self.history_packages = {}
         self.generation_selectors = {}
         self.restore_spools = {}
+        self.restore_owners = {}
         self.checkpoints = {}
         self.trees = {}
 
@@ -478,6 +483,7 @@ class SnapshotPaths:
             (self.history_packages, inventory.history_packages),
             (self.generation_selectors, inventory.generation_selectors),
             (self.restore_spools, inventory.restore_spools),
+            (self.restore_owners, inventory.restore_owners),
             (self.envelopes, inventory.envelopes),
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
@@ -585,13 +591,20 @@ class SnapshotPaths:
             # independent of the WAL. Do not clear retirement on WAL evidence.
             raise ValueError("unlisted mounted QuePaxa history or transfer image")
 
-    def register_restore_sources(self, path, audit):
+    def register_restore_sources(self, path, item, audit):
         # Include the empty set. A second scope for this live primary
         # cannot supply a missing spool dependency to an earlier audit.
         table = path.parent
-        if RESTORE_SOURCE.fullmatch(table.name):
-            # Pin the active/released marker beside each decoder key.
-            self.paths.add(table)
+        source = table.parent if table.name == "files" else table
+        if RESTORE_SOURCE.fullmatch(source.name) or RESTORE_DECODER_STAGE.fullmatch(
+            source.name
+        ):
+            # Include the outer work tree when auditing files/directory.key.
+            self.paths.add(source)
+        if live_table_root(table) or source.name.startswith("table-db.restore-source-"):
+            owner = item.get("owner")
+            if self.restore_owners.setdefault(path, owner) != owner:
+                raise ValueError("conflicting mounted decoder owner")
         if path.name != "directory.key" or not live_table_root(table):
             if "restore_spools" in audit:
                 raise ValueError("invalid mounted restore spool owner")
@@ -686,7 +699,7 @@ class SnapshotPaths:
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
-            self.register_restore_sources(path, audit)
+            self.register_restore_sources(path, item, audit)
             if "quepaxa_generation" in item or "quepaxa_generation" in audit:
                 self.register_generation(path, item, audit)
             elif path.parent.name == "wal" and path.parent.parent.name.startswith(
@@ -946,9 +959,11 @@ def verify_mounted_files(
             path.name.startswith(
                 ("table-db.restore-source-", "source.spool.key", "rewrite-frame.")
             )
-            or parent.name.startswith("table-db.restore-source-")
-            and path.name
-            in ("directory.key", "restore-source.scope", "restore-source.released")
+            or primary_spool_member(path)
+            or (
+                path.name == "files"
+                and parent.name.startswith("table-db.restore-source-")
+            )
         ):
             restore_sources[path] = generation
         identity = generation[:2]
@@ -1038,6 +1053,16 @@ def verify_mounted_files(
         key not in envelopes for key in restore_source_envelopes(None, restore_sources)
     ):
         raise ValueError("unlisted mounted restore decoder")
+    for group, scope, key in restore_primary_envelopes(restore_sources):
+        primary = group / "table-db/directory.key"
+        owner = inventory.restore_owners.get(primary)
+        if (
+            key not in envelopes
+            or primary not in envelopes
+            or not owner
+            or inventory.restore_owners.get(key) != restore_decoder_owner(scope, owner)
+        ):
+            raise ValueError("unlisted or mismatched mounted primary spool owner")
     if any(key not in envelopes for key in rewrite_frame_owners(restore_sources)):
         raise ValueError("unlisted mounted rewrite frame owner")
     if restore_spool_inventory(restore_sources) != {
