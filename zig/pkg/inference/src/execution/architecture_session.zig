@@ -1911,6 +1911,11 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         // Whisper's encoder attention (1500 rows, 6 to 20 heads of 64): the
         // packed kernel gives the same transcripts as the query-tile one.
         .packed_tensor_attention = self.arch_config == .whisper,
+        // Opt-in: BERT's unmasked attention at head width 64 (BGE base)
+        // on the F32 TensorOps row schedule. Reference-validated, not
+        // bit-identical to the default one-query kernel (its online softmax
+        // sums keys in another order), so off unless asked for.
+        .f32_tensor_attention = self.arch_config == .bert and platform.env.getenvBool("ANTFLY_METAL_BERT_TENSOR_ATTENTION"),
         .deferred_attention = deferred_attention,
         .projection_fusions = deferred_attention,
         // Gemma 4's text decoders give the same tokens under the parallel
