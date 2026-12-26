@@ -2199,6 +2199,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> f32_affine_residual_pipeline;
     id<MTLComputePipelineState> f32_product_tile_pipeline;
     id<MTLComputePipelineState> sdpa_f32_hd64_tensor_rows_pipeline;
+    id<MTLComputePipelineState> sdpa_f32_hd32_tensor_rows_pipeline;
     id<MTLComputePipelineState> lightonocr3_mpp_small_tile_pipeline;
     id<MTLComputePipelineState> lightonocr3_mpp_four_row_pipeline;
     id<MTLComputePipelineState> lightonocr3_gate_up_split16_pipeline;
@@ -8609,7 +8610,7 @@ static NSString *antfly_metal_tensor_program_source(void) {
         "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "  for(uint pass=0;pass<4;pass++){\n"
         "   uint row=sg+pass*4;float x[4],e[4],m=-INFINITY;\n"
-        "   for(uint j=0;j<4;j++){x[j]=(q0+row<p.seq_len&&start+lane+j*32<p.seq_len)?scores[row*128+lane+j*32]*0.125f:-INFINITY;if(!isfinite(x[j]))x[j]=-INFINITY;m=max(m,x[j]);}\n"
+        "   for(uint j=0;j<4;j++){x[j]=(q0+row<p.seq_len&&start+lane+j*32<p.seq_len&&(p.has_mask==0u||mask[b*p.seq_len+start+lane+j*32]!=0.0f))?scores[row*128+lane+j*32]*0.125f:-INFINITY;if(!isfinite(x[j]))x[j]=-INFINITY;m=max(m,x[j]);}\n"
         "   m=simd_max(m);float nm=max(rowmax[row],m),c=isfinite(nm)&&isfinite(rowmax[row])?exp(rowmax[row]-nm):0,sum=0;\n"
         "   for(uint j=0;j<4;j++){e[j]=isfinite(x[j])?exp(x[j]-nm):0;probs[row*128+lane+j*32]=e[j];sum+=e[j];}\n"
         "   sum=simd_sum(sum);if(lane==0){rowmax[row]=nm;rowsum[row]=rowsum[row]*c+sum;correction[row]=c;}\n"
@@ -8623,6 +8624,45 @@ static NSString *antfly_metal_tensor_program_source(void) {
         " for(ushort i=0;i<out.get_capacity();i++){auto c=out.get_multidimensional_index(i);uint row=uint(c[1]),d=dcol+uint(c[0]);if(c[0]>=0&&c[0]<16&&c[1]>=0&&c[1]<16&&q0+row<p.seq_len)output[origin+(q0+row)*uint(width)+d]=rowsum[row]>0?out[i]/rowsum[row]:0; }\n"
         "}\n"
            // tile-codegen:end attention.direct.31 family
+           // tile-codegen:begin attention.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+        "kernel void antfly_sdpa_f32_hd32_online_tensor_rows(device float*q[[buffer(0)]],device float*k[[buffer(1)]],device float*v[[buffer(2)]],device const float*bias[[buffer(3)]],device const float*mask[[buffer(4)]],device float*output[[buffer(5)]],constant VisionParams&p[[buffer(6)]],uint tid[[thread_index_in_threadgroup]],uint lane[[thread_index_in_simdgroup]],uint sg[[simdgroup_index_in_threadgroup]],uint2 group[[threadgroup_position_in_grid]]){\n"
+        " // The head width 64 row schedule at width 32: 16 queries per group, 128 keys per step on four SIMD groups of 32 keys,\n"
+        " // eight value columns each, online softmax in F32, an optional key mask (one F32 per token, 0 hides the key).\n"
+        " const uint h=group.y%p.num_heads,b=group.y/p.num_heads,q0=group.x*16,kcol=sg*32,dcol=sg*8,origin=b*p.seq_len*p.num_heads*32+h*32;const int width=int(p.num_heads*32),rows=int(p.seq_len);\n"
+        " threadgroup float scores[16*128],probs[16*128],rowmax[16],rowsum[16],correction[16];\n"
+        " if(tid<16){rowmax[tid]=-INFINITY;rowsum[tid]=0;}threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        " tensor<device float,dextents<int,2>,tensor_inline> Qf(q+origin,dextents<int,2>(32,rows),array<int,2>{1,width});\n"
+        " tensor<device float,dextents<int,2>,tensor_inline> Kf(k+origin,dextents<int,2>(32,rows),array<int,2>{1,width});\n"
+        " tensor<device float,dextents<int,2>,tensor_inline> Vf(v+origin,dextents<int,2>(32,rows),array<int,2>{1,width});\n"
+        " auto Q=Qf.slice(0,int(q0));\n"
+        " tensor<threadgroup float,dextents<int,2>,tensor_inline> P(probs,dextents<int,2>(128,16),array<int,2>{1,128});\n"
+        " tensor<threadgroup float,dextents<int,2>,tensor_inline> S(scores+kcol,dextents<int,2>(32,16),array<int,2>{1,128});\n"
+        " constexpr auto qkd=matmul2d_descriptor(16,32,32,false,true,false);matmul2d<qkd,execution_simdgroups<1>> qkop;\n"
+        " constexpr auto pvd=matmul2d_descriptor(16,8,128,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);matmul2d<pvd,execution_simdgroups<1>> pvop;\n"
+        " auto v0=Vf.slice(int(dcol),0);\n"
+        " auto out=pvop.get_destination_cooperative_tensor<decltype(P),decltype(v0),float>();\n"
+        " for(ushort i=0;i<out.get_capacity();i++)out[i]=0;\n"
+        " const float scale=0.17677669529663687f;\n"
+        " for(uint start=0;start<p.seq_len;start+=128){\n"
+        "  auto K=Kf.slice(0,int(start+kcol));\n"
+        "  auto dot=qkop.get_destination_cooperative_tensor<decltype(Q),decltype(K),float>();qkop.run(Q,K,dot);dot.store(S);\n"
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "  for(uint pass=0;pass<4;pass++){\n"
+        "   uint row=sg+pass*4;float x[4],e[4],m=-INFINITY;\n"
+        "   for(uint j=0;j<4;j++){x[j]=(q0+row<p.seq_len&&start+lane+j*32<p.seq_len&&(p.has_mask==0u||mask[b*p.seq_len+start+lane+j*32]!=0.0f))?scores[row*128+lane+j*32]*scale:-INFINITY;if(!isfinite(x[j]))x[j]=-INFINITY;m=max(m,x[j]);}\n"
+        "   m=simd_max(m);float nm=max(rowmax[row],m),c=isfinite(nm)&&isfinite(rowmax[row])?exp(rowmax[row]-nm):0,sum=0;\n"
+        "   for(uint j=0;j<4;j++){e[j]=isfinite(x[j])?exp(x[j]-nm):0;probs[row*128+lane+j*32]=e[j];sum+=e[j];}\n"
+        "   sum=simd_sum(sum);if(lane==0){rowmax[row]=nm;rowsum[row]=rowsum[row]*c+sum;correction[row]=c;}\n"
+        "  }\n"
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "  for(ushort i=0;i<out.get_capacity();i++){auto c=out.get_multidimensional_index(i);out[i]*=correction[c[1]&15];}\n"
+        "  auto values=Vf.slice(int(dcol),int(start));\n"
+        "  pvop.run(P,values,out);\n"
+        "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        " }\n"
+        " for(ushort i=0;i<out.get_capacity();i++){auto c=out.get_multidimensional_index(i);uint row=uint(c[1]),d=dcol+uint(c[0]);if(c[0]>=0&&c[0]<8&&c[1]>=0&&c[1]<16&&q0+row<p.seq_len)output[origin+(q0+row)*uint(width)+d]=rowsum[row]>0?out[i]/rowsum[row]:0; }\n"
+        "}\n"
+           // tile-codegen:end attention.direct.33 family
            // tile-codegen:begin tensor.layout.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         "kernel void vision_pack_half(device const float*q[[buffer(0)]],device const float*k[[buffer(1)]],device const float*v[[buffer(2)]],device half*out[[buffer(3)]],constant VisionParams&p[[buffer(4)]],uint i[[thread_position_in_grid]]){\n"
         " uint count=p.batch*p.num_heads*p.reserved1*64;if(i>=count)return;uint d=i%64,s=(i/64)%p.reserved1,h=(i/(64*p.reserved1))%p.num_heads,b=i/(64*p.reserved1*p.num_heads);uint offset=((b*p.seq_len+s)*p.num_heads+h)*64+d;\n"
@@ -42155,6 +42195,8 @@ static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime 
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f32_product_tile16x64");
             runtime->sdpa_f32_hd64_tensor_rows_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_sdpa_f32_hd64_online_tensor_rows");
+            runtime->sdpa_f32_hd32_tensor_rows_pipeline =
+                antfly_metal_make_pipeline(device, tensor_library, @"antfly_sdpa_f32_hd32_online_tensor_rows");
             runtime->lightonocr3_mpp_f32_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_lightonocr3_mpp_float_32_64");
             runtime->lightonocr3_mpp_f32_two_groups_pipeline =
@@ -43986,6 +44028,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->f32_affine_residual_pipeline = nil;
     runtime->f32_product_tile_pipeline = nil;
     runtime->sdpa_f32_hd64_tensor_rows_pipeline = nil;
+    runtime->sdpa_f32_hd32_tensor_rows_pipeline = nil;
     runtime->lightonocr3_mpp_small_tile_pipeline = nil;
     runtime->lightonocr3_mpp_four_row_pipeline = nil;
     runtime->lightonocr3_gate_up_split16_pipeline = nil;
@@ -68835,29 +68878,34 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
         }
         // Policies 4 and 5 ask for the F32 TensorOps row schedule: token-major
         // Q/K/V read in place, 16 queries by 128 keys per step, F32 scores,
-        // probabilities and accumulation. Without it 4 is the generic policy
-        // and 5 the F32 query-tile policy.
+        // probabilities and accumulation, at head width 64 or 32, with an
+        // optional key mask (callers that declare it pass one). Without it 4
+        // is the generic policy and 5 the F32 query-tile policy.
         if (qwen3vl_vision_flash >= 4u) {
             const uint32_t fallback_policy = qwen3vl_vision_flash == 5u ? 3u : 0u;
             qwen3vl_vision_flash = fallback_policy;
-            if (bias_mode == 0u && has_mask == 0u && layout == 1u && head_dim == 64u &&
+            if (bias_mode == 0u && layout == 1u && (head_dim == 64u || head_dim == 32u) &&
                 q_offset % 4 == 0 && k_offset % 4 == 0 && v_offset % 4 == 0 && output_offset % 4 == 0 &&
                 q_buffer != output_buffer && k_buffer != output_buffer && v_buffer != output_buffer &&
                 !antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_SDPA_F32_TENSOR_ROWS)) {
                 antfly_metal_initialize_lightonocr3_mpp(runtime);
-                id<MTLComputePipelineState> rows_pipeline = runtime->sdpa_f32_hd64_tensor_rows_pipeline;
+                id<MTLComputePipelineState> rows_pipeline = head_dim == 32u
+                    ? runtime->sdpa_f32_hd32_tensor_rows_pipeline
+                    : runtime->sdpa_f32_hd64_tensor_rows_pipeline;
                 if (rows_pipeline != nil && rows_pipeline.threadExecutionWidth == 32u &&
                     rows_pipeline.maxTotalThreadsPerThreadgroup >= 128u &&
                     rows_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength) {
                     bool rows_frame_owned = true;
                     id<MTLCommandBuffer> rows_cb = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &rows_frame_owned);
                     if (rows_cb == nil) return -14;
-                    antfly_metal_planned_encoder_range rows_accesses[4];
+                    antfly_metal_planned_encoder_range rows_accesses[5];
+                    const size_t rows_access_count = has_mask != 0u ? 5u : 4u;
                     if (antfly_metal_planned_range_make(q_buffer, q_offset, bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &rows_accesses[0], -15) != 0 ||
                         antfly_metal_planned_range_make(k_buffer, k_offset, bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &rows_accesses[1], -15) != 0 ||
                         antfly_metal_planned_range_make(v_buffer, v_offset, bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &rows_accesses[2], -15) != 0 ||
                         antfly_metal_planned_range_make(output_buffer, output_offset, bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &rows_accesses[3], -15) != 0 ||
-                        antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, rows_accesses, 4, -15) != 0) return -15;
+                        (has_mask != 0u && antfly_metal_planned_range_make(mask_buffer, mask_offset, batch * seq_len * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &rows_accesses[4], -15) != 0) ||
+                        antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, rows_accesses, rows_access_count, -15) != 0) return -15;
                     BOOL rows_encoder_owned = YES;
                     id<MTLComputeCommandEncoder> rows_encoder = antfly_metal_scoped_compute_encoder_for(runtime, rows_cb, ANTFLY_METAL_COMPUTE_SOURCE_ATTENTION, &rows_encoder_owned);
                     if (rows_encoder == nil) return -15;

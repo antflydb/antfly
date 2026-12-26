@@ -1896,6 +1896,13 @@ fn publishMetalProviderOutsideExecution(session: Session, arch: *ArchSession, co
     try effective.check();
 }
 
+/// `ANTFLY_METAL_BERT_TENSOR_ATTENTION=1`: a BERT's attention takes the F32
+/// TensorOps row schedule (docs/design/inference/plan-execution.md, "BERT
+/// against the references").
+fn bertTensorAttention(self: *const ArchSession) bool {
+    return self.arch_config == .bert and platform.env.getenvBool("ANTFLY_METAL_BERT_TENSOR_ATTENTION");
+}
+
 fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocator, run_budget: ?*runtime.tier.memory.RunBudget) !ops.ComputeBackend {
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
     const deferred_attention = usesQwen35TunedMetalGeometry(self);
@@ -1911,11 +1918,12 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         // Whisper's encoder attention (1500 rows, 6 to 20 heads of 64): the
         // packed kernel gives the same transcripts as the query-tile one.
         .packed_tensor_attention = self.arch_config == .whisper,
-        // Opt-in: BERT's unmasked attention at head width 64 (BGE base)
-        // on the F32 TensorOps row schedule. Reference-validated, not
+        // Opt-in: BERT's attention (head width 64 or 32, masked or not) on
+        // the F32 TensorOps row schedule. Reference-validated, not
         // bit-identical to the default one-query kernel (its online softmax
         // sums keys in another order), so off unless asked for.
-        .f32_tensor_attention = self.arch_config == .bert and platform.env.getenvBool("ANTFLY_METAL_BERT_TENSOR_ATTENTION"),
+        .f32_tensor_attention = bertTensorAttention(self),
+        .f32_tensor_attention_masks = bertTensorAttention(self),
         .deferred_attention = deferred_attention,
         .projection_fusions = deferred_attention,
         // Gemma 4's text decoders give the same tokens under the parallel

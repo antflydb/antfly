@@ -1990,6 +1990,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     shared_bf16_matrices: bool = false,
     prefer_vendor_batched_f32: bool = false,
     f32_tensor_attention: bool = false,
+    /// The TensorOps row schedule also takes masked attention (a per-token
+    /// key mask), at head width 64 or 32 (`MetalPolicy.f32_tensor_attention_masks`).
+    f32_tensor_attention_masks: bool = false,
     packed_tensor_attention: bool = false,
     dense_conv1d: bool = false,
     prefer_lossless_f16_linears: bool = false,
@@ -20115,7 +20118,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!?CT {
         // Declared by F32 encoders whose unmasked attention takes the
         // TensorOps row schedule (see `MetalPolicy.f32_tensor_attention`).
-        const tensor_rows = self.f32_tensor_attention and mask == null and attn_bias_ct == null and
+        const tensor_rows = self.f32_tensor_attention and (mask == null or self.f32_tensor_attention_masks) and attn_bias_ct == null and
             (vision_policy == .generic or vision_policy == .embedding_gemma2);
         if (batch == 0 or seq_len == 0 or num_heads == 0 or head_dim == 0) return null;
         const q_buf = toBuf(q_ct);

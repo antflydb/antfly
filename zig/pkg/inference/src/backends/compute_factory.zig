@@ -94,6 +94,9 @@ pub const MetalPolicy = struct {
     /// probabilities and accumulation on the TensorOps row schedule, whose
     /// online softmax sums in a different order than the one-row kernel.
     f32_tensor_attention: bool = false,
+    /// With `f32_tensor_attention`, masked attention (a per-token key mask)
+    /// takes the row schedule too; head width 32 has its own entry.
+    f32_tensor_attention_masks: bool = false,
     /// Unmasked token-major attention at head width 64 that the Qwen3-VL
     /// policy would take runs on the packed half TensorOps kernel for any
     /// head count: Q/K/V packed once into head-major half planes, F32
@@ -161,6 +164,7 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     compute.shared_bf16_matrices = policy.shared_bf16_matrices;
     compute.prefer_vendor_batched_f32 = policy.prefer_vendor_batched_f32;
     compute.f32_tensor_attention = policy.f32_tensor_attention;
+    compute.f32_tensor_attention_masks = policy.f32_tensor_attention_masks;
     compute.packed_tensor_attention = policy.packed_tensor_attention;
     compute.dense_conv1d = policy.dense_conv1d;
     compute.qwen35_ocr_deferred_attention = policy.deferred_attention;
