@@ -24214,6 +24214,75 @@ pub fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, k
     return output.intoTensor();
 }
 
+/// Keys and values of one span of an unmasked attention, head-major F32
+/// [kv_heads, rows, dim] each.
+pub const KvSegment = struct { key: CT, value: CT };
+
+/// Unmasked grouped-query attention over dense head-major F32 operands:
+/// `query` is [heads, rows, dim]; the keys and values are the `segments` in
+/// order (a cached prefix and the current rows, say), so they are never
+/// concatenated. Every query row sees every key and scores are scaled by
+/// `score_scale`. Returns token-major F32 [rows, heads, dim], or null when the
+/// grouped flash kernels do not take the geometry (widths 256 and 512,
+/// compute 8.0 and up), so the caller keeps its own path. Each segment is
+/// converted once, in one pass, to token-major F16 rows; the kernel rounds
+/// the query and the tile probabilities to F16 and keeps scores, softmax and
+/// output in F32.
+pub fn headMajorUnmaskedFlashAttention(cb: *const ops.ComputeBackend, query: CT, segments: []const KvSegment, score_scale: f32) !?CT {
+    if (!owns(cb) or segments.len == 0) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const flash = @import("unmasked_gqa_flash.zig");
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    if (q[0] <= 0 or q[1] <= 0 or q[2] <= 0) return error.InvalidShape;
+    var kv_heads: usize = 0;
+    var keys: usize = 0;
+    for (segments) |segment| {
+        const k = (try cb.tensorShapeFixed(3, segment.key)) orelse return error.InvalidShape;
+        const v = (try cb.tensorShapeFixed(3, segment.value)) orelse return error.InvalidShape;
+        if (!std.mem.eql(i64, &k, &v) or k[2] != q[2] or k[0] <= 0 or k[1] <= 0) return error.InvalidShape;
+        if (kv_heads != 0 and kv_heads != @as(usize, @intCast(k[0]))) return error.InvalidShape;
+        kv_heads = @intCast(k[0]);
+        keys += @intCast(k[1]);
+    }
+    const heads: usize = @intCast(q[0]);
+    const rows: usize = @intCast(q[1]);
+    const dim: usize = @intCast(q[2]);
+    if (!flash.supported(self.ctx.info.compute_major, self.ctx.info.driver_version, heads, kv_heads, dim)) return null;
+    const query_tokens = try cb.primTranspose(query, &.{ 1, 0, 2 }, &q);
+    defer cb.free(query_tokens);
+    const query_rows = tensorFromCt(query_tokens);
+    try ensureF32(query_rows);
+    const kv_bytes = try checkedMul(try checkedMul(keys, kv_heads * dim), @sizeOf(u16));
+    var operands: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    defer for (&operands) |*buffer| releaseDeviceBuffer(self, buffer);
+    for (&operands, 0..) |*buffer, which| {
+        buffer.* = try allocOperationScratch(self, kv_bytes);
+        var first: usize = 0;
+        for (segments) |segment| {
+            const tensor = tensorFromCt(if (which == 0) segment.key else segment.value);
+            try ensureF32(tensor);
+            const segment_rows: usize = @intCast(tensor.shape[1]);
+            try self.kernels.grouped_flash.headMajorToTokenF16(&self.ctx, buffer.*, tensor.buffer, segment_rows, kv_heads, dim, first);
+            first += segment_rows;
+        }
+    }
+    var output = try OwnedF32Output.alloc(self, &.{ q[1], q[0], q[2] }, rows * heads * dim);
+    defer output.deinit();
+    if (!try self.kernels.grouped_flash.run(&self.ctx, .{
+        .out = output.buffer,
+        .q = query_rows.buffer,
+        .k = operands[0],
+        .v = operands[1],
+        .rows = rows,
+        .keys = keys,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .dim = dim,
+        .scale = score_scale,
+    })) return null;
+    return output.intoTensor();
+}
+
 pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
     if (!owns(cb)) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -44450,6 +44519,98 @@ test "CUDA request high-water reuse keeps repeated temporaries past the cache bu
             try std.testing.expect(compute.temp_buffers.bytes <= cudaTempCacheBudgetBytes(&compute));
         } else try std.testing.expect(fresh > 3);
         try synchronizeAndDrainDeferredDeviceFreesUnlocked(&compute);
+    }
+}
+
+test "CUDA head-major unmasked flash attention agrees with an F64 oracle at both widths" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    // A refinement canvas of 256 rows over a windowed prefix (1,023 keys)
+    // and over a global prefix; key counts off the tile sizes; a canvas
+    // without a prefix.
+    const Case = struct { kv_heads: usize, dim: usize, rows: usize, keys: usize };
+    for ([_]Case{
+        .{ .kv_heads = 8, .dim = 256, .rows = 256, .keys = 1279 },
+        .{ .kv_heads = 2, .dim = 512, .rows = 256, .keys = 3001 },
+        .{ .kv_heads = 2, .dim = 512, .rows = 256, .keys = 256 },
+        .{ .kv_heads = 2, .dim = 512, .rows = 37, .keys = 77 },
+    }) |case| {
+        const heads: usize = 16;
+        var prng = std.Random.DefaultPrng.init(case.keys * 13 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, heads * case.rows * case.dim);
+        defer a.free(q);
+        const k = try a.alloc(f32, case.kv_heads * case.keys * case.dim);
+        defer a.free(k);
+        const v = try a.alloc(f32, case.kv_heads * case.keys * case.dim);
+        defer a.free(v);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (k, v) |*x, *y| {
+            x.* = random.floatNorm(f32);
+            y.* = random.floatNorm(f32);
+        }
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(heads), @intCast(case.rows), @intCast(case.dim) }));
+        defer cb.free(query);
+        const key = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k, &.{ @intCast(case.kv_heads), @intCast(case.keys), @intCast(case.dim) }));
+        defer cb.free(key);
+        const value = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v, &.{ @intCast(case.kv_heads), @intCast(case.keys), @intCast(case.dim) }));
+        defer cb.free(value);
+        // Two segments (a prefix and the canvas) where there are enough keys.
+        const split: usize = if (case.keys > case.rows) case.keys - case.rows else 0;
+        var parts: [2]KvSegment = undefined;
+        var owned: [4]?CT = @splat(null);
+        defer for (owned) |tensor| if (tensor) |t| cb.free(t);
+        var count: usize = 1;
+        if (split == 0) {
+            parts[0] = .{ .key = key, .value = value };
+        } else {
+            const stride = [3]i64{ 1, 1, 1 };
+            const dims = [3]i64{ @intCast(case.kv_heads), @intCast(case.keys), @intCast(case.dim) };
+            for ([_]CT{ key, value }, 0..) |source, which| {
+                owned[which * 2] = try cb.primSlice(source, &.{ 0, 0, 0 }, &.{ dims[0], @intCast(split), dims[2] }, &stride, &dims);
+                owned[which * 2 + 1] = try cb.primSlice(source, &.{ 0, @intCast(split), 0 }, &dims, &stride, &dims);
+            }
+            parts = .{ .{ .key = owned[0].?, .value = owned[2].? }, .{ .key = owned[1].?, .value = owned[3].? } };
+            count = 2;
+        }
+        const mixed = (try headMajorUnmaskedFlashAttention(cb, query, parts[0..count], 1.0)) orelse return error.SkipZigTest;
+        defer cb.free(mixed);
+        const actual = try cb.toFloat32(mixed, a);
+        defer a.free(actual);
+        var worst: f64 = 0;
+        const scores = try a.alloc(f64, case.keys);
+        defer a.free(scores);
+        for ([_]usize{ 0, 1, 15, 16, 31, 32, 100, case.rows - 2, case.rows - 1 }) |row| {
+            if (row >= case.rows) continue;
+            for (0..heads) |head| {
+                const kv_head = head / (heads / case.kv_heads);
+                var maximum: f64 = -std.math.inf(f64);
+                for (0..case.keys) |token| {
+                    var dot: f64 = 0;
+                    for (0..case.dim) |d| dot += @as(f64, q[(head * case.rows + row) * case.dim + d]) * @as(f64, k[(kv_head * case.keys + token) * case.dim + d]);
+                    scores[token] = dot;
+                    maximum = @max(maximum, dot);
+                }
+                var denominator: f64 = 0;
+                for (scores) |*score| {
+                    score.* = @exp(score.* - maximum);
+                    denominator += score.*;
+                }
+                for (0..case.dim) |d| {
+                    var numerator: f64 = 0;
+                    for (0..case.keys) |token| numerator += scores[token] * @as(f64, v[(kv_head * case.keys + token) * case.dim + d]);
+                    worst = @max(worst, @abs(@as(f64, actual[(row * heads + head) * case.dim + d]) - numerator / denominator));
+                }
+            }
+        }
+        // F16 keys, values, queries and tile probabilities.
+        try std.testing.expect(worst < 4e-3);
     }
 }
 

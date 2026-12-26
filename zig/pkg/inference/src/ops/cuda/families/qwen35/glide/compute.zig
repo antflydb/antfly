@@ -390,17 +390,18 @@ fn squareSegmentFlashAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: 
         buffer.* = try allocOperationScratch(self, try checkedMul(kv_count, @sizeOf(u16)));
         try self.kernels.launchF32ToF16(&self.ctx, buffer.*, try tensorFromCt(source).buffer.borrowRange(key_start * kv_width * 4, kv_count * 4), kv_count);
     }
-    return self.glide.flash.run(
-        &self.ctx,
-        try tensorFromCt(output).buffer.borrowRange(row * q_stride, keys * q_stride),
-        try tensorFromCt(q).buffer.borrowRange(row * q_stride, keys * q_stride),
-        halves[0],
-        halves[1],
-        keys,
-        a.num_heads,
-        request.num_kv_heads,
-        request.score_scale,
-    );
+    return self.glide.flash.run(&self.ctx, .{
+        .out = try tensorFromCt(output).buffer.borrowRange(row * q_stride, keys * q_stride),
+        .q = try tensorFromCt(q).buffer.borrowRange(row * q_stride, keys * q_stride),
+        .k = halves[0],
+        .v = halves[1],
+        .rows = keys,
+        .keys = keys,
+        .heads = a.num_heads,
+        .kv_heads = request.num_kv_heads,
+        .dim = 256,
+        .scale = request.score_scale,
+    });
 }
 
 fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, request: *const ops.SegmentAttentionGrouped) !bool {

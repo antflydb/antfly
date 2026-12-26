@@ -1450,10 +1450,37 @@ pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?Layer
     const current = try canvas.shape(cb);
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     if (q[1] != current[1]) return error.InvalidShape;
+    if (try flashCanvasAttention(cb, query, prefix, canvas)) |mixed| return mixed;
     const cached = prefix orelse return attendJoined(cb, query, canvas.key, canvas.value, null);
     const operands = try cached.joined(cb, canvas);
     defer operands.deinit(cb);
     return attendJoined(cb, query, operands.key, operands.value, null);
+}
+
+/// A refinement's canvas rows see the whole prefix and every canvas key.
+/// On CUDA they attend through the grouped flash kernels (widths 256 and
+/// 512), reading the cached prefix and the canvas as two spans with no
+/// concatenation, instead of materializing `rows x keys` scores per head; the scores
+/// and probabilities stay F32 inside the kernel (the probabilities enter the
+/// value product as F16), and the output is published at the same BF16
+/// boundary as the materialized product.
+/// `ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_CANVAS_ATTENTION=0` keeps the
+/// materialized path.
+fn flashCanvasAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?LayerKv, canvas: LayerKv) !?CT {
+    if (comptime !@import("build_options").enable_cuda) return null;
+    if (cb.kind() != .cuda or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_CANVAS_ATTENTION", true)) return null;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    var segments: [2]cuda.KvSegment = undefined;
+    var count: usize = 0;
+    if (prefix) |cached| {
+        segments[0] = .{ .key = cached.key, .value = cached.value };
+        count = 1;
+    }
+    segments[count] = .{ .key = canvas.key, .value = canvas.value };
+    count += 1;
+    // DiffusionGemma sets the QK scale to one for both attention types.
+    const mixed = (try cuda.headMajorUnmaskedFlashAttention(cb, query, segments[0..count], 1.0)) orelse return null;
+    return try publishBf16(cb, mixed);
 }
 
 /// Return token-major hidden states ready for the decoder's post-attention norm.

@@ -1748,6 +1748,66 @@ const GqaFlashPrefillRequest = struct {
     wide_single_kv: bool = false,
 };
 
+/// Causal prefill chunks the grouped flash kernels take: one sequence of 512
+/// rows or more whose keys end at its last row, F16 key and value rows of
+/// width 256 or 512 (contiguous or in 16-row pages), no mask or bias.
+/// Shorter chunks keep their kernels: short prompts' continuations were
+/// qualified on them.
+pub fn groupedFlashPrefillEligible(r: *const GqaAttentionRequest) bool {
+    const row_bytes = r.num_kv_heads *| r.head_dim *| @sizeOf(u16);
+    return r.batch == 1 and r.q_seq_len >= 512 and (r.head_dim == 256 or r.head_dim == 512) and
+        r.num_kv_heads != 0 and r.num_heads % r.num_kv_heads == 0 and
+        r.format == 2 and r.value_format == 2 and r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0 and
+        r.key_row_bytes == row_bytes and r.base_key_row_bytes == row_bytes and r.value_row_bytes == row_bytes and
+        r.kv_position_offset == 0 and r.kv_seq_len == r.query_position_offset + r.q_seq_len and
+        r.total_sequence_len == r.kv_seq_len and r.physical_token_capacity != 0 and
+        (r.block_table.ptr == 0 or r.page_size_tokens == 16) and
+        (r.block_table.ptr != 0 or r.physical_token_capacity >= r.kv_seq_len);
+}
+
+test "grouped flash prefill takes long causal F16 chunks of width 256 or 512 only" {
+    const row = 2 * 512 * 2;
+    var r = GqaAttentionRequest{
+        .dst = .{},
+        .q = .{},
+        .k = .{},
+        .v = .{},
+        .batch = 1,
+        .q_seq_len = 2048,
+        .kv_seq_len = 32048,
+        .num_heads = 16,
+        .num_kv_heads = 2,
+        .head_dim = 512,
+        .query_position_offset = 30000,
+        .total_sequence_len = 32048,
+        .key_row_bytes = row,
+        .base_key_row_bytes = row,
+        .value_row_bytes = row,
+        .page_size_tokens = 16,
+        .format = 2,
+        .value_format = 2,
+        .physical_token_capacity = 32048,
+    };
+    try std.testing.expect(groupedFlashPrefillEligible(&r));
+    r.q_seq_len = 511;
+    r.query_position_offset = 32048 - 511;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.q_seq_len = 2048;
+    r.query_position_offset = 30000;
+    r.format = 1;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.format = 2;
+    r.mask_len = 32048 * 32048;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.mask_len = 0;
+    r.head_dim = 128;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.head_dim = 512;
+    r.kv_seq_len = 40000;
+    r.total_sequence_len = 40000;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+}
+
 pub const Q16FlashPrefill = enum {
     off,
     hd256,
@@ -3035,6 +3095,11 @@ pub const KernelModule = struct {
     /// kernels. The resident-expert runtime sets it (`routedTileMinRows`).
     routed_tile_min_rows: usize = 256,
     q16_flash_prefill: Q16FlashPrefill = .off,
+    /// Grouped-query flash attention for widths 256 and 512
+    /// (`unmasked_gqa_flash.zig`): causal prefill chunks of 512 rows and up
+    /// on F16 pages (`groupedFlashPrefillEligible`), and unmasked callers.
+    grouped_flash: @import("unmasked_gqa_flash.zig").Module = .{},
+    grouped_flash_prefill_enabled: bool = false,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
     gqa_score_prework_mode: GeneratedGqaScorePreworkMode = .automatic,
@@ -4408,6 +4473,7 @@ pub const KernelModule = struct {
         loaded.f16_gqa_warp_split_enabled = ctx.info.compute_major == 8 and ctx.info.compute_minor == 9 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_F16_WARP_SPLIT", false);
         // `cp.async` needs SM 8.0.
         loaded.f16_staged_group_decode_enabled = ctx.info.compute_major >= 8 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_STAGED_GROUP_DECODE", true);
+        loaded.grouped_flash_prefill_enabled = ctx.info.compute_major >= 8 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GROUPED_FLASH_PREFILL", true);
         return loaded;
     }
 
@@ -4467,6 +4533,7 @@ pub const KernelModule = struct {
 
     pub fn unload(self: *KernelModule, ctx: *context_mod.CudaContext) void {
         self.memorilla_program.deinit(ctx);
+        self.grouped_flash.deinit(ctx);
         self.memorilla_tiled_prefill_unavailable = false;
         if (self.paged_prefill_program.function(.causal) != null or self.paged_prefill_program.pending_modules[0] != null)
             self.paged_prefill_program.deinit(ctx);
@@ -11515,6 +11582,32 @@ pub const KernelModule = struct {
         return true;
     }
 
+    /// A causal prefill chunk on F16 key and value rows through the grouped
+    /// flash kernels. Scores are divided by sqrt(width), as every paged
+    /// attention kernel of this ABI does.
+    fn launchGroupedFlashPrefill(self: *KernelModule, ctx: *context_mod.CudaContext, r: *const GqaAttentionRequest) !bool {
+        const storage = try std.math.mul(usize, r.physical_token_capacity, r.key_row_bytes);
+        if (r.k.len < storage or r.v.len < storage) return false;
+        if (r.block_table.ptr != 0 and r.block_count < (std.math.divCeil(usize, r.kv_seq_len, 16) catch unreachable)) return false;
+        const query_bytes = try std.math.mul(usize, try std.math.mul(usize, r.q_seq_len, r.num_heads * r.head_dim), @sizeOf(f32));
+        return self.grouped_flash.run(ctx, .{
+            .out = try r.dst.borrowRange(0, query_bytes),
+            .q = try r.q.borrowRange(0, query_bytes),
+            .k = try r.k.borrowRange(0, storage),
+            .v = try r.v.borrowRange(0, storage),
+            .table = if (r.block_table.ptr != 0) try r.block_table.borrowRange(0, r.block_count * @sizeOf(u32)) else null,
+            .rows = r.q_seq_len,
+            .keys = r.kv_seq_len,
+            .heads = r.num_heads,
+            .kv_heads = r.num_kv_heads,
+            .dim = r.head_dim,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(r.head_dim))),
+            .causal = true,
+            .query_offset = r.query_position_offset,
+            .window = r.sliding_window,
+        });
+    }
+
     pub fn launchGqaAttentionDecodeTurboquantF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -11523,6 +11616,9 @@ pub const KernelModule = struct {
         if (r.head_dim > 512 or r.key_row_bytes == 0 or r.base_key_row_bytes == 0 or r.value_row_bytes == 0 or r.base_key_row_bytes > r.key_row_bytes) return error.CudaKernelUnavailable;
         const q_count = try r.preflight(.paged);
         if (q_count == 0) return .{ .kind = .none };
+        if (self.grouped_flash_prefill_enabled and groupedFlashPrefillEligible(r)) {
+            if (try self.launchGroupedFlashPrefill(ctx, r)) return .{ .kind = .prefill_flash_f16_sm89 };
+        }
 
         const splitk_online_launch = try self.launchGqaAttentionDecodeSplitkOnlineSm89F32(ctx, r);
         if (splitk_online_launch == .decode_splitk_online_sm89) {
