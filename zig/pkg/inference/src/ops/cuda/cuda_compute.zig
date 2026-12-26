@@ -5151,6 +5151,11 @@ pub const CudaCompute = struct {
     memorilla_research_bf16_mirror: bool = false,
     /// Admit the existing FP32 vendor route for wide short-row projections.
     wide_f32_vendor: bool = false,
+    /// F32 projections take cuBLASLt's TF32 tensor-core compute
+    /// (`CUBLAS_COMPUTE_32F_FAST_TF32`: operands rounded to TF32, F32
+    /// accumulation and storage) at every row count. Set by a model runtime
+    /// whose outputs were validated with it.
+    tf32_projections: bool = false,
     fused_residual_layer_norm: bool = false,
     gliner: gliner_family.State = .{},
     glide: glide_family.State = .{},
@@ -15982,14 +15987,15 @@ fn tryCublasLtF32Linear(
     if (self.ctx.info.compute_major < 8) return false;
     // Laya keeps FP32 weights resident, including short encoder sequences.
     // Its wide projections benefit from cuBLASLt below the general 128-row gate.
-    if (!(f32VendorRowsEligible(self, rows, in_dim, out_dim) or (self.gemma4.e4b_sm89_qualified and rows > 1 and in_dim >= 64 and out_dim >= 64))) return false;
+    if (!(f32VendorRowsEligible(self, rows, in_dim, out_dim) or (self.gemma4.e4b_sm89_qualified and rows > 1 and in_dim >= 64 and out_dim >= 64) or
+        (self.tf32_projections and rows > 1 and in_dim >= 64 and out_dim >= 64))) return false;
     const blas = &(self.cublaslt orelse return false);
     // Reuse the admitted generic workspace policy for qualified F32 plans.
     const workspace = if (cublasLtF32WorkspaceBytes(self) != 0) cublasLtWorkspace(self) else buffer_mod.DeviceBuffer{};
     // Four 567-patch frames use these two feed-forward contractions.
     const vision_ffn = rows == 2268 and ((in_dim == 1152 and out_dim == 4304) or (in_dim == 4304 and out_dim == 1152));
-    const allow_tf32 = vision_ffn and self.gemma4.a4b_runtime != null and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        videoFfnTf32Enabled();
+    const allow_tf32 = self.tf32_projections or (vision_ffn and self.gemma4.a4b_runtime != null and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        videoFfnTf32Enabled());
     var plan = blas.preflightUntunedDense(&self.ctx, .{ .precision = .f32, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .tuning = .{ .allow_tf32 = allow_tf32 } }, .{ .dst = dst, .input = input, .weight = weight, .workspace = workspace }) catch |err| switch (err) {
         error.CublasLtUnsupported => {
             // Preserve warmed physical capture and explicit-policy authority:
@@ -33340,6 +33346,67 @@ pub fn sdpaUnmaskedF32(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usi
     return sdpaUnmaskedAttention(ctx, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false, false);
 }
 
+/// Query-tile schedules for `unmaskedAttentionQueryTiles`.
+/// `ANTFLY_INFERENCE_CUDA_QUERY_TILE_ATTENTION` selects one of them; the
+/// default is `tensor_core_f16` (width 64; other widths take `warp_f32`).
+/// On the Nemotron 3 diarizer (684-row steps, GB10) the F16 tiles were the
+/// fastest and gave the same speaker spans as the F32 schedules.
+pub const QueryTileAttention = enum {
+    /// No query-tile schedule: callers keep their dense attention.
+    off,
+    /// F32 score and value GEMMs over 512 or more rows with the row softmax
+    /// between them (`tryUnmaskedTiledF32Attention`), F32 throughout.
+    vendor_f32,
+    /// The F32 encoder kernel: one CTA per query row and head with
+    /// warp-reduced scores, F32 throughout.
+    warp_f32,
+    /// The F16 tensor-core encoder tile (32 query rows by 64 keys, F16
+    /// operands, F32 scores, softmax and accumulation), width 64.
+    tensor_core_f16,
+
+    pub fn fromEnv() QueryTileAttention {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_CUDA_QUERY_TILE_ATTENTION") orelse return .tensor_core_f16;
+        return std.meta.stringToEnum(QueryTileAttention, value) orelse .tensor_core_f16;
+    }
+};
+
+fn sdpaUnmaskedQueryTiles(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    return unmaskedQueryTileAttention(self, QueryTileAttention.fromEnv(), q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim);
+}
+
+/// Token-major unmasked attention through `schedule`, or null when that
+/// schedule declines the shape (before any launch).
+pub fn unmaskedQueryTileAttention(self: *CudaCompute, schedule: QueryTileAttention, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
+    if (schedule == .off or batch == 0 or seq_len == 0 or num_heads == 0 or seq_len > 8192) return null;
+    if (schedule == .vendor_f32 and seq_len >= 512) {
+        if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false, false)) |output| return output;
+    }
+    const tensor_core = schedule == .tensor_core_f16 and head_dim == 64 and self.ctx.info.compute_major >= 8 and
+        self.kernels.gliner_encoder_attention_tc_f16 != null;
+    if (!tensor_core and ((head_dim != 64 and head_dim != 128) or self.kernels.gliner_encoder_attention_f32 == null)) return null;
+    const q = tensorFromCt(q_ct);
+    const k = tensorFromCt(k_ct);
+    const v = tensorFromCt(v_ct);
+    const count = try checkedMul(try checkedMul(batch, seq_len), try checkedMul(num_heads, head_dim));
+    for ([_]*const CudaTensor{ q, k, v }) |input| {
+        try ensureF32(input);
+        try ensureCount(input, count);
+    }
+    var output = try OwnedF32Output.alloc(self, q.shape, count);
+    defer output.deinit();
+    var profile = beginPrefillProfile(self, .attention, seq_len);
+    defer if (profile) |*scope| scope.end();
+    if (tensor_core) {
+        const mask = try uploadAllOnesAttentionMask(self, try checkedMul(batch, seq_len));
+        try self.kernels.launchGlinerEncoderAttentionTcF16(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, mask, batch, seq_len, num_heads, head_dim, seq_len);
+    } else {
+        try self.kernels.launchGlinerEncoderAttentionF32(&self.ctx, output.buffer, q.buffer, k.buffer, v.buffer, .{}, batch, seq_len, num_heads, head_dim, seq_len);
+    }
+    self.stats.launch_attention += 1;
+    return output.intoTensor();
+}
+
 fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, allow_planned_f16: bool, video_batch_after_first: bool) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const f16_shape = batch > 0 and batch <= 4 and seq_len > 0 and seq_len <= 3136 and num_heads == 12 and head_dim == 64 and self.kernels.gliner_encoder_attention_tc_f16 != null;
@@ -39025,6 +39092,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .residentStage = &residentStageOp,
     .unmaskedAttentionTensorCore = &sdpaUnmaskedVisionTensorCore,
     .unmaskedAttentionF32 = &sdpaUnmaskedF32,
+    .unmaskedAttentionQueryTiles = &sdpaUnmaskedQueryTiles,
     .unmaskedAttentionReduced = &sdpaUnmaskedReduced,
     .unmaskedAttentionVideoBatch = &sdpaUnmaskedVideoBatch,
     .concatRows2D = &concatRows2DOp,
@@ -65315,6 +65383,71 @@ test "Gemma4 CUDA compact projector linear preserves weights and F32 outputs" {
         const unchanged = try cb.toFloat32(weight, a);
         defer a.free(unchanged);
         for (unchanged, weights) |got, expected| try std.testing.expectEqual(@as(f32, expected), got);
+    }
+}
+
+test "CUDA query-tile attention schedules match an F64 oracle at diarizer step lengths" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const heads = 8;
+    const hidden = heads * 64;
+    var rng: u32 = 7151;
+    // Steps of the streaming diarizer (374, 380, 684 rows), both sides of the
+    // dense kernel's 512 scores, and tile tails.
+    for ([_]usize{ 257, 374, 513, 684, 1101 }) |seq| {
+        const count = seq * hidden;
+        const q = try a.alloc(f32, count);
+        defer a.free(q);
+        const k = try a.alloc(f32, count);
+        defer a.free(k);
+        const v = try a.alloc(f32, count);
+        defer a.free(v);
+        for ([_][]f32{ q, k, v }, 0..) |values, operand| for (values) |*value| {
+            rng = rng *% 1664525 +% 1013904223;
+            value.* = (@as(f32, @floatFromInt(rng >> 8)) / 8388608.0 - 1) * (if (operand == 0) @as(f32, 4) else 1);
+        };
+        const shape = [_]i32{ @intCast(seq), hidden };
+        const qt = try cb.fromFloat32Shape(q, &shape);
+        defer cb.free(qt);
+        const kt = try cb.fromFloat32Shape(k, &shape);
+        defer cb.free(kt);
+        const vt = try cb.fromFloat32Shape(v, &shape);
+        defer cb.free(vt);
+        for ([_]QueryTileAttention{ .vendor_f32, .warp_f32, .tensor_core_f16 }) |schedule| {
+            // Below 512 rows the vendor schedule serves through the warp kernel.
+            const output_ct = (try unmaskedQueryTileAttention(&compute, schedule, qt, kt, vt, 1, seq, heads, 64)) orelse return error.TestUnexpectedResult;
+            defer cb.free(output_ct);
+            const actual = try cb.toFloat32(output_ct, a);
+            defer a.free(actual);
+            const tolerance: f64 = if (schedule == .tensor_core_f16) 4e-3 else 2e-5;
+            for ([_]usize{ 0, seq / 2, seq - 1 }) |row| for ([_]usize{ 0, 3, 7 }) |head| {
+                const scores = try a.alloc(f64, seq);
+                defer a.free(scores);
+                var maximum: f64 = -std.math.inf(f64);
+                for (scores, 0..) |*score, key| {
+                    var dot: f64 = 0;
+                    for (0..64) |column| dot += @as(f64, q[(row * heads + head) * 64 + column]) * k[(key * heads + head) * 64 + column];
+                    score.* = dot / 8;
+                    maximum = @max(maximum, score.*);
+                }
+                var denominator: f64 = 0;
+                for (scores) |*score| {
+                    score.* = @exp(score.* - maximum);
+                    denominator += score.*;
+                }
+                for (0..64) |column| {
+                    var want: f64 = 0;
+                    for (scores, 0..) |weight, key| want += weight * v[(key * heads + head) * 64 + column];
+                    want /= denominator;
+                    try std.testing.expectApproxEqAbs(want, @as(f64, actual[(row * heads + head) * 64 + column]), tolerance);
+                }
+            };
+        }
+        try std.testing.expect((try unmaskedQueryTileAttention(&compute, .off, qt, kt, vt, 1, seq, heads, 64)) == null);
     }
 }
 

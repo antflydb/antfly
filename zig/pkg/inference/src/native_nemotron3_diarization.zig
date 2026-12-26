@@ -273,6 +273,10 @@ pub const Model = struct {
         try compute.initInPlace(allocator);
         errdefer compute.deinit();
         compute.wide_f32_vendor = true;
+        // `ANTFLY_DIARIZATION_CUDA_TF32=0` keeps the encoder's projections on
+        // F32 compute (SIMT GEMMs, and one thread per output below 128 rows).
+        compute.tf32_projections = compute.ctx.info.compute_major >= 8 and
+            platform.env.getenvBoolDefault("ANTFLY_DIARIZATION_CUDA_TF32", true);
         try compute.enableGraphBlas(false);
         var weight_bytes: usize = 0;
         for (names) |name| {

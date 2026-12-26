@@ -4047,6 +4047,10 @@ pub const ComputeBackend = struct {
         unmaskedAttentionF32: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
         unmaskedAttentionRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
         unmaskedAttentionTensorCore: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Unmasked attention that shares each key tile across a tile of
+        /// query rows, for any row count. Null when the backend has none or
+        /// declines the shape; the caller then keeps its dense attention.
+        unmaskedAttentionQueryTiles: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
         /// Explicit permission for a qualified reduced-storage schedule;
         /// providers may retain full precision when the plan is ineligible.
         unmaskedAttentionReduced: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
@@ -6491,6 +6495,15 @@ pub const ComputeBackend = struct {
             return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
+    }
+
+    /// Unmasked token-major attention through a query-tile schedule (each
+    /// key tile is read once for a tile of query rows), or null when the
+    /// backend has none for this shape. Outputs are F32; the backend states
+    /// its operand precision with the schedule.
+    pub fn scaledDotProductAttentionUnmaskedQueryTiles(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
+        const f = self.vtable.unmaskedAttentionQueryTiles orelse return null;
+        return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
     }
 
     /// Softmax of two scaled F32 dot products. Relative column j of query i
