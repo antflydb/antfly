@@ -8612,6 +8612,262 @@ reverting the default.
   attention microbenchmark suggests about 3 ms a token less than before.
 - Metal token ids against llama.cpp were not re-run on a usable host.
 
+## Inkling 2 Mini images against its references, 2026-12-25
+
+The sections above qualify Inkling 2 Mini on text only. This one covers
+the other inputs the checkpoint takes. "Measured" means timed or compared
+on the named host in this round; "inferred" means derived from those
+measurements or read from code.
+
+### What Inkling 2 accepts
+
+| Input | Checkpoint | vLLM 0.35 | llama.cpp v1.2.0 | Ours (CUDA and Metal server) |
+| --- | --- | --- | --- | --- |
+| Text | yes | yes | yes | yes (sections above) |
+| One image | yes | yes | yes, with `mmproj-Inkling-2-Mini-{BF16,Q8_0}.gguf` | yes |
+| Several images in one message | yes, one `<|content_image|>` block each | yes, no count limit | yes | yes |
+| Video | no | no | no | refused |
+| Audio | no | no | no | refused |
+
+From the checkpoint (read): `config.json` has a `vision_config` (a
+23-layer, 1,024-wide ViT with 20-pixel patches, a 2×2 merge and a
+projector to the 2,304-wide text stream) and no audio config.
+`temporal_patch_size` is 2, but vLLM's encoder documents that images are
+stills whose two frames are equal, and neither the chat template nor any
+reference has a video part: the template raises "Inkling 2 does not accept
+audio input" for audio parts and "Unsupported content part type" for
+video. `processor_config.json` names `Inkling2ImageProcessor`, which keeps
+native resolution: an image is padded to a 40-pixel grid (padding pixels
+enter normalization as -1) and every 40×40 cell becomes one decoder token.
+
+From the references (read): vLLM's processor declares
+`get_supported_mm_limits() == {"image": None}`. llama.cpp's `inkling2v`
+projector resizes an image whose aligned area exceeds its token budget:
+1,024 tokens by default, at most 4,096 with `--image-max-tokens 4096`
+(used here, so every image up to 2048×1536 is equal-token). Ours refuses
+images wider or taller than 4,096 pixels (10,609 image tokens); vLLM has
+no limit other than the context.
+
+From our code (read): the server takes images as OpenAI `image_url` parts
+on CUDA (`inkling2_session.zig`) and Metal (`inkling2_session_metal.zig`,
+from the safetensors checkpoint or the GGUF pair) and refuses audio and
+video (`UnsupportedInkling2Request`; the Metal compatibility check calls
+them `unsupported_backend`). The ops forward that text now runs on
+(`inkling2_ops.zig`, `inkling2-ops`) has no image input: images still go
+through the older resident sessions on both backends.
+
+### Method
+
+`inkling2/images.sh` (new): `images.sh fixtures` writes deterministic PIL
+scenes (a house, a tree, the sun and a numbered sign) at 640×480 (225
+prompt tokens), 1000×750 (508; not a multiple of 40, so padding is
+exercised), 1280×960 (801), 2048×1536 (2,061) and 4096×4096 (10,642, our
+maximum), plus the repository's 1200×360 RGBA invoice (296; transparency
+composited on the checkerboard) and a two-image message (640×480 and
+320×240, 275). Each repetition reads its own copy with one changed corner
+pixel, so no engine reuses a cached encoder output or prefix; vLLM also
+runs with `--no-enable-prefix-caching --mm-processor-cache-gb 0`.
+`images.sh <ours|vllm|llama> <tag>` starts one server and runs
+`image_bench.py`: images before the question, 64 greedy tokens at thinking
+effort 0, streamed, one unrecorded warm-up pass over every case, then
+three recorded repetitions (medians below). Ours opens the model turn in
+the text channel at effort 0; vLLM gets the same opening through an empty
+assistant message with `continue_final_message`, and llama.cpp through
+its `/apply-template` rendering plus the opening, continued by
+`/completion` with the image data. `image_agreement.py` compares texts.
+Prompt token counts were equal on every engine for every case (llama.cpp
+resizes 4096×4096 to 4,129 tokens).
+
+vLLM's vision encoder calls `vllm_flash_attn`'s FA2 varlen kernel, which
+fails on the GB10's driver 580 ("PTX was compiled with an unsupported
+toolchain"); the text rows above therefore ran vLLM without images. Here
+it runs through `vllm_sdpa_launch.py`, which replaces that one function
+with PyTorch SDPA over each image's rows (the same exact attention in
+BF16). vLLM's image times are its SDPA path, not its FA2 path.
+
+### Agreement
+
+Greedy texts against vLLM's (same checkpoint, same image copy), per case
+and repetition; where they differ, at vLLM's first differing token:
+
+| Engine | Identical to vLLM | First differences |
+| --- | --- | --- |
+| Ours, CUDA, before | 11 of 24 | vLLM's top two within 0.03–0.5 nats at every one |
+| Ours, CUDA, after | 11 of 24 | same kind |
+| llama.cpp, CUDA (NVFP4 GGUF, BF16 mmproj) | 13 of 24 (4096×4096 not equal-token) | same kind |
+| Ours, Metal, before / after | 9 / 11 of 18; 4096×4096 0 / 1 of 1 | same kind |
+| llama.cpp, Metal | 11 of 18 | same kind |
+
+The invoice transcription ("Antfly local OCR / Invoice 12345 / Total USD
+42.00"), the padded 1000×750 scene and the two-image answer ("42, 9") are
+identical on every engine and repetition, and every sign number that
+appears in any answer is right (some descriptions stop at 64 tokens before
+the sign). The differences are wording in the scene descriptions ("simple
+cartoon landscape" against "cartoon-style scene"), where vLLM itself
+changes its answer between copies that differ by one pixel. Embedding-level
+fixtures were not compared; the HF Transformers logit qualification
+(`inkling2/qualify_logits.py`) still covers one 57×62 image only.
+
+### What was slow, and the fixes
+
+CUDA before (measured, the previous section's release build): time to
+first token 1.5 s at 225 tokens against vLLM's 0.18 s, 15.9 s at 2,061
+against 1.1 s, and 193 s at 10,642 against 6.4 s. A 2,284-token text
+prompt prefilled in 4.9 s on the M4 Max (llama.cpp 5.6 s), so on Metal the
+image encoder was about 5.5 s of the 9.9 s first token at 2048×1536 against
+about 1.8 s for llama.cpp's (inferred by subtraction).
+
+1. **Image prompts never take the wide prefill** (cause found, not
+   fixed, CUDA). `inkling2_session.zig` passes `batch_prompt and
+   prompt.media.len == 0` to `preferredPrefillRows`, so any prompt with an
+   image runs sixteen-row chunks, each re-reading the routed experts (the
+   cause the previous section fixed for text). Letting image prompts take
+   the 2,304-row chunks cut the first token to 2,393 ms at 2,061 tokens and
+   39,514 ms at 10,642 (measured with the tensor-core attention below, no
+   other tenant; vLLM 1,080 and 6,404). It is not in the tree: the same
+   server hit `CUDA_ERROR_ILLEGAL_ADDRESS` on the two-image request and
+   restarted its worker, and the released-weight decoder test, extended
+   to append a 24-row image in one chunk, returned token 71467 where the
+   serial path chose 72. The media exclusion is guarding a defect in
+   appending image rows wider than sixteen (or in the mixed token/image
+   chunks of a multi-image prompt) that was not isolated.
+2. **The vision attention read every key from device memory once per
+   query** (improved, both backends). `antfly_bidirectional_attention_d64_bf16`
+   ran one SIMD group per (query, head) over all rows: 42,437 rows at
+   4096×4096. Metal now stages 32 keys of K and V in threadgroup memory for
+   64 queries of a head (two threads a query); the per-key online softmax
+   keeps its arithmetic and only the order of the 64-term dot changed.
+   CUDA runs the stage on TF32 tensor cores (64 queries a block, 16 a
+   warp, m16n16k8; BF16 queries, keys and values are exact in TF32, the
+   probabilities enter as a TF32 high part plus remainder because one TF32
+   rounding left outputs near zero up to 17 BF16 steps off; F32
+   accumulation; each score row's softmax on a lane pair; output rows in
+   shared memory). A new test per backend checks the stage against an F64 softmax
+   at 1, 33, 65 and 130 rows: at most 0.504 BF16 steps on Metal (the tiled
+   form, wolfspider) and at most 0.513 on CUDA (the tensor-core form, glowworm) on CUDA; a standalone `nvcc` check
+   of the same CUDA source stays within 0.51 steps at 1 to 130 rows
+   (glowworm), i.e. correctly rounded.
+
+   One 16-head layer of the stage on the GB10 (measured, standalone
+   launch, ms):
+
+   | Rows (image) | Original, one SIMD group a (query, head) | Tiled F32 | TF32 tensor cores |
+   | ---: | ---: | ---: | ---: |
+   | 769 (640×480) | 1.63 | 0.87 | **0.57** |
+   | 7,889 (2048×1536) | 172.7 | 71.3 | **45.7** |
+   | 42,437 (4096×4096) | about 5,000 (inferred, quadratic) | 2,031 | **1,279** |
+
+   At 42,437 rows the 23 layers still spend about 29 s in attention: the
+   tensor-core kernel reaches about 6 TFLOP/s. It reloads K and V from
+   device memory for every 64 queries (about 115 GB a layer at 42,437 rows)
+   and moves its accumulators through shared memory each 32-key block. The CUDA PTX was regenerated with
+   NVCC 13.0.88 (`regen_cuda_standalone.py --family
+   patch_transformer_bf16`). A simdgroup-matrix Metal version was written
+   but not run (see Not done) and is not in the tree.
+
+### Results
+
+CUDA, the GB10, one engine at a time under the GPU lock, no other tenant
+on any recorded row. Time to first token / whole request, ms, medians of
+three; answer lengths differ by engine (39–64 tokens for the descriptions).
+"Ours after" is this branch: the tensor-core vision attention, image
+prefill still in sixteen-row chunks:
+
+| Image (prompt tokens) | Ours before | Ours after | vLLM 0.35 (SDPA vision) | llama.cpp v1.2.0 |
+| --- | --- | --- | --- | --- |
+| 640×480 (225) | 1,533 / 3,198 | 1,250 / 2,577 | **183** / 1,722 | 409 / 1,796 |
+| 1000×750, padded (508) | 3,585 / 4,609 | 2,799 / 3,641 | **289** / 1,399 | 614 / 1,513 |
+| 1200×360 RGBA invoice (296) | 2,134 / 2,663 | 1,736 / 2,159 | **221** / 747 | 472 / 898 |
+| two images (275) | 1,768 / 1,885 | 1,548 / 1,639 | **200** / 340 | 564 / 685 |
+| 1280×960 (801) | 4,987 / 5,832 | 4,518 / 5,385 | **400** / 1,532 | 926 / 1,827 |
+| 2048×1536 (2,061) | 15,869 / 16,839 | 12,640 / 13,611 | **1,080** / 2,204 | 2,309 / 3,716 |
+| 4096×4096 (10,642) | 193,487 / 194,583 | 95,365 / 96,469 | 6,404 / 7,823 | 5,399 / 6,543 at 4,129 tokens (resized) |
+
+Metal, the M4 Max on wolfspider (36 GB), before the host was withdrawn
+from Inkling 2 work: ours from the safetensors checkpoint, llama.cpp from
+the NVFP4 GGUF and BF16 mmproj, one at a time under the host lock. Ours ran
+with `--process-memory-budget-mb 30000`: the host's VMs held memory and
+the automatic live-memory reserve (9.66 of 25.9 GB available) refused the
+20.5 GB model. "After" is the tiled attention; the CUDA prefill fix does
+not apply to Metal, whose session already batches image rows. The
+4096×4096 row is one cold request per engine:
+
+| Image (prompt tokens) | Ours before | Ours after | llama.cpp v1.2.0 |
+| --- | --- | --- | --- |
+| 640×480 (225) | 760 / 2,605 | **737** / 2,581 | 837 / 2,684 |
+| 1000×750, padded (508) | 1,887 / 3,051 | 1,728 / 2,889 | **1,542** / 2,880 |
+| 1200×360 RGBA invoice (296) | 1,111 / 1,639 | 1,064 / 1,592 | **976** / 1,563 |
+| two images (275) | 1,154 / 1,268 | 1,133 / 1,246 | **1,045** / 1,205 |
+| 1280×960 (801) | 3,649 / 4,837 | 3,180 / 4,356 | **2,494** / 3,879 |
+| 2048×1536 (2,061) | 12,922 / 14,281 | 9,932 / 11,295 | **6,816** / 8,535 |
+| 4096×4096 (10,642) | 293,324 / 294,846 | 174,262 / 175,655 | 16,465 / 18,583 at 4,129 tokens (resized) |
+
+Memory (measured unless marked): ours on CUDA peaked at 20,008–21,185 MiB on the
+device (20,004–21,178 before, inside 1% of each other); llama.cpp at 19,486 MiB with its
+32,768-token context allocated at start. vLLM's device column (58,765 MiB)
+is the pool its 0.5 share preallocates; its startup log gives 20.76 GiB
+for weights and non-torch memory, 3.57 GiB peak activation in its profile
+(four images at its 16,384-token encoder budget) and 4.78 GiB kept for
+transient activations after warm-up. With the KV an image prompt needs
+(32 KiB a token for the eight global visits plus the 1,024-token windows,
+about 0.2–0.5 GiB, inferred) its need is about 25.7–26 GiB (inferred),
+roughly 25% over ours. On Metal ours' footprint was 18,435 MiB on every
+row (its resident set reached 21.5 GB at 4096×4096); llama.cpp's
+footprint was 3.0–6.7 GB plus about 19.1–19.5 GB of mapped weights in its
+resident set.
+
+### Not done
+
+- **CUDA image prompts still 7–15× behind vLLM** (1.25 against 0.18 s
+  at 225 tokens, 12.6 against 1.1 at 2,061, 95 against 6.4 at 10,642).
+  Most of it is the sixteen-row image prefill (cause 1 above): with wide
+  chunks the same tree reached 2.4 and 39.5 s but crashed. Isolating the
+  defect in wide or mixed image appends is the next step; after it, the
+  vision attention (about 29 s of 23 layers at 42,437 rows, kernel table
+  above) is the remaining gap at the largest images: it needs a flash
+  kernel that keeps K/V tiles across more queries and its accumulators in
+  registers.
+- **The released-weight batched image check fails on this tree**: in
+  `test-cuda-inkling2-decoder` (run with `ANTFLY_INKLING2_MODEL_DIR` on
+  glowworm), the sixteen-row batched image prefill picks token 71467
+  where the serial path picks 72. It passed on the Dec 25 decode round's
+  build ("max logit difference 0.78294"). Not bisected between that build,
+  the later base commits and this round's vision attention; served image
+  answers match vLLM's as before (table above). The other 21 tests in the
+  binary passed.
+- **Metal image encoder.** The tiled attention issues one threadgroup load
+  per multiply-add and is load-bound: at 4096×4096 the encoder is still
+  about 146 s of the 174 s first token (inferred: prefill at the text rate
+  is about 28 s), against an arithmetic floor near 10 s at the M4 Max's F32
+  rate. A simdgroup-matrix version (32 queries of a head per 512-thread
+  threadgroup, 8×8 QK and PV products, diagonal rescale, as
+  `sdpa_f32_hd72` does) compiles into the Metal library but was never run:
+  the user withdrew wolfspider from Inkling 2 work, and the laptop could
+  not admit the model (live-memory admission: 24.4 GB available less a
+  7.9 GB reserve against 20.5 GB, with 26.5 GB of swap in use by other
+  sessions; llama.cpp ran 1.8× slower there than on wolfspider). It was
+  left out of the tree.
+- **Metal behind llama.cpp from 508 tokens** (1.7 against 1.5 s at 508,
+  3.2 against 2.5 at 801, 9.9 against 6.8 at 2,061), attributed by
+  subtraction to the encoder (above); no per-kernel trace of an image
+  request.
+- **Metal decode at 136 tokens** (27.9 against llama.cpp's 27.7 ms in the
+  previous section): not re-measured; same laptop admission and load.
+- **Images past 4,096 pixels a side** are refused by ours and served by
+  vLLM (no limit) and llama.cpp (resized to 4,096 tokens). Not measured.
+- **vLLM's FA2 vision path** does not run on this driver; its image times
+  are the SDPA substitute's.
+- **The ops forward has no image input**; porting the vision encoder and
+  image rows to `inkling2_ops.zig` is open.
+- **Equal-token llama.cpp at 4096×4096** is impossible (its limit is
+  4,096 image tokens).
+- **Gates**: the Metal released-checkpoint vision test now runs by default
+  on hosts with the checkpoint in the model store (it passed on wolfspider
+  with the tiled kernel). The CUDA released-weight decoder test
+  (`test-cuda-inkling2-decoder`, which carries the vision and wide image
+  prefill checks) is a separate step that no gate runs; it needs
+  `ANTFLY_INKLING2_MODEL_DIR`.
+
 ## Decider and DiffusionGemma at depth on the GB10, 2026-12-25
 
 Follow-up to the references above, on the same GB10 (glowworm) with
@@ -12879,6 +13135,11 @@ with no matching test. `zig build check` passed on the laptop.
   the long request 0.9% ahead (see The F32-tile K/V pair is A4B's
   default). The 187-token request is 1.4% behind on its first token and
   3.2% on the whole request.
+- **Inkling 2 images** (see Inkling 2 Mini images against its
+  references): CUDA image prompts 7–15× behind vLLM because image rows
+  skip the wide prefill (enabling it crashed); the vision attention at
+  the largest images; Metal behind llama.cpp from 508 image tokens; image
+  prefill is still on the resident sessions, not the ops/plan forward.
 
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
