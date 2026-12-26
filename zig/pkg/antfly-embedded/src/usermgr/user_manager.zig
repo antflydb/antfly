@@ -123,6 +123,12 @@ pub const Permission = struct {
         };
     }
 
+    // Request-scoped exclusions cannot be represented by a positive
+    // Casbin grant tuple or a durable API key.
+    pub fn requireGrant(self: Permission) !void {
+        if (self.deny_mutation) return error.InvalidPermissionType;
+    }
+
     pub fn deinit(self: *Permission, alloc: Allocator) void {
         alloc.free(self.resource);
         self.* = undefined;
@@ -790,16 +796,23 @@ pub const UserManager = struct {
             alloc.free(loaded);
         }
 
-        for (loaded) |*user| {
-            // Upgrade old auth stores before admitting requests. Persisting the
-            // ID makes restart and portable seed restoration preserve identity.
-            if (std.mem.allEqual(u8, &user.instance_id, 0)) {
-                user.instance_id = try newUserInstance(io);
-                try store.saveUser(alloc, user);
+        // Stage released identities in memory. Validate the entire ownership
+        // graph before changing any durable user or key, as seed import does.
+        {
+            var instances: std.AutoHashMapUnmanaged([16]u8, void) = .{};
+            defer instances.deinit(alloc);
+            for (loaded) |user| {
+                const instance = if (std.mem.allEqual(u8, &user.instance_id, 0))
+                    try newUserInstance(io)
+                else
+                    user.instance_id;
+                if (manager.user_instances.contains(user.username) or
+                    (try instances.getOrPut(alloc, instance)).found_existing)
+                    return error.InvalidUserIdentity;
+                try manager.putUserInstance(user.username, instance);
+                try putClonedUserField(alloc, &manager.users, user.username, user.password_hash);
+                try putClonedUserField(alloc, &manager.user_metadata, user.username, if (user.metadata_json.len > 0) user.metadata_json else "{}");
             }
-            try manager.putUserInstance(user.username, user.instance_id);
-            try putClonedUserField(alloc, &manager.users, user.username, user.password_hash);
-            try putClonedUserField(alloc, &manager.user_metadata, user.username, if (user.metadata_json.len > 0) user.metadata_json else "{}");
         }
 
         const loaded_api_keys = try store.loadApiKeys(alloc);
@@ -810,6 +823,7 @@ pub const UserManager = struct {
         // Validate the complete set before upgrading a released store. An
         // orphan must never become usable when its username is registered.
         for (loaded_api_keys) |record| {
+            for (record.key.permissions) |permission| try permission.requireGrant();
             const instance = manager.user_instances.get(record.key.username) orelse return error.InvalidApiKeyOwner;
             if (record.owner_instance) |bound| {
                 if (!std.meta.eql(bound, instance)) return error.InvalidApiKeyOwner;
@@ -820,6 +834,13 @@ pub const UserManager = struct {
             errdefer copy.deinit(alloc);
             if (manager.api_keys.contains(key)) return error.InvalidApiKeyRecord;
             try manager.api_keys.putNoClobber(alloc, key, copy);
+        }
+        // Publish owners first. On interruption the next open reuses every
+        // persisted identity and binds only keys that still lack an owner.
+        for (loaded) |*user| {
+            if (!std.mem.allEqual(u8, &user.instance_id, 0)) continue;
+            user.instance_id = manager.user_instances.get(user.username).?;
+            try store.saveUser(alloc, user);
         }
         var keys = manager.api_keys.valueIterator();
         while (keys.next()) |record| {
@@ -910,6 +931,7 @@ pub const UserManager = struct {
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
         if (present or self.pending_user_deletes.contains(username)) return error.UserExists;
+        for (initial_policies) |permission| try permission.requireGrant();
 
         var stored = blk: {
             const password_hash = try hashPassword(self.alloc, io, password);
@@ -1311,6 +1333,7 @@ pub const UserManager = struct {
     }
 
     fn addPermissionToSubjectUnlocked(self: *UserManager, subject: []const u8, permission: Permission) !void {
+        try permission.requireGrant();
         _ = try self.enforcer.addPolicy(&.{
             subject,
             permission.resource_type.slice(),
@@ -2103,6 +2126,7 @@ pub const UserManager = struct {
         if (!self.users.contains(username)) return error.UserNotFound;
 
         for (permissions) |perm| {
+            try perm.requireGrant();
             const allowed = try self.enforce(username, perm.resource_type, perm.resource, perm.type);
             if (!allowed) return error.PrivilegeEscalation;
         }

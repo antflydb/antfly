@@ -128,12 +128,14 @@ pub const StorageUserStore = struct {
                 @memcpy(&instance_id, bytes);
                 if (std.mem.allEqual(u8, &instance_id, 0)) return error.InvalidUserIdentity;
             }
-            try out.append(alloc, .{
+            const borrowed: user_manager.User = .{
                 .instance_id = instance_id,
-                .username = try alloc.dupe(u8, username),
-                .password_hash = try alloc.dupe(u8, entry.value),
-                .metadata_json = try alloc.dupe(u8, metadata_json),
-            });
+                .username = @constCast(username),
+                .password_hash = @constCast(entry.value),
+                .metadata_json = @constCast(metadata_json),
+            };
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(try borrowed.clone(alloc));
         }
         return try out.toOwnedSlice(alloc);
     }
@@ -520,6 +522,7 @@ fn encodePersistedApiKey(alloc: Allocator, record: user_manager.ApiKeyRecord) ![
     const permissions = try alloc.alloc(PersistedPermission, record.key.permissions.len);
     defer alloc.free(permissions);
     for (record.key.permissions, 0..) |perm, i| {
+        try perm.requireGrant();
         permissions[i] = .{
             .resource = perm.resource,
             .resource_type = perm.resource_type.slice(),
@@ -1131,6 +1134,57 @@ test "usermgr.split disk stores resume interrupted account deletion before usern
     }
 }
 
+test "usermgr.cold open rejects duplicate principals before writing released identity upgrades" {
+    const a = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var users = StorageUserStore.init(a, runtime);
+    var policies = StorageCasbinAdapter.init(a, runtime);
+    const ns = users_namespace;
+    const shared: [16]u8 = @splat(7);
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try txn.put(ns, "userpass:a", "legacy");
+        try txn.put(ns, "userpass:b", "first");
+        try txn.put(ns, "userpass:c", "second");
+        try txn.put(ns, "userinstance:b", &shared);
+        try txn.put(ns, "userinstance:c", &shared);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.InvalidUserIdentity, user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface())));
+    const replacement: [16]u8 = @splat(8);
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try std.testing.expectError(error.NotFound, txn.get(ns, "userinstance:a"));
+        try txn.put(ns, "userinstance:c", &replacement);
+        try txn.put(ns, "apikey:invalid", "{}");
+        try txn.commit();
+    }
+    try std.testing.expectError(error.MissingField, user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface())));
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try std.testing.expectError(error.NotFound, txn.get(ns, "userinstance:a"));
+        try txn.delete(ns, "apikey:invalid");
+        try txn.commit();
+    }
+    var upgraded: [16]u8 = undefined;
+    for (0..2) |boot| {
+        var manager = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+        defer manager.deinit();
+        const current = try manager.currentUserInstance("a");
+        try std.testing.expect(!std.mem.allEqual(u8, &current, 0));
+        if (boot == 0) upgraded = current;
+        try std.testing.expectEqual(upgraded, current);
+        try std.testing.expectEqual(shared, try manager.currentUserInstance("b"));
+        try std.testing.expectEqual(replacement, try manager.currentUserInstance("c"));
+    }
+}
+
 test "usermgr.bind legacy API keys once and reject orphaned or reassigned records" {
     const a = std.testing.allocator;
     var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
@@ -1350,4 +1404,46 @@ test "usermgr.HA withdrawal reaches the promoted standby through the durable WAL
     try std.testing.expectEqual(@as(u64, 1), primary.lastLsn());
     _ = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .required_lsn = 1, .fencing_confirmed = true });
     try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(key.key.key_id, key.key_secret));
+}
+
+test "usermgr.request exclusions cannot become durable grants and unknown seed grants fail before install" {
+    const a = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var users = StorageUserStore.init(a, runtime);
+    var policies = StorageCasbinAdapter.init(a, runtime);
+    var manager = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var grant = try user_manager.Permission.initOwned(a, .table, "docs", .write);
+    defer grant.deinit(a);
+    var excluded = grant;
+    excluded.deny_mutation = true;
+    try std.testing.expectError(error.InvalidPermissionType, manager.createUser("writer", "test", &.{excluded}));
+    var writer = try manager.createUser("writer", "test", &.{grant});
+    defer writer.deinit(a);
+    try std.testing.expectError(error.InvalidPermissionType, manager.addPermissionToSubject("role", excluded));
+    try std.testing.expectError(error.InvalidPermissionType, manager.addPermissionToUser("writer", excluded));
+    try std.testing.expectError(error.InvalidPermissionType, manager.createApiKey("writer", "invalid", &.{excluded}, &.{}, null));
+    try std.testing.expectEqual(@as(usize, 0), manager.api_keys.count());
+    var issued = try manager.createApiKey("writer", "scoped", &.{grant}, &.{}, null);
+    defer issued.deinit(a);
+    const record = manager.api_keys.get(issued.key.key_id).?;
+    const raw = try encodePersistedApiKey(a, record);
+    defer a.free(raw);
+    const row = try std.fmt.allocPrint(a, "apikey:{s}", .{issued.key.key_id});
+    defer a.free(row);
+    var ids = portable_seed_contract.Identities.init(a);
+    defer ids.deinit();
+    try ids.observe(portable_seed_contract.users_namespace, row, raw);
+    for ([_][]const u8{ "type", "resource_type" }) |field| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const permission = &parsed.value.object.get("permissions").?.array.items[0];
+        permission.object.getPtr(field).?.* = .{ .string = "unknown" };
+        const malformed = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(parsed.value, .{})});
+        defer a.free(malformed);
+        try std.testing.expectError(error.InvalidPortableAuthSeed, ids.observe(portable_seed_contract.users_namespace, row, malformed));
+    }
 }

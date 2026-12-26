@@ -76,6 +76,12 @@ pub const PersistedApiKey = struct {
             return error.InvalidApiKeyRecord;
         try validateEncoded(self.secret_hash, std.crypto.hash.sha2.Sha256.digest_length);
         try validateEncoded(self.secret_salt, 16);
+        // Use the live manager's vocabulary before installing any seed rows.
+        const manager = @import("antfly_local_sources").usermgr_user_manager;
+        for (self.permissions) |permission| {
+            _ = manager.ResourceType.fromSlice(permission.resource_type) catch return error.InvalidApiKeyRecord;
+            _ = manager.PermissionType.fromSlice(permission.type) catch return error.InvalidApiKeyRecord;
+        }
         for (self.row_filter) |entry| {
             const parsed = std.json.parseFromSlice(std.json.Value, alloc, entry.filter, .{}) catch return error.InvalidApiKeyRecord;
             parsed.deinit();
