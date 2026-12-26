@@ -766,6 +766,39 @@ def test_handoff_preflight_rejects_bad_observations(handoff, count, voter, fault
         check(count, pending)
 
 
+@pytest.mark.parametrize("count,voter", [(1, "b"), (2, "c")])
+def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, voter):
+    from types import SimpleNamespace
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    transition = observed["primary", voter]["restart"]["transition"]
+    step = check(count, {"primary": transition})
+    sample = dict(
+        processes=transition["processes"],
+        membership_sha256=transition["membership_sha256"],
+        ready=transition["ready"],
+        keyrings=pin["keyrings"],
+    )
+    gate = dict(
+        voter=voter,
+        cluster="primary",
+        key_index={},
+        restart_files=SimpleNamespace(check=lambda *_: []),
+        observe=lambda: sample,
+    )
+    assert require_restart_ready(step, pin, **gate) == sample
+    for change in (
+        dict(transition_sha256={}),
+        dict(joint_groups={} if count == 1 else {"data": pin["groups"]["data"]}),
+        dict(nonvoting=[voter]),
+        dict(required_keys=["old"]),
+        dict(expected_processes=pin["initial_processes"]),
+    ):
+        with pytest.raises(ValueError):
+            require_restart_ready(step | change, pin, **gate)
+
+
 def test_resume_across_both_membership_changes(handoff):
     recovery, observed, _, check, _ = handoff
 
@@ -1140,6 +1173,13 @@ def test_staging_change_preserves_previous_checkpoint(
         "changed_inventory",
         "changed_peer_key",
         "changed_peer_plan",
+        "partial_ready_decision",
+        "skipped_restart",
+        "stale_process",
+        "wrong_quorum",
+        "decision_changed_while_sampling",
+        "plan_changed_while_sampling",
+        "index_changed_while_sampling",
         "missing_commitment",
         "changed_during_observation",
         "changed_during_hash",
@@ -1221,6 +1261,28 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
     elif fault == "changed_peer_key":
         # Keep every physical file and voter present, but change its key assignment.
         key_index["other"] = [uses.pop()]
+    elif fault == "partial_ready_decision":
+        step["required_ready"] = live["ready"] = ["a", "b"]
+    elif fault == "skipped_restart":
+        step["completed"] = []
+        step["receipt_sha256"] = []
+    elif fault == "stale_process":
+        step["expected_processes"]["b"] = live["processes"]["b"] = "replacement"
+    elif fault == "wrong_quorum":
+        step["group_quorums"]["data"] = 1
+    elif fault.endswith("_while_sampling"):
+
+        def change_inputs():
+            if fault == "decision_changed_while_sampling":
+                step["next_check"] = "membership_transition"
+            elif fault == "plan_changed_while_sampling":
+                pin["keyrings"]["c"].append("changed")
+                live["keyrings"]["c"].append("changed")
+            else:
+                key_index["unavailable"] = [uses.pop()]
+            return live
+
+        gate["observe"] = change_inputs
     elif fault == "changed_peer_plan":
         # Observations agree with a different plan, not the one that issued this step.
         pin["keyrings"]["a"].append("other")
