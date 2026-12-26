@@ -677,7 +677,7 @@ pub const Store = struct {
             defer decoded.deinit(self.alloc);
             if (decoded.manifest.wal_generation != store.wal_generation or
                 decoded.manifest.wal_committed_bytes > store.wal_committed_bytes)
-                return error.InvalidVectorBlockManifest;
+                return error.SourceAuthorityAdvanced;
             decoded.manifest.wal_committed_bytes = store.wal_committed_bytes;
             const canonical = try decoded.manifest.encodeAlloc(self.alloc);
             defer {
@@ -775,7 +775,13 @@ pub const Store = struct {
         const parsed = std.json.parseFromSlice(CheckpointReceipt, self.alloc, bytes[40..], .{}) catch return false;
         defer parsed.deinit();
         const receipt = parsed.value;
-        if (!std.mem.eql(u8, &receipt.source, &try self.sourceAuthorityDigest())) return false;
+        // A concurrent publication can move CURRENT past a pinned reader.
+        // Inventory that reader's own cut instead of using a newer receipt.
+        const authority = self.sourceAuthorityDigest() catch |err| switch (err) {
+            error.SourceAuthorityAdvanced => return false,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, &receipt.source, &authority)) return false;
         self.receipt = receipt;
         self.stats.retained_payloads = receipt.retained_payloads;
         self.stats.retained_payload_bytes = receipt.retained_payload_bytes;
@@ -8596,6 +8602,9 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     defer cold.deinit();
     try Put.check(a, &cold, key, refs[2], third);
     try std.testing.expect(try cold.loadCheckpointReceipt());
+    var pinned = try Store.openWithPolicy(a, storage, root, true, .float32, opts);
+    defer pinned.deinit();
+    try std.testing.expect(try pinned.loadCheckpointReceipt());
     const generation = cold.opened.store.wal_generation;
     vector[0] = 97.0;
     const fourth = try codec.encodeDenseEmbeddingAlloc(a, 24, &vector);
@@ -8603,6 +8612,12 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     _ = try Put.commit(a, &cold, key, fourth);
     try std.testing.expectEqual(generation, cold.opened.store.wal_generation);
     try std.testing.expect(!try cold.loadCheckpointReceipt());
+    try cold.checkpoint();
+    try cold.saveCheckpointReceipt(null, null);
+    try std.testing.expect(cold.opened.store.wal_generation != generation);
+    try std.testing.expect(try cold.loadCheckpointReceipt());
+    try std.testing.expect(!try pinned.loadCheckpointReceipt());
+    try Put.check(a, &pinned, key, refs[2], third);
     var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));
     defer wrong.deinit();
     wrong.index_format = .graph;
