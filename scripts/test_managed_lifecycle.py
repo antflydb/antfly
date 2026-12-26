@@ -4030,8 +4030,8 @@ def test_native_lifecycle_resumes_after_lost_publication(
     root = tmp_path / "live"
     worker = "from test_managed_lifecycle import _crash_worker; _crash_worker()"
 
-    def run(plan, stop=None, *, reclaim=False):
-        path = tmp_path / (plan["operation"] + ".checkpoint")
+    def run(plan, stop=None, **action):
+        path = tmp_path / (plan.get("operation_id", plan["operation"]) + ".checkpoint")
         result = subprocess.run(
             [sys.executable, "-c", worker],
             input=json.dumps(
@@ -4043,7 +4043,7 @@ def test_native_lifecycle_resumes_after_lost_publication(
                     plan,
                     str(path),
                     stop,
-                    reclaim,
+                    action,
                 ]
             ),
             cwd=Path(__file__).resolve().parent,
@@ -4058,7 +4058,7 @@ def test_native_lifecycle_resumes_after_lost_publication(
         assert result.returncode == (76 if stop else 0), result.stderr
         if stop:
             return advance(
-                None, plan, path, operator_secret=secret, dry_run=True, reclaim=reclaim
+                None, plan, path, operator_secret=secret, dry_run=True, **action
             )
         return json.loads(result.stdout)
 
@@ -4077,6 +4077,15 @@ def test_native_lifecycle_resumes_after_lost_publication(
         max_rows=batch,
         expected_file_id=published["file_id"],
     )
+    abandoned = dict(plan, operation_id=secrets.token_hex(16))
+    assert run(abandoned)["rows"] == batch
+    assert run(abandoned, "cancelled", cancel=True)["phase"] == "cancelling"
+    cancelled = run(abandoned, cancel=True)
+    assert cancelled["phase"] == "cancelled" and cancelled["cancelled_version"]
+    assert run(abandoned) == cancelled
+    # Recheck the original migration receipt after the staged successor
+    # was removed, before allowing another rotation on the same table.
+    assert run(migrate) == published
     assert run(plan, "copying")["phase"] == "planned"
     progress = run(plan)
     assert progress["phase"] == "copying" and progress["rows"] == 2 * batch
@@ -4092,9 +4101,8 @@ def test_native_lifecycle_resumes_after_lost_publication(
 
     with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
-        (prior,) = db.protected_table("reports").policy()["retired_generations"][
-            "files"
-        ]
+        history = db.protected_table("reports").policy()["retired_generations"]["files"]
+        (prior,) = (record for record in history if record["version"] is None)
         digest = prior["keys"]["file_envelope_sha256"]
         if isinstance(digest, str):
             digest = digest.encode()
@@ -4149,7 +4157,7 @@ def _crash_worker():
     import antfly_embedded as af
     from recovery import lifecycle
 
-    root, mount, options, secret, plan, path, phase, reclaim = json.load(sys.stdin)
+    root, mount, options, secret, plan, path, phase, action = json.load(sys.stdin)
     secret = bytes.fromhex(secret)
     save = lifecycle.LockedCheckpoint.save
 
@@ -4163,7 +4171,5 @@ def _crash_worker():
     lifecycle.LockedCheckpoint.save = publish
     with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
-        result = lifecycle.advance(
-            db, plan, path, operator_secret=secret, reclaim=reclaim
-        )
+        result = lifecycle.advance(db, plan, path, operator_secret=secret, **action)
     print(json.dumps(result))

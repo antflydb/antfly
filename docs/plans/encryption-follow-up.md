@@ -822,3 +822,9 @@ from the local fixture after reclamation, verified the terminal
 rotation receipt again and checked public and decrypted reads for every
 row after cold reopen. The directory keyring stayed independent. These
 cases do not authorize destruction of keys needed by other copies.
+
+The two native cases also passed in 14.51 seconds after adding a seventh
+exit during cancellation. The worker exits after removing a partially
+copied generation while the coordinator still records `cancelling`.
+A new worker confirms the signed cancellation, checks the migration
+receipt against the original active file, then starts a distinct rotation.
