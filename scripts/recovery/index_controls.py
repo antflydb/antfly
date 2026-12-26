@@ -1002,6 +1002,7 @@ class _ManifestHistory:
 
     def __init__(self):
         self.members = {}
+        self.has_runs = False
 
     def add(self, path, item, counts):
         kind = item["kind"]
@@ -1023,7 +1024,7 @@ class _ManifestHistory:
             raise ValueError("misplaced secondary index manifest")
         self.members[kind, number] = (sequence, counts)
 
-    def verify(self, scope):
+    def verify(self, scope, *, has_wal):
         if ("sealed", 0) in self.members:
             if len(self.members) != 1:
                 raise ValueError("mixed sealed and segmented secondary index")
@@ -1056,6 +1057,10 @@ class _ManifestHistory:
                     raise ValueError("discontinuous secondary index journal")
         if descriptor:
             return
+        if self.has_runs:
+            raise ValueError("missing secondary index run manifest")
+        if has_wal:
+            raise ValueError("missing secondary index manifest descriptor")
         # The only descriptor-free pair allowed by _manifest_members is
         # the retained dense checkpoint and its first compatibility journal.
         if scope and scope[0] == "hbc_compatibility" and len(self.members) == 2:
@@ -1304,6 +1309,9 @@ def secondary_commitment(root, base, copies, results):
                 )
             elif item.get("kind") == ("directory_run" if direct else "lsm_run"):
                 store = path.parent.parent
+                # A sibling generation or a protection marker alone cannot
+                # account for this lane once the volume is detached.
+                histories[store, scope].has_runs = True
                 if direct and (
                     item["format"] != "directory_index_artifact"
                     or path.parent.name != "runs"
@@ -1351,8 +1359,8 @@ def secondary_commitment(root, base, copies, results):
         raise ValueError("missing secondary index protection marker or WAL control")
     for wal in wals.values():
         wal.verify()
-    for (_, scope), history in histories.items():
-        history.verify(scope)
+    for (store, scope), history in histories.items():
+        history.verify(scope, has_wal=(store, scope) in wals)
     return canonical_json_sha256(
         [
             f"antfly/secondary-index-coverage/v{SECONDARY_INDEX_VERSION}",

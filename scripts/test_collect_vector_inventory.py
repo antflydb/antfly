@@ -2296,6 +2296,17 @@ def test_repaired_payload_identity_after_volume_detachment(
             copies.append(
                 dict(
                     common,
+                    ref=f"manifest{i}",
+                    path=str(store / "manifest.bin"),
+                    format="directory_manifest_artifact",
+                    kind="sealed",
+                    manifest_id=0,
+                    sequence=0,
+                )
+            )
+            copies.append(
+                dict(
+                    common,
                     ref=f"marker{i}",
                     path=str(store / "wal.protection"),
                     format="directory_manifest_artifact",
@@ -2381,6 +2392,60 @@ def _detached_secondary(tmp_path, *, sealed=False):
     )
     root = primary if sealed else primary / ".repair-shadow-12-2"
     return root / "indexes/terms", parent, member
+
+
+@pytest.mark.parametrize("scope", ["sparse", "graph_forward", "hbc_compatibility"])
+@pytest.mark.parametrize("retained", [True, False])
+def test_detached_run_needs_its_own_manifest(tmp_path, scope, retained):
+    from recovery.index_controls import secondary_commitment
+
+    shadow, parent, member = _detached_secondary(tmp_path)
+    live = tmp_path / "table-db/indexes/terms"
+    copies = [parent]
+    results = {}
+
+    def register(store, filename, kind, fmt="directory_manifest_artifact", **extra):
+        path = store / filename
+        item = dict(
+            member,
+            ref=str(path),
+            path=str(path),
+            lsm_scope=scope,
+            format=fmt,
+            kind=kind,
+            **extra,
+        )
+        copies.append(item)
+        results[item["ref"]] = dict(status="verified")
+        return item
+
+    def check():
+        return secondary_commitment(tmp_path, tmp_path, list(reversed(copies)), results)
+
+    for generation in (live, shadow):
+        store = generation / "forward" if scope == "graph_forward" else generation
+        register(store, "wal.protection", "wal_protection", manifest_id=0, sequence=0)
+        manifest = register(store, "manifest.bin", "sealed", manifest_id=0, sequence=0)
+        register(
+            store, "runs/1.tbl", "lsm_run", "directory_index_artifact", artifact_id=1
+        )
+        if (generation == shadow) == retained:
+            selected = store
+            missing = manifest
+
+    assert check()
+    copies.remove(missing)
+    with pytest.raises(ValueError, match="secondary index run manifest"):
+        check()
+    if scope == "hbc_compatibility":
+        # A native posting generation may retain an old checkpoint pair,
+        # but such a pair cannot account for a compatibility store with runs.
+        register(
+            selected, "manifest-3.checkpoint", "checkpoint", manifest_id=3, sequence=30
+        )
+        register(selected, "manifest-3.journal", "journal", manifest_id=3, sequence=31)
+        with pytest.raises(ValueError, match="secondary index run manifest"):
+            check()
 
 
 @pytest.mark.parametrize("sealed", [False, True])
@@ -2514,6 +2579,19 @@ def test_detached_manifest_replays_local_sequence_evidence(tmp_path, fault):
         copies.remove(link)
         copies.remove(target)
         assert check()
+        # A standalone compatibility pair is valid only once its data
+        # lanes are gone. A WAL control still binds this generation.
+        raw = bytes(16) + (1).to_bytes(8, "little") + bytes(44)
+        control = register("wal/index", "wal_current", 0, 0)
+        control.update(
+            lsm_scope="hbc_compatibility", sha256=hashlib.sha256(raw).hexdigest()
+        )
+        results["wal/index"]["wal_control_hex"] = raw.hex()
+        with pytest.raises(
+            ValueError, match="missing secondary index manifest descriptor"
+        ):
+            check()
+        copies.remove(control)
         checkpoint["sequence"] = 29
     with pytest.raises(ValueError, match="secondary index"):
         check()
