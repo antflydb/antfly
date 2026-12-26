@@ -6791,6 +6791,7 @@ pub const ApiHttpServer = struct {
     const CatalogJoinExecution = struct {
         server: *ApiHttpServer,
         resolver: *CatalogQueryResolver,
+        source: table_reads.TableReadSource,
         identity: ?AuthenticatedIdentity,
 
         fn context(self: *@This()) distributed_join.JoinContext.QueryExecution {
@@ -6807,7 +6808,7 @@ pub const ApiHttpServer = struct {
         }
         fn build(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, value: std.json.Value, deadline: ?u64, cancellation: ?CancellationToken) anyerror!query_api.OwnedQueryRequest {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.server.buildOwnedSearchRequestFromQueryValue(alloc, table, value, deadline, cancellation, self.resolver);
+            return self.server.buildOwnedSearchRequestFromQueryValue(alloc, table, value, deadline, cancellation, self);
         }
     };
 
@@ -20422,7 +20423,16 @@ pub const ApiHttpServer = struct {
 
         try ensureRequestActive(cancellation);
         try ensureRequestDeadline(request_deadline_ns);
-        var foreign_execution = CatalogJoinExecution{ .server = self, .resolver = resolver, .identity = authenticated_identity };
+        // Nested joins share the outer release check. A standalone join
+        // owns the producer roster until both sides finish.
+        var join_reads = BufferedQueryReads.init(resolver.arena);
+        const owns_reads = authenticated_identity != null and resolver.buffered_reads == null;
+        if (owns_reads) resolver.buffered_reads = &join_reads;
+        defer if (owns_reads) {
+            resolver.buffered_reads = null;
+        };
+        const join_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
+        var foreign_execution = CatalogJoinExecution{ .server = self, .source = source, .resolver = resolver, .identity = authenticated_identity };
         if (self.executeForeignPublicTableQueryIfAny(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, cancellation, bound_join, foreign_execution.context()) catch |err| switch (err) {
             error.InvalidQueryRequest => return error.InvalidQueryRequest,
             error.GraphMetricPersonalizationRequiresFresh, error.UnsupportedGraphMetric => return error.InvalidQueryRequest,
@@ -20509,6 +20519,8 @@ pub const ApiHttpServer = struct {
                 return error.InternalFailure;
             },
         }) |json| {
+            errdefer alloc.free(json);
+            if (owns_reads) try join_reads.revalidate(self, authenticated_identity, join_request, resolver.revision);
             return .{ .json = json };
         }
 
@@ -20527,13 +20539,18 @@ pub const ApiHttpServer = struct {
             if (bound_join == null) if (authenticated_identity) |identity| {
                 try applyAuthenticatedIdentityToJoinRequest(alloc, identity, &parsed_join.join);
             };
-            var execution = CatalogJoinExecution{ .server = self, .resolver = resolver, .identity = authenticated_identity };
+            var execution = CatalogJoinExecution{ .server = self, .source = source, .resolver = resolver, .identity = authenticated_identity };
             var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation).withResponseLabel(response_label);
             join_ctx.query_execution = execution.context();
             const json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources);
+            if (owns_reads) join_reads.revalidate(self, authenticated_identity, join_request, resolver.revision) catch |err| {
+                alloc.free(json);
+                return err;
+            };
             return .{ .json = try LiveRootRead.finishJson(alloc, &authenticated_identity, table_name, .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none }, &parsed_join.join, json) };
         }
 
+        if (owns_reads) resolver.buffered_reads = null;
         const result = self.executePlainPublicTableQueryWithDelivery(
             alloc,
             source,
@@ -22169,12 +22186,19 @@ pub const ApiHttpServer = struct {
         query_value: std.json.Value,
         execution_deadline_ns: ?u64,
         cancellation: ?CancellationToken,
-        resolver: ?*CatalogQueryResolver,
+        execution: ?*CatalogJoinExecution,
     ) !query_api.OwnedQueryRequest {
         try ensureRequestActive(cancellation);
         const query_body = try stringifyJsonValueAlloc(alloc, query_value);
         defer alloc.free(query_body);
-        var semantic_resolver = self.semanticStatusResolver(.internal, "");
+        const resolver = if (execution) |join| join.resolver else null;
+        const scope: QueryEmbeddingSecurityScope = if (execution) |join| queryEmbeddingSecurityScope(join.identity) else .{ .domain = .internal, .value = "" };
+        var semantic_resolver = self.semanticStatusResolver(scope.domain, scope.value);
+        semantic_resolver.attribution_principal = scope.attribution_principal;
+        semantic_resolver.attribution_metadata_json = scope.attribution_metadata_json;
+        if (execution) |join| {
+            if (join.identity) |identity| semantic_resolver.source_access = .{ .reads = join.source, .identity = identity };
+        }
         semantic_resolver.catalog_resolver = resolver;
         semantic_resolver.query_embedding_deadline_ns = execution_deadline_ns;
         semantic_resolver.query_cancellation = cancellation;
@@ -22190,6 +22214,13 @@ pub const ApiHttpServer = struct {
         owned.req.cancellation = cancellation;
         try ensureRequestActive(cancellation);
         try self.routeQueryToReadSchemaWithResolver(table_name, &owned.req, resolver);
+        // Partition lookups and distributed right-hand scans can execute
+        // this request directly, without dispatching another public query.
+        if (execution) |join| {
+            if (join.identity) |identity| {
+                _ = try self.requireContextIndexQueryRead(join.resolver, join.source, table_name, &owned.req, identity);
+            }
+        }
         try self.validateQuerySortWithResolver(table_name, owned.req, resolver);
         return owned;
     }
@@ -61285,6 +61316,14 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         .table_name = "entities",
         .authenticated_identity = binding.identity,
     };
+    var join = ApiHttpServer.CatalogJoinExecution{
+        .server = &server,
+        .resolver = &resolver,
+        .source = binding.reads.?,
+        .identity = binding.identity,
+    };
+    const right = try std.json.parseFromSliceLeaky(std.json.Value, a_ctx, "{\"fields\":[\"_artifacts.declared\"]}", .{});
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.CatalogJoinExecution.build(&join, a_ctx, "entities", right, null, null));
     const projected = metadata_openapi.QueryRequest{ .table = "entities", .fields = &.{"_artifacts.declared"} };
     try std.testing.expectError(error.Forbidden, builder.runtimePreflightQueryRequest(a_ctx, projected, 17));
     try std.testing.expectError(error.Forbidden, QueryBuilderRuntimeQueryRequestValidatorContext.validateQueryRequest(&builder, a_ctx, projected));
@@ -61308,12 +61347,25 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     try read.revalidate();
     try std.testing.expect(buffered.producers.contains("private"));
     try buffered.revalidate(&server, binding.identity, .{}, resolver.revision);
+    // A direct right-side lookup carries the historical audience even
+    // after the last live producer has been removed from the catalog.
+    var joined_reads = ApiHttpServer.BufferedQueryReads.init(a_ctx);
+    var joined_catalog = ApiHttpServer.CatalogQueryResolver{ .arena = a_ctx, .buffered_reads = &joined_reads };
+    join.resolver = &joined_catalog;
+    join.identity = binding.identity;
+    const selection = try std.json.parseFromSliceLeaky(std.json.Value, a_ctx, "{\"fields\":[\"_artifacts.summary\"]}", .{});
+    var joined = try ApiHttpServer.CatalogJoinExecution.build(&join, a_ctx, "entities", selection, null, null);
+    defer joined.deinit(a_ctx);
+    try std.testing.expectEqualDeep(audience, joined.req.recorded_context_audience orelse return error.TestUnexpectedResult);
+    try std.testing.expect(joined_reads.producers.contains("private"));
+    try joined_reads.revalidate(&server, join.identity, .{}, joined_catalog.revision);
     // The query has already been admitted. Revoke access to the historical
     // producer before the result is returned to the consumer.
     const prior = permissions[1];
     permissions[1] = permissions[0];
     try std.testing.expectError(error.Forbidden, read.revalidate());
     try std.testing.expectError(error.Forbidden, buffered.revalidate(&server, binding.identity, .{}, resolver.revision));
+    try std.testing.expectError(error.Forbidden, joined_reads.revalidate(&server, join.identity, .{}, joined_catalog.revision));
     permissions[1] = prior;
     try read.revalidate();
 

@@ -4746,6 +4746,17 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         start = source.index("fn executePublicTableQueryDispatchWithIdentity(")
         end = source.index("fn encodeForeignPublicTableQueryResponseAlloc(", start)
         flow = "".join(t.value for t in tokens(source[start:end]))
+        self.assertEqual(flow.count("join_reads.revalidate("), 2)
+        self.assertIn("resolver.buffered_reads=&join_reads;", flow)
+        right_plan = function_flow(source, "buildOwnedSearchRequestFromQueryValue")
+        parse = right_plan.index("query_api.parsePublicQueryRequestWithDeadline(")
+        self.assertLess(right_plan.index("semantic_resolver.source_access="), parse)
+        self.assertLess(
+            right_plan.index("queryEmbeddingSecurityScope(join.identity)"), parse
+        )
+        admission = right_plan.index("self.requireContextIndexQueryRead(")
+        self.assertLess(parse, admission)
+        self.assertLess(admission, right_plan.index("returnowned;"))
         self.assertEqual(flow.count("LiveRootRead.finishJson("), 3)
         self.assertEqual(flow.count("&parsed_join.join,json)"), 2)
         self.assertIn("table_name,context,null,json)", flow)
