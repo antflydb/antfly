@@ -931,6 +931,40 @@ test "retained read client search cohort intersects native primary pins after co
         after_release.timestamp = terminal.resolutionTimestamp();
         after_release.logical = @splat(0);
         if (terminal.logical) |instant| std.mem.writeInt(u128, &after_release.logical, @backingInt(instant), .big);
+        if (terminal.logical != null) {
+            // Recovery delivered at .write. A foreground retry must not append
+            // a second resolution, but its own index barrier still applies.
+            const ReplayOwner = struct {
+                expected_group: u64,
+                expected_table: []const u8,
+                blocked: bool = true,
+                calls: usize = 0,
+                pub fn waitForCurrentSyncGroupLocalWithContext(self: *@This(), group: u64, table: []const u8, level: db_mod.types.SyncLevel, context: imports.api_operation.RequestContext) !void {
+                    try std.testing.expectEqual(self.expected_group, group);
+                    try std.testing.expectEqualStrings(self.expected_table, table);
+                    try std.testing.expect(level == .full_index);
+                    try context.cancellation.check();
+                    self.calls += 1;
+                    if (self.blocked) return error.StorageReadTemporarilyUnavailable;
+                }
+            };
+            var replay_owner = ReplayOwner{ .expected_group = ids[1], .expected_table = idle_target.table };
+            const wait: @import("../data/visibility_wait.zig").VisibilityWait = .{
+                .clock = imports.api_routing_budget.RoutingBudget.initIo(null, std.testing.io),
+                .cancellation = .none,
+            };
+            var retry = resolve_request;
+            retry.sync_level = .write;
+            try std.testing.expect(try ordered.terminalReplay(a, idle_target.table, ids[1], retry, after_release));
+            try wait.waitOwner(&replay_owner, ids[1], idle_target.table, retry.sync_level);
+            try std.testing.expectEqual(@as(usize, 0), replay_owner.calls);
+            retry.sync_level = .full_index;
+            try std.testing.expect(try ordered.terminalReplay(a, idle_target.table, ids[1], retry, after_release));
+            try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitOwner(&replay_owner, ids[1], idle_target.table, retry.sync_level));
+            replay_owner.blocked = false;
+            try wait.waitOwner(&replay_owner, ids[1], idle_target.table, retry.sync_level);
+            try std.testing.expectEqual(@as(usize, 2), replay_owner.calls);
+        }
         var coordinator_sample = after_release;
         coordinator_sample.ordinal = 0;
         const prior = Peer{ .expected = terminal.id, .sample = coordinator_sample };

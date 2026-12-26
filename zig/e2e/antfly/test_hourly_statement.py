@@ -1223,6 +1223,7 @@ def slow_operation_summary(stream, *, pair_commit=False):
                             "wall_ns",
                             "cpu_ns",
                             "local_apply_ns",
+                            "statement_admission_ns",
                             "proposal_wait_ns",
                             "proposal_hold_ns",
                             "route_lookup_ns",

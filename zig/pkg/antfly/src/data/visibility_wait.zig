@@ -22,6 +22,11 @@ pub const VisibilityWait = struct {
     clock: catalog.RoutingBudget,
     cancellation: types.CancellationToken,
 
+    pub fn waitOwner(self: *const VisibilityWait, owner: anytype, group: u64, table: []const u8, level: types.SyncLevel) !void {
+        if (level == .propose or level == .write) return;
+        owner.waitForCurrentSyncGroupLocalWithContext(group, table, level, self.requestContext()) catch |err| return self.classify(err);
+    }
+
     pub fn token(self: *const VisibilityWait) types.CancellationToken {
         return .{ .ptr = self, .is_cancelled_fn = isCancelled };
     }

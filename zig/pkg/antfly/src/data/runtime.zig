@@ -12734,6 +12734,10 @@ pub const DataServer = struct {
     // A null result denotes a verified terminal replay. No mutation has
     // been submitted while sampling the owner and its decision peers.
     fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !?StatementWrite {
+        // Charge each attempt, including a stale prefix or a terminal
+        // observation. End before proposal locking or projection waits.
+        const admission_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+        defer admission_timer.end(.statement_admission_ns);
         const transaction_id = try @import("statement_entry.zig").transactionId(req);
         const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
         var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation);
@@ -30842,7 +30846,7 @@ pub const DataServer = struct {
                 continue;
             }) orelse {
                 desc.deinit(alloc);
-                return;
+                break;
             };
             defer desc.deinit(alloc);
             const prefix = input.before.quepaxa orelse return error.ReadUnavailable;
@@ -30895,8 +30899,10 @@ pub const DataServer = struct {
             };
             if (req.transaction == null or (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed))
                 self.statement_closes.changed(table);
-            return;
+            break;
         }
+        // Release descriptor and proposal admission before waiting on replay.
+        try self.finishAppliedVisibility(alloc, group, table, req.sync_level, .{ .clock = owner.catalog.budget(until), .cancellation = cancellation });
     }
 
     // v0.3.9 and v0.3.10 advertise batch decoder 31. Only a fresh,
@@ -34402,6 +34408,37 @@ pub const DataServer = struct {
         return primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format);
     }
 
+    fn finishRaftVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, route: DataRaftBatchRoute) !void {
+        if (level == .propose or level == .write) return;
+        var clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        if (route.received_forwarded_request) clock.deadline_ns = route.admission_deadline_ns;
+        try self.finishAppliedVisibility(alloc, group_id, table_name, level, .{ .clock = clock, .cancellation = route.visibility_cancellation });
+    }
+
+    // A terminal receipt proves application, not the caller's requested
+    // projection coverage. Recovery may have delivered at write level.
+    fn finishAppliedVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, visibility: @import("visibility_wait.zig").VisibilityWait) !void {
+        if (level == .propose or level == .write) return;
+        const index_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+        defer index_timer.end(.index_wait_ns);
+        if (comptime linked_storage) {
+            const owner_source = self.ensureKernelOwnerSource() catch |err| return visibility.classify(err);
+            {
+                const wait_start = platform_time.monotonicNs();
+                self.statement_stats.add(.visibility_waits, 1);
+                defer self.statement_stats.add(.visibility_wait_ns, platform_time.monotonicNs() -| wait_start);
+                try visibility.waitOwner(owner_source, group_id, table_name, level);
+            }
+            // Publish a second status wake for the derived
+            // projection that the caller has observed.
+            self.write_source.publishStorageOwnerRuntimeStatusChange(alloc, group_id, table_name);
+            self.reportStoreStatusAfterStructuralChange(table_name);
+        } else {
+            const sync_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
+            sync_source.syncReplicatedBatchGroupLocalWithCancellation(alloc, group_id, table_name, level, visibility.token()) catch |err| return visibility.classify(err);
+        }
+    }
+
     fn proposeRaftBatchGroupAttempt(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -35010,7 +35047,7 @@ pub const DataServer = struct {
                     if (!retryStatementObservation(err)) return err;
                     resample_admission = true;
                     continue :proposal_attempt;
-                } orelse return;
+                } orelse return self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route);
                 break :preflight sample;
             };
             const statement_commands = @import("statement_entry.zig");
@@ -35395,34 +35432,7 @@ pub const DataServer = struct {
                         .table_name = table_name,
                     }) catch return error.RaftBatchWriteOutcomeUnknown;
                 }
-                if (proposal_req.sync_level != .propose and proposal_req.sync_level != .write) {
-                    const index_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
-                    defer index_timer.end(.index_wait_ns);
-                    // A forwarded write spends its remaining budget on
-                    // visibility after apply has already been confirmed.
-                    var visibility_clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
-                    if (route.received_forwarded_request) visibility_clock.deadline_ns = route.admission_deadline_ns;
-                    const visibility: @import("visibility_wait.zig").VisibilityWait = .{
-                        .clock = visibility_clock,
-                        .cancellation = route.visibility_cancellation,
-                    };
-                    if (comptime linked_storage) {
-                        const owner_source = self.ensureKernelOwnerSource() catch |err| return visibility.classify(err);
-                        {
-                            const wait_start = platform_time.monotonicNs();
-                            self.statement_stats.add(.visibility_waits, 1);
-                            defer self.statement_stats.add(.visibility_wait_ns, platform_time.monotonicNs() -| wait_start);
-                            owner_source.waitForCurrentSyncGroupLocalWithContext(group_id, table_name, proposal_req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);
-                        }
-                        // Publish a second status wake for the derived
-                        // projection that the caller has observed.
-                        self.write_source.publishStorageOwnerRuntimeStatusChange(alloc, group_id, table_name);
-                        self.reportStoreStatusAfterStructuralChange(table_name);
-                    } else {
-                        const sync_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
-                        sync_source.syncReplicatedBatchGroupLocalWithCancellation(alloc, group_id, table_name, proposal_req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
-                    }
-                }
+                try self.finishRaftVisibility(alloc, group_id, table_name, proposal_req.sync_level, route);
                 if (proposal_req.sync_level != .propose) {
                     self.reachDataRequestLifecycle(.{
                         .phase = .visibility_confirmed,
@@ -36213,7 +36223,7 @@ pub const DataServer = struct {
     ) !void {
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
         const wait_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
-        defer wait_timer.end(.raft_apply_wait_ns);
+        defer wait_timer.end(.consensus_apply_wait_ns);
         const apply_started_ns = self.dataRaftMonotonicNs();
         self.statement_stats.add(.local_apply_waits, 1);
         defer self.statement_stats.add(.local_apply_wait_ns, self.dataRaftMonotonicNs() -| apply_started_ns);

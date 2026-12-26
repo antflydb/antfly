@@ -185,10 +185,15 @@ def delivery_breakdown(windows):
     """Partition delivery for paired writes. CPU and sync can overlap these phases."""
     totals = Counter()
     samples = 0
+    worst = None
+    incomplete = 0
     for window in windows:
         event = window["overlap"].get("transaction_commit", {})
         tail = event.get("delivery_tail")
-        if not event.get("matched_write") or not tail:
+        if not event.get("matched_write"):
+            continue
+        if not tail:
+            incomplete += 1
             continue
         if not all(
             name in tail
@@ -196,6 +201,7 @@ def delivery_breakdown(windows):
                 "queued_ns",
                 "wall_ns",
                 "local_apply_ns",
+                "statement_admission_ns",
                 "proposal_wait_ns",
                 "proposal_hold_ns",
                 "route_lookup_ns",
@@ -204,6 +210,7 @@ def delivery_breakdown(windows):
                 "index_wait_ns",
             )
         ):
+            incomplete += 1
             continue
         ack = event["commit_delivery_ack_ns"]
         rediscovery = event["commit_delivery_rediscovery_ns"]
@@ -212,6 +219,7 @@ def delivery_breakdown(windows):
         worker = tail["wall_ns"]
         queued = tail["queued_ns"]
         apply = tail["local_apply_ns"]
+        admission = tail["statement_admission_ns"]
         wait = tail["proposal_wait_ns"]
         hold = tail["proposal_hold_ns"]
         assert queued + worker <= critical <= elapsed - ack - rediscovery
@@ -220,13 +228,22 @@ def delivery_breakdown(windows):
         validation = tail["decision_validate_ns"]
         visibility = tail["index_wait_ns"]
         assert (
-            wait + hold + apply + route + discovery + validation + visibility <= worker
+            admission
+            + wait
+            + hold
+            + apply
+            + route
+            + discovery
+            + validation
+            + visibility
+            <= worker
         )
         samples += 1
-        totals.update(
+        phases = dict(
             ack_ns=ack,
             rediscovery_ns=rediscovery,
             dispatch_ns=queued,
+            statement_admission_ns=admission,
             proposal_wait_ns=wait,
             proposal_hold_ns=hold,
             local_apply_ns=apply,
@@ -235,6 +252,7 @@ def delivery_breakdown(windows):
             decision_validate_ns=validation,
             index_wait_ns=visibility,
             other_worker_ns=worker
+            - admission
             - wait
             - hold
             - apply
@@ -245,7 +263,19 @@ def delivery_breakdown(windows):
             # Includes earlier windows, launch of earlier tasks and fanout join.
             other_ns=elapsed - ack - rediscovery - queued - worker,
         )
-    return dict(samples=samples, phases=dict(totals))
+        totals.update(phases)
+        # Keep one real critical path, never a sum of independent maxima.
+        if worst is None or elapsed > worst["delivery_ns"]:
+            worst = dict(
+                batch=window.get("batch"),
+                shard=tail.get("shard"),
+                delivery_ns=elapsed,
+                phases=phases,
+                worker_cpu_ns=tail.get("cpu_ns"),
+            )
+    return dict(
+        samples=samples, incomplete=incomplete, phases=dict(totals), worst=worst
+    )
 
 
 def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
@@ -259,6 +289,7 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
             queued_ns=8,
             wall_ns=70,
             local_apply_ns=45,
+            statement_admission_ns=1,
             proposal_wait_ns=5,
             proposal_hold_ns=10,
             route_lookup_ns=2,
@@ -283,7 +314,30 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
     event["matched_write"] = True
     result = delivery_breakdown([{"overlap": summary}])
     assert result["samples"] == 1
-    assert result["phases"]["other_worker_ns"] == 2
+    assert result["phases"]["statement_admission_ns"] == 1
+    assert result["phases"]["other_worker_ns"] == 1
+    # Older traces lack an observation. Do not count them as zero-cost.
+    del event["delivery_tail"]["statement_admission_ns"]
+    missing = delivery_breakdown([{"overlap": summary}])
+    assert missing["samples"] == 0 and missing["incomplete"] == 1
+    assert missing["worst"] is None
+    event["delivery_tail"]["statement_admission_ns"] = 1
+    second = dict(event, commit_delivery_ns=95, commit_delivery_ack_ns=6)
+    second["delivery_tail"] = dict(
+        event["delivery_tail"], shard=4, local_apply_ns=39, statement_admission_ns=7
+    )
+    paired = delivery_breakdown(
+        [
+            {"batch": 8, "overlap": summary},
+            {"batch": 9, "overlap": {"transaction_commit": second}},
+        ]
+    )
+    assert paired["samples"] == 2 and not paired["incomplete"]
+    assert paired["phases"]["statement_admission_ns"] == 8
+    worst = paired["worst"]
+    assert (worst["batch"], worst["shard"], worst["worker_cpu_ns"]) == (8, 7, 23)
+    assert worst["phases"]["statement_admission_ns"] == 1
+    assert sum(worst["phases"].values()) == worst["delivery_ns"] == 100
     assert sum(result["phases"].values()) == 100
     event["delivery_tail"]["local_apply_ns"] = 60
     with pytest.raises(AssertionError):

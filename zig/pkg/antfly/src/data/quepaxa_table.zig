@@ -2302,6 +2302,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             // Apply may re-enter the write source. A chosen slot is never
             // reproposed to resolve local writer contention.
+            const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+            defer apply_timer.end(.consensus_apply_wait_ns);
             while (true) {
                 quorum.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {

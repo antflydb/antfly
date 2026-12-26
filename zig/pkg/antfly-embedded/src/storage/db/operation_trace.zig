@@ -26,7 +26,8 @@ const IoCounters = struct {
     wal_lock_ns: u64 = 0,
     wal_append_ns: u64 = 0,
     append_fsync_ns: u64 = 0,
-    raft_apply_wait_ns: u64 = 0,
+    consensus_apply_wait_ns: u64 = 0,
+    statement_admission_ns: u64 = 0,
     proposal_wait_ns: u64 = 0,
     proposal_hold_ns: u64 = 0,
     route_lookup_ns: u64 = 0,
@@ -34,7 +35,7 @@ const IoCounters = struct {
     decision_validate_ns: u64 = 0,
     index_wait_ns: u64 = 0,
 };
-const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v3", IoCounters, .{}, true);
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v4", IoCounters, .{}, true);
 pub const IoTimer = struct {
     start: u64,
     pub fn begin() IoTimer {
@@ -51,6 +52,11 @@ test "worker IO counters measure span deltas across wrap" {
     io.wal_append_ns = std.math.maxInt(u64) - 2;
     const span = Span.begin(.consensus_apply);
     io.wal_append_ns +%= 7;
+    io.statement_admission_ns +%= 4;
+    io.consensus_apply_wait_ns +%= 2;
+    const receipt = span.delivery(17, span.start_ns, span.start_ns + 10);
+    try std.testing.expectEqual(4, receipt.statement_admission_ns.?);
+    try std.testing.expectEqual(2, receipt.local_apply_ns.?);
     try std.testing.expectEqual(7, span.ioElapsed(.wal_append_ns).?);
     try std.testing.expectEqual(0, span.ioElapsed(.wal_lock_ns).?);
 }
@@ -301,6 +307,7 @@ pub const Delivery = struct {
     wall_ns: u64,
     cpu_ns: ?u64,
     local_apply_ns: ?u64,
+    statement_admission_ns: ?u64 = null,
     proposal_wait_ns: ?u64 = null,
     proposal_hold_ns: ?u64 = null,
     route_lookup_ns: ?u64 = null,
@@ -362,7 +369,8 @@ pub const Span = struct {
             .queued_ns = self.start_ns -| submitted,
             .wall_ns = end -| self.start_ns,
             .cpu_ns = if (same and self.cpu != null) if (time.threadCpuNs()) |cpu| cpu -| self.cpu.? else null else null,
-            .local_apply_ns = self.ioElapsed(.raft_apply_wait_ns),
+            .local_apply_ns = self.ioElapsed(.consensus_apply_wait_ns),
+            .statement_admission_ns = self.ioElapsed(.statement_admission_ns),
             .proposal_wait_ns = self.ioElapsed(.proposal_wait_ns),
             .proposal_hold_ns = self.ioElapsed(.proposal_hold_ns),
             .route_lookup_ns = self.ioElapsed(.route_lookup_ns),
