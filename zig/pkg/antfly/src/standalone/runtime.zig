@@ -1355,6 +1355,12 @@ const LocalStandaloneMetadata = struct {
     const KeyWithdrawal = antfly.usermgr.UserManager.KeyWithdrawal;
     const WithdrawalResult = antfly.usermgr.UserManager.KeyWithdrawalPublisher.Result;
 
+    fn confirmKeyAbsent(ptr: *anyopaque) WithdrawalResult {
+        const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
+        const server = self.hot_standby_catalog_server orelse return .unavailable;
+        return @import("../usermgr/ha_withdrawal.zig").confirmAbsent(server);
+    }
+
     fn publishKeyWithdrawal(ptr: *anyopaque, event: KeyWithdrawal) WithdrawalResult {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         const server = self.hot_standby_catalog_server orelse return .unavailable;
@@ -8732,6 +8738,7 @@ pub fn runFromIterator(
             if (user_manager) |*manager| manager.auth_mutations = .{ .replicated_keys = .{
                 .ptr = &local_metadata,
                 .publish = LocalStandaloneMetadata.publishKeyWithdrawal,
+                .confirm_absent = LocalStandaloneMetadata.confirmKeyAbsent,
             } };
         }
     }
@@ -11112,6 +11119,7 @@ fn validateHotStandbySyncPolicy(policy: hot_standby_protocol.primary.SyncPolicy)
     if (policy.required == 0) return error.InvalidHASyncPolicy;
     if (policy.mode == .async) return;
     if (policy.standby_names.len == 0) return error.InvalidHASyncPolicy;
+    hot_standby_protocol.primary.validateSyncPolicyNames(policy.standby_names) catch return error.InvalidHASyncPolicy;
     if (policy.selection != .all and policy.required > policy.standby_names.len) {
         return error.InvalidHASyncPolicy;
     }
@@ -21699,7 +21707,7 @@ test "standalone HA key withdrawal waits for replay before promotion" {
     var local: LocalStandaloneMetadata = undefined;
     local.hot_standby_auth = &manager;
     local.hot_standby_catalog_server = &server;
-    manager.auth_mutations = .{ .replicated_keys = .{ .ptr = &local, .publish = LocalStandaloneMetadata.publishKeyWithdrawal } };
+    manager.auth_mutations = .{ .replicated_keys = .{ .ptr = &local, .publish = LocalStandaloneMetadata.publishKeyWithdrawal, .confirm_absent = LocalStandaloneMetadata.confirmKeyAbsent } };
     server.hot_standby_cfg.primary_sync_policy.mode = .remote_write;
     try std.testing.expectError(error.KeyWithdrawalUnavailable, manager.deleteApiKey("reader", key.key.key_id));
     try std.testing.expectEqual(@as(u64, 0), primary.lastLsn());
@@ -21712,7 +21720,10 @@ test "standalone HA key withdrawal waits for replay before promotion" {
     try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, manager.deleteApiKey("reader", sibling.key.key_id));
     try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(sibling.key.key_id, sibling.key_secret));
     try std.testing.expect(replica.api_keys.contains(sibling.key.key_id));
+    try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, manager.deleteApiKey("reader", sibling.key.key_id));
+    try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
     try Receiver.poll(&receiver, &primary, 2, server.hot_standby_cfg.primary_sync_policy, 0);
+    try std.testing.expectError(error.ApiKeyNotFound, manager.deleteApiKey("reader", sibling.key.key_id));
     _ = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .required_lsn = 2, .fencing_confirmed = true });
     try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(sibling.key.key_id, sibling.key_secret));
     try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(key.key.key_id, key.key_secret));

@@ -19,8 +19,19 @@ const Record = @import("antfly_local_sources").storage_db_replication_record.Rec
 const Policy = @import("../replication/hot_standby/durability_policy.zig").SyncPolicy;
 
 pub fn enabled(policy: Policy) bool {
-    return policy.mode == .remote_apply and policy.failure_policy == .block and
-        policy.required > 0 and policy.required == policy.standby_names.len;
+    if (policy.mode != .remote_apply or policy.failure_policy != .block or
+        policy.required == 0 or policy.standby_names.len == 0) return false;
+    @import("../replication/hot_standby/primary.zig").validateSyncPolicyNames(policy.standby_names) catch return false;
+    return policy.selection == .all or policy.required == policy.standby_names.len;
+}
+
+// The absence was observed under the manager lock after local withdrawal,
+// which follows the synced append. A later WAL frontier includes that append
+// even after a restart. No new record or in-memory retry ticket is needed.
+pub fn confirmAbsent(server: anytype) Manager.KeyWithdrawalPublisher.Result {
+    if (!enabled(server.hot_standby_cfg.primary_sync_policy)) return .unavailable;
+    server.acknowledgeHotStandbyExistingCatalog() catch return .uncertain;
+    return .applied;
 }
 
 pub fn publish(server: anytype, manager: *Manager, event: Manager.KeyWithdrawal) Manager.KeyWithdrawalPublisher.Result {

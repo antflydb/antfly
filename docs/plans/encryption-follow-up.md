@@ -1382,3 +1382,16 @@ the production writer and post-capture revocation respectively. The latter
 was collected only. Both still need execution with full server dependencies.
 The standalone build graph exceeds the 16 GiB secondary host's capacity.
 No hosted deployment or mixed-version qualification was performed.
+
+### Retrying synchronous withdrawals after restart
+
+An absent API key on a primary now requires acknowledgement of the sampled
+catalog frontier before a retry can report absence. A pending deletion or
+a lagging standby keeps the outcome uncertain. Retries add no new WAL entry.
+All-slot policies count distinct names even when the configured minimum
+is smaller. Duplicate names fail validation before publication and on retry.
+
+The stripped Debug user-manager storage suite passed all 77 tests on
+spiderbeetle with no leaks or skips. It exercised primary reopen after a
+withheld acknowledgement, two-slot selection, received versus applied
+progress, unchanged WAL on retry, and promotion.

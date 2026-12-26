@@ -1248,6 +1248,15 @@ test "usermgr.HA withdrawal reaches the promoted standby through the durable WAL
             return withdrawal.publish(self, self.manager, event);
         }
 
+        fn confirm(ptr: *anyopaque) user_manager.UserManager.KeyWithdrawalPublisher.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return withdrawal.confirmAbsent(self);
+        }
+
+        pub fn acknowledgeHotStandbyExistingCatalog(self: *@This()) !void {
+            try self.acknowledgeHotStandbyCatalogCreate(self.primary.lastLsn());
+        }
+
         pub fn appendHotStandbyCatalogCreate(self: *@This(), payload: []const u8) !u64 {
             const lsn = try self.primary.append(.{ .kind = .metadata_mutation, .payload_codec = .json, .table_id = 0, .shard_id = 0, .payload = payload });
             try self.primary.log.wal.sync(true);
@@ -1296,7 +1305,7 @@ test "usermgr.HA withdrawal reaches the promoted standby through the durable WAL
         defer primary.close();
         try primary.createSlot("backup", 0);
         var writer = Writer{ .primary = &primary, .manager = &local, .hot_standby_cfg = .{ .primary_sync_policy = policy } };
-        local.auth_mutations = .{ .replicated_keys = .{ .ptr = &writer, .publish = Writer.submit } };
+        local.auth_mutations = .{ .replicated_keys = .{ .ptr = &writer, .publish = Writer.submit, .confirm_absent = Writer.confirm } };
         replica.auth_mutations = .seeded;
         try std.testing.expectError(error.HAAuthMutationNotReplicated, replica.deleteApiKey("reader", key.key.key_id));
         try std.testing.expectError(error.HAAuthMutationNotReplicated, local.createApiKey("reader", "local", &.{}, &.{}, null));
@@ -1309,17 +1318,36 @@ test "usermgr.HA withdrawal reaches the promoted standby through the durable WAL
         writer.hot_standby_cfg.primary_sync_policy.standby_names = &.{ "backup", "second" };
         try std.testing.expectError(error.KeyWithdrawalUnavailable, local.deleteApiKey("reader", key.key.key_id));
         try std.testing.expectEqual(@as(u64, 0), primary.lastLsn());
+        writer.hot_standby_cfg.primary_sync_policy = .{ .mode = .remote_apply, .required = 2, .standby_names = &.{ "backup", "backup" } };
+        try std.testing.expectError(error.KeyWithdrawalUnavailable, local.deleteApiKey("reader", key.key.key_id));
+        try std.testing.expectEqual(@as(u64, 0), primary.lastLsn());
         writer.hot_standby_cfg.primary_sync_policy = policy;
         try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, local.deleteApiKey("reader", key.key.key_id));
         try std.testing.expect(writer.waited);
+        try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, local.deleteApiKey("reader", key.key.key_id));
+        try std.testing.expectEqual(@as(u64, 1), primary.lastLsn());
         try std.testing.expectError(error.ApiKeyNotFound, local.validateApiKey(key.key.key_id, key.key_secret));
         try std.testing.expect(replica.api_keys.contains(key.key.key_id));
     }
     var primary = try ha.primary.Primary.open(a, log.ptr, slots.ptr, identity, .{});
     defer primary.close();
+    var reopened = try user_manager.UserManager.init(a, local_store.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+    defer reopened.deinit();
+    var writer = Writer{ .primary = &primary, .manager = &reopened, .hot_standby_cfg = .{ .primary_sync_policy = policy } };
+    reopened.auth_mutations = .{ .replicated_keys = .{ .ptr = &writer, .publish = Writer.submit, .confirm_absent = Writer.confirm } };
+    try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, reopened.deleteApiKey("reader", key.key.key_id));
     const result = try ha.session.replicateAvailable(a, &primary, "backup", &standby, &replica, Receiver.apply);
     try std.testing.expectEqual(@as(usize, 1), result.applied_count);
     try std.testing.expect((try ha.commit_gate.evaluate(&primary, 1, policy)).shouldAcknowledge());
+    try std.testing.expectError(error.ApiKeyNotFound, reopened.deleteApiKey("reader", key.key.key_id));
+    writer.hot_standby_cfg.primary_sync_policy = .{ .mode = .remote_apply, .selection = .all, .standby_names = &.{ "backup", "second" } };
+    try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, reopened.deleteApiKey("reader", key.key.key_id));
+    try primary.createSlot("second", 0);
+    try primary.standbyStatusUpdate("second", 1, 1, 0);
+    try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, reopened.deleteApiKey("reader", key.key.key_id));
+    try primary.standbyStatusUpdate("second", 1, 1, 1);
+    try std.testing.expectError(error.ApiKeyNotFound, reopened.deleteApiKey("reader", key.key.key_id));
+    try std.testing.expectEqual(@as(u64, 1), primary.lastLsn());
     _ = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .required_lsn = 1, .fencing_confirmed = true });
     try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(key.key.key_id, key.key_secret));
 }

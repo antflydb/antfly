@@ -2672,6 +2672,7 @@ pub const UserManager = struct {
         pub const Result = enum(u8) { applied, unavailable, uncertain };
         ptr: *anyopaque,
         publish: *const fn (*anyopaque, KeyWithdrawal) Result,
+        confirm_absent: *const fn (*anyopaque) Result,
     };
 
     pub fn prepareKeyWithdrawal(self: *UserManager, username: []const u8, id: []const u8) !KeyWithdrawal {
@@ -2680,6 +2681,7 @@ pub const UserManager = struct {
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         if (id.len != 20) return error.ApiKeyNotFound;
+        if (self.pending_key_deletes.contains(id)) return error.KeyWithdrawalOutcomeUnknown;
         const record = self.api_keys.get(id) orelse return error.ApiKeyNotFound;
         if (!std.mem.eql(u8, record.key.username, username)) return error.ApiKeyNotFound;
         return .{
@@ -2711,7 +2713,14 @@ pub const UserManager = struct {
         if (self.auth_mutations == .replicated_keys) {
             const publisher = self.auth_mutations.replicated_keys;
             // Never wait for the replication barrier under mutation_mutex.
-            const withdrawal = try self.prepareKeyWithdrawal(username, key_id);
+            const withdrawal = self.prepareKeyWithdrawal(username, key_id) catch |err| switch (err) {
+                error.ApiKeyNotFound => return switch (publisher.confirm_absent(publisher.ptr)) {
+                    .applied => error.ApiKeyNotFound,
+                    .unavailable => error.KeyWithdrawalUnavailable,
+                    .uncertain => error.KeyWithdrawalOutcomeUnknown,
+                },
+                else => return err,
+            };
             return switch (publisher.publish(publisher.ptr, withdrawal)) {
                 .applied => {},
                 .unavailable => error.KeyWithdrawalUnavailable,
