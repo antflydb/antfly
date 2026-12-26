@@ -3508,6 +3508,19 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         _check_ranked_graph_path(client, middle=False)
         check(client, status=404)
 
+    def reject_unreplicated_deletion(client):
+        # This key survived the seed with a restricted graph walk. A failed
+        # deletion must neither invalidate it locally nor relax the filter.
+        _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        response = client.request_raw(
+            "DELETE", f"/auth/v1/users/filtered/api-keys/{filtered_key['key_id']}"
+        )
+        assert response.status_code == 503, response.text
+        assert response.json()["code"] == "ha_mutation_not_replicated"
+        assert response.json()["surface"] == "auth_api_key"
+        client.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
+        check_filtered(client)
+
     def verify(client):
         _as(client, "both_tables", "both_tables")
         check(client, status=200)
@@ -3536,9 +3549,11 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         denied(client)
 
     verify(api)
+    reject_unreplicated_deletion(api)
     check_revoked(api, denied)
     promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
+    reject_unreplicated_deletion(promoted)
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
     blocked = promoted.request_raw("DELETE", row_policy)
     assert blocked.status_code == 503, blocked.text
