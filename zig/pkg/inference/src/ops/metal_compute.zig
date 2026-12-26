@@ -58515,6 +58515,84 @@ test "Metal cross attention over a half key and value cache matches the F32 cach
     }
 }
 
+test "Metal wide split attention stage matches host attention over F32 and half caches, one chunk and several" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    const half_ready = metal_runtime_mod.decoderRuntimeCrossAttentionF16KvReady(compute.provider_impl);
+    const heads = 3;
+    const dim = 64;
+    const width = heads * dim;
+    var prng = std.Random.DefaultPrng.init(0x5eed_3de5);
+    const random = prng.random();
+    // One key, one chunk written directly, a chunk and one key, and a full
+    // encoder window (six chunks, the last partial).
+    for ([_]usize{ 1, 200, 257, 1500 }) |keys| {
+        const k_values = try a.alloc(f32, keys * width);
+        defer a.free(k_values);
+        const v_values = try a.alloc(f32, keys * width);
+        defer a.free(v_values);
+        for (k_values) |*value| value.* = random.float(f32) * 4 - 2;
+        for (v_values) |*value| value.* = random.float(f32) * 4 - 2;
+        const k = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ @as(i32, @intCast(keys)), width }));
+        defer cb.free(k);
+        const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ @as(i32, @intCast(keys)), width }));
+        defer cb.free(v);
+        const pair = if (half_ready) try cb.prepareCrossAttentionKv(k, v) else null;
+        defer if (pair) |kv| {
+            cb.free(kv.first);
+            cb.free(kv.second);
+        };
+        for ([_]usize{ 1, 4 }) |queries| {
+            const q_values = try a.alloc(f32, queries * width);
+            defer a.free(q_values);
+            for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
+            // The reference in f64: every key visible to every row.
+            const expected = try a.alloc(f64, queries * width);
+            defer a.free(expected);
+            const scores = try a.alloc(f64, keys);
+            defer a.free(scores);
+            for (0..queries) |row| for (0..heads) |h| {
+                var best: f64 = -std.math.inf(f64);
+                for (0..keys) |key| {
+                    var dot: f64 = 0;
+                    for (0..dim) |d| dot += @as(f64, q_values[row * width + h * dim + d]) * @as(f64, k_values[key * width + h * dim + d]);
+                    scores[key] = dot / 8.0;
+                    best = @max(best, scores[key]);
+                }
+                var total: f64 = 0;
+                for (scores) |*score| {
+                    score.* = @exp(score.* - best);
+                    total += score.*;
+                }
+                for (0..dim) |d| {
+                    var value: f64 = 0;
+                    for (0..keys) |key| value += scores[key] * @as(f64, v_values[key * width + h * dim + d]);
+                    expected[row * width + h * dim + d] = value / total;
+                }
+            };
+            const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ @as(i32, @intCast(queries)), width }));
+            defer cb.free(q);
+            const full = try cb.crossAttention(q, k, v, null, 1, queries, keys, heads, dim);
+            defer cb.free(full);
+            const actual = try cb.toFloat32(full, a);
+            defer a.free(actual);
+            for (expected, actual) |e, f| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(e)), f, 2e-5);
+            if (pair) |kv| {
+                const half = try cb.crossAttention(q, kv.first, kv.second, null, 1, queries, keys, heads, dim);
+                defer cb.free(half);
+                const rounded = try cb.toFloat32(half, a);
+                defer a.free(rounded);
+                for (expected, rounded) |e, h| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(e)), h, 2e-3);
+            }
+        }
+    }
+}
+
 test "Metal assigned suffix attention preserves causal positions and sliding window" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;

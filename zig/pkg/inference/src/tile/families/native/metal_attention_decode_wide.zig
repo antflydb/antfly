@@ -28,6 +28,17 @@
 //!
 //! Threadgroup memory: `5 * threads / 32 + 2 * min(kv_tokens, chunk_keys)`
 //! floats.
+//!
+//! `source_0` also holds the split-K stage of the same schedule over a dense
+//! token-major cache with 64-wide heads (F32 keys and values, or half ones
+//! with F32 scores): one threadgroup of 256 threads per head, query row and
+//! 256-key chunk; each thread scores one key with four-wide loads, and the
+//! value sum gives each four-wide output block sixteen threads that stride
+//! the chunk's keys, their value rows loaded before the softmax so the loads
+//! overlap the scoring. A stage publishes the split layout of the ordered
+//! split stage (maximum, sum, 64 unnormalized values in 72 words), so that
+//! stage's reduce joins the chunks; a cache of one chunk writes the
+//! normalized row directly instead. Threadgroup memory: 1,296 floats.
 
 const program = @import("../../native_program.zig");
 
@@ -159,6 +170,71 @@ const entry =
     \\
 ;
 
+const split_helpers =
+    \\inline float4 antfly_decode_split_wide_load4(device const float *p) { return float4(*reinterpret_cast<device const packed_float4 *>(p)); }
+    \\inline float4 antfly_decode_split_wide_load4(device const half *p) { return float4(half4(*reinterpret_cast<device const packed_half4 *>(p))); }
+    \\template<typename KV> __attribute__((always_inline)) inline void antfly_decode_split_wide_hd64(device const float *q, device const KV *k, device const KV *v, device float *partials, constant antfly_metal_attention_f32_params &p, uint direct, device const uchar *mask, threadgroup float *shmem, uint tid, uint lane, uint sg, uint3 tg) {
+    \\    const uint NT = 256u; const uint NSG = NT / 32u; const uint PARTS = NT / 16u; const uint PER = NT / PARTS;
+    \\    const uint h = tg.x; const uint s = tg.y; if (p.q_len == 0u) return; const uint row = tg.z; const uint b = row / p.q_len;
+    \\    if (h >= p.num_heads || b >= p.batch || p.head_dim != 64u || p.num_kv_heads == 0u) return;
+    \\    const uint kv_h = h / (p.num_heads / p.num_kv_heads);
+    \\    const uint q_stride = p.num_heads * 64u; const uint kv_stride = p.num_kv_heads * 64u;
+    \\    const uint q_base = row * q_stride + h * 64u; const uint kv_batch_base = b * p.kv_len * kv_stride; const uint kv_head_off = kv_h * 64u;
+    \\    const uint splits = (p.kv_len + NT - 1u) / NT;
+    \\    const uint part_base = ((row * p.num_heads + h) * splits + s) * 72u;
+    \\    const uint start = s * NT; const uint end = min(start + NT, p.kv_len); const uint count = end > start ? end - start : 0u;
+    \\    const uint query_pos = p.query_position_offset + (row - b * p.q_len); const float scale = rsqrt(64.0f); const float neg_inf = -3.402823466e+38f;
+    \\    threadgroup float *weights = shmem; threadgroup float *part = shmem + NT; threadgroup float *acc = part + 2u * NSG;
+    \\    // The value rows of this thread's keys, before the scores need them.
+    \\    const uint block = tid & 15u; const uint pi = tid >> 4u;
+    \\    const device KV *value_column = v + kv_batch_base + kv_head_off + block * 4u;
+    \\    float4 values[PER];
+    \\    for (uint j = 0u; j < PER; ++j) { const uint i = pi + j * PARTS; values[j] = i < count ? antfly_decode_split_wide_load4(value_column + (start + i) * kv_stride) : float4(0.0f); }
+    \\    float score = neg_inf;
+    \\    if (tid < count) {
+    \\        const uint ki = start + tid;
+    \\        const uint key_pos = p.kv_position_offset + ki; bool allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window;
+    \\        if (p.reserved0 != 0u) allowed = mask[b * p.kv_len + ki] != 0u;
+    \\        if (allowed) {
+    \\            const device KV *key = k + kv_batch_base + ki * kv_stride + kv_head_off; const device float *query = q + q_base;
+    \\            float4 dot4 = float4(0.0f);
+    \\            for (uint d = 0u; d < 64u; d += 4u) dot4 = fma(antfly_decode_split_wide_load4(query + d), antfly_decode_split_wide_load4(key + d), dot4);
+    \\            score = dot(dot4, float4(1.0f)) * scale;
+    \\        }
+    \\    }
+    \\    const float group_best = simd_max(score);
+    \\    if (lane == 0u) part[sg] = group_best;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float best = simd_max(lane < NSG ? part[lane] : neg_inf);
+    \\    const float e = (score > -3.0e+38f && best > -3.0e+38f) ? exp(score - best) : 0.0f;
+    \\    weights[tid] = e;
+    \\    const float group_sum = simd_sum(e);
+    \\    if (lane == 0u) part[NSG + sg] = group_sum;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const float denom = simd_sum(lane < NSG ? part[NSG + lane] : 0.0f);
+    \\    float4 value = float4(0.0f);
+    \\    // A zero weight must not admit a non-finite cached value.
+    \\    for (uint j = 0u; j < PER; ++j) { const float w = weights[pi + j * PARTS]; value = fma(float4(w), select(values[j], float4(0.0f), bool4(w == 0.0f)), value); }
+    \\    acc[pi * 64u + block * 4u] = value.x; acc[pi * 64u + block * 4u + 1u] = value.y; acc[pi * 64u + block * 4u + 2u] = value.z; acc[pi * 64u + block * 4u + 3u] = value.w;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (tid < 64u) {
+    \\        float total = 0.0f;
+    \\        for (uint j = 0u; j < PARTS; ++j) total += acc[j * 64u + tid];
+    \\        if (direct != 0u) partials[q_base + tid] = denom > 0.0f ? total / denom : 0.0f;
+    \\        else partials[part_base + 2u + tid] = total;
+    \\    }
+    \\    if (direct == 0u && tid == 0u) { partials[part_base] = count != 0u ? best : neg_inf; partials[part_base + 1u] = denom; }
+    \\}
+    \\
+;
+
+const split_entry =
+    \\kernel void {{name}}(device const float *q [[buffer(0)]], device const {{kv_type}} *k [[buffer(1)]], device const {{kv_type}} *v [[buffer(2)]], device float *partials [[buffer(3)]], constant antfly_metal_attention_f32_params &p [[buffer(4)]], constant uint &direct [[buffer(5)]], device const uchar *mask [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+    \\    antfly_decode_split_wide_hd64<{{kv_type}}>(q, k, v, partials, p, direct, mask, shmem, uint(tid), uint(lane), uint(sgitg), tg);
+    \\}
+    \\
+;
+
 /// Keys per chunk: `ANTFLY_METAL_DECODE_WIDE_CHUNK_KEYS` on the host, which
 /// sizes the threadgroup memory.
 const chunk_keys = "3072";
@@ -169,4 +245,7 @@ pub const source_0 = program.metal(program.join(&.{
     program.render(entry, .{ .name = "antfly_paged_attention_f16_decode_wide_nt1024", .threads = "1024", .chunked = "false" }),
     program.render(entry, .{ .name = "antfly_paged_attention_f16_decode_wide_chunked", .threads = "256", .chunked = "true" }),
     program.render(entry, .{ .name = "antfly_paged_attention_f16_decode_wide_chunked_nt1024", .threads = "1024", .chunked = "true" }),
+    split_helpers,
+    program.render(split_entry, .{ .name = "antfly_attention_f32_decode_1x_hd64_split_wide_stage", .kv_type = "float" }),
+    program.render(split_entry, .{ .name = "antfly_attention_f32q_f16kv_decode_1x_hd64_split_wide_stage", .kv_type = "half" }),
 }));
