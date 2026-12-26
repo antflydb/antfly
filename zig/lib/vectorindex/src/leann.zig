@@ -2395,10 +2395,33 @@ pub const Index = struct {
     /// flags, levels, layer-0 CSR offsets and neighbors, then for each node
     /// with level > 0 and each of its layers a u32 count and the neighbors.
     pub fn serialize(self: *const Index, alloc: Allocator) ![]u8 {
-        if (self.config.store_upper) return error.UnsupportedStoreUpper;
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
-        const wr = &w.writer;
+        try self.writeSerialized(&w.writer);
+        return w.toOwnedSlice();
+    }
+
+    /// A containing frame needs its length before any graph bytes. Count
+    /// the same layout without allocating the graph or computing a CRC.
+    pub fn serializedSize(self: *const Index) !u64 {
+        var buffer: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
+        var count = std.Io.Writer.Discarding.init(&buffer);
+        try self.writeBody(&count.writer);
+        return std.math.add(u64, count.fullCount(), @sizeOf(u32));
+    }
+
+    pub fn writeSerialized(self: *const Index, out: *std.Io.Writer) !void {
+        var buffer: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
+        var checked = out.hashed(@import("antfly_hash").Crc32.init(), &buffer);
+        try self.writeBody(&checked.writer);
+        try checked.writer.flush();
+        try out.writeInt(u32, checked.hasher.final(), .little);
+    }
+
+    fn writeBody(self: *const Index, wr: *std.Io.Writer) !void {
+        if (self.config.store_upper) return error.UnsupportedStoreUpper;
         const cfg = self.config;
         try wr.writeAll(magic);
         try wr.writeInt(u32, format_version, .little);
@@ -2418,7 +2441,7 @@ pub const Index = struct {
         try wr.writeInt(u64, self.version, .little);
         if (self.pq) |*pq| {
             try wr.writeInt(u32, pq.k, .little);
-            for (pq.centroids) |f| try wr.writeInt(u32, @bitCast(f), .little);
+            try writeWords(wr, pq.centroids);
             try wr.writeAll(self.codes.items);
         } else {
             try self.rabitq.?.write(wr);
@@ -2432,17 +2455,14 @@ pub const Index = struct {
             try wr.writeInt(u32, offset, .little);
         }
         for (self.adjacency.items) |list| {
-            for (list.items) |nb| try wr.writeInt(u32, nb, .little);
+            try writeWords(wr, list.items);
         }
         for (self.upper.items) |lists| {
             for (lists) |list| {
                 try wr.writeInt(u32, @intCast(list.items.len), .little);
-                for (list.items) |nb| try wr.writeInt(u32, nb, .little);
+                try writeWords(wr, list.items);
             }
         }
-        const crc = @import("antfly_hash").Crc32.hash(w.written());
-        try wr.writeInt(u32, crc, .little);
-        return w.toOwnedSlice();
     }
 
     pub fn deserialize(alloc: Allocator, bytes: []const u8) !Index {
@@ -3050,14 +3070,14 @@ pub const RaBitQCodes = struct {
     }
 
     fn write(self: *const RaBitQCodes, wr: *std.Io.Writer) !void {
-        for (self.centroid) |f| try wr.writeInt(u32, @bitCast(f), .little);
+        try writeWords(wr, self.centroid);
         try wr.writeInt(u32, @bitCast(self.centroid_norm), .little);
         if (self.ex != null) return wr.writeAll(self.ex_rows.items);
-        for (self.codes.items) |c| try wr.writeInt(u64, c, .little);
-        for (self.code_counts.items) |c| try wr.writeInt(u32, c, .little);
-        for (self.centroid_distances.items) |f| try wr.writeInt(u32, @bitCast(f), .little);
-        for (self.quantized_dot_products.items) |f| try wr.writeInt(u32, @bitCast(f), .little);
-        for (self.centroid_dot_products.items) |f| try wr.writeInt(u32, @bitCast(f), .little);
+        try writeWords(wr, self.codes.items);
+        try writeWords(wr, self.code_counts.items);
+        try writeWords(wr, self.centroid_distances.items);
+        try writeWords(wr, self.quantized_dot_products.items);
+        try writeWords(wr, self.centroid_dot_products.items);
     }
 
     fn read(self: *RaBitQCodes, alloc: Allocator, r: *std.Io.Reader, n: u32) !void {
@@ -3092,6 +3112,14 @@ pub const RaBitQCodes = struct {
         }
     }
 };
+
+// Preserve the little-endian wire layout while letting the sizing and
+// streaming writers process contiguous graph arrays in bulk.
+fn writeWords(wr: *std.Io.Writer, words: anytype) !void {
+    if (@import("builtin").cpu.arch.endian() == .little) return wr.writeAll(std.mem.sliceAsBytes(words));
+    const Word = if (@sizeOf(@TypeOf(words[0])) == 8) u64 else u32;
+    for (words) |word| try wr.writeInt(Word, @bitCast(word), .little);
+}
 
 fn readU32(r: *std.Io.Reader) !u32 {
     return r.takeInt(u32, .little) catch error.InvalidFormat;
@@ -4220,6 +4248,10 @@ test "leann: serialization round-trips and rejects corruption" {
     try index.markDeleted(5);
     const bytes = try index.serialize(alloc);
     defer alloc.free(bytes);
+    try testing.expectEqual(bytes.len, try index.serializedSize());
+    var scratch: [4096]u8 = undefined;
+    var short = std.Io.Writer.fixed(&scratch);
+    try testing.expectError(error.WriteFailed, index.writeSerialized(&short));
     var copy = try Index.deserialize(alloc, bytes);
     defer copy.deinit();
     try testing.expectEqual(index.node_count, copy.node_count);

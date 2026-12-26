@@ -855,6 +855,14 @@ jobs:
       - name: Check storage, authorization and hybrid proof boundaries
         run: python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
 
+      - name: Verify encrypted LEANN persistence and bounded graph serialization
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        run: >-
+          zig build leann-storage-test lib-vectorindex-test
+          -Dtest-filter='leann: serialization' -Dtest-filter='leann: rabitq serialization'
+          -Dcpu=baseline -Dstrip=true -j1 --summary all
+
       - name: Verify Zig source cache round trip
         env:
           ANTFLY_TEST_ZIG: zig

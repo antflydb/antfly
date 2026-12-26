@@ -24,16 +24,28 @@ from test_file_encryption import write_ring
 import antfly_embedded as af
 
 
-@pytest.mark.parametrize("protected", [False, True], ids=["ordinary-control", "enrolled-directory"])
-def test_directory_leann_store_restore_and_cold_search(require_native, tmp_path, protected):
+@pytest.mark.parametrize(
+    ("source_protected", "target_protected", "profile"),
+    [
+        pytest.param(False, False, af.Profile.NATIVE, id="ordinary-control"),
+        pytest.param(True, True, af.Profile.NATIVE, id="enrolled-directory"),
+        pytest.param(False, True, af.Profile.HOSTED, id="hosted-plaintext-migration"),
+        pytest.param(True, True, af.Profile.HOSTED, id="hosted-independent-keyrings"),
+    ],
+)
+@pytest.mark.parametrize("name", ["default", "reports"])
+@pytest.mark.parametrize("stream", [True, False], ids=["encrypted-stream", "memory"])
+def test_directory_leann_store_restore_and_cold_search(
+    require_native, tmp_path, source_protected, target_protected, profile, name, stream
+):
     marker = "predicate-" + secrets.token_hex(24)
     archive = tmp_path / "backup.afe"
     archive_ring = write_ring(tmp_path / "archive.json")
 
-    def mount(name):
-        opts = {"storage": af.Storage.DIRECTORY}
+    def mount(owner, protected):
+        opts = {"storage": af.Storage.DIRECTORY, "profile": profile}
         if protected:
-            opts.update(directory_owner=name, directory_keyring=write_ring(tmp_path / f"{name}.json"))
+            opts.update(directory_owner=owner, directory_keyring=write_ring(tmp_path / f"{owner}.json"))
         return opts
 
     def vector(i):
@@ -44,7 +56,7 @@ def test_directory_leann_store_restore_and_cold_search(require_native, tmp_path,
         result = table.search({"embeddings": {"profiles": vector(7)}, "indexes": ["profiles"], "limit": 1})
         assert result["responses"][0]["hits"]["hits"][0]["_id"] == marker
 
-    def check(directory):
+    def check(directory, protected):
         graphs = list(directory.rglob("leann.store"))
         assert len(graphs) == 1
         persisted = graphs[0].read_bytes()
@@ -52,10 +64,11 @@ def test_directory_leann_store_restore_and_cold_search(require_native, tmp_path,
         assert (marker.encode() in persisted) is (not protected)
 
     source, target = tmp_path / "source", tmp_path / "target"
-    src, dst = mount("writer"), mount("recovery")
+    src, dst = mount("writer", source_protected), mount("recovery", target_protected)
     with af.open(source, **src) as db:
-        db.create_table("reports", {})
-        with db.open_table("reports") as table:
+        if name != "default":
+            db.create_table(name, {})
+        with db.open_table(name) as table:
             table.add_index(
                 {
                     "name": "profiles",
@@ -83,14 +96,23 @@ def test_directory_leann_store_restore_and_cold_search(require_native, tmp_path,
             )
             table.run_until_idle()
             search(table)
-        db.backup_to_file(archive, keyring=archive_ring)
-    check(source)
-    with af.open(source, **src) as db, db.open_table("reports") as table:
+        if stream:
+            db.backup_to_file(archive, keyring=archive_ring)
+        else:
+            image = db.backup()
+    check(source, source_protected)
+    with af.open(source, **src) as db, db.open_table(name) as table:
         search(table)
     with af.open(target, **dst) as db:
-        db.import_encrypted_file(archive, keyring=archive_ring)
-    if protected:
+        if stream:
+            db.import_encrypted_file(archive, keyring=archive_ring)
+            archive.unlink()
+            archive_ring.unlink()
+        else:
+            db.import_backup(image)
+            del image
+    if source_protected:
         (tmp_path / "writer.json").unlink()
-    with af.open(target, **dst) as db, db.open_table("reports") as table:
+    with af.open(target, **dst) as db, db.open_table(name) as table:
         search(table)
-    check(target)
+    check(target, target_protected)

@@ -1269,9 +1269,7 @@ pub const LeannStore = struct {
         if (self.replicated) |state| {
             // Rebuilds are planned by the leader, never done locally.
             if (!self.dirty) return;
-            const bytes = try state.encode(self.alloc);
-            defer self.freeSerialized(bytes);
-            try self.persist(bytes);
+            try self.persist();
             self.durable_raft_index = state.applied_raft_index;
             self.dirty = false;
             return;
@@ -1283,9 +1281,7 @@ pub const LeannStore = struct {
             }
         }
         if (!self.dirty) return;
-        const bytes = try self.encode();
-        defer self.freeSerialized(bytes);
-        try self.persist(bytes);
+        try self.persist();
         self.dirty = false;
         self.elide_durable = self.elide_count;
     }
@@ -1326,26 +1322,32 @@ pub const LeannStore = struct {
 
     /// Atomically replaces the persisted file. Every write lands in a new
     /// file (temp + rename), which native backups rely on to pin it.
-    fn persist(self: *LeannStore, bytes: []const u8) !void {
-        if (self.opts.storage) |storage| {
-            if (self.graph_protection != null) {
-                if (std.fs.path.dirname(self.path)) |parent| try storage.createDirPath(parent);
-            }
+    fn persist(self: *LeannStore) !void {
+        if (self.graph_protection) |*scope| {
+            const storage = self.opts.storage orelse return error.InvalidArgument;
+            if (std.fs.path.dirname(self.path)) |parent| try storage.createDirPath(parent);
             var sink = try storage.beginAtomicWrite(self.alloc, self.path);
             var sink_active = true;
             defer if (sink_active) sink.abort();
-            if (self.graph_protection) |*scope| {
-                const encoder = try self.alloc.create(graph_cipher.Writer);
-                defer self.alloc.destroy(encoder);
-                try encoder.init(&sink, scope, @intFromBool(self.opts.replicated));
-                defer encoder.deinit();
-                var plaintext = encoder.sink();
-                try plaintext.appendSlice(bytes);
-                try encoder.finish();
-            } else try sink.appendSlice(bytes);
+            const encoder = try self.alloc.create(graph_cipher.Writer);
+            defer self.alloc.destroy(encoder);
+            try encoder.init(&sink, scope, @intFromBool(self.opts.replicated));
+            defer encoder.deinit();
+            var stream: graph_cipher.Writer.Stream = .{ .encoder = encoder };
+            self.writeEncoded(&stream.writer) catch |err| return stream.err orelse err;
+            try encoder.finish();
             sink_active = false;
-            try sink.finish();
-            return;
+            return sink.finish();
+        }
+        const bytes = try self.encode();
+        defer self.freeSerialized(bytes);
+        if (self.opts.storage) |storage| {
+            var sink = try storage.beginAtomicWrite(self.alloc, self.path);
+            sink.appendSlice(bytes) catch |err| {
+                sink.abort();
+                return err;
+            };
+            return sink.finish();
         }
         try writeFileAtomicallyDurable(self.alloc, self.io, self.path, bytes);
     }
@@ -1370,7 +1372,16 @@ pub const LeannStore = struct {
     fn encode(self: *const LeannStore) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(self.alloc);
         defer w.deinit();
-        const wr = &w.writer;
+        try self.writeEncoded(&w.writer);
+        return w.toOwnedSlice();
+    }
+
+    fn writeEncoded(self: *const LeannStore, out: *std.Io.Writer) !void {
+        if (self.replicated) |state| return state.writeEncoded(self.alloc, out);
+        var buffer: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
+        var checked = out.hashed(@import("antfly_hash").Crc32.init(), &buffer);
+        const wr = &checked.writer;
         try wr.writeAll(magic);
         try wr.writeInt(u32, format_version, .little);
         try wr.writeInt(u32, self.opts.dims, .little);
@@ -1388,11 +1399,9 @@ pub const LeannStore = struct {
             for (p.vector) |f| try wr.writeInt(u32, @bitCast(f), .little);
         }
         if (self.index) |*index| {
-            const blob = try index.serialize(self.alloc);
-            defer self.alloc.free(blob);
             try wr.writeByte(1);
-            try wr.writeInt(u64, blob.len, .little);
-            try wr.writeAll(blob);
+            try wr.writeInt(u64, try index.serializedSize(), .little);
+            try index.writeSerialized(wr);
         } else try wr.writeByte(0);
         try wr.writeInt(u32, @intCast(self.elide_count), .little);
         var elide_node = self.elide_first;
@@ -1402,9 +1411,8 @@ pub const LeannStore = struct {
             try wr.writeAll(e.key);
             try wr.writeInt(u64, e.digest, .little);
         }
-        const crc = @import("antfly_hash").Crc32.hash(w.written());
-        try wr.writeInt(u32, crc, .little);
-        return w.toOwnedSlice();
+        try wr.flush();
+        try out.writeInt(u32, checked.hasher.final(), .little);
     }
 
     fn decode(self: *LeannStore, bytes: []const u8) !void {
@@ -2657,4 +2665,49 @@ test "directory LEANN graph authenticates checkpoint bytes and pending vectors o
     captured[45] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "snapshot/" ++ file_name, .data = captured });
     try testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, copy, opts));
+}
+
+test "protected LEANN sync streams both writer roles within a fixed allocation budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
+    defer parent.deinit();
+    const scratch = try a.alloc(u8, 512 * 1024);
+    defer a.free(scratch);
+    const metadata = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(metadata);
+    @memset(metadata, 'm');
+    for ([_]bool{ false, true }) |replicated| {
+        const opts = Options{
+            .directory_index = .{ .parent = &parent, .name = "profiles" },
+            .dims = 16,
+            .metric = .l2_squared,
+            .replicated = replicated,
+        };
+        const store = try LeannStore.open(a, io, root, opts);
+        defer store.deinit();
+        const items = [_]TestItem{.{ .vector_id = 1, .metadata = metadata, .vector = &@as([16]f32, @splat(1.0)) }};
+        try store.apply(&items, &.{});
+        const expected = try store.encode();
+        defer store.freeSerialized(expected);
+        try std.testing.expect(expected.len > scratch.len);
+        {
+            var bounded = std.heap.FixedBufferAllocator.init(scratch);
+            store.alloc = bounded.allocator();
+            defer store.alloc = a;
+            try store.sync();
+        }
+        const actual = (try store.readPersisted()).?;
+        defer store.freeSerialized(actual);
+        try std.testing.expectEqualSlices(u8, expected, actual);
+        const reopened = try LeannStore.open(a, io, root, opts);
+        defer reopened.deinit();
+        if (reopened.replicated) |state| {
+            try std.testing.expectEqual(@as(?u64, 1), state.bindings.get(metadata));
+        } else try std.testing.expectEqual(@as(u64, 1), reopened.liveCount());
+    }
 }

@@ -378,8 +378,6 @@ pub const Replica = struct {
     }
 
     fn encodeGeneration(alloc: Allocator, kept: []const []const u8, digests: []const u64, index: *const leann.Index) ![]u8 {
-        const graph = try index.serialize(alloc);
-        defer alloc.free(graph);
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
         const wr = &w.writer;
@@ -390,7 +388,7 @@ pub const Replica = struct {
             try writeBytes(wr, k);
             try wr.writeInt(u64, dg, .little);
         }
-        try writeBytes(wr, graph);
+        try writeGraph(wr, index, try index.serializedSize());
         return w.toOwnedSlice();
     }
 
@@ -867,17 +865,44 @@ pub const Replica = struct {
     pub fn encodeState(self: *const Replica, alloc: Allocator) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
-        const wr = &w.writer;
+        try self.writeState(alloc, &w.writer, try self.graphSize());
+        return w.toOwnedSlice();
+    }
+
+    fn graphSize(self: *const Replica) !u64 {
+        return if (self.index) |*index| try index.serializedSize() else 0;
+    }
+
+    fn writeGraph(wr: *std.Io.Writer, index: *const leann.Index, size: u64) !void {
+        try wr.writeInt(u32, std.math.cast(u32, size) orelse return error.FileTooBig, .little);
+        try index.writeSerialized(wr);
+    }
+
+    /// Length-prefixed state for a replicated store. Only the key ordering
+    /// needs scratch space. The graph and buffered vectors go straight to wr.
+    pub fn writeFramedState(self: *const Replica, alloc: Allocator, wr: *std.Io.Writer) !void {
+        const graph_size = try self.graphSize();
+        // Magic, generation, version, three counts and the graph flag.
+        var size: u64 = 8 + 8 + 8 + 3 * 4 + 1;
+        for (self.keys.items) |key| size += 4 + key.len;
+        if (self.index != null) size += 4 + graph_size;
+        for (self.buffer_keys.items, self.buffer_vectors.items) |key, vector|
+            size += 4 + key.len + 4 * vector.len;
+        var it = self.digest_of.keyIterator();
+        while (it.next()) |key| size += 4 + key.*.len + 8;
+        try wr.writeInt(u32, std.math.cast(u32, size) orelse return error.FileTooBig, .little);
+        try self.writeState(alloc, wr, graph_size);
+    }
+
+    fn writeState(self: *const Replica, alloc: Allocator, wr: *std.Io.Writer, graph_size: u64) !void {
         try wr.writeAll("LEANNRPL");
         try wr.writeInt(u64, self.generation, .little);
         try wr.writeInt(u64, self.version, .little);
         try wr.writeInt(u32, @intCast(self.keys.items.len), .little);
         for (self.keys.items) |k| try writeBytes(wr, k);
         if (self.index) |*index| {
-            const graph = try index.serialize(alloc);
-            defer alloc.free(graph);
             try wr.writeByte(1);
-            try writeBytes(wr, graph);
+            try writeGraph(wr, index, graph_size);
         } else try wr.writeByte(0);
         try wr.writeInt(u32, @intCast(self.buffer_keys.items.len), .little);
         for (self.buffer_keys.items, self.buffer_vectors.items) |k, v| {
@@ -900,7 +925,6 @@ pub const Replica = struct {
             try writeBytes(wr, k);
             try wr.writeInt(u64, self.digest_of.get(k).?, .little);
         }
-        return w.toOwnedSlice();
     }
 
     pub fn decodeState(alloc: Allocator, opts: Options, bytes: []const u8) !Replica {

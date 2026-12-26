@@ -56,6 +56,30 @@ pub const Writer = struct {
         self.pages_writer.deinit();
     }
 
+    /// Sequential encoders can stream directly into the page buffer.
+    /// Keep the destination error across the std.Io.Writer boundary.
+    pub const Stream = struct {
+        encoder: *Writer,
+        err: ?anyerror = null,
+        writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Stream = @fieldParentPtr("writer", w);
+            var consumed: usize = 0;
+            for (data, 0..) |part, i| {
+                const repeat = if (i + 1 == data.len) splat else 1;
+                for (0..repeat) |_| {
+                    self.encoder.pages_writer.append(part) catch |err| {
+                        self.err = err;
+                        return error.WriteFailed;
+                    };
+                    consumed += part.len;
+                }
+            }
+            return consumed;
+        }
+    };
+
     pub fn sink(self: *Writer) table.TableSink {
         return .{ .ptr = self, .vtable = &.{ .len = len, .append_slice = append, .append_byte = appendByte, .write_at = patch } };
     }

@@ -577,15 +577,17 @@ pub fn create(b: *std.Build) ?Artifacts {
     }) });
     b.step("lib-tile-test", "Run shared portable Tile operation tests").dependOn(&b.addRunArtifact(shared_tile_tests).step);
     const leann_storage_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/storage/leann_store.zig"),
+        .root_source_file = b.path("pkg/antfly-embedded/src/leann_storage_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    leann_storage_mod.addImport("antfly_vector", vector_mod);
-    leann_storage_mod.addImport("antfly_vectorindex", vectorindex_mod);
-    leann_storage_mod.addImport("antfly_hash", hash_mod);
-    leann_storage_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
-    const leann_storage_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = leann_storage_mod });
+    production_antfly_imports.configureStorage(b, leann_storage_mod, true);
+    production_antfly_imports.storage_boundary.configureSources(leann_storage_mod, false, false);
+    const leann_storage_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .filters = &.{"storage.leann_"},
+        .root_module = leann_storage_mod,
+    });
     b.step("leann-storage-test", "Run local and replicated LEANN storage tests")
         .dependOn(&b.addRunArtifact(leann_storage_tests).step);
 

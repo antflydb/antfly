@@ -836,14 +836,20 @@ pub const ReplicatedState = struct {
     pub fn encode(self: *const ReplicatedState, alloc: Allocator) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
-        const wr = &w.writer;
+        try self.writeEncoded(alloc, &w.writer);
+        return w.toOwnedSlice();
+    }
+
+    pub fn writeEncoded(self: *const ReplicatedState, alloc: Allocator, out: *std.Io.Writer) !void {
+        var buffer: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
+        var checked = out.hashed(@import("antfly_hash").Crc32.init(), &buffer);
+        const wr = &checked.writer;
         try wr.writeAll(magic);
         try wr.writeInt(u32, format_version, .little);
         try wr.writeInt(u64, self.applied_raft_index, .little);
         try wr.writeInt(u64, self.generation_floor, .little);
-        const state = try self.replica.encodeState(alloc);
-        defer alloc.free(state);
-        try writeBytes(wr, state);
+        try self.replica.writeFramedState(alloc, wr);
         try wr.writeInt(u32, self.bindings.count(), .little);
         var it = self.bindings.iterator();
         while (it.next()) |e| {
@@ -862,9 +868,8 @@ pub const ReplicatedState = struct {
             try writeBytes(wr, e.key_ptr.*);
             try wr.writeInt(u64, e.value_ptr.*, .little);
         }
-        const crc = @import("antfly_hash").Crc32.hash(w.written());
-        try wr.writeInt(u32, crc, .little);
-        return w.toOwnedSlice();
+        try wr.flush();
+        try out.writeInt(u32, checked.hasher.final(), .little);
     }
 
     pub fn decode(alloc: Allocator, opts: Options, bytes: []const u8) !ReplicatedState {
