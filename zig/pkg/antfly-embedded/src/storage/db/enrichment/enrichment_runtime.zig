@@ -3059,6 +3059,8 @@ fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
         error.EmbedRequestFailed,
         error.InferenceEndpointAccessDenied,
         error.ReadRequestFailed,
+        error.InvalidImageDimensions,
+        error.ImageAspectRatioExceeded,
         error.ReadOutputTruncated,
         error.UnsupportedInferenceFeature,
         error.InferenceOutputIncomplete,
@@ -4430,7 +4432,7 @@ fn extractionRetryStage(err: anyerror) reprocess_intent.RetryStage {
         error.PdfPreparationTimeout => .pdf_prepare,
         error.PdfInspectionTimeout => .pdf_inspect,
         error.PdfRenderTimeout, error.RenderWorkerMemoryLimitExceeded, error.RenderBatchAdmissionExceeded, error.RenderedPageOutputTooLarge => .pdf_render,
-        error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.ReadTransientFailure, error.ReadRateLimited, error.ReadRequestFailed, error.ReadOutputTruncated, error.InferenceUpstreamRateLimited => .ocr,
+        error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.ReadTransientFailure, error.ReadRateLimited, error.ReadRequestFailed, error.ReadOutputTruncated, error.InferenceUpstreamRateLimited, error.InvalidImageDimensions, error.ImageAspectRatioExceeded => .ocr,
         error.ArtifactPublicationPending, error.PublicationEncoderAdmissionDenied => .publication,
         else => .enrichment,
     };
@@ -25696,7 +25698,12 @@ fn recoveryInvocationFailure(
 ) !RegionRecoveryOutcome {
     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
     const cause = assetProviderFailure(runtime, scoped, err);
-    if (cause == error.Timeout or cause == error.ReadRequestTimeout or cause == error.ReadExecutionTimeout) return .{ .failed = cause };
+    // A singleton can throw instead of returning a per-item rejection.
+    // Preserve primary evidence on either transport, even with a retry hint.
+    switch (cause) {
+        error.Timeout, error.ReadRequestTimeout, error.ReadExecutionTimeout, error.InvalidImageDimensions, error.ImageAspectRatioExceeded => return .{ .failed = cause },
+        else => {},
+    }
     if (cause == error.ReadModelLoadTimeout) {
         if (!yieldGeneratedFailure(runtime, fingerprint, cause)) return .{ .failed = cause };
         noteExtractionRetry(runtime, fingerprint, .ocr, cause, retry_after_ms);
@@ -49216,6 +49223,9 @@ test "PDF evidence encoded recovery crop honors a singleton-only reader route" {
     for ([_]bool{ true, false }) |retryable| {
         const outcome = try recoveryInvocationFailure(&runtime, producer, 0, error.Timeout, retryable, null);
         try std.testing.expectEqual(error.Timeout, outcome.failed);
+        for ([_]anyerror{ error.InvalidImageDimensions, error.ImageAspectRatioExceeded }) |cause| {
+            try std.testing.expectEqual(cause, (try recoveryInvocationFailure(&runtime, producer, 0, cause, retryable, null)).failed);
+        }
     }
     try std.testing.expectEqual(error.ReadRequestTimeout, (try recoveryInvocationFailure(&runtime, producer, 0, cropInvocationCause(error.EnrichmentWaitTimeout, 0), true, null)).failed);
     try std.testing.expectEqual(error.ReadExecutionTimeout, (try recoveryInvocationFailure(&runtime, producer, 0, error.ReadExecutionTimeout, true, null)).failed);

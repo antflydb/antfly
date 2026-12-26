@@ -410,6 +410,15 @@ Leave multi-region retry slots unchanged. Never accept a conflicting stamp
 from the new reading.
 
 A footer alone can trigger a search for localized strokes above the footer.
+For a framed heading, measure strokes in a shallow probe and include at least
+one detail tile (48 pixels) of vertical context for transcription. Shift the
+crop within the admitted raster above the footer. Record that exact geometry.
+When a model rejects image dimensions or aspect ratio, report a terminal
+HTTP 400 with the specific error code. An optional recovery rejection keeps
+the primary reading for review and consumes no further attempts. Recognize
+the exact legacy HTTP 500 geometry envelope during a rolling upgrade.
+Capacity and model warmup errors retain their separate retry policies.
+
 Uncertain geometry keeps the full alternate view. Barcode orientation
 requires two distinct scanlines with matching checksums, payload and
 direction. Agreement with a reader requires a complete identifier token.
