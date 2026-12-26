@@ -375,3 +375,45 @@ behavior.
   (`09083e75f6447d1efc4284c07460846e828f723c2536d37c3f58bd9abde7c313`)
   with the worktree SDK. This includes kind fixture tests and offline
   cloud evidence checks. Live kind, GCP and AWS operations were excluded.
+
+### QuePaxa replay, authorization and checkpoint sampling
+
+- On encrypted APFS on spiderbeetle, the `28495232b3` CLI built in
+  82/82 steps with Zig 0.17.0, ReleaseFast, strip enabled, Metal and
+  CUDA disabled. Its SHA-256 was
+  `394261f3a7f4c377adb17716aec8ccc04e88fa8aaeeef239ec9cf19fa9572e8e`.
+  The 300-profile `quepaxa-mixed-cold` run reached rolling verification
+  but failed after 358 seconds. The verifier could not establish complete,
+  unchanged application checkpoints. The original error did not distinguish
+  a missing voter from concurrent publication. No restart was authorized
+  by the failing check.
+- At `b771e58539`, followers and quorum read repair can reuse the one frame
+  just persisted with a decision. They recheck slot identity, decision,
+  request and payload digest before use. A different cursor or configuration
+  selects the normal WAL reader. Stripped Debug on the same host passed
+  58 QuePaxa protocol and 44 shard HTTP cases. The range tests check WAL
+  read counts, including retry after a writer handoff.
+- At `8c879c595f`, remote graph and ranked contexts include physical index
+  producers even after declaration removal. The stored text selector
+  `_all` round-trips without widening projection field syntax. The two
+  row-filter runs passed 32 and 58 cases. The metadata proof suite passed
+  56 cases, including activation retention starting at protocol 335 and
+  fingerprint validation from version 316. These were stripped Debug runs.
+  The Python architecture suite passed 177 tests and 857 subtests,
+  including top-level database file operations, audience propagation and
+  activation checks on both consensus backends.
+- At `c3fd76e802`, rolling recovery resolves every audited scope and WAL
+  selector before sampling live cursors. Incomplete rosters, stale
+  inventory and changing checkpoints produce separate failures. The
+  verifier keeps the same generation checks through publication. Offline
+  macOS tests with the prebuilt binaries identified above passed 5,007
+  tests and 147 subtests across 20 suites, including the three selector
+  formats with a checkpoint replaced mid-read.
+- The updated stripped Debug CLI built in 84/84 steps, SHA-256
+  `970f1778be62ef5c69f9aa3927d5a2c79f82c4621e3026697429385f6a6e051b`.
+  Two encrypted APFS cold attempts stopped during initial load. The traced
+  run failed in 252 seconds and the untraced run in 318 seconds. Both
+  timed out waiting for a profile ranking while the public API reported
+  pending enrichment. The untraced run last reported 256 indexed profiles
+  out of 288 expected on all three voters. Neither attempt reached voter
+  replacement or tested the new rolling checkpoint capture.
