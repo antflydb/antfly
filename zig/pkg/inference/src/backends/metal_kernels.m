@@ -1870,25 +1870,42 @@ typedef struct {
 
 // How a greedy step scores a Q6_K vocabulary head. Both are exact.
 typedef enum {
+    // ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN decides; unset, every row.
     ANTFLY_METAL_Q6_SCREEN_UNRESOLVED = 0,
     // Every row scored from the checkpoint's blocks.
     ANTFLY_METAL_Q6_SCREEN_OFF,
     // Rows screened by a Q4_0 copy of the head (0.69 of its size, 216 MB for
     // E2B and 360 for E4B), built at the first greedy step, then the rows
-    // that can still win rescored. Opt-in: ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4.
+    // that can still win rescored. Forced by
+    // ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4.
     ANTFLY_METAL_Q6_SCREEN_Q4_PROXY,
+    // The environment decides; unset, the Q4_0 proxy, except while a
+    // long-prompt request holds the screen (no copy is built then, and a
+    // built one is released). The default of the models that declare it.
+    ANTFLY_METAL_Q6_SCREEN_Q4_PROXY_DEFAULT,
 } antfly_metal_q6_screen_mode;
 
 typedef struct {
     id<MTLComputePipelineState> pack, seed, refine, survivors;
     id<MTLBuffer> source, proxy, bounds, limits, survivor_counts;
     antfly_metal_q6_screen_mode mode;
+    // Long-prompt requests in flight (`antfly_metal_decode_runtime_hold_q6_head_screen`).
+    uint32_t holds;
     uint64_t traced_tokens;
     bool trace, trace_print;
     id<MTLCommandBuffer> preparation;
     size_t source_offset, slot;
     uint64_t generation;
 } antfly_metal_q6_screen;
+
+// Drops the derived buffers. Frames that read them hold their own references.
+static void antfly_metal_q6_screen_release(antfly_metal_q6_screen *screen) {
+    screen->source = nil;
+    screen->proxy = nil;
+    screen->bounds = nil;
+    screen->limits = nil;
+    screen->preparation = nil;
+}
 
 // Spans that fit one inline `setBytes` argument (2 KiB with the count).
 #define ANTFLY_METAL_PREFILL_VISIBLE_SPAN_CAPACITY 255u
@@ -31499,13 +31516,7 @@ static void antfly_metal_decode_runtime_set_quant_linear_descriptor(
 ) {
     if (runtime == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || values_per_block == 0) return;
     // Rebinding a prepared slot also retires its derived weight buffers.
-    if (runtime->q6_screen.source != nil && runtime->q6_screen.slot == slot) {
-        runtime->q6_screen.source = nil;
-        runtime->q6_screen.proxy = nil;
-        runtime->q6_screen.bounds = nil;
-        runtime->q6_screen.limits = nil;
-        runtime->q6_screen.preparation = nil;
-    }
+    if (runtime->q6_screen.source != nil && runtime->q6_screen.slot == slot) antfly_metal_q6_screen_release(&runtime->q6_screen);
     runtime->quant_linear_formats[slot] = format;
     runtime->quant_linear_values_per_block[slot] = values_per_block;
     runtime->quant_linear_bytes_per_block[slot] = bytes_per_block;
@@ -31516,13 +31527,7 @@ static void antfly_metal_decode_runtime_set_quant_linear_descriptor(
 static void antfly_metal_decode_runtime_clear_quant_linear_descriptor(antfly_metal_decode_runtime *runtime, size_t slot) {
     antfly_metal_decode_runtime_set_quant_linear_descriptor(runtime, slot, ANTFLY_METAL_QUANT_FORMAT_UNSUPPORTED, 1u, 0u, 0u);
     if (runtime == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return;
-    if (runtime->q6_screen.source != nil && runtime->q6_screen.slot == slot) {
-        runtime->q6_screen.source = nil;
-        runtime->q6_screen.proxy = nil;
-        runtime->q6_screen.bounds = nil;
-        runtime->q6_screen.limits = nil;
-        runtime->q6_screen.preparation = nil;
-    }
+    if (runtime->q6_screen.source != nil && runtime->q6_screen.slot == slot) antfly_metal_q6_screen_release(&runtime->q6_screen);
     antfly_metal_decode_runtime_invalidate_q8_qkv_pack_slot(runtime, slot);
     antfly_metal_binding_generation_advance(runtime,1,slot);
     runtime->quant_linear_weight_buffers[slot] = nil;
@@ -50828,17 +50833,52 @@ static int antfly_metal_encode_argmax_logits_suppress_on_encoder(
     return antfly_metal_encode_argmax_logits_suppress_on_encoder_at(runtime, encoder, logits_buffer, logits_offset, out_dim, suppress_buffer, suppress_count, 0, 0, failure_code);
 }
 
+// ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4 or =off forces that screen;
+// anything else leaves the runtime's configured default.
 static antfly_metal_q6_screen_mode antfly_metal_q6_screen_mode_from_env(void) {
     const char *setting = getenv("ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN");
-    return setting != NULL && strcmp(setting, "q4") == 0 ? ANTFLY_METAL_Q6_SCREEN_Q4_PROXY : ANTFLY_METAL_Q6_SCREEN_OFF;
+    if (setting == NULL) return ANTFLY_METAL_Q6_SCREEN_UNRESOLVED;
+    if (strcmp(setting, "q4") == 0) return ANTFLY_METAL_Q6_SCREEN_Q4_PROXY;
+    if (strcmp(setting, "off") == 0) return ANTFLY_METAL_Q6_SCREEN_OFF;
+    return ANTFLY_METAL_Q6_SCREEN_UNRESOLVED;
 }
 
-// 0 follows the environment; 1 off, 2 the Q4_0 proxy. Takes effect at the
-// next greedy step.
+static bool antfly_metal_q6_screen_uses_proxy(const antfly_metal_q6_screen *screen) {
+    switch (screen->mode) {
+        case ANTFLY_METAL_Q6_SCREEN_OFF: return false;
+        case ANTFLY_METAL_Q6_SCREEN_Q4_PROXY: return true;
+        default: break;
+    }
+    const antfly_metal_q6_screen_mode forced = antfly_metal_q6_screen_mode_from_env();
+    if (forced != ANTFLY_METAL_Q6_SCREEN_UNRESOLVED) return forced == ANTFLY_METAL_Q6_SCREEN_Q4_PROXY;
+    return screen->mode == ANTFLY_METAL_Q6_SCREEN_Q4_PROXY_DEFAULT && screen->holds == 0;
+}
+
+// 0 follows the environment (unset: off); 1 off, 2 the Q4_0 proxy, both
+// regardless of the environment; 3 follows the environment (unset: the
+// proxy outside long-prompt holds). Takes effect at the next greedy step.
 int antfly_metal_configure_q6_head_screen(antfly_metal_decode_runtime *runtime, int mode) {
-    if (runtime == NULL || mode < 0 || mode > 2) return -1;
+    if (runtime == NULL || mode < 0 || mode > 3) return -1;
     runtime->q6_screen.mode = (antfly_metal_q6_screen_mode)mode;
     return 0;
+}
+
+// A request whose prompt reaches the long-prompt threshold holds the screen
+// from before its prefill to its end: the default mode builds no proxy while
+// any hold is open, and the first hold releases a built one, so the copy is
+// never resident beside a long request's cache and prefill workspace. A
+// forced mode is unaffected. Returns the open holds after the call.
+int antfly_metal_decode_runtime_hold_q6_head_screen(antfly_metal_decode_runtime *runtime, int hold) {
+    if (runtime == NULL) return -1;
+    antfly_metal_q6_screen *screen = &runtime->q6_screen;
+    if (hold) {
+        if (screen->holds == UINT32_MAX) return -1;
+        if (screen->holds++ == 0 && !antfly_metal_q6_screen_uses_proxy(screen)) antfly_metal_q6_screen_release(screen);
+    } else {
+        if (screen->holds == 0) return -1;
+        --screen->holds;
+    }
+    return (int)screen->holds;
 }
 
 static int antfly_metal_encode_greedy_q6_projection(
@@ -50848,11 +50888,10 @@ static int antfly_metal_encode_greedy_q6_projection(
 ) {
     const size_t width = descriptor->in_dim, vocab = descriptor->out_dim;
     antfly_metal_q6_screen *screen = &runtime->q6_screen;
-    if (screen->mode == ANTFLY_METAL_Q6_SCREEN_UNRESOLVED) screen->mode = antfly_metal_q6_screen_mode_from_env();
     id<MTLBuffer> proxy = screen->proxy;
     id<MTLBuffer> bounds = screen->bounds;
     id<MTLBuffer> limits = screen->limits;
-    if (screen->mode != ANTFLY_METAL_Q6_SCREEN_Q4_PROXY ||
+    if (!antfly_metal_q6_screen_uses_proxy(screen) ||
         descriptor->format != ANTFLY_METAL_QUANT_FORMAT_Q6_K || descriptor->rows != 1 ||
         (width != 1536 && width != 2560) || vocab != 262144 || suppress_count > UINT32_MAX ||
         runtime->q6_k_reduce_pipeline == nil || runtime->q4_0_reduce_nr4_nsg4_pipeline == nil ||

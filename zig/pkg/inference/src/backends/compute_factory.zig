@@ -108,6 +108,12 @@ pub const MetalPolicy = struct {
     /// summation order than the serial one; declared by models whose tokens
     /// were checked under it.
     parallel_row_norms: bool = false,
+    /// Greedy steps screen a Q6_K vocabulary head through a Q4_0 copy of it
+    /// unless a long-prompt request is in flight
+    /// (`metal_runtime.Q6HeadScreen.proxy_by_default`); the environment
+    /// still forces either screen. Exact either way; the copy is memory
+    /// spent for speed, declared by models whose step it pays for.
+    greedy_head_screen: bool = false,
 };
 
 /// Exact caller allocator request for the ORIGINAL receiving-header
@@ -168,6 +174,8 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
         metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
         metal_runtime.antfly_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
         metal_runtime.antfly_metal_decode_runtime_set_parallel_row_norms(raw, @intFromBool(policy.parallel_row_norms));
+        const screen: metal_runtime.Q6HeadScreen = if (policy.greedy_head_screen) .proxy_by_default else .follow_environment;
+        _ = metal_runtime.antfly_metal_configure_q6_head_screen(raw, @backingInt(screen));
     }
     return compute.ownedComputeBackend();
 }

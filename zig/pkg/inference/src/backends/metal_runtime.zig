@@ -20511,9 +20511,18 @@ pub extern fn antfly_metal_decode_runtime_begin_embedding_workspace(runtime: ?*R
 pub extern fn antfly_metal_decode_runtime_end_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_trim_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_embedding_workspace_bytes(runtime: ?*RawMetalDecodeRuntime) usize;
-/// 0 follows ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN; 1 off (the default),
-/// 2 the Q4_0 proxy screen.
+/// How a greedy step scores a Q6_K vocabulary head
+/// (`antfly_metal_configure_q6_head_screen`). `follow_environment` and
+/// `proxy_by_default` let ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4|off force
+/// either screen; unset, the first scores every row and the second screens
+/// by a Q4_0 copy of the head outside long-prompt holds. `off` and
+/// `q4_proxy` ignore the environment.
+pub const Q6HeadScreen = enum(c_int) { follow_environment = 0, off = 1, q4_proxy = 2, proxy_by_default = 3 };
 pub extern fn antfly_metal_configure_q6_head_screen(runtime: ?*RawMetalDecodeRuntime, mode: c_int) c_int;
+/// Open (1) or close (0) a long-prompt hold: while one is open the
+/// `proxy_by_default` screen builds no Q4_0 copy, and opening the first
+/// releases a built one. Returns the open holds, or -1.
+pub extern fn antfly_metal_decode_runtime_hold_q6_head_screen(runtime: ?*RawMetalDecodeRuntime, hold: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_greedy_head_screen(
     runtime: ?*RawMetalDecodeRuntime,
     count_rows: c_int,
@@ -48148,8 +48157,6 @@ const TestQ6HeadRow = struct {
 
 const TestQ6HeadResult = struct { token: u32, rescored: u32, proxy_bytes: usize, bound_bytes: usize };
 
-const TestQ6Screen = enum(c_int) { off = 1, q4_proxy = 2 };
-
 /// Greedy token of a 262,144-row Q6_K head of width 1,536 whose rows are zero
 /// except `rows`, for an input of alternating +1 and -1. Every weight shares
 /// `scale`, so a row scores `scale` times the signed sum of (level - 32).
@@ -48158,7 +48165,7 @@ fn testGreedyQ6Head(runtime: *RawMetalDecodeRuntime, scale: f16, rows: []const T
 }
 
 /// As `testGreedyQ6Head` with a chosen screen.
-fn testGreedyQ6HeadWith(runtime: *RawMetalDecodeRuntime, screen: TestQ6Screen, scale: f16, rows: []const TestQ6HeadRow) !TestQ6HeadResult {
+fn testGreedyQ6HeadWith(runtime: *RawMetalDecodeRuntime, screen: Q6HeadScreen, scale: f16, rows: []const TestQ6HeadRow) !TestQ6HeadResult {
     try std.testing.expectEqual(@as(c_int, 0), antfly_metal_configure_q6_head_screen(runtime, @backingInt(screen)));
     const width = 1536;
     const vocab = 262144;
@@ -48321,6 +48328,68 @@ test "metal greedy Q6_K head is exhaustive unless the Q4_0 proxy screen is asked
     const screened = try testGreedyQ6HeadWith(runtime, .q4_proxy, 1.0 / 64.0, &rows);
     try std.testing.expectEqual(exhaustive.token, screened.token);
     try std.testing.expectEqual(@as(usize, 262144 * (1536 / 32) * 18), screened.proxy_bytes);
+    // A runtime nobody configured follows the environment, unset: exhaustive.
+    if (std.c.getenv("ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN") != null) return;
+    var fresh_provider = try metal_native_provider.MetalNativeProvider.create();
+    defer fresh_provider.deinitOwned();
+    const fresh = fresh_provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const unconfigured = try testGreedyQ6HeadWith(fresh, .follow_environment, 1.0 / 64.0, &rows);
+    try std.testing.expectEqual(exhaustive.token, unconfigured.token);
+    try std.testing.expectEqual(@as(usize, 0), unconfigured.proxy_bytes + unconfigured.bound_bytes);
+}
+
+test "metal greedy Q6_K head's default proxy yields to long-prompt holds" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    // The environment forces a screen over the default; this test is about the default.
+    if (std.c.getenv("ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN") != null) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    const proxy_size: usize = 262144 * (1536 / 32) * 18;
+    const dense = [_][2]u8{ .{ 1, 0 }, .{ 2, 41 }, .{ 4, 17 }, .{ 9, 60 } };
+    const other = [_][2]u8{ .{ 1, 0 }, .{ 2, 42 }, .{ 4, 17 }, .{ 9, 59 } };
+    const rows = [_]TestQ6HeadRow{ .{ .id = 31, .levels = &dense }, .{ .id = 250000, .levels = &other } };
+
+    // No hold: the default screens through the proxy.
+    const short = try testGreedyQ6HeadWith(runtime, .proxy_by_default, 1.0 / 64.0, &rows);
+    try std.testing.expectEqual(proxy_size, short.proxy_bytes);
+
+    // The first hold releases the built copy before the long prefill.
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_hold_q6_head_screen(runtime, 1));
+    var proxy_bytes: usize = 1;
+    var bound_bytes: usize = 1;
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_greedy_head_screen(runtime, 0, &proxy_bytes, &bound_bytes, null));
+    try std.testing.expectEqual(@as(usize, 0), proxy_bytes + bound_bytes);
+
+    // Held, greedy steps score every row and build nothing, with the same token.
+    const long = try testGreedyQ6HeadWith(runtime, .proxy_by_default, 1.0 / 64.0, &rows);
+    try std.testing.expectEqual(short.token, long.token);
+    try std.testing.expectEqual(@as(usize, 0), long.proxy_bytes + long.bound_bytes);
+
+    // Holds nest; the proxy comes back only when the last closes.
+    try std.testing.expectEqual(@as(c_int, 2), antfly_metal_decode_runtime_hold_q6_head_screen(runtime, 1));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_hold_q6_head_screen(runtime, 0));
+    const still = try testGreedyQ6HeadWith(runtime, .proxy_by_default, 1.0 / 64.0, &rows);
+    try std.testing.expectEqual(@as(usize, 0), still.proxy_bytes);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_hold_q6_head_screen(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, -1), antfly_metal_decode_runtime_hold_q6_head_screen(runtime, 0));
+    const after = try testGreedyQ6HeadWith(runtime, .proxy_by_default, 1.0 / 64.0, &rows);
+    try std.testing.expectEqual(short.token, after.token);
+    try std.testing.expectEqual(proxy_size, after.proxy_bytes);
+
+    // A forced proxy ignores holds: it is neither released nor skipped.
+    _ = try testGreedyQ6HeadWith(runtime, .q4_proxy, 1.0 / 64.0, &rows);
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_hold_q6_head_screen(runtime, 1));
+    defer _ = antfly_metal_decode_runtime_hold_q6_head_screen(runtime, 0);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_greedy_head_screen(runtime, 0, &proxy_bytes, null, null));
+    try std.testing.expectEqual(proxy_size, proxy_bytes);
+    const forced = try testGreedyQ6HeadWith(runtime, .q4_proxy, 1.0 / 64.0, &rows);
+    try std.testing.expectEqual(short.token, forced.token);
+    try std.testing.expectEqual(proxy_size, forced.proxy_bytes);
 }
 
 test "metal native top-p samplers can select the nucleus crossing token" {

@@ -130,6 +130,21 @@ pub fn idleChunkCeilingForPrompt(
     return @min(ceiling, metal_deep_prompt_rows);
 }
 
+/// Whether a model's greedy steps screen its Q6_K head through a Q4_0 copy
+/// by default on Metal (`MetalPolicy.greedy_head_screen`): E4B's geometry,
+/// where the exhaustive head put its short request 0.8% behind llama.cpp's
+/// and the 360 MB copy puts it 2% ahead. E2B keeps the exhaustive head.
+pub fn metalGreedyHeadScreenByDefault(config: gpt_arch.Config) bool {
+    return gemma4E4bGeometry(config);
+}
+
+/// Whether a request goes without that copy (`MetalCompute.holdGreedyHeadScreen`):
+/// the prompts that take the 512-row chunks, where the copy would put the
+/// context-limit peak 20% over llama.cpp's instead of 7%.
+pub fn metalPromptHoldsGreedyHeadScreen(prompt_tokens: usize) bool {
+    return prompt_tokens >= metal_deep_prompt_tokens;
+}
+
 fn gemma4E4bGeometry(config: gpt_arch.Config) bool {
     return config.family == .gemma and config.hasPle() and config.num_attention_heads == 8 and
         config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.global_head_dim == 512 and
@@ -3361,6 +3376,48 @@ fn checkBatchLastHeadRows(cb: ComputeBackend, _: ComputeBackend) !void {
 
 test "prefill compact Native vocabulary rows match full head at unequal actual query ends" {
     try @import("../ops/media_residency_test.zig").onNative(CompiledPrefillFixture.populate, checkBatchLastHeadRows);
+}
+
+test "the greedy head's Q4_0 screen is E4B's default and long prompts go without it" {
+    var e4b = gpt_arch.Config{
+        .family = .gemma,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .sliding_window = 512,
+        .ple_hidden_size = 2560,
+    };
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(e4b));
+    e4b.hidden_size = 2560;
+    e4b.num_hidden_layers = 42;
+    e4b.intermediate_size = 10240;
+    e4b.num_kv_shared_layers = 18;
+    try std.testing.expect(metalGreedyHeadScreenByDefault(e4b));
+    var assistant = e4b;
+    assistant.gemma4_mtp_assistant = true;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(assistant));
+    const e2b = gpt_arch.Config{
+        .family = .gemma,
+        .hidden_size = 1536,
+        .num_hidden_layers = 35,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 1,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .intermediate_size = 6144,
+        .shared_layer_intermediate_size = 12288,
+        .num_kv_shared_layers = 20,
+        .sliding_window = 512,
+        .ple_hidden_size = 256,
+    };
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b));
+    // The hold starts where the 512-row chunks do.
+    try std.testing.expect(!metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens - 1));
+    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens));
+    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(130901));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens));
+    try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens - 1));
 }
 
 test "idle prefill ceiling applies only to qualified Gemma4 geometries" {

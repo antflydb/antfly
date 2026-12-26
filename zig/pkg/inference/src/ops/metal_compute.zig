@@ -3772,6 +3772,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime_mod.antfly_metal_configure_vision_row_norm(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
     }
 
+    /// Open or close a long-prompt hold on the greedy head's Q4_0 screen
+    /// (`antfly_metal_decode_runtime_hold_q6_head_screen`). True when the
+    /// runtime counted it; a caller that opened one closes it.
+    pub fn holdGreedyHeadScreen(cb: *const ops.ComputeBackend, hold: bool) bool {
+        if (!owns(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return metal_runtime_mod.antfly_metal_decode_runtime_hold_q6_head_screen(self.provider_impl.raw_decode_runtime, @intFromBool(hold)) >= 0;
+    }
+
     pub fn setVisionMppProjections(cb: *const ops.ComputeBackend, enabled: bool) bool {
         if (!owns(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
