@@ -11408,6 +11408,32 @@ pub fn textInvocationInputs(session: Session) []const TensorInfo {
     return session.inputInfo();
 }
 
+test "a BERT cross-encoder takes token types and a BERT embedder does not" {
+    for ([_]SessionTask{ .classifier, .generic }) |task| {
+        var owner = ArchSession{
+            .allocator = std.testing.allocator,
+            .arch_config = .{ .bert = .{ .type_vocab_size = 2 } },
+            .backend_type = .native,
+            .backend_data = undefined,
+            .task = task,
+        };
+        const session = Session{ .ptr = &owner, .vtable = &arch_vtable };
+        const info = session.inputInfo();
+        if (task == .classifier) {
+            try std.testing.expectEqual(3, info.len);
+            try std.testing.expectEqualStrings("token_type_ids", info[2].name);
+        } else try std.testing.expectEqual(2, info.len);
+    }
+    var single_segment = ArchSession{
+        .allocator = std.testing.allocator,
+        .arch_config = .{ .bert = .{ .type_vocab_size = 1 } },
+        .backend_type = .native,
+        .backend_data = undefined,
+        .task = .classifier,
+    };
+    try std.testing.expectEqual(2, (Session{ .ptr = &single_segment, .vtable = &arch_vtable }).inputInfo().len);
+}
+
 test "native CLIP and CLAP expose separate text invocation and modality discovery inputs" {
     for ([_]ArchConfig{ .{ .clip = .{} }, .{ .clap = .{} } }) |config| {
         var owner = ArchSession{
@@ -11455,12 +11481,18 @@ fn archInputInfo(ptr: *anyopaque) []const TensorInfo {
             .{ .name = "token_type_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
             .{ .name = "pixel_values", .dtype = .f32, .shape = &.{ -1, 3, -1, -1 } },
         },
-        else => &.{
-            .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
-            .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } },
-        },
+        // A BERT cross-encoder reads its pair's segments: without the
+        // input the reranking pipeline's token types were dropped and every
+        // pair scored as one segment (ms-marco-MiniLM-L-6-v2 gave 0.030
+        // where its reference gives 0.982).
+        .bert => |cfg| if (self.task == .classifier and cfg.type_vocab_size > 1 and cfg.model_type != .distilbert) &bert_pair_inputs else &text_encoder_inputs,
+        else => &text_encoder_inputs,
     };
 }
+
+const bert_pair_inputs = text_encoder_inputs ++ [_]TensorInfo{
+    .{ .name = "token_type_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
+};
 
 fn archOutputInfo(ptr: *anyopaque) []const TensorInfo {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
