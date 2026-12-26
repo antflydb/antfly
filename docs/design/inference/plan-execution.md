@@ -5073,7 +5073,8 @@ two agree on where the difference is. The K and V pair is 215 ms of the
 244: llama.cpp's is one float32 tile kernel at about 12.8 TFLOPS and
 ours orders its sums to keep the token history, which
 `ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=1` trades away (see The F32
-tile against llama.cpp); its default is the open decision there. The
+tile against llama.cpp); A4B takes it by default since 2026-12-26 (see
+The F32-tile K/V pair is A4B's default). The
 dense matrices are the next 90 to 180 ms (10.5 TFLOPS against 12.8 on
 the same shapes), and local attention 50.
 
@@ -5696,9 +5697,9 @@ keep the copy.
 - A4B's prefill is 5.3 to 5.7% behind llama.cpp at depth and its long
   request 5.5% behind; the cause in the global layers' attention is not
   found. The K/V pair's F32 tile would take about 170 ms off the long
-  request (see The F32 tile against llama.cpp); its default is the
-  user's decision, and the KL table above says it is the arm nearest
-  the BF16 reference.
+  request (see The F32 tile against llama.cpp); the KL table above says
+  it is the arm nearest the BF16 reference. Decided 2026-12-26: A4B
+  takes it by default (see The F32-tile K/V pair is A4B's default).
 - llama.cpp's Q4_0 yardstick ran on CUDA, not Metal (no Metal host has
   `llama-perplexity` built); paired per-position differences between the
   arms were not computed.
@@ -10172,7 +10173,8 @@ projection directory, which the repeat switch does not reach, so ours
 were not split from the rest of the step. The firm rows: global attention
 was level with llama.cpp's before this round and is 10 to 14% faster
 after; the ordered K/V pair costs 3.5 s, and the F32 tile in its place
-(the user's pending decision) takes 1.6 s off the request. The
+(A4B's default since; see The F32-tile K/V pair is A4B's default)
+takes 1.6 s off the request. The
 sliding-window rows disagree by a factor of seven on llama.cpp's side and
 settle nothing.
 
@@ -10275,8 +10277,9 @@ removes 1.6 s, more than the 0.75 s gap at this depth).
   (5.3 to 5.7% before) and its long request 4.4%. The ordered K/V pair
   costs 3.5 s at 31,932 tokens against 1.8 s for the F32 tile; making the
   ordered pair faster without changing its bits was tried three ways
-  above and not found. The F32 tile's default is the user's decision; with
-  it every A4B depth and long row is ahead of llama.cpp.
+  above and not found. Decided after this round: A4B takes the F32 tile
+  by default (next section), which puts every A4B depth and long row
+  ahead of llama.cpp.
 - The sliding-window attention could not be compared: removed, ours
   costs 1.41 s against llama.cpp's 0.61; doubled, 1.83 against 4.55. At
   head width 256 the split-head-dim kernel's per-chunk softmax (computed
@@ -10312,6 +10315,123 @@ schedules gave the shuffle schedule's ids at 31,932 tokens but were
 removed before a Debug run of the two-chain test. On the laptop: `zig build check`,
 `test-tile-kernels`, tile codegen twice and
 `regen-metal-artifacts.sh --write`.
+
+### The F32-tile K/V pair is A4B's default, 2026-12-26
+
+**Decision.** The user chose the F32 tile for A4B's K and V projections
+(the pair kernel for prefill chunks of 128 rows and more), replacing the
+ordered pair there. The evidence was the KL table in Gemma 4's Metal gaps
+against llama.cpp (the F32 tile nearest Google's BF16, KLD 0.34245
+against the ordered pair's 0.34529) and the depth rows above (with it
+A4B passes llama.cpp at 31,932 and 63,847 tokens and on the long
+request, at the same peak memory).
+
+**Change.** The model that owns a Metal provider now configures its
+runtime when the provider is created (`MetalCompute.configureModelRuntime`):
+a model loaded with an A4B config (`a4b_inference`, set only for the
+qualified routed-expert geometry, resident or streamed) calls
+`antfly_metal_configure_q4_pair_f32_tile(runtime, 1)` beside the
+resident-experts switch it already set there. E2B and E4B carry no A4B
+config, so their runtimes keep the ordered pair and their outputs stay
+bit-identical. The configure call now sets the owner's default instead of
+forcing the mode, and `ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE` decides
+over it either way (`=1` on for any model, `=0` the ordered pair for A4B;
+`antfly_metal_q4_pair_f32_tile_resolve`). The F16 tile keeps its place
+ahead of both where the long-prefill lane selects it. No memory is added
+(24 KiB of threadgroup scratch, as before). `gemma4-logits`' ordered arm
+now needs `ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=0`.
+
+**Requalification.** stinkbug (M4 Max, 36 GB, shared; load average 0.4
+to 1.9), ReleaseFast with `-Dstrip=true`, llama.cpp at 0da2b84, one
+session. "Ordered" is the same build with
+`ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=0`, which is the previous default.
+
+Images (the 36 requests of A4B image tokens attend to each other on
+sliding layers: three images, twelve prompts, 48 greedy tokens, prompt
+token counts equal on all 36; llama.cpp's responses are the earlier
+session's, all 36 the same):
+
+| A4B, 36 image requests | Same 48 tokens as llama.cpp | Common prefix, characters |
+|---|---|---|
+| ordered | 19 | 4,263 of 5,917 (72%) |
+| F32 tile (default) | 19 | 4,369 of 5,917 (74%) |
+
+The ordered arm repeats the earlier table exactly. The tile changes 5 of
+the 36 responses, none of them one that matched llama.cpp: against
+llama.cpp's text two part later (25 to 120 and 40 to 112 characters,
+both invoice prompts), one earlier (75 to 14, the receipt's poem) and
+two at the same place.
+
+Text prompts against llama.cpp (`metal_reference/validate_llama.py`, 64
+greedy tokens from the same prompt ids):
+
+| A4B | Exact | Exact or to end of turn | First token | Logit error | Changed against ordered |
+|---|---|---|---|---|---|
+| 13 long, ordered | 4/13 | 8/13 | 13/13 | 0.280 | |
+| 13 long, F32 tile | 3/13 | 7/13 | 13/13 | 0.267 | 2 of 13 |
+| 16 short, either | 12/16 | 14/16 | 16/16 | 0.040 | 0 of 16 |
+
+These are the 2026-12-24 counts exactly: the tile loses the 3,477-token
+prompt at token 9 (margin -0.068) and moves the 1,871-token prompt at
+token 60, after both arms left llama.cpp at an end of turn. The short
+set's prompts are under 128 rows and take no pair tile. The served rows
+below: the 187-token and image responses change (the hashes the F32 tile
+gave on 2026-12-26 before, a6e6d5e8 and 740307e2), the short, long and
+first-token responses do not, and the long response is llama.cpp's on
+both arms. At 31,932 tokens the 16 ids are the same on both arms.
+
+Times (ms, medians of ten, warm servers, three warm-ups; one server at a
+time in the order F32 tile, ordered, llama.cpp, F32 tile, ordered; depth
+is the CLI's prefill after a warm-up run against llama-server's
+`prompt_ms`, second request):
+
+| A4B request | F32 tile (default) | ordered | llama.cpp | default against llama.cpp |
+|---|---|---|---|---|
+| short (25 tokens, 64 out) | 689.9, 691.2 | 690.3, 689.8 | 695.1 | level (0.6% ahead) |
+| 187 tokens, first token | 199.1, 199.1 | 205.6, 205.8 | 196.4 | 1.4% behind |
+| 187 tokens, 64 out | 848.2, 849.7 | 855.0, 853.8 | 822.0 | 3.2% behind |
+| long (3,487 tokens, 60 out) | 3,386.9, 3,388.8 | 3,560.5, 3,560.0 | 3,418.5 | 0.9% ahead |
+| image (294 tokens, 32 out) | 978.7, 979.7 | 990.7, 990.5 | 1,069.8 | 8.5% ahead |
+| image, first token | 660.2, 660.7 | 671.9, 672.0 | 762.2 | 13% ahead |
+| prefill, 31,932 tokens | 33,853, 33,846 | 35,388 | 34,672 (34,691 first) | 2.4% ahead |
+
+Memory (`scripts/metal_memory/mem.sh`, the worker's `phys_footprint_peak`
+over the short, long and image phases, MB): F32 tile 1,879 and 1,880,
+ordered 1,880 and 1,872. E2B and E4B on the new build: 1,279 and 1,659
+(not compared with a base build in this session).
+
+E2B and E4B (new build, two passes, against llama.cpp in between): every
+response hash equals the base's of 2026-12-26 (E2B short 8dff09cb, image
+186f1c38; E4B short 4c106f37, image 0e0881a5; first tokens 8893cd03 and
+264f14d8); times as in that session (E2B image 425.2 and 426.1 against
+419.5 to 426.0 then and llama.cpp's 425.9 now; E4B short 787.9 and
+789.6 against 786.5 to 788.4 then and llama.cpp's 779.9 now).
+llama.cpp's own E2B short-story hash moved this session (2c7002a3
+against 8dff09cb before); ours did not.
+
+**Measured and inferred.** Measured: every time, hash, count and peak
+above. Inferred: that E2B's and E4B's memory is unchanged (their
+runtimes never receive the configure call, and their hashes and times
+are the base's); that the image path takes the tile through the same
+owner call (its responses change with the switch, so the runtime that
+serves them is configured).
+
+**Not done.** The 187-token request is still behind llama.cpp (first
+token 1.4%, whole request 3.2%, its decode in two modes as before), and
+the 63,847-token row was not rerun on this build (2.1% ahead with the
+switch on before). The tile's one lost long prompt stands: the KL table
+says the tile is nearer the reference overall, and that is what decided.
+
+Tests (Debug, stinkbug, filtered, on the final tree): "metal_compute:
+A4B's runtime takes the F32-tile K/V pair by default and other models
+the ordered pair" (new: the environment's precedence over the owner both
+ways, and a runtime created for a store with an A4B config selects the
+tile where one without keeps the ordered pair), "metal_compute: Q4_0
+F32-tile pair sums unrounded activations" and "metal_compute: Q4_0
+prefill pair keeps its two-chain block order bit for bit": 3 selected,
+3 passed (the run exits 1 for the finetune binary, which matches none
+of the filters). On the laptop: `zig build check` with and without
+`-Dcuda=true`.
 
 ## Whisper on Metal: float16 encoder tiles, a prompt without frame drains, and the timestamped ladder on dense speech, 2026-12-26
 
@@ -10890,8 +11010,11 @@ Debug CUDA builds on the GB10, filtered (`zig build test -Dstrip=true
   spans are Metal-only.
 - **A4B prefill at depth on Metal** (see Gemma 4 on Metal: A4B prefill at
   depth by kernel): 2.2% behind llama.cpp at 31,932 tokens and 1.6% at
-  63,847, the long request 4.4%; the ordered K/V pair is the firm part of
-  it, and the F32 tile (the user's decision) puts every row ahead.
+  63,847, the long request 4.4%, with the ordered K/V pair; A4B now takes
+  the F32 tile by default, which puts the 31,932-token prefill 2.4% and
+  the long request 0.9% ahead (see The F32-tile K/V pair is A4B's
+  default). The 187-token request is 1.4% behind on its first token and
+  3.2% on the whole request.
 
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
@@ -11226,13 +11349,15 @@ Debug CUDA builds on the GB10, filtered (`zig build test -Dstrip=true
   llama.cpp's is not; neither was explained. A4B's short request is
   level with llama.cpp and was not moved. A4B's long request is 3.5%
   behind llama.cpp's fast state (6% before the head-split stage took
-  its global layers; the opt-in F32-tile K/V pair, which changes greedy
+  its global layers; the F32-tile K/V pair (A4B's default since
+  2026-12-26), which changes greedy
   ids on some prompts, took the 6% to 1.5% and was not timed again);
   the rest is prefill attention and norms and the
   decode step's attention at 3,486 keys. E2B's image request has 18.6 ms
   of idle device around the tower, itemized in A4B's long request and
   E2B's image request by stage. The tile lost one long prompt of 13
-  against llama.cpp and stays opt-in, and the tower's first and last
+  against llama.cpp (A4B takes it by default since 2026-12-26, see The
+  F32-tile K/V pair is A4B's default), and the tower's first and last
   frames gave back 4.8 ms of the idle device, which makes E2B's image
   request level with llama.cpp; 1.85 ms between the tower and the
   prefill frame, held by the wait where the media preparation hands over
