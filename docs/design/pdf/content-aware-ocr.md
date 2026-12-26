@@ -414,6 +414,11 @@ reading and the failed recovery receipt and require review. Rejected and
 partial alternates also require review. A crop with a conflicting stamp
 can be rejected before the conflict reaches the primary text, so matching
 the primary against the frozen transcript alone cannot clear the flag.
+Compare both the series and the complete sequence of digits. A different
+prefix on the same numeric sequence can be an OCR error, even when the
+first two letters are transposed. Reject the suggestion if it conflicts,
+including when it contains a correct stamp elsewhere. A crop may omit
+the stamp or contain an unrelated label.
 
 Localized label reads use at most 1,024 output tokens, including a crop
 selected after routing a full-page retry. Keep the original prompt mode.
