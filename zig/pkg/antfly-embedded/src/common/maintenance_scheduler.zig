@@ -41,12 +41,50 @@ pub const Scheduler = struct {
     tasks: std.ArrayList(*Task) = .empty,
     coordinator: ?Io.Future(void) = null,
     stopping: bool = false,
-    cursor: usize = 0,
+    rotation: Rotation = .{},
     active: usize = 0,
     peak_active: usize = 0,
     dispatches: u64 = 0,
     dispatch_retries: u64 = 0,
     active_by_class: [class_count]usize = @splat(0),
+
+    // Completing one class must not reset another class's place in line.
+    // Snapshot these offsets for each pass. Only an accepted callback
+    // changes the next pass, never a failed submission or a parked owner.
+    const Rotation = struct {
+        first_class: usize = 0,
+        next_owner: [class_count]usize = @splat(0),
+
+        fn accepted(self: *Rotation, class: usize, index: usize) void {
+            self.first_class = (class + 1) % class_count;
+            self.next_owner[class] = index + 1;
+        }
+
+        fn removed(self: *Rotation, index: usize) void {
+            for (&self.next_owner) |*offset| {
+                if (offset.* > index) offset.* -= 1;
+            }
+        }
+    };
+
+    const Pass = struct {
+        start: Rotation,
+        lane: usize = 0,
+        offset: usize = 0,
+
+        fn next(self: *Pass, tasks: []const *Task) ?usize {
+            while (self.lane < class_count) : (self.lane += 1) {
+                const class = (self.start.first_class + self.lane) % class_count;
+                while (self.offset < tasks.len) {
+                    const index = (self.start.next_owner[class] + self.offset) % tasks.len;
+                    self.offset += 1;
+                    if (@backingInt(tasks[index].class) == class) return index;
+                }
+                self.offset = 0;
+            }
+            return null;
+        }
+    };
 
     pub const Stats = struct {
         registrations: usize,
@@ -131,6 +169,7 @@ pub const Scheduler = struct {
                 if (entry == task) break i;
             } else unreachable;
             _ = scheduler.tasks.orderedRemove(index);
+            scheduler.rotation.removed(index);
             // Detaching transfers exclusive future ownership to the joiner.
             const running = task.future != null;
             scheduler.mutex.unlock(scheduler.io);
@@ -238,12 +277,8 @@ pub const Scheduler = struct {
                     task.due_ms = if (task.delay_ms) |delay| timestamp +| delay else std.math.maxInt(u64);
                 }
             }
-            // Rotate the starting position so a continuously runnable owner
-            // cannot starve later registrations when the lane is full.
-            const count = self.tasks.items.len;
-            const start = if (count == 0) 0 else self.cursor % count;
-            for (0..count) |offset| {
-                const index = (start + offset) % count;
+            var pass = Pass{ .start = self.rotation };
+            while (pass.next(self.tasks.items)) |index| {
                 const task = self.tasks.items[index];
                 if (task.future != null) continue;
                 if (task.notified) task.due_ms = 0;
@@ -267,7 +302,7 @@ pub const Scheduler = struct {
                     self.dispatches +|= 1;
                     self.active_by_class[class_index] += 1;
                     self.peak_active = @max(self.peak_active, self.active);
-                    self.cursor = index + 1;
+                    self.rotation.accepted(class_index, index);
                 } else if (task.due_ms > timestamp) {
                     wait_ms = @min(wait_ms, task.due_ms - timestamp);
                 }
@@ -291,6 +326,44 @@ pub const Scheduler = struct {
         }
     }
 };
+
+test "maintenance scheduler rotates derived owners independently of other classes" {
+    // Every callback finishes before the next scan. A single global
+    // cursor always wrapped to A after C, starving B indefinitely.
+    var a: Scheduler.Task = undefined;
+    var b: Scheduler.Task = undefined;
+    var c: Scheduler.Task = undefined;
+    a.class = .derived;
+    b.class = .derived;
+    c.class = .maintenance;
+    const tasks = [_]*Scheduler.Task{ &a, &b, &c };
+    for ([_]usize{ 1, 4 }) |capacity| {
+        var rotation = Scheduler.Rotation{};
+        var counts: [3]usize = @splat(0);
+        for (0..16) |_| {
+            var active: [Scheduler.class_count]bool = @splat(false);
+            var pass = Scheduler.Pass{ .start = rotation };
+            var dispatched: usize = 0;
+            while (pass.next(&tasks)) |index| {
+                const class = @backingInt(tasks[index].class);
+                if (active[class]) continue;
+                rotation.accepted(class, index);
+                counts[index] += 1;
+                active[class] = true;
+                dispatched += 1;
+                if (dispatched == capacity) break;
+            }
+        }
+        const expected: usize = if (capacity == 1) 4 else 8;
+        try std.testing.expectEqualSlices(usize, &.{ expected, expected, expected * 2 }, &counts);
+    }
+    var rotation = Scheduler.Rotation{};
+    rotation.accepted(@backingInt(a.class), 0);
+    rotation.removed(0);
+    try std.testing.expectEqual(0, rotation.next_owner[@backingInt(b.class)]);
+    var empty = Scheduler.Pass{ .start = rotation };
+    try std.testing.expect(empty.next(&.{}) == null);
+}
 
 test "maintenance scheduler cancellation closes admission before owner destruction" {
     var threaded = Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(2) });

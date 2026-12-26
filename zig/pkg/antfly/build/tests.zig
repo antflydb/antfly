@@ -8066,7 +8066,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const storage_vopr_runtime_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = storage_vopr_runtime_test_mod,
-        .filters = &.{ "storage.sim_runtime.", "storage.background_runtime." },
+        .filters = &.{ "storage.sim_runtime.", "storage.background_runtime.", "common.maintenance_scheduler." },
     });
     const run_storage_vopr_runtime_tests = b.addRunArtifact(storage_vopr_runtime_tests);
     const storage_vopr_runtime_test_step = b.step("storage-vopr-runtime-test", "Run storage VOPR runtime and modeled-device tests");
