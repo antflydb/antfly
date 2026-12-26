@@ -1846,6 +1846,7 @@ pub const AdmissionController = struct {
 
     fn signalCapacityChange(self: *AdmissionController) void {
         _ = self.capacity_epoch.fetchAdd(1, .seq_cst);
+        if (comptime builtin.os.tag == .freestanding) return;
         if (self.capacity_waiters.load(.seq_cst) != 0) {
             const io = std.Io.Threaded.global_single_threaded.io();
             io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));

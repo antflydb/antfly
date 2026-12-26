@@ -5,12 +5,162 @@ The DB experiment checks returned documents. The separate storage replay checks
 which synthetic blocks satisfy the recorded eligibility decisions. It does not
 run ANN scoring.
 
+## Reusing filtered ordinal mappings
+
+Linux enables snapshot ordinal windows by default. Set
+`ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=0` to restore the original
+compact-page policy, or set it to 1 to opt in on other systems. Disabling
+snapshot ordinal ranges bypasses both policies. The cache shares resolved
+vector IDs across authorized selections of the same pinned primary snapshot
+and index.
+Each aligned window holds up to 1,920 IDs and 240 bytes of validity bits in
+the existing 16 KiB slot. Sparse selections spanning more than eight ordinals
+per requested ID or more than 2,048 windows use compact selection pages.
+Missing mappings still require primary proof. No page stores a permission
+decision or extends the lifetime of a snapshot.
+
+From `zig/`, run the two focused checks and the independent CPU experiment.
+
+```sh
+zig build -Dstrip=true antfly-cold-split-test -- --test-filter 'dense bulk-ingest populates primary ordinal'
+zig build -Dstrip=true antfly-cold-storage-test -- --test-filter 'projection page'
+zig test -fstrip bench/ordinal_membership.zig -O ReleaseFast
+```
+
+To check Linux defaults from another host, build the focused test executable
+with `zig build -Dstrip=true install-cold-split-tests -Dtarget=aarch64-linux-musl`.
+Run the following on the target in a writable directory. The first run
+checks the platform default with no overrides. The second checks the opt-out.
+
+```sh
+./cold-split-tests --test-filter 'ordinal map budget keeps'
+ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=0 ./cold-split-tests --test-filter 'ordinal map budget keeps'
+./cold-split-tests --test-filter 'dense bulk-ingest populates primary ordinal'
+```
+
+The CPU experiment uses synthetic 64-bit vector identities, an exclusion
+set and repeated posting memberships. It requires equal ordered positions
+with the two hash sets and a hypothetical verified ordinal column. Counts
+of empty groups assume independently readable groups. The experiment omits
+column construction, bitmap-to-vector translation, I/O and scoring. It
+neither enables posting skipping nor changes the persisted format.
+
+For a retained database comparison, run the same binary with window mode
+off, on, on and off. Keep the ordered dense queries, device cap, memory
+budget, effort and starting database fixed. Compare first and repeat pass
+latencies, physical reads and memory. In a separate profile pass sum
+`ordinal_cache_hits` and `ordinal_lookups` over snapshot queries before
+dividing. Both count requested positions, including duplicates. A zero
+denominator means the probes provide no cache evidence. Record post-load
+behavior separately because reopening changes memory residency.
+
+For storage comparisons keep the scoring method fixed too. A snapshot can
+run either HBC or exhaustive scoring. The profile's `search_route` describes
+the snapshot path in that case. Check `exact_candidate_count` and
+`route_reason` to identify scoring changes. Report any ordering differences
+and compare both methods to exhaustive results separately.
+
+Two local fixed-index trials used 262,144 generated 768-dimensional
+four-bit cosine vectors with scattered predicates, a four-CPU Linux
+container and a 3 GiB memory limit. Both selections exceeded the exact
+work budget. Each trial ran a forward and reverse sweep with the same
+query set, discarding the first pass per startup from warm timings.
+
+| Eligibility | Original warm p95 (ms) | Windows warm p95 (ms) |
+| --- | ---: | ---: |
+| One in two | 180.0 / 197.3 | 23.7 / 24.3 |
+| One in eleven | 71.1 / 74.4 | 45.0 / 48.2 |
+
+Both comparisons preserved all ordered results. These observations
+measure warm filtering on generated data. The default keeps the existing
+cache ceiling and snapshot proof. First-pass latency after a full
+replacement build needs separate measurement.
+
+### Ordinal reuse diagnostics
+
+These experiments require snapshot ordinal windows and snapshot range reads.
+The default policy keeps the 32 MiB ceiling, full snapshot identity, admission
+on reuse and a minimum density of one in eight for aligned windows.
+
+| Extra setting | Treatment |
+| --- | --- |
+| `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1` | Use windows down to 1/16 density within the selected ordinal span, subject to the slot bound |
+| `ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1` | Reuse positions across unrelated memtable writes when the pinned LSM view proves the index's ordinal key prefix is unaffected |
+| `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1` | Allow the first successful lookup of at least 120 positions in one aligned 1,920-ordinal window to populate an empty slot. Keep normal probation for replacements, compact selections and sparse tails. Recheck vacancy at publication and charge the same optional page budget |
+| `ANTFLY_EXPERIMENT_ORDINAL_PARTIAL=1` | Gather missing positions from a partially valid window in batches of up to 256 and scatter back to request order |
+| `ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY=1` | Probe a second slot for an existing match or a vacant slot before replacing the preferred entry |
+| `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |
+
+The scoped identity includes the full immutable run version, namespace,
+encoded index prefix and ordered IDs of every pinned memtable that has any
+entry under that prefix. One lower-bound probe per table includes point
+tombstones. A compaction or restore that replaces the run version still
+invalidates the identity. Backends without a prefix proof and oversized
+identities fall back to the whole snapshot proof or an uncached read.
+Every request still computes its own authorized selection.
+
+The `dense bulk-ingest populates primary ordinal windows through unrelated`
+test reads 4,096 IDs after each of five unrelated updates. With first fill
+enabled, it checks zero hits on the first read and 16,384 on the remaining
+four reads when scoped, versus zero hits across all five reads with the
+whole snapshot key. It also compares every returned ID. Run the companion
+update, deletion and retained reader checks with the same Zig checkout.
+
+```sh
+zig build -Dstrip=true lsm-backend-test -- --test-filter 'lifetime scratch ordinal prefix'
+```
+
+To compare filtered results across restart with the same durable index,
+run the Linux server fixture from the repository root with a stripped
+Linux binary and a local BusyBox 1.36 image.
+
+```sh
+python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+  --rows 16384 --polls 16 --owner-slabs --require-attribution \
+  --verify-restart --verify-ordinal-scope
+```
+
+Each of eight probes runs once without a filter and once per disjoint
+group. The projected group field allows the detached snapshot path. The
+fixture requires a nonzero mapping hit count before shutdown. Every query
+with cache hits must resolve all its mappings through ordinal windows.
+After a clean restart with range reads disabled, it requires mapping
+lookups with zero window lookups and zero cache hits. It checks all 24
+ordered top tens and rejects any out-of-group ID. This is a synthetic
+predicate check. Tenant API keys and ingestion latency require the
+separate full qualification.
+
+The experimental `ANTFLY_EXPERIMENT_LSM_RELEASE_MIB` reduces the automatically
+sized LSM cache limit by up to 128 MiB while retaining the minimum. It leaves
+the managed host limit unchanged. Linux hot posting copies are accounted
+separately by a process-wide counter. With `ANTFLY_EXPERIMENT_HOT_POSTING_MIB`
+the experiment allows up to 256 MiB plus the requested offset capped at
+128 MiB. The offset is an experimental allowance. An explicit LSM budget or
+a cache already at its minimum can prevent an equal reduction in its actual
+limit. Check measured occupancy and both limits before interpreting a run.
+Neither setting reserves pages in advance.
+
+Compare `ordinal_window_lookups` to `ordinal_lookups` to detect selection of
+compact mappings. `ordinal_partial_hits` counts reused positions on a
+partial fill and is already included in `ordinal_cache_hits`. Do not sum
+these two counters.
+
+The test-only HBC ordinal plane captures the ordered membership of a frozen
+four-bit tree once and checks the full identity order on each selected leaf.
+It applies the bitmap before scoring and retains explicit vector exclusions.
+It fails closed on unmatched membership. It uses no serialized ordinal column
+and makes no physical skip claim. Run with
+
+```sh
+zig build -Dstrip=true antfly-cold-split-test -- --test-filter 'HBC ordinal plane filters'
+```
+
 ## DB route controls
 
 From `zig/`, run the standalone suite on the synthetic two-tenant fixture.
 
 ```sh
-zig build install-filtered-passage-bench
+zig build -Dstrip=true install-filtered-passage-bench
 for tiny in 0 1; do
   for callers in 1 8; do
     for route in auto hbc exact; do
@@ -181,3 +331,984 @@ The report counts lists with inversions over 1e-6 and returns mean recall
 at 10 and 100. This measures ANN agreement with exhaustive cosine search.
 Use the separate frozen ordered-response checks to detect any ranking
 change during publication or recovery.
+
+For the replacement, call `passage_exact.audit_replacement` on the benchmark
+host. Pass the frozen B chunk iterator, evolved queries in order, judgments,
+a mapping from effort to ordered responses, and the expected row count
+including tenant views. Each response needs the query `id` and the raw
+`hits` with `_id` and `_source.page`. Use `cutoffs=(10, 20, 100)` for
+100 candidates. The oracle streams blocks of 4,096 source vectors and
+retains the closest distances and returned-hit distances for each query.
+It checks the chunk identity against the tenant, the structured predicate,
+the page and the eligible source documents. Keep inputs and responses
+private. Report aggregate cosine neighbor recall separately from the
+benchmark's relevance score after deduplicating pages.
+
+### Reclaiming cold LSM blocks while serving
+
+`ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM=1` enables a bounded attempt on
+the data server's existing LSM maintenance tick. The default is off. The
+parent `ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM=0` disables both paths.
+
+After the write quiet interval and two more seconds, continuous queries
+can otherwise keep the idle pass deferred. The experiment targets seven
+eighths of the LSM soft limit. Insertion already evicts to the soft limit.
+A pass is limited to the initial excess per write epoch. Each turn requests
+at most 2 MiB in up to eight callbacks. An indivisible block can overshoot
+the byte target. Pinned blocks, metadata, raw tables and blocks accessed
+after an owner's initial sample stay in place. The worker yields to writer
+activity, queued interactive I/O, latency-sensitive replay and shutdown.
+It stops after three unproductive turns. Idle reclamation still runs
+independently when searches stop.
+
+Run `cd zig && zig build -Dstrip=true resource-budget-test` to exercise continuous
+readers, real block eviction, active leases, refills and write fences.
+Compare the same binary with the flag off and on during uninterrupted
+post-ingest reads. Record `antfly_resource_post_ingest_read_trim_bytes`,
+LSM charges, cgroup anonymous and file memory, major faults, physical
+reads and ordered results. The counter measures released cache charges.
+Use cgroup measurements to establish how much resident memory returns
+to the system and whether queries immediately refill it.
+
+`ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM=1` also schedules an idle pass
+when dense replay advances to the latest target observed at publication.
+This handles replay that finishes well after the write-side cleanup ran,
+including a recovery with no new writes. Intermediate windows and idle
+polls cannot rearm the pass. The normal idle delay and lease checks apply.
+With read trimming enabled, idle and active ticks share the same cold
+block allowance. A refill cannot grow that allowance. Both experiments
+remain off by default.
+
+### Constant-cardinality memory cycles
+
+Build the diagnostic in a worktree with the repository Zig toolchain.
+
+```sh
+cd zig
+zig build -Dstrip=true install-memory-cycle-bench
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 8 --idle-ms 3000 > .zig-cache/memory-cycles.jsonl
+```
+
+The standalone runner uses one fresh process per case. A small regression
+also runs with `zig build -Dstrip=true antfly-memory-cycle-test`. Its zero idle delay
+checks teardown only. Use the three-second interval above to exercise
+the ordinary two-second quiet period. Check `trim_pending` for deferred
+work at the end of that interval.
+
+Every cycle overwrites the same keys in 64-row batches. The dense variants
+use supplied 128-dimensional cosine vectors and four-bit HBC. Samples follow
+write acknowledgement, full-index synchronization, explicit text compaction
+and the database idle drain, a timed idle interval and resumed search.
+The test checks the primary row count and current document revision, the
+projected revision on every hit and the updated vector's cosine score.
+The self-match rank is zero for a top-ten miss. If the updated vector
+misses first place, a separate ID-constrained query forces exact scoring
+even when the measured search forces HBC. This untimed check must
+retrieve the updated vector at cosine one.
+The final samples separate closing the database from releasing the shared
+cache and resource manager.
+
+To compare search effort on one final generation, run a separate sweep.
+Use a multiple of five queries so each effort goes first equally often.
+
+```sh
+ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1 python3 ../scripts/bench/passage_memory_cycles.py \
+  zig-out/bin/memory-cycle-bench --cases collect --rows 4096 --cycles 2 \
+  --filtered --idle-ms 3000 --effort-queries 100
+```
+
+The sweep forces HBC and uses synthetic queries outside the indexed ID
+range. Each query gets the same exhaustive cosine reference for all five
+efforts from 0.30 to 0.50. The reported median and p95 measure the DB
+search call in microseconds. Whole-process elapsed time includes exhaustive
+scoring and cannot be used to compare ingestion. Measure post-ingestion
+cold latency separately before doing repeated reads of the same index.
+
+To isolate insert-only construction from updates, repeat the command with
+`--cycles 1 --seed-offset 1`. The final vectors, exhaustive neighbors and
+queries are identical to the two-cycle example. Document revisions reflect
+the actual write history. The progress series measures each cycle through
+acknowledgement and full index synchronization, including the intermediate
+memory sample in the latter. Each effort has a digest of all ordered top-ten
+row IDs. Compare digests across runs with identical inputs to detect ranking
+changes even if the mean recall is the same.
+
+Use `ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1` for single-record placement.
+This also routes append-only replay splits using exact coordinates. The
+availability of an immutable four-bit prefix depends on checkpoint timing
+and would otherwise change split membership. This can increase vector reads.
+Ordinary ingestion retains four-bit split reuse. Neither policy changes
+the precision of persisted scoring codes or the default search effort.
+The stable builder requires two full leaves of distinct additions to
+attach a subtree. A 128-row batch alone cannot meet this threshold with
+the DB default of 168 rows per leaf. For a separate experiment also set
+`ANTFLY_EXPERIMENT_HBC_REPLAY_GROUPS=1`. This bounds coalescing to durable
+sequence ranges 1–32, 33–64 and so on before key deduplication. Nonmatching
+records leave holes. The next matching record starts a fresh range.
+The strict record-boundary override takes precedence.
+
+The range is an upper bound. A partial tail can publish immediately,
+and a lower caller target or memory limit still wins. Consequently the
+grouped experiment can still produce different trees under different
+delivery schedules. Compare independent builds as well as repeated
+searches on a single tree. Verify actual attached rows and exact recall
+before comparing times.
+
+### Separating memory release from warming
+
+Use one fixed set of filtered, held-out queries at effort 0.50. This
+example uses glibc on Linux. Run from `zig/` on an idle machine.
+
+```sh
+ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1 \
+  python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases both purge purge both --cycles 1 --rows 65536 --seed-offset 1 \
+  --filtered --transition-queries 128 --idle-ms 300000 --check-order
+```
+
+The diagnostic repeats the queries immediately after full indexing,
+after consolidation and idle, after intervention or placebo, on a reopened
+database with a fresh manager and cache, and once more on that database.
+The new manager keeps the case's WAL allocation policy and any synthetic
+pressure settings. Before timing, the fixture checks the WAL policy and
+the scratch limit under synthetic pressure. It compares projected fields,
+document order and scores with the first pass. The explicit order check
+also requires the same documents across separate builds. A database reopen
+preserves the process allocator and kernel page cache. Measure actual
+process restart separately.
+
+The `purge` case asks glibc to release unused pages. For the storage-owner
+slab comparison use `--cases slabs slabs_release slabs_release slabs`.
+On musl the intervention releases only idle slab spares. On glibc it
+also requests a libc purge. The summary records whether the libc call
+reported releasing any memory. Neither action revokes live allocations.
+
+Compare the change from the idle pass to the intervention pass against
+the change at the same point in the placebo. Check anonymous bytes across
+that boundary, major and minor faults, process read bytes, first latency,
+and p50/p95/p99. These process counters include background work. Measure
+physical read operations separately on the benchmark device.
+
+### Allocation controls
+
+- `primary`, `text`, `dense` and `both` isolate the incremental effects of
+  the two indexes over the same primary keys. In a mixed run, `--check-order`
+  compares the cases with a dense index. It checks each cycle and any
+  held-out queries in the effort or transition sweep.
+  Small filters can switch between exact scoring and HBC as the planner
+  learns their costs. Filtered order checks, scratch comparisons, fixed
+  reads, effort and transition sweeps, cycle truth and paired admission
+  use HBC for both self matches and held-out queries. The independent
+  ID check for a missed self match still uses exact scoring. A plain
+  `--filtered` run keeps automatic routing. Compare `indexed_routes`
+  and `resumed_routes` in the summary.
+- `sync` also checkpoints the source-vector WAL through database sync.
+  `collect` requests full sync and advances deferred collection. Check
+  `source_wal`, `payloads`, `obsolete` and `collections` for actual progress.
+- Add `--cases both buckets collect buckets_collect` to repeat the two
+  comparisons with a private, page-backed Zig debug allocator that unmaps
+  empty buckets. `backing_bytes` tracks its outstanding page requests before
+  OS rounding. This diagnostic changes allocation costs. Use a separate
+  process for every case and avoid inferring production latency from it.
+- On Linux targeting glibc 2.33 or newer, add `--cases both purge` to
+  compare an explicit allocator purge after each idle sample. The purge
+  is a diagnostic and does not run in the server.
+
+The JSON records separate requested live bytes through the database
+allocator, resource charges, process allocator usage and reservation,
+Linux anonymous RSS or macOS physical footprint, and file-backed text
+segments. These measures overlap. Allocations through other allocators
+and direct mappings can bypass the counter. A reservation can include
+nonresident pages. The source-view counters include owner references.
+Retired views have been replaced and still await their last release.
+Shared segment catalogs can outlive these views through snapshot clones.
+All tracked allocations and references must return to the starting
+counts at teardown. A rising series before a checkpoint is insufficient
+to establish a leak. Compare samples across multiple checkpoints, check
+retained version counts and inspect the effects of collection and purge.
+
+Use `--sites` on the stripped Linux build for a separate live allocation
+census at the first, middle and last idle samples. It groups requested
+bytes and block counts by the original allocation return address, even
+if an allocation grows or moves. Compare address groups within a single
+process. The census serializes bookkeeping and uses a separate page-backed
+map. Exclude those runs from timing and RSS comparisons.
+
+#### Fixed-index read phases
+
+Use the same database after the last idle/resumed pair. This isolates
+allocations made without ingestion or a restart.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases both --rows 4096 --cycles 2 --idle-ms 0 --read-repeats 408 --check-order
+```
+
+`summary.fixed_reads` holds three readings per counter. The first follows
+one lexical and one dense request. The second follows 408 repeats of the
+same dense request. The third follows 408 pairs of lexical and dense
+requests. Each call must reproduce the reference order for its channel.
+The dense checks also verify the current document revision and projection.
+After sampling, the fixture clears both mapping caches and repeats the
+checks on the same tree. This comparison avoids variations in partitioning
+across independent asynchronous builds. The synthetic workload repeats one
+query per channel. It does not model the distribution of a frozen corpus.
+
+For a separate lexical sample, add `--isolate-lexical`. After the dense
+phase the fixture repeats the same lexical request and checks the exact
+lexical order on every call. It samples memory before issuing any more
+dense searches. The paired phase still follows. Read the boundary names
+from `summary.fixed_reads.phases`.
+
+Repeat that run with `--lexical-arena` to allocate the lexical request's
+temporary data and results from a fresh page-backed arena per request.
+The database, caches, workers and dense searches keep their original
+allocators. The arena ends before each sample. Its temporary allocations
+are outside the fixture's live-byte counter, so compare retained memory
+at phase boundaries. Peak live counts across allocators are incomparable.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --rows 65536 --cycles 2 --idle-ms 0 --read-repeats 408 \
+  --check-order --isolate-lexical
+```
+
+#### Memory controls and counters
+
+* Each storage resource manager shares a capacity limit across both dense
+  ordinal hash tables and all its indexes. The automatic limit is 1/32 of
+  the hard memory budget up to 128 MiB, or 128 MiB without a hard budget.
+  Set `ANTFLY_DENSE_ORDINAL_MAP_MIB` to override it (0 disables admission,
+  maximum 4096). Growth accounts for both tables during a rehash. A growth
+  refusal falls back to storage. The existing ordinal page cache has its
+  own budget. Monitor `antfly_dense_ordinal_forward_bytes`,
+  `antfly_dense_ordinal_reverse_bytes`, `antfly_dense_ordinal_limit_bytes`
+  and `antfly_dense_ordinal_bypasses_total`. The bypass counter counts
+  refused growth attempts, including retries for the same key.
+* `antfly_dense_hot_posting_bytes` covers retained posting images and
+  outstanding reservations in the kernel. `antfly_dense_idle_workspace_bytes`
+  counts reusable HBC search buffers currently idle across indexes.
+  Workspace bytes already contribute to resource charges. Never sum
+  these metrics with process RSS.
+* On Linux, `ANTFLY_BENCH_OWNER_ALLOCATIONS=1` instruments allocations
+  through the linked storage owner's allocator. Confirm
+  `antfly_dense_probe_enabled` is 1. `antfly_dense_probe_live_bytes`
+  measures requested bytes outstanding, excluding allocator rounding.
+  `antfly_dense_probe_sampled_bytes` counts previously observed virtual
+  pages at a stride of 256 pages, up to 4096 slots. The first address in
+  a slot retains it. `antfly_dense_probe_idle_resident_bytes` counts
+  sampled pages still resident without an overlapping live allocation
+  from that owner. Other allocators may reuse addresses. The observations
+  are approximate under concurrency and cannot identify leaks or estimate
+  total fragmentation. Keep instrumented runs separate from latency gates.
+* `ANTFLY_EXPERIMENT_RSS_TRIM=1` lets Linux maintenance sample anonymous
+  RSS at most once a second after writes go quiet. Above the manager soft
+  limit the worker asks existing read-safe LSM reclaimers for up to 2 MiB
+  per tick and at most 1/8 of the cache soft limit per pressure episode.
+  It preserves at least 7/8 of that soft limit as its target floor. The
+  worker yields under read pressure, writes and latency-sensitive replay.
+  A new episode requires RSS to fall to 7/8 of the manager soft limit.
+  Disabling post-ingest reclamation also disables this experiment.
+
+##### Fixed query and allocation controls
+
+The stripped aarch64-linux-musl ReleaseFast v0.3.x development fixture
+ran in a fresh process for each row below. These are synthetic memory
+diagnostics using a tmpfs and a 3 GiB container limit on a four-vCPU
+Linux guest. The binary SHA-256 was
+`571d8ad8acc76a81e4bcf70eaca087a727da90769b0034c95d7cb2b3da6c6199`.
+The subsequent test-only cache clearing check runs after these samples.
+Each process updated the same 16,384 rows across four cycles with zero
+idle delay and a 1 MiB mapping limit. No page census ran in this table.
+
+```sh
+ANTFLY_DENSE_ORDINAL_MAP_MIB=1 python3 ../scripts/bench/passage_memory_cycles.py \
+  zig-out/bin/memory-cycle-bench --cases collect --rows 16384 --cycles 4 \
+  --idle-ms 0 --check-order --read-repeats 408
+```
+
+Use one case per invocation. The order check applies within the same
+serving tree. Each repeat count applies to both phases. All memory
+columns use MiB. Live bytes cover the fixture's tracked DB allocations.
+
+| Case | Repeats | Live before | Live after | Anonymous before | After dense | After paired | Anonymous after close |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| both | 408 | 267.38 | 267.38 | 594.49 | 594.51 | 594.53 | 535.62 |
+| collect | 408 | 61.09 | 61.05 | 351.07 | 360.45 | 370.05 | 340.60 |
+| buckets_collect | 408 | 53.20 | 53.20 | 248.97 | 249.60 | 249.65 | 14.91 |
+| collect | 2,048 | 61.10 | 61.09 | 322.83 | 355.94 | 355.94 | 326.49 |
+| buckets_collect | 2,048 | 53.28 | 53.28 | 252.21 | 252.96 | 253.02 | 18.54 |
+
+All tracked DB allocations returned to zero on close. Forced sync and
+source collection substantially changed the live working set. The page-backed
+diagnostic retained fewer anonymous pages after teardown in both comparisons,
+although its final cache occupancy was also lower (about 10 versus 16 MiB).
+The observations constrain the diagnosis to this allocator and workload.
+They do not attribute all anonymous memory to fragmentation, establish a
+latency improvement, or reproduce the large corpus's search-only growth.
+
+A separate run with 32,768 rows, two cycles, `collect` and 408 repeats
+used 586,112 forward and 426,008 reverse bytes at the fixed-query
+boundaries. The 1 MiB limit declined 20,284 growth attempts. Ordered
+results remained stable within each run. Independent asynchronous builds
+with the same settings can differ in top-ten order, so rebuilding is
+unsuitable as a cache-only correctness control.
+
+#### Fixed-index retention at 65,536 rows
+
+The 65,536-row fixture command above without `--isolate-lexical` ran in
+three new processes with the automatic map limit, two update cycles,
+and the same four-CPU guest with a 3 GiB container limit and a tmpfs. The stripped Linux
+fixture at `4002bd7aec` had SHA-256
+`2340a679204781f128373658eff8962351987c5564936861024959bf1d5bfc75`.
+Each process checked its own rankings, including after clearing the
+ordinal maps. The two maps held 3,408,280 bytes in every run. Times
+include loading, convergence, collection and query checks. Memory is MiB.
+
+| Allocator in execution order | Elapsed s | Anonymous after dense | After paired | After close | Live after paired |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| collect | 70.42 | 591.64 | 2,390.81 | 2,348.29 | 81.16 |
+| buckets_collect | 89.46 | 571.34 | 571.28 | 100.36 | 79.23 |
+| collect | 67.91 | 684.15 | 702.64 | 655.66 | 80.97 |
+
+Live bytes returned to zero on close. Paired growth varied from 18 to
+1,799 MiB across the two process-allocator runs. The magnitude did not
+repeat. Page-backed buckets released more memory by close but increased
+elapsed time. Keep this a diagnostic comparison.
+
+In a separate `--sites` run at 32,768 rows, 285.25 MiB of the 339.32 MiB
+anonymous RSS at close coincided with still-resident addresses previously
+used for small allocations. No tracked live request overlapped those
+pages. Other allocations can reuse addresses. The census records address
+history and cannot establish current ownership.
+
+This toolchain's static multithreaded Linux build uses Zig's
+`lib/c/malloc.zig` for C allocation. Its `free` delegates to
+`std.heap.SmpAllocator` for this target. Large blocks can be unmapped
+individually. Freed small blocks go on reuse lists. A small
+`aarch64-linux-musl` ReleaseFast program linked with `-lc` and the same
+Zig 0.17 toolchain confirmed that path. It explains how idle blocks can
+remain resident without demonstrating the source of every resident page
+in the database.
+
+#### Fixed-cardinality diagnostic results
+
+Each arm used a fresh static aarch64 Linux Debug process, four CPUs and
+a 3 GiB container with 2,048 live documents. Both text and four-bit dense
+indexes were updated for 24 cycles with three seconds of idle time each.
+The comparison changes reclamation policy or allocator in the fixture only.
+All sizes are MiB. The idle columns refer to the final cycle.
+
+| Allocation policy | Forced sync and collection | Live | LSM in-memory | Host charges | Anonymous RSS at idle | Anonymous RSS after close |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Process | No | 87.54 | 63.27 | 65.75 | 223.45 | 204.55 |
+| Process | Yes | 26.22 | 0.05 | 4.23 | 132.95 | 114.16 |
+| Page-backed buckets | No | 87.54 | 63.27 | 65.75 | 485.19 | 14.59 |
+| Page-backed buckets | Yes | 26.22 | 0.05 | 4.23 | 249.80 | 15.56 |
+
+The normal case retained 54.26 MiB of file-backed LSM WAL at the last
+idle sample. The host charge excludes those file lengths. The WAL still
+counts toward retention limits. Live bytes fell by about 61 MiB with
+forced collection, mostly explained by reduced in-memory LSM state.
+The page-backed diagnostic requested 471.67 and 236.41 MiB of backing
+storage respectively. It released the pages on close but raised memory
+use during service. These tests provide no reason to switch the server
+allocator or force a full sync on every update.
+
+No retired vector view remained at an idle sample. All tracked allocations
+and references returned to baseline on close. All four arms missed the
+updated self-match in the top ten on cycle 15, both before and after
+reclamation. The ID-constrained check recovered that vector at cosine one.
+This test distinguishes a retrieval miss from a lost update. It does
+not establish recall quality or account for all memory in a full server.
+
+#### Which WAL retains the updated versions?
+
+The source payload store and the exact-vector serving generation have
+separate checkpoints. Run these commands from `zig` with the same test
+binary. Fresh processes separate the samples. The reverse pair checks
+run order. Zero idle delay removes the timed wait in this attribution
+test. Use the three-second variant above for scheduler measurements.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --cases ann_cut collect
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --cases collect ann_cut
+```
+
+Both cases sync the database and advance deferred source collection.
+`ann_cut` also exercises the existing serving WAL checkpoint at 2 MiB
+instead of waiting for the usual 64 MiB. Only test builds can request
+this lower threshold. The benchmark counts version nodes on the pinned
+serving tree outside the latency measurement. `ann_wal_node_bytes`
+counts the nodes alone. `ann_wal_bytes` measures committed bytes, a
+logical file length that can overlap retained heap chunks. The reported
+checkpoint advances are changes in coverage observed between samples.
+
+| Run order | Serving threshold | Advances | Final nodes | Node MiB | WAL MiB | Live MiB | Charged MiB | Anonymous MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 MiB | 4 | 3,072 | 0.42 | 0.36 | 14.75 | 7.11 | 113.04 |
+| 2 | 64 MiB | 0 | 72,704 | 9.98 | 8.60 | 29.33 | 4.35 | 193.38 |
+| 3 | 64 MiB | 0 | 72,704 | 9.98 | 8.60 | 28.99 | 4.03 | 135.42 |
+| 4 | 2 MiB | 4 | 3,072 | 0.42 | 0.36 | 13.38 | 5.87 | 133.99 |
+
+All four runs retained 1,024 source payloads at the last sample and
+returned the same self-match ranks before and after reclamation. The
+five top-ten misses on cycles 20, 26, 32, 46 and 59 passed the separate
+ID-constrained check. The controls accumulated 71 versions per live
+document in the serving WAL after the initial base. A separate census
+using `--sites --cases collect` attributed 9.98 MiB to
+`vector_wal_view.Node.create`. The checkpoint experiment bounded sampled
+node counts at 16,384 and reduced final requested live bytes in both
+orders. The second pair differed by only 1.43 MiB in anonymous RSS.
+The resource manager's charge even increased as cache usage grew.
+
+These results identify retained state below a checkpoint threshold.
+They do not establish an unbounded leak or size the effect on OfficeQA.
+The extra checkpoints change I/O and cache pressure. Measure those costs
+and search latency before considering a production threshold change.
+
+#### Serving WAL ownership and allocator retention
+
+The `antfly_dense_serving_wal_*` gauges count requested allocation bytes across
+installed and still-pinned serving views. A successor being built from a
+tracked parent can also contribute. The payload source has its own WAL.
+These observations may overlap resource-manager charges. Do not add them to
+the charged-byte total or interpret the logical WAL length as extra memory.
+
+| Gauge suffix | What it counts |
+| --- | --- |
+| `replay_bytes` | Recovery buffer and allocated record and ordering arrays |
+| `chunks_bytes` | Immutable transaction bytes and chunk headers, once per shared allocation |
+| `nodes_bytes` | Individually allocated version tree nodes, including path copies |
+| `pool_bytes` | Node pool headers and pages including unused slots |
+| `pooled_nodes_bytes` | Live slots already included in pool bytes |
+| `retained_bytes` | Sum of replay, chunks, individual nodes and pool bytes |
+
+The counters follow ownership through reader retirement. A scrape during a
+mutation can observe different instants across counters. At idle the fixture
+can compare individual and pooled node bytes against a separate traversal of
+the current tree. Old pinned readers can keep additional nodes alive.
+
+`ANTFLY_EXPERIMENT_SERVING_WAL_POOL=1` lets a sufficiently large serving
+transaction allocate nodes in pages of approximately 64 KiB. Later appends
+reuse slots after the final reference to each node is gone. Checkpoint cuts
+that drop only a prefix can copy the remaining nodes to a fresh pool and
+share the immutable transaction bytes. Releasing the final pin frees the old
+pages. Small chains use ordinary allocations. Page allocation failure falls
+back to individual nodes, and a failed checkpoint copy can use the normal
+subtree-sharing path. The experiment leaves WAL bytes, the 64 MiB checkpoint
+threshold and the acknowledgement contract unchanged.
+
+The following runs use a fresh process for each case. Use the benchmark's
+`pool` case to select the pool in that process. Timings include process
+startup and teardown in `elapsed_ms`. Keep the census separate from the
+timed runs because it serializes allocation bookkeeping.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 24 --idle-ms 0 --cases pool collect collect pool
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 24 --idle-ms 0 --sites --cases collect pool buckets_collect
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --check-order --cases pool_cut ann_cut
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 1024 --cycles 72 --idle-ms 0 --check-order --cases collect pool
+```
+
+On Linux, `--sites` records the union of virtual pages touched by tracked
+requests of at most 32 KiB. At idle and after close, `mincore` counts resident
+pages without reading their contents. `small_resident_without_live_bytes`
+excludes every page intersecting a current tracked allocation of any size.
+After close, all tracked allocations and reader counts must return to their
+baselines. An address may have been reused by other code or allocator
+metadata. This measure indicates potential retention and cannot establish
+exclusive ownership or how much memory the OS would reclaim.
+
+##### Synthetic retention measurements
+
+On Stinkbug, an ARM64 Linux container used four CPUs, 3 GiB RAM and no
+swap. A static Zig Debug build targeted `aarch64-linux-musl`. Each cycle
+replaced the same 1,024 documents and their 128-dimensional vectors, synced
+and collected source payloads, then checked the new projections and vectors.
+All cases used zero idle delay. Time includes the full 24-cycle process.
+For the reverse order use `--cases collect pool pool collect`.
+
+The first prototype reserved a separate pool per transaction. Surviving
+nodes across 23,552 version records kept 17.96 MiB allocated for 3.23 MiB of
+nodes. The revised pool reused slots across appends and reserved 4.12 MiB.
+The table compares the revised pool against individual allocations. Each
+entry is the median of four runs per case. The latency statistic is the
+median of four within-run p95s, each based on just 24 resumed searches.
+
+| Allocation | Serving WAL MiB | Live MiB | Idle anonymous MiB | After close MiB | Elapsed s | Resumed p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Individual | 6.02 | 15.90 | 101.63 | 87.44 | 41.37 | 1.834 |
+| Pooled | 6.90 | 16.83 | 84.40 | 66.22 | 41.56 | 1.841 |
+
+Individual runs ended at 91.42–109.26 MiB anonymous and pooled runs at
+73.23–101.67 MiB. The ranges overlap. Pooling spent 0.88 MiB more in
+requested WAL allocations while median anonymous memory declined about
+17%. All 192 idle samples agreed with the independent tree walk. All eight
+runs returned the same self-match ranks before and after collection.
+Each had one top-ten miss with the current vector
+verified through the ID-constrained check. These runs preceded the
+full-order check below. No serving checkpoint was observed in this short
+comparison. Keep pooling opt-in pending larger tests under pressure.
+
+##### Checkpoint and ordered search checks
+
+For each of four fresh 72-cycle runs, the fixture issued a dense search
+after indexing and another after reclamation on every cycle. It checked
+the projected page against each hit ID and the revision against the
+current update. All 576 top tens matched in document order for their
+respective cycles, including across the two checkpoint thresholds. The
+same five queries missed the self-match in all runs, with the current
+vector verified separately by ID. The counters matched the independent
+node traversal in all 288 idle samples. No tracked allocation, catalog
+or reader survived teardown.
+
+| Serving threshold | Allocation | Observed advances | Final nodes | Final live node MiB | Final pool MiB | Final chunks MiB | Final serving WAL MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 MiB | Individual | 0 | 72,704 | 9.98 | 0 | 8.61 | 18.59 |
+| 64 MiB | Pooled | 0 | 72,704 | 9.98 | 11.16 | 8.61 | 19.77 |
+| 2 MiB | Individual | 4 | 3,072 | 0.42 | 0 | 0.36 | 0.79 |
+| 2 MiB | Pooled | 4 | 3,072 | 0.42 | 0.75 | 0.36 | 1.11 |
+
+The test-only 2 MiB threshold reached 16,384 live nodes at peak.
+The pool peaked at 2.99 MiB there and ended at 0.75 MiB. With the
+normal threshold, pooled anonymous memory ended higher in this pair
+(169.52 vs 156.92 MiB). The shorter-run reduction did not repeat
+consistently. These four correctness runs shared the host with an
+allocator diagnostic. Exclude them from latency comparisons.
+
+##### Linux page census
+
+The separate 24-cycle census kept the ledger outside the measured DB
+allocator. Each row represents one diagnostic process. Sizes are MiB.
+The unoccupied columns count resident pages in the historical small-request
+set with no current overlap with any tracked DB allocation. Other memory,
+including the ledger, can contribute to process RSS.
+
+| Allocation | Idle anonymous | Idle unoccupied | Closed anonymous | Closed unoccupied | Closed tracked live |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Individual | 83.69 | 41.34 | 70.85 | 64.73 | 0 |
+| Pooled | 100.52 | 69.54 | 83.23 | 77.24 | 0 |
+| Page-backed diagnostic | 163.82 | 58.62 | 21.20 | 1.04 | 0 |
+
+Page-backed buckets requested 144.29 MiB of backing at idle and returned
+all tracked backing on close. They also changed the execution considerably.
+The instrumented bucket process took 2,211 seconds, while the other two
+took 46–47 seconds. It overlapped other diagnostic work. The bucket case
+ended with 57 transaction chunks versus 23, inferred from the difference
+between chunk allocations and logical bytes divided by the 48-byte header
+in this fixture. The live node counts agreed. At cycle 16 the bucket
+case missed the queried document in the approximate top ten both before
+and after collection. All three cases missed at cycle 20. Exact lookups
+found the current vector. Changes to batching prevent attributing the
+extra miss to memory placement alone.
+
+Resident pages after teardown support allocator retention as one source
+of the gap between DB allocations and process memory. The census cannot
+establish a byte count for the production server or explain the full
+post-ingestion change on the paper corpus.
+
+#### Separating temporary storage from the serving generation
+
+The Linux memory experiments default to off. Use the same executable,
+dataset, predicate and concurrency for both arms. First run a control
+without scratch switches. Repeat with one switch at a time, then with the
+combination. An example for the query arm follows.
+
+```sh
+cd zig
+zig build install-memory-cycle-bench -Doptimize=fast -Dstrip=true
+ANTFLY_EXPERIMENT_QUERY_SCRATCH=1 ANTFLY_BENCH_OWNER_ALLOCATIONS=1 \
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 65536 --cycles 4 --idle-ms 0 \
+  --read-repeats 408 --isolate-lexical --check-order
+```
+
+Use the following order for a paired screen. Each arm runs in its own
+process. The driver clears inherited scratch switches, verifies ordered
+results across arms and reports unexercised domains. The Linux cgroup
+limit and allocator diagnostics must be held fixed across comparisons.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 16384 --cycles 5 --idle-ms 0 \
+  --read-repeats 96 --isolate-lexical \
+  --scratch-arms control query checkpoint construction phase \
+    phase construction checkpoint query control
+```
+
+Run in a directory with temporary disk space above the database reserve.
+For example, the 2,048-row check failed with a 768 MiB tmpfs. A 2 GiB
+tmpfs with the same 1 GiB cgroup memory limit passed. The driver checks
+the space available before each process. Leave room for the fixture and
+its checkpoints beyond the reserve.
+
+The five-update screen on a 16,384-row Linux fixture exercised all
+three domains. Both combined arms admitted one construction region,
+one checkpoint region and 203 request regions. All ten arms preserved
+the same ordered hits. After fixed reads, anonymous memory was 412 and
+440 MiB for controls, 351 and 382 MiB for query scratch alone, and 402
+and 473 MiB for the combined arms. These observations were taken during
+a separate build. They establish coverage and do not qualify a default.
+
+The filtered synthetic workload includes every row through the same text
+predicate. Check all ten returned IDs across arms as well as across cycles
+of the same revision. A synthetic pass cannot establish OfficeQA recall,
+tenant isolation or production throughput.
+
+| Switch after `ANTFLY_EXPERIMENT_` | Temporary ownership |
+| --- | --- |
+| `CONSTRUCTION_SCRATCH` | A replay partition's order, matrix and input buffers, up to 40 MiB |
+| `CHECKPOINT_SCRATCH` | A 512 KiB window reset after each streamed quantized leaf |
+| `QUERY_SCRATCH` | A 512 KiB to 8 MiB window for dense constraints and a bound on returned search workspaces |
+| `PHASE_SCRATCH` | All three, with an individual value of 0 taking precedence |
+| `FILE_PRESSURE` | Independent maintenance experiment using cgroup v2 memory stalls, major faults and file refaults |
+
+All three domains share one manager budget capped at 128 MiB and 1/32
+of the hard limit, or 64 MiB when no hard limit was configured. Builders
+can use up to three quarters of the pool, falling to one quarter under
+sustained pressure. Capacity becomes available to any eligible operation
+at release. The existing manager must admit each extent without eviction.
+A denied extent or a request beyond its capacity uses the original
+allocator. The extent limit bounds this optional pool alone. Returned
+HBC workspaces keep their existing charge and share a separate process
+ceiling of half the pool, at most 32 MiB, and 2 MiB per workspace. Active
+requests and pinned generations retain their leases until release.
+
+Sizing uses the number of already resolved include and exclude rows,
+allowing 4 bytes for an ordinal and 8 for its vector ID. Unresolved
+requests start with the minimum window. Last-in, first-out frees permit
+reuse between key batches. The local 128-batch reproduction previously
+fell back 235 times while holding the selection and now needs no fallback.
+The construction ceiling accommodates a full 32 MiB transformed matrix,
+permutation and descriptors. A window larger than the ceiling is counted
+as a denial and retains its original workspace accounting. These are
+bounds on optional scratch. They do not change replay batch boundaries.
+
+Read scratch arrays in construction, checkpoint, query order. Check the
+admission, denial and overflow counts for each arm. A zero admission count
+is an unexercised path. A higher reservation peak can reflect unused
+capacity. Compare anonymous RSS, requested bytes, charges, outstanding
+superseded generations and resumed latency separately. A successor overlay
+can retain its parent even without a live external reader.
+
+On the linked kernel, `ANTFLY_BENCH_OWNER_ALLOCATIONS=1` enables live
+demand gauges by budget slice and size buckets for requests routed through
+the linked allocator. Small requests are at most 32 KiB and medium
+requests are larger but at most 1 MiB. Counters can overlap and samples
+can race concurrent operations. Direct scratch pages are measured
+separately. These observations cannot be summed into resident memory.
+Leave diagnostics off for the corresponding timing run.
+
+The file-pressure policy requires two successive samples with at least
+1% stall time, 90% occupancy and either 16 major faults/s or 256 file
+refaults/s. When the leaf reports an unlimited cgroup, compare anonymous
+process memory with the manager soft budget. Missing PSI disables the
+signal. Three quiet samples clear it. Trimming uses the existing cold
+block callbacks, replay and write exclusions, 2 MiB/s pacing and a cap
+of one eighth of the LSM soft budget per episode. The policy can lower
+the anonymous trigger to seven eighths of the manager soft budget.
+Check pressure samples and actual reclaimed bytes before crediting a
+workload improvement to trimming.
+
+In two 65,536-row controls, the fixed lexical experiment ended with
+629 and 650 MiB of anonymous memory after close. Two intervening runs
+using only the lexical request arena ended with 553 and 569 MiB.
+All four reported zero tracked live bytes at close. Elapsed times were
+65.9 and 82.1 seconds for controls and 83.2 and 81.7 seconds for the
+arena. This comparison isolates a request allocator and does not qualify
+the phase scratch policy.
+
+#### Pressure and allocation attribution
+
+Use `zig build -Dstrip=true dense-replay-construction-test antfly-cold-split-test`
+for the bounded replay, update, delete, reopen, pressure and cache tests.
+The replay test holds the sequence range fixed, constrains the builder
+to 128 KiB and checks that smaller matrices fit without spilling. It
+checks the same top ten before and after reopening each generation.
+A change in window size can change the tree. Compare recall against
+exhaustive results separately before adopting that treatment.
+
+Run synthetic pressure controls against the same ReleaseFast Linux
+binary as follows.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 49152 --cycles 3 --idle-ms 0 \
+  --read-repeats 48 --isolate-lexical \
+  --compare-geometry --scratch-arms pressured admission windows combined
+```
+
+All four arms use phase scratch, an 8 MiB shared pool and a forced high
+pressure signal inside the fixture. The second adds transient admission,
+the third adds adaptive replay windows and the fourth adds both. Report
+the number of bypassed scan blocks, first touches, second touches and
+smaller windows. Zero means that path was unexercised. The fixed repeat
+checks use the same unchanged index. By default, the driver requires the same
+order across cases. With `--compare-geometry`, the synthetic benchmark
+seeds the first 64 rows separately, holds each remaining replay batch
+until submission ends, and pins the HBC route so exhaustive search cannot
+masquerade as better clustering. Runs that actually used narrower
+windows form a separate group. Within each group, ordering
+must match across cases. After database close the benchmark computes
+exhaustive cosine neighbors for each synthetic revision. Compare
+`truth_top_ten_matches` and account for this extra work in process
+elapsed time. A single query per revision only screens for changes.
+
+The server reads actual pressure. All three new switches default off.
+
+| Switch after `ANTFLY_EXPERIMENT_` | Effect |
+|---|---|
+| `IO_PRESSURE` | Also recognize at least 10% I/O stall time, 75% occupancy and 256 file refaults/s in two consecutive samples |
+| `TRANSIENT_ADMISSION` | Under sustained pressure keep one-pass data misses transient and admit interactive data on reuse. Existing hits and metadata retain their usual handling |
+| `FLEX_REPLAY` | With construction scratch active, fit the row matrix and descriptors to available page-aligned headroom. Retain at least two leaves and use the normal fallback on denial |
+
+For the allocator comparison, change one size class at a time. The
+`small_collect` arm uses page-backed buckets up to and including 32 KiB.
+`medium_collect` routes requests above 32 KiB through 1 MiB directly to
+pages, and `large_collect` does so above 1 MiB. Requests in the other
+two classes use the process allocator. Resize across a boundary uses
+a copy if the two backings differ. Compare peak requested backing bytes
+(`class_peak_bytes`), live requested bytes, anonymous RSS, and residual
+RSS after close. The peak excludes page rounding. These are synthetic
+controls to locate allocator retention, with no change to server defaults.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --filtered --rows 49152 --cycles 3 --idle-ms 0 --read-repeats 48 \
+  --cases collect small_collect medium_collect large_collect
+```
+
+On 64-bit Linux, add `--history` for a diagnostic run. The fixture
+samples approximately one virtual page in 64 touched by requests up to
+32 KiB. After all tracked allocations are freed, it checks residency
+without faulting pages in. The summary groups counts by the last
+recorded small allocation's scope and inclusive size bound. Addresses
+can be reused and multiple requests can share one page. Treat the counts
+as leads for follow-up experiments, never as exclusive or additive RSS
+charges. The standalone fixture also reports local return addresses for
+grouping samples within a process. The Python summary omits them.
+Use `--cases collect small_collect --exact-small 120` to isolate a
+particular request size. Different callers can use that size.
+
+Check admission separately from the geometry of an independently rebuilt
+tree. For each revision, issue eight filtered queries in alternating
+control-first and treatment-first order. Reclaim evictable LSM entries
+before each search, retaining pinned entries. The check requires equal
+ordered IDs and scores, verifies projections against the current revision,
+and reports recall against exhaustive cosine search. A run that never
+bypasses a first touch after eviction cannot pass. Use the ordinary runs
+for timing because these extra scans and evictions change the workload.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 49152 --cycles 3 --idle-ms 0 \
+  --paired-admission
+```
+
+The pressure monitor uses leaf cgroup statistics and the inherited-limit
+fallback described above. The cache restores one quarter of ordinary
+admission per quiet sample starting at the third quiet sample. The
+1,024-entry reuse sketch holds only hints. Cache hits still require the
+complete block key and generation. Reclamation remains independently
+controlled. Use `antfly_memory_*_total` to distinguish pressure samples,
+admission decisions and skipped, ineffective or successful trim attempts.
+Compare these counters across the same process lifetime.
+
+For the pressure experiments, the data server reserves a third maintenance
+worker slot when capacity allows. The sampler runs once a second even if a
+checkpoint occupies the LSM worker. When the third slot is unavailable,
+sampling stays on the LSM worker. The owner gate still applies and reading
+cache blocks never opens procfs. After ten seconds without a new sample,
+cache misses resume normal admission, scratch returns to its ordinary limit,
+and fault-rate gauges return to zero. Two fresh high intervals are needed
+after a long gap before pressure can restrict admission again.
+
+To detect a stalled sampler, compare the pressure decision totals at the
+start and end of each long read pass. Check whether first-touch bypasses
+continued to climb while all the decision counters stayed unchanged. Include
+pre-restart repetitions and compare the same ordered results after recovery.
+
+During owner diagnostics, `antfly_probe_medium_*_bytes` and
+`antfly_probe_large_*_bytes` group live requests by the allocating
+thread's active scope. Nested reads override the outer label. A
+background scan remains a scan for admission. Scope attribution can
+include persistent state created by the operation. It does not identify
+which reader currently holds a reference. The bounded address table
+uses 1 MiB per instrumented 64-bit owner. Inspect
+`antfly_probe_unclassified_bytes` for collisions beyond eight slots.
+No addresses or document keys are exported. Disable the probe for
+timing and measure first-pass latency separately from repeated searches.
+
+### Exact-vector capture allocation experiment
+
+Run `--cases collect capture pool capture_pool --filtered --cycles 3` in
+both orders. The capture cases enable `ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE=1`.
+They copy groups of eight or more exact vectors and their metadata into
+shared blocks of up to 64 KiB while assembling the WAL. Each mutation
+holds a reference until it is replaced or released by the publisher.
+A single surviving mutation can keep its block alive. Small batches
+and oversized rows retain individual allocations. The format on disk
+is unchanged. The fixture checks that at least one group was packed
+and that no active block bytes remain after close.
+
+On a Linux 49,152-row synthetic update fixture the first idle sample
+was 275–278 MiB with packing and 319–329 MiB without it. By cycle three
+the ranges overlapped at 679–757 and 680–807 MiB respectively. Both
+orders returned to zero tracked bytes on close. Use these as a reason
+to check reclamation across cycles before considering a default change.
+
+### Check allocation scopes in the linked Linux server
+
+Use Python 3.11+, a local Docker context with the matching platform and a local
+busybox:1.36 image. Run from the repository root with the stripped static Linux
+binary. This uses two disposable containers in sequence and only synthetic data.
+
+```sh
+python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+  --rows 8192 --polls 64 --require-attribution
+```
+
+Compare text alone and text plus four-bit dense replay. Both arms wait for every
+index to reach the inserted row count, repeat status calls without writing, then
+sample idle memory. Both arms require a clean process exit, including runs
+without restart. The check fails if the dense arm never reports any named
+scope. This catches split builds that read the wrong thread-local context.
+
+The allocation probe classifies requested bytes above 32 KiB by their scope at
+allocation. Small allocations contribute to live bytes only. Other means a
+tracked allocation outside a named scope. Missed counts bytes the bounded table
+could not tag. Concurrent samples can have nonzero skew. Posting and workspace
+counters overlap these totals. Compare with anonymous RSS separately and keep
+instrumentation out of timing controls.
+
+### Small storage-owner allocation experiment
+
+The Linux linked storage owner can use `ANTFLY_EXPERIMENT_OWNER_SLABS=1`.
+It is off by default. The allocator belongs to one storage context and
+handles requests through 32 KiB. Larger or more highly aligned allocations
+stay with libc. A supplied allocator takes precedence over the experiment.
+The process allocator and buffers owned by C API callers remain unchanged.
+
+A worker can free another worker's object. Each size class keeps a list of
+partially filled slabs, returns empty slabs to the OS and saves at most one
+empty slab for reuse. The maximum spare capacity is 3.25 MiB per owner.
+A pressure tick can release unused spares without waiting for active bins.
+Live slabs can still have unused capacity. Manager charges and allocation
+probe counts describe requested memory and do not include all slab slack.
+
+For an isolated Linux comparison, build `install-memory-cycle-bench`
+with ReleaseFast and run the same binary with these settings in both arms.
+
+```sh
+export ANTFLY_BENCH_MEMORY_ROWS=49152 ANTFLY_BENCH_MEMORY_CYCLES=3
+export ANTFLY_BENCH_MEMORY_READ_REPEATS=48 ANTFLY_BENCH_MEMORY_IDLE_MS=0
+export ANTFLY_BENCH_MEMORY_SYNC=1 ANTFLY_BENCH_MEMORY_COLLECT=1
+export ANTFLY_BENCH_MEMORY_FILTERED=1 ANTFLY_BENCH_MEMORY_ISOLATE_LEXICAL=1
+export ANTFLY_BENCH_MEMORY_TRUTH=1 ANTFLY_BENCH_OWNER_ALLOCATIONS=1
+zig-out/bin/memory-cycle-bench --require-no-skips
+ANTFLY_BENCH_MEMORY_PAGE_CLASS=1 ANTFLY_BENCH_MEMORY_RECYCLE=1 \
+    zig-out/bin/memory-cycle-bench --require-no-skips
+```
+
+Repeat in reverse order. Check fixed-index ordered results, exhaustive
+recall, wall time, peak and final anonymous RSS, and zero backing bytes at
+close. This fixture measures retention across updates at constant row count.
+Check search and ingestion after a real linked build before changing defaults.
+
+Use the Linux server to check allocator ownership across the linked storage
+boundary. This exercises real HTTP batches and container shutdown. Use an
+idle Docker context with the target architecture and a local busybox:1.36
+image. For example, run the two arms on the same binary.
+
+```sh
+for arm in --owner-slabs ''; do
+  python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+    --context colima --rows 16384 --polls 128 --require-attribution \
+    --verify-restart $arm
+done
+```
+
+The text and dense arms each check indexed counts before and after restart.
+The dense arm also requires eight queries to return the same ten ordered
+IDs after restart. Different builds can construct different trees. The
+diagnostic records anonymous RSS for the server process alongside requested
+bytes from the storage owner. Sampling these counters is asynchronous.
+
+For a shutdown stress run, use `--verify-restart --restarts 6 --unprofiled`
+instead of `--require-attribution`. This omits the allocation probe, process
+memory samples and 12-second sampling delays. Add `--verify-ordinal-scope` to compare the
+initial filtered results to authoritative lookups on each reopen. Each arm
+checks the process exit status after ingestion and after every recovered
+pass, including the last one. A nonzero exit fails the run even if all
+searches matched and Docker successfully completed the stop request.
+Successful recovery from a copy of a failed run is a separate observation.
+
+Add `--serving-transition` with `--verify-restart --verify-ordinal-scope`
+to keep a 4,096-row owner active while the second owner ingests data.
+The dense arm enables the 320 MiB posting budget, 64 MiB ordinal windows,
+128 MiB LSM release setting and replay and read trimming. It also enables
+the built-in close phase log. Use `--owner-slabs` to include the allocator
+experiment. The fixture issues one serving query per 4,096 writes and
+checks the ordering for both owners across restarts. Each stop requires
+a zero exit code and at least two complete close sequences from that
+process. The fixture checks each attempt separately so concurrent stops
+may interleave. It rejects missing or reordered milestones, including
+cleanup before executor shutdown. Use a binary built with the corresponding
+close markers. A failure reports only the last phase per attempt. These
+markers can narrow a failure to a stage but do not prove its cause.
+
+Here are the idle readings from one Linux arm64 smoke comparison using
+the v0.3.x build at `77c4e4dc79`, four CPUs and a 3 GiB container limit.
+
+| Workload | Default anonymous MiB | Slabs anonymous MiB | Default live MiB | Slabs live MiB |
+|---|---:|---:|---:|---:|
+| Text | 94.71 | 64.48 | 42.89 | 42.88 |
+| Text and dense | 235.18 | 84.32 | 42.88 | 42.80 |
+
+These single diagnostic samples justify testing uninstrumented latency
+and throughput separately. They do not establish a production budget.
+
+The lifecycle driver runs these settings in separate processes. Use the
+following command on Linux with an idle benchmark disk.
+
+```sh
+ANTFLY_BENCH_OWNER_ALLOCATIONS=1 python3 scripts/bench/passage_memory_cycles.py \
+  zig/zig-out/bin/memory-cycle-bench --cases slabs slabs collect \
+  --rows 49152 --cycles 12 --idle-ms 0 --read-repeats 48 \
+  --filtered --isolate-lexical --cycle-truth
+```
+
+`--cycle-truth` requires unchanged ordered hits within each cycle and
+reports overlap with exhaustive neighbors. Reference computation contributes
+to elapsed time. Retain `--check-order` for identical-tree comparisons.
+`idle_after_checkpoint` records the first idle sample following each
+observed checkpoint advance, with the amount of WAL still outstanding.
+The cycle field is zero-based. Multiple checkpoints can elapse between
+samples. Compare at similar replay debt rather than assuming all idle
+samples represent the same amount of live state.
+
+On the same Linux build, after 12 cycles, the control and both slab runs
+each held about 95 MiB of requested live memory. Anonymous RSS was
+1,982 MiB for the control and 190 and 287 MiB for the slab runs. After
+close, live allocations returned to zero in all three runs. Anonymous RSS
+was still 1,928 MiB for the control and 65 and 160 MiB for the slab runs.
+
+Two longer slab runs showed the following anonymous memory (MiB) after
+advances at cycles 11, 22 and 33, counting completed cycles from one.
+
+| Run | First advance | Second advance | Third advance | Highest idle sample |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 154 | 140 | 227 | 397 |
+| 2 | 217 | 214 | 209 | 423 |
+
+Both reached zero tracked live and backing bytes at close. Memory varied
+with WAL debt, and the first run retained more after its third advance.
+These finite measurements do not establish a hard upper bound on RSS.

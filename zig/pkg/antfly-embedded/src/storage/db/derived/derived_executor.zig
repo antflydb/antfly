@@ -446,6 +446,10 @@ const ManualRuntime = struct {
                     }
                 }
                 worker.applied_sequence = caught_up_sequence;
+                if (worker.kind.kind == .dense_vector) {
+                    if (self.backlog.resource_manager) |manager|
+                        manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
+                }
                 if (self.applied_sequence_advanced_fn) |callback| callback(self.ctx, worker.name, caught_up_sequence);
             }
         }
@@ -496,6 +500,10 @@ const ManualRuntime = struct {
                     }
                 }
                 worker.applied_sequence = caught_up_sequence;
+                if (worker.kind.kind == .dense_vector) {
+                    if (self.backlog.resource_manager) |manager|
+                        manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
+                }
                 if (self.applied_sequence_advanced_fn) |callback| callback(self.ctx, worker.name, caught_up_sequence);
             }
         }

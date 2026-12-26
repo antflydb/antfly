@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const change_journal_mod = @import("change_journal.zig");
 const catch_up_policy = @import("catch_up_policy.zig");
@@ -144,6 +145,7 @@ pub const CatchUpOptions = struct {
     /// Diagnostic override. Keep one routing batch per matching dense
     /// record even if several such batches share a durable capture.
     dense_record_boundaries: ?bool = null,
+    test_sequence_span: if (builtin.is_test) ?u64 else void = if (builtin.is_test) null else {},
     max_chunk_bytes: u64 = catch_up_max_chunk_bytes_default,
     max_items_per_window: usize = 0,
     max_windows_per_call: usize = 0,
@@ -301,12 +303,18 @@ pub fn catchUpIndexFromMatchingCursor(
 ) !CatchUpStats {
     var stats = CatchUpStats{};
     var completed_windows: usize = 0;
-    // Grouped HBC routing looks up every destination before updating the
-    // tree. Combining consecutive records makes placement depend on how
-    // far the replay cursor happened to lag behind foreground ingestion.
-    // Limit collection itself, before key coalescing loses the boundaries.
-    const separate_dense = index_ref.kind == .dense_vector and
-        (options.dense_record_boundaries orelse @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_RECORD_BOUNDARIES"));
+    // Fence collection before coalescing changes the key set. A strict
+    // record boundary always wins over the grouped experiment.
+    const perf = @import("../../dense_perf_experiments.zig");
+    const sequence_span: u64 = if (index_ref.kind != .dense_vector)
+        0
+    else if (options.dense_record_boundaries orelse perf.enabled("ANTFLY_EXPERIMENT_DENSE_RECORD_BOUNDARIES"))
+        1
+    else if (builtin.is_test)
+        options.test_sequence_span orelse perf.stableReplaySpan()
+    else
+        perf.stableReplaySpan();
+    const separate_dense = sequence_span == 1;
     const call_started_ns = monotonicTimeNs();
     var call_bytes: u64 = 0;
     // Scratch belongs to this catch-up call, rather than one replay window.
@@ -346,6 +354,7 @@ pub fn catchUpIndexFromMatchingCursor(
         builder.max_work_chunk_bytes = options.max_work_chunk_bytes;
         builder.dense_replay_working_set_factor = @max(@as(u64, 1), options.dense_replay_working_set_factor);
         builder.target_sequence = options.target_sequence;
+        builder.sequence_span = sequence_span;
         if (resume_cursor) |cursor| builder.target_sequence = if (builder.target_sequence == 0) cursor.sequence else @min(builder.target_sequence, cursor.sequence);
         builder.decode_scratch = &decode_scratch;
         builder.scratch_alloc = scratch_alloc;
@@ -661,6 +670,7 @@ const ReplayChunkBuilder = struct {
     max_work_chunk_bytes: u64 = 0,
     dense_replay_working_set_factor: u64 = 1,
     target_sequence: u64 = 0,
+    sequence_span: u64 = 0,
 
     fn init(
         alloc: Allocator,
@@ -713,6 +723,7 @@ const ReplayChunkBuilder = struct {
         fresh.max_work_chunk_bytes = self.max_work_chunk_bytes;
         fresh.dense_replay_working_set_factor = self.dense_replay_working_set_factor;
         fresh.target_sequence = self.target_sequence;
+        fresh.sequence_span = self.sequence_span;
         self.deinit();
         self.* = fresh;
     }
@@ -1083,6 +1094,15 @@ const ReplayChunkBuilder = struct {
 
 fn replayChunkConsumeRecord(ctx: *anyopaque, sequence: u64, payload: []const u8) !void {
     const builder: *ReplayChunkBuilder = @ptrCast(@alignCast(ctx));
+    // Bound the window by the first matching record's durable sequence,
+    // rather than by how many matching records happen to be available.
+    // StopReplayChunk leaves the next record at the cursor. A forced
+    // target, cancellation or memory limit can still end a window early.
+    if (builder.sequence_span > 1 and builder.accepted_records == 0) {
+        const span = builder.sequence_span;
+        const end = sequence +| (span - 1 - (sequence -| 1) % span);
+        if (builder.target_sequence == 0 or end < builder.target_sequence) builder.target_sequence = end;
+    }
     if (builder.target_sequence != 0 and sequence > builder.target_sequence) return replay_source_mod.StopReplayChunk.StopReplayChunk;
     // A full window does not need to allocate descriptors for a lookahead
     // record. StopReplayChunk leaves that record at the cursor for the retry.
@@ -1645,6 +1665,36 @@ pub fn replayCutsForTest(alloc: Allocator, records: usize, limit: usize, separat
     });
     try std.testing.expectEqual(records, stats.last_sequence);
     return capture.sequences.toOwnedSlice(alloc);
+}
+
+test "dense record boundaries group complete sequences across holes, tails and resume" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/sequence-groups", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testInMemoryJournalOpenOptions());
+    defer journal.close();
+    for (1..11) |seq| try appendChangeJournalRecord(&journal, alloc, .{
+        .sequence = seq,
+        .changed_doc_keys = &.{"doc:a"},
+        .target_hints = if (seq == 4 or seq == 6) &.{.full_text} else &.{.dense_vector},
+    });
+    for ([_]u64{ 0, 2, 3, 7, 9 }) |from| {
+        var capture = TestApplyCapture{ .alloc = alloc };
+        defer capture.deinit();
+        _ = try catchUpIndexWithOptions(alloc, replay_source_mod.Source.fromJournal(&journal), .{ .name = "dv_v1", .kind = .dense_vector }, from, &capture, testApplyCapture, .{
+            .test_sequence_span = 4,
+            .dense_record_boundaries = false,
+            .target_sequence = 9,
+        });
+        const expected: []const u64 = switch (from) {
+            0, 2 => &.{ 3, 8, 9 },
+            3, 7 => &.{ 8, 9 },
+            else => &.{},
+        };
+        try std.testing.expectEqualSlices(u64, expected, capture.sequences.items);
+    }
 }
 
 test "dense record boundaries preserve source batches within one catch-up session" {
