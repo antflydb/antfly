@@ -18,12 +18,14 @@
 import ast
 import hashlib
 import json
+import os
 import re
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
 
-from check_zig_checksum_usage import Token, delimiter_pairs, tokens
+from check_zig_checksum_usage import SKIP_DIRS, Token, delimiter_pairs, tokens
 
 ROOT = Path(__file__).resolve().parents[2] / "zig/pkg"
 WRITERS = {
@@ -320,6 +322,31 @@ def fresh_search_requests(source):
                 "{",
             ]:
                 yield name
+
+
+def shared_proof_sources(zig):
+    """Include first-party entry points, tools and fixtures outside package src."""
+
+    def fail(error):
+        raise error
+
+    for parent, directories, files in os.walk(zig, onerror=fail):
+        root = Path(parent)
+        parts = root.relative_to(zig).parts
+        directories[:] = [
+            name
+            for name in directories
+            if not name.startswith(".")
+            and name not in SKIP_DIRS
+            and not (not parts and name in {"zig-pkg", "deps"})
+            and not (
+                parts in {("pkg", "antfly"), ("pkg", "antfly-embedded")}
+                and name == "src"
+            )
+        ]
+        for name in files:
+            if name.endswith(".zig"):
+                yield root / name
 
 
 def primitive_proof_operations(source, *, signing=False):
@@ -1362,43 +1389,70 @@ class HybridProofPolicy(unittest.TestCase):
                 decode.index("std.json.parseFromSlice("),
             )
 
+    def test_shared_proof_inventory_includes_new_entry_points(self):
+        reviewed = {
+            "tools/export.zig",
+            "pkg/antfly/worker.zig",
+            "lib/other/root.zig",
+            "lib/other/src/proof.zig",
+            "pkg/extra/src/proof.zig",
+            "new_backend/main.zig",
+        }
+        separate = {
+            "pkg/antfly/src/server.zig",
+            "pkg/antfly-embedded/src/main.zig",
+            "pkg/extra/.zig-cache/generated.zig",
+            "zig-out/generated.zig",
+            "zig-pkg/vendor/src/proof.zig",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            zig = Path(temp)
+            for name in reviewed | separate:
+                path = zig / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            self.assertCountEqual(
+                (p.relative_to(zig).as_posix() for p in shared_proof_sources(zig)),
+                reviewed,
+            )
+
     def test_shared_libraries_keep_proof_operations_in_the_server_codecs(self):
         # A consensus or storage adapter can move into zig/lib or another
         # package. Keep its proof operations subject to the same review.
         observed = []
         zig = ROOT.parent
-        for tree in (ROOT, zig / "lib"):
-            for path in tree.glob("*/src/**/*.zig"):
-                if tree == ROOT and path.relative_to(tree).parts[0] in {
-                    "antfly",
-                    "antfly-embedded",
-                }:
-                    continue
-                name = path.relative_to(zig).as_posix()
-                source = path.read_text()
-                observed.extend((name, None, op) for op in raw_proof_operations(source))
-                observed.extend(
-                    (name, owner, kind)
-                    for owner, kind in primitive_proof_operations(source)
-                )
-                # The existing primitive signer inventory covers all of pkg.
-                if tree != ROOT:
-                    observed.extend(
-                        (name, owner, f"sign:{receiver}/{arity}")
-                        for owner, receiver, arity in root_signing_calls(source)
-                    )
-                    observed.extend(
-                        (name, owner, "sign:" + kind)
-                        for owner, kind in primitive_proof_operations(
-                            source, signing=True
-                        )
-                    )
+        for path in shared_proof_sources(zig):
+            relative = path.relative_to(zig)
+            name = relative.as_posix()
+            source = path.read_text()
+            observed.extend((name, None, op) for op in raw_proof_operations(source))
+            observed.extend(
+                (name, owner, kind)
+                for owner, kind in primitive_proof_operations(source)
+            )
+            # The existing primitive signer inventory covers pkg/*/src.
+            parts = relative.parts
+            if len(parts) >= 4 and parts[0] == "pkg" and parts[2] == "src":
+                continue
+            observed.extend(
+                (name, owner, f"sign:{receiver}/{arity}")
+                for owner, receiver, arity in root_signing_calls(source)
+            )
+            observed.extend(
+                (name, owner, "sign:" + kind)
+                for owner, kind in primitive_proof_operations(source, signing=True)
+            )
+        fixture = "bench/consensus/metadata_replication_test.zig"
+        boot = function_flow((zig / fixture).read_text(), "exerciseCatalogRuntime")
+        self.assertIn("}).sign(signing_root);tryboot_claim.countersignBoot(&pq);", boot)
         # TLS authenticates transport certificates independently of durable
         # proofs. Restrict its exceptions to the existing verification methods.
         tls = "lib/httpx/src/tls/certificate_compat.zig"
         self.assertCountEqual(
             observed,
             [
+                (fixture, "exerciseCatalogRuntime", "sign:ed25519"),
+                (fixture, "exerciseCatalogRuntime", "sign:)/1"),
                 (tls, "verifyMldsa87", "mldsa87"),
                 (tls, "verifyEd25519", "ed25519"),
                 # Conditional cursors use a scoped HMAC. The tile operation
