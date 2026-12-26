@@ -9673,7 +9673,11 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 /// as plan-safe (regions hidden) for every forward; `ANTFLY_INFERENCE_PLAN=0`
 /// turns plans off.
 const PlanSafeArchitecture = struct { arch: []const u8, backend: BackendType };
-const plan_safe_architectures = [_]PlanSafeArchitecture{};
+const plan_safe_architectures = [_]PlanSafeArchitecture{
+    // all-MiniLM-L6-v2 on an M4 Max: bit-identical embeddings, 7.1 against
+    // 7.8 ms warm for 32 texts, 3.6 against 3.6 for one, cold even.
+    .{ .arch = "bert", .backend = .metal },
+};
 
 /// On the built-in list for this backend (resident encoder forward only),
 /// and the model is one whose planned forward was measured equal to the
