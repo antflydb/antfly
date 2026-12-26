@@ -7412,6 +7412,11 @@ def _check_vector_probes(
         if response.status_code in (404, 409, 503):
             observations.append(response.status_code)
             return False
+        if response.status_code >= 500:
+            pytest.fail(
+                f"vector query failed with HTTP {response.status_code}, "
+                f"{loaded_profiles=}, replay={[_replay_observation(path) for path in logs]}"
+            )
         (result,) = _check_response(response)["responses"]
         assert not result.get("error"), f"vector recovery query failed for {name}"
         hits = result["hits"]["hits"]
@@ -7448,6 +7453,35 @@ def _check_vector_probes(
                     f"{api} {name} {fixture_seed=} rank, previous winner, scores "
                     f"{observations[-8:]}, replay={[_replay_observation(path) for path in logs]}"
                 )
+
+
+def test_vector_probe_reports_server_error_without_retry_or_payload(tmp_path):
+    from types import SimpleNamespace
+
+    log = tmp_path / "data.log"
+    log.write_bytes(
+        b"public table query execution failed table=private err=error.InternalFailure\n"
+        b"public table query read failed table=private err=error.FileNotFound attempt=2\n"
+        b"unrelated query failed err=error.PrivateData\n"
+    )
+    calls = []
+
+    def post(*args, **kwargs):
+        calls.append(True)
+        return SimpleNamespace(status_code=500, text="private response")
+
+    with pytest.raises(pytest.fail.Exception, match="HTTP 500") as caught:
+        _check_vector_probes(
+            SimpleNamespace(data_api_urls=["api"], data_log_paths=[log]),
+            SimpleNamespace(post=post),
+            "private",
+            [("profiles", [0.0], "private key")],
+        )
+    assert len(calls) == 1
+    message = str(caught.value)
+    assert "private" not in message.lower()
+    assert "query_failed_InternalFailure" in message
+    assert "query_failed_FileNotFound" in message
 
 
 def test_mixed_profile_probe_waits_for_skip_coverage_then_checks_rank(monkeypatch):
@@ -8092,6 +8126,12 @@ def _replay_observation(path, offset=0):
                 and b"EnrichmentRetryInProgress" in line
             ):
                 event = "enrichment_pending"
+            elif match := re.search(
+                rb"public table query (?:execution |read )?failed table=\S+ "
+                rb"err=error\.([A-Z][A-Za-z0-9]{0,70})(?: attempt=[0-9]+)?\s*$",
+                line,
+            ):
+                event = "query_failed_" + match[1].decode("ascii")
             elif b"dense replay target advance deferred " in line:
                 event = "dense_pending"
                 if match := re.search(
