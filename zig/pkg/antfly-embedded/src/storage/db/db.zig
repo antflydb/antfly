@@ -23036,6 +23036,7 @@ pub const DB = struct {
         }
 
         var vector_admission: ReplicaVectorAdmission = .defer_work;
+        var authored_dense = false;
         var ordered_sources = false;
         var verify_only = false;
         if (effective_options.replica_local_only) {
@@ -23060,7 +23061,12 @@ pub const DB = struct {
                 ordered_sources = vector_admission == .complete or try self.replicaRepairSourcesComplete(alloc, entry.intent);
                 if (ordered_sources) break :blk true;
                 if (entry.intent.source_replay_state != .not_required) break :blk false;
-                break :blk try self.isReplicaLocalIndexRepair(alloc, config.*);
+                const allowed = try self.isReplicaLocalIndexRepair(alloc, config.*);
+                // Only a same-generation external index over committed,
+                // directly supplied vectors may build a local dense shadow.
+                authored_dense = allowed and config.kind == .dense_vector and
+                    types.indexConfigHash(config.*) == entry.intent.config_hash;
+                break :blk allowed;
             };
             if ((!local and !verify_only) or effective_options.activation_check == null) {
                 result.deferred = true;
@@ -23424,8 +23430,8 @@ pub const DB = struct {
         // the head of a one-slot repair queue forever.
         if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
 
-        if (effective_options.replica_local_only and entry.intent.kind == .dense_vector) {
-            // Do not enter producer or shadow rebuild phases on a follower.
+        if (effective_options.replica_local_only and entry.intent.kind == .dense_vector and !authored_dense) {
+            // Provider-backed vectors still require an ordered publication.
             // Recheck coverage and the serving checkpoint next turn.
             scheduleNativeProjectionMaintenance(self.async_context);
             result.deferred = true;
