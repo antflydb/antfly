@@ -43119,16 +43119,21 @@ fn consumerTests() type {
                 fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
             };
 
+            // initApiServer opens persistent job stores under the replica root.
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+            defer std.testing.allocator.free(root);
             var server: DataServer = .{
                 .alloc = std.testing.allocator,
                 .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(std.testing.allocator),
                 .read_source = antfly.public_api.ProvisionedTableReadSource.init(
-                    ".",
+                    root,
                     FakeCatalog.iface(),
                     antfly.raft.read_gate.alreadyReadSafeBarrier(),
                 ),
                 .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
-                    ".",
+                    root,
                     FakeCatalog.iface(),
                 ),
                 .status_source = FakeStatus.iface(),
@@ -43140,7 +43145,7 @@ fn consumerTests() type {
             try server.provisioned_storage.attachSources(&server.read_source, &server.write_source);
             try server.initApiServer();
             const apply_sm = try std.testing.allocator.create(RaftTableApplyStateMachine);
-            apply_sm.* = try RaftTableApplyStateMachine.init(std.testing.allocator, ".", FakeCatalog.iface(), null);
+            apply_sm.* = try RaftTableApplyStateMachine.init(std.testing.allocator, root, FakeCatalog.iface(), null);
             apply_sm.attachProvisionedStorage(&server.provisioned_storage);
             apply_sm.writer_unavailable_retries_total.store(9, .monotonic);
             apply_sm.writer_unavailable_logs_suppressed_total.store(7, .monotonic);
@@ -43260,6 +43265,7 @@ fn consumerTests() type {
             server.provisioned_root_refresh_completed.store(7, .monotonic);
             server.provisioned_root_refresh_failed.store(1, .monotonic);
             server.provisioned_root_refresh_last_duration_ns.store(66, .monotonic);
+            server.provisioned_storage.resource_manager.ordinal_maps.bypasses.store(17, .monotonic);
             for (0..7) |_| server.provisioned_storage.resource_manager.recordDerivedRecoverableRetry(error.WriterLocked);
             server.provisioned_storage.resource_manager.recordDerivedRecoverableRetry(error.ResourceBudgetExceeded);
             server.provisioned_storage.resource_manager.recordDerivedRecoverableRetry(error.ReplayDocumentNotVisible);
@@ -43275,6 +43281,7 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_runtime_status_tables 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_runtime_status_groups 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_runtime_status_indexes 2") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output, "\nantfly_dense_ordinal_bypasses_total 17\n") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_api_requests_total 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_raft_writer_unavailable_retries_total 9") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_raft_writer_unavailable_logs_suppressed_total 7") != null);
