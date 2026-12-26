@@ -244,7 +244,10 @@ pub const Call = union(enum) {
     constraint_name_check: domain.ConstraintNameCheck,
     fk_initial_child_decision: @import("../metadata/fk_generation_publication.zig").InitialChildDecisionRequest,
     fk_initial_create_begin: @import("../metadata/fk_generation_publication.zig").InitialCreatePlan,
-    fk_initial_create_mutate: @import("../metadata/fk_generation_publication.zig").InitialCommand,
+    // Both proof slots can hold a full ML-DSA signature. Borrow the
+    // immutable command for synchronous dispatch so unrelated requests
+    // never copy those buffers through every catalog stack frame.
+    fk_initial_create_mutate: *const @import("../metadata/fk_generation_publication.zig").InitialCommand,
     fk_initial_create_status: u64,
     fk_generation_table_locked: u64,
     fk_initial_create_work: u64,
@@ -252,8 +255,58 @@ pub const Call = union(enum) {
     /// Internal, read-only discovery. A ticket is not authority to unlink.
     fk_initial_retirement_page: @import("../metadata/fk_initial_retirement_wire.zig").PageRequest,
     store_root_enroll: @import("../metadata/store_root_enrollment.zig").Request,
+    managed_table_file: @import("../metadata/managed_table_file.zig").Command,
+    advance_managed_table: @import("../metadata/managed_table_birth.zig").AdvanceRequest,
+    reserve_managed_cohort_files: @import("../metadata/managed_replica_cohort.zig").AssemblyRequest,
+    managed_file_offer_assignment: @import("../metadata/managed_table_file.zig").TicketRequest,
+    assemble_managed_replica_cohort: @import("../metadata/managed_replica_cohort.zig").AssemblyRequest,
+    managed_cohort_attestation_scope: @import("../metadata/managed_table_file.zig").TicketRequest,
+    native_primary_preparation_cut: u64,
+    native_primary_writer_cut: u64,
+    native_primary_writer_resume_cut: u64,
+    native_primary_reclaim_cut: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest,
+    native_primary_canceled_restore_reclaim_cut: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest,
+    prepare_native_primary_mounts: u64,
+    publish_native_primary_routes: u64,
+    advance_native_canceled_restore_range: u64,
+    confirm_native_canceled_restore_drained_voter: @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainProof,
+    confirm_native_restore_range: @import("../metadata/native_primary_birth.zig").RestoreRangeCompletion,
+    publish_native_restore_table: @import("../metadata/native_primary_birth.zig").RestorePublicationRequest,
+    observe_native_restore_publication: @import("../metadata/native_primary_birth.zig").RestorePublicationLookup,
+    native_primary_point_route: @import("../metadata/native_primary_birth.zig").PointRouteRequest,
+    native_primary_backup_route: @import("../metadata/native_primary_birth.zig").BackupRouteRequest,
+    native_primary_backup_plan: []const u8,
+    native_primary_restore_route: @import("../metadata/native_primary_birth.zig").RestoreRouteRequest,
+    native_primary_drop_target: []const u8,
+    begin_native_primary_retirement: @import("../metadata/native_primary_birth.zig").Publication,
+    native_primary_retirement_route: u64,
+    native_primary_canceled_restore_range: u64,
+    native_primary_canceled_restore_mount: u64,
+    native_primary_drain_scope: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest,
+    verify_native_primary_retirement_support: @import("../metadata/native_primary_readiness.zig").RetirementSupport,
+    fence_native_primary_range: u64,
+    advance_native_primary_retirement: @import("../metadata/native_primary_birth.zig").Publication,
+    drain_native_primary_table: @import("../metadata/native_primary_birth.zig").Publication,
+    release_native_primary_name: @import("../metadata/native_primary_birth.zig").Publication,
+    drop_native_primary_table: @import("../metadata/native_primary_birth.zig").Publication,
+    prepare_native_primary_create: @import("../metadata/native_primary_birth.zig").CreateRequest,
+    managed_file_provision_ticket: @import("../metadata/managed_table_file.zig").TicketRequest,
+    managed_file_work_page: @import("../metadata/managed_table_file.zig").WorkRequest,
+    managed_table_readiness: @import("../metadata/managed_table_birth.zig").ReadyRequest,
+    managed_table_enrollment_status: @import("../metadata/managed_table_birth.zig").EnrollmentStatusRequest,
+    managed_table_point_route: @import("../metadata/managed_table_birth.zig").PointRouteRequest,
+    managed_table_range_plan: @import("../metadata/managed_table_birth.zig").RangePlanRequest,
+    seal_managed_table: @import("../metadata/managed_table_birth.zig").Ready,
+    publish_managed_table: @import("../metadata/managed_table_birth.zig").Publish,
+    advance_managed_table_grants: @import("../metadata/managed_table_birth.zig").GrantRevisionUpdate,
+    reserve_managed_table: @import("../metadata/managed_table_birth.zig").Request,
+    admit_managed_replica_cohort: @import("../metadata/managed_replica_cohort.zig").Cohort,
     /// Exact, linearizable read used to resolve an ambiguous enrollment response.
     store_root_enrollment_status: @import("../metadata/store_root_enrollment.zig").Identity,
+    store_root_pq_pins: [2]@import("../metadata/store_root_enrollment.zig").Identity,
+    managed_checkpoint_authority: @import("../metadata/managed_checkpoint_policy.zig").Query,
+    start_managed_checkpoint_policy: @import("../metadata/managed_checkpoint_rollout.zig").Start,
+    activate_managed_checkpoint_policy: @import("../metadata/managed_checkpoint_rollout.zig").Command,
     native_raft_return_cutover: @import("../metadata/native_return_cutover.zig").Command,
     reserve_quepaxa_successor: @import("../metadata/quepaxa_successor_plan.zig").Plan,
     quepaxa_replacement_candidate: u64,
@@ -265,6 +318,7 @@ pub const Call = union(enum) {
     fk_initial_retirement_ack: @import("../metadata/fk_initial_retirement_wire.zig").AckRequest,
     setting_mutate: @import("antfly_local_sources").system_catalog_settings.Request,
     list_tables: TableList,
+    published_table_listing: TableList,
     export_snapshot: void,
     read: Read,
     graph_authority: GraphAuthority,
@@ -353,6 +407,7 @@ pub const Call = union(enum) {
     sql_graph_preparation_admit: @import("graph_preparation.zig").Mutation,
     sql_graph_preparation_outcome: @import("graph_preparation.zig").Observation,
     sql_trigger_snapshot: @import("trigger_snapshot.zig").Request,
+    managed_raft_bootstrap_ticket: @import("../metadata/managed_table_file.zig").TicketRequest,
 
     /// An independent wire operation keeps provisioning compatible with older
     /// peers and makes them reject native deletion before running a mutation.
@@ -378,6 +433,24 @@ pub const Call = union(enum) {
     pub fn requireCommandFence(self: @This(), fence: ?*const @import("command_fence.zig").Fence) !@This() {
         return self.commandFence(fence, false);
     }
+    // Dispatch compares the immutable begin plan against the SQL executor.
+    // Skip owner proofs, large schemas and binary inputs. Metadata still
+    // validates the entire frame and checks the live owner at admission.
+    fn schemaValidationFence(bytes: []const u8) !@import("command_fence.zig").Fence {
+        const ledger = @import("../metadata/schema_validation/ledger.zig");
+        if (bytes.len > ledger.max_command_bytes or !ledger.requiresAdmissionAuthority(bytes)) return error.InvalidCatalogMutation;
+        const manifest = ledger.decoderJson(bytes) orelse return error.InvalidCatalogMutation;
+        const Projection = struct {
+            begin: struct {
+                plan: struct { schema_command_fence: @import("command_fence.zig").Fence },
+            },
+        };
+        var scratch: [4096]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const projected = std.json.parseFromSliceLeaky(Projection, fixed.allocator(), manifest, .{ .ignore_unknown_fields = true }) catch return error.InvalidCatalogMutation;
+        return projected.begin.plan.schema_command_fence;
+    }
+
     fn commandFence(self: @This(), fence: ?*const @import("command_fence.zig").Fence, comptime bind: bool) !@This() {
         // Observations retain the original statement identity. A later SQL
         // command may observe an earlier result; rebinding would corrupt its
@@ -394,12 +467,25 @@ pub const Call = union(enum) {
             // Reader-floor admission is independent control work. It must not
             // acquire the caller's statement effect identity at serialization.
             .sql_graph_preparation_admit => return error.Forbidden,
+            .reserve_managed_table => |*request| {
+                if (request.command_fence) |old| {
+                    if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
+                } else {
+                    if (!bind) return error.InvalidCatalogMutation;
+                    request.command_fence = value;
+                }
+                return result;
+            },
             .sql_catalog_mutate => |*request| {
                 try @import("catalog_mutations.zig").validate(request.*);
                 // Prepared commands already have an exact digest. Binding at
                 // dispatch would silently change their recovery identity.
                 const old = request.sql_catalog_admission.?.request.command_fence orelse return error.InvalidCatalogMutation;
                 if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
+                return result;
+            },
+            .schema_validation_submit => |bytes| {
+                if (!std.meta.eql(try schemaValidationFence(bytes), value)) return error.InvalidCatalogMutation;
                 return result;
             },
             .fk_generation_publication_begin => |*plan| {
@@ -454,9 +540,12 @@ pub const Call = union(enum) {
 
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
+            .managed_table_file => |command| command.requiresAdmin(),
+            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
+            .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .managed_table_range_plan, .advance_managed_table_grants, .publish_managed_table => true,
+            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .native_primary_restore_route, .observe_native_restore_publication, .restore_worker_apply => true,
             .transaction_session_read, .transaction_session_compare => true,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => true,
-            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
             .sql_publication_advance, .sql_publication_collection_ack, .sql_publication_slot_control, .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_admit, .sql_graph_preparation_outcome => true,
             .store_report_basis, .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => true,
@@ -467,7 +556,7 @@ pub const Call = union(enum) {
             .query_population_job, .query_population_prepare, .schema_validation_prepare, .schema_validation_status, .scope_retirement_prepare, .scope_retirement_submit, .scope_retirement_observation, .scope_retirement_work, .scope_retirement_manifest, .table_retirement_prepare, .table_retirement_submit, .table_retirement_receipt, .table_retirement_queue, .table_retirement_effects, .table_retirement_owner_work => true,
             .schema_validation_submit => |bytes| @import("../metadata/schema_validation/ledger.zig").requiresAdmissionAuthority(bytes),
             .sql_extension_snapshot, .sql_extension_mutate, .sql_extension_outcome, .sql_index_annotations, .sql_lock_read, .sql_lock_mutate, .sql_lock_outcome, .sql_prepared_read, .sql_prepared_mutate, .sql_prepared_outcome, .sql_restore_progress, .sql_restore_reserve, .sql_authorization_read, .sql_authorization_mutate, .sql_authorization_outcome, .sql_collation_snapshot, .sql_type_snapshot, .sql_type_bindings, .sql_type_mutate, .sql_type_outcome, .sql_cast_snapshot, .sql_cast_mutate, .sql_cast_outcome, .sql_catalog_prepare, .sql_catalog_mutate, .sql_catalog_outcome, .sql_native_index_prepare, .sql_native_index_mutate, .sql_native_index_outcome, .sql_trigger_snapshot, .sql_routine_snapshot, .sql_routine_mutate, .sql_routine_outcome, .sql_column_sequence_handoffs, .sql_sequence_prepare, .sql_sequence_counter_mutate, .sql_sequence_counter_outcome, .sql_view_mutate, .sql_sequence_snapshot, .sql_sequence_admission_head, .sql_sequence_mutate, .sql_sequence_outcome, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .constraint_name_prepare, .constraint_name_check, .relational_index_status, .relational_index_prepare, .relational_index_begin, .native_memory_create, .native_memory_drop, .policy_definition_read => true,
-            .sql_completion_reference_mutate, .lake_index_lifecycle_mutate, .setting_mutate, .policy_definition_mutate, .policy_publication_mutate, .policy_publication_begin, .fk_generation_publication_begin, .fk_generation_publication_mutate, .fk_initial_create_begin, .fk_initial_create_mutate, .store_root_enroll, .store_root_enrollment_status, .native_raft_return_cutover => true,
+            .sql_completion_reference_mutate, .lake_index_lifecycle_mutate, .setting_mutate, .policy_definition_mutate, .policy_publication_mutate, .policy_publication_begin, .fk_generation_publication_begin, .fk_generation_publication_mutate, .fk_initial_create_begin, .fk_initial_create_mutate, .store_root_enroll, .store_root_enrollment_status, .store_root_pq_pins, .managed_checkpoint_authority, .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .native_raft_return_cutover => true,
             else => false,
         };
     }
@@ -539,8 +628,13 @@ pub const Call = union(enum) {
     /// Calls whose native owners report the first possible durable effect.
     pub fn tracksSQLSubmission(self: @This()) bool {
         return switch (self) {
+            // A boot claim can request a countersignature before proposal.
+            // boot_service marks submission at the actual catalog proposal.
+            .sql_relation_boot_submit => true,
             .transaction_session_compare, .sql_lock_mutate, .sql_prepared_mutate => true,
             .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_write, .sql_graph_preparation_admit => true,
+            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
+            .managed_table_file => |command| !command.requiresAdmin(),
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
             .lake_index_lifecycle_mutate, .native_memory_drop, .setting_mutate, .sql_restore_progress, .sql_restore_reserve => true,
@@ -559,19 +653,21 @@ pub const Call = union(enum) {
         if (self == .native_memory_drop) return !self.native_memory_drop.prepare;
         if (self == .resolver_authority_mutate) return true;
         if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;
+        if (self == .store_root_pq_pins or self == .managed_checkpoint_authority) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
-        if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .restore_worker_apply) return true;
-        if (self == .restore_coordinator_read or self == .restore_coordinator_progress or self == .restore_coordinator_receipt) return false;
+        if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .restore_worker_apply or self == .advance_native_canceled_restore_range or self == .confirm_native_canceled_restore_drained_voter or self == .confirm_native_restore_range or self == .publish_native_restore_table) return true;
+        if (self == .restore_coordinator_read or self == .restore_coordinator_progress or self == .restore_coordinator_receipt or self == .native_primary_restore_route or self == .observe_native_restore_publication) return false;
         if (self == .sql_publication_capture_work or self == .sql_graph_preparation_read or self == .sql_graph_preparation_outcome or self == .sql_extension_snapshot or self == .sql_extension_outcome) return false;
         if (self == .sql_publication_advance or self == .sql_publication_collection_ack or self == .sql_publication_slot_control or self == .sql_graph_preparation_admit) return true;
         // The owner narrows visibility and requires a body-bound read grant;
         // capturing a cohort never mutates the catalog or its topology.
         if (self == .sql_snapshot_cohort or self == .sql_population_lineage) return false;
-        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page) return false;
+        if (self == .native_primary_drop_target or self == .native_primary_reclaim_cut or self == .native_primary_canceled_restore_reclaim_cut or self == .native_primary_canceled_restore_range or self == .native_primary_canceled_restore_mount) return false;
+        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_table_range_plan or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut or self == .native_primary_writer_cut or self == .native_primary_writer_resume_cut or self == .native_primary_point_route or self == .native_primary_backup_route or self == .native_primary_backup_plan or self == .native_primary_retirement_route or self == .native_primary_drain_scope or self == .verify_native_primary_retirement_support) return false;
         if (self == .query_population_job) return self.query_population_job.isMutation();
         if (self == .query_population_prepare) return false;
-        return self == .schema_validation_submit or self == .mutate or self == .fk_initial_retirement_ack or self == .relational_index_owner_ack or self == .relational_index_publish_decide or self == .relational_index_cancel or self == .relational_index_source_accept or self == .relational_index_source_complete or
-            (self != .sql_catalog_prepare and self != .sql_catalog_outcome and self != .sql_native_index_prepare and self != .sql_native_index_outcome and self != .resolve_many and self != .sql_index_annotations and self != .sql_lock_read and self != .sql_lock_outcome and self != .sql_prepared_read and self != .sql_prepared_outcome and self != .sql_authorization_read and self != .sql_authorization_outcome and self != .sql_collation_snapshot and self != .sql_type_snapshot and self != .sql_type_bindings and self != .sql_type_outcome and self != .sql_cast_snapshot and self != .sql_cast_outcome and self != .sql_trigger_snapshot and self != .sql_routine_snapshot and self != .sql_routine_outcome and self != .sql_column_sequence_handoffs and self != .schema_validation_prepare and self != .scope_retirement_prepare and self != .scope_retirement_observation and self != .scope_retirement_work and self != .scope_retirement_manifest and self != .table_retirement_prepare and self != .table_retirement_receipt and self != .table_retirement_queue and self != .table_retirement_effects and self != .table_retirement_owner_work and self != .schema_validation_status and self != .sql_sequence_counter_outcome and self != .sql_sequence_snapshot and self != .sql_sequence_admission_head and self != .sql_sequence_outcome and self != .policy_definition_read and self != .store_root_enrollment_status and self != .constraint_name_prepare and self != .constraint_name_check and self != .relational_index_status and self != .relational_index_prepare and self.requiresAdministrativeGrant());
+        return self == .managed_table_file or self == .reserve_managed_table or self == .admit_managed_replica_cohort or self == .schema_validation_submit or self == .mutate or self == .fk_initial_retirement_ack or self == .relational_index_owner_ack or self == .relational_index_publish_decide or self == .relational_index_cancel or self == .relational_index_source_accept or self == .relational_index_source_complete or
+            (self != .managed_file_provision_ticket and self != .managed_raft_bootstrap_ticket and self != .managed_file_work_page and self != .sql_catalog_prepare and self != .sql_catalog_outcome and self != .sql_native_index_prepare and self != .sql_native_index_outcome and self != .resolve_many and self != .sql_index_annotations and self != .sql_lock_read and self != .sql_lock_outcome and self != .sql_prepared_read and self != .sql_prepared_outcome and self != .sql_authorization_read and self != .sql_authorization_outcome and self != .sql_collation_snapshot and self != .sql_type_snapshot and self != .sql_type_bindings and self != .sql_type_outcome and self != .sql_cast_snapshot and self != .sql_cast_outcome and self != .sql_trigger_snapshot and self != .sql_routine_snapshot and self != .sql_routine_outcome and self != .sql_column_sequence_handoffs and self != .schema_validation_prepare and self != .scope_retirement_prepare and self != .scope_retirement_observation and self != .scope_retirement_work and self != .scope_retirement_manifest and self != .table_retirement_prepare and self != .table_retirement_receipt and self != .table_retirement_queue and self != .table_retirement_effects and self != .table_retirement_owner_work and self != .schema_validation_status and self != .sql_sequence_counter_outcome and self != .sql_sequence_snapshot and self != .sql_sequence_admission_head and self != .sql_sequence_outcome and self != .policy_definition_read and self != .store_root_enrollment_status and self != .constraint_name_prepare and self != .constraint_name_check and self != .relational_index_status and self != .relational_index_prepare and self.requiresAdministrativeGrant());
     }
 
     pub fn isRelationalIndexOwnerCall(self: @This()) bool {
@@ -955,6 +1051,46 @@ test "table retirement manifest preparation is a body-bound administrative read 
     try std.testing.expect(!call.isRelationalIndexOwnerCall());
 }
 
+test "schema validation command fence checks the begin plan without rebinding or copying owner inputs" {
+    const a = std.testing.allocator;
+    const Fence = @import("command_fence.zig").Fence;
+    const fence: Fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .principal = @splat(5), .database = 1, .standalone = false };
+    var other = fence;
+    other.command.executor = @splat(9);
+    const large = try a.alloc(u8, 64 * 1024);
+    defer a.free(large);
+    @memset(large, '"');
+    // A projection fixture alone cannot be applied. The dispatch check must
+    // only read begin.plan.schema_command_fence, never a nested lookalike.
+    for ([_]?Fence{ fence, null, other }) |bound| {
+        const manifest = try std.json.Stringify.valueAlloc(a, .{ .begin = .{
+            .plan = .{ .before = .{ .schema_json = large, .command_fence = fence }, .schema_command_fence = bound },
+            .preparations = .{.{ .schema_command_fence = fence }},
+        } }, .{});
+        defer a.free(manifest);
+        const bytes = try a.alloc(u8, manifest.len + 48);
+        defer a.free(bytes);
+        @memset(bytes, 0);
+        @memcpy(bytes[0..8], "SVBI\x01\x00\x00\x00");
+        std.mem.writeInt(u32, bytes[8..12], @intCast(manifest.len), .little);
+        @memcpy(bytes[16..][0..manifest.len], manifest);
+        const input: Call = .{ .schema_validation_submit = bytes };
+        if (std.meta.eql(bound, @as(?Fence, fence))) {
+            const checked = try input.requireCommandFence(&fence);
+            try std.testing.expect(checked.schema_validation_submit.ptr == bytes.ptr);
+            try std.testing.expectError(error.InvalidCatalogMutation, input.withCommandFence(&other));
+        } else {
+            try std.testing.expectError(error.InvalidCatalogMutation, input.requireCommandFence(&fence));
+            try std.testing.expectError(error.InvalidCatalogMutation, input.withCommandFence(&fence));
+        }
+    }
+    for ([_][]const u8{ "SVBI\x01\x00\x00\x00", "{\"ack\":{}}" }) |unbound| {
+        const input: Call = .{ .schema_validation_submit = unbound };
+        try std.testing.expectError(error.InvalidCatalogMutation, input.requireCommandFence(&fence));
+        _ = try input.requireCommandFence(null);
+    }
+}
+
 test "SQL command fence binds forwarded identities and rejects substitution and unjournaled mutations" {
     const a = std.testing.allocator;
     try std.testing.expect(!(Call{ .sql_lock_read = undefined }).isMutation());
@@ -1150,4 +1286,24 @@ test "store report basis observation requires body bound administrative read aut
     var decoded = try std.json.parseFromSlice(Call, a, bytes, .{});
     defer decoded.deinit();
     try std.testing.expectEqual(@as(u64, 17), decoded.value.store_report_basis);
+}
+
+test "SQL relation lifetime initial child proof buffers stay out of ordinary catalog calls" {
+    const a = std.testing.allocator;
+    const Initial = @import("../metadata/fk_generation_publication.zig").InitialCommand;
+    const command: Initial = .{
+        .plan_id = @splat(1),
+        .child_table_id = 7,
+        .action = .cancel,
+        .expected_revision = 2,
+    };
+    try std.testing.expectEqual(@sizeOf(*const Initial), @sizeOf(@FieldType(Call, "fk_initial_create_mutate")));
+    const old = try std.json.Stringify.valueAlloc(a, .{ .fk_initial_create_mutate = command }, .{});
+    defer a.free(old);
+    var parsed = try std.json.parseFromSlice(Call, a, old, .{});
+    defer parsed.deinit();
+    try parsed.value.fk_initial_create_mutate.validateShape();
+    const current = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(current);
+    try std.testing.expectEqualStrings(old, current);
 }

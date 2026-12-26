@@ -19,10 +19,10 @@ const transport = @import("../common/http/mod.zig");
 
 /// Replica startup must unwind its WAL and projection if transport setup fails.
 pub fn initPeerExecutor(executor: *transport.StdHttpExecutor, alloc: std.mem.Allocator, frame_limit: usize) !void {
-    try executor.initInPlaceFallible(alloc, .{
+    try executor.initInPlaceFallible(alloc, try @import("../raft/host.zig").peerHttpExecutorConfig(.{
         .resolve_before_connect = true,
         .max_response_bytes = frame_limit,
-    });
+    }));
 }
 
 pub const Peer = @import("peer.zig").Peer;

@@ -26,11 +26,14 @@ pub const max_named = local.storage_transactions.max_external_prepared_transacti
 pub const max_session_commits = 128;
 pub const max_replication_transactions = 128;
 pub const max_active = max_named + max_session_commits + max_replication_transactions;
-pub const Kind = enum { named, session_commit, replication, graph_commit };
+pub const Kind = enum { named, session_commit, replication, graph_commit, relational_activation };
 pub const ReplicationReference = local.api_replication_source_reference.Reference;
 const ReplicationPermit = local.api_replication_source_apply.Permit;
 const ReplicationAck = local.api_replication_source_apply.AckCompletion;
 pub const max_bytes = 256 * 1024;
+const detached = @import("../metadata/hybrid_proof.zig").detached;
+const receipt_signature_bytes = @sizeOf(detached.EncodedSignature) + ",\"source_receipt_mldsa87\":\"\"".len;
+pub const max_mutation_bytes = max_bytes + max_participants * receipt_signature_bytes;
 pub const outcomes = @import("sequence_outcomes.zig");
 pub const Actor = @import("authorization.zig").Actor;
 
@@ -50,6 +53,7 @@ pub const Participant = struct {
         role: enum { source, authority, source_and_authority },
         domains: []const [32]u8 = &.{},
         publication_upload: ?local.storage_db_artifact_publication_transport.DagSeal = null,
+        standby_journal: bool = false,
 
         pub fn jsonStringify(self: DagParticipant, writer: anytype) !void {
             try writer.beginObject();
@@ -60,6 +64,10 @@ pub const Participant = struct {
             if (self.publication_upload) |upload| {
                 try writer.objectField("publication_upload");
                 try writer.write(upload);
+            }
+            if (self.standby_journal) {
+                try writer.objectField("standby_journal");
+                try writer.write(true);
             }
             try writer.endObject();
         }
@@ -102,7 +110,8 @@ pub const Participant = struct {
         if (self.route.route.execution == .native_local and self.route.native_participant == null) return error.InvalidCatalogMutation;
         if (self.dag) |dag| {
             if (self.route.route.execution == .native_local or self.publication_capture != null or
-                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0))
+                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0) or
+                (dag.standby_journal and dag.publication_upload == null))
                 return error.InvalidCatalogMutation;
             if (dag.publication_upload) |seal| {
                 const upload = seal.upload;
@@ -284,6 +293,7 @@ pub const Identity = struct {
 
     pub fn minimumDecoderVersion(self: Identity) u16 {
         const protocol = @import("../metadata/topology_protocol.zig");
+        if (self.kind == .relational_activation) return protocol.relational_activation_commit_version;
         if (self.kind == .graph_commit and self.history_completion != null) return protocol.graph_history_completion_version;
         if (self.graph_request != null) return protocol.graph_request_receipt_version;
         if (self.kind == .graph_commit) return protocol.graph_external_commit_version;
@@ -291,6 +301,16 @@ pub const Identity = struct {
         if (self.catalog_participant != null) return protocol.sql_catalog_completion_version;
         return decoderFloor(self.requiresConnectionDecoder(), self.lock_scope != null, self.lock_scope != null and self.kind == .named, self.notification_plan != null);
     }
+    pub fn minimumParticipantDecoderVersion(self: Identity, participants: []const Participant) u16 {
+        const protocol = @import("../metadata/topology_protocol.zig");
+        const minimum = self.minimumDecoderVersion();
+        for (participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (dag.standby_journal) return @max(minimum, protocol.graph_publication_journal_version);
+        }
+        return minimum;
+    }
+
     pub fn preparedLockLease(self: Identity, a: A, group: u64) !local.storage_pessimistic_lock_ledger.Lease {
         if (self.kind != .named or self.lock_scope == null or self.session == null) return error.InvalidCatalogMutation;
         var incarnation: [16]u8 = undefined;
@@ -299,7 +319,7 @@ pub const Identity = struct {
         return local.storage_pessimistic_lock_authority.preparedLease(.{ .home = .metadata, .group = group, .incarnation = incarnation }, self.database_id, self.session.?.owner_node_id, .{ .operation = decision_owner.operation_id, .admission = decision_owner.admission_digest });
     }
     pub fn autoCommit(self: Identity) bool {
-        return self.kind == .session_commit or self.kind == .graph_commit;
+        return self.kind == .session_commit or self.kind == .graph_commit or self.kind == .relational_activation;
     }
 
     pub fn requiresConnectionDecoder(self: Identity) bool {
@@ -350,7 +370,9 @@ pub const Identity = struct {
         if (self.session) |session| try session.validate();
         try validateGid(self.gid);
         if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or self.session.?.connection_id == null)) return error.InvalidCatalogMutation;
-        if (self.kind == .graph_commit and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
+        if (self.kind == .relational_activation and (self.history_completion != null or self.principal.kind != .bootstrap or self.native_service != null or
+            self.commit_sync_level != .write or !std.mem.eql(u8, &self.txn_id, &self.operation_id))) return error.InvalidCatalogMutation;
+        if ((self.kind == .graph_commit or self.kind == .relational_activation) and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
             self.catalog_participant != null))
             return error.InvalidCatalogMutation;
         if (self.autoCommit() and self.commit_sync_level == .propose) return error.InvalidCatalogMutation;
@@ -381,6 +403,23 @@ pub const Identity = struct {
             }
         }
         try writer.endObject();
+    }
+
+    // Activation pages have no SQL connection or durable session receipt.
+    // The external registry owns their decision until every participant has
+    // acknowledged it, including retirement of a lost native generation.
+    fn validateActivationCohort(self: Identity, participants: []const Participant) !void {
+        if (self.kind != .relational_activation) return;
+        if (participants.len < 2) return error.InvalidCatalogMutation;
+        var native = false;
+        for (participants) |part| {
+            if (part.schema_version == null or part.sql_locks != null or part.dag != null or part.publication_capture != null) return error.InvalidCatalogMutation;
+            if (part.route.route.execution == .native_local) {
+                if (part.route.route.execution.native_local.kind != .unlogged or part.route.native_participant == null) return error.InvalidCatalogMutation;
+                native = true;
+            }
+        }
+        if (!native) return error.InvalidCatalogMutation;
     }
 
     fn validateHistoryCohort(self: Identity, participants: []const Participant) !void {
@@ -872,6 +911,15 @@ pub const Record = struct {
         return mask_value;
     }
 
+    /// Use the same participant encoding for initial delivery, receipt
+    /// publication and replay. Both the slice and IDs belong to the arena.
+    pub fn replicationParticipantIds(self: Record, arena: A) ![]const []const u8 {
+        if (self.identity.kind != .replication or self.participants.len > max_participants) return error.InvalidCatalogRecord;
+        const ids = try arena.alloc([]const u8, self.participants.len);
+        for (ids, 0..) |*id, member| id.* = try replicationParticipantId(arena, self, member);
+        return ids;
+    }
+
     pub fn mask(self: Record) u64 {
         return if (self.participants.len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(self.participants.len))) - 1;
     }
@@ -963,6 +1011,15 @@ pub const Record = struct {
         return result;
     }
 
+    pub fn journalsGeneratedDagUpload(self: Record) bool {
+        if (self.identity.kind != .graph_commit) return false;
+        for (self.participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (dag.standby_journal and dag.publication_upload != null) return true;
+        }
+        return false;
+    }
+
     fn hasGeneratedDagUpload(self: Record) bool {
         if (self.identity.kind != .graph_commit) return false;
         for (self.participants) |participant| {
@@ -972,7 +1029,9 @@ pub const Record = struct {
     }
 
     pub fn validate(self: Record, a: A) !void {
+        if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
         try self.identity.validate();
+        try self.identity.validateActivationCohort(self.participants);
         try self.identity.validateHistoryCohort(self.participants);
         for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
             if (self.identity.kind != .graph_commit or
@@ -986,7 +1045,6 @@ pub const Record = struct {
             } else return error.InvalidCatalogRecord;
         }
         if (self.identity.kind == .graph_commit) {
-            if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
             const Roles = struct { source: bool = false, authority: bool = false };
             var tables: std.AutoHashMapUnmanaged(u64, Roles) = .empty;
             defer tables.deinit(a);
@@ -1025,6 +1083,13 @@ pub const Record = struct {
                 if (self.participants.len == 0 or (self.phase != .resolved and self.phase != .retired) or
                     std.mem.allEqual(u8, &grant.participant_ids_digest, 0) or std.mem.allEqual(u8, &grant.terminal_receipts_digest, 0))
                     return error.InvalidCatalogRecord;
+                // Rejoin the grant with the ordered roster before any recovery
+                // worker can reuse it, including a member that missed BEGIN.
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const ids = try self.replicationParticipantIds(scratch.allocator());
+                const expected = local.api_replication_source_apply.participantIdsDigest(ids) catch return error.InvalidCatalogRecord;
+                if (!std.mem.eql(u8, &expected, &grant.participant_ids_digest)) return error.InvalidCatalogRecord;
             }
         } else if (self.replication_event != null or self.replication_intents != null or self.replication_permits.len != 0 or self.replication_ack != null) return error.InvalidCatalogRecord;
         for (self.participants) |part| if (part.sql_locks) |admission| {
@@ -1148,7 +1213,7 @@ fn requireReplicationStage(a: A, group: u64, record: Record, receipt: @import(".
     const permit = receipt.value.permit;
     try record.requireRetainedReplicationPermit(a, group, permit);
     try receipt.require(permit, stage, a);
-    try verifier.requireTerminalRoot(receipt.ownerScope(), receipt.proof, receipt.value.position);
+    try verifier.requireTerminalRoot(a, receipt);
     return @as(u64, 1) << @intCast(permit.member);
 }
 
@@ -1773,6 +1838,10 @@ pub const Mutation = struct {
 
     pub fn validate(self: Mutation) !void {
         if (self.notification_control) |active| if (!active) return error.InvalidCatalogMutation;
+        _ = try validatedHybridReceiptCount(self);
+        if (captureSignature(self)) |signature| {
+            if (signature.len != @sizeOf(detached.EncodedSignature)) return error.InvalidCatalogMutation;
+        }
         try self.admission.validate();
         try self.actor.validate();
         if (self.native_admin and self.actor.current_role != null) return error.InvalidCatalogMutation;
@@ -1861,6 +1930,63 @@ pub const Mutation = struct {
     }
 };
 
+fn countReceiptRoster(receipts: anytype) !usize {
+    if (receipts.len > max_participants) return error.InvalidCatalogMutation;
+    var count: usize = 0;
+    for (receipts) |*receipt| {
+        if (receipt.source_receipt_mldsa87) |signature| {
+            if (signature.len != @sizeOf(detached.EncodedSignature)) return error.InvalidCatalogMutation;
+            count += 1;
+        }
+    }
+    if (count != 0 and count != receipts.len) return error.InvalidCatalogMutation;
+    return count;
+}
+
+fn validatedHybridReceiptCount(request: Mutation) !usize {
+    return switch (request.operation) {
+        .replication_ack_publish => |command| countReceiptRoster(command.receipts),
+        .replication_checkpoint => |command| countReceiptRoster(command.receipts),
+        .replication_advance => |command| switch (command.operation) {
+            .vote => |vote| countReceiptRoster(&[_]@TypeOf(vote.receipt){vote.receipt}),
+            .activate, .resolve => |receipt| countReceiptRoster(&[_]@TypeOf(receipt){receipt}),
+            else => 0,
+        },
+        else => 0,
+    };
+}
+
+/// Unvalidated frames never earn additional space for malformed or mixed rosters.
+pub fn hybridReceiptCount(request: Mutation) usize {
+    return validatedHybridReceiptCount(request) catch 0;
+}
+
+fn captureSignature(request: Mutation) ?[]const u8 {
+    return switch (request.operation) {
+        .advance => |command| switch (command.action) {
+            inline .publication_capacity, .publication_vote, .publication_terminal, .publication_abort_fence => |receipt| receipt.logical_capture_mldsa87,
+            else => null,
+        },
+        .replication_advance => |command| switch (command.operation) {
+            .vote => |vote| if (vote.publication) |receipt| receipt.logical_capture_mldsa87 else null,
+            inline .publication_capacity, .publication_terminal, .publication_abort_fence => |receipt| receipt.logical_capture_mldsa87,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+pub fn hasHybridCaptureReceipt(request: Mutation) bool {
+    return captureSignature(request) != null;
+}
+
+pub fn mutationByteLimit(request: Mutation) usize {
+    const limit = max_bytes + hybridReceiptCount(request) * receipt_signature_bytes;
+    const signature = captureSignature(request) orelse return limit;
+    if (signature.len != @sizeOf(detached.EncodedSignature)) return limit;
+    return limit + signature.len + ",\"logical_capture_mldsa87\":\"\"".len;
+}
+
 fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !void {
     try actor.validate();
     try request.identity.validate();
@@ -1873,6 +1999,7 @@ fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !voi
     try (Owner{ .metadata_incarnation = request.identity.metadata_incarnation, .operation_id = request.identity.operation_id, .admission_digest = @splat(1), .expires_at_unix_ns = request.identity.expires_at_unix_ns }).requireFreshVoteAt(request.admitted_at_ns);
     if (request.participants.len > max_participants) return error.CatalogCommandTooLarge;
     for (request.participants) |participant| try participant.validate(request.identity.metadata_incarnation);
+    try request.identity.validateActivationCohort(request.participants);
     try request.identity.validateHistoryCohort(request.participants);
 }
 
@@ -2149,7 +2276,7 @@ fn changeCount(a: A, txn: anytype, writes: *std.ArrayListUnmanaged(Write), delet
 fn kindFamily(kind: Kind) []const u8 {
     return switch (kind) {
         .named => "named_active",
-        .session_commit, .graph_commit => "session_active",
+        .session_commit, .graph_commit, .relational_activation => "session_active",
         .replication => "replication_active",
     };
 }
@@ -2157,7 +2284,7 @@ fn kindFamily(kind: Kind) []const u8 {
 fn kindMaximum(kind: Kind) u64 {
     return switch (kind) {
         .named => max_named,
-        .session_commit, .graph_commit => max_session_commits,
+        .session_commit, .graph_commit, .relational_activation => max_session_commits,
         .replication => max_replication_transactions,
     };
 }
@@ -2335,8 +2462,7 @@ pub fn planReplicationAcknowledgements(a: A, group: u64, revision: u64, referenc
     if (record.publication_capacities.len != record.publication_terminals.len + record.publication_abort_fences.len)
         return error.CatalogPublicationProofPending;
 
-    const ids = try a.alloc([]const u8, record.participants.len);
-    for (ids, 0..) |*id, member| id.* = try replicationParticipantId(a, record, member);
+    const ids = try record.replicationParticipantIds(a);
     const completions = try @import("../api/replication_source_apply_attestation.zig").terminalCompletions(
         a,
         receipts,
@@ -2377,7 +2503,7 @@ pub fn verifyReplicationAcknowledged(a: A, decision: Record, receipts: []const @
         const expected = (try replicationAckForMember(a, decision, member)) orelse return error.ReplicationCutoverAuthorityLost;
         if (!std.meta.eql(receipt.value.completion, expected)) return error.ReplicationCutoverAuthorityLost;
         try receipt.validate(a);
-        try verifier.requireAcknowledgedRoot(receipt.ownerScope(), receipt.proof, receipt.value.position);
+        try verifier.requireAcknowledgedRoot(a, receipt);
         hash.update(&try receipt.proof.commitment(receipt.value.marker_digest));
     }
     var roster_commitment: [32]u8 = undefined;
@@ -2915,6 +3041,42 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     const parts = [_]Participant{ .{ .table_name = "u", .route = route }, .{ .table_name = "p", .route = permanent } };
     const identity: Identity = .{ .gid = "survives_crash", .database_id = 1, .principal = .bootstrap, .txn_id = @splat(2), .operation_id = @splat(3), .metadata_incarnation = epoch, .begin_timestamp = 10, .expires_at_unix_ns = 1000, .plan_digest = try planDigest("[]"), .manifest_digest = try manifestDigest(a, &parts, epoch) };
     var record: Record = .{ .identity = identity, .participants = &parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+    {
+        var activation_parts = parts;
+        for (&activation_parts) |*part| part.schema_version = 2;
+        var activation_identity = identity;
+        activation_identity.manifest_digest = try manifestDigest(a, &activation_parts, epoch);
+        activation_identity.kind = .relational_activation;
+        activation_identity.gid = "";
+        activation_identity.operation_id = activation_identity.txn_id;
+        try std.testing.expectEqual(@import("../metadata/topology_protocol.zig").relational_activation_commit_version, activation_identity.minimumParticipantDecoderVersion(&activation_parts));
+        const activation_record: Record = .{ .identity = activation_identity, .participants = &activation_parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+        try activation_record.validate(a);
+        const admission: Mutation = .{
+            .admission = .{ .nonce = activation_identity.operation_id, .head = 0 },
+            .incarnation = @splat(0x11),
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .database_id = 1,
+            .operation = .{ .admit = .{ .identity = activation_identity, .participants = &activation_parts, .admitted_at_ns = 10 } },
+        };
+        try admission.validate();
+        const activation_owner = try activation_identity.owner(a);
+        const checkpoint = try std.json.Stringify.valueAlloc(a, activation_record, .{});
+        var recovered = try std.json.parseFromSliceLeaky(Record, a, checkpoint, .{});
+        try recovered.validate(a);
+        try std.testing.expect(recoveryDecision(recovered, 2000) == .commit);
+        try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, recovered, recovered.revision, activation_owner, .{ .abort = 11 }));
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .commit = .{ .version = 12, .sync_level = .write } });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .activate = 3 });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .{ .resolve = 3 });
+        recovered = try advance(a, recovered, recovered.revision, activation_owner, .handoff);
+        try std.testing.expect(recovered.phase == .retired and recovered.decision.?.status == .committed);
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(&.{ activation_parts[1], activation_parts[1] }));
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(activation_parts[0..1]));
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validateActivationCohort(&parts));
+        activation_identity.gid = "not-a-session";
+        try std.testing.expectError(error.InvalidCatalogMutation, activation_identity.validate());
+    }
     var dag_parts = parts;
     dag_parts[1].dag = .{ .role = .authority, .domains = &.{@splat(9)} };
     const dag_digest = try manifestDigest(a, &dag_parts, epoch);
@@ -2950,6 +3112,11 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     std.mem.writeInt(u64, namespace[8..16], permanent.route.group_id, .big);
     std.mem.writeInt(u64, namespace[16..24], permanent.route.range_id, .big);
     generated_part.dag.?.publication_upload = .{ .upload = .{ .namespace = namespace, .digest = @splat(12), .root = @splat(13), .created_index = 7 }, .source_binding_digest = @splat(14) };
+    const protocol = @import("../metadata/topology_protocol.zig");
+    try std.testing.expectEqual(protocol.graph_external_commit_version, graph.minimumParticipantDecoderVersion(&.{generated_part}));
+    const legacy_generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
+    try std.testing.expect(std.mem.indexOf(u8, legacy_generated_bytes, "standby_journal") == null);
+    generated_part.dag.?.standby_journal = true;
     const generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
     const generated_decoded = try std.json.parseFromSliceLeaky(Participant, a, generated_bytes, .{});
     try std.testing.expectEqualDeep(generated_part.dag.?.publication_upload, generated_decoded.dag.?.publication_upload);
@@ -2959,6 +3126,16 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
     generated_record.identity.txn_id = generated_decoded.dag.?.publication_upload.?.upload.transactionId();
     try generated_record.validate(a);
+    try std.testing.expect(generated_record.journalsGeneratedDagUpload());
+    try std.testing.expectEqual(protocol.graph_publication_journal_version, generated_record.identity.minimumParticipantDecoderVersion(generated_record.participants));
+    var altered_part = generated_decoded;
+    altered_part.dag.?.standby_journal = false;
+    var altered_record = generated_record;
+    altered_record.participants = &.{altered_part};
+    try std.testing.expectError(error.InvalidCatalogRecord, altered_record.validate(a));
+    altered_part.dag.?.standby_journal = true;
+    altered_part.dag.?.publication_upload = null;
+    try std.testing.expectError(error.InvalidCatalogMutation, altered_part.validate(epoch));
     generated_record.phase = .preparing;
     generated_record.was_prepared = false;
     generated_record.votes = 0;
@@ -3182,7 +3359,7 @@ test "subscription native transaction admission has separate recovery custody" {
     var store = try local.storage_docstore.DocStore.open(std.testing.allocator, path, .{});
     defer store.close();
     const Verifier = struct {
-        pub fn requireAcknowledgedRoot(_: @This(), _: anytype, _: anytype, _: anytype) !void {
+        pub fn requireAcknowledgedRoot(_: @This(), _: A, _: anytype) !void {
             return error.TestUnexpectedResult;
         }
     };
@@ -3401,18 +3578,19 @@ test "subscription native transaction admission rejoins exact participant permit
     const terminal: ReplicationPhase = .{ .resolve = .{ .status = .committed, .version = 30 } };
     try std.testing.expect(!try allowReplicationPhase(a, &txn, 1, incarnation, permit, "records", 21, .activate));
     const attestation = @import("../api/replication_source_apply_attestation.zig");
-    const root = @import("../metadata/store_root_attestation.zig");
     const Verifier = struct {
         allowed: bool,
         pub fn requirePublicationAction(_: @This(), _: A, _: Record, _: Action) !void {
             return error.ReplicationCutoverAuthorityLost;
         }
-        pub fn requireTerminalRoot(self: @This(), scope: root.OwnerScope, proof: attestation.Proof, position: @FieldType(local.api_replication_source_apply.ApplyReceipt, "position")) !void {
-            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or proof.authority.raft != 3 or position.raft.index != 40)
+        pub fn requireTerminalRoot(self: @This(), _: A, receipt: attestation.Receipt) !void {
+            const scope = receipt.ownerScope();
+            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or receipt.proof.authority.raft != 3 or receipt.value.position.raft.index != 40)
                 return error.ReplicationCutoverAuthorityLost;
         }
-        pub fn requireAcknowledgedRoot(self: @This(), scope: root.OwnerScope, proof: attestation.AckProof, position: @FieldType(local.api_replication_source_apply.ApplyReceipt, "position")) !void {
-            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or proof.authority.raft != 3 or position.raft.index != 41)
+        pub fn requireAcknowledgedRoot(self: @This(), _: A, receipt: attestation.Acknowledged) !void {
+            const scope = receipt.ownerScope();
+            if (!self.allowed or scope.group_id != 7 or scope.authority != .raft or receipt.proof.authority.raft != 3 or receipt.value.position.raft.index != 41)
                 return error.ReplicationCutoverAuthorityLost;
         }
     };
@@ -3481,6 +3659,16 @@ test "subscription native transaction admission rejoins exact participant permit
     txn = try store.beginWriteTxn();
     const recovered = (try readReplicationRecovery(a, &txn, 1, source.owner, source.birth, source.source_digest)).?;
     try std.testing.expectEqualDeep(source, recovered.progress.pending.?);
+    const observed_grant = recovered.transaction.?;
+    const retry = try planReplicationAcknowledgements(a, 1, 1, source, owner, observed_grant.revision, observed_grant, &.{receipt}, verifier);
+    try std.testing.expectEqual(@as(usize, 0), retry.plan.writes.len);
+    try std.testing.expectEqualDeep(completion, retry.completions[0]);
+    var stale = observed_grant;
+    stale.replication_ack.?.participant_ids_digest[0] ^= 1;
+    const grant_key = try operationKey(a, 1, identity.operation_id);
+    try txn.put(grant_key, try std.json.Stringify.valueAlloc(a, stale, .{}));
+    try std.testing.expectError(error.InvalidCatalogRecord, readReplicationRecovery(a, &txn, 1, source.owner, source.birth, source.source_digest));
+    try txn.put(grant_key, try std.json.Stringify.valueAlloc(a, observed_grant, .{}));
     try std.testing.expectEqualDeep(completion, (try replicationAckForMember(a, recovered.transaction.?, 0)).?);
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, readReplicationRecovery(a, &txn, 1, source.owner, source.birth + 1, source.source_digest));
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, readReplicationRecovery(a, &txn, 1, source.owner, source.birth, @splat(99)));
@@ -3514,6 +3702,103 @@ test "subscription native transaction admission rejoins exact participant permit
         .authority = .{ .raft = 3 },
         .signature = undefined,
     } }).sign(signer, a);
+    // Signature framing is checked before cryptographic verification. A fixed
+    // Base64 payload isolates size accounting from the signer in this fixture.
+    {
+        const signature: detached.EncodedSignature = @splat('A');
+        var hybrid = receipt;
+        hybrid.source_receipt_mldsa87 = &signature;
+        var hybrid_ack = signed;
+        hybrid_ack.source_receipt_mldsa87 = &signature;
+        var request: Mutation = .{
+            .admission = .{ .nonce = @splat(1), .head = 1 },
+            .incarnation = @splat(2),
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .database_id = 1,
+            .operation = .{ .replication_ack_publish = .{ .owner = owner, .reference = source, .expected_revision = 1, .receipts = &.{receipt} } },
+        };
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        const legacy_json = try std.json.Stringify.valueAlloc(a, request, .{});
+        request.operation.replication_ack_publish.receipts = &.{hybrid};
+        try request.validate();
+        const hybrid_json = try std.json.Stringify.valueAlloc(a, request, .{});
+        try std.testing.expectEqual(max_bytes + hybrid_json.len - legacy_json.len, mutationByteLimit(request));
+        const metadata = @import("../metadata/storage/apply_store.zig");
+        const limit = mutationByteLimit(request);
+        const padded = try a.alloc(u8, limit + 1);
+        @memcpy(padded[0..hybrid_json.len], hybrid_json);
+        @memset(padded[hybrid_json.len..], ' ');
+        const wire = try metadata.encodeTransitionCommand(a, .{ .apply_sql_prepared_transaction = padded[0..limit] });
+        const decoded_receipt = (try metadata.decodeTransitionCommand(a, wire)).?;
+        try std.testing.expectEqualSlices(u8, padded[0..limit], decoded_receipt.apply_sql_prepared_transaction);
+        try std.testing.expectError(error.CatalogCommandTooLarge, metadata.encodeTransitionCommand(a, .{ .apply_sql_prepared_transaction = padded }));
+        request.operation.replication_ack_publish.receipts = &.{ receipt, hybrid };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        const roster = try a.alloc(attestation.Receipt, max_participants + 1);
+        @memset(roster, hybrid);
+        request.operation.replication_ack_publish.receipts = roster[0..max_participants];
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, max_mutation_bytes), mutationByteLimit(request));
+        request.operation.replication_ack_publish.receipts = roster;
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(@as(usize, max_bytes), mutationByteLimit(request));
+        request.operation = .{ .replication_checkpoint = .{ .owner = owner, .reference = source, .expected_revision = 1, .receipts = &.{ hybrid_ack, signed } } };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        request.operation.replication_checkpoint.receipts = &.{hybrid_ack};
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, 1), hybridReceiptCount(request));
+        request.operation = .{ .replication_advance = .{ .owner = owner, .reference = source, .expected_revision = 1, .operation = .{ .vote = .{ .receipt = hybrid } } } };
+        try request.validate();
+        try std.testing.expectEqual(@as(usize, 1), hybridReceiptCount(request));
+        const vote_limit = mutationByteLimit(request);
+        try std.testing.expect(!hasHybridCaptureReceipt(request));
+        // Only the transport fields are examined before owner validation.
+        var outbox: CaptureProofs.OutboxReceipt = undefined;
+        outbox.logical_capture_mldsa87 = &signature;
+        request.operation.replication_advance.operation.vote.publication = outbox;
+        try std.testing.expect(hasHybridCaptureReceipt(request));
+        try std.testing.expectEqual(vote_limit + signature.len + ",\"logical_capture_mldsa87\":\"\"".len, mutationByteLimit(request));
+        request.operation.replication_advance.operation.vote.publication.?.logical_capture_mldsa87 = signature[1..];
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+        try std.testing.expectEqual(vote_limit, mutationByteLimit(request));
+        hybrid.source_receipt_mldsa87 = signature[1..];
+        request.operation.replication_advance.operation = .{ .resolve = hybrid };
+        try std.testing.expectError(error.InvalidCatalogMutation, request.validate());
+    }
+    {
+        const signing = local.storage_db_root_signing_identity;
+        const pq_seed: [32]u8 = @splat(11);
+        var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+        const public = pq_pair.public_key.toBytes();
+        var pq: signing.PqIdentity = .{ .root_incarnation = 3, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+        var hybrid = receipt;
+        var hybrid_ack = signed;
+        const request: attestation.Request = .{ .stage = .{ .permit = permit, .stage = .applied } };
+        const legacy = try std.json.Stringify.valueAlloc(a, receipt, .{});
+        try std.testing.expect(std.mem.indexOf(u8, legacy, "source_receipt_mldsa87") == null);
+        try std.testing.expectError(error.Forbidden, hybrid.verifyPq(a, &public));
+        pq.root_incarnation += 1;
+        try std.testing.expectError(error.Forbidden, hybrid.countersign(a, &pq));
+        pq.root_incarnation -= 1;
+        try hybrid.countersign(a, &pq);
+        try hybrid_ack.countersign(a, &pq);
+        try hybrid.verifyPq(a, &public);
+        try hybrid_ack.verifyPq(a, &public);
+        try std.testing.expectEqual(try receipt.digest(a), try hybrid.digest(a));
+        const observed: attestation.Observation = .{ .stage = hybrid };
+        try observed.requireRequest(request);
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, (attestation.Observation{ .stage = receipt }).requireRequest(request));
+        const encoded_receipt = try std.json.Stringify.valueAlloc(a, observed, .{});
+        const decoded_receipt = try std.json.parseFromSliceLeaky(attestation.Observation, a, encoded_receipt, .{});
+        try decoded_receipt.stage.verifyPq(a, &public);
+        hybrid_ack.source_receipt_mldsa87 = hybrid.source_receipt_mldsa87;
+        try std.testing.expectError(error.Forbidden, hybrid_ack.verifyPq(a, &public));
+        hybrid.source_receipt_mldsa87 = "invalid";
+        try std.testing.expectError(error.Forbidden, hybrid.verifyPq(a, &public));
+    }
     const acked_record = (try readOperation(a, &txn, 1, identity.operation_id)).?;
     _ = try verifyReplicationAcknowledged(a, acked_record, &.{signed}, Verifier{ .allowed = true });
     try std.testing.expectError(error.ReplicationCutoverAuthorityLost, verifyReplicationAcknowledged(a, acked_record, &.{}, Verifier{ .allowed = true }));

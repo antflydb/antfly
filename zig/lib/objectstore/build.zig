@@ -31,6 +31,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    credentials_mod.addImport("httpx", httpx_mod);
+    credentials_mod.addImport("antfly_platform", platform_mod);
     const google_mod = b.createModule(.{
         .root_source_file = b.path("../google/src/root.zig"),
         .target = target,

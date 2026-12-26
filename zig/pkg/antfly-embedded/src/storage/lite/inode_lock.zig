@@ -554,6 +554,14 @@ pub fn pinReader(entry: *Entry, io: Io, pin: ReaderPin) !void {
     try entry.reader_pins.append(std.heap.page_allocator, pin);
 }
 
+/// Keep new local checkpoint pins out while an idle inode is removed.
+/// The caller releases `entry.mutex` after the pathname operation.
+pub fn lockUnpinned(entry: *Entry, io: Io) !void {
+    entry.mutex.lockUncancelable(io);
+    errdefer entry.mutex.unlock(io);
+    if (entry.reader_pins.items.len != 0) return error.FileBusy;
+}
+
 /// Removes exactly one pin matching `pin` (the same values `pinReader` was
 /// given), not every pin that happens to share those values.
 pub fn unpinReader(entry: *Entry, io: Io, pin: ReaderPin) void {

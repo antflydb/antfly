@@ -18,6 +18,7 @@ test {
     _ = @import("storage/vector_fetch_batches_bench.zig");
     _ = @import("storage/vector_member_bindings_bench.zig");
     _ = @import("antfly_local_sources").storage_vector_block_store;
+    _ = @import("antfly_local_sources").storage_posting_segment_store;
     _ = @import("antfly_local_sources").storage_vector_member_bindings;
 }
 

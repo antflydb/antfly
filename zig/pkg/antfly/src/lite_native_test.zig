@@ -18,6 +18,7 @@ test {
     _ = @import("pool_pressure_benchmark.zig");
     _ = @import("runtime_status_refresh_benchmark.zig");
     _ = @import("api/lake_index_reader_lease.zig");
+    _ = @import("antfly_local_sources").common_backup_files;
     _ = @import("antfly_local_sources").storage_lite_backup_preflight;
     _ = @import("standalone/backup_inspection.zig");
     _ = @import("standalone/data_sync.zig");
@@ -26,8 +27,12 @@ test {
     _ = @import("antfly_local_sources").storage_lite_backend;
     _ = @import("antfly_local_sources").storage_lite_conformance_test;
     _ = @import("antfly_local_sources").storage_lite_docstore;
+    _ = @import("antfly_local_sources").storage_lite_file_cipher;
     _ = @import("antfly_local_sources").storage_lite_index_storage;
     _ = @import("antfly_local_sources").storage_lite_native;
+    _ = @import("antfly_local_sources").storage_lite_protected_documents;
+    _ = @import("antfly_local_sources").storage_lite_embedded_catalog;
+    _ = @import("metadata/managed_table_file.zig");
     _ = @import("antfly_local_sources").storage_lite_native_catalog_sink;
     _ = @import("antfly_local_sources").storage_posting_segment_store;
     _ = @import("antfly_local_sources").storage_hbc_adapter;
@@ -36,6 +41,7 @@ test {
     _ = @import("antfly_local_sources").storage_lite_secret_store;
     _ = @import("antfly_local_sources").storage_lite_paths;
     _ = @import("antfly_local_sources").storage_lite_restore_staging;
+    _ = @import("antfly_local_sources").storage_portable_wal;
     // Force the crash-consistency sweep (not otherwise reachable: it is a
     // pure test file production code never imports) into lite-storage-test's
     // compiled selection, same as write_amplification_bench_test.zig already

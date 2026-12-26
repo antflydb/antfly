@@ -126,12 +126,11 @@ pub fn PointProbe(comptime key_count: usize, comptime max_key_bytes: usize, comp
                         if (self.scratch_len != size) continue;
                         switch (self.phase) {
                             .header => {
-                                if (!std.mem.eql(u8, self.scratch[0..4], "AFMH") or
-                                    !std.mem.eql(u8, self.scratch[4..20], &self.descriptor.source) or
-                                    std.mem.readInt(u64, self.scratch[20..28], .little) != self.descriptor.sequence or
-                                    std.mem.readInt(u64, self.scratch[28..36], .little) != self.descriptor.group_id)
+                                const header = try effects.decodeHeader(self.scratch[0..40]);
+                                if (!std.mem.eql(u8, &header.source, &self.descriptor.source) or
+                                    header.sequence != self.descriptor.sequence or header.group_id != self.descriptor.group_id)
                                     return error.InvalidMetadataHAEffect;
-                                self.remaining = std.mem.readInt(u32, self.scratch[36..40], .little);
+                                self.remaining = header.count;
                                 if (self.remaining > (self.descriptor.total_bytes - 72) / 13) return error.InvalidMetadataHAEffect;
                                 self.phase = if (self.remaining == 0) .footer else .row_header;
                             },

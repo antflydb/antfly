@@ -27,6 +27,7 @@ import "C"
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"runtime"
 	"strings"
@@ -87,6 +88,13 @@ const (
 	InferenceModeDisabledDeferred         = C.ANTFLY_INFERENCE_MODE_DISABLED_DEFERRED
 )
 
+// DirectoryKeyring identifies a managed directory primary and the external
+// keyring that wraps its data key. Preserve Owner when moving the database.
+type DirectoryKeyring struct {
+	Owner string
+	Path  string
+}
+
 // OpenOptions configures OpenWithOptions and CreateWithOptions.
 //
 // BusyTimeout, like sqlite3_busy_timeout, retries Lite admission while another
@@ -105,6 +113,11 @@ const (
 // --inference-kv-budget-mb/--inference-scratch-budget-mb/
 // --process-memory-budget-mb flags.
 type OpenOptions struct {
+	// FileKeyring supplies the wrapping keys for an encrypted Lite database.
+	FileKeyring string
+	// DirectoryKeyring encrypts the root and named table primaries in StorageDirectory.
+	// OpenWithOptions enrolls a fresh directory. Existing stores require their original owner.
+	DirectoryKeyring *DirectoryKeyring
 	// ModelsDir selects models used by database enrichments. Empty uses default.
 	ModelsDir string
 	// InferenceConnectionsJSON is an operator-owned map of managed inference connections.
@@ -411,7 +424,7 @@ func CreateHosted(path string) (*DB, error) {
 	return newDB(unsafe.Pointer(handle)), nil
 }
 
-// OpenWithOptions opens an Antfly Lite database using explicit C ABI options.
+// OpenWithOptions opens a Lite file or directory database using explicit C ABI options.
 func OpenWithOptions(path string, opts OpenOptions) (*DB, error) {
 	return openWithOptions(path, opts, false)
 }
@@ -489,7 +502,30 @@ func openWithOptions(path string, opts OpenOptions, create bool) (*DB, error) {
 
 	var handle *C.antfly_db
 	var code C.antfly_error_code
-	if create {
+	if directory := opts.DirectoryKeyring; directory != nil {
+		if create || opts.Storage != StorageDirectory || opts.FileKeyring != "" {
+			return nil, fmt.Errorf("%w: DirectoryKeyring requires a directory open without FileKeyring", InvalidArgument)
+		}
+		if strings.IndexByte(directory.Owner, 0) >= 0 || strings.IndexByte(directory.Path, 0) >= 0 || strings.IndexByte(path, 0) >= 0 {
+			return nil, fmt.Errorf("%w: directory owner and paths must be NUL-free", InvalidArgument)
+		}
+		owner := C.CString(directory.Owner)
+		defer C.free(unsafe.Pointer(owner))
+		ring := C.CString(directory.Path)
+		defer C.free(unsafe.Pointer(ring))
+		code = C.antfly_db_open_with_keyring(cPath, owner, ring, &cOpts, &handle)
+	} else if opts.FileKeyring != "" {
+		if strings.IndexByte(opts.FileKeyring, 0) >= 0 || strings.IndexByte(path, 0) >= 0 {
+			return nil, fmt.Errorf("invalid encrypted Lite database or keyring path")
+		}
+		ring := C.CString(opts.FileKeyring)
+		defer C.free(unsafe.Pointer(ring))
+		if create {
+			code = C.antfly_lite_create_with_keyring(cPath, ring, &cOpts, &handle)
+		} else {
+			code = C.antfly_lite_open_with_keyring(cPath, ring, &cOpts, &handle)
+		}
+	} else if create {
 		code = C.antfly_db_create_with_options(cPath, &cOpts, &handle)
 	} else {
 		code = C.antfly_db_open_with_options(cPath, &cOpts, &handle)
@@ -569,16 +605,91 @@ func (db *DB) ReplayGeneratedEnrichmentsJSON() ([]byte, error) {
 // Backup returns a portable Antfly backup archive (.afb) of this database,
 // which restores or imports into either storage kind.
 func (db *DB) Backup() ([]byte, error) {
-	return db.readBuffer(func(handle unsafe.Pointer, out *C.antfly_buffer) C.antfly_error_code {
-		return C.antfly_db_backup((*C.antfly_db)(handle), out)
-	})
+	return db.exportBackup(nil, false)
 }
 
 // BackupJSON exports a portable archive with an explicit optional table scope.
 // Default is always included. Full backups never silently omit unavailable tables.
 func (db *DB) BackupJSON(options []byte) ([]byte, error) {
-	return db.withInputOutput(options, func(handle unsafe.Pointer, input C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
-		return C.antfly_db_backup_json((*C.antfly_db)(handle), input, out)
+	return db.exportBackup(options, true)
+}
+
+func (db *DB) exportBackup(options []byte, scoped bool) ([]byte, error) {
+	var out C.antfly_buffer
+	err := db.withInput(options, func(handle unsafe.Pointer, input C.antfly_slice) C.antfly_error_code {
+		if scoped {
+			return C.antfly_db_backup_json((*C.antfly_db)(handle), input, &out)
+		}
+		return C.antfly_db_backup((*C.antfly_db)(handle), &out)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Even encrypted storage produces plaintext .afb bytes.
+	defer C.antfly_buffer_free_zero(&out)
+	return append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(out.ptr)), int(out.len))...), nil
+}
+
+// BackupToFileJSON streams a plaintext .afb file with the optional table scope
+// accepted by BackupJSON. A nil or empty input selects all tables.
+func (db *DB) BackupToFileJSON(path string, optionsJSON []byte) error {
+	if !strings.HasSuffix(path, ".afb") || strings.IndexByte(path, 0) >= 0 {
+		return InvalidArgument
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	return db.withInput(optionsJSON, func(handle unsafe.Pointer, options C.antfly_slice) C.antfly_error_code {
+		return C.antfly_db_backup_file((*C.antfly_db)(handle), cPath, options)
+	})
+}
+
+// BackupEncryptedFile streams a database backup to a new .afe file. optionsJSON
+// may be nil or contain the same table selection as BackupJSON.
+func (db *DB) BackupEncryptedFile(path, keyring string, optionsJSON []byte) error {
+	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 {
+		return InvalidArgument
+	}
+	cPath, cKey := C.CString(path), C.CString(keyring)
+	defer C.free(unsafe.Pointer(cPath))
+	defer C.free(unsafe.Pointer(cKey))
+	return db.withInput(optionsJSON, func(handle unsafe.Pointer, options C.antfly_slice) C.antfly_error_code {
+		return C.antfly_db_backup_encrypted_file((*C.antfly_db)(handle), cPath, cKey, options)
+	})
+}
+
+// ImportEncryptedFile recovers a .afe database archive into this empty handle.
+// The native reader streams into a private destination generation. Pass an
+// empty stagingDir for streaming-only restore.
+func (db *DB) ImportEncryptedFile(path, keyring, stagingDir string) error {
+	return db.importEncryptedFile(path, keyring, stagingDir, nil)
+}
+
+// ImportEncryptedFilePinned requires the SHA-256 of the complete .afe file,
+// including its key envelope, as 64 hex digits from a trusted inventory.
+// A digest mismatch prevents publication into the empty destination.
+func (db *DB) ImportEncryptedFilePinned(path, keyring, stagingDir, sourceSHA256 string) error {
+	if len(sourceSHA256) != 64 {
+		return InvalidArgument
+	}
+	if _, err := hex.DecodeString(sourceSHA256); err != nil {
+		return InvalidArgument
+	}
+	return db.importEncryptedFile(path, keyring, stagingDir, []byte(sourceSHA256))
+}
+
+func (db *DB) importEncryptedFile(path, keyring, stagingDir string, pin []byte) error {
+	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 || strings.IndexByte(stagingDir, 0) >= 0 {
+		return InvalidArgument
+	}
+	cPath, cKey, cStage := C.CString(path), C.CString(keyring), C.CString(stagingDir)
+	defer C.free(unsafe.Pointer(cPath))
+	defer C.free(unsafe.Pointer(cKey))
+	defer C.free(unsafe.Pointer(cStage))
+	return db.withInput(pin, func(handle unsafe.Pointer, digest C.antfly_slice) C.antfly_error_code {
+		if pin != nil {
+			return C.antfly_db_import_encrypted_file_pinned((*C.antfly_db)(handle), cPath, cKey, cStage, digest)
+		}
+		return C.antfly_db_import_encrypted_file((*C.antfly_db)(handle), cPath, cKey, cStage)
 	})
 }
 
@@ -625,8 +736,8 @@ func restoreBackupBytes(path string, backup []byte, opts RestoreOptions) error {
 	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-	input, cleanup := makeCStringSlice(backup)
-	defer cleanup()
+	input := borrowInput(backup)
+	defer runtime.KeepAlive(backup)
 
 	var out C.antfly_buffer
 	if err := check(C.antfly_restore_backup_json(cPath, &cOpts, input, C.bool(opts.Replace), &out)); err != nil {
@@ -1332,9 +1443,8 @@ func (db *DB) withInput(input []byte, fn func(unsafe.Pointer, C.antfly_slice) C.
 	}
 	defer release()
 	defer runtime.KeepAlive(db)
-	cInput, cleanup := makeCStringSlice(input)
-	defer cleanup()
-	return check(fn(handle, cInput))
+	defer runtime.KeepAlive(input)
+	return check(fn(handle, borrowInput(input)))
 }
 
 func (db *DB) withInputOutput(input []byte, fn func(unsafe.Pointer, C.antfly_slice, *C.antfly_buffer) C.antfly_error_code) ([]byte, error) {
@@ -1381,6 +1491,15 @@ func (db *DB) graphLookup(indexName, key, edgeType string, direction uint8, fn f
 		return nil, err
 	}
 	return takeBuffer(out), nil
+}
+
+// borrowInput passes pointer-free bytes by value for one synchronous cgo
+// call. Never store this slice in a native array or retain it after return.
+func borrowInput(input []byte) C.antfly_slice {
+	if len(input) == 0 {
+		return C.antfly_slice{}
+	}
+	return C.antfly_slice{ptr: (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(input))), len: C.size_t(len(input))}
 }
 
 func makeCStringSlice(input []byte) (C.antfly_slice, func()) {

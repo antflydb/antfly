@@ -24,6 +24,7 @@ const std = @import("std");
 const Crc32 = @import("antfly_hash").Crc32;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const seed_files = @import("seed_files.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const backup_manifest = @import("backup_manifest.zig");
 const object_storage = @import("antfly_local_sources").storage_object_storage;
@@ -1223,22 +1224,20 @@ fn restoreArtifactFile(
     limits: Limits,
 ) !RestoredFile {
     const parent = std.fs.path.dirname(destination) orelse return error.InvalidArtifactPath;
-    const temp = try std.fmt.allocPrint(alloc, "{s}.tmp", .{destination});
-    defer alloc.free(temp);
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const io = io_impl.io();
     try std.Io.Dir.cwd().createDirPath(io, parent);
-    errdefer std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+    var staged = try seed_files.atomic(io, destination, .replace);
+    defer staged.deinit(io);
 
     var sha = Sha256.init(.{});
     var crc = Crc32.init();
     var written: u64 = 0;
     {
-        var file = try std.Io.Dir.cwd().createFile(io, temp, .{ .truncate = true });
-        defer file.close(io);
         var write_buffer: [64 * 1024]u8 = undefined;
-        var writer = file.writer(io, &write_buffer);
+        defer std.crypto.secureZero(u8, &write_buffer);
+        var writer = staged.file.writer(io, &write_buffer);
 
         const chunks = receipt.chunks orelse return error.InvalidArtifactChunks;
         for (chunks, 0..) |chunk, index| {
@@ -1259,14 +1258,14 @@ fn restoreArtifactFile(
         if (written != receipt.size_bytes) return error.ArtifactFileSizeMismatch;
         if (crc.final() != receipt.crc32) return error.ArtifactFileChecksumMismatch;
         try writer.end();
-        try file.sync(io);
     }
     var digest: [Sha256.digest_length]u8 = undefined;
     sha.final(&digest);
     var digest_hex: [Sha256.digest_length * 2]u8 = undefined;
     encodeHex(&digest_hex, &digest);
     if (!std.mem.eql(u8, &digest_hex, receipt.sha256)) return error.ArtifactFileDigestMismatch;
-    try std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), destination, io);
+    try staged.file.sync(io);
+    try staged.replace(io);
     try fs_paths.syncDirPortable(io, parent);
     return .{ .size_bytes = written, .crc32 = receipt.crc32, .sha256 = digest };
 }
@@ -1301,22 +1300,15 @@ fn readFileAlloc(alloc: Allocator, path: []const u8, max_bytes: usize) ![]u8 {
 
 fn writeFileAtomically(alloc: Allocator, path: []const u8, body: []const u8) !void {
     const parent = std.fs.path.dirname(path) orelse return error.InvalidArtifactPath;
-    const temp = try std.fmt.allocPrint(alloc, "{s}.tmp", .{path});
-    defer alloc.free(temp);
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const io = io_impl.io();
     try std.Io.Dir.cwd().createDirPath(io, parent);
-    {
-        var file = try std.Io.Dir.cwd().createFile(io, temp, .{ .truncate = true });
-        defer file.close(io);
-        var buffer: [64 * 1024]u8 = undefined;
-        var writer = file.writer(io, &buffer);
-        try writer.interface.writeAll(body);
-        try writer.end();
-        try file.sync(io);
-    }
-    try std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), path, io);
+    var staged = try seed_files.atomic(io, path, .replace);
+    defer staged.deinit(io);
+    try staged.file.writeStreamingAll(io, body);
+    try staged.file.sync(io);
+    try staged.replace(io);
     try fs_paths.syncDirPortable(io, parent);
 }
 
@@ -1425,6 +1417,27 @@ fn writeTestFile(alloc: Allocator, path: []const u8, body: []const u8) !void {
     try writeFileAtomically(alloc, path, body);
 }
 
+test "storage.hot_standby seed artifact staging leaves a neighboring tmp payload intact" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const payload = try std.fs.path.join(a, &.{ root, "payload" });
+    defer a.free(payload);
+    const neighbor = try std.fs.path.join(a, &.{ root, "payload.tmp" });
+    defer a.free(neighbor);
+    try writeFileAtomically(a, neighbor, "independent");
+    try writeFileAtomically(a, payload, "old");
+    try writeFileAtomically(a, payload, "new");
+    const bytes = try readFileAlloc(a, neighbor, 32);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("independent", bytes);
+    const replacement = try readFileAlloc(a, payload, 32);
+    defer a.free(replacement);
+    try std.testing.expectEqualStrings("new", replacement);
+}
+
 test "storage.hot_standby seed artifact publishes last and restores verified staging" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1514,6 +1527,14 @@ test "storage.hot_standby seed artifact publishes last and restores verified sta
     defer alloc.free(staged_manifest);
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
+    if (comptime @import("builtin").os.tag != .windows) {
+        for ([_][]const u8{ staged_manifest_name, receipt_name, files[0].path, files[1].path }) |relative| {
+            const path = try std.fs.path.join(alloc, &.{ staging_root, relative });
+            defer alloc.free(path);
+            const stat = try std.Io.Dir.cwd().statFile(io_impl.io(), path, .{ .follow_symlinks = false });
+            try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+        }
+    }
     try std.Io.Dir.cwd().deleteFile(io_impl.io(), staged_manifest);
     try std.testing.expectError(error.FileNotFound, verifyStaged(alloc, staging_root, .{
         .generation = "gen-0001",

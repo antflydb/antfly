@@ -44,6 +44,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/internal/hybridtls"
 )
 
 const (
@@ -201,7 +203,7 @@ func PullHuggingFaceModel(ctx context.Context, model string, spec ModelSpec, opt
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = hybridtls.DefaultClient()
 	}
 
 	repoID := ref.BaseName()

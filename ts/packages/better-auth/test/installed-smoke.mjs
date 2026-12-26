@@ -25,10 +25,12 @@ import {
   prepareAuthSchema,
   prepareContentSchema,
 } from "@antfly/better-auth/embedded";
+import { antflyEnterprise } from "@antfly/better-auth/enterprise";
 import { AntflyClient } from "@antfly/sdk";
 import { betterAuth } from "better-auth";
 
 // Copy this file into a fresh npm project to test installed packages, not workspace links.
+assert.equal(typeof antflyEnterprise, "function");
 assert.equal(typeof AntflyClient.prototype.getSQLTransactionOutcome, "function");
 const directory = await mkdtemp(join(tmpdir(), "antfly-installed-auth-"));
 const path = join(directory, "app.aflite");

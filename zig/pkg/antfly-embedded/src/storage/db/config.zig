@@ -311,7 +311,24 @@ pub const sparse_lsm_options_default = graph_reverse_lsm_options_default;
 /// remains closed until every possible shard owner advertises support.
 pub const DenseNativeMigrationPolicySource = @import("runtime_callbacks.zig").DenseNativeMigrationPolicySource;
 
+pub const IndexProtection = @import("protection.zig").IndexProtection;
+
 pub const IndexBackendOptions = struct {
+    /// Scratch can mix inputs across indexes. Resolve the strongest
+    /// requirement once, even if only one native sink is present.
+    pub fn resolveProtection(self: *const IndexBackendOptions, mounted: IndexProtection) IndexProtection {
+        if (mounted != .plaintext) return mounted;
+        if (self.protection.protectScratch()) return .scratch_only;
+        if (lsm_backend_mod.Options.childrenRequireProtectedScratch(self)) return .scratch_only;
+        const Sink = persistent_mod.NativeCatalogSink;
+        // New native catalog sinks participate automatically.
+        inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |field| {
+            if (@FieldType(IndexBackendOptions, field) == ?Sink and Sink.protectScratch(@field(self, field))) return .scratch_only;
+        }
+        return .plaintext;
+    }
+
+    protection: IndexProtection = .plaintext,
     text_main_backend: persistent_mod.MainBackend = .lsm,
     /// Required when `text_main_backend == .native_catalog` (Lite only). See
     /// `storage/native_catalog_backend.zig:Sink`.
@@ -383,19 +400,17 @@ pub fn applyRelationPersistence(primary: *PrimaryBackend, indexes: *IndexBackend
         .mem, .lsm_memory => if (descriptor.kind == .unlogged) return error.InvalidSqlRelationPersistence,
         .lsm => |*options| {
             options.wal_enabled = false;
+            options.sql_unlogged = true;
             options.backend.durability = .full;
         },
     }
-    indexes.text_main_lsm_options.wal_enabled = false;
-    indexes.text_wal_lsm_options.wal_enabled = false;
-    indexes.dense_lsm_options.wal_enabled = false;
-    indexes.sparse_lsm_options.wal_enabled = false;
-    indexes.graph_reverse_lsm_options.wal_enabled = false;
-    indexes.text_main_lsm_options.backend.durability = .full;
-    indexes.text_wal_lsm_options.backend.durability = .full;
-    indexes.dense_lsm_options.backend.durability = .full;
-    indexes.sparse_lsm_options.backend.durability = .full;
-    indexes.graph_reverse_lsm_options.backend.durability = .full;
+    inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |name| {
+        if (@FieldType(IndexBackendOptions, name) != lsm_backend_mod.Options) continue;
+        const options = &@field(indexes, name);
+        options.wal_enabled = false;
+        options.sql_unlogged = true;
+        options.backend.durability = .full;
+    }
     indexes.leann_replication = false;
 }
 
@@ -566,76 +581,47 @@ pub fn indexBackendOptionsForPrimary(
     bind_cache_resource_manager: bool,
     overrides: IndexBackendOptions,
 ) IndexBackendOptions {
-    const text_storage_override = overrides.text_lsm_storage != null;
-    const dense_storage_override = overrides.dense_lsm_storage != null;
-    const sparse_storage_override = overrides.sparse_lsm_storage != null;
-    const graph_storage_override = overrides.graph_lsm_storage != null;
-    return .{
-        .text_main_backend = if (text_storage_override) overrides.text_main_backend else textMainBackendForPrimary(kind),
-        .text_main_native_catalog_sink = overrides.text_main_native_catalog_sink,
-        .dense_storage_backend = if (dense_storage_override) overrides.dense_storage_backend else denseStorageBackendForPrimary(kind),
-        .dense_main_native_catalog_sink = overrides.dense_main_native_catalog_sink,
-        .sparse_backend = if (sparse_storage_override) overrides.sparse_backend else sparseBackendForPrimary(kind),
-        .sparse_main_native_catalog_sink = overrides.sparse_main_native_catalog_sink,
-        .graph_reverse_backend = if (graph_storage_override) overrides.graph_reverse_backend else graphReverseBackendForPrimary(kind),
-        .graph_native_catalog_sink = overrides.graph_native_catalog_sink,
-        .native_catalog_scratch_dir = overrides.native_catalog_scratch_dir,
-        .text_lsm_storage = overrides.text_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-        .dense_lsm_storage = overrides.dense_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-        .vector_block_storage = overrides.vector_block_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-        .generation_storage = overrides.generation_storage,
-        .sparse_lsm_storage = overrides.sparse_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-        .graph_lsm_storage = overrides.graph_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-        .lsm_cache = overrides.lsm_cache orelse lsm_cache,
-        .hbc_cache = overrides.hbc_cache orelse hbc_cache,
-        .lsm_root_generation = if (overrides.lsm_root_generation != 0) overrides.lsm_root_generation else lsm_root_generation,
-        .resource_manager = overrides.resource_manager orelse resource_manager,
-        .retained_vector_cache_enabled = overrides.retained_vector_cache_enabled,
-        .dense_native_migration_policy_source = overrides.dense_native_migration_policy_source,
-        .dense_native_candidate_build_authorized = overrides.dense_native_candidate_build_authorized,
-        .leann_replication = overrides.leann_replication,
-        .bind_cache_resource_manager = overrides.bind_cache_resource_manager and bind_cache_resource_manager,
-        .text_main_lsm_options = mergedIndexLsmOptions(
-            overrides.text_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-            overrides.lsm_cache orelse lsm_cache,
-            if (overrides.lsm_root_generation != 0) overrides.lsm_root_generation else lsm_root_generation,
-            overrides.resource_manager orelse resource_manager,
-            overrides.bind_cache_resource_manager and bind_cache_resource_manager,
-            overrides.text_main_lsm_options,
-        ),
-        .text_wal_lsm_options = mergedIndexLsmOptions(
-            overrides.text_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-            overrides.lsm_cache orelse lsm_cache,
-            if (overrides.lsm_root_generation != 0) overrides.lsm_root_generation else lsm_root_generation,
-            overrides.resource_manager orelse resource_manager,
-            overrides.bind_cache_resource_manager and bind_cache_resource_manager,
-            overrides.text_wal_lsm_options,
-        ),
-        .dense_lsm_options = mergedIndexLsmOptions(
-            overrides.dense_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-            overrides.lsm_cache orelse lsm_cache,
-            if (overrides.lsm_root_generation != 0) overrides.lsm_root_generation else lsm_root_generation,
-            overrides.resource_manager orelse resource_manager,
-            overrides.bind_cache_resource_manager and bind_cache_resource_manager,
-            overrides.dense_lsm_options,
-        ),
-        .sparse_lsm_options = mergedIndexLsmOptions(
-            overrides.sparse_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-            overrides.lsm_cache orelse lsm_cache,
-            if (overrides.lsm_root_generation != 0) overrides.lsm_root_generation else lsm_root_generation,
-            overrides.resource_manager orelse resource_manager,
-            overrides.bind_cache_resource_manager and bind_cache_resource_manager,
-            overrides.sparse_lsm_options,
-        ),
-        .graph_reverse_lsm_options = mergedIndexLsmOptions(
-            overrides.graph_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
-            overrides.lsm_cache orelse lsm_cache,
-            if (overrides.lsm_root_generation != 0) overrides.lsm_root_generation else lsm_root_generation,
-            overrides.resource_manager orelse resource_manager,
-            overrides.bind_cache_resource_manager and bind_cache_resource_manager,
-            overrides.graph_reverse_lsm_options,
-        ),
+    // Preserve every child configuration and native sink. The borrowed
+    // directory owner is the exception: only the opened primary may lend it.
+    var resolved = overrides;
+    resolved.protection = overrides.protection.scratchRequirement();
+    if (overrides.text_lsm_storage == null) resolved.text_main_backend = textMainBackendForPrimary(kind);
+    if (overrides.dense_lsm_storage == null) resolved.dense_storage_backend = denseStorageBackendForPrimary(kind);
+    if (overrides.sparse_lsm_storage == null) resolved.sparse_backend = sparseBackendForPrimary(kind);
+    if (overrides.graph_lsm_storage == null) resolved.graph_reverse_backend = graphReverseBackendForPrimary(kind);
+
+    const primary = if (kind == .lsm) primary_lsm_storage else null;
+    resolved.vector_block_storage = overrides.vector_block_storage orelse primary;
+    resolved.lsm_cache = overrides.lsm_cache orelse lsm_cache;
+    resolved.hbc_cache = overrides.hbc_cache orelse hbc_cache;
+    if (resolved.lsm_root_generation == 0) resolved.lsm_root_generation = lsm_root_generation;
+    resolved.resource_manager = overrides.resource_manager orelse resource_manager;
+    resolved.bind_cache_resource_manager = overrides.bind_cache_resource_manager and bind_cache_resource_manager;
+
+    // A new LSM child must name its storage owner. Merge into that child's
+    // original options so a WAL or directory key survives primary resolution.
+    const storage_fields = .{
+        .text_main_lsm_options = "text_lsm_storage",
+        .text_wal_lsm_options = "text_lsm_storage",
+        .dense_lsm_options = "dense_lsm_storage",
+        .sparse_lsm_options = "sparse_lsm_storage",
+        .graph_reverse_lsm_options = "graph_lsm_storage",
     };
+    inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |name| {
+        if (@FieldType(IndexBackendOptions, name) != lsm_backend_mod.Options) continue;
+        const storage_name = comptime @field(storage_fields, name);
+        const storage = @field(overrides, storage_name) orelse primary;
+        @field(resolved, storage_name) = storage;
+        @field(resolved, name) = mergedIndexLsmOptions(
+            storage,
+            resolved.lsm_cache,
+            resolved.lsm_root_generation,
+            resolved.resource_manager,
+            resolved.bind_cache_resource_manager,
+            @field(overrides, name),
+        );
+    }
+    return resolved;
 }
 
 test "index lsm profiles preserve current flush profiles" {
@@ -786,13 +772,8 @@ test "index backend resolver honors explicit lsm storage over memory primary" {
 }
 
 test "index backend resolver forwards the native catalog sink override" {
-    // Regression: indexBackendOptionsForPrimary's returned IndexBackendOptions
-    // literal must forward every override field, not just the backend kind
-    // enums. text_main_native_catalog_sink previously had no line in that
-    // literal, so Lite's `.native_catalog` override (set by
-    // lite/backend.zig's configureDbOpenOptions before DB.open merges
-    // primary-kind defaults with it) was silently reset to null here,
-    // breaking every real Lite open with error.MissingNativeCatalogSink.
+    // Lite installs the sink before primary resolution. Losing it here
+    // would break every real Lite open with MissingNativeCatalogSink.
     const storage: lsm_backend_mod.Storage = undefined;
     const TestSink = struct {
         fn submit(_: *anyopaque, _: []const u8, _: []const @import("../native_catalog_backend.zig").Mutation, _: bool) anyerror!void {}
@@ -823,6 +804,44 @@ test "index backend resolver forwards the native catalog sink override" {
     try std.testing.expectEqual(persistent_mod.MainBackend.native_catalog, opts.text_main_backend);
     try std.testing.expect(opts.text_main_native_catalog_sink != null);
     try std.testing.expectEqual(@as(*anyopaque, &marker), opts.text_main_native_catalog_sink.?.ptr);
+
+    // Exercise every native sink independently. A new sink must survive
+    // primary resolution and require protected scratch by default.
+    inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |field| {
+        if (@FieldType(IndexBackendOptions, field) == ?persistent_mod.NativeCatalogSink) {
+            var input: IndexBackendOptions = .{};
+            @field(input, field) = sink;
+            const mounted = indexBackendOptionsForPrimary(.mem, null, null, null, 0, null, true, input);
+            try std.testing.expect(mounted.resolveProtection(.plaintext) == .scratch_only);
+            @field(input, field).?.scratch_policy = .plaintext;
+            try std.testing.expect(input.resolveProtection(.plaintext) == .plaintext);
+            try std.testing.expect(input.resolveProtection(.scratch_only) == .scratch_only);
+        }
+    }
+}
+
+test "index backend resolver inherits protected scratch from every child LSM" {
+    const io = std.testing.io;
+    var wal = lsm_backend_mod.WalProtection.initForStore(io, &@as([32]u8, @splat(9)), @splat(3));
+    defer wal.deinit();
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = std.testing.allocator, .io = io, .path = "unopened" };
+    inline for (@typeInfo(IndexBackendOptions).@"struct".field_names) |field| {
+        if (@FieldType(IndexBackendOptions, field) == lsm_backend_mod.Options) {
+            var input: IndexBackendOptions = .{};
+            try std.testing.expect(input.resolveProtection(.plaintext) == .plaintext);
+            @field(input, field).wal_protection = &wal;
+            const with_wal = indexBackendOptionsForPrimary(.lsm, null, null, null, 27, null, true, input);
+            try std.testing.expect(with_wal.protection == .plaintext);
+            try std.testing.expect(@field(with_wal, field).wal_protection == &wal);
+            try std.testing.expect(with_wal.resolveProtection(.plaintext) == .scratch_only);
+            @field(input, field).wal_protection = null;
+            @field(input, field).directory_key = .{ .io = io, .provider = ring.provider(), .owner = "child" };
+            const with_directory = indexBackendOptionsForPrimary(.lsm, null, null, null, 27, null, true, input);
+            try std.testing.expectEqualStrings("child", @field(with_directory, field).directory_key.?.owner);
+            try std.testing.expect(with_directory.resolveProtection(.plaintext) == .scratch_only);
+            try std.testing.expect(input.resolveProtection(.{ .directory = &wal }).directory == &wal);
+        }
+    }
 }
 
 test "index lsm profiles inherit shared cache root generation and overrides" {

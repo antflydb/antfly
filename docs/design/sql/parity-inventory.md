@@ -213,7 +213,7 @@ allowed relabel through the Unix pgwire listener and metadata Raft. On a
 different build host, use `antfly-api-sql-selinux-live-build` to produce the
 test executable for transfer to the enforcing host.
 
-Standalone startup enrolls the signer on first use. To rotate the signer or
+Standalone startup enrolls the [ML-DSA-87 signer](../../../zig/pkg/antfly/src/pgwire/README.md#selinux-approval-signing) on first use. To rotate the signer or
 policy, set `ANTFLY_PGWIRE_SELINUX_ROTATE_EPOCH` to the currently enrolled epoch
 and start with the replacement signing seed and policy. To withdraw trust,
 remove the SELinux socket and seed configuration and set

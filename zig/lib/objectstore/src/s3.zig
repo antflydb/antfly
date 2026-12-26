@@ -36,8 +36,26 @@ pub const EndpointResolution = s3_compat.EndpointResolution;
 pub const RequestShape = s3_compat.RequestShape;
 pub const S3Path = s3_compat.S3Path;
 
+const KeyExchangePolicy = httpx.tls.KeyExchangePolicy;
+
+fn s3TlsConfig(configured: httpx.ClientConfig, use_ssl: bool) !httpx.ClientConfig {
+    const env = @import("antfly_platform").env;
+    return configureS3Tls(configured, use_ssl, env.getenvSlice("ANTFLY_S3_TLS_KEY_EXCHANGE"), env.getenvSlice("ANTFLY_S3_TLS_CA_FILE"));
+}
+
+fn configureS3Tls(configured: httpx.ClientConfig, use_ssl: bool, minimum: ?[]const u8, ca_file: ?[]const u8) !httpx.ClientConfig {
+    return @import("storage_tls.zig").configure(configured, use_ssl, minimum, ca_file) catch |err| return switch (err) {
+        error.InvalidStorageTlsKeyExchange => error.InvalidS3TlsKeyExchange,
+        error.StorageTlsRequired => error.S3TlsRequired,
+        error.StorageCertificateVerificationRequired => error.S3CertificateVerificationRequired,
+        else => err,
+    };
+}
+
 pub const Config = struct {
+    tls_key_exchange: KeyExchangePolicy = .hybrid_on_tls,
     credentials: Credentials,
+    sse_kms_key_id: ?[]u8 = null,
     addressing_style: AddressingStyle = .virtual_hosted,
     credential_provider: ?CredentialProvider = null,
     /// Optional hard ceiling for one object-store HTTP request. Production
@@ -54,7 +72,27 @@ pub const Config = struct {
 
     pub fn deinit(self: *Config, alloc: Allocator) void {
         self.credentials.deinit(alloc);
+        if (self.sse_kms_key_id) |key| alloc.free(key);
         self.* = undefined;
+    }
+
+    pub fn setSseKmsKeyId(self: *Config, alloc: Allocator, key: ?[]const u8) !void {
+        const owned = if (key) |id| blk: {
+            if (!self.credentials.use_ssl or id.len == 0 or id.len > 2048) return error.InvalidSseKmsConfig;
+            for (id) |ch| if (ch < 0x21 or ch > 0x7e) return error.InvalidSseKmsConfig;
+            break :blk try alloc.dupe(u8, id);
+        } else null;
+        if (self.sse_kms_key_id) |previous| alloc.free(previous);
+        self.sse_kms_key_id = owned;
+    }
+
+    fn encryptionHeaders(self: Config, buffer: *[2]HeaderPair) []const HeaderPair {
+        const key = self.sse_kms_key_id orelse return &.{};
+        buffer.* = .{
+            .{ "x-amz-server-side-encryption", "aws:kms" },
+            .{ "x-amz-server-side-encryption-aws-kms-key-id", key },
+        };
+        return buffer;
     }
 
     pub fn compat(self: Config) s3_compat.Config {
@@ -182,6 +220,8 @@ const HttpxTransport = struct {
         request_timeout_ms: ?u64,
         shared_io: ?std.Io,
         address_filter: ?httpx.AddressFilter,
+        key_exchange: KeyExchangePolicy,
+        use_ssl: bool,
     ) !HttpxTransport {
         const io_impl: ?*std.Io.Threaded = if (shared_io == null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
@@ -208,6 +248,8 @@ const HttpxTransport = struct {
         client_config.cookies_enabled = false;
         client_config.max_error_response_size = max_error_response_bytes;
         client_config.address_filter = address_filter;
+        client_config.tls_key_exchange = key_exchange;
+        client_config = try s3TlsConfig(client_config, use_ssl);
         return .{
             .alloc = alloc,
             .io_impl = io_impl,
@@ -505,17 +547,62 @@ fn remainingRequestTimeoutMs(timeout_ms: u64, elapsed_ns: i96) !u64 {
     ));
 }
 
+test "S3 transport selects the strongest configured key exchange" {
+    try std.testing.expectEqual(KeyExchangePolicy.compatible, (try configureS3Tls(.{ .tls_key_exchange = .compatible }, true, null, null)).tls_key_exchange);
+    try std.testing.expectEqual(KeyExchangePolicy.require_hybrid, (try configureS3Tls(.{ .tls_key_exchange = .compatible }, true, "require_hybrid", null)).tls_key_exchange);
+    try std.testing.expectEqual(KeyExchangePolicy.require_mlkem1024, (try configureS3Tls(.{ .tls_key_exchange = .require_mlkem1024 }, true, "compatible", null)).tls_key_exchange);
+    try std.testing.expectError(error.InvalidS3TlsKeyExchange, configureS3Tls(.{}, true, "typo", null));
+    const cfg: Config = .{
+        .credentials = .{ .endpoint = &.{}, .access_key_id = &.{}, .secret_access_key = &.{}, .region = &.{} },
+        .tls_key_exchange = .require_mlkem1024,
+        .io = std.testing.io,
+    };
+    var owned = try Client.init(std.testing.allocator, cfg);
+    defer owned.deinit();
+    try std.testing.expectEqual(KeyExchangePolicy.require_mlkem1024, owned.owned_httpx.?.client.config.tls_key_exchange);
+    var scoped = try Client.initWithHttpContext(std.testing.allocator, cfg, .{ .io = std.testing.io, .client_config = .{ .tls_key_exchange = .require_hybrid } });
+    defer scoped.deinit();
+    try std.testing.expectEqual(KeyExchangePolicy.require_mlkem1024, scoped.owned_context_httpx.?.client.config.tls_key_exchange);
+}
+
+test "S3 transport refuses plaintext when a hybrid minimum is configured" {
+    const cfg: Config = .{
+        .credentials = .{ .endpoint = &.{}, .access_key_id = &.{}, .secret_access_key = &.{}, .region = &.{}, .use_ssl = false },
+        .io = std.testing.io,
+    };
+    var required = cfg;
+    required.tls_key_exchange = .require_hybrid;
+    try std.testing.expectError(error.S3TlsRequired, Client.init(std.testing.allocator, required));
+    try std.testing.expectError(error.S3TlsRequired, Client.initWithHttpContext(std.testing.allocator, cfg, .{
+        .io = std.testing.io,
+        .client_config = .{ .tls_key_exchange = .require_mlkem1024 },
+    }));
+    try std.testing.expectError(error.S3TlsRequired, configureS3Tls(.{}, false, "require_hybrid", null));
+    try std.testing.expectEqual(KeyExchangePolicy.hybrid_on_tls, (try configureS3Tls(.{}, false, null, null)).tls_key_exchange);
+}
+
+test "S3 transport accepts a private CA file only with verified HTTPS" {
+    const env_ca = "/run/keys/s3-ca.pem";
+    const caller_ca = "/etc/antfly/s3-ca.pem";
+    try std.testing.expectEqualStrings(env_ca, (try configureS3Tls(.{}, true, "require_hybrid", env_ca)).tls_ca_file.?);
+    try std.testing.expectEqualStrings(caller_ca, (try configureS3Tls(.{ .tls_ca_file = caller_ca }, true, null, env_ca)).tls_ca_file.?);
+    try std.testing.expectError(error.InvalidCaFilePath, configureS3Tls(.{}, true, null, "ca.pem"));
+    try std.testing.expectError(error.S3TlsRequired, configureS3Tls(.{}, false, null, env_ca));
+    try std.testing.expectError(error.S3CertificateVerificationRequired, configureS3Tls(.{ .verify_ssl = false }, true, null, env_ca));
+    try std.testing.expectError(error.S3CertificateVerificationRequired, configureS3Tls(.{ .verify_ssl = false }, true, "require_mlkem1024_mldsa87", null));
+}
+
 test "s3 http transport borrows a shared io runtime" {
     const alloc = std.testing.allocator;
     var shared = std.Io.Threaded.init(alloc, .{});
     defer shared.deinit();
-    var transport = try HttpxTransport.init(alloc, null, shared.io(), null);
+    var transport = try HttpxTransport.init(alloc, null, shared.io(), null, .compatible, true);
     defer transport.deinit();
     try std.testing.expect(transport.io_impl == null);
     try std.testing.expect(!transport.client.config.redirect_policy.follow_redirects);
     try std.testing.expect(!transport.client.config.cookies_enabled);
 
-    var fallback = try HttpxTransport.init(alloc, null, null, null);
+    var fallback = try HttpxTransport.init(alloc, null, null, null, .compatible, true);
     defer fallback.deinit();
     try std.testing.expect(fallback.io_impl != null);
     try std.testing.expect(fallback.client.io.userdata == @as(?*anyopaque, @ptrCast(fallback.io_impl.?)));
@@ -675,7 +762,7 @@ pub const Client = struct {
     pub fn init(alloc: Allocator, cfg: Config) !Client {
         const transport = try alloc.create(HttpxTransport);
         errdefer alloc.destroy(transport);
-        transport.* = try HttpxTransport.init(alloc, cfg.request_timeout_ms, cfg.io, cfg.address_filter);
+        transport.* = try HttpxTransport.init(alloc, cfg.request_timeout_ms, cfg.io, cfg.address_filter, cfg.tls_key_exchange, cfg.credentials.use_ssl);
         return .{
             .alloc = alloc,
             .cfg = cfg,
@@ -693,7 +780,11 @@ pub const Client = struct {
         try context.io.checkCancel();
         const transport = try alloc.create(ContextHttpxTransport);
         errdefer alloc.destroy(transport);
-        transport.* = ContextHttpxTransport.init(alloc, context);
+        var effective = context;
+        const configured: KeyExchangePolicy = @fromBackingInt(@max(@backingInt(cfg.tls_key_exchange), @backingInt(effective.client_config.tls_key_exchange)));
+        effective.client_config.tls_key_exchange = configured;
+        effective.client_config = try s3TlsConfig(effective.client_config, cfg.credentials.use_ssl);
+        transport.* = ContextHttpxTransport.init(alloc, effective);
         return .{
             .alloc = alloc,
             .cfg = cfg,
@@ -794,6 +885,8 @@ pub const Client = struct {
         defer headers.deinit(alloc);
         const owned_if_match = try appendConditionalHeaders(alloc, &headers, opts.if_match_etag, opts.if_none_match);
         defer if (owned_if_match) |value| alloc.free(value);
+        var encryption_headers: [2]HeaderPair = undefined;
+        try headers.appendSlice(alloc, self.cfg.encryptionHeaders(&encryption_headers));
         if (opts.checksum_sha256_base64) |value| {
             try headers.append(alloc, .{ "x-amz-checksum-sha256", value });
         }
@@ -824,24 +917,12 @@ pub const Client = struct {
         };
     }
 
-    fn putFile(
-        self: *Client,
-        alloc: Allocator,
-        io: std.Io,
-        bucket: []const u8,
-        key: []const u8,
-        src_path: []const u8,
-        opts: types.PutOptions,
-    ) !types.PutResult {
-        return try self.putFileWithThreshold(alloc, io, bucket, key, src_path, opts, multipart_upload_threshold);
-    }
-
     const PartUpload = struct {
         client: *Client,
         alloc: Allocator,
-        io: std.Io,
-        source: std.Io.File,
-        stat: std.Io.File.Stat,
+        io: ?std.Io,
+        source: types.UploadSource,
+        source_mutex: *std.Io.Mutex,
         bucket: []const u8,
         key: []const u8,
         upload_id: []const u8,
@@ -853,11 +934,8 @@ pub const Client = struct {
             const alloc = self.alloc;
             if (cancellation) |token| try token.check();
             const offset = index * self.part_bytes;
-            const part = buffer[0..@intCast(@min(self.stat.size - offset, self.part_bytes))];
-            if (try transfer.readPositionalAllWithCancellation(self.source, self.io, part, offset, cancellation) != part.len)
-                return error.SourceFileChanged;
-            const current_stat = try self.source.stat(self.io);
-            if (current_stat.size != self.stat.size or !std.meta.eql(current_stat.mtime, self.stat.mtime)) return error.SourceFileChanged;
+            const part = buffer[0..@intCast(@min(self.source.size - offset, self.part_bytes))];
+            try self.source.readPart(self.io, self.source_mutex, offset, part, cancellation);
             const part_number_text = try std.fmt.allocPrint(alloc, "{d}", .{index + 1});
             defer alloc.free(part_number_text);
             var query = std.ArrayListUnmanaged(QueryPair).empty;
@@ -884,37 +962,30 @@ pub const Client = struct {
         }
     };
 
-    fn putFileWithThreshold(
+    fn putSourceWithThreshold(
         self: *Client,
         alloc: Allocator,
-        io: std.Io,
         bucket: []const u8,
         key: []const u8,
-        src_path: []const u8,
+        source: types.UploadSource,
         opts: types.PutOptions,
         multipart_threshold: u64,
     ) !types.PutResult {
         if (opts.cancellation) |token| try token.check();
-        const source = try openFilePath(io, src_path);
-        defer source.close(io);
-        const stat = try source.stat(io);
-        if (stat.size <= multipart_threshold) {
-            const body = try alloc.alloc(u8, @intCast(stat.size));
+        if (source.size <= multipart_threshold) {
+            const body = try alloc.alloc(u8, @intCast(source.size));
             defer alloc.free(body);
-            try client_mod.readPositionalAllWithCancellation(source, io, body, opts.cancellation);
-            var extra: [1]u8 = undefined;
-            if (try source.readPositionalAll(io, &extra, stat.size) != 0) return error.SourceFileChanged;
-            const current_stat = try source.stat(io);
-            if (current_stat.size != stat.size or !std.meta.eql(current_stat.mtime, stat.mtime)) return error.SourceFileChanged;
-            if (opts.cancellation) |token| try token.check();
+            defer std.crypto.secureZero(u8, body);
+            try source.readExact(0, body, opts.cancellation);
+            try source.verifyEnd(opts.cancellation);
             return try self.putObject(alloc, bucket, key, body, opts);
         }
         if (opts.if_match_etag != null or opts.if_none_match) return error.ConditionalMultipartUnsupported;
-        const required_part_bytes = ((stat.size - 1) / max_multipart_parts) + 1;
+        const required_part_bytes = ((source.size - 1) / max_multipart_parts) + 1;
         const aligned_part_bytes = std.mem.alignForward(u64, required_part_bytes, multipart_upload_part_alignment);
         const part_bytes = @max(multipart_upload_min_part_bytes, aligned_part_bytes);
         if (part_bytes > multipart_upload_max_part_bytes) return error.ObjectTooLarge;
-        const part_count = ((stat.size - 1) / part_bytes) + 1;
+        const part_count = ((source.size - 1) / part_bytes) + 1;
         if (part_count > max_multipart_parts) return error.ObjectTooLarge;
 
         var initiate_query = std.ArrayListUnmanaged(QueryPair).empty;
@@ -924,11 +995,12 @@ pub const Client = struct {
         defer freeQueryPairs(alloc, initiate_pairs);
         var initiate_target = try objectTargetAllocWithQuery(alloc, self.cfg, bucket, key, initiate_pairs);
         defer initiate_target.deinit(alloc);
+        var encryption_headers: [2]HeaderPair = undefined;
         var initiated = try self.performWithResponseLimitAndCancellationAlloc(
             alloc,
             .POST,
             initiate_target,
-            &.{},
+            self.cfg.encryptionHeaders(&encryption_headers),
             null,
             opts.content_type,
             null,
@@ -958,12 +1030,14 @@ pub const Client = struct {
             for (etags) |etag| alloc.free(etag);
             alloc.free(etags);
         }
+        const worker_io = self.client().fanOutIo();
+        var source_mutex: std.Io.Mutex = .init;
         const upload: PartUpload = .{
             .client = self,
             .alloc = alloc,
-            .io = io,
+            .io = worker_io,
             .source = source,
-            .stat = stat,
+            .source_mutex = &source_mutex,
             .bucket = bucket,
             .key = key,
             .upload_id = upload_id,
@@ -972,14 +1046,13 @@ pub const Client = struct {
         };
         try parallel.forEach(&upload, .{
             .alloc = alloc,
-            .io = if (self.owned_httpx != null or self.owned_context_httpx != null) self.operationIo() else null,
+            .io = worker_io,
             .workers = transfer.partWorkers(part_bytes),
             .count = etags.len,
             .buffer_bytes = @intCast(part_bytes),
             .cancellation = opts.cancellation,
         });
-        var extra: [1]u8 = undefined;
-        if (try source.readPositionalAll(io, &extra, stat.size) != 0) return error.SourceFileChanged;
+        try source.verifyEnd(opts.cancellation);
         if (opts.cancellation) |token| try token.check();
 
         const completion_xml = try completeMultipartXmlAlloc(alloc, etags);
@@ -1478,7 +1551,7 @@ pub const Client = struct {
         .bucket_exists = erasedBucketExists,
         .make_bucket = erasedMakeBucket,
         .put_object = erasedPutObject,
-        .put_file = erasedPutFile,
+        .put_source = erasedPutSource,
         .get_object = erasedGetObject,
         .get_object_attributes = erasedGetObjectAttributes,
         .stat_object = erasedStatObject,
@@ -1508,9 +1581,9 @@ pub const Client = struct {
         return try self.putObject(alloc, bucket, key, body, opts);
     }
 
-    fn erasedPutFile(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, src_path: []const u8, opts: types.PutOptions) !types.PutResult {
+    fn erasedPutSource(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        return try self.putFile(alloc, io, bucket, key, src_path, opts);
+        return self.putSourceWithThreshold(alloc, bucket, key, source, opts, multipart_upload_threshold);
     }
 
     fn erasedGetObject(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
@@ -2306,7 +2379,7 @@ fn parseListResponse(alloc: Allocator, xml: []const u8) !types.ListResult {
         defer alloc.free(size_raw);
         const size = try std.fmt.parseInt(u64, size_raw, 10);
         const key = try decodeXmlAlloc(alloc, block.inner, "Key");
-        const etag_raw = optionalTagAlloc(alloc, block.inner, "ETag") catch |err| {
+        const etag_raw = optionalDecodedXmlAlloc(alloc, block.inner, "ETag") catch |err| {
             alloc.free(key);
             return err;
         };
@@ -2512,6 +2585,9 @@ fn decodeXmlAlloc(alloc: Allocator, xml: []const u8, tag: []const u8) ![]u8 {
         } else if (std.mem.startsWith(u8, raw[idx..], "&quot;")) {
             try out.append(alloc, '"');
             idx += 6;
+        } else if (std.mem.startsWith(u8, raw[idx..], "&#34;")) {
+            try out.append(alloc, '"');
+            idx += 5;
         } else if (std.mem.startsWith(u8, raw[idx..], "&apos;")) {
             try out.append(alloc, '\'');
             idx += 6;
@@ -2642,7 +2718,7 @@ test "s3 list parser extracts entries and prefixes" {
         \\  <IsTruncated>false</IsTruncated>
         \\  <Contents>
         \\    <Key>a%2Fb.txt</Key>
-        \\    <ETag>"etag-a"</ETag>
+        \\    <ETag>&#34;etag-a&#34;</ETag>
         \\    <Size>5</Size>
         \\  </Contents>
         \\  <CommonPrefixes>
@@ -2820,10 +2896,30 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
 
     const State = struct {
         calls: usize = 0,
+        mutate: ?std.Io.File = null,
+        aborted: bool = false,
 
-        fn request(ctx: ?*anyopaque, request_alloc: Allocator, method: HttpMethod, url: []const u8, _: []const HeaderPair, body: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
+        fn request(ctx: ?*anyopaque, request_alloc: Allocator, method: HttpMethod, url: []const u8, headers: []const HeaderPair, body: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             defer self.calls += 1;
+            const creates_object = self.calls == 0 or self.calls == 3;
+            var algorithm = false;
+            var key = false;
+            var signed = false;
+            for (headers) |pair| {
+                if (std.ascii.eqlIgnoreCase(pair[0], "x-amz-server-side-encryption")) {
+                    try std.testing.expectEqualStrings("aws:kms", pair[1]);
+                    algorithm = true;
+                } else if (std.ascii.eqlIgnoreCase(pair[0], "x-amz-server-side-encryption-aws-kms-key-id")) {
+                    try std.testing.expectEqualStrings("alias/archive", pair[1]);
+                    key = true;
+                } else if (std.ascii.eqlIgnoreCase(pair[0], "Authorization")) {
+                    signed = std.mem.indexOf(u8, pair[1], "x-amz-server-side-encryption;x-amz-server-side-encryption-aws-kms-key-id") != null;
+                }
+            }
+            try std.testing.expectEqual(creates_object, algorithm);
+            try std.testing.expectEqual(creates_object, key);
+            try std.testing.expectEqual(creates_object, signed);
             return switch (self.calls) {
                 0 => blk: {
                     try std.testing.expectEqual(HttpMethod.POST, method);
@@ -2834,19 +2930,29 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
                     try std.testing.expectEqual(HttpMethod.PUT, method);
                     try std.testing.expect(std.mem.indexOf(u8, url, "partNumber=1&uploadId=upload-1") != null);
                     try std.testing.expectEqualStrings("multipart-payload", body.?);
+                    if (self.mutate) |file| try file.writePositionalAll(std.testing.io, "!", body.?.len);
                     break :blk .{ .status = 200, .body = try request_alloc.alloc(u8, 0), .etag = try request_alloc.dupe(u8, "\"part-1\"") };
                 },
                 2 => blk: {
+                    if (self.mutate != null) {
+                        try std.testing.expectEqual(HttpMethod.DELETE, method);
+                        self.aborted = true;
+                        break :blk .{ .status = 204, .body = try request_alloc.alloc(u8, 0) };
+                    }
                     try std.testing.expectEqual(HttpMethod.POST, method);
                     try std.testing.expect(std.mem.endsWith(u8, url, "?uploadId=upload-1"));
                     try std.testing.expect(std.mem.indexOf(u8, body.?, "<PartNumber>1</PartNumber>") != null);
                     break :blk .{ .status = 200, .body = try request_alloc.dupe(u8, "<CompleteMultipartUploadResult><ETag>\"final-etag\"</ETag></CompleteMultipartUploadResult>") };
                 },
+                3 => blk: {
+                    try std.testing.expectEqual(HttpMethod.PUT, method);
+                    break :blk .{ .status = 200, .body = try request_alloc.alloc(u8, 0) };
+                },
                 else => error.UnexpectedCall,
             };
         }
     };
-    const cfg = Config{
+    var cfg = Config{
         .credentials = .{
             .endpoint = try alloc.dupe(u8, "127.0.0.1:9000"),
             .use_ssl = false,
@@ -2856,14 +2962,29 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
         },
         .addressing_style = .path,
     };
+    try std.testing.expectError(error.InvalidSseKmsConfig, cfg.setSseKmsKeyId(alloc, "alias/archive"));
+    cfg.credentials.use_ssl = true;
+    try std.testing.expectError(error.InvalidSseKmsConfig, cfg.setSseKmsKeyId(alloc, "invalid\nkey"));
+    try cfg.setSseKmsKeyId(alloc, "alias/archive");
     var state = State{};
     var s3_client = Client.initWithRequestFn(alloc, cfg, &state, State.request);
     var client = s3_client.client();
     defer client.deinit();
-    var result = try s3_client.putFileWithThreshold(alloc, io, "bucket", "backup/segment", source_path, .{}, 0);
+    const fd = try openFilePath(io, source_path);
+    defer fd.close(io);
+    var pinned = try types.FileUploadSource.init(io, fd);
+    var result = try s3_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0);
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("final-etag", result.etag.?);
-    try std.testing.expectEqual(@as(usize, 3), state.calls);
+    var single = try client.putObject("bucket", "backup/manifest", "manifest", .{ .if_none_match = true });
+    defer single.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 4), state.calls);
+
+    const writable = try std.Io.Dir.openFileAbsolute(io, source_path, .{ .mode = .read_write });
+    defer writable.close(io);
+    state = .{ .mutate = writable };
+    try std.testing.expectError(error.SourceFileChanged, s3_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0));
+    try std.testing.expect(state.aborted);
 }
 
 test "s3 client signs and issues object operations through request fn" {
@@ -3483,7 +3604,7 @@ test "s3 client round-trips against env-configured endpoint" {
 
 test "s3 error envelope caps preserve owned and context transport settings" {
     const allocator = std.testing.allocator;
-    var owned = try HttpxTransport.init(allocator, 1234, std.testing.io, null);
+    var owned = try HttpxTransport.init(allocator, 1234, std.testing.io, null, .compatible, true);
     defer owned.deinit();
     try std.testing.expectEqual(@as(?usize, 4096), owned.client.config.max_error_response_size);
     try std.testing.expectEqual(@as(u64, 1234), owned.client.config.timeouts.request_ms);
@@ -3661,8 +3782,9 @@ test "s3 file upload sends parts in parallel and completes them in order" {
         defer file.close(io);
         try file.setLength(io, size);
     }
-    const path = try tmp.dir.realPathFileAlloc(io, "segment", a);
-    defer a.free(path);
+    const fd = try tmp.dir.openFile(io, "segment", .{});
+    defer fd.close(io);
+    var pinned = try types.FileUploadSource.init(io, fd);
 
     for ([_]?usize{ null, 2 }) |fail_part| {
         var server = try test_support.UploadServer.init(io);
@@ -3683,11 +3805,11 @@ test "s3 file upload sends parts in parallel and completes them in order" {
         });
         defer s3_client.deinit();
         if (fail_part != null) {
-            try std.testing.expectError(error.AccessDenied, s3_client.putFileWithThreshold(a, io, "bucket", "segment", path, .{}, 0));
+            try std.testing.expectError(error.AccessDenied, s3_client.putSourceWithThreshold(a, "bucket", "segment", pinned.source(), .{}, 0));
             try std.testing.expect(server.aborted.load(.acquire));
             continue;
         }
-        var result = try s3_client.putFileWithThreshold(a, io, "bucket", "segment", path, .{}, 0);
+        var result = try s3_client.putSourceWithThreshold(a, "bucket", "segment", pinned.source(), .{}, 0);
         defer result.deinit(a);
         try std.testing.expectEqualStrings("final", result.etag.?);
         try std.testing.expectEqual(4, server.parts.load(.monotonic));

@@ -457,7 +457,7 @@ pub const AntflyClient = struct {
         key: []const u8,
         params: openapi.client.LookupKeyParams,
     ) !openapi.ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        var resp = try (if (self.catalog_scope) |scope| self.inner.lookupNamespaceTableDocument(scope.database, scope.namespace, table_name, key, .{ .fields = params.fields, .consistency = params.consistency }) else self.inner.lookupKey(table_name, key, params));
+        var resp = try (if (self.catalog_scope) |scope| self.inner.lookupNamespaceTableDocument(scope.database, scope.namespace, table_name, key, .{ .fields = params.fields, .consistency = params.consistency, .decrypt = params.decrypt }) else self.inner.lookupKey(table_name, key, params));
         if (resp.status_code >= 300) {
             defer resp.deinit();
             return self.apiErrorFromResponse(&resp);
@@ -626,9 +626,18 @@ pub const AntflyClient = struct {
     };
 
     pub fn backupTable(self: *AntflyClient, table_name: []const u8, body: openapi.types.BackupRequest) !void {
-        var resp = try (if (self.catalog_scope) |scope| self.inner.backupNamespaceTable(scope.database, scope.namespace, table_name, body) else self.inner.backupTable(table_name, body));
+        var resp = try self.backupTableResponse(table_name, body);
         defer resp.deinit();
         if (resp.status_code >= 300) return self.apiErrorFromResponse(&resp);
+    }
+
+    /// Keep the HTTP body on failure so callers can reconcile the logical and
+    /// artifact backup IDs after an ambiguous publication. Caller owns the result.
+    pub fn backupTableResponse(self: *AntflyClient, table_name: []const u8, body: openapi.types.BackupRequest) !openapi.ApiResponse(std.json.Value) {
+        return if (self.catalog_scope) |scope|
+            self.inner.backupNamespaceTable(scope.database, scope.namespace, table_name, body)
+        else
+            self.inner.backupTable(table_name, body);
     }
 
     pub fn restoreTable(self: *AntflyClient, table_name: []const u8, body: openapi.types.RestoreRequest) !openapi.ApiResponse(openapi.types.RestoreJob) {
@@ -636,12 +645,30 @@ pub const AntflyClient = struct {
     }
 
     pub fn restoreTableWithOptions(self: *AntflyClient, table_name: []const u8, body: openapi.types.RestoreRequest, options: RestoreOptions) !openapi.ApiResponse(openapi.types.RestoreJob) {
+        if (body.destination_primary_key_policy_id) |id| {
+            if (id.len != 32 or std.mem.allEqual(u8, id, '0') or std.mem.indexOfNone(u8, id, "0123456789abcdef") != null)
+                return error.InvalidRestoreDestinationKeyPolicy;
+        }
         var resp = try (if (self.catalog_scope) |scope| self.inner.restoreNamespaceTable(scope.database, scope.namespace, table_name, body, options.idempotency_key) else self.inner.restoreTable(table_name, body, options.idempotency_key));
         if (resp.status_code >= 300) {
             defer resp.deinit();
             return self.apiErrorFromResponse(&resp);
         }
+        errdefer resp.deinit();
+        if (resp.status_code != 202 or resp.data == null) return error.InvalidRestoreResponse;
+        const job = resp.data.?.value;
+        if (job.job_id.len == 0 or !std.mem.eql(u8, job.backup_id, body.backup_id) or !std.mem.eql(u8, job.scope, "table"))
+            return error.InvalidRestoreResponse;
+        try verifyDestinationPolicy(body.destination_primary_key_policy_id, job);
         return resp;
+    }
+
+    /// A response mismatch leaves admission uncertain. Reconcile the original
+    /// job with its idempotency key before attempting a different restore.
+    pub fn verifyDestinationPolicy(expected: ?[]const u8, job: openapi.types.RestoreJob) !void {
+        const policy = expected orelse return;
+        const pinned = job.destination_primary_key_policy_id orelse return error.RestoreDestinationKeyPolicyMismatch;
+        if (!std.mem.eql(u8, policy, pinned)) return error.RestoreDestinationKeyPolicyMismatch;
     }
 
     pub fn clusterBackup(self: *AntflyClient, body: openapi.types.ClusterBackupRequest) !openapi.ApiResponse(openapi.types.ClusterBackupResponse) {
@@ -650,6 +677,9 @@ pub const AntflyClient = struct {
             defer resp.deinit();
             return self.apiErrorFromResponse(&resp);
         }
+        errdefer resp.deinit();
+        if (resp.data == null or !std.mem.eql(u8, resp.data.?.value.backup_id, body.backup_id))
+            return error.InvalidBackupResponse;
         return resp;
     }
 
@@ -663,6 +693,11 @@ pub const AntflyClient = struct {
             defer resp.deinit();
             return self.apiErrorFromResponse(&resp);
         }
+        errdefer resp.deinit();
+        if (resp.status_code != 202 or resp.data == null) return error.InvalidRestoreResponse;
+        const job = resp.data.?.value;
+        if (job.job_id.len == 0 or !std.mem.eql(u8, job.backup_id, body.backup_id) or !std.mem.eql(u8, job.scope, "cluster"))
+            return error.InvalidRestoreResponse;
         return resp;
     }
 
@@ -678,7 +713,12 @@ pub const AntflyClient = struct {
     /// Returns the restore status response without converting non-success
     /// statuses so callers can honor the endpoint's retry contract.
     pub fn getRestoreJobResponse(self: *AntflyClient, job_id: []const u8) !openapi.ApiResponse(openapi.types.RestoreJob) {
-        return self.inner.getRestoreJob(job_id);
+        var resp = try self.inner.getRestoreJob(job_id);
+        errdefer resp.deinit();
+        if (resp.data) |parsed| {
+            if (!std.mem.eql(u8, parsed.value.job_id, job_id)) return error.InvalidRestoreResponse;
+        }
+        return resp;
     }
 
     pub fn cancelRestoreJob(self: *AntflyClient, job_id: []const u8) !openapi.ApiResponse(openapi.types.RestoreJob) {

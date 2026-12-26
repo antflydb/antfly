@@ -24,6 +24,7 @@ pub const Stage = enum { pending, primary_restored, complete };
 pub const ActiveRange = struct {
     range: *const manager.RangeRecord,
     table_name: []const u8,
+    table: *const manager.TableRecord,
     found_placement: bool = false,
     ready: bool = true,
 };
@@ -42,7 +43,7 @@ pub fn init(alloc: std.mem.Allocator, tables: []const manager.TableRecord, range
 
     // The normal round has no restores. Allocate only for the tables
     // referenced by active intents, even on a large shared catalog.
-    var names = std.AutoHashMapUnmanaged(u64, ?[]const u8).empty;
+    var names = std.AutoHashMapUnmanaged(u64, ?*const manager.TableRecord).empty;
     defer names.deinit(alloc);
     var count: usize = 0;
     for (ranges) |*range| {
@@ -52,16 +53,16 @@ pub fn init(alloc: std.mem.Allocator, tables: []const manager.TableRecord, range
     }
     if (count == 0) return self;
     for (tables) |*table| {
-        if (names.getPtr(table.table_id)) |name| name.* = table.name;
+        if (names.getPtr(table.table_id)) |name| name.* = table;
     }
     try self.active.ensureTotalCapacity(alloc, @intCast(count));
     for (ranges) |*range| {
         if (!activeRange(range)) continue;
         // Skip a dangling range whose table has already been dropped.
-        const name = names.get(range.table_id).? orelse continue;
+        const table = names.get(range.table_id).? orelse continue;
         const entry = self.active.getOrPutAssumeCapacity(range.group_id);
         if (entry.found_existing) return error.InvalidRestoreProgressProjection;
-        entry.value_ptr.* = .{ .range = range, .table_name = name };
+        entry.value_ptr.* = .{ .range = range, .table_name = table.name, .table = table };
     }
     return self;
 }

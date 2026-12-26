@@ -105,7 +105,10 @@ func run() error {
 	if token == secret {
 		return errors.New("use separate upstream and node-local credentials")
 	}
-	check, err := upstream(&http.Client{Timeout: *timeout}, *endpoint, token)
+	client := sdk.NewHybridTLSHTTPClient(nil)
+	defer client.CloseIdleConnections()
+	client.Timeout = *timeout
+	check, err := upstream(client, *endpoint, token)
 	if err != nil {
 		return err
 	}

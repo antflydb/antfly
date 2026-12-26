@@ -6,6 +6,7 @@
   "license": "Apache-2.0",
   "files": [
     "dist",
+    "migrations",
     "README.md",
     "LICENSE"
   ],
@@ -13,6 +14,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./enterprise": {
+      "types": "./dist/enterprise.d.ts",
+      "import": "./dist/enterprise.js"
     },
     "./embedded": {
       "types": "./dist/embedded.d.ts",
@@ -37,7 +42,7 @@
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsup",
     "typecheck": "tsc -p tsconfig.typecheck.json",
-    "test": "vitest run test/contracts.test.ts test/workers.test.ts test/workers-upstream.test.ts",
+    "test": "vitest run test/enterprise.test.ts test/contracts.test.ts test/workers.test.ts test/workers-upstream.test.ts",
     "lint": "biome check .",
     "test:integration": "vitest run --maxWorkers=1 test/integration.test.ts test/upstream.test.ts",
     "test:remote": "vitest run --maxWorkers=1 test/remote.test.ts test/upstream.test.ts",
@@ -48,8 +53,8 @@
     "@better-auth/core": "~1.7.14"
   },
   "peerDependencies": {
-    "better-auth": "~1.7.14",
-    "@antfly/embedded": "^0.4.0"
+    "@antfly/embedded": "^0.4.0",
+    "better-auth": "~1.7.14"
   },
   "peerDependenciesMeta": {
     "@antfly/embedded": {
@@ -57,10 +62,13 @@
     }
   },
   "devDependencies": {
-    "better-auth": "1.7.14",
-    "@better-auth/test-utils": "1.7.14",
     "@antfly/embedded": "workspace:*",
+    "@better-auth/oauth-provider": "1.7.14",
+    "@better-auth/scim": "1.7.14",
+    "@better-auth/sso": "1.7.14",
+    "@better-auth/test-utils": "1.7.14",
     "@types/node": "^25.9.3",
+    "better-auth": "1.7.14",
     "tsup": "^8.5.1",
     "typescript": "~5.9.3",
     "vitest": "^4.1.9"

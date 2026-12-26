@@ -28,6 +28,7 @@ pub const max_files: usize = 100_000;
 pub const manifest_name = "seal.json";
 const digest_name = "seal.sha256";
 pub const export_receipt_name = "backup-seal-receipt.json";
+pub const max_export_receipt_bytes = 4096;
 const ExportReceipt = struct { handle: Handle, bytes: u64 };
 
 /// Serializes pin publication/export/reclamation even after the live catalog
@@ -126,7 +127,7 @@ pub fn recordExport(alloc: Allocator, io: std.Io, root: []const u8, handle: Hand
 /// object; this is not seal/admission authorization (coordinated callers still
 /// verify the expected handle through exportedBytes).
 pub fn validateExportEnvelope(alloc: Allocator, encoded: []const u8, generation_bytes: u64, tree_bytes: u64) !void {
-    if (encoded.len > 4096) return error.BackupArtifactIntegrityMismatch;
+    if (encoded.len > max_export_receipt_bytes) return error.BackupArtifactIntegrityMismatch;
     const total = std.math.add(u64, generation_bytes, encoded.len) catch return error.BackupArtifactIntegrityMismatch;
     if (total != tree_bytes) return error.BackupArtifactIntegrityMismatch;
     var parsed = std.json.parseFromSlice(ExportReceipt, alloc, encoded, .{}) catch |err| switch (err) {
@@ -141,8 +142,13 @@ pub fn validateExportEnvelope(alloc: Allocator, encoded: []const u8, generation_
 pub fn exportedBytes(alloc: Allocator, io: std.Io, root: []const u8, handle: Handle) !u64 {
     const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, export_receipt_name });
     defer alloc.free(path);
-    const bytes = try backup.readFileAlloc(alloc, io, path, 4096);
+    const bytes = try backup.readFileAlloc(alloc, io, path, max_export_receipt_bytes);
     defer alloc.free(bytes);
+    return exportedBytesFromReceipt(alloc, bytes, handle);
+}
+
+pub fn exportedBytesFromReceipt(alloc: Allocator, bytes: []const u8, handle: Handle) !u64 {
+    if (bytes.len > max_export_receipt_bytes) return error.BackupArtifactIntegrityMismatch;
     var parsed = try std.json.parseFromSlice(ExportReceipt, alloc, bytes, .{});
     defer parsed.deinit();
     if (!parsed.value.handle.fence.eql(handle.fence) or !std.mem.eql(u8, &parsed.value.handle.digest, &handle.digest)) return error.BackupSealMismatch;

@@ -155,6 +155,11 @@ pub fn runRuntimeUnit(
         .environment_ptr = if (environment.len == 0) null else environment.ptr,
         .environment_len = environment.len,
     };
+    switch (role) {
+        .data, .standby, .storage => @import("server_main_stack.zig").reserveForReplay(),
+        .standalone => if (!std.mem.eql(u8, command, "lite")) @import("server_main_stack.zig").reserveForReplay(),
+        else => {},
+    }
     const code = switch (role) {
         .cli => antfly_runtime_cli(&context),
         .data => antfly_runtime_data(&context),

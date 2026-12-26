@@ -1,0 +1,1240 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+
+from embedded_archive_restore import parse_profile
+
+
+def profile():
+    events = [
+        ("prepare_generation", None),
+        ("stage_primary", 4096),
+        ("open_generation", None),
+        ("activate_image", None),
+        ("runUntilIdle", None),
+        ("open_generation", None),
+        ("activate_image", None),
+        ("runUntilIdle", None),
+        ("populate_generation", None),
+        ("close_generation", 8192),
+        ("publish_generation", None),
+    ]
+    return "\n".join(
+        f"antfly_lite_restore phase={name} ns={n} rss_bytes=4 peak_rss_bytes=9 file_bytes={size or 'null'}"
+        for n, (name, size) in enumerate(events)
+    )
+
+
+def test_profile_preserves_retries_and_forwards_unrelated_diagnostics(capsys):
+    events = parse_profile("worker retry\n" + profile())
+    assert capsys.readouterr().err == "worker retry\n"
+    assert [event["ns"] for event in events if event["phase"] == "runUntilIdle"] == [
+        4,
+        7,
+    ]
+    assert events[1]["file_bytes"] == 4096
+    assert events[-2]["file_bytes"] == 8192
+    assert events[-1] == {
+        "phase": "publish_generation",
+        "ns": 10,
+        "rss_bytes": 4,
+        "peak_rss_bytes": 9,
+    }
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "",
+        profile().rsplit("\n", 1)[0],
+        profile().replace("runUntilIdle", "unknown"),
+        profile().replace("file_bytes=4096", "file_bytes=null"),
+        profile().replace("rss_bytes=4", "rss_bytes=-1"),
+    ],
+)
+def test_profile_rejects_missing_or_invalid_evidence(stderr):
+    with pytest.raises(ValueError):
+        parse_profile(stderr)
+
+
+def test_activation_memory_excludes_intervening_work_and_counts_each_peak_once():
+    from embedded_archive_restore import activation_memory
+
+    events = parse_profile(profile())
+    for event, peak, rss in zip(
+        events,
+        (9, 10, 10, 30, 80, 80, 84, 90, 90, 90, 90),
+        (4, 9, 7, 21, 66, 45, 40, 43, 42, 36, 33),
+        strict=True,
+    ):
+        event.update(peak_rss_bytes=peak, rss_bytes=rss)
+    assert activation_memory(events) == {
+        "activation_new_peak_bytes": 24,
+        "activation_rss_change_bytes": 9,
+    }
+    events[6]["peak_rss_bytes"] = 80
+    assert activation_memory(events)["activation_new_peak_bytes"] == 20
+    with pytest.raises(ValueError, match="before image activation"):
+        activation_memory(events[3:])
+
+
+def test_publication_profile_splits_file_handoff_and_activation(monkeypatch, tmp_path):
+    import subprocess
+    import embedded_archive_restore as bench
+
+    handoff = "antfly_lite_restore phase=adopt_file ns=3 rss_bytes=5 peak_rss_bytes=9 file_bytes=null"
+    before, last = profile().rsplit("\n", 1)
+    published = last.replace("rss_bytes=4", "rss_bytes=13").replace(
+        "peak_rss_bytes=9", "peak_rss_bytes=14"
+    )
+    for phases, elapsed in [
+        ([before, published], 10),
+        ([before, handoff, published], 13),
+    ]:
+        trace = "\n".join(phases)
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, **kw: subprocess.CompletedProcess([], 0, "{}", trace),
+        )
+        result = bench.profiled_restore(tmp_path)
+        assert result["publication_ns"] == elapsed
+        assert result["publication_rss_change_bytes"] == 9
+        assert result["publication_new_peak_bytes"] == 5
+    for invalid in [
+        [handoff, before, published],
+        [before, handoff, handoff, published],
+        [before, handoff],
+    ]:
+        with pytest.raises(ValueError):
+            parse_profile("\n".join(invalid))
+
+
+def test_merge_samples_are_complete_and_scoped_to_each_idle_drain():
+    sample = (
+        "completed_merges=3 failed_merges=0 merge_input_bytes=4500 "
+        "merge_output_bytes=4000 merge_peak_task_alloc_bytes=1234"
+    )
+    trace = profile().replace("runUntilIdle ns=4", f"runUntilIdle ns=4 {sample}")
+    first, second = [e for e in parse_profile(trace) if e["phase"] == "runUntilIdle"]
+    assert first["completed_merges"] == 3
+    assert first["merge_peak_task_alloc_bytes"] == 1234
+    assert "completed_merges" not in second
+    scheduling = "skipped_stale_merges=1 deferred_for_pressure=2 pending_segments=4"
+    current = trace.replace(sample, f"{sample} {scheduling}")
+    event = next(e for e in parse_profile(current) if e["phase"] == "runUntilIdle")
+    assert event["skipped_stale_merges"] == 1
+    assert event["deferred_for_pressure"] == 2
+    assert event["pending_segments"] == 4
+    with pytest.raises(ValueError, match="merge counter"):
+        parse_profile(current.replace("pending_segments=4", ""))
+    for invalid in ("", "failed_merges=-1"):
+        with pytest.raises(ValueError, match="merge counter"):
+            parse_profile(trace.replace("failed_merges=0", invalid))
+    with pytest.raises(ValueError, match="merge counter"):
+        parse_profile(trace.replace("runUntilIdle ns=4", "activate_image ns=4"))
+
+
+def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
+    tmp_path, monkeypatch
+):
+    import hashlib
+    import json
+    import subprocess
+    from embedded_archive_restore import compare
+
+    baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
+    baseline.write_bytes(b"old")
+    candidate.write_bytes(b"new")
+    for name in ("backup.afe", "fixture.json", "archive-key.json", "restore-key.json"):
+        (tmp_path / name).write_text("test")
+
+    order = []
+    observed = []
+    pins = []
+    emit_mode = False
+
+    def run(command, *, env, **kwargs):
+        diagnostics = profile()
+        if emit_mode:
+            mode = env["ANTFLY_LITE_RESTORE_LOW_MEMORY"]
+            observed.append(mode)
+            diagnostics = diagnostics.replace(
+                "open_generation ", f"open_generation low_memory={mode} "
+            )
+        pins.append(
+            command[command.index("--source-sha256") + 1]
+            if "--source-sha256" in command
+            else None
+        )
+        order.append(env["ANTFLY_LIBRARY"])
+        assert env["ANTFLY_LITE_RESTORE_PROFILE"] == "1"
+        if len(order) > 4:
+            (tmp_path / "backup.afe").write_bytes(b"changed")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            json.dumps(
+                dict.fromkeys(
+                    (
+                        "restore_seconds",
+                        "restore_cpu_seconds",
+                        "restore_user_seconds",
+                        "restore_system_seconds",
+                        "restore_minor_faults",
+                        "restore_major_faults",
+                        "peak_through_import_bytes",
+                        "peak_through_verification_bytes",
+                        "peak_rss_bytes",
+                        "archive_restore_bytes_per_second",
+                        "restored_file_bytes",
+                    ),
+                    len(order),
+                )
+                | {"verified_source_sha256": pins[-1]}
+            ),
+            diagnostics,
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="same library"):
+        compare(tmp_path, baseline, candidate, 1, low_memory_candidate=True)
+    with pytest.raises(ValueError, match="mode missing"):
+        compare(tmp_path, baseline, baseline, 1, low_memory_candidate=True)
+    order.clear()
+    emit_mode = True
+    compare(tmp_path, baseline, baseline, 2, low_memory_candidate=True)
+    assert observed == ["0", "1", "1", "0"]
+
+    trusted = hashlib.sha256(b"test").hexdigest()
+    order.clear()
+    pins.clear()
+    observed.clear()
+    with pytest.raises(ValueError, match="trusted archive digest"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            low_memory_candidate=True,
+            source_sha256="0" * 64,
+        )
+    with pytest.raises(ValueError, match="both imports pinned"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            pinned_candidate=True,
+            source_sha256=trusted,
+        )
+    assert not order
+    result = compare(
+        tmp_path,
+        baseline,
+        baseline,
+        2,
+        low_memory_candidate=True,
+        source_sha256=trusted,
+    )
+    assert observed == ["0", "1", "1", "0"]
+    assert result["trusted_source_sha256"] == trusted
+    assert pins == [trusted] * 4
+    emit_mode = False
+    order.clear()
+    with pytest.raises(ValueError, match="distinct"):
+        compare(tmp_path, baseline, baseline, 1)
+    with pytest.raises(ValueError, match="same library path"):
+        compare(tmp_path, baseline, candidate, 1, same_build_control=True)
+    with pytest.raises(ValueError, match="identical allocator"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            same_build_control=True,
+            low_memory_candidate=True,
+        )
+    with pytest.raises(ValueError, match="same library"):
+        compare(tmp_path, baseline, candidate, 1, pinned_candidate=True)
+    with pytest.raises(ValueError, match="identical allocator"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            pinned_candidate=True,
+            low_memory_candidate=True,
+        )
+    pins.clear()
+    pinned = compare(tmp_path, baseline, baseline, 2, pinned_candidate=True)
+    assert pinned["comparison"] == "source_pin"
+    assert pins == [None, pinned["archive_sha256"], pinned["archive_sha256"], None]
+    order.clear()
+    control = compare(tmp_path, baseline, baseline, 2, same_build_control=True)
+    assert control["comparison"] == "control"
+    assert order == [str(baseline.resolve())] * 4
+    order.clear()
+    result = compare(tmp_path, baseline, candidate, 2)
+    assert result["comparison"] == "build"
+    assert order == [
+        str(p.resolve()) for p in (baseline, candidate, candidate, baseline)
+    ]
+    assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
+    for metrics in result["median"].values():
+        assert metrics["restore_minor_faults"] == 2.5
+        assert metrics["restore_major_faults"] == 2.5
+        assert metrics["stage_primary_ns"] == 1
+        assert metrics["populate_generation_ns"] == 8
+        assert metrics["activate_image_ns"] == 3 + 6
+        assert metrics["activation_new_peak_bytes"] == 0
+        assert metrics["activation_rss_change_bytes"] == 0
+        assert metrics["drain_ns"] == 4 + 7
+        assert metrics["dense_rebuild_ns"] == metrics["sparse_rebuild_ns"] == 0
+        assert metrics["peak_through_primary_bytes"] == 9
+        assert metrics["staged_primary_file_bytes"] == 4096
+    assert result["run_order"] == ["baseline", "candidate", "candidate", "baseline"]
+    order.clear()
+    reverse = compare(tmp_path, baseline, candidate, 2, candidate_first=True)
+    assert reverse["run_order"] == ["candidate", "baseline", "baseline", "candidate"]
+    assert order == [
+        str(p.resolve()) for p in (candidate, baseline, baseline, candidate)
+    ]
+    assert reverse["trials"]["candidate"][0]["peak_rss_bytes"] == 1
+    assert reverse["trials"]["candidate"][1]["peak_rss_bytes"] == 4
+    with pytest.raises(ValueError, match="fixture changed"):
+        compare(tmp_path, baseline, candidate, 1)
+
+
+@pytest.mark.parametrize(
+    "size,indexed,count",
+    [
+        (2048, True, 64),
+        (2048, False, 32),
+        (1 << 20, True, 2),
+        (1 << 20, False, 2),
+        (8 << 20, True, 1),
+    ],
+)
+def test_seed_batches_bound_encoded_payload(size, indexed, count):
+    from embedded_archive_restore import seed_table
+
+    batches = []
+
+    class Table:
+        def batch_json(self, body):
+            batches.append(list(body["inserts"]))
+
+    entries = [(str(i), {}) for i in range(count + 1)]
+    seed_table(Table(), entries, size, indexed=indexed)
+    assert batches == [[str(i) for i in range(count)], [str(count)]]
+
+
+def test_distinct_searches_replay_without_materializing_all_probes():
+    from itertools import islice
+    from lite_backup_encryption import SearchProbes
+
+    probes = SearchProbes(100000, 90000)
+    assert len(set(probes)) == len(probes) == 90000
+    assert all(0 <= i < 100000 for i in probes)
+    assert all(a == b for a, b in zip(probes, probes, strict=True))
+    huge = SearchProbes(10**10, 10**10)
+    assert len(set(islice(huge, 512))) == 512
+    with pytest.raises(ValueError):
+        SearchProbes(4, 5)
+
+
+@pytest.mark.parametrize("mode", ["restore", "profile", "compare"])
+def test_cli_peak_limit_gates_each_candidate_and_preserves_json(
+    mode, monkeypatch, capsys
+):
+    import sys
+    import json
+    import embedded_archive_restore as bench
+
+    def run(*args):
+        row = {
+            "peak_through_import_bytes": 8,
+            "peak_rss_bytes": 10,
+            "peak_through_verification_bytes": 30,
+            "integrity_verified": True,
+        }
+        if mode != "compare":
+            return row
+        return {
+            "trials": {
+                "baseline": [{"peak_rss_bytes": 100}],
+                "candidate": [
+                    {
+                        "peak_through_import_bytes": 6,
+                        "peak_rss_bytes": 8,
+                        "peak_through_verification_bytes": 15,
+                        "integrity_verified": True,
+                    },
+                    row,
+                    {
+                        "peak_through_import_bytes": 6,
+                        "peak_rss_bytes": 8,
+                        "peak_through_verification_bytes": 14,
+                        "integrity_verified": True,
+                    },
+                ],
+            }
+        }
+
+    argv = ["bench", "restore", "fixture"]
+    if mode == "compare":
+        argv = [
+            "bench",
+            "compare",
+            "fixture",
+            "--baseline",
+            "old",
+            "--candidate",
+            "new",
+        ]
+        monkeypatch.setattr(bench, "compare", run)
+    elif mode == "profile":
+        argv.append("--profile")
+        monkeypatch.setattr(bench, "profiled_restore", run)
+    else:
+        monkeypatch.setattr(bench, "restore", run)
+    monkeypatch.setattr(sys, "argv", argv + ["--max-peak-rss-bytes", "10"])
+    bench.main()
+    assert json.loads(capsys.readouterr().out)["memory_check"]["passed"] is True
+    sys.argv[-1] = "9"
+    with pytest.raises(SystemExit, match="exceeded"):
+        bench.main()
+    assert json.loads(capsys.readouterr().out)["memory_check"] == {
+        "limit_bytes": 9,
+        "max_peak_rss_bytes": 10,
+        "passed": False,
+    }
+    sys.argv[-1] = "10"
+    sys.argv.extend(["--max-verification-rss-bytes", "29"])
+    with pytest.raises(SystemExit, match="verification exceeded"):
+        bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["memory_check"]["passed"]
+    assert report["verification_memory_check"] == {
+        "limit_bytes": 29,
+        "max_peak_rss_bytes": 30,
+        "passed": False,
+    }
+    sys.argv[-1] = "30"
+    bench.main()
+    assert json.loads(capsys.readouterr().out)["verification_memory_check"]["passed"]
+    sys.argv[-1] = "0"
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+    del sys.argv[-2:]
+    sys.argv[-1] = "0"
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "peak,verified", [(10, False), (10, 1), (9, True), (None, True), (True, True)]
+)
+def test_verification_limit_requires_integrity_and_cumulative_peak(peak, verified):
+    from embedded_archive_restore import emit_report
+
+    trial = {
+        "peak_through_import_bytes": 8,
+        "peak_rss_bytes": 10,
+        "peak_through_verification_bytes": peak,
+        "integrity_verified": verified,
+    }
+    with pytest.raises(ValueError, match="verification"):
+        emit_report(trial, None, verification_limit=20)
+
+
+@pytest.mark.parametrize("peak", [0, None, False, "1024"])
+def test_missing_measurement_never_passes_limit(peak):
+    from embedded_archive_restore import emit_report
+
+    with pytest.raises(ValueError, match="RSS measurement"):
+        emit_report({"peak_rss_bytes": peak}, 1024)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_completed_restore_with_worker_error_is_not_qualified(capsys, paired):
+    import json
+    from embedded_archive_restore import emit_report, native_errors
+
+    log = profile() + "\nerror: text merge worker failed: OutcomeUnknown\n"
+    failures = native_errors(log)
+    assert failures == [{"after_phase": "publish_generation", "outcome_unknown": True}]
+    assert not native_errors("warning: recoverable worker retry")
+    trial = {"native_errors": failures, "peak_rss_bytes": 10}
+    report = (
+        {"trials": {"candidate": [trial], "baseline": [{"native_errors": []}]}}
+        if paired
+        else trial
+    )
+    with pytest.raises(SystemExit, match="native errors"):
+        emit_report(report, 20, paired=paired)
+    assert json.loads(capsys.readouterr().out)["memory_check"]["passed"]
+
+
+def test_merge_failure_rejects_trial_even_if_retry_succeeded(capsys):
+    import json
+    from embedded_archive_restore import emit_report
+
+    row = {
+        "peak_rss_bytes": 10,
+        "restore_phases": [{"failed_merges": 1}, {"failed_merges": 0}],
+    }
+    with pytest.raises(SystemExit, match="failed text merges"):
+        emit_report(row, 10)
+    assert json.loads(capsys.readouterr().out)["memory_check"]["passed"] is True
+
+
+def test_dense_document_field_uses_same_probes_as_external_vectors():
+    from embedded_archive_restore import indexed_rows, vector_indexes, vector_request
+
+    assert not vector_indexes(16, primary_dense=True)["profiles"][1]["external"]
+    for key, row in indexed_rows(4, 1024, 16, primary_dense=True):
+        for name, vector in (
+            ("profiles", row["embedding"]),
+            ("terms", row["_embeddings"]["terms"]),
+        ):
+            assert vector_request(name, 16)(int(key))["embeddings"][name] == vector
+        assert "profiles" not in row["_embeddings"]
+
+
+@pytest.mark.parametrize("direct_dense", [False, True])
+def test_primary_sparse_fixture_preserves_probe_identity(direct_dense):
+    from embedded_archive_restore import indexed_rows, vector_indexes, vector_request
+
+    options = dict(primary_dense=direct_dense, primary_sparse=True)
+    assert vector_indexes(16, **options)["terms"][1] == {
+        "field": "sparse_embedding",
+        "external": False,
+    }
+    for key, row in indexed_rows(9, 32, 16, **options):
+        assert (
+            row["sparse_embedding"]
+            == vector_request("terms", 16)(int(key))["embeddings"]["terms"]
+        )
+        if direct_dense:
+            assert "_embeddings" not in row
+        else:
+            assert set(row["_embeddings"]) == {"profiles"}
+
+
+def test_vector_restore_probes_match_the_seed_and_do_not_change_source_fields():
+    from embedded_archive_restore import indexed_rows, vector_request
+    from lite_backup_encryption import measure_search_pass
+
+    docs = dict(indexed_rows(5, 32, 128))
+    plain = dict(indexed_rows(5, 32))
+    for key, doc in docs.items():
+        assert {k: v for k, v in doc.items() if k != "_embeddings"} == plain[key]
+
+    class Table:
+        def search(self, request):
+            (name,) = request["indexes"]
+            vector = request["embeddings"][name]
+            ids = [k for k, doc in docs.items() if doc["_embeddings"][name] == vector]
+            assert request["limit"] == 1
+            return {"responses": [{"hits": {"hits": [{"_id": k} for k in ids]}}]}
+
+    for name in ("profiles", "terms"):
+        _, report = measure_search_pass(Table(), range(5), vector_request(name, 128))
+        assert report["latency_samples"] == 5
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"doc_count": 3},
+        {"repair_degraded": True},
+        {"load_error": "failed"},
+        {"kind": "full_text"},
+        {"index_repair_id": 42},
+        {"name": "terms"},
+    ],
+)
+def test_vector_restore_rejects_incomplete_catalogs(change):
+    from embedded_archive_restore import verify_vectors
+
+    class Table:
+        def status(self):
+            return {
+                "stats": {
+                    "indexes": [
+                        {
+                            "name": "profiles",
+                            "kind": "dense_vector",
+                            "doc_count": 4,
+                            "repair_degraded": False,
+                            **change,
+                        },
+                        {
+                            "name": "terms",
+                            "kind": "sparse_vector",
+                            "doc_count": 4,
+                            "repair_degraded": False,
+                        },
+                    ]
+                }
+            }
+
+    with pytest.raises(ValueError, match="incomplete profiles"):
+        verify_vectors(Table(), 4, 128)
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_profile_timeout_cleans_only_automatic_destination(
+    tmp_path, monkeypatch, retain
+):
+    from pathlib import Path
+    import subprocess
+    import embedded_archive_restore as bench
+
+    def stall(command, *, timeout, **kwargs):
+        assert timeout == 7
+        target = Path(command[command.index("--destination-dir") + 1])
+        target.mkdir()
+        (target / "partial").write_bytes(b"partial")
+        raise subprocess.TimeoutExpired(command, timeout, stderr=b"worker stalled")
+
+    monkeypatch.setattr(subprocess, "run", stall)
+    destination = tmp_path / "kept" if retain else None
+    with pytest.raises(TimeoutError, match="exceeded 7s"):
+        bench.profiled_restore(tmp_path, destination, timeout=7)
+    if retain:
+        assert (destination / "partial").read_bytes() == b"partial"
+    else:
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("failure", [False, True, "before", "during"])
+def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
+    tmp_path, monkeypatch, failure
+):
+    import json
+    import subprocess
+    from pathlib import Path
+    import embedded_archive_restore as bench
+
+    key = tmp_path / "recovery.json"
+    calls = []
+
+    def worker(command, *, env, timeout, **kwargs):
+        assert timeout == 9
+        assert env["ANTFLY_LIBRARY"] == "test-library"
+        calls.append(command[2])
+        if command[2] == "restore":
+            target = Path(command[command.index("--destination-dir") + 1])
+            target.mkdir()
+            (target / "target.aflite").write_bytes(b"encrypted")
+            (target / "sidecar").touch()
+            database = target / "target.aflite"
+            generation = bench.file_generation(database.stat())
+            if failure == "before":
+                database.rename(target / "old")
+                database.write_bytes(b"encrypted")
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                json.dumps(dict(peak_rss_bytes=12, restored_generation=generation)),
+                profile(),
+            )
+        copy = Path(command[3])
+        assert list(copy.parent.iterdir()) == [copy]
+        assert copy.read_bytes() == b"encrypted"
+        assert command[-2:] == ["--file-keyring", str(key)]
+        assert "backup.afe" not in str(command)
+        if failure == "during":
+            copy.rename(copy.parent / "old")
+            copy.write_bytes(b"encrypted")
+            return subprocess.CompletedProcess(command, 0, "{}", "")
+        return subprocess.CompletedProcess(
+            command, int(failure), json.dumps({"peak_rss_bytes": 21}), ""
+        )
+
+    monkeypatch.setattr(subprocess, "run", worker)
+
+    def run():
+        return bench.profiled_restore(
+            tmp_path,
+            file_keyring=key,
+            library="test-library",
+            timeout=9,
+            cold_reopen=True,
+        )
+
+    if isinstance(failure, str):
+        with pytest.raises(ValueError, match=f"database changed {failure} cold reopen"):
+            run()
+    elif failure:
+        with pytest.raises(subprocess.CalledProcessError):
+            run()
+    else:
+        result = run()
+        assert result["peak_rss_bytes"] == 12
+        assert result["cold_reopen"]["peak_rss_bytes"] == 21
+    assert calls == (["restore"] if failure == "before" else ["restore", "reopen"])
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("paired", [True, False])
+def test_cold_reader_limit_checks_every_candidate_separately(paired, capsys):
+    import json
+
+    from embedded_archive_restore import emit_report
+
+    row = {
+        "peak_rss_bytes": 5,
+        "cold_reopen": {
+            "peak_rss_bytes": 17,
+            "peak_through_verification_bytes": 4,
+            "integrity_verified": True,
+        },
+    }
+    report = row
+    if paired:
+        small = {
+            "peak_rss_bytes": 3,
+            "cold_reopen": {
+                "peak_rss_bytes": 4,
+                "peak_through_verification_bytes": 4,
+                "integrity_verified": True,
+            },
+        }
+        report = {
+            "trials": {
+                "baseline": [{"cold_reopen": {"peak_rss_bytes": 999}}],
+                "candidate": [small, row, small],
+            }
+        }
+    emit_report(report, None, paired=paired, cold_limit=17)
+    assert json.loads(capsys.readouterr().out)["cold_reopen_memory_check"]["passed"]
+    with pytest.raises(SystemExit, match="reader exceeded"):
+        emit_report(report, 5, paired=paired, cold_limit=16)
+    result = json.loads(capsys.readouterr().out)
+    assert result["memory_check"]["passed"]
+    assert result["cold_reopen_memory_check"] == {
+        "passed": False,
+        "limit_bytes": 16,
+        "max_peak_rss_bytes": 17,
+    }
+    del row["cold_reopen"]
+    with pytest.raises(ValueError, match="RSS measurement"):
+        emit_report(report, 5, paired=paired, cold_limit=17)
+
+
+@pytest.mark.parametrize(
+    "extra", [[], ["--cold-reopen", "--max-cold-reopen-rss-bytes", "0"]]
+)
+def test_cold_limit_requires_positive_budget_and_reader(monkeypatch, extra):
+    import embedded_archive_restore as bench
+
+    monkeypatch.setattr(
+        bench.sys,
+        "argv",
+        [
+            "bench",
+            "restore",
+            "fixture",
+            "--profile",
+            "--max-cold-reopen-rss-bytes",
+            "9",
+            *extra,
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+
+
+def test_profile_keeps_manager_reservations_separate_from_rss():
+    from embedded_archive_restore import RESERVATIONS
+
+    counters = " ".join(f"{key}=5 {key}_peak=10" for key in RESERVATIONS)
+    sample = profile().replace(
+        "phase=activate_image", f"phase=activate_image {counters}"
+    )
+    phases = parse_profile(sample)
+    assert "reservations" not in phases[1]
+    assert phases[3]["peak_rss_bytes"] == 9
+    assert phases[3]["reservations"]["dense_apply_working_set"] == {
+        "used_bytes": 5,
+        "peak_bytes": 10,
+    }
+    for broken in (
+        "",
+        "dense_apply_working_set_peak=4",
+        "dense_apply_working_set_peak=-1",
+    ):
+        with pytest.raises(ValueError, match="reservation counter"):
+            parse_profile(sample.replace("dense_apply_working_set_peak=10", broken))
+
+
+@pytest.mark.parametrize(
+    "phase,mode", [("open_generation", "2"), ("stage_primary", "1")]
+)
+def test_invalid_allocator_sample(phase, mode):
+    with pytest.raises(ValueError, match="allocator mode"):
+        parse_profile(
+            profile().replace(f"phase={phase} ", f"phase={phase} low_memory={mode} ")
+        )
+
+
+def test_restore_counts_page_faults_and_cpu_through_close_only(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import embedded_archive_restore as bench
+
+    (tmp_path / "fixture.json").write_text("{}")
+    (tmp_path / "backup.afe").write_bytes(b"fixture")
+    usage = SimpleNamespace(ru_utime=100, ru_stime=200, ru_minflt=300, ru_majflt=400)
+
+    class Database:
+        def __enter__(self):
+            usage.ru_minflt += 10
+            return self
+
+        def import_encrypted_file(self, *args, **kwargs):
+            usage.ru_utime += 2
+            usage.ru_minflt += 50
+
+        def __exit__(self, *args):
+            usage.ru_stime += 1
+            usage.ru_majflt += 3
+
+    def create(path, **kwargs):
+        path.touch()
+        return Database()
+
+    def verify(*args):
+        usage.ru_minflt += 1000
+        usage.ru_majflt += 1000
+        return {}
+
+    monkeypatch.setitem(sys.modules, "antfly_embedded", SimpleNamespace(create=create))
+    monkeypatch.setattr(bench, "verify_restored", verify)
+    monkeypatch.setattr(bench, "peak_rss_bytes", lambda: 1)
+    monkeypatch.setattr(
+        bench.resource, "getrusage", lambda who: SimpleNamespace(**vars(usage))
+    )
+    result = bench.restore(tmp_path)
+    assert result["restore_user_seconds"] == 2
+    assert result["restore_system_seconds"] == 1
+    assert result["restore_minor_faults"] == 60
+    assert result["restore_major_faults"] == 3
+
+
+def test_term_only_projection_requires_exact_index_config():
+    from embedded_archive_restore import DEFAULT_TEXT_INDEX, verify_term_projection
+
+    index = {
+        "name": DEFAULT_TEXT_INDEX,
+        "kind": "full_text",
+        "config_json": '{"field":"term"}',
+    }
+
+    class Table:
+        def list_indexes(self):
+            return indexes
+
+    indexes = [index]
+    verify_term_projection(Table())
+    for indexes in (
+        [],
+        [index, index],
+        [{**index, "config_json": "{}"}],
+        [{**index, "config_json": '{"fields":["term"]}'}],
+        [{**index, "kind": "sparse_vector"}],
+    ):
+        with pytest.raises(ValueError, match="term-only"):
+            verify_term_projection(Table())
+
+
+@pytest.mark.parametrize("options", [[], ["--without-text", "--index-searches", "1"]])
+def test_term_only_requires_text_searches(monkeypatch, tmp_path, options):
+    import sys
+    import embedded_archive_restore as bench
+
+    root = tmp_path / "fixture"
+    monkeypatch.setattr(
+        sys, "argv", ["bench", "prepare", str(root), "--term-only", *options]
+    )
+    with pytest.raises(SystemExit, match="2"):
+        bench.main()
+    assert not root.exists()
+
+
+def test_merge_budget_requires_comparable_work_and_checks_each_candidate(capsys):
+    from embedded_archive_restore import emit_report
+
+    def row(peak, **changes):
+        event = dict(
+            phase="runUntilIdle",
+            pending_segments=0,
+            failed_merges=0,
+            completed_merges=1,
+            merge_input_bytes=200,
+            merge_output_bytes=180,
+            merge_peak_task_alloc_bytes=peak,
+        )
+        event.update(changes)
+        return {"restore_phases": [event]}
+
+    trials = {"baseline": [row(400), row(410)], "candidate": [row(140), row(150)]}
+    report = {"trials": trials}
+    emit_report(report, None, paired=True, merge_limit=150)
+    assert report["merge_memory_check"]["max_peak_task_alloc_bytes"] == 150
+    with pytest.raises(SystemExit, match="max-merge-task"):
+        emit_report(report, None, paired=True, merge_limit=149)
+    assert '"passed": false' in capsys.readouterr().out
+    trials["baseline"][1] = row(410, merge_output_bytes=160)
+    with pytest.raises(ValueError, match="differs"):
+        emit_report(report, None, paired=True, merge_limit=150)
+    for invalid in (
+        row(10, pending_segments=1),
+        row(10, completed_merges=0),
+        row(0),
+        {"restore_phases": []},
+        {"restore_phases": [{"phase": "runUntilIdle"}]},
+    ):
+        with pytest.raises(ValueError, match="merge"):
+            emit_report(invalid, None, merge_limit=150)
+
+
+@pytest.mark.parametrize("primary_dense", [False, True])
+@pytest.mark.parametrize(
+    "name,change",
+    [
+        ("profiles", {"dims": 256}),
+        ("profiles", {"metric": "cosine"}),
+        ("profiles", {"field": "other"}),
+        ("profiles", {"external": None}),
+        ("terms", {"field": "other"}),
+        ("terms", {"external": False}),
+    ],
+)
+def test_vector_restore_rejects_changed_projection_with_valid_counts(
+    primary_dense, name, change
+):
+    import json
+    from embedded_archive_restore import vector_indexes, verify_vectors
+
+    definitions = vector_indexes(128, primary_dense=primary_dense)
+
+    class Table:
+        def status(self):
+            return {
+                "stats": {
+                    "indexes": [
+                        dict(name=key, kind=kind, doc_count=4, repair_degraded=False)
+                        for key, (kind, _) in definitions.items()
+                    ]
+                }
+            }
+
+        def list_indexes(self):
+            return [
+                dict(name=key, kind=kind, config_json=json.dumps(config))
+                for key, (kind, config) in definitions.items()
+            ]
+
+    verify_vectors(Table(), 4, 128, primary_dense=primary_dense)
+    definitions[name][1].update(change)
+    with pytest.raises(ValueError, match=f"changed {name} projection"):
+        verify_vectors(Table(), 4, 128, primary_dense=primary_dense)
+
+
+@pytest.mark.parametrize(
+    ("requested", "reported"),
+    [("a" * 64, None), ("a" * 64, "b" * 64), (None, "a" * 64)],
+)
+def test_restore_rejects_inconsistent_pin_evidence(
+    tmp_path, monkeypatch, requested, reported
+):
+    import json
+    import subprocess
+    import embedded_archive_restore as bench
+
+    def worker(command, **kwargs):
+        if requested is None:
+            assert "--source-sha256" not in command
+        else:
+            assert command[command.index("--source-sha256") + 1] == requested
+        evidence = {} if reported is None else {"verified_source_sha256": reported}
+        return subprocess.CompletedProcess(command, 0, json.dumps(evidence), "")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    with pytest.raises(ValueError, match="restore source digest missing or unexpected"):
+        bench.profiled_restore(tmp_path, source_sha256=requested)
+
+
+def test_graph_restore_checks_each_cross_batch_and_wraparound_edge(monkeypatch):
+    import base64
+    import sys
+    from types import SimpleNamespace
+    from embedded_archive_restore import indexed_rows, verify_graph
+
+    directions = SimpleNamespace(OUT="out", IN="in")
+    monkeypatch.setitem(
+        sys.modules, "antfly_embedded", SimpleNamespace(GraphDirection=directions)
+    )
+    rows = 513
+    docs = dict(indexed_rows(rows, 32, 8, graph=True))
+    index = dict(
+        name="links",
+        kind="graph",
+        doc_count=rows,
+        edge_count=rows,
+        replay_applied_sequence=4,
+        replay_target_sequence=4,
+        replay_catch_up_required=False,
+        catch_up_active=False,
+        repair_degraded=False,
+    )
+    seen = []
+
+    def edges(name, key, kind, direction):
+        assert (name, kind) == ("links", "next")
+        seen.append((key, direction))
+        source = key if direction == "out" else str((int(key) - 1) % rows)
+        edge = docs[source]["_edges"][name][kind][0]
+        return [
+            dict(
+                source_b64=base64.b64encode(source.encode()),
+                target_b64=base64.b64encode(edge["target"].encode()),
+                edge_type=edge.get("kind", kind),
+            )
+        ]
+
+    table = SimpleNamespace(status=lambda: {"stats": {"indexes": [index]}}, edges=edges)
+    assert verify_graph(table, rows) == {"outgoing": rows, "incoming": rows}
+    assert seen == [(str(i), d) for d in ("out", "in") for i in range(rows)]
+    index["edge_count"] -= 1
+    with pytest.raises(ValueError, match="incomplete"):
+        verify_graph(table, rows)
+    index["edge_count"] += 1
+    docs["512"]["_edges"]["links"]["next"][0]["target"] = "1"
+    with pytest.raises(ValueError, match="outgoing edge failed for 512"):
+        verify_graph(table, rows)
+    docs["512"]["_edges"]["links"]["next"][0]["target"] = "0"
+    docs["63"]["_edges"]["links"]["next"][0]["kind"] = "unrelated"
+    with pytest.raises(ValueError, match="outgoing edge failed for 63"):
+        verify_graph(table, rows)
+
+
+def test_mixed_dense_self_hits_distinguish_default_recall_from_exact_recovery():
+    from embedded_archive_restore import dense_recall, vector_request
+    from lite_backup_encryption import measure_search_pass
+
+    request = vector_request("profiles", 8, exact=True)
+    assert request(0)["search_effort"] == 1.0
+    assert "search_effort" not in vector_request("terms", 8, exact=True)(0)
+
+    class Table:
+        def search(self, query):
+            assert "search_effort" not in query
+            return {"responses": [{"hits": {"hits": [{"_id": "0"}]}}]}
+
+    info = dict(rows=13, index_searches=13, vector_dimensions=8)
+    recall = dense_recall(Table(), info)
+    assert recall["self_hits"] == 1
+    assert recall["probes"] == 13
+    assert len(recall["miss_examples"]) == 8
+    assert all(i > 0 and j == 0 for i, j in recall["miss_examples"])
+
+    class Stale:
+        def search(self, query):
+            assert query["search_effort"] == 1.0
+            return {"responses": [{"hits": {"hits": [{"_id": "0"}]}}]}
+
+    with pytest.raises(ValueError, match="document 1"):
+        measure_search_pass(Stale(), [1], request)
+
+
+def mixed_reader():
+    result = {
+        "graph_verified": {"incoming": 33, "outgoing": 33},
+        "dense_search_effort": 1.0,
+        "default_dense_recall": {
+            "probes": 8,
+            "self_hits": 7,
+            "miss_examples": [[2, 3]],
+        },
+        "integrity_verified": True,
+        "segments": [2],
+        "graph_verify_seconds": 0.2,
+        "peak_rss_bytes": 20,
+    }
+    for name in ("search", "profiles_search", "terms_search"):
+        result[name] = {
+            "queries_per_batch": 8,
+            "first_pass": {"latency_samples": 8, "p95_ms": 1.3},
+            "repeat_pass": {"latency_samples": 8, "p95_ms": 1.2},
+            "first_batch_seconds": 0.009,
+            "repeat_batch_seconds": 0.008,
+        }
+    return result
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("integrity_verified", False),
+        ("dense_search_effort", 0.5),
+        ("default_dense_recall.probes", 7),
+        ("default_dense_recall.self_hits", 9),
+        ("graph_verified.incoming", 32),
+        ("graph_verified.outgoing", 34),
+        ("segments", [0]),
+        ("graph_verify_seconds", float("inf")),
+        ("search.queries_per_batch", 7),
+        ("profiles_search.first_pass.latency_samples", 7),
+        ("terms_search.repeat_pass.p95_ms", float("nan")),
+        ("terms_search.repeat_batch_seconds", None),
+    ],
+)
+def test_mixed_measurement_requires_complete_independent_readers(cold, path, value):
+    from embedded_archive_restore import mixed_index_metrics
+
+    info = dict(
+        rows=33,
+        graph=True,
+        index_searches=8,
+        vector_dimensions=128,
+        source_dense_recall={"probes": 8, "self_hits": 8, "miss_examples": []},
+    )
+    report = {**info, **mixed_reader(), "cold_reopen": mixed_reader()}
+    reader = report["cold_reopen"] if cold else report
+    *parts, field = path.split(".")
+    for part in parts:
+        reader = reader[part]
+    reader[field] = value
+    with pytest.raises(ValueError):
+        mixed_index_metrics(info, report)
+
+
+def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
+    import json
+    import embedded_archive_restore as bench
+
+    info = dict(
+        rows=33,
+        graph=True,
+        index_searches=8,
+        vector_dimensions=128,
+        source_dense_recall={"probes": 8, "self_hits": 8, "miss_examples": []},
+    )
+    for name in (
+        "backup.afe",
+        "archive-key.json",
+        "restore-key.json",
+        "baseline",
+        "candidate",
+    ):
+        (tmp_path / name).write_text(name)
+    fixture = tmp_path / "fixture.json"
+    args = (tmp_path, tmp_path / "baseline", tmp_path / "candidate", 2)
+    fixture.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="cold-reopen"):
+        bench.compare(*args, require_mixed_indexes=True)
+    options = dict(require_mixed_indexes=True, cold_reopen=True)
+    fixture.write_text(json.dumps(info | {"without_text": True}))
+    with pytest.raises(ValueError, match="fixture"):
+        bench.compare(*args, **options)
+    fixture.write_text(json.dumps(info))
+    calls = []
+
+    def run(root, *, library, cold_reopen, **kwargs):
+        assert cold_reopen and root == tmp_path
+        calls.append(library.name)
+        value = len(calls)
+        report = dict.fromkeys(
+            (
+                *bench.RESTORE_TIMINGS,
+                "restore_seconds",
+                "restore_cpu_seconds",
+                "restore_user_seconds",
+                "restore_system_seconds",
+                "restore_minor_faults",
+                "restore_major_faults",
+                "peak_through_import_bytes",
+                "stage_primary_ns",
+                "peak_through_primary_bytes",
+                "activation_new_peak_bytes",
+                "activation_rss_change_bytes",
+                "staged_primary_file_bytes",
+                "publication_ns",
+                "publication_rss_change_bytes",
+                "publication_new_peak_bytes",
+                "peak_through_verification_bytes",
+                "archive_restore_bytes_per_second",
+                "restored_file_bytes",
+            ),
+            1,
+        )
+        report.update(info, **mixed_reader(), cold_reopen=mixed_reader())
+        report["cold_reopen"]["graph_verify_seconds"] = value
+        if value == 8:
+            report["cold_reopen"]["segments"] = [3]
+        return report
+
+    monkeypatch.setattr(bench, "profiled_restore", run)
+    result = bench.compare(*args, **options)
+    assert calls == ["baseline", "candidate", "candidate", "baseline"]
+    for values in result["median"].values():
+        assert values["cold_graph_verify_seconds"] == 2.5
+        assert values["restore_default_dense_self_hits"] == 7
+        assert values["cold_default_dense_hit_delta"] == -1
+        assert values["restore_profiles_search_first_p95_ms"] == 1.3
+        assert values["cold_terms_search_repeat_p95_ms"] == 1.2
+        assert values["cold_peak_rss_bytes"] == 20
+    with pytest.raises(ValueError, match="cold text segments"):
+        bench.compare(*args, **options)
+
+
+@pytest.mark.parametrize("name", ["backup.afe", "restore-key.json", "candidate"])
+def test_comparison_rejects_identical_generation_replacement(
+    tmp_path, monkeypatch, name
+):
+    import embedded_archive_restore as bench
+
+    for filename in (
+        "baseline",
+        "candidate",
+        "backup.afe",
+        "fixture.json",
+        "archive-key.json",
+        "restore-key.json",
+    ):
+        (tmp_path / filename).write_text(filename)
+
+    def replace(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_text(name)
+        replacement.replace(tmp_path / name)
+        return {}
+
+    monkeypatch.setattr(bench, "profiled_restore", replace)
+    with pytest.raises(ValueError, match="changed during comparison"):
+        bench.compare(tmp_path, tmp_path / "baseline", tmp_path / "candidate", 1)

@@ -1773,7 +1773,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     row_filter_json: ?[]const u8,
     join: SupportedJoinRequest,
     foreign_sources: foreign_mod.PostgresSourceMap,
-) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled })![]u8 {
+) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled, Forbidden, CatalogGenerationChanged })![]u8 {
     // Retry only a rejected, unexecuted native admission. Each attempt
     // destroys its planning scope, routing lease and both sets of readers.
     // A nested request or a peer fence remains bound to its parent.
@@ -1801,7 +1801,7 @@ fn executeJoinedAttempt(
     row_filter_json: ?[]const u8,
     join: SupportedJoinRequest,
     foreign_sources: foreign_mod.PostgresSourceMap,
-) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled, JoinAdmissionDisplaced })![]u8 {
+) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled, Forbidden, CatalogGenerationChanged, JoinAdmissionDisplaced })![]u8 {
     var scope: JoinContext.PlanningScope = .{};
     defer scope.deinit();
     var binding = JoinReadBinding.init(unbound_ctx, backing, unbound_source) catch |err| {
@@ -1865,6 +1865,8 @@ fn executeJoinedAttempt(
         error.InvalidQueryRequest => return error.InvalidQueryRequest,
         error.TableNotFound => return error.NotFound,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+        error.Forbidden => return error.Forbidden,
+        error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
         error.Timeout => return error.Timeout,
         error.Cancelled => return error.Cancelled,
         else => {
@@ -1921,6 +1923,8 @@ fn executeJoinedAttempt(
     } else planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
         error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+        error.Forbidden => return error.Forbidden,
+        error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
         error.Timeout => return error.Timeout,
         error.Cancelled => return error.Cancelled,
         else => {
@@ -1934,6 +1938,8 @@ fn executeJoinedAttempt(
             error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
             error.TableNotFound => return error.NotFound,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+            error.Forbidden => return error.Forbidden,
+            error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
             error.Timeout => return error.Timeout,
             error.Cancelled => return error.Cancelled,
             else => {
@@ -1972,6 +1978,8 @@ fn executeJoinedAttempt(
             error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
             error.TableNotFound => return error.NotFound,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+            error.Forbidden => return error.Forbidden,
+            error.CatalogGenerationChanged => return error.CatalogGenerationChanged,
             error.Timeout => return error.Timeout,
             error.Cancelled => return error.Cancelled,
             else => {
@@ -3313,10 +3321,10 @@ const StatefulDistributedShuffleEngine = struct {
                 defer response.deinit(self.alloc);
                 try self.ctx.ensureExecutionDeadline();
                 var result = self.job_store.parseJoinPartitionResponse(self.alloc, response.json) catch |err| {
-                    std.log.err("distributed join finalizer response parse failed finalizer_group_id={d} err={} body={s}", .{
+                    std.log.err("distributed join finalizer response parse failed finalizer_group_id={d} err={} body_bytes={d}", .{
                         finalizer_group_id,
                         err,
-                        response.json,
+                        response.json.len,
                     });
                     return err;
                 };
@@ -3828,14 +3836,11 @@ pub fn executeJoinRowsLocalTyped(
 
     var query_value = try buildRightJoinPartitionRowsQueryValue(alloc, req.join);
     defer deinitJsonValue(alloc, &query_value);
-    const query_body_for_log = try stringifyJsonValueAlloc(alloc, query_value);
-    defer alloc.free(query_body_for_log);
     var owned_req = worker_ctx.buildOwnedSearchRequest(alloc, req.join.right_table, query_value) catch |err| {
-        std.log.err("join rows search request build failed group_id={d} table={s} err={} query={s}", .{
+        std.log.err("join rows search request build failed group_id={d} table={s} err={}", .{
             group_id,
             req.join.right_table,
             err,
-            query_body_for_log,
         });
         return err;
     };
@@ -3986,10 +3991,11 @@ pub fn executeJoinPartitionWorkerLocal(
     body: []const u8,
 ) !JoinPartitionExecutionResult {
     var req = parseJoinPartitionRequest(alloc, body) catch |err| {
-        std.log.err("join partition request parse failed worker_group_id={d} table={s} err={}", .{
+        std.log.err("join partition request parse failed worker_group_id={d} table={s} err={} body_bytes={d}", .{
             worker_group_id,
             table_name,
             err,
+            body.len,
         });
         return err;
     };
@@ -4212,9 +4218,10 @@ fn dispatchJoinPartitionBody(
         var response = response_value;
         defer response.deinit(alloc);
         return job_store.parseJoinPartitionResponse(alloc, response.json) catch |err| {
-            std.log.err("distributed join partition response parse failed worker_group_id={d} err={}", .{
+            std.log.err("distributed join partition response parse failed worker_group_id={d} err={} body_bytes={d}", .{
                 worker_group_id,
                 err,
+                response.json.len,
             });
             return err;
         };
@@ -5074,12 +5081,14 @@ fn executeRightJoinQueryParsedAlloc(
     const right_json = if (join.nested_join != null and !nested_foreign_leaf_join)
         ctx.executeQueryDispatch(alloc, source, join.right_table, query_body, null) catch |err| {
             try ctx.ensureExecutionDeadline();
+            if (err == error.Forbidden or err == error.CatalogGenerationChanged) return err;
             std.log.err("right join dispatch query failed table={s} err={}", .{ join.right_table, err });
             return err;
         }
     else blk: {
         const right_result = ctx.executePlainQuery(alloc, source, join.right_table, query_body, null) catch |err| {
             try ctx.ensureExecutionDeadline();
+            if (err == error.Forbidden or err == error.CatalogGenerationChanged) return err;
             std.log.err("right join plain query failed table={s} err={}", .{ join.right_table, err });
             return err;
         };

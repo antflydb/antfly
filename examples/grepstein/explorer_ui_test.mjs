@@ -221,6 +221,7 @@ test("review controls bind a decision to its source and never send a reviewer id
     if (url.includes("&pipeline=v3_preserved") && displaced) return reply({version:"fixture:1", row_version:"48", text:"New text", correction_displaced:true,
       comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
+      differences:{v2:{changes:[{location:"Table 1 row 2 column 3",before:"<script>",after:null}],truncated:true}},
       comparison:{v1:"Original text",v2:"Second reading"}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
@@ -243,6 +244,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Original text"));
   assert.ok(reviewButton("Second reading"));
+  assert.ok(descendants(f.viewer).some(el => el.textContent?.includes('Table 1 row 2 column 3   "<script>" → (absent)') && el.textContent.includes("Partial comparison")));
   const field = descendants(f.viewer).find(el => el.tagName === "textarea" && el.value === "Footer");
   const verify = reviewButton("I verified the entire transcript");
   const publish = reviewButton("Publish corrected transcript");
@@ -392,6 +394,21 @@ test("admin reports native readiness and confirms the actual job scope", async (
   find("Retry ").children[0].value="needs_review";
   await find("Create paused job").onclick();
   assert.equal(calls[0].selection,"incomplete");
+});
+
+test("admin explains preflight interruptions without a receipt", async () => {
+  const root = new Element();
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+    grepsteinExactKey: true, URLSearchParams, pageReview: () => {},
+    fetch: async () => reply({records:1,counts:{needs_review:1},items:[{
+      id:"doc:1",page:1,status:"needs_review",reasons:["footer_only"],recovery_interruption:"InferenceCapacityUnavailable"
+    }]})
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  await descendants(root).find(el => el.textContent==="Find flagged pages").onclick();
+  assert.match(text(root), /Recovery interrupted · InferenceCapacityUnavailable/);
+  assert.match(text(root), /footer_only/);
 });
 
 test("admin hides selective retry on older servers", () => {

@@ -450,6 +450,7 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
         .pre_vote = false,
     }, storage.storage());
     defer raft.deinit();
+    raft.batch_read_index_heartbeats = true;
 
     try raft.campaign();
     clearMessages(&raft);
@@ -483,23 +484,26 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     try std.testing.expectEqual(@as(usize, 1), raft.read_states.items.len);
     for (raft.read_states.items) |*read_state| read_state.deinit(std.testing.allocator);
     raft.read_states.clearRetainingCapacity();
+    clearMessages(&raft);
 
     // Queue an unrelated read, followed by a retry using the original caller context.
     try raft.readIndex("unrelated-context");
+    try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
+    const unrelated_heartbeat_ctx = try std.testing.allocator.dupe(u8, raft.messages.items[0].context);
+    defer std.testing.allocator.free(unrelated_heartbeat_ctx);
     clearMessages(&raft);
     try raft.readIndex("retry-context");
     try std.testing.expectEqual(@as(usize, 2), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 0), raft.messages.items.len);
+
+    // Periodic heartbeats send the newest outstanding token, batching requests
+    // that arrived while the first quorum round was in flight.
+    raft.tick();
     try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
     const retry_heartbeat_ctx = try std.testing.allocator.dupe(u8, raft.messages.items[0].context);
     defer std.testing.allocator.free(retry_heartbeat_ctx);
     try std.testing.expect(!std.mem.eql(u8, original_heartbeat_ctx, retry_heartbeat_ctx));
-    clearMessages(&raft);
-
-    // Periodic heartbeats retry the newest outstanding read token rather than
-    // dropping the context and leaving the read dependent on caller retries.
-    raft.tick();
-    try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
-    try std.testing.expectEqualSlices(u8, retry_heartbeat_ctx, raft.messages.items[0].context);
+    try std.testing.expect(!std.mem.eql(u8, unrelated_heartbeat_ctx, retry_heartbeat_ctx));
     try std.testing.expectEqualSlices(u8, retry_heartbeat_ctx, raft.messages.items[1].context);
     clearMessages(&raft);
 
@@ -514,8 +518,28 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     });
     try std.testing.expectEqual(@as(usize, 2), raft.pending_reads.items.len);
     try std.testing.expectEqual(@as(usize, 0), raft.read_states.items.len);
+    clearMessages(&raft);
 
-    // A response to the retry's own heartbeat safely confirms both queued reads.
+    // A response to the older outstanding probe releases only its own read.
+    // The next probe starts immediately with the newest outstanding token.
+    try raft.step(.{
+        .msg_type = .heartbeat_response,
+        .from = 2,
+        .to = 1,
+        .term = 12,
+        .context = unrelated_heartbeat_ctx,
+    });
+    try std.testing.expectEqual(@as(usize, 1), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 1), raft.read_states.items.len);
+    var probes: usize = 0;
+    for (raft.messages.items) |msg| {
+        if (msg.msg_type != .heartbeat) continue;
+        probes += 1;
+        try std.testing.expectEqualSlices(u8, retry_heartbeat_ctx, msg.context);
+    }
+    try std.testing.expectEqual(@as(usize, 2), probes);
+
+    // A response to the retry's own heartbeat safely confirms the remaining read.
     try raft.step(.{
         .msg_type = .heartbeat_response,
         .from = 2,
@@ -527,6 +551,29 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     try std.testing.expectEqual(@as(usize, 2), raft.read_states.items.len);
     try std.testing.expectEqualStrings("unrelated-context", raft.read_states.items[0].request_ctx);
     try std.testing.expectEqualStrings("retry-context", raft.read_states.items[1].request_ctx);
+
+    clearMessages(&raft);
+    const burst = [_][]const u8{ "first", "second", "third", "fourth", "fifth", "sixth" };
+    for (burst) |context| try raft.readIndex(context);
+    try std.testing.expectEqual(@as(usize, burst.len), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
+    clearMessages(&raft);
+    raft.tick();
+    const burst_heartbeat_ctx = try std.testing.allocator.dupe(u8, raft.messages.items[0].context);
+    defer std.testing.allocator.free(burst_heartbeat_ctx);
+    clearMessages(&raft);
+    try raft.step(.{
+        .msg_type = .heartbeat_response,
+        .from = 2,
+        .to = 1,
+        .term = 12,
+        .context = burst_heartbeat_ctx,
+    });
+    try std.testing.expectEqual(@as(usize, 0), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 2 + burst.len), raft.read_states.items.len);
+    for (burst, raft.read_states.items[2..]) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual.request_ctx);
+    }
 }
 
 test "raft applied restart index suppresses already-applied committed entries" {
@@ -703,6 +750,50 @@ test "raft restart restores peers added by committed configuration replay" {
     try std.testing.expectEqual(@as(usize, 1), raft.status().votes_unknown);
     try std.testing.expectEqual(@as(usize, 1), raft.messages.items.len);
     try std.testing.expectEqual(@as(types.NodeId, 2), raft.messages.items[0].to);
+}
+
+test "raft restart replays only the suffix after persisted membership" {
+    const alloc = std.testing.allocator;
+    var storage = storage_mod.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var voters = [_]types.NodeId{ 1, 2 };
+    try storage.seedConfState(.{ .voters = &voters });
+    var admit = [_]types.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 3 }};
+    var swap = [_]types.ConfChangeSingle{
+        .{ .change_type = .add_node, .node_id = 3 },
+        .{ .change_type = .add_learner_node, .node_id = 2 },
+    };
+    const first = try (types.ConfChangeV2{ .transition = .joint_implicit, .changes = &admit }).encode(alloc);
+    defer alloc.free(first);
+    const joint = try (types.ConfChangeV2{ .transition = .joint_explicit, .changes = &swap }).encode(alloc);
+    defer alloc.free(joint);
+    const leave = try (types.ConfChangeV2{}).encode(alloc);
+    defer alloc.free(leave);
+    try storage.append(&.{
+        .{ .term = 1, .index = 1, .entry_type = .conf_change_v2, .data = first },
+        .{ .term = 1, .index = 2, .entry_type = .conf_change_v2, .data = leave },
+        .{ .term = 1, .index = 3, .entry_type = .conf_change_v2, .data = joint },
+        .{ .term = 1, .index = 4, .entry_type = .conf_change_v2, .data = leave },
+    });
+    storage.setHardState(.{ .current_term = 1, .commit_index = 4 });
+    for ([_]bool{ false, true }) |covered| {
+        // Snapshot-only storage replays all four entries. A persisted joint
+        // configuration needs only the committed but unapplied exit.
+        var incoming = [_]types.NodeId{ 1, 3 };
+        var pending = [_]types.NodeId{2};
+        if (covered) try storage.setConfState(.{ .voters = &incoming, .voters_outgoing = &voters, .learners_next = &pending });
+        var raft = try raft_mod.Raft.init(alloc, .{
+            .id = 1,
+            .group_id = 1,
+            .peers = &.{ 1, 2, 3 },
+            .applied = 3,
+            .conf_state_covers_applied = covered,
+        }, storage.storage());
+        defer raft.deinit();
+        const conf = raft.status().conf_state;
+        try std.testing.expectEqualSlices(u64, &incoming, conf.voters);
+        try std.testing.expectEqualSlices(u64, &pending, conf.learners);
+    }
 }
 
 test "raft rejects applied restart index past committed" {

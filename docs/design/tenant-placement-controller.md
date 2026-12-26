@@ -649,10 +649,16 @@ durable recorders to settle an outstanding last slot through QuePaxa.
 The replacement contributes no vote. A disagreement, missing payload,
 sealed configuration or unsupported epoch stops recovery.
 
-Only learned decisions enter the staged log. Import a length- and
-digest-checked application checkpoint, verify its applied cursor against
-the log, reopen the staged replica cold, apply the suffix and check the
-incarnation and final prefix. Publish the directory atomically and sync
+Only learned decisions enter the staged log. For a protected catalog,
+provide the original `ANTFLY_QUEPAXA_WAL_KEYRING` and
+`ANTFLY_QUEPAXA_METADATA_KEYRING` references to the offline command.
+The replacement enrolls its own WAL and projection under its own node ID.
+It copies the complete decision history and streams a pinned survivor
+projection into the replacement in bounded transactions. This preserves
+publication proofs without writing a plaintext checkpoint. The replacement
+verifies the copied cursor against the log, replays outstanding decisions
+and checks the incarnation and final prefix before publication.
+Publish the directory atomically and sync
 each generation marker. Restart a failed attempt with the identical plan,
 generation and claims while all listeners remain down. The new transport
 key is derived from the cluster key, incarnation and generation. Old
@@ -661,10 +667,24 @@ original disk fencing even after recovery. A party with the cluster key
 is trusted. This procedure needs exclusive access to both surviving
 disks and enough space for staging. It cannot recover loss of a majority.
 
+For protected catalogs, pass the approved `--voter-generation` to the
+[stopped catalog collector and rotation command](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-metadata-rotation).
+Keep the retired disk in the retained inventory. Rewrapping its keys
+does not enroll it into the new voter generation.
+
+Enroll the original data voters before taking one offline. Register and
+enroll the replacement under its new node and store IDs before requesting
+removal of the old voter. Reusing an API address does not transfer signing
+authority.
+
 Run `test_tenant_catalog_replacement` and `test_tenant_data_replacement`
 with the QuePaxa fixture enabled. The catalog case retries interrupted
 publication, rejects the retired root and commits a new table with one
-donor offline. The data case reuses the service address, changes the
+donor offline. The protected case also rotates the shared WAL key across
+catalog and data voters. It verifies a local read on each data voter
+after cold recovery and reconciles the retained catalog disk with the
+six live voters. See the [data rotation procedure](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-data-wal-and-apply-rotation).
+The data case reuses the service address, changes the
 physical owner and checks both grant decisions on the successor.
 
 ## Scope and validation

@@ -272,6 +272,40 @@ then verify page text and citations against the saved baseline.
 
 ### Frozen literal evidence during a PDF migration
 
+For frozen readings without authority to supply text, set
+`ocr.compare_with` to one through four distinct physical producer names
+on a pinned, content-aware grounded reader. For example, a candidate
+can compare its fresh page against both previous generations.
+
+```json
+{
+  "content_aware": true,
+  "prompt": "grounding",
+  "compare_with": ["document_units_v1", "document_units_v2"]
+}
+```
+
+This fragment supplements the pinned reader configuration. Comparison
+order never determines precedence. The collector binds each manifest for
+the current document, loads comparison pages one at a time, and records
+only the producer, generation, available unit fingerprint and outcome in
+`ocr_output_quality.literal_comparisons`. It does not import sibling text.
+A match requires the same words, case, signs and nonempty lines, allowing
+ordinary spacing in prose. Tables and structured text must match exactly.
+A difference or unavailable
+evidence keeps otherwise successful readings under review. Existing
+failures, recovery reasons and human decisions keep their own status.
+A match cannot establish correctness. Two readers can make the same mistake.
+
+Only use the separate `preserve_from` option if the named producer is
+authorized to supply fallback text to the candidate. When both options
+are set, the original model output is checked against the fallback and
+the selected text against the comparison producers. Repeating a name
+across roles is an error. Protocol 28 gates the comparison recipe. The
+operator must freeze all source and comparison producers across the
+migration and revalidate them at cutover. These checks do not create
+a corpus-wide snapshot.
+
 An isolated grounded producer can set `ocr.preserve_from` to the physical
 name of a frozen plain OCR producer. This is a migration input. Pin a
 reader, enable `content_aware` and request `grounding`. The name is part
@@ -290,9 +324,17 @@ its PDF filename matches the SHA-256 of the bytes just read. In this case
 check the manifest, parent, URL, producer and page count without consulting
 any prior page bodies. Qualification still compares the two transcripts.
 Incomplete-only backfills apply the same checks to newly generated pages.
-Already completed pages and digest repairs use their existing generation. This is a snapshot
-copy with no background dependency or automatic refresh on baseline changes.
-Use it for sealed migrations, not an open-ended ingest stream.
+A `needs_review` continuation reuses the saved primary and the same
+reference checks for completed crop attempts. Retain the older reading
+only if it covers every existing literal term. Otherwise keep the
+published reading and the alternate evidence for review. Count untouched
+pages in ordinal order without loading their reference bodies.
+An interrupted invocation or preflight leaves the primary available for
+another explicit pass. A warning with prior calls but no receipt cannot
+prove completion. Digest repairs never consult the reference.
+
+Use this snapshot for sealed migrations. Changes to the baseline do not
+trigger a background refresh.
 
 On evidence loss, only a completed plain OCR transcript with usable quality
 can be retained. Never combine table cells across readers. Generated figures,
@@ -311,8 +353,21 @@ native text or candidate markup. Decline retention if offsets would be
 invalid or any other image markup remains. A projected reading always
 requires review.
 
-If the prior text cannot account for the full new reading, mark the page
-partial with `literal_disagreement`. Retain outstanding detector omissions.
+During initial migration, if the selected prior text cannot account for
+the full new reading, mark the page partial with `literal_disagreement`.
+Retain outstanding detector omissions.
+
+Apply the same guard when a quality retry saves a private suggestion.
+The primary may contain only a matching footer. Before clearing review,
+bind the single whole-page suggestion to its render and reader receipt,
+then compare its entire literal reading with the retained text. Preserve
+line order, signs, repeated values and cell boundaries. Allow differences
+in ordinary spacing and a single isolated pair of opposing arrows between
+matching lines on an unstructured sign. A crop, ambiguous receipt, or
+changed reading keeps OCR partial and requires review. Keep the suggestion
+private and the retained text searchable. Retrying OCR cannot resolve
+that disagreement.
+
 The private reviewer can inspect the two readings against the source.
 A migration must still check all pages, including accepted ones, against
 the serving version immediately before promotion. Replay the optional
@@ -336,10 +391,16 @@ A footer alone can trigger a search for localized strokes above the footer.
 Uncertain geometry keeps the full alternate view. Barcode orientation
 requires two distinct scanlines with matching checksums, payload and
 direction. Agreement with a reader requires a complete identifier token.
+Validate that boundary again when reading a saved suggestion. An
+unconfirmed barcode requires review even if the reader and the frozen
+transcript agree with each other.
 Never splice an alternate suggestion or barcode into literal text.
 An interrupted alternate keeps its primary and continuation slot. When
 a terminal crop error would discard eligible frozen text, retain that
-reading and the failed recovery receipt and require review.
+reading and the failed recovery receipt and require review. Rejected and
+partial alternates also require review. A crop with a conflicting stamp
+can be rejected before the conflict reaches the primary text, so matching
+the primary against the frozen transcript alone cannot clear the flag.
 
 Localized label reads use at most 1,024 output tokens, including a crop
 selected after routing a full-page retry. Keep the original prompt mode.
@@ -354,7 +415,7 @@ suggestion remains private and requires review.
 ### Whole-page transcript repair
 
 Read the current PDF manifest, unit and source row version. For a pinned
-content-aware reader using `recovery_render` or `preserve_from`,
+content-aware reader using `recovery_render`, `compare_with` or `preserve_from`,
 submit a seed-only transform with the observed row
 version in the batch predicate or the transaction read set. Use the same
 transaction to append the authenticated decision to a private journal.
@@ -404,7 +465,10 @@ page-policy extractions with partial semantic coverage, non-text visuals,
 a majority of invisible runs and only fallback glyph mappings. This signal
 does not schedule another reader call. Check the visible page before
 verifying a transcript. A complete native literal page uses the same repair
-transaction and digest guards as a page with an OCR attempt.
+transaction and digest guards as a page with an OCR attempt. This includes
+a native page marked `skipped_covered` when the router kept its text and
+skipped the reader. Frozen transcripts can still disagree with that text.
+A `skipped_blank` page cannot be edited through this path.
 
 `reviewed_transcript` retires displaced text spans and reader attribution.
 It retains the opaque event, original generation and prior text digest in

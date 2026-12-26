@@ -28,14 +28,16 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 from test_artifacts import DOCUMENT_UNITS_ARTIFACT, _provision_artifact_full_text
 
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
-def _commit_direct_when_ready(api, table, inserts):
+
+def _commit_direct_when_ready(client, url, table, inserts):
     # Catalog publication precedes validation of the physical producer on
     # each Raft owner. A definite pre-admission rejection can be retried.
     deadline = time.monotonic() + 30
     while True:
-        reply = api.s.post(
-            f"{api.url}/tables/{table}/batch",
+        reply = client.post(
+            f"{url}/tables/{table}/batch",
             json={
                 "commit_requires": "direct_enrichments",
                 "sync_level": "write",
@@ -45,7 +47,7 @@ def _commit_direct_when_ready(api, table, inserts):
         )
         if (
             reply.status_code != 503
-            or reply.text != "write unavailable"
+            or reply.text.strip() != "write unavailable"
             or time.monotonic() >= deadline
         ):
             assert reply.ok, reply.text
@@ -71,7 +73,10 @@ def test_direct_seed_write_commits_mapped_and_explicit_external_assets(stateful_
         ({"_artifacts": {"notes": None}}, None),
     ):
         result = _commit_direct_when_ready(
-            stateful_api, table, {"doc": {"body": "source", **source}}
+            stateful_api.s,
+            stateful_api.url,
+            table,
+            {"doc": {"body": "source", **source}},
         )
         assert result["status"].startswith("committed"), result
         row = stateful_api.get(

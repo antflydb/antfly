@@ -305,7 +305,16 @@ pub fn mergeSegmentsBounded(
         var window_len = @min(docs_per_segment, live_docs - window_start);
         const segment = while (true) {
             const window_end = window_start + window_len;
-            const candidate = try mergeLiveDocWindow(alloc, inputs, window_start, window_end, effective_index_sort, options.source_map);
+            // The original deletion snapshot already describes the full window.
+            // A retry with a smaller window must build its own masks as usual.
+            const candidate = if (window_start == 0 and window_end == live_docs)
+                try segment_mod.mergeSegmentInputsWithOptions(alloc, inputs, .{
+                    .index_sort = effective_index_sort,
+                    .source_map = options.source_map,
+                    .initial_output_bytes = fullMergeReservation(inputs, total_input_bytes),
+                })
+            else
+                try mergeLiveDocWindow(alloc, inputs, window_start, window_end, effective_index_sort, options.source_map);
             if (candidate.len <= target_bytes or window_len == 1) break candidate;
             alloc.free(candidate);
             window_len = @max(@as(u32, 1), window_len / 2);
@@ -402,6 +411,17 @@ fn countLiveDocs(inputs: []const segment_mod.MergeInput) u32 {
         }
     }
     return total;
+}
+
+// Large, fully live segments usually retain most of their encoded bytes.
+// Reserve once through the task allocator to avoid overlapping growth copies.
+// Never size from a policy ceiling or retain deleted payloads in the estimate.
+fn fullMergeReservation(inputs: []const segment_mod.MergeInput, input_bytes: u64) usize {
+    if (input_bytes < 1024 * 1024) return 0;
+    for (inputs) |input| {
+        if (input.deleted) |deleted| if (!deleted.isEmpty()) return 0;
+    }
+    return std.math.cast(usize, input_bytes) orelse 0;
 }
 
 fn mergeLiveDocWindow(
@@ -568,6 +588,40 @@ test "merge preserves common sorted segment index_sort metadata" {
     try std.testing.expectEqual(@as(u64, 3), bounds.last[0].u64_val);
     try std.testing.expect(bounds.last[1] == .id);
     try std.testing.expectEqualStrings("doc:c", bounds.last[1].id);
+}
+
+test "bounded merge reserves live encoded bytes and preserves output" {
+    const alloc = std.testing.allocator;
+    const introducer = @import("introducer.zig");
+    var writer = try index_mod.IndexWriter.init(alloc);
+    defer writer.deinit();
+    var intro = introducer.Introducer.init(alloc, &writer);
+    const data = try alloc.alloc(u8, 600 * 1024);
+    defer alloc.free(data);
+    var prng = std.Random.DefaultPrng.init(4321);
+    for ([_][]const u8{ "a", "b" }) |id| {
+        prng.random().bytes(data);
+        try intro.submit(.{ .docs = &.{.{ .id = id, .stored_data = data, .fields = &.{} }} });
+    }
+    const snap = writer.snapshot();
+    var inputs = [_]segment_mod.MergeInput{
+        .{ .reader = snap.segments[0].reader.encoded(), .deleted = null },
+        .{ .reader = snap.segments[1].reader.encoded(), .deleted = null },
+    };
+    const bytes = snap.segments[0].data.len() + snap.segments[1].data.len();
+    try std.testing.expectEqual(bytes, fullMergeReservation(&inputs, bytes));
+    const expected = try segment_mod.mergeSegmentInputs(alloc, &inputs);
+    defer alloc.free(expected);
+    const combined = try mergeSegmentsBounded(alloc, snap, &.{ 0, 1 }, .{ .target_segment_bytes = std.math.maxInt(u64) });
+    defer freeMergedSegments(alloc, combined);
+    try std.testing.expectEqual(@as(usize, 1), combined.len);
+    try std.testing.expectEqualSlices(u8, expected, combined[0]);
+
+    var deleted = roaring.RoaringBitmap.init(alloc);
+    defer deleted.deinit();
+    try deleted.add(0);
+    inputs[0].deleted = deleted;
+    try std.testing.expectEqual(@as(usize, 0), fullMergeReservation(&inputs, bytes));
 }
 
 test "bounded merge splits output and preserves live documents" {

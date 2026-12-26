@@ -277,7 +277,7 @@ test "external lake native publication builds scoped text artifacts and fences e
         try std.testing.expect(std.mem.indexOf(u8, parsed_source.value.object.get("body").?.string, "first") != null);
         var cache_io = std.Io.Threaded.init(a, .{});
         defer cache_io.deinit();
-        var cache = local.serverless_query_lake_serving_cache.Cache.init(a);
+        var cache = local.serverless_query_lake_serving_cache.Cache.initWithPersistence(a, null, .plaintext);
         defer cache.deinit();
         const cache_root = try std.fs.path.join(a, &.{ directory.path(), "text-read-cache" });
         defer a.free(cache_root);

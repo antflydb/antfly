@@ -24,9 +24,15 @@ const debt = @import("../../../transaction_debt.zig");
 const history = @import("schema_apply_outcome.zig");
 const A = std.mem.Allocator;
 const Digest = [32]u8;
-const magic = "ASRP\x01\x00\x00\x00";
+const codec = @import("../../../../common/mldsa87.zig");
+const historical_magic = "ASRP\x01\x00\x00\x00";
+const magic = "ASRP\x02\x00\x00\x00";
+pub const PqPublicKey = codec.PqPublicKey;
+pub const image_context = "antfly/schema-validation-qualified-root-image/mldsa87/v2";
+const classical_size = 12 + 64;
+pub const overhead = classical_size + @sizeOf(codec.PqSignature);
 const max_body = contract.max_header + 8192;
-pub const max_encoded = 76 + max_body;
+pub const max_encoded = overhead + max_body;
 /// History qualifies a completed control decision, never current row validity.
 pub const Coverage = enum { none, prefix, full, history };
 pub const RowSummary = struct {
@@ -158,18 +164,49 @@ pub const Facts = struct {
     }
 };
 
-fn message(bytes: []const u8) Digest {
+fn message(bytes: []const u8, qualified: bool) Digest {
     var state = std.crypto.hash.Blake3.init(.{});
-    state.update("antfly/schema-validation-qualified-root-image/v1");
+    state.update(if (qualified) "antfly/schema-validation-qualified-root-image/v2" else "antfly/schema-validation-qualified-root-image/v1");
     state.update(bytes);
-    var result: Digest = undefined;
-    state.final(&result);
-    return result;
+    var digest_out: Digest = undefined;
+    state.final(&digest_out);
+    return digest_out;
+}
+
+/// The classical signature commits to both the format and the exact second
+/// signature. Removing or replacing it cannot yield a historical receipt.
+fn commitment(digest: Digest, encoded: ?*const codec.EncodedSignature) Digest {
+    const pq = encoded orelse return digest;
+    var state = std.crypto.hash.Blake3.init(.{});
+    state.update("antfly/schema-validation-qualified-root-image/dual/v2");
+    state.update(&digest);
+    state.update(pq);
+    var digest_out: Digest = undefined;
+    state.final(&digest_out);
+    return digest_out;
 }
 
 pub const Evidence = struct {
     value: Facts,
     signature: [64]u8,
+    image_mldsa87: ?codec.EncodedSignature = null,
+
+    pub fn nativeJsonSkipField(self: *const Evidence, comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "image_mldsa87") and self.image_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: *const Evidence, writer: anytype) @TypeOf(writer.*).Error!void {
+        try writer.beginObject();
+        try writer.objectField("value");
+        try writer.write(self.value);
+        try writer.objectField("signature");
+        try writer.write(self.signature);
+        if (self.image_mldsa87) |*encoded| {
+            try writer.objectField("image_mldsa87");
+            try writer.write(@as([]const u8, encoded));
+        }
+        try writer.endObject();
+    }
 
     fn body(self: *const Evidence, buffer: []u8) ![]const u8 {
         try self.value.validate();
@@ -177,41 +214,78 @@ pub const Evidence = struct {
         try std.json.Stringify.value(self.value, .{}, &writer);
         return writer.buffered();
     }
-    /// Canonical signing preimage, not a producer or a signing operation.
+    pub fn signQualified(self: *Evidence, root: anytype, pq: anytype) !void {
+        if (self.value.signing_root != root.root_incarnation or pq.root_incarnation != root.root_incarnation)
+            return error.InvalidSchemaValidationJob;
+        var buffer: [max_body]u8 = undefined;
+        const digest = message(try self.body(&buffer), true);
+        const encoded = codec.encodeSignature(&try pq.sign(&digest, image_context));
+        const signature = try root.sign(&commitment(digest, &encoded));
+        self.image_mldsa87 = encoded;
+        self.signature = signature;
+    }
+
+    /// Classical component for lineage and released records. Admission
+    /// additionally requires the verifier from the metadata enrollment.
     pub fn signatureDigest(self: *const Evidence) !Digest {
         var buffer: [max_body]u8 = undefined;
-        return message(try self.body(&buffer));
+        const digest = message(try self.body(&buffer), self.image_mldsa87 != null);
+        return commitment(digest, if (self.image_mldsa87) |*encoded| encoded else null);
     }
-    /// `public_key` must come from independently checked root enrollment,
-    /// never from this envelope. Verification is not an adoption decision.
     pub fn verify(self: *const Evidence, public_key: [32]u8) !void {
+        verifySignature(public_key, &try self.signatureDigest(), self.signature) catch return error.InvalidSchemaValidationJob;
+    }
+    pub fn verifyCountersignature(self: *const Evidence, public: *const codec.PqPublicKey) !void {
+        const encoded = if (self.image_mldsa87) |*value| value else return error.InvalidSchemaValidationJob;
+        const raw = codec.decodeSignature(encoded) catch return error.InvalidSchemaValidationJob;
         var buffer: [max_body]u8 = undefined;
-        const bytes = try self.body(&buffer);
-        verifySignature(public_key, &message(bytes), self.signature) catch return error.InvalidSchemaValidationJob;
+        codec.verify(public, &message(try self.body(&buffer), true), image_context, &raw) catch return error.InvalidSchemaValidationJob;
     }
     pub fn encode(self: *const Evidence, a: A) ![]u8 {
+        const encoded = if (self.image_mldsa87) |*value| value else return error.InvalidSchemaValidationJob;
+        const raw = codec.decodeSignature(encoded) catch return error.InvalidSchemaValidationJob;
         var buffer: [max_body]u8 = undefined;
         const json = try self.body(&buffer);
-        const bytes = try a.alloc(u8, 76 + json.len);
+        const bytes = try a.alloc(u8, overhead + json.len);
         @memcpy(bytes[0..8], magic);
         std.mem.writeInt(u32, bytes[8..12], @intCast(json.len), .little);
         @memcpy(bytes[12..][0..json.len], json);
-        @memcpy(bytes[bytes.len - 64 ..], &self.signature);
+        @memcpy(bytes[12 + json.len ..][0..64], &self.signature);
+        @memcpy(bytes[classical_size + json.len ..], &raw);
         return bytes;
     }
-    pub fn decode(a: A, bytes: []const u8, public_key: [32]u8) !Evidence {
-        if (bytes.len < 76 or bytes.len > max_encoded or !std.mem.eql(u8, bytes[0..8], magic) or
-            std.mem.readInt(u32, bytes[8..12], .little) != bytes.len - 76) return error.InvalidSchemaValidationJob;
-        const json = bytes[12 .. bytes.len - 64];
-        const signature = bytes[bytes.len - 64 ..][0..64].*;
-        // Authenticate before parsing/allocating attacker-controlled input.
-        verifySignature(public_key, &message(json), signature) catch return error.InvalidSchemaValidationJob;
+    pub fn decode(a: A, bytes: []const u8, public_key: [32]u8, public: *const codec.PqPublicKey) !Evidence {
+        return decodeFrame(a, bytes, public_key, public);
+    }
+    pub fn decodeHistorical(a: A, bytes: []const u8, public_key: [32]u8) !Evidence {
+        return decodeFrame(a, bytes, public_key, null);
+    }
+    pub fn isHistorical(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, historical_magic);
+    }
+    fn decodeFrame(a: A, bytes: []const u8, public_key: [32]u8, public: ?*const codec.PqPublicKey) !Evidence {
+        const size: usize = if (public != null) overhead else classical_size;
+        if (bytes.len < size or bytes.len - size > max_body or !std.mem.eql(u8, bytes[0..8], if (public != null) magic else historical_magic) or
+            std.mem.readInt(u32, bytes[8..12], .little) != bytes.len - size) return error.InvalidSchemaValidationJob;
+        const end = bytes.len - size + 12;
+        const json = bytes[12..end];
+        const signature = bytes[end..][0..64].*;
+        const digest = message(json, public != null);
+        var encoded: ?codec.EncodedSignature = null;
+        if (public) |verifier| {
+            const raw = bytes[end + 64 ..][0..@sizeOf(codec.PqSignature)];
+            encoded = codec.encodeSignature(raw);
+            verifySignature(public_key, &commitment(digest, &encoded.?), signature) catch return error.InvalidSchemaValidationJob;
+            codec.verify(verifier, &digest, image_context, raw) catch return error.InvalidSchemaValidationJob;
+        } else {
+            verifySignature(public_key, &digest, signature) catch return error.InvalidSchemaValidationJob;
+        }
         var parsed = std.json.parseFromSlice(Facts, a, json, .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSchemaValidationJob,
         };
         defer parsed.deinit();
-        const result: Evidence = .{ .value = parsed.value, .signature = signature };
+        const result: Evidence = .{ .value = parsed.value, .signature = signature, .image_mldsa87 = encoded };
         var buffer: [max_body]u8 = undefined;
         if (!std.mem.eql(u8, json, try result.body(&buffer))) return error.InvalidSchemaValidationJob;
         return result;
@@ -227,8 +301,8 @@ pub const AuditResult = union(enum) {
     pending: RowSummary,
     complete: Evidence,
 
-    pub const max_wire_bytes = max_encoded + 1024;
-    pub fn requireFor(self: @This(), binding: contract.Binding, signing_root: u128, public_key: [32]u8) !void {
+    pub const max_wire_bytes = max_body + @sizeOf(codec.EncodedSignature) + 1024;
+    pub fn requireFor(self: @This(), binding: contract.Binding, signing_root: u128, public_key: [32]u8, pq_public: ?*const codec.PqPublicKey) !void {
         try binding.validate();
         if (signing_root == 0) return error.InvalidSchemaValidationJob;
         switch (self) {
@@ -240,6 +314,7 @@ pub const AuditResult = union(enum) {
             .complete => |value| {
                 if (value.value.signing_root != signing_root or !std.meta.eql(value.value.rows.header.binding, binding)) return error.SchemaValidationJobChanged;
                 try value.verify(public_key);
+                try value.verifyCountersignature(pq_public orelse return error.InvalidSchemaValidationJob);
             },
         }
     }

@@ -52,6 +52,7 @@ class EchoGenerator:
     """OpenAI-compatible structured generator echoing each item's input."""
 
     def __init__(self) -> None:
+        self.statement_prefix = ""
         self.inputs: list[str] = []
         self.errors: list[Exception] = []
         self.first_reply_sent = threading.Event()
@@ -92,7 +93,10 @@ class EchoGenerator:
                 items.append(
                     {
                         "item": item["id"],
-                        "value": {"kind": "fact", "statement": item["input"]},
+                        "value": {
+                            "kind": "fact",
+                            "statement": self.statement_prefix + item["input"],
+                        },
                     }
                 )
         call = {
@@ -165,6 +169,10 @@ def _statement(api, table: str, key: str, artifact: str) -> str | None:
         row = api.get(f"/tables/{table}/documents/{key}?fields=_artifacts.{artifact}")
     except Exception:  # noqa: BLE001 - polling until the artifact exists
         return None
+    return _statement_from_row(row, artifact)
+
+
+def _statement_from_row(row, artifact: str) -> str | None:
     value = row.get("_artifacts", {}).get(artifact, {}).get("value")
     if isinstance(value, str):
         value = json.loads(value)
@@ -702,6 +710,9 @@ def test_cross_table_context_sources_follow_source_changes(
         if row["table"] == teams and row["key"] == "team:acme"
     ]
     assert transitive["complete"] is True, transitive
+    for page in (impact, transitive):
+        assert "evidence" not in page
+        assert all("evidence_ref" not in row for row in page["dependents"])
     assert downstream, transitive
     assert len({r["version"] for r in downstream}) == len(downstream), downstream
     assert downstream[0]["via"][0] == {
@@ -1016,7 +1027,10 @@ def test_distributed_context_source_admission(stateful_api, echo_generator):
     }, registered
 
 
-def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_generator):
+@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
+def test_cypher_writes_rebuild_and_cypher_sources_resolve(
+    stateful_api, echo_generator, num_shards
+):
     """Graph statements are both writers and readers of context.
 
     A Cypher `SET` on a row a live traversal reached, and a relationship
@@ -1029,8 +1043,8 @@ def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_gen
     docs = f"ctx_docs_{suffix}"
     notes = f"ctx_notes_{suffix}"
     graph = f"ctx_graph_{suffix}"
-    stateful_api.create_table(docs, num_shards=NUM_SHARDS)
-    stateful_api.create_table(notes, num_shards=NUM_SHARDS)
+    stateful_api.create_table(docs, num_shards=num_shards)
+    stateful_api.create_table(notes, num_shards=num_shards)
     stateful_api.post(
         f"/tables/{docs}/indexes/links",
         {"type": "graph", "edge_types": [{"name": "cites"}]},
@@ -1071,7 +1085,10 @@ def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_gen
 
         result = wait_until(run, timeout_s=30, interval_s=0.2)
         assert result is not None, statement
-        assert result["complete"] is True and result["commit"]["status"] in (
+        # A successful HTTP response may still carry an unknown transaction
+        # outcome. Check the write before waiting for a dependent rebuild.
+        assert result["complete"] is True, (result, stateful_api.debug_logs())
+        assert result["commit"]["status"] in (
             "committed",
             "committed_pending",
             "committed_repair_required",

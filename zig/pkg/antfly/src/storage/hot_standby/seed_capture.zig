@@ -38,6 +38,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Crc32 = @import("antfly_hash").Crc32;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const seed_files = @import("seed_files.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const backup_manifest = @import("backup_manifest.zig");
 const lifecycle_receipt_ledger = @import("lifecycle_receipt_ledger.zig");
@@ -858,11 +859,7 @@ fn copyAndChecksum(io: std.Io, source: []const u8, destination: []const u8, sync
     const stat = try std.Io.Dir.cwd().statFile(io, source, .{ .follow_symlinks = false });
     if (stat.kind != .file) return error.UnsupportedCaptureSource;
     if (stat.size > max_bytes) return error.CaptureFileTooLarge;
-    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), source, std.Io.Dir.cwd(), destination, io, .{
-        .make_path = true,
-        .replace = false,
-    });
-    try fs_paths.syncFileAndParentPortable(io, destination);
+    try seed_files.copy(io, source, destination);
     try syncParents(io, destination, sync_root);
     return try checksumFile(io, destination, max_bytes);
 }
@@ -872,6 +869,7 @@ fn checksumFile(io: std.Io, path: []const u8, max_bytes: u64) !CopiedMetadata {
     defer file.close(io);
     var reader = file.reader(io, &.{});
     var buffer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
     var crc = Crc32.init();
     var size: u64 = 0;
     while (true) {
@@ -1206,7 +1204,7 @@ fn syncParents(io: std.Io, path: []const u8, root: []const u8) !void {
 }
 
 fn writeImmutableFile(io: std.Io, alloc: Allocator, path: []const u8, body: []const u8, conflict: anyerror) !bool {
-    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = false, .replace = false });
+    var atomic_file = try seed_files.atomic(io, path, .create);
     defer atomic_file.deinit(io);
     try atomic_file.file.writeStreamingAll(io, body);
     try atomic_file.file.sync(io);

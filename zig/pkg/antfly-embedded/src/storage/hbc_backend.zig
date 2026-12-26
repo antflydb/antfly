@@ -123,7 +123,8 @@ pub const NativeBackend = struct {
         };
         const authority_path = try std.fs.path.join(alloc, &.{ root_dir, "posting-segments", posting_segment_store.authority_name });
         defer alloc.free(authority_path);
-        const authority = storage.readFileAlloc(alloc, authority_path, posting_segment_store.authority_value.len + 1) catch |err| switch (err) {
+        const expected_authority = posting_segment_store.authorityReceipt(options.posting_scope);
+        const authority = storage.readFileAlloc(alloc, authority_path, expected_authority.length + 1) catch |err| switch (err) {
             error.FileNotFound => {
                 if (storage_owner) |owner| {
                     owner.deinit();
@@ -136,7 +137,7 @@ pub const NativeBackend = struct {
             else => return err,
         };
         defer alloc.free(authority);
-        if (!std.mem.eql(u8, authority, posting_segment_store.authority_value)) return error.InvalidHbcNativeAuthority;
+        if (!std.mem.eql(u8, authority, expected_authority.bytes())) return error.InvalidHbcNativeAuthority;
 
         const native = try alloc.create(NativeBackend);
         native.* = .{
@@ -182,6 +183,7 @@ pub fn openBackendWithStorage(alloc: Allocator, path: [*:0]const u8, config: any
 }
 
 pub const LsmOptions = struct {
+    posting_scope: ?posting_segment_store.DirectoryScope = null,
     backend_options: lsm_backend.Options = .{},
     storage: ?lsm_backend.Storage = null,
     cache: ?*lsm_backend.Cache = null,

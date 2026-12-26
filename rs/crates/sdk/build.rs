@@ -52,6 +52,7 @@ fn main() {
     inject_create_index_validation(&mut code);
     inject_create_table_validation(&mut code);
     inject_mutation_success_decoding(&mut code);
+    inject_table_restore_policy(&mut code);
     if native {
         let constructor = "reqwest::ClientBuilder::new().connect_timeout(dur)";
         assert_eq!(code.matches(constructor).count(), 1);
@@ -263,6 +264,30 @@ fn normalize_mutation_success_transport(spec: &mut serde_yaml::Value) {
                 *response = serde_yaml::from_str("description: Mutation success\ncontent:\n  application/octet-stream:\n    schema:\n      type: string\n      format: binary\n").unwrap();
             }
         }
+    }
+}
+
+fn inject_table_restore_policy(code: &mut String) {
+    for method in ["restore_table", "restore_namespace_table"] {
+        let anchor = format!("    pub async fn {method}<'a>(");
+        assert_eq!(code.matches(&anchor).count(), 1);
+        let start = code.find(&anchor).unwrap();
+        let end = start + code[start..].find("\n    }").expect("restore method end");
+        let original = &code[start..end];
+        let send = "let url = format!(";
+        let accepted = "202u16 => ResponseValue::from_response(response).await,";
+        assert_eq!(original.matches(send).count(), 1);
+        assert_eq!(original.matches(accepted).count(), 1);
+        let rewritten = original
+            .replace(
+                send,
+                "crate::validate_restore_policy(body)?;\n        let url = format!(",
+            )
+            .replace(
+                accepted,
+                "202u16 => crate::decode_table_restore(response, body).await,",
+            );
+        code.replace_range(start..end, &rewritten);
     }
 }
 

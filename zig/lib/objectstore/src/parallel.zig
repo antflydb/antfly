@@ -48,6 +48,7 @@ pub fn forEach(context: anytype, options: Options) !void {
     var state: Shared = .{ .context = context, .options = options };
     const buffer = try options.alloc.alloc(u8, options.buffer_bytes);
     defer options.alloc.free(buffer);
+    defer std.crypto.secureZero(u8, buffer);
 
     const helpers = @min(options.workers, max_workers, options.count) -| 1;
     if (options.io) |io| if (helpers > 0) {
@@ -85,6 +86,7 @@ fn State(comptime Context: type) type {
             // Fewer workers is better than failing the whole operation.
             const buffer = self.options.alloc.alloc(u8, self.options.buffer_bytes) catch return;
             defer self.options.alloc.free(buffer);
+            defer std.crypto.secureZero(u8, buffer);
             self.work(buffer);
         }
 

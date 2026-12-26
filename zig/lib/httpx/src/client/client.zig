@@ -253,6 +253,9 @@ pub const ClientConfig = struct {
     verify_ssl: bool = true,
     /// Optional explicit CA bundle file. When set, system roots are not loaded.
     tls_ca_file: ?[]const u8 = null,
+    /// Fixed when the connection pools are created. Initialize a new client to change policy.
+    tls_key_exchange: @FieldType(TlsConfig, "key_exchange_policy") = .hybrid_on_tls,
+    tls_handshake_observer: @FieldType(TlsConfig, "handshake_observer") = null,
     /// Enable HTTP/2 via "prior knowledge" mode (RFC 7540 §3.4).
     /// The client sends the h2 preface directly without ALPN negotiation.
     /// When Zig's stdlib exposes ALPN, this will additionally negotiate h2.
@@ -1346,6 +1349,8 @@ pub const Client = struct {
             .tls_pool = TlsPool.initWithConfig(allocator, io, pool_cfg, .{
                 .verify_ssl = config.verify_ssl,
                 .ca_file = config.tls_ca_file,
+                .key_exchange_policy = config.tls_key_exchange,
+                .handshake_observer = config.tls_handshake_observer,
                 .address_filter = config.address_filter,
             }),
         };
@@ -2330,8 +2335,15 @@ pub const Client = struct {
         };
     }
 
+    fn checkKeyExchangePolicy(self: *const Self, is_tls: bool) !void {
+        const policy = self.tls_pool.context.key_exchange_policy;
+        if (self.config.tls_key_exchange != policy or (policy.requiresTls() and !is_tls))
+            return error.TlsKeyExchangePolicyMismatch;
+    }
+
     fn executeRequestOnceUnobserved(self: *Self, req: *Request, timeout_override_ms: ?u64, deadline_ms: ?i64, interrupt: *RequestInterrupt) !Response {
         try ensureRequestDeadline(self.io, deadline_ms);
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const port = req.uri.effectivePort();
         // Use request_ms as a fallback ceiling for socket timeouts when the
@@ -2467,6 +2479,7 @@ pub const Client = struct {
         progress_ctx: ?*anyopaque,
         interrupt: *RequestInterrupt,
     ) !Response {
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const port = req.uri.effectivePort();
         const timeout_ms = timeout_override_ms orelse blk: {
@@ -2685,6 +2698,8 @@ pub const Client = struct {
     fn executeOnNewTls(self: *Self, socket: *Socket, host: []const u8, req: *Request, deadline_ms: ?i64) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
+        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
         session.attachSocket(socket);
@@ -2704,6 +2719,8 @@ pub const Client = struct {
     ) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
+        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
         session.attachSocket(socket);
@@ -2846,6 +2863,8 @@ pub const Client = struct {
         if (is_tls) {
             var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
             tls_cfg.ca_file = self.config.tls_ca_file;
+            tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+            tls_cfg.handshake_observer = self.config.tls_handshake_observer;
             tls_cfg.alpn_protocols = &.{ "h2", "http/1.1" };
             entry.session = TlsSession.init(tls_cfg, self.io);
             entry.session.attachSocket(&entry.socket);
@@ -3442,6 +3461,7 @@ pub const Client = struct {
         // policy-aware streaming API.
         if (self.config.request_origin != null or (self.config.equivalent_route != null and self.config.equivalent_route.?.covers(req.uri.raw))) return error.ScopedRequestRequiresWriter;
         if (req.body_stream != null) return error.StreamingRequestRequiresWriter;
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const is_tls = req.uri.isTls();
         const port = req.uri.effectivePort();
@@ -4445,7 +4465,7 @@ pub const Client = struct {
             // Use case-insensitive comparison per RFC 3986 §3.1 (schemes are case-insensitive).
             const has_http = location.len >= 7 and std.ascii.eqlIgnoreCase(location[0..7], "http://");
             const has_https = location.len >= 8 and std.ascii.eqlIgnoreCase(location[0..8], "https://");
-            if (!has_http and !has_https) {
+            if ((base.isTls() and has_http) or (!has_http and !has_https)) {
                 return error.UnsafeRedirect;
             }
             return self.allocator.dupe(u8, location);
@@ -6276,6 +6296,185 @@ test "writer H1 timeout evicts an interrupted pooled connection" {
     try std.testing.expectEqual(@as(usize, 0), client.pool.stats().total);
 }
 
+test "TLS defaults require hybrid exchange and forbid redirects to plaintext" {
+    var client = Client.initWithConfig(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
+    try std.testing.expectEqual(.hybrid_on_tls, client.config.tls_key_exchange);
+    try client.checkKeyExchangePolicy(false);
+    try client.checkKeyExchangePolicy(true);
+    const origin = try Uri.parse("https://localhost/");
+    try std.testing.expectError(error.UnsafeRedirect, client.resolveRedirectUrl(origin, "http://localhost/"));
+}
+
+test "TLS client refuses policy edits on a running connection pool" {
+    var client = Client.initWithConfig(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
+    client.config.tls_key_exchange = .require_hybrid;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("https://localhost", .{}));
+}
+
+test "TLS PQ policy enforces the selected group against OpenSSL" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const available = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "list", "-tls1_3", "-tls-groups" } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.free(available.stdout);
+    defer alloc.free(available.stderr);
+    if (std.mem.indexOf(u8, available.stdout, "SecP384r1MLKEM1024") == null) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "cert.pem", .data = test_tls_cert_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "key.pem", .data = test_tls_key_pem });
+    const ca_path = try tmp.dir.realPathFileAlloc(io, "cert.pem", alloc);
+    defer alloc.free(ca_path);
+
+    const Case = struct { group: []const u8, policy: @FieldType(ClientConfig, "tls_key_exchange"), accepted: bool, tls12: bool = false };
+    const Event = struct {
+        info: ?@import("../tls/tls.zig").HandshakeInfo = null,
+        fn record(ptr: *anyopaque, _: []const u8, info: @import("../tls/tls.zig").HandshakeInfo) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.info = info;
+        }
+    };
+    for ([_]Case{
+        .{ .group = "SecP384r1MLKEM1024", .policy = .hybrid_on_tls, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .hybrid_on_tls, .accepted = true },
+        .{ .group = "P-256", .policy = .hybrid_on_tls, .accepted = false },
+        .{ .group = "P-256", .policy = .hybrid_on_tls, .accepted = false, .tls12 = true },
+        .{ .group = "SecP384r1MLKEM1024", .policy = .require_mlkem1024, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .require_hybrid, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .require_mlkem1024, .accepted = false },
+        .{ .group = "P-256", .policy = .require_hybrid, .accepted = false },
+        .{ .group = "P-256", .policy = .compatible, .accepted = true },
+        .{ .group = "P-256", .policy = .compatible, .accepted = true, .tls12 = true },
+        .{ .group = "P-256", .policy = .require_hybrid, .accepted = false, .tls12 = true },
+    }) |case| {
+        const port = try reserveEphemeralPort(io);
+        var address_buf: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "openssl", "s_server", "-accept", address, if (case.tls12) "-tls1_2" else "-tls1_3", "-groups", case.group, "-cert", "cert.pem", "-key", "key.pem", "-www", "-quiet" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var event = Event{};
+        var client = Client.initWithConfig(alloc, io, .{
+            .tls_handshake_observer = .{ .context = &event, .record = Event.record },
+            .tls_key_exchange = case.policy,
+            .tls_ca_file = ca_path,
+            .retry_policy = .{ .max_retries = 0 },
+            .timeouts = .{ .request_ms = 3000 },
+        });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://{s}/", .{address});
+        if (case.accepted) {
+            var response = try getWithRetry(&client, io, url, 20);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        } else {
+            try std.testing.expectError(error.TlsAlert, getWithRetry(&client, io, url, 20));
+            try std.testing.expect(event.info == null);
+        }
+        if (case.accepted) {
+            const negotiated = event.info orelse return error.MissingHandshakeInfo;
+            try std.testing.expectEqual(if (case.tls12) std.crypto.tls.ProtocolVersion.tls_1_2 else .tls_1_3, negotiated.version);
+            try std.testing.expectEqualStrings(if (std.mem.eql(u8, case.group, "P-256")) "secp256r1" else case.group, negotiated.groupName());
+        }
+        if (case.policy.requiresTls()) try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("http://127.0.0.1/", .{}));
+    }
+}
+
+test "TLS requires ML-DSA-87 authentication and ML-KEM-1024 against OpenSSL" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const available = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "list", "-tls1_3", "-tls-signature-algorithms" } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.free(available.stdout);
+    defer alloc.free(available.stderr);
+    if (std.mem.indexOf(u8, available.stdout, "mldsa87") == null) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "classical.pem", .data = test_tls_cert_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "classical.key", .data = test_tls_key_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "leaf.ext", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "client-only.ext", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=IP:127.0.0.1\n" });
+    const commands: []const []const []const u8 = &.{
+        &.{ "openssl", "req", "-new", "-x509", "-newkey", "ML-DSA-87", "-noenc", "-subj", "/CN=Antfly PQ Test CA", "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "pq-ca.key", "-out", "pq-ca.pem" },
+        &.{ "openssl", "req", "-new", "-newkey", "ML-DSA-87", "-noenc", "-subj", "/CN=Antfly Test Server", "-keyout", "leaf.key", "-out", "leaf.csr" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "pq-ca.pem", "-CAkey", "pq-ca.key", "-set_serial", "1", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "classical.pem", "-CAkey", "classical.key", "-set_serial", "2", "-days", "1", "-extfile", "leaf.ext", "-out", "classical-issued.pem" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "pq-ca.pem", "-CAkey", "pq-ca.key", "-set_serial", "3", "-days", "1", "-extfile", "client-only.ext", "-out", "client-only.pem" },
+    };
+    for (commands) |argv| {
+        const result = try std.process.run(alloc, io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir } });
+        defer alloc.free(result.stdout);
+        defer alloc.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) {
+            std.debug.print("OpenSSL certificate generation failed: {s}\n", .{result.stderr});
+            return error.CertificateGenerationFailed;
+        }
+    }
+
+    const Case = struct {
+        group: []const u8 = "SecP384r1MLKEM1024",
+        leaf: []const u8 = "leaf.pem",
+        key: []const u8 = "leaf.key",
+        trust: []const u8 = "pq-ca.pem",
+        failure: ?anyerror = null,
+        verify_ssl: bool = true,
+    };
+    for ([_]Case{
+        .{},
+        .{ .group = "X25519MLKEM768", .failure = error.TlsAlert },
+        .{ .leaf = "classical.pem", .key = "classical.key", .trust = "classical.pem", .failure = error.TlsAlert },
+        .{ .leaf = "classical-issued.pem", .trust = "classical.pem", .failure = error.TlsAuthenticationPolicyMismatch },
+        .{ .trust = "classical.pem", .failure = error.TlsCertificateNotVerified },
+        .{ .leaf = "client-only.pem", .failure = error.TlsAuthenticationPolicyMismatch },
+        .{ .verify_ssl = false, .failure = error.TlsAuthenticationPolicyMismatch },
+    }) |case| {
+        const ca_path = try tmp.dir.realPathFileAlloc(io, case.trust, alloc);
+        defer alloc.free(ca_path);
+        const port = try reserveEphemeralPort(io);
+        var address_buf: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "openssl", "s_server", "-accept", address, "-tls1_3", "-groups", case.group, "-cert", case.leaf, "-key", case.key, "-www", "-quiet" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var client = Client.initWithConfig(alloc, io, .{
+            .tls_key_exchange = .require_mlkem1024_mldsa87,
+            .tls_ca_file = ca_path,
+            .verify_ssl = case.verify_ssl,
+            .retry_policy = .{ .max_retries = 0 },
+            .timeouts = .{ .request_ms = 3000 },
+        });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://{s}/", .{address});
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, getWithRetry(&client, io, url, 20));
+        } else {
+            var response = try getWithRetry(&client, io, url, 20);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        }
+    }
+}
+
 test "HTTPS verified round trip preserves separate bounded transport and body ownership" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -6325,6 +6524,7 @@ test "HTTPS verified round trip preserves separate bounded transport and body ow
     var client = Client.initWithConfig(quota.allocator(), io, .{
         .http1_response_body_allocator = overall.allocator(),
         .max_response_size = 4096,
+        .tls_key_exchange = .compatible,
         .tls_ca_file = ca_path,
         .keep_alive = false,
         .verify_ssl = true,
@@ -6392,6 +6592,7 @@ fn expectChunkedCompressedResponse(mode: []const u8, to_writer: bool) !void {
     var client = Client.initWithConfig(allocator, io, .{
         .keep_alive = false,
         .verify_ssl = true,
+        .tls_key_exchange = .compatible,
         .tls_ca_file = ca_path,
         .retry_policy = .{ .max_retries = 0 },
         .timeouts = .{ .request_ms = 2_000, .read_ms = 2_000, .write_ms = 2_000 },
@@ -6539,6 +6740,7 @@ test "HTTPS client streams fixed content-length body with keep-alive to writer" 
 
     var client = Client.initWithConfig(allocator, io, .{
         .keep_alive = false,
+        .tls_key_exchange = .compatible,
         .verify_ssl = false,
         .retry_policy = .{ .max_retries = 0 },
         .timeouts = .{ .request_ms = 5_000, .read_ms = 5_000, .write_ms = 5_000 },
@@ -6593,6 +6795,7 @@ test "HTTPS HEAD returns after headers on a keep-alive connection" {
     defer allocator.free(url);
 
     var client = Client.initWithConfig(allocator, io, .{
+        .tls_key_exchange = .compatible,
         .verify_ssl = false,
         .retry_policy = .{ .max_retries = 0 },
         .timeouts = .{ .request_ms = 5_000, .read_ms = 5_000, .write_ms = 5_000 },
@@ -7355,6 +7558,7 @@ test "HTTPS client uploads large immutable packs without truncation" {
     for (0..version_count) |_| {
         var client = Client.initWithConfig(allocator, io, .{
             .keep_alive = true,
+            .tls_key_exchange = .compatible,
             .verify_ssl = false,
             .retry_policy = .{ .max_retries = 0 },
             // This is a multi-MiB integrity campaign, including Debug crypto
@@ -7619,7 +7823,7 @@ test "admitted transport refreshes forwarded budgets after TLS setup for buffere
     var probe: Probe = .{};
     for ([_]bool{ false, true }) |pooled| {
         for ([_]bool{ false, true }) |streaming| {
-            var client = Client.initWithConfig(a, io, .{ .keep_alive = pooled, .verify_ssl = false });
+            var client = Client.initWithConfig(a, io, .{ .keep_alive = pooled, .tls_key_exchange = .compatible, .verify_ssl = false });
             defer client.deinit();
             const options: RequestOptions = .{
                 .body = "{}",
@@ -7642,7 +7846,7 @@ test "admitted transport refreshes forwarded budgets after TLS setup for buffere
         }
     }
     try std.testing.expectEqual(@as(usize, 4), probe.sends);
-    var client = Client.initWithConfig(a, io, .{ .keep_alive = false, .verify_ssl = false });
+    var client = Client.initWithConfig(a, io, .{ .keep_alive = false, .tls_key_exchange = .compatible, .verify_ssl = false });
     defer client.deinit();
     try std.testing.expectError(error.Timeout, client.post(url, .{
         .body = "{}",
@@ -8432,7 +8636,7 @@ test "TLS H2 delivers a small request and drains its accepted stream after GOAWA
     }
     const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/probe", .{port});
     defer a.free(url);
-    var client = Client.initWithConfig(a, io, .{ .verify_ssl = false, .force_http2 = true, .timeouts = .{ .read_ms = 3000 } });
+    var client = Client.initWithConfig(a, io, .{ .tls_key_exchange = .compatible, .verify_ssl = false, .force_http2 = true, .timeouts = .{ .read_ms = 3000 } });
     defer client.deinit();
     var request = try Request.init(a, .GET, url);
     defer request.deinit();

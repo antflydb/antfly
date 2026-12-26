@@ -31,7 +31,10 @@ const platform_sync = @import("antfly_platform").sync;
 const storage_io = @import("../../lsm_backend/storage_io.zig");
 const types = @import("../types.zig");
 
-const file_name = "index_repair.checkpoint";
+const Protection = @import("../../lsm_backend/wal_cipher.zig").Protection;
+const frame = @import("../../lsm_backend/wal_checkpoint.zig");
+const checkpoint_domain = "antfly/directory/index-repair/v1";
+pub const file_name = "index_repair.checkpoint";
 const magic = "AFIDXRP1";
 // Version 11 adds a separate resumable source-replay cursor for managed index
 // admission. It deliberately does not overload the shadow candidate's build
@@ -39,6 +42,7 @@ const magic = "AFIDXRP1";
 // boundary.
 const format_version: u32 = 13;
 const max_file_bytes: usize = 16 * 1024 * 1024;
+pub const max_sealed_bytes = max_file_bytes + frame.overhead;
 const max_entries: usize = 65_536;
 const max_index_name_bytes: usize = 4 * 1024;
 const max_candidate_path_bytes: usize = 16 * 1024;
@@ -54,6 +58,7 @@ pub const Location = struct {
     lock_key: []const u8,
     path: []const u8,
     storage: ?storage_io.Storage = null,
+    parent: ?*const Protection = null,
     /// Native checkpoint operations borrow their caller's runtime. The
     /// process-wide debug runtime is retained only for compatibility callers
     /// that do not yet have an owning runtime to pass.
@@ -755,21 +760,38 @@ pub fn validateCandidateRelativePath(index_name: []const u8, path: []const u8) !
         std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidRepairCandidatePath;
 }
 
-fn loadUnlockedAt(alloc: Allocator, location: Location) !State {
-    if (location.storage) |storage| {
-        const raw = try storage.readFileAlloc(alloc, location.path, max_file_bytes);
-        defer alloc.free(raw);
-        return try decode(alloc, raw);
+pub fn decodeCheckpoint(alloc: Allocator, parent: ?*const Protection, raw: []const u8) !State {
+    const owner = parent orelse return decode(alloc, raw);
+    var scope = owner.deriveIndex(file_name, checkpoint_domain);
+    defer scope.deinit();
+    const plain = try frame.open(alloc, &scope, raw);
+    defer {
+        std.crypto.secureZero(u8, plain);
+        alloc.free(plain);
     }
+    return decode(alloc, plain);
+}
 
-    const raw = try std.Io.Dir.cwd().readFileAlloc(location.io, location.path, alloc, .limited(max_file_bytes));
+fn loadUnlockedAt(alloc: Allocator, location: Location) !State {
+    const limit: usize = if (location.parent != null) max_sealed_bytes else max_file_bytes;
+    const raw = if (location.storage) |storage|
+        try storage.readFileAlloc(alloc, location.path, limit)
+    else
+        try std.Io.Dir.cwd().readFileAlloc(location.io, location.path, alloc, .limited(limit));
     defer alloc.free(raw);
-    return try decode(alloc, raw);
+    return decodeCheckpoint(alloc, location.parent, raw);
 }
 
 fn writeUnlockedAt(alloc: Allocator, location: Location, state: *const State) !void {
-    const encoded = try encode(alloc, state);
-    defer alloc.free(encoded);
+    const plain = try encode(alloc, state);
+    defer alloc.free(plain);
+    defer if (location.parent != null) std.crypto.secureZero(u8, plain);
+    const encoded = if (location.parent) |owner| sealed: {
+        var scope = owner.deriveIndex(file_name, checkpoint_domain);
+        defer scope.deinit();
+        break :sealed try frame.seal(alloc, &scope, plain);
+    } else plain;
+    defer if (location.parent != null) alloc.free(encoded);
     if (location.storage) |storage| {
         if (std.fs.path.dirname(location.path)) |parent| {
             try storage.createDirPath(parent);
@@ -1105,6 +1127,41 @@ test "index repair state rejects retired checkpoints with valid checksums" {
         std.mem.writeInt(u32, bytes[end..], Crc32.hash(bytes[0..end]), .little);
         try std.testing.expectError(error.InvalidIndexRepairState, decode(std.testing.allocator, &bytes));
     }
+}
+
+test "index repair state seals storage and rebinds only authenticated checkpoints" {
+    const alloc = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var parent = Protection.initForDirectory(std.testing.io, &@as([32]u8, @splat(8)), @splat(4));
+    defer parent.deinit();
+    var other = Protection.initForDirectory(std.testing.io, &@as([32]u8, @splat(9)), @splat(4));
+    defer other.deinit();
+    const location = Location{
+        .lock_key = "encrypted-repair",
+        .path = "/replica/index_repair.checkpoint",
+        .storage = memory.storage(),
+        .parent = &parent,
+        .io = std.testing.io,
+    };
+    var initial = try loadOrCreateAt(alloc, location, 8);
+    defer initial.deinit(alloc);
+    var next = try resetForRootGenerationWithIntentsAt(alloc, location, initial.identity, 9, &.{});
+    defer next.deinit(alloc);
+    var entry = try testEntry(alloc, next.identity, .detected);
+    defer entry.deinit(alloc);
+    _ = try putEntryAt(alloc, location, next.identity, null, entry);
+    var reopened = try loadAt(alloc, location);
+    defer reopened.deinit(alloc);
+    try std.testing.expectEqualStrings("dense_idx", reopened.entries.items[0].intent.index_name);
+    const raw = try memory.storage().readFileAlloc(alloc, location.path, max_file_bytes);
+    defer alloc.free(raw);
+    try std.testing.expect(frame.isAesVersion(frame.version(raw)));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "dense_idx") == null);
+    try std.testing.expectError(error.AuthenticationFailed, decodeCheckpoint(alloc, &other, raw));
+    raw[raw.len - 1] ^= 1;
+    try std.testing.expectError(error.AuthenticationFailed, decodeCheckpoint(alloc, &parent, raw));
+    try std.testing.expectError(error.InvalidManifest, decodeCheckpoint(alloc, &parent, @embedFile("../../testdata/index-repair-v7.checkpoint")));
 }
 
 test "index repair state persists through backend storage" {

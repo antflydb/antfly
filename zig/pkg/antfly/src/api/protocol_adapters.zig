@@ -613,11 +613,18 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
             const location = jsonStringArg(args, "location") orelse return mcpError(alloc, "missing location");
             const connection = jsonStringArg(args, "connection") orelse return mcpError(alloc, "missing connection");
             var body = std.json.ObjectMap.empty;
+            defer body.deinit(alloc);
             try body.put(alloc, "backup_id", .{ .string = backup_id });
             try body.put(alloc, "location", .{ .string = location });
             try body.put(alloc, "connection", .{ .string = connection });
             if (std.mem.eql(u8, operation, "backup")) {
                 if (jsonStringArg(args, "format")) |format| try body.put(alloc, "format", .{ .string = format });
+            } else {
+                appendRestoreOptions(alloc, args, &body) catch |err| switch (err) {
+                    error.InvalidDestinationPolicy => return mcpError(alloc, "invalid destinationPrimaryKeyPolicyId"),
+                    error.InvalidRoutineMappings => return mcpError(alloc, "invalid routineMappings"),
+                    else => return err,
+                };
             }
             const body_json = try stringifyJsonValue(alloc, .{ .object = body });
             return if (std.mem.eql(u8, operation, "backup"))
@@ -1281,10 +1288,7 @@ fn AgentTaskProvider(comptime Server: type, comptime Identity: type) type {
 
         fn restoreTask(self: *@This(), alloc: std.mem.Allocator, raw_id: []const u8, cancel_job: bool) !?mcp.tasks.Task {
             const job_id = std.fmt.parseUnsigned(u64, raw_id, 10) catch return null;
-            if (self.identity) |identity| {
-                if (!(try self.server.restoreJobAllowed(alloc, identity, job_id))) return null;
-            }
-            var response = try self.server.handlePublicRestoreJob(job_id, cancel_job);
+            var response = try self.server.handlePublicRestoreJob(job_id, cancel_job, self.identity);
             defer response.deinit(self.server.alloc);
             if (response.status == 404) return null;
             if (response.status < 200 or response.status >= 300) return error.RestoreJobUnavailable;
@@ -2316,6 +2320,44 @@ fn appendSseJsonEvent(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)
     try out.appendSlice(alloc, "data: ");
     try out.appendSlice(alloc, body);
     try out.appendSlice(alloc, "\n\n");
+}
+
+fn appendRestoreOptions(alloc: std.mem.Allocator, args: std.json.Value, body: *std.json.ObjectMap) !void {
+    if (args.object.get("destinationPrimaryKeyPolicyId")) |policy| {
+        if (policy != .string or policy.string.len != 32 or
+            std.mem.indexOfNone(u8, policy.string, "0123456789abcdef") != null)
+            return error.InvalidDestinationPolicy;
+        try body.put(alloc, "destination_primary_key_policy_id", policy);
+    }
+    // Mapping entries already use the HTTP schema's snake_case field names.
+    if (args.object.get("routineMappings")) |mappings| {
+        if (mappings != .array) return error.InvalidRoutineMappings;
+        try body.put(alloc, "routine_mappings", mappings);
+    }
+}
+
+test "MCP restore forwards destination policy and routine mappings without falling back on malformed options" {
+    const alloc = std.testing.allocator;
+    var body = std.json.ObjectMap.empty;
+    defer body.deinit(alloc);
+    const policy = "0123456789abcdef0123456789abcdef";
+    const args = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"destinationPrimaryKeyPolicyId":"0123456789abcdef0123456789abcdef",
+        \\"routineMappings":[{"source_metadata_incarnation":"0123456789abcdef0123456789abcdef","source_routine_id":"1","destination_routine_id":"2"}]}
+    , .{});
+    defer args.deinit();
+    try appendRestoreOptions(alloc, args.value, &body);
+    try std.testing.expectEqualStrings(policy, body.get("destination_primary_key_policy_id").?.string);
+    const mapping = body.get("routine_mappings").?.array.items[0];
+    try std.testing.expectEqualStrings("2", jsonStringArg(mapping, "destination_routine_id").?);
+    for ([_][]const u8{ "{\"destinationPrimaryKeyPolicyId\":null}", "{\"destinationPrimaryKeyPolicyId\":1}", "{\"destinationPrimaryKeyPolicyId\":\"bad\"}" }) |raw| {
+        const invalid = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer invalid.deinit();
+        try std.testing.expectError(error.InvalidDestinationPolicy, appendRestoreOptions(alloc, invalid.value, &body));
+    }
+    const invalid = try std.json.parseFromSlice(std.json.Value, alloc, "{\"routineMappings\":null}", .{});
+    defer invalid.deinit();
+    try std.testing.expectError(error.InvalidRoutineMappings, appendRestoreOptions(alloc, invalid.value, &body));
 }
 
 fn jsonStringArg(value: std.json.Value, key: []const u8) ?[]const u8 {

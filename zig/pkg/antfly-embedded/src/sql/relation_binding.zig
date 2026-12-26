@@ -38,6 +38,9 @@ pub const Column = struct {
     domain_view: ?*const @import("../schema/domain_value.zig").View = null,
     nullable: bool,
     visible: bool = true,
+    /// A protected input remains addressable by explicit references and
+    /// NATURAL discovery. A star must not project its decrypted value.
+    managed_private: bool = false,
     /// Original USING keys remain available to qualified names and stars.
     unqualified_visible: bool = true,
     read_type_guard: bool = false,
@@ -78,6 +81,11 @@ pub fn expandWildcards(alloc: Allocator, columns: []const Column, projections: [
             count += 1;
             if (count > max_output_columns) return error.SqlProgramLimitExceeded;
         }
+        // An empty projection would be interpreted as another implicit
+        // star by the next binding stage. Never widen a private-only star.
+        if (count == before and projection.field.len == 0) {
+            for (columns) |column| if (column.managed_private) return error.UndefinedColumn;
+        }
         if (projection.field.len != 0 and count == before)
             return if (Builder.containsQualifier(columns, projection.field)) error.UndefinedColumn else error.UndefinedTable;
     }
@@ -100,7 +108,7 @@ pub fn expandWildcards(alloc: Allocator, columns: []const Column, projections: [
 }
 
 fn wildcardMatches(columns: []const Column, column: Column, projection: ast.Projection, default_qualifier: ?[]const u8) bool {
-    if (!column.visible) return false;
+    if (!column.visible or column.managed_private) return false;
     const qualifier = if (projection.field.len != 0) projection.field else default_qualifier orelse return column.outer_level == 0 and column.unqualified_visible;
     for (columns) |other| if (other.outer_level < column.outer_level and qualifierMatches(other, qualifier)) return false;
     return qualifierMatches(column, qualifier);
@@ -149,7 +157,7 @@ pub const Node = struct {
             // cells (including fallible virtual row-envelope conversions).
             demanded: ?[]bool = null,
         },
-        unnest: struct { source: *const Node, arrays: []const scalar.Program, ordinality: bool },
+        unnest: struct { armor_headers: bool = false, source: *const Node, arrays: []const scalar.Program, ordinality: bool },
         join: struct { output_order: ?[]const usize = null, estimated_rows: ?u64 = null, kind: ast.JoinKind, left: *const Node, right: *const Node, condition: ?scalar.Program, left_keys: []const scalar.Program, right_keys: []const scalar.Program, correlation: bool = false, membership: ?struct { correlations: usize } = null },
         apply: struct { id: usize, kind: ast.JoinKind, left: *const Node, right: *const Node, condition: ?scalar.Program, demand: ?scalar.Program = null, single_row: bool = false },
         query: struct {
@@ -1153,7 +1161,11 @@ const Builder = struct {
                     spec.order = order;
                 }
                 var aggregate = part.aggregate;
-                if (self.bind_catalog_calls and aggregate == null and !part.operator and !scalar.builtinFunction(part.name) and @import("aggregate_binding.zig").aggregateKind(part.name) == null and @import("aggregate_binding.zig").orderedKind(part.name) == null) {
+                // Window binding owns recognized built-ins, including the
+                // row_number() synthesized for DISTINCT ON. A user routine
+                // with the same name without OVER still needs catalog lookup.
+                const builtin_window = part.window != null and std.meta.stringToEnum(@import("window_binding.zig").Kind, part.name) != null;
+                if (self.bind_catalog_calls and aggregate == null and !part.operator and !builtin_window and !scalar.builtinFunction(part.name) and @import("aggregate_binding.zig").aggregateKind(part.name) == null and @import("aggregate_binding.zig").orderedKind(part.name) == null) {
                     const resolver = self.backend.routine_resolver orelse if (self.backend.parameter_invocation) |invocation| invocation.routine_resolver else null;
                     if (resolver) |provider| if (provider.resolve_aggregate) |lookup| {
                         const order_count = if (part.within_group) |clause| clause.orders.len else 0;
@@ -1776,9 +1788,9 @@ const Builder = struct {
             .unnest => |function| blk: {
                 // PostgreSQL's zipped multi-array form is grammar sugar, not
                 // an overload of the schema-qualified single-array function.
-                if (function.qualified and function.args.len != 1) return error.SqlUndefinedFunction;
+                if ((function.qualified or function.armor_headers) and function.args.len != 1) return error.SqlUndefinedFunction;
                 if (function.args.len == 0 or function.args.len > 1024) return error.SqlProgramLimitExceeded;
-                const width = function.args.len + @intFromBool(function.ordinality);
+                const width = (if (function.armor_headers) @as(usize, 2) else function.args.len) + @intFromBool(function.ordinality);
                 if (function.columns.len > width) return error.InvalidSqlParameters;
                 const source = try self.withOuter(try self.node(&.{}, .singleton));
                 const types = try self.scalarColumns(source.columns);
@@ -1788,6 +1800,26 @@ const Builder = struct {
                     const expression_ = try self.expression(source.columns, arg, &.{});
                     const symbolic = if (self.shape_only) try self.inferenceExpression(expression_, source.columns) else expression_;
                     const output = try scalar.inferOutputWithInvocation(self.alloc, symbolic, if (self.shape_only) self.shape_columns.items else types, self.parameters, self.backend.parameter_invocation);
+                    if (function.armor_headers) {
+                        if (output.kind != null and output.kind != .string) return error.SqlUndefinedFunction;
+                        if (self.shape_only) {
+                            try self.constraints.append(self.alloc, .{ .expression = symbolic, .expected = .string });
+                        } else {
+                            programs[index] = try scalar.bindExpectedWithSettings(self.alloc, expression_, types, self.parameters, .string, .{ .invocation = self.backend.parameter_invocation }, self.backend.settings_view);
+                        }
+                        for (columns[0..2], 0..) |*header, i| {
+                            header.* = .{
+                                .name = if (i < function.columns.len) function.columns[i] else if (i == 0) "key" else "value",
+                                .internal = try self.internal(),
+                                .qualifier = function.alias orelse "pgp_armor_headers",
+                                .type = .string,
+                                .element_type = .text,
+                                .nullable = true,
+                                .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = .string, .element_type = .text, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null,
+                            };
+                        }
+                        continue;
+                    }
                     if (output.kind == null) return error.SqlAmbiguousFunction;
                     if (output.kind != .array) return error.SqlUndefinedFunction;
                     const element = output.element_type orelse return error.SqlAmbiguousFunction;
@@ -1807,7 +1839,7 @@ const Builder = struct {
                     }
                 }
                 if (function.ordinality) columns[width - 1] = .{ .name = if (function.columns.len == width) function.columns[width - 1] else "ordinality", .internal = try self.internal(), .qualifier = function.alias orelse "unnest", .type = .integer, .element_type = .int64, .nullable = false, .origin = if (self.shape_only) try self.scalarNode(.{ .cast = .{ .type = .integer, .operand = try self.scalarNode(.{ .literal = .null }) } }) else null };
-                break :blk try self.node(columns, if (self.shape_only) .singleton else .{ .unnest = .{ .source = source, .arrays = programs, .ordinality = function.ordinality } });
+                break :blk try self.node(columns, if (self.shape_only) .singleton else .{ .unnest = .{ .armor_headers = function.armor_headers, .source = source, .arrays = programs, .ordinality = function.ordinality } });
             },
             .table => |reference| blk: {
                 if (reference.prepared_rows and std.mem.eql(u8, reference.name.table, prepared_scope_name)) {
@@ -2068,6 +2100,12 @@ const Builder = struct {
                 const fields = try self.alloc.alloc([]const u8, table.columns.len);
                 for (table.columns, columns[0..table.columns.len], source_columns[0..table.columns.len], fields, 0..) |column, *out, *source_name, *field_name, position| {
                     out.* = .{ .name = try self.alloc.dupe(u8, column.name), .internal = try self.internal(), .qualifier = reference.alias orelse reference.name.table, .scope = physicalScope(table, reference.name, reference.alias != null), .type = column.type, .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = column.enum_view, .domain_view = scalar.domainViewOf(column), .temporal_kind = column.temporal_kind, .read_type_guard = column.read_type_guard, .nullable = column.nullable };
+                    for (table.managed_private_projections) |name| {
+                        if (std.mem.eql(u8, column.name, name)) {
+                            out.managed_private = true;
+                            break;
+                        }
+                    }
                     source_name.* = column.name;
                     field_name.* = column.path;
                     if (self.capture_dependencies) try self.dependency_origins.put(self.alloc, out.internal, .{ .table_id = table.id, .column = column, .ordinal = @intCast(position), .virtual = false });
@@ -2121,6 +2159,7 @@ const Builder = struct {
                 break :blk result;
             },
             .join => |join| blk: {
+                const first_scan = self.scans.items.len;
                 const left = try self.relation(join.left, scope, depth + 1);
                 const lateral = join.right.* == .unnest or (join.right.* == .derived and join.right.derived.lateral);
                 var apply_id: ?usize = null;
@@ -2151,6 +2190,16 @@ const Builder = struct {
                 for (left.columns) |a| for (right.columns) |b| if (a.qualifier.len != 0 and std.mem.eql(u8, a.qualifier, b.qualifier)) return error.DuplicateSqlAlias;
                 if (join.keys != .none) {
                     if (join.condition != null or join.membership != null or join.demand != null or join.single_row or join.kind == .cross) return error.InvalidSqlBackendResponse;
+                    // An omitted protected column must never silently weaken
+                    // NATURAL into a join on just the remaining public keys.
+                    if (join.keys == .natural) for (self.scans.items[first_scan..]) |scan| {
+                        if (scan.table.managed_relational == null) continue;
+                        const peer_id = scan.table.managed_natural_peer_id orelse return error.Forbidden;
+                        if (left.operation != .scan or right.operation != .scan) return error.Forbidden;
+                        const l = self.scans.items[left.operation.scan.index].table.id;
+                        const r = self.scans.items[right.operation.scan.index].table.id;
+                        if (peer_id != (if (scan.table.id == l) r else l)) return error.CatalogGenerationChanged;
+                    };
                     break :blk try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
                 }
                 const columns = try self.joinColumns(left, right, join.kind);
@@ -2241,7 +2290,9 @@ const Builder = struct {
         }
         for (source.columns, columns[names.len..], projections[names.len..]) |input, *column, *projection| {
             column.* = input;
-            for (names) |name| if (std.mem.eql(u8, input.name, name)) {
+            for (names, 0..) |name, i| if (std.mem.eql(u8, input.name, name)) {
+                // A merged key can return either side on an outer join.
+                if (input.unqualified_visible and input.managed_private) columns[i].managed_private = true;
                 column.unqualified_visible = false;
                 break;
             };
@@ -3593,14 +3644,28 @@ test "SQL user aggregate catalog routing includes ordinary ORDER BY FILTER and i
     const a = std.testing.allocator;
     const callbacks = struct {
         fn function(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const @import("routine_bindings.zig").Argument) anyerror!*const @import("routine_bindings.zig").Resolved {
-            unreachable;
+            return error.Forbidden;
         }
         fn aggregate(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const @import("routine_bindings.zig").Argument) anyerror!?*const @import("routine_bindings.zig").Aggregate {
-            unreachable;
+            return error.Forbidden;
         }
     };
     var context: u8 = 0;
     const resolver: @import("routine_bindings.zig").Resolver = .{ .ptr = &context, .resolve = callbacks.function, .resolve_aggregate = callbacks.aggregate };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var builder: Builder = .{
+        .alloc = arena.allocator(),
+        .backend = .{ .ptr = &context, .routine_resolver = resolver, .vtable = undefined },
+        .parameters = &.{},
+    };
+    _ = try builder.expression(&.{}, &.{ .call = .{ .name = "row_number", .args = &.{}, .window = .{} } }, &.{});
+    for ([_]ast.Scalar{
+        .{ .call = .{ .name = "row_number", .args = &.{} } },
+        .{ .call = .{ .name = "custom_aggregate", .args = &.{}, .window = .{} } },
+        .{ .call = .{ .name = "private\x00row_number", .args = &.{}, .window = .{} } },
+    }) |call| try std.testing.expectError(error.Forbidden, builder.expression(&.{}, &call, &.{}));
+
     const queries = [_][]const u8{
         "SELECT first_value_text(value ORDER BY sort_key) FROM aggregate_rows",
         "SELECT first_value_text(value) FILTER(WHERE id>1) FROM aggregate_rows",

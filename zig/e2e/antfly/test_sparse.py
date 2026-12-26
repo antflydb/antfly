@@ -580,7 +580,11 @@ def test_semantic_query_embedding_template_supports_remote_text(
             # retries instead of collapsing the failure to an opaque None.
             result = table_api.query_table(table_name, query)
         assert result is not None
-        assert _top_hit_ids(result)[0] == "doc:a"
+        # A chunk hit carries the source document in its hierarchy.
+        # Source-level results identify the document directly.
+        first = result["responses"][0]["hits"]["hits"][0]
+        source = first.get("hierarchy", {}).get("parent_doc_key") or first["_id"]
+        assert source == "doc:a", first
     finally:
         text_server.stop()
 

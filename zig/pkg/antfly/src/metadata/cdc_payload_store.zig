@@ -27,16 +27,19 @@ pub const Binding = struct {
         config: @import("../api/http_server.zig").ApiHttpServerConfig,
         override: ?retention.Store,
     ) !Binding {
-        if (override) |store| return .{ .store = store };
-        for ([_]?retention.Store{ config.pgwire_spool_store, config.document_artifact_store }) |candidate| {
-            if (candidate) |store| if (retention.supportsRetention(store)) return .{ .store = store };
-        }
-        const node = config.node_config orelse return .{};
-        const wire = node.pgwire orelse return .{};
-        const spool = wire.replication_spool orelse return .{};
+        const wire = config.pgwire orelse if (config.node_config) |node| node.pgwire else null;
+        const configured = if (wire) |pgwire| pgwire.replication_spool else null;
+        const spool = configured orelse {
+            if (override) |store| return .{ .store = store };
+            for ([_]?retention.Store{ config.pgwire_spool_store, config.document_artifact_store }) |candidate| {
+                if (candidate) |store| if (retention.supportsRetention(store)) return .{ .store = store };
+            }
+            return .{};
+        };
+        if (override != null or config.pgwire_spool_store != null) return error.PgSpoolStorageUnsupported;
         const files = try a.create(FsStore);
         errdefer a.destroy(files);
-        files.* = try FsStore.initExisting(a, spool.directory);
+        files.* = try FsStore.openReplicationSpool(a, spool.directory, spool.keyring_path);
         errdefer files.deinit();
         return .{
             .store = try files.sharedSpoolArtifactStore(spool.namespace, .{}),

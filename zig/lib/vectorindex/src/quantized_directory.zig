@@ -951,36 +951,44 @@ pub const View = struct {
 
 pub const Reader = struct {
     data: []const u8,
+    index_data: []const u8,
     dims: usize,
     metric: u8,
     posting_count: usize,
     index_offset: usize,
     index_checksum: u32,
+    routing_flags: u8,
     admission_stats: AdmissionStats,
 
     pub fn init(data: []const u8) !Reader {
-        if (data.len < header_size or !std.mem.eql(u8, data[0..4], &magic)) return error.InvalidQuantizedDirectory;
+        if (data.len < header_size) return error.InvalidQuantizedDirectory;
         if (@intFromPtr(data.ptr) % @alignOf(u64) != 0) return error.MisalignedQuantizedDirectory;
-        const encoded_version = readU16(data, 4);
-        if (encoded_version != version)
-            return error.UnsupportedQuantizedDirectoryVersion;
-        const dims: usize = readU32(data, 8);
-        const posting_count = std.math.cast(usize, readU64(data, 16)) orelse return error.QuantizedDirectoryTooLarge;
-        const index_offset = std.math.cast(usize, readU64(data, 24)) orelse return error.QuantizedDirectoryTooLarge;
-        const index_bytes = std.math.mul(usize, posting_count, index_entry_size) catch return error.InvalidQuantizedDirectory;
-        if (dims == 0 or index_offset < header_size or index_offset > data.len or index_bytes != data.len - index_offset) {
+        const index = try indexRegion(data[0..header_size], data.len);
+        return initParts(data[0..header_size], data[index.offset..], index.offset, data);
+    }
+
+    const IndexRegion = struct { offset: usize, len: usize };
+
+    fn indexRegion(header: []const u8, length: usize) !IndexRegion {
+        if (header.len != header_size or !std.mem.eql(u8, header[0..4], &magic)) return error.InvalidQuantizedDirectory;
+        if (readU16(header, 4) != version) return error.UnsupportedQuantizedDirectoryVersion;
+        const count = std.math.cast(usize, readU64(header, 16)) orelse return error.QuantizedDirectoryTooLarge;
+        const offset = std.math.cast(usize, readU64(header, 24)) orelse return error.QuantizedDirectoryTooLarge;
+        const len = std.math.mul(usize, count, index_entry_size) catch return error.InvalidQuantizedDirectory;
+        if (readU32(header, 8) == 0 or offset < header_size or offset > length or len != length - offset)
             return error.InvalidQuantizedDirectory;
-        }
-        const index_checksum = readU32(data, 12);
-        if (Crc32.hash(data[index_offset..]) != index_checksum) {
-            return error.QuantizedDirectoryIndexChecksumMismatch;
-        }
+        return .{ .offset = offset, .len = len };
+    }
+
+    fn initParts(header: []const u8, index_data: []const u8, index_offset: usize, data: []const u8) !Reader {
+        const posting_count = index_data.len / index_entry_size;
+        if (Crc32.hash(index_data) != readU32(header, 12)) return error.QuantizedDirectoryIndexChecksumMismatch;
         var previous_id: u64 = 0;
         var previous_offset: usize = 0;
         for (0..posting_count) |index| {
-            const cursor = index_offset + index * index_entry_size;
-            const posting_id = readU64(data, cursor);
-            const offset = std.math.cast(usize, readU64(data, cursor + 8)) orelse return error.InvalidQuantizedDirectory;
+            const cursor = index * index_entry_size;
+            const posting_id = readU64(index_data, cursor);
+            const offset = std.math.cast(usize, readU64(index_data, cursor + 8)) orelse return error.InvalidQuantizedDirectory;
             if (posting_id == 0 or (index != 0 and posting_id <= previous_id) or
                 offset < header_size or offset % entry_alignment != 0 or
                 offset > index_offset -| entry_header_size or (index != 0 and offset <= previous_offset))
@@ -992,12 +1000,14 @@ pub const Reader = struct {
         }
         return .{
             .data = data,
-            .dims = dims,
-            .metric = data[6],
+            .dims = readU32(header, 8),
+            .index_data = index_data,
+            .metric = header[6],
             .posting_count = posting_count,
             .index_offset = index_offset,
-            .index_checksum = index_checksum,
-            .admission_stats = try decodeAdmissionStats(data),
+            .index_checksum = readU32(header, 12),
+            .routing_flags = header[7],
+            .admission_stats = try decodeAdmissionStats(header),
         };
     }
 
@@ -1006,27 +1016,27 @@ pub const Reader = struct {
     }
 
     fn indexId(self: Reader, index: usize) u64 {
-        return readU64(self.data, self.index_offset + index * index_entry_size);
+        return readU64(self.index_data, index * index_entry_size);
     }
 
     fn indexOffset(self: Reader, index: usize) usize {
-        return @intCast(readU64(self.data, self.index_offset + index * index_entry_size + 8));
+        return @intCast(readU64(self.index_data, index * index_entry_size + 8));
     }
 
     fn indexChecksum(self: Reader, index: usize) u32 {
-        return readU32(self.data, self.index_offset + index * index_entry_size + 16);
+        return readU32(self.index_data, index * index_entry_size + 16);
     }
 
     fn projectionRange(self: Reader, index: usize) ProjectionRange {
-        const cursor = self.index_offset + index * index_entry_size;
-        return .{ .start = readU64(self.data, cursor + 36), .len = readU64(self.data, cursor + 44) };
+        const cursor = index * index_entry_size;
+        return .{ .start = readU64(self.index_data, cursor + 36), .len = readU64(self.index_data, cursor + 44) };
     }
 
     fn indexScanBytes(self: Reader, index: usize) ScanBytes {
-        const cursor = self.index_offset + index * index_entry_size;
+        const cursor = index * index_entry_size;
         return .{
-            .unfiltered = readU64(self.data, cursor + 20),
-            .filtered = readU64(self.data, cursor + 28),
+            .unfiltered = readU64(self.index_data, cursor + 20),
+            .filtered = readU64(self.index_data, cursor + 28),
         };
     }
 
@@ -1047,6 +1057,7 @@ pub const Reader = struct {
         const start = self.indexOffset(index);
         const end = if (index + 1 < self.posting_count) self.indexOffset(index + 1) else self.index_offset;
         if (start > end or end > self.index_offset) return error.InvalidQuantizedDirectory;
+        if (self.data.len < end) return error.QuantizedEntryRequiresLease;
         return self.data[start..end];
     }
 
@@ -1082,8 +1093,8 @@ pub const Reader = struct {
         if (count == 0 or width == 0) return error.InvalidQuantizedDirectory;
         const flags = readU32(entry, 20);
         if (flags & entry_flag_member_ids == 0) {
-            if (self.data[7] == all_rows_have_members) return error.InvalidQuantizedDirectory;
-            if (self.data[7] == canonical_routing_width and width != try std.math.divCeil(usize, self.dims, 64))
+            if (self.routing_flags == all_rows_have_members) return error.InvalidQuantizedDirectory;
+            if (self.routing_flags == canonical_routing_width and width != try std.math.divCeil(usize, self.dims, 64))
                 return error.InvalidQuantizedDirectory;
         }
         const omitted_l2_centroid_dots = flags & entry_flag_omitted_l2_centroid_dots != 0;
@@ -1280,6 +1291,9 @@ pub const VerifiedReader = struct {
 
     alloc: Allocator,
     reader: Reader,
+    owns_metadata: bool = true,
+    owned_index: ?[]u8 = null,
+    range: ?@import("posting_segment.zig").VerifiedReader.ValueRange = null,
     verification: []std.atomic.Value(u8),
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
@@ -1304,10 +1318,35 @@ pub const VerifiedReader = struct {
         return initMetadata(alloc, reader, null);
     }
 
+    pub fn initRange(alloc: Allocator, source: @import("posting_segment.zig").VerifiedReader.ValueRange, max_bytes: usize) !VerifiedReader {
+        var header: [header_size]u8 = undefined;
+        try source.readInto(0, &header);
+        const region = try Reader.indexRegion(&header, source.len);
+        const count = region.len / index_entry_size;
+        const metadata = region.len +| count *| (@sizeOf(std.atomic.Value(u8)) + @sizeOf(usize)) +| @sizeOf(usize);
+        if (metadata > max_bytes) return error.ProtectedPostingGenerationTooLarge;
+        const bytes = try alloc.alloc(u8, region.len);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
+        try source.readInto(region.offset, bytes);
+        const reader = try Reader.initParts(&header, bytes, region.offset, &.{});
+        for (0..count) |i| {
+            const end = if (i + 1 < count) reader.indexOffset(i + 1) else reader.index_offset;
+            if (end - reader.indexOffset(i) > max_query_bytes - header_size - entry_alignment - index_entry_size) return error.ProtectedPostingGenerationTooLarge;
+        }
+        var result = try initMetadata(alloc, reader, null);
+        result.range = source;
+        result.owned_index = bytes;
+        return result;
+    }
+
     /// The caller independently pins the identical immutable mapping for
     /// the successor lifetime. Only decoded metadata is reusable. Verification
     /// state and query coordination belong to each reader independently.
     pub fn reopenPinned(self: *const VerifiedReader, alloc: Allocator) !VerifiedReader {
+        if (self.range != null) return error.QuantizedEntryRequiresLease;
         var next = try initMetadata(alloc, self.reader, self.projection_offsets);
         next.singleton_membership = self.singleton_membership;
         return next;
@@ -1325,9 +1364,10 @@ pub const VerifiedReader = struct {
             offsets[0] = 0;
             for (0..reader.posting_count) |index| {
                 const range = reader.projectionRange(index);
-                const entry = try reader.entryBytes(index);
-                if (range.len > entry.len) return error.InvalidQuantizedDirectory;
-                const rows = if (reader.dims == 0) 0 else range.len / (@as(u64, reader.dims) * 2);
+                const start = reader.indexOffset(index);
+                const end = if (index + 1 < reader.posting_count) reader.indexOffset(index + 1) else reader.index_offset;
+                if (range.start > end - start or range.len > end - start - range.start) return error.InvalidQuantizedDirectory;
+                const rows = if (reader.data.len == 0) 0 else range.len / (@as(u64, reader.dims) * 2);
                 offsets[index + 1] = try std.math.add(usize, offsets[index], std.math.cast(usize, rows) orelse return error.InvalidQuantizedDirectory);
             }
         }
@@ -1336,7 +1376,19 @@ pub const VerifiedReader = struct {
         return .{ .alloc = alloc, .reader = reader, .verification = verification, .projection_offsets = offsets, .projection_verification = rows };
     }
 
+    /// The enclosing retained segment owns and pins all metadata and ciphertext.
+    pub fn borrow(self: VerifiedReader) VerifiedReader {
+        var result = self;
+        result.owns_metadata = false;
+        return result;
+    }
+
     pub fn deinit(self: *VerifiedReader) void {
+        if (!self.owns_metadata) return;
+        if (self.owned_index) |bytes| {
+            std.crypto.secureZero(u8, bytes);
+            self.alloc.free(bytes);
+        }
         self.hot.deinit(self.verification.len);
         self.alloc.free(self.pending);
         if (@import("builtin").is_test) if (self.residency) |*budget| budget.deinit(self.alloc);
@@ -1422,7 +1474,8 @@ pub const VerifiedReader = struct {
     /// out that layout conservatively. Fall back to a verified payload for
     /// ambiguous entries, including small leaves with significant padding.
     fn couldBeMemberless(self: *const VerifiedReader, index: usize, charge: u64) !bool {
-        const len = (try self.reader.entryBytes(index)).len;
+        const location = self.locationAt(index) orelse return error.InvalidQuantizedDirectory;
+        const len = location.len;
         const dims: u64 = self.reader.dims;
         const prefix = std.mem.alignForward(u64, entry_header_size + dims * @sizeOf(f32), @alignOf(u64));
         if (charge > len -| prefix) return error.InvalidQuantizedDirectory;
@@ -1436,7 +1489,7 @@ pub const VerifiedReader = struct {
             // per row, then less than one alignment unit of padding.
             const scalars = count * 4 * @sizeOf(f32);
             const column = count * @sizeOf(u64);
-            if (self.reader.data[7] == canonical_routing_width) {
+            if (self.reader.routing_flags == canonical_routing_width) {
                 const expected = scalars + column * ((dims + 63) / 64);
                 if (remaining >= expected and remaining - expected < entry_alignment) return true;
                 continue;
@@ -1455,7 +1508,7 @@ pub const VerifiedReader = struct {
             return;
         }
         const charge = self.scanBytesAt(0, false);
-        self.singleton_membership = if (charge == 0) .absent else if (self.reader.data[7] == all_rows_have_members or !try self.couldBeMemberless(0, charge)) .members else .unknown;
+        self.singleton_membership = if (charge == 0) .absent else if (self.reader.routing_flags == all_rows_have_members or !try self.couldBeMemberless(0, charge)) .members else .unknown;
     }
 
     // Only the generation's resolved singleton owner can supply the ID
@@ -1483,9 +1536,14 @@ pub const VerifiedReader = struct {
         if (charge == 0) return false;
         // This hint only skips optional repair discovery. Serving still
         // verifies the entire entry and checks its member column.
-        if (self.reader.data[7] == all_rows_have_members) return true;
+        if (self.reader.routing_flags == all_rows_have_members) return true;
         if (!try self.couldBeMemberless(index, charge)) return true;
         if (payload_checks) |checks| checks.* += 1;
+        if (self.range != null) {
+            var owned = (try self.readOwned(self.alloc, posting_id)) orelse return error.InvalidQuantizedDirectory;
+            defer owned.deinit();
+            return owned.view.member_ids.len == owned.view.count;
+        }
         const view = try self.getAt(index, posting_id);
         return view.member_ids.len == view.count;
     }
@@ -1669,8 +1727,10 @@ pub const VerifiedReader = struct {
         alloc: Allocator,
         encoded: []align(entry_alignment) u8,
         view: View,
+        secret: bool = false,
 
         pub fn deinit(self: *OwnedView) void {
+            if (self.secret) std.crypto.secureZero(u8, self.encoded);
             self.alloc.free(self.encoded);
             self.* = undefined;
         }
@@ -1716,21 +1776,39 @@ pub const VerifiedReader = struct {
         posting_id: u64,
         entry: []const u8,
     ) !OwnedView {
-        const index = try self.verifyPrivateEntry(posting_id, entry);
+        return self.loadOwnedEntry(alloc, posting_id, entry);
+    }
+
+    fn loadOwnedEntry(self: *VerifiedReader, alloc: Allocator, posting_id: u64, input: ?[]const u8) !OwnedView {
+        const index = self.reader.findIndex(posting_id) orelse return error.InvalidQuantizedDirectory;
+        const location = self.entryLocation(posting_id) orelse return error.InvalidQuantizedDirectory;
+        if (self.verification[index].load(.acquire) == corrupt) return error.QuantizedDirectoryChecksumMismatch;
         const entry_offset = std.mem.alignForward(usize, header_size, entry_alignment);
-        const index_offset = std.math.add(usize, entry_offset, entry.len) catch
+        const index_offset = std.math.add(usize, entry_offset, location.len) catch
             return error.QuantizedDirectoryTooLarge;
         const total_len = std.math.add(usize, index_offset, index_entry_size) catch
             return error.QuantizedDirectoryTooLarge;
         const encoded = try alloc.alignedAlloc(u8, .fromByteUnits(entry_alignment), total_len);
-        errdefer alloc.free(encoded);
-        @memset(encoded, 0);
-        @memcpy(encoded[entry_offset..index_offset], entry);
+        errdefer {
+            if (self.range != null) std.crypto.secureZero(u8, encoded);
+            alloc.free(encoded);
+        }
+        const target = encoded[entry_offset..index_offset];
+        if (input) |bytes| {
+            if (bytes.len != target.len) return error.InvalidQuantizedDirectory;
+            @memcpy(target, bytes);
+        } else try self.range.?.readInto(@intCast(location.offset), target);
+        // A previous verification belonged to a different private buffer.
+        if (try self.reader.projectionRange(index).checksum(target) != self.reader.indexChecksum(index)) {
+            self.verification[index].store(corrupt, .release);
+            return error.QuantizedDirectoryChecksumMismatch;
+        }
+        @memset(encoded[0..entry_offset], 0);
 
         @memcpy(encoded[0..4], &magic);
         writeU16(encoded, 4, version);
         encoded[6] = self.reader.metric;
-        encoded[7] = self.reader.data[7];
+        encoded[7] = self.reader.routing_flags;
         writeU32(encoded, 8, @intCast(self.reader.dims));
         writeU64(encoded, 16, 1);
         writeU64(encoded, 24, @intCast(index_offset));
@@ -1749,7 +1827,13 @@ pub const VerifiedReader = struct {
         const standalone = try Reader.init(encoded);
         const view = (try standalone.get(posting_id)) orelse return error.InvalidQuantizedDirectory;
         if (view.projections) |plane| for (0..view.count) |row| try plane.validateRow(row);
-        return .{ .alloc = alloc, .encoded = encoded, .view = view };
+        return .{ .alloc = alloc, .encoded = encoded, .view = view, .secret = self.range != null };
+    }
+
+    fn readOwned(self: *VerifiedReader, a: Allocator, id: u64) !?OwnedView {
+        const loc = self.entryLocation(id) orelse return null;
+        if (self.range != null) return try self.loadOwnedEntry(a, id, null);
+        return try self.decodeOwnedEntry(a, id, self.reader.data[@intCast(loc.offset)..][0..loc.len]);
     }
 
     pub fn get(self: *VerifiedReader, posting_id: u64) !?View {
@@ -1797,6 +1881,7 @@ pub const VerifiedReader = struct {
     // mapped scoring plane, under the same claims as first verification.
     // A residency miss never changes integrity or visibility state.
     pub fn wantsOrderedRead(self: *const VerifiedReader, index: usize) bool {
+        if (self.range != null) return false;
         if (self.canGroupColdEntry(index)) return true;
         if (comptime @import("builtin").os.tag != .linux) return false;
         if (!self.refill_evicted or !self.mapped_checksum_reads or index >= self.verification.len or
@@ -1982,6 +2067,48 @@ pub const VerifiedReader = struct {
             try budget.pin(index + 2, try self.reader.entryBytes(index));
         };
         return view;
+    }
+};
+
+pub const max_query_bytes = 64 * 1024 * 1024;
+
+/// Ranged leaf views are stable until the query releases its transaction.
+/// Native mmap directories already provide generation-stable slices.
+pub const QueryViews = struct {
+    const Key = struct { reader: usize, id: u64 };
+    entries: std.AutoHashMapUnmanaged(Key, VerifiedReader.OwnedView) = .empty,
+    resident_bytes: usize = 0,
+
+    pub fn deinit(self: *QueryViews, alloc: Allocator) void {
+        var entries = self.entries.valueIterator();
+        while (entries.next()) |entry| entry.deinit();
+        self.entries.deinit(alloc);
+        self.* = .{};
+    }
+
+    fn mapCharge(count: usize) usize {
+        return if (count == 0) 0 else @max(16, count * 4) * (@sizeOf(Key) + @sizeOf(VerifiedReader.OwnedView) + 1);
+    }
+
+    pub fn charge(self: *const QueryViews) usize {
+        return self.resident_bytes + mapCharge(self.entries.count());
+    }
+
+    pub fn get(self: *QueryViews, alloc: Allocator, reader: *VerifiedReader, id: u64, limit: usize) !?View {
+        if (reader.range == null) return reader.get(id);
+        const key: Key = .{ .reader = @intFromPtr(reader), .id = id };
+        if (self.entries.getPtr(key)) |entry| return entry.view;
+        const location = reader.entryLocation(id) orelse return null;
+        const size = std.mem.alignForward(usize, header_size, entry_alignment) +| location.len +| index_entry_size;
+        // Leave room for the hash table through its next doubling. The table
+        // uses at most four slots per live entry, including its initial group.
+        const metadata = mapCharge(@as(usize, self.entries.count()) + 1);
+        if (size +| metadata > limit -| self.resident_bytes) return error.ResourceBudgetExceeded;
+        try self.entries.ensureUnusedCapacity(alloc, 1);
+        const entry = (try reader.readOwned(alloc, id)) orelse return error.InvalidQuantizedDirectory;
+        self.entries.putAssumeCapacity(key, entry);
+        self.resident_bytes += entry.encoded.len;
+        return entry.view;
     }
 };
 
@@ -2281,7 +2408,7 @@ const HotLeaves = struct {
         if (!self.reserve(charge, false)) return null;
         var published = false;
         defer if (!published) self.release(charge);
-        const index_bytes = reader.data[reader.index_offset..];
+        const index_bytes = reader.index_data;
         // On Linux skip cold indexes, including when residency is unknown.
         // Keep the original checksum to avoid fetching a separate header page.
         if (comptime @import("builtin").os.tag == .linux) {

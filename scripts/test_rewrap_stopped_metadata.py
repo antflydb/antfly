@@ -1,0 +1,798 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+
+import pytest
+import rewrap_stopped_metadata as rotate
+from recovery.envelope_rotation import InvalidRotation
+
+
+@pytest.fixture
+def voter(tmp_path, monkeypatch, request):
+    root = tmp_path.resolve() / "voter"
+    command = [
+        "--root",
+        str(root),
+        "--antfly",
+        sys.executable,
+        "--node",
+        "2",
+        "--incarnation",
+        "ab" * 16,
+    ]
+    raft = getattr(request, "param", "quepaxa") == "raft"
+    if raft:
+        command.extend(["--backend", "raft"])
+    targets = (
+        rotate.raft_catalog_stores(2).values()
+        if raft
+        else rotate.catalog_targets(2, "00" * 32)
+    )
+    for i, target in enumerate(targets):
+        directory = root / target.path
+        directory.mkdir(parents=True)
+        (directory / "directory.key").write_bytes(target.role.encode())
+        (directory / "payload").write_bytes(b"data")
+        (directory / "wal.protection").write_bytes(bytes([i + 1]) * 64)
+        (directory / "wal").mkdir()
+        (directory / "wal/index").write_bytes(bytes([i + 1]) * 68)
+        (directory / "wal/checkpoint.index").write_bytes(bytes([i + 3]) * 68)
+        (directory / "wal/replay.index").write_bytes(bytes([i + 5]) * 84)
+        if raft and i:
+            continue
+        command.append("--" + target.role)
+        for j in (0, 1):
+            name = f"{target.role}-{j}"
+            path = tmp_path / name
+            path.write_text(
+                json.dumps(
+                    dict(active=name, keys=[dict(id=name, key=f"{2 * i + j:02x}" * 32)])
+                )
+            )
+            path.chmod(0o600)
+            command.append(str(path))
+
+    def verify(binary, path, owner, current, ids):
+        return dict(
+            store_id=owner,
+            sha256=hashlib.sha256((path / "directory.key").read_bytes()).hexdigest(),
+        )
+
+    def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
+        assert ring.name == envelope.read_text() + "-0"
+        assert kind in ("wal_protection", "wal_current", "wal_checkpoint", "wal_replay")
+        assert digest == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert envelope_digest == hashlib.sha256(envelope.read_bytes()).hexdigest()
+
+    monkeypatch.setattr("recovery.envelope_rotation.verify_directory_control", manifest)
+    monkeypatch.setattr("recovery.envelope_rotation.verify", verify)
+    writes = []
+    monkeypatch.setattr(rotate, "rewrap", lambda *args: writes.append(args))
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(rotate.run(command)))
+    approved = [
+        *command,
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        hashlib.sha256(plan.read_bytes()).hexdigest(),
+    ]
+    yield root, command, approved
+    assert not writes
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "plan",
+        "role",
+        "payload",
+        "missing",
+        "extra",
+        "owner",
+        "group",
+        "node",
+        "ring",
+        "alias",
+        "renamed",
+    ],
+)
+def test_refuses_stale_or_incomplete_plan_before_writing(voter, fault):
+    root, command, approved = voter
+    work = root.parent
+    if fault == "plan":
+        with (work / "plan").open("a") as f:
+            f.write(" ")
+    elif fault == "role":
+        approved[approved.index("--wal") + 1] = str(work / "metadata-0")
+    elif fault == "payload":
+        (root / "metadata/metadata-apply-store/payload").write_bytes(b"changed")
+    elif fault == "missing":
+        (root / "metadata/metadata-apply-store/directory.key").unlink()
+    elif fault == "extra":
+        (root / "directory.key").write_bytes(b"extra")
+    elif fault == "owner":
+        approved.extend(["--incarnation", "11" * 16])
+    elif fault == "group":
+        approved.extend(["--agent-group", "901"])
+    elif fault == "node":
+        approved.extend(["--node", "1"])
+    elif fault == "ring":
+        with (work / "wal-1").open("a") as f:
+            f.write(" ")
+    elif fault == "alias":
+        ring = work / "metadata-1"
+        data = json.loads(ring.read_bytes())
+        data["keys"][0]["key"] = "00" * 32
+        ring.write_text(json.dumps(data))
+        with pytest.raises(InvalidRotation, match="independent"):
+            rotate.run(command)
+    else:
+        root.rename(work / "moved")
+        root.mkdir()
+    with pytest.raises(InvalidRotation):
+        rotate.run([*approved, "--advance"])
+
+
+def test_advance_requires_approved_plan(voter):
+    _, command, approved = voter
+    with pytest.raises(InvalidRotation, match="pinned plan"):
+        rotate.run([*command, "--advance"])
+    assert rotate.run(approved)["pending"] == ["wal", "metadata"]
+
+
+@pytest.fixture
+def rotated_catalog(voter):
+    root, _, _ = voter
+    plan = json.loads((root.parent / "plan").read_bytes())
+    targets = (
+        rotate.raft_catalog_stores(2)
+        if plan.get("backend") == "raft"
+        else {
+            t.role: t
+            for t in rotate.catalog_targets(2, plan["incarnation"].encode().hex())
+        }
+    )
+    copies = []
+    rows = []
+    final = dict(plan, pending=[], stores={})
+    member = dict(voter="2", stores={})
+    for index, (role, target) in enumerate(targets.items()):
+        owner = target.owner
+        for i, document in enumerate((plan, final)):
+            key = plan["rings"][target.role][i]["id"]
+            row = document["stores"][role] = dict(
+                format="directory_key",
+                store_id=f"{index + 1:02x}" * 16,
+                index_format="primary",
+                envelope_cipher="aes256-gcm",
+                required_wal_cipher="aes256-gcm",
+                wrapping_key_id=key,
+                sha256=f"{2 * index + i:02x}" * 32,
+                key_dependency=dict(
+                    version=1,
+                    role="directory",
+                    scope="antfly/directory-primary-key/v1",
+                    member=owner,
+                    revision=1,
+                    key_reference=key,
+                    key_version=None,
+                    cipher="aes256-gcm",
+                    recovery="cold_reopen_and_read",
+                ),
+            )
+        envelope = root / target.path / "directory.key"
+        row["sha256"] = hashlib.sha256(envelope.read_bytes()).hexdigest()
+        copies.append(
+            dict(
+                path=str(root / target.path / "directory.key"),
+                ref=role,
+                recovery_profile="live",
+                format="directory_key",
+                owner=owner,
+                sha256=row["sha256"],
+            )
+        )
+        rows.append(
+            dict(
+                ref=role,
+                recovery_profile="live",
+                object_id=row["store_id"],
+                wrapping_key_id=key,
+                key_dependency=row["key_dependency"],
+            )
+        )
+        member["stores"][role] = key
+    from recovery.envelope_rotation import control_inventory, storage_controls
+
+    for envelope, receipt in zip(copies[:], rows[:], strict=True):
+        directory = Path(envelope["path"]).parent
+        for item in control_inventory(
+            dict(envelope, recovery_profile="live"),
+            storage_controls(directory, {}, require_logged=True),
+        ):
+            copies.append(item)
+            control = dict(
+                receipt,
+                ref=item["ref"],
+                kind=item["kind"],
+                manifest_id=0,
+                sequence=0,
+                envelope_sha256=item["envelope_sha256"],
+                manifest_cipher_counts={"aes256-gcm": 0},
+            )
+            if item["kind"] != "wal_protection":
+                control["wal_control_hex"] = Path(item["path"]).read_bytes().hex()
+            rows.append(control)
+    pin = dict(root=str(root), plan="plan", completion="completion")
+    docs = {"plan": json.dumps(plan).encode()}
+    final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+    return root, copies, rows, member, pin, docs, final
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "pending",
+        "pin",
+        "owner",
+        "role",
+        "key",
+        "audit",
+        "payload",
+        "group",
+        "missing",
+        "marker",
+        "current_key",
+        "current_owner",
+        "swapped",
+        "node",
+    ],
+)
+def test_fleet_matches_both_successors_to_cold_member(rotated_catalog, fault):
+    from recovery import voter_rotation as fleet
+
+    root, copies, rows, member, pin, docs, final = rotated_catalog
+    if fault == "pending":
+        final["pending"] = ["metadata"]
+    elif fault == "pin":
+        final["plan_sha256"] = "0" * 64
+    elif fault == "owner":
+        copies[0]["owner"] = copies[1]["owner"]
+    elif fault == "role":
+        final["stores"]["wal"] = final["stores"]["metadata"]
+    elif fault == "key":
+        member["stores"]["metadata"] = "metadata-0"
+    elif fault == "audit":
+        rows[1]["object_id"] = "f" * 32
+    elif fault == "payload":
+        final["payload_generation_sha256"] = "0" * 64
+    elif fault == "group":
+        final["agent_group"] = 901
+    elif fault == "missing":
+        del member["stores"]["wal"]
+    elif fault == "marker":
+        copies[2]["sha256"] = "f" * 64
+    elif fault == "current_key":
+        rows[3]["wrapping_key_id"] = "metadata-1"
+    elif fault == "current_owner":
+        copies[3]["owner"] = copies[1]["owner"]
+    elif fault == "swapped":
+        member["stores"] = {"metadata": "wal-1", "wal": "metadata-1"}
+    elif fault == "node":
+        member["voter"] = "3"
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])
+    )
+
+    def check():
+        _, rotations = fleet.reconcile(
+            entry, copies, dict(copies=rows), docs.__getitem__
+        )
+        assert rotations["metadata", 2].predecessors == {"wal-0", "metadata-0"}
+        fleet.require_live_roster(rotations, [member])
+
+    if fault:
+        with pytest.raises(ValueError):
+            check()
+    else:
+        check()
+
+
+@pytest.mark.parametrize("old", ["wal-0", "metadata-0"])
+def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
+    rotated_catalog, old
+):
+    from datetime import datetime, timedelta, UTC
+    import verify_key_retirement_evidence as evidence
+
+    root, copies, rows, member, pin, docs, final = rotated_catalog
+
+    def save(name, doc):
+        raw = json.dumps(doc).encode()
+        (root.parent / name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    (root.parent / "plan").write_bytes(docs["plan"])
+    pin["completion_sha256"] = save("completion", final)
+    now = datetime.now(UTC)
+
+    def stamp(offset):
+        return (now + timedelta(seconds=offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    inv = save("inventory", dict(version=1, copies=copies))
+    opened = {}
+    for copy, row in zip(copies, rows, strict=True):
+        row.update(
+            format=copy["format"],
+            expected_sha256=copy["sha256"],
+            envelope_cipher="aes256-gcm",
+            status="verified_other_key",
+        )
+        if copy["format"] != "directory_key":
+            continue
+        opened[row["ref"]] = dict(
+            store_id=row["object_id"],
+            envelope_sha256=copy["sha256"],
+            wrapping_key_id=row["wrapping_key_id"],
+        )
+    audit = dict(
+        audit=evidence.LOCAL,
+        started_at=stamp(-20),
+        completed_at=stamp(-10),
+        status=evidence.CLEAR,
+        inventory_sha256=inv,
+        retiring_keys=[old],
+        retiring_archive_ciphers=[],
+        copies=rows,
+        directory_envelope_coverage=[
+            dict(
+                path=str(root),
+                status="verified",
+                envelope_count=2,
+                metadata_wal_refs=sorted(
+                    item["ref"] for item in copies if "kind" in item
+                ),
+            )
+        ],
+    )
+    scope = dict(
+        id="local",
+        audit=evidence.LOCAL,
+        scope=dict(repository_roots=[], directory_envelope_roots=[str(root)]),
+        inventory="inventory",
+        inventory_sha256=inv,
+        report="audit",
+        report_sha256=save("audit", audit),
+        retiring_keys=[old],
+        retiring_archive_ciphers=[],
+        key_dependency_version=1,
+        voter_rotations=[pin],
+    )
+    plan = dict(
+        version=3,
+        not_before=stamp(-60),
+        valid_until=stamp(60),
+        require_audit_pins=True,
+        fleet_retiring_keys=[old],
+        scopes=[scope],
+    )
+
+    def check():
+        save("fleet", plan)
+        return evidence.reconcile(
+            root.parent / "fleet", lambda: now, dependency_manifest=True
+        )
+
+    blocked = check()
+    assert not blocked["fleet"]["unverified_scopes"], blocked["scopes"]
+    assert "cold voter recovery" in blocked["fleet"]["voter_recovery"]["reason"], (
+        blocked
+    )
+    member.update(cluster="fixture", rollout="rotation", scope_id="local")
+    cold = dict(
+        member,
+        stores=opened,
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
+        recovered_at=stamp(-5),
+        inventory_sha256=inv,
+    )
+    recovery = dict(
+        roster=[member],
+        path="cold",
+        sha256=save("cold", dict(version=1, voters=[cold])),
+    )
+    plan.update(version=4, voter_recovery=recovery)
+    verified = check()
+    assert verified["status"] == evidence.CLEAR, verified
+    resources = verified["dependency_manifest"]["scopes"][0]["resources"]
+    assert len(resources) == 10
+    for row in resources:
+        if row["resource"]["format"] != "directory_key":
+            continue
+        assert row["voter_recovery"]["rotation_plan_sha256"] == pin["plan_sha256"]
+    recovery["verify_mounted_files"] = True
+    mounted = check()
+    assert mounted["status"] == evidence.CLEAR, mounted
+    assert (
+        mounted["fleet"]["voter_recovery"]["mounted_files"]["verified_local_envelopes"]
+        == 2
+    )
+    unexpected = root / "wal/wal/replay-main.segments"
+    unexpected.write_bytes(b"unlisted")
+    assert check()["status"] == evidence.UNVERIFIED
+    unexpected.unlink()
+    assert check()["status"] == evidence.CLEAR
+    # A retained clone can have byte-identical envelopes and the same owner.
+    # It cannot establish in-place recovery of the approved live disk.
+    for i, directory in enumerate(
+        (root, root / "wal", root / "metadata/metadata-apply-store")
+    ):
+        original = root.parent / f"original-{i}"
+        directory.rename(original)
+        shutil.copytree(original, directory)
+        changed = check()
+        assert changed["status"] == evidence.UNVERIFIED, changed
+        assert (
+            "mounted metadata directories"
+            in changed["fleet"]["voter_recovery"]["reason"]
+        )
+        assert "dependency_manifest" not in changed
+        directory.rename(root.parent / f"clone-{i}")
+        original.rename(directory)
+    assert check()["status"] == evidence.CLEAR
+    cold["local_read"] = False
+    recovery["sha256"] = save("cold", dict(version=1, voters=[cold]))
+    assert check()["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("control", ["wal.protection", "wal/index"])
+@pytest.mark.parametrize("fault", ["missing", "short", "unauthenticated"])
+def test_both_metadata_controls_required_before_any_write(
+    voter, monkeypatch, control, fault
+):
+    root, command, approved = voter
+    path = root / "metadata/metadata-apply-store" / control
+    if fault == "missing":
+        path.unlink()
+    elif fault == "short":
+        path.write_bytes(b"short")
+    else:
+        from recovery import envelope_rotation
+
+        original = envelope_rotation.verify_directory_control
+
+        def reject(binary, source, *args):
+            if source == path:
+                raise ValueError("unauthenticated control")
+            original(binary, source, *args)
+
+        monkeypatch.setattr(envelope_rotation, "verify_directory_control", reject)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        rotate.run(command)
+    with pytest.raises(ValueError):
+        rotate.run([*approved, "--advance"])
+
+
+@pytest.mark.parametrize(
+    "kind", ["wal_current", "wal_protection", "wal_checkpoint", "wal_replay"]
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "duplicate",
+        "different-profile",
+        "missing-evidence",
+        "wrong-envelope-count",
+        "uncovered-root",
+        "other-envelope",
+        "different-store",
+    ],
+)
+def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
+    rotated_catalog, kind, fault
+):
+    import verify_key_retirement_evidence as evidence
+
+    root, copies, rows, _, _, _, _ = rotated_catalog
+    target = next(i for i, item in enumerate(copies) if item.get("kind") == kind)
+    for copy, row in zip(copies, rows, strict=True):
+        row.update(
+            format=copy["format"],
+            expected_sha256=copy["sha256"],
+            envelope_cipher="aes256-gcm",
+            status="verified_other_key",
+        )
+    audited = sorted(item["ref"] for item in copies if "kind" in item)
+    if fault == "missing":
+        del copies[target], rows[target]
+    elif fault == "duplicate":
+        copies.append(dict(copies[target], ref="duplicate"))
+        rows.append(dict(rows[target], ref="duplicate"))
+    elif fault == "different-profile":
+        copies[target]["recovery_profile"] = rows[target]["recovery_profile"] = (
+            "another"
+        )
+    elif fault == "other-envelope":
+        copies[target]["envelope"] = copies[1]["path"]
+    elif fault == "different-store":
+        rows[target]["object_id"] = rows[1]["object_id"]
+    raw = json.dumps(dict(version=1, copies=copies)).encode()
+    entry = dict(
+        audit=evidence.LOCAL,
+        scope={},
+        inventory=root.parent / "inventory",
+        inventory_sha256=hashlib.sha256(raw).hexdigest(),
+        key_dependency_version=1,
+    )
+    report = dict(
+        copies=rows,
+        directory_envelope_coverage=[
+            dict(
+                path=str(root),
+                status="verified",
+                envelope_count=2,
+                metadata_wal_refs=audited,
+            )
+        ],
+    )
+    if fault == "wrong-envelope-count":
+        report["directory_envelope_coverage"][0]["envelope_count"] = 1
+    elif fault == "uncovered-root":
+        report["directory_envelope_coverage"] = []
+    elif fault == "missing-evidence":
+        report["directory_envelope_coverage"][0]["metadata_wal_refs"].remove(
+            copies[target]["ref"]
+        )
+    if fault:
+        with pytest.raises(ValueError):
+            evidence.match_inventory(entry, report, raw)
+    else:
+        evidence.match_inventory(entry, report, raw)
+
+
+def test_approved_rotation_rejects_null_predecessor(voter):
+    root, _, approved = voter
+    plan = root.parent / "plan"
+    spec = json.loads(plan.read_bytes())
+    spec["stores"]["wal"] = None
+    plan.write_text(json.dumps(spec))
+    approved[-1] = hashlib.sha256(plan.read_bytes()).hexdigest()
+    with pytest.raises(InvalidRotation, match="changed metadata plan"):
+        rotate.run([*approved, "--advance"])
+
+
+def test_successful_command_without_replacement_cannot_advance(voter, monkeypatch):
+    _, _, approved = voter
+    monkeypatch.setattr(rotate, "rewrap", lambda *args: None)
+    with pytest.raises(InvalidRotation, match="left predecessor"):
+        rotate.run([*approved, "--advance"])
+    assert rotate.run(approved)["pending"] == ["wal", "metadata"]
+
+
+@pytest.mark.parametrize(
+    "generation", [None, "00" * 16, "AB" * 16, "ab" * 15, "cd" * 16]
+)
+def test_rebuilt_catalog_requires_explicit_generation(voter, generation):
+    root, command, _ = voter
+    marker = root / "quepaxa-generation.v1"
+    marker.write_text("ab" * 16)
+    args = [] if generation is None else ["--voter-generation", generation]
+    with pytest.raises(ValueError, match="generation"):
+        rotate.run(command + args)
+
+
+def test_rotation_binds_voter_generation_across_resume(voter):
+    root, command, _ = voter
+    marker = root / "quepaxa-generation.v1"
+    expected = "bc" * 16
+    args = command + ["--voter-generation", expected]
+    with pytest.raises(ValueError, match="generation"):
+        rotate.run(args)
+    marker.write_text(expected)
+    doc = rotate.run(args)
+    assert doc["voter_generation"] == expected
+    plan = root.parent / "replacement"
+    plan.write_text(json.dumps(doc))
+    approved = args + [
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        hashlib.sha256(plan.read_bytes()).hexdigest(),
+    ]
+    assert rotate.run(approved)["pending"] == ["wal", "metadata"]
+    marker.write_text("ef" * 16)
+    with pytest.raises(ValueError, match="generation"):
+        rotate.run([*approved, "--advance"])
+
+
+def test_fleet_rechecks_rotated_catalog_generation_on_mount(rotated_catalog):
+    from recovery import voter_rotation as fleet
+    from recovery.evidence import file_generation
+
+    root, copies, rows, _, pin, docs, final = rotated_catalog
+    generation = "bc" * 16
+    plan = json.loads(docs["plan"])
+    plan["voter_generation"] = final["voter_generation"] = generation
+    docs["plan"] = json.dumps(plan).encode()
+    final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    bindings = fleet.RotationBindings()
+    _, rotations = fleet.reconcile(
+        dict(voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])),
+        copies,
+        dict(copies=rows),
+        docs.__getitem__,
+        bindings=bindings,
+    )
+    assert bindings.catalog_generations == {plan["incarnation"]: generation}
+    paths = [root, root / "wal", root / "metadata/metadata-apply-store"]
+    marker = root / "quepaxa-generation.v1"
+
+    def verify():
+        observed = {p: file_generation(p.lstat()) for p in paths}
+        if marker.exists():
+            observed[marker] = file_generation(marker.lstat())
+        fleet.check_rotation_mounts(rotations, observed)
+
+    with pytest.raises(ValueError, match="generation"):
+        verify()
+    marker.write_text(generation)
+    verify()
+    marker.write_text("cd" * 16)
+    with pytest.raises(ValueError, match="generation"):
+        verify()
+    scopes = {"a": bindings}
+    for name, value in (("b", generation), ("c", None), ("d", "cd" * 16)):
+        scopes[name] = fleet.RotationBindings(
+            catalog_generations={plan["incarnation"]: value}
+        )
+    assert fleet.conflicting_scopes(scopes) == set(scopes)
+
+
+@pytest.mark.parametrize("voter", ["raft"], indirect=True)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "backend",
+        "owner",
+        "store",
+        "pending",
+        "ring",
+        "node",
+        "control",
+        "generation",
+    ],
+)
+def test_raft_catalog_fleet_reconciles_one_ring_and_two_owners(rotated_catalog, fault):
+    from recovery import voter_rotation as fleet
+
+    root, copies, rows, member, pin, docs, final = rotated_catalog
+    plan = json.loads(docs["plan"])
+    member["cluster"] = plan["incarnation"]
+    if fault == "backend":
+        plan["backend"] = "quepaxa"
+    elif fault == "owner":
+        copies[1]["owner"] = copies[0]["owner"]
+    elif fault == "store":
+        del member["stores"]["apply"]
+    elif fault == "pending":
+        final["pending"] = ["apply"]
+    elif fault == "ring":
+        plan["rings"]["wal"] = plan["rings"]["metadata"]
+        final["rings"] = plan["rings"]
+    elif fault == "node":
+        member["voter"] = "1"
+    elif fault == "control":
+        copies[2]["sha256"] = "f" * 64
+    elif fault == "generation":
+        plan["voter_generation"] = final["voter_generation"] = "12" * 16
+    docs["plan"] = json.dumps(plan).encode()
+    final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])
+    )
+
+    def check():
+        bindings = fleet.RotationBindings()
+        summary, rotations = fleet.reconcile(
+            entry, copies, dict(copies=rows), docs.__getitem__, bindings=bindings
+        )
+        assert summary[0]["backend"] == "raft"
+        other = fleet.RotationBindings(
+            catalog_backends={plan["incarnation"]: "quepaxa"}
+        )
+        assert fleet.conflicting_scopes({"new": bindings, "other": other}) == {
+            "new",
+            "other",
+        }
+        assert rotations["metadata", 2].predecessors == {"metadata-0"}
+        if fault is None:
+            with pytest.raises(ValueError, match="approved cluster"):
+                fleet.require_live_roster(rotations, [dict(member, cluster="ac" * 16)])
+        fleet.require_live_roster(rotations, [member])
+
+    if fault:
+        with pytest.raises(ValueError):
+            check()
+    else:
+        check()
+
+
+@pytest.mark.parametrize("voter", ["raft"], indirect=True)
+def test_raft_catalog_rejects_quepaxa_options_and_changed_payload(voter):
+    root, command, approved = voter
+    assert rotate.run(approved)["pending"] == ["wal", "apply"]
+    for args in (
+        ["--wal", "old", "new"],
+        ["--agent-group", "42"],
+        ["--voter-generation", "1"],
+    ):
+        with pytest.raises(InvalidRotation):
+            rotate.run(command + args)
+    (root / "metadata-apply-store/payload").write_bytes(b"changed")
+    with pytest.raises(InvalidRotation, match="changed metadata plan"):
+        rotate.run(approved + ["--advance"])
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_metadata_runtime_excludes_planning_and_writes(voter):
+    import fcntl
+
+    root, command, approved = voter
+    locks = [root.with_name(root.name + ".metadata-runtime.lock")]
+    if "--backend" not in command:
+        locks.append(root / "quepaxa-replica.lock")
+    for lock in locks:
+        with lock.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for args in (command, approved + ["--advance"]):
+                with pytest.raises(InvalidRotation, match="still open"):
+                    rotate.run(args)
+    assert rotate.run(approved)["pending"]
+
+
+def test_metadata_runtime_lock_replacement_blocks_rewrap(voter, monkeypatch):
+    root, _, approved = voter
+    from recovery import stopped_rotation
+
+    verify = stopped_rotation.inspect_rotation
+    lock = root.with_name(root.name + ".metadata-runtime.lock")
+
+    def swap(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        lock.rename(root.parent / "prior.lock")
+        lock.touch()
+        return result
+
+    monkeypatch.setattr(stopped_rotation, "inspect_rotation", swap)
+    with pytest.raises(InvalidRotation, match="lock changed"):
+        rotate.run(approved + ["--advance"])

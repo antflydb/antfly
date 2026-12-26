@@ -124,6 +124,8 @@ pub fn collectTextQueryStats(
     req: types.SearchRequest,
 ) ![]const distributed_stats.TextFieldStats {
     return try query_search.collectSearchRequestTextStats(alloc, req, .{
+        .owned_range = core.byteRange(),
+        .is_member_index = isMemberIndex,
         .ctx = core,
         .text_index_entry = textIndexEntryCallback,
     });
@@ -271,6 +273,11 @@ fn structuredQueryJsonAlloc(alloc: Allocator, query: types.Query) !?[]u8 {
 
 fn jsonStringifyAlloc(alloc: Allocator, value: anytype) ![]u8 {
     return try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(value, .{})});
+}
+
+fn isMemberIndex(ctx: ?*anyopaque, alloc: Allocator, name: ?[]const u8) anyerror!bool {
+    const core: *db_core.DBCore = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+    return core.textIndexIsChunkBacked(alloc, name);
 }
 
 fn textIndexEntryCallback(

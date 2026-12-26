@@ -7,6 +7,7 @@ SCRIPTS_PY ?= uv run --project scripts --locked python
 # Use Go 1.26 with the SIMD experiment for hardware SIMD acceleration.
 GO := GOWORK=off GOEXPERIMENT=simd go
 GO_MODULES := \
+	./go/pkg/identity \
 	./go/pkg/embedded \
 	./go/pkg/sdk \
 	./go/pkg/docsaf \

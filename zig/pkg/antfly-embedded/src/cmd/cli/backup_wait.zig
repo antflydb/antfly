@@ -15,7 +15,6 @@
 
 pub const std = @import("std");
 pub const antfly_client = @import("antfly-client");
-pub const cli = @import("io.zig");
 pub const platform_time = @import("antfly_platform").time;
 
 pub const restore_poll_interval_ms: u64 = 1000;
@@ -66,11 +65,13 @@ pub fn waitForRestoreJob(
         const disposition = poll_state.observe(response.status_code, response.data != null);
         if (response.data) |*data| {
             std.debug.assert(disposition == .use_data);
+            if (!std.mem.eql(u8, data.value.job_id, job_id)) {
+                response.deinit();
+                return error.InvalidRestoreResponse;
+            }
             if (isTerminalRestorePhase(data.value.phase)) return response;
         } else if (disposition == .invalid) {
-            cli.expectHttpSuccess(response);
-            response.deinit();
-            return error.InvalidRestoreResponse;
+            return response;
         } else {
             // Followers can lag the replicated catalog, and load balancers or
             // upstreams can fail transiently while the restore remains live.

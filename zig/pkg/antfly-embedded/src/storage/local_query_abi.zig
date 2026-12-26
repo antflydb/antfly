@@ -144,6 +144,8 @@ pub const LocalQueryExecutionOptions = extern struct {
     /// Coordinator monotonic timestamp for same-process response timing.
     public_query_started_ns: u64 = 0,
     telemetry_statement_id: [16]u8 = @splat(0),
+    /// Synchronous borrow of the coordinator's runtime I/O clock.
+    public_query_clock: ?*const anyopaque = null,
 };
 
 /// Private capability format, independently versioned from public query JSON
@@ -188,7 +190,7 @@ pub const CheckedDbBorrow = extern struct {
 /// capability and cancellation token are opaque borrows valid only for this
 /// synchronous call. No posting, candidate, stored document, or index handle
 /// crosses the compiled boundary.
-pub const query_request_version = abi_version + 1;
+pub const query_request_version = abi_version + 2;
 pub const LocalQueryRequest = extern struct {
     version: u32 = query_request_version,
     dialect: LocalQueryDialect = .internal,

@@ -16,7 +16,14 @@
 import { defineConfig } from "tsup";
 export default defineConfig([
   {
-    entry: ["src/index.ts", "src/embedded.ts", "src/remote.ts", "src/testing.ts", "src/cli.ts"],
+    entry: [
+      "src/index.ts",
+      "src/enterprise.ts",
+      "src/embedded.ts",
+      "src/remote.ts",
+      "src/testing.ts",
+      "src/cli.ts",
+    ],
     format: ["esm"],
     dts: true,
     clean: false,

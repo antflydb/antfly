@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Measure paired plaintext and AFE exports and restores of one clustered snapshot."""
+
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
+from threading import Event
+
+from lite_backup_encryption import archive_sha256, measure
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "zig/e2e/antfly"))
+
+import requests  # noqa: E402
+from helpers import wait_until  # noqa: E402
+from test_auth import AUTH_BOOTSTRAP_PASSWORD  # noqa: E402
+from test_backup_restore import (  # noqa: E402
+    BACKUP_CONNECTION,
+    ThreeByThreeBackupCluster,
+    _assert_group_local_rows,
+    _assert_quepaxa_table_protection,
+    _create_cluster_table_when_admitted,
+    _seed_cluster_docs_when_writable,
+)
+from test_encrypted_volume_recovery import keyring  # noqa: E402
+
+
+BACKUP_ID = "paired"
+OWNER_REJECTION = b'API error 503: {"error":"metadata restore owner unavailable"}'
+
+
+@contextmanager
+def running_cluster(args, root, *, protect_replicas):
+    cluster = ThreeByThreeBackupCluster(
+        str(args.binary),
+        root_parent=root,
+        backend=args.backend,
+        protect_quepaxa_replica=protect_replicas,
+    )
+    try:
+        yield cluster
+    except BaseException as exc:
+        exc.add_note(cluster.debug_logs())
+        raise
+    finally:
+        cluster.stop()
+
+
+def verified_store_counts(stores, groups, voters):
+    """Count authenticated owners without exporting any key or store material."""
+    if len(set(groups)) != 3 or len(set(voters)) != 3:
+        raise ValueError("expected three protected shards and three voters")
+    expected = {(str(group), str(voter)) for group in groups for voter in voters}
+    remaining = expected.copy()
+    for owner in stores:
+        if not owner.startswith("quepaxa-wal/"):
+            continue
+        _, _, _, group, epoch, voter = owner.split("/")
+        if epoch != "1" or (group, voter) not in remaining:
+            raise ValueError("unexpected or duplicate consensus WAL owner")
+        remaining.remove((group, voter))
+    if remaining:
+        raise ValueError("missing consensus WAL owner")
+    # One root projection per voter. Each shard replica adds one group
+    # projection, one table primary, a change journal and a consensus WAL.
+    if len(stores) != len(voters) + 4 * len(expected):
+        raise ValueError("incomplete protected directory inventory")
+    if len(set(stores.values())) != len(stores):
+        raise ValueError("duplicate protected directory store ID")
+    return {
+        "consensus_wal": len(expected),
+        "other_directories": len(stores) - len(expected),
+    }
+
+
+def coordinator_url(cluster, *, restore=False, non_owner=False):
+    if cluster.backend == "quepaxa":
+        if not restore:
+            return cluster.data_urls[0]
+
+        def restore_endpoint():
+            for public, admin in zip(
+                cluster.metadata_public_urls, cluster.metadata_admin_urls, strict=True
+            ):
+                try:
+                    response = requests.get(f"{public}/restore/jobs", timeout=2)
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if non_owner:
+                    if (
+                        response.status_code == 503
+                        and response.headers.get("X-Antfly-Metadata-Not-Leader")
+                        == "true"
+                    ):
+                        return admin
+                elif response.status_code == 200:
+                    return admin
+            return None
+
+        url = wait_until(restore_endpoint, timeout_s=60)
+        assert url, f"No QuePaxa restore endpoint available (non_owner={non_owner})"
+        return url
+    leader = cluster.metadata_stable_leader_id(timeout_s=60)
+    assert leader is not None, "No stable metadata leader"
+    return cluster.metadata_admin_urls[leader - 1]
+
+
+def measure_cli(binary, *args, stdout=subprocess.DEVNULL, stderr=None, attempts=None):
+    env = {
+        **os.environ,
+        "ANTFLY_USERNAME": "admin",
+        "ANTFLY_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+    }
+    env.pop("ANTFLY_TOKEN", None)
+    return measure(
+        [binary, "--no-agent", "--output", "json", *map(str, args)],
+        env=env,
+        stdout=stdout,
+        stderr=stderr,
+        attempts=attempts,
+    )
+
+
+def measure_restore(
+    args, cluster, url, archive, scratch, key_args, repository, table, receipt
+):
+    # The input CLI publishes the bundle under its captured ID before posting
+    # the job. A confirmed owner rejection can resubmit that same manifest
+    # without uploading it again or reopening the archive key.
+    common = [
+        "--backup-id",
+        BACKUP_ID,
+        "--connection",
+        BACKUP_CONNECTION,
+        "--location",
+        repository.as_uri(),
+        "--table",
+        table,
+        "--idempotency-key",
+        "paired-restore",
+        "--wait",
+        "--wait-timeout",
+        args.restore_wait_seconds,
+    ]
+    stage = ["--input", archive, "--staging-dir", scratch, *key_args]
+    attempts = []
+    start = time.monotonic()
+    for attempt in range(3):
+        with tempfile.TemporaryFile(dir=repository.parent) as diagnostics:
+            try:
+                cost = measure_cli(
+                    args.binary,
+                    "restore",
+                    *stage,
+                    *common,
+                    "--url",
+                    url,
+                    stdout=receipt,
+                    stderr=diagnostics,
+                    attempts=attempts,
+                )
+            except subprocess.CalledProcessError as exc:
+                diagnostics.seek(0)
+                first_line = diagnostics.readline(1024).rstrip(b"\r\n")
+                # QuePaxa's service middleware returns this exact error before
+                # calling the admission handler. Never resubmit a polling error
+                # or a request whose outcome is unknown.
+                if (
+                    cluster.backend != "quepaxa"
+                    or exc.returncode != 1
+                    or receipt.seek(0, os.SEEK_END) != 0
+                    or first_line != OWNER_REJECTION
+                    or attempt == 2
+                ):
+                    raise
+            else:
+                if not attempt:
+                    return cost
+                return {
+                    "seconds": time.monotonic() - start,
+                    "cpu_seconds": sum(item["cpu_seconds"] for item in attempts),
+                    "peak_rss_bytes": max(item["peak_rss_bytes"] for item in attempts),
+                    "admission_retries": attempt,
+                }
+            finally:
+                diagnostics.seek(0)
+                while block := diagnostics.read(65536):
+                    sys.stderr.write(block.decode(errors="replace"))
+        stage = []
+        url = coordinator_url(cluster, restore=True)
+
+
+def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root):
+    receipt.seek(0)
+    try:
+        admitted = json.load(receipt)
+    except json.JSONDecodeError:
+        return
+    job_id = admitted.get("job_id") if isinstance(admitted, dict) else None
+    if not isinstance(job_id, str) or not job_id:
+        return
+    exc.add_note(f"Restore admitted as job {job_id}")
+    failures = []
+    for url in coordinators:
+        with tempfile.TemporaryFile(dir=sample_root) as observation:
+            try:
+                measure_cli(
+                    binary,
+                    "restore",
+                    "--job-id",
+                    job_id,
+                    "--url",
+                    url,
+                    stdout=observation,
+                )
+                observation.seek(0)
+                job = json.load(observation)
+            except (
+                subprocess.CalledProcessError,
+                json.JSONDecodeError,
+            ) as observation_error:
+                failures.append(f"{url}: {type(observation_error).__name__}")
+                continue
+        if isinstance(job, dict) and job.get("job_id") == job_id:
+            break
+        failures.append(f"{url}: response did not identify the admitted job")
+    else:
+        exc.add_note(f"Restore job observation failed at {', '.join(failures)}")
+        return {"job_id": job_id}
+    status = {
+        key: job.get(key)
+        for key in (
+            "phase",
+            "attempt_id",
+            "error",
+            "published_table_count",
+            "completed_table_count",
+            "durability_pending_table_count",
+        )
+    }
+    exc.add_note(f"Restore job observed at end of wait: {json.dumps(status)}")
+    return {"job_id": job_id, **status}
+
+
+@contextmanager
+def sample_server_rss(cluster):
+    pids = ",".join(
+        str(process.pid) for process in cluster.metadata_procs + cluster.data_procs
+    )
+
+    def total_rss():
+        result = subprocess.check_output(["ps", "-o", "rss=", "-p", pids], text=True)
+        return sum(int(kib) for kib in result.split()) * 1024
+
+    baseline = total_rss()
+    rss = {
+        "server_rss_start_bytes": baseline,
+        "server_rss_sampled_peak_bytes": baseline,
+    }
+    done = Event()
+
+    def sample():
+        while not done.wait(0.25):
+            rss["server_rss_sampled_peak_bytes"] = max(
+                rss["server_rss_sampled_peak_bytes"], total_rss()
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(sample)
+        try:
+            yield rss
+        finally:
+            done.set()
+            worker.result()
+    cluster.assert_processes_alive()
+
+
+def seed_identified_batch(cluster, session, table, group, offset, documents):
+    """Retry a single QuePaxa shard write under its original durable identity."""
+    headers = {"Idempotency-Key": f"{group}:portable-benchmark-seed-{offset}"}
+    body = {"sync_level": "write", "inserts": documents}
+    deadline = time.monotonic() + 120
+    attempts = 0
+    last_error = "no reply"
+    while (remaining := deadline - time.monotonic()) > 0:
+        cluster.assert_processes_alive()
+        coordinator = cluster.data_api_urls[attempts % len(cluster.data_api_urls)]
+        url = f"{coordinator}/tables/{table}/batch"
+        attempts += 1
+        try:
+            response = session.post(
+                url, headers=headers, json=body, timeout=min(30, remaining)
+            )
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            last_error = type(exc).__name__
+        else:
+            if response.status_code == 201:
+                receipt = response.json()
+                if receipt.get("status") != "committed" or receipt.get(
+                    "inserted"
+                ) != len(documents):
+                    raise ValueError(f"unexpected identified seed receipt: {receipt}")
+                return attempts - 1
+
+            message = response.text.strip()
+            last_error = f"HTTP {response.status_code}: {message}"
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = None
+            retryable = (
+                response.status_code in (202, 408, 429, 503, 504)
+                or (
+                    response.status_code == 409
+                    and (
+                        message
+                        in ("write outcome unknown", "batch transaction conflicted")
+                        or (
+                            isinstance(detail, dict)
+                            and detail.get("code") == "transaction_outcome_unknown"
+                        )
+                    )
+                )
+                or (
+                    response.status_code == 500
+                    and isinstance(detail, dict)
+                    and detail.get("error") in ("Timeout", "DeadlineExceeded")
+                    and detail.get("message") == "batch failed"
+                )
+            )
+            if not retryable:
+                raise RuntimeError(
+                    f"identified seed batch {group}/{offset} failed: {last_error}"
+                )
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+
+    raise TimeoutError(
+        f"identified seed batch {group}/{offset} unresolved after {attempts} attempts: {last_error}"
+    )
+
+
+def run(args, root, report):
+    source = "source"
+    restored = "restored"
+    seen_store_ids = set()
+    protect_source = args.protect_quepaxa_replicas
+    protect_restore = protect_source or args.protect_quepaxa_restore_replicas
+    random_data = random.Random(1)
+    documents = {
+        f"{'08z'[index % 3]}:row-{index:08x}": {
+            "value": base64.b64encode(random_data.randbytes(args.value_bytes)).decode()
+        }
+        for index in range(args.rows)
+    }
+    repository = root / "snapshot"
+    repository.mkdir()
+    staging = root / "scratch-unavailable"
+    staging.write_bytes(b"reserved")
+    batch_rows = max(1, min(16, (256 * 1024) // args.value_bytes))
+    seed_shards = []
+    seed_report = {"max_rows_per_batch": batch_rows, "shards": seed_shards}
+    report.update(
+        binary_sha256=archive_sha256(args.binary),
+        backend=args.backend,
+        rows=args.rows,
+        raw_value_bytes_per_row=args.value_bytes,
+        replicas_per_shard=3,
+        protected_quepaxa_replicas=protect_source,
+        protected_quepaxa_restore_replicas=protect_restore,
+        backup_deadline_seconds=args.backup_deadline_seconds,
+        restore_wait_seconds=args.restore_wait_seconds,
+        exercise_restore_owner_handoff=args.exercise_restore_owner_handoff,
+        shards=3,
+        source_seed=seed_report,
+    )
+    if args.identified_seed:
+        seed_report["identified_batches"] = True
+
+    def replicated(cluster, table):
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=3),
+            timeout_s=120,
+        )
+        assert topology, f"Expected three replicated shards of {table}"
+        return topology
+
+    with (
+        requests.Session() as session,
+        running_cluster(args, root, protect_replicas=protect_source) as cluster,
+    ):
+        _create_cluster_table_when_admitted(cluster, session, source, {"num_shards": 3})
+        table_id, groups = replicated(cluster, source)
+        ranges = [
+            item
+            for item in cluster.last_metadata_snapshots[0]["ranges"]
+            if item["table_id"] == table_id
+        ]
+        shard_keys = defaultdict(list)
+        for key in documents:
+            (group,) = (
+                item["group_id"]
+                for item in ranges
+                if item["start_key"] <= key
+                and (item["end_key"] is None or key < item["end_key"])
+            )
+            shard_keys[group].append(key)
+        assert shard_keys.keys() == groups, shard_keys.keys()
+        report["rows_per_shard"] = sorted(map(len, shard_keys.values()))
+        markers = []
+        for keys in shard_keys.values():
+            key = keys[0]
+            marker = hashlib.sha256(
+                f"restore benchmark canary {key}".encode()
+            ).hexdigest()
+            documents[key]["protection_canary"] = marker
+            markers.append(marker.encode())
+        print(
+            f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
+        )
+        seed_started = time.monotonic()
+        for group, keys in shard_keys.items():
+            api_url = None
+            if args.backend == "raft":
+                replicated(cluster, source)
+                (leader_store,) = (
+                    status["leader_store_id"]
+                    for status in cluster.last_metadata_snapshots[0][
+                        "merged_group_statuses"
+                    ]
+                    if status["group_id"] == group
+                )
+                assert 4 <= leader_store <= 6, leader_store
+                api_url = cluster.data_api_urls[leader_store - 4]
+            shard_started = time.monotonic()
+            verified_uncertain_batches = 0
+            identified_retries = 0
+            batch_times = []
+            for offset in range(0, len(keys), batch_rows):
+                batch = {
+                    key: documents[key] for key in keys[offset : offset + batch_rows]
+                }
+                batch_started = time.monotonic()
+                seed_report["pending_batch"] = {
+                    "shard": len(seed_shards) + 1,
+                    "offset": offset,
+                    "rows": len(batch),
+                }
+                try:
+                    if args.identified_seed:
+                        identified_retries += seed_identified_batch(
+                            cluster, session, source, group, offset, batch
+                        )
+                    else:
+                        result = _seed_cluster_docs_when_writable(
+                            cluster,
+                            session,
+                            source,
+                            batch,
+                            timeout_s=120,
+                            api_url=api_url,
+                        )
+                        verified_uncertain_batches += result is None
+                finally:
+                    seed_report["seconds"] = time.monotonic() - seed_started
+                del seed_report["pending_batch"]
+                batch_times.append(time.monotonic() - batch_started)
+            ordered_times = sorted(batch_times)
+            shard_result = {
+                "rows": len(keys),
+                "seconds": time.monotonic() - shard_started,
+                "batches": len(ordered_times),
+                "batch_completion_seconds": {
+                    "median": statistics.median(ordered_times),
+                    "p95": ordered_times[math.ceil(0.95 * len(ordered_times)) - 1],
+                    "max": ordered_times[-1],
+                },
+                "verified_uncertain_batches": verified_uncertain_batches,
+            }
+            if args.identified_seed:
+                shard_result["identified_batch_retries"] = identified_retries
+            seed_shards.append(shard_result)
+            print(
+                json.dumps({"seeded_shard": len(seed_shards), **shard_result}),
+                file=sys.stderr,
+                flush=True,
+            )
+        verification_started = time.monotonic()
+        _assert_group_local_rows(cluster, replicated(cluster, source), documents)
+        report["source_verification"] = {
+            "seconds": time.monotonic() - verification_started,
+            "verified_replica_rows": len(documents) * len(cluster.data_procs),
+        }
+        backup_deadline = (
+            ("--deadline-ms", args.backup_deadline_seconds * 1000)
+            if args.backup_deadline_seconds is not None
+            else ()
+        )
+        report["snapshot"] = measure_cli(
+            args.binary,
+            *backup_deadline,
+            "backup",
+            "--table",
+            source,
+            "--backup-id",
+            BACKUP_ID,
+            "--format",
+            "portable",
+            "--connection",
+            BACKUP_CONNECTION,
+            "--location",
+            repository.as_uri(),
+            "--url",
+            coordinator_url(cluster),
+        )
+        if protect_source:
+            stop_data_voters(cluster)
+            source_stores = _assert_quepaxa_table_protection(cluster, groups, markers)
+            seen_store_ids.update(source_stores.values())
+            report["source_verified_store_counts"] = verified_store_counts(
+                source_stores, groups, cluster.data_node_ids
+            )
+            report["source_verified_directory_stores"] = len(source_stores)
+
+    samples = {"afb": [], "afe": []}
+    failed_samples = []
+    report.update(samples=samples, failed_samples=failed_samples)
+    first_pair = (args.first_archive, "afe" if args.first_archive == "afb" else "afb")
+    for trial in range(args.trials):
+        modes = first_pair if trial % 2 == 0 else first_pair[::-1]
+        for mode in modes:
+            print(
+                f"Trial {trial + 1}/{args.trials}: {mode}", file=sys.stderr, flush=True
+            )
+            incomplete = {"trial": trial + 1, "archive": mode}
+            report["incomplete_sample"] = incomplete
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                sample_root = Path(directory)
+                archive = sample_root / f"snapshot.{mode}"
+                recovery_key = (
+                    keyring(sample_root / "archive-key.json", "wrapping")
+                    if mode == "afe"
+                    else None
+                )
+                key_args = ["--keyring", recovery_key] if mode == "afe" else []
+                if mode == "afb" and not args.scratchless_plaintext:
+                    scratch = sample_root / "scratch"
+                    scratch.mkdir()
+                else:
+                    scratch = staging
+                export = measure_cli(
+                    args.binary,
+                    "backup",
+                    "--export-existing",
+                    "--backup-id",
+                    BACKUP_ID,
+                    "--location",
+                    repository.as_uri(),
+                    "--out",
+                    archive,
+                    *key_args,
+                    *(["--cipher", "aes256-gcm"] if mode == "afe" else []),
+                )
+                # The multi-shard bundle encloses its manifest in either format.
+                size = archive.stat().st_size
+                incomplete.update(archive_bytes=size, export=export)
+                digest = archive_sha256(archive)
+                restore_repository = sample_root / "restored"
+                with running_cluster(
+                    args, sample_root, protect_replicas=protect_restore
+                ) as cluster:
+                    url = coordinator_url(
+                        cluster,
+                        restore=True,
+                        non_owner=args.exercise_restore_owner_handoff,
+                    )
+                    with (
+                        tempfile.TemporaryFile(dir=sample_root) as receipt,
+                        sample_server_rss(cluster) as server_rss,
+                    ):
+                        try:
+                            restore = measure_restore(
+                                args,
+                                cluster,
+                                url,
+                                archive,
+                                scratch,
+                                key_args,
+                                restore_repository,
+                                restored,
+                                receipt,
+                            )
+                        except subprocess.CalledProcessError as exc:
+                            exc.add_note(f"{mode.upper()} archive size: {size} bytes")
+                            coordinators = dict.fromkeys(
+                                (url, *cluster.metadata_admin_urls)
+                            )
+                            job = add_restore_failure_evidence(
+                                exc, args.binary, coordinators, receipt, sample_root
+                            )
+                            if job is not None:
+                                incomplete["restore_job"] = job
+                            incomplete["restore_exit_code"] = exc.returncode
+                            exc.add_note(cluster.debug_logs())
+                            traceback.print_exception(exc)
+                            failed_samples.append(incomplete)
+                            del report["incomplete_sample"]
+                            continue
+                        if args.exercise_restore_owner_handoff:
+                            assert restore.get("admission_retries"), (
+                                "Owner rejection was not exercised"
+                            )
+                        receipt.seek(0)
+                        job = json.load(receipt)
+                    assert job["phase"] == "succeeded", job
+                    assert job["published_table_count"] == 1, job
+                    assert job["completed_table_count"] == 1, job
+                    assert job["durability_pending_table_count"] == 0, job
+                    topology = replicated(cluster, restored)
+                    assert staging.read_bytes() == b"reserved"
+                    assert scratch == staging or not any(scratch.iterdir()), scratch
+                    assert archive_sha256(archive) == digest
+                    stop_data_voters(cluster)
+                    if protect_restore:
+                        restored_stores = _assert_quepaxa_table_protection(
+                            cluster, topology[1], markers
+                        )
+                        verified_store_counts(
+                            restored_stores, topology[1], cluster.data_node_ids
+                        )
+                        assert seen_store_ids.isdisjoint(restored_stores.values()), (
+                            "portable restore reused a previous directory store ID"
+                        )
+                        seen_store_ids.update(restored_stores.values())
+                    archive.unlink()
+                    if recovery_key is not None:
+                        recovery_key.unlink()
+                    shutil.rmtree(restore_repository)
+                    started = time.monotonic()
+                    cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+                    assert replicated(cluster, restored) == topology
+                    cold_recovery_seconds = time.monotonic() - started
+                    _assert_group_local_rows(cluster, topology, documents)
+                    verified_replica_rows = len(documents) * len(cluster.data_procs)
+                    if protect_restore:
+                        stop_data_voters(cluster)
+                        cold_stores = _assert_quepaxa_table_protection(
+                            cluster, topology[1], markers
+                        )
+                        assert cold_stores == restored_stores, (
+                            "cold restart changed a restored directory store ID"
+                        )
+                sample = {
+                    "trial": trial + 1,
+                    "archive_bytes": size,
+                    "export": export,
+                    "restore": restore | server_rss,
+                    "cold_recovery_seconds": cold_recovery_seconds,
+                    "verified_replica_rows": verified_replica_rows,
+                }
+                if protect_restore:
+                    sample["verified_store_counts_after_restart"] = (
+                        verified_store_counts(
+                            cold_stores, topology[1], cluster.data_node_ids
+                        )
+                    )
+                    sample["verified_directory_stores_after_restart"] = len(cold_stores)
+                samples[mode].append(sample)
+                del report["incomplete_sample"]
+                print(
+                    json.dumps({"archive": mode, **sample}),
+                    file=sys.stderr,
+                    flush=True,
+                )
+    if failed_samples:
+        raise SystemExit(f"{len(failed_samples)} restore trial(s) failed")
+
+
+def stop_data_voters(cluster):
+    for process in cluster.data_procs:
+        process.kill()
+    for process in cluster.data_procs:
+        process.wait(timeout=30)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        required=True,
+        help="Encrypted filesystem for all test data",
+    )
+    parser.add_argument("--backend", choices=("raft", "quepaxa"), default="raft")
+    parser.add_argument("--rows", type=int, default=512)
+    parser.add_argument("--value-bytes", type=int, default=32768)
+    parser.add_argument("--trials", type=int, default=2)
+    parser.add_argument("--first-archive", choices=("afb", "afe"), default="afb")
+    parser.add_argument("--restore-wait-seconds", type=int, default=300)
+    parser.add_argument("--backup-deadline-seconds", type=int)
+    parser.add_argument(
+        "--exercise-restore-owner-handoff",
+        action="store_true",
+        help="Send each initial QuePaxa restore to a non-owner and require a retry",
+    )
+    parser.add_argument(
+        "--identified-seed",
+        action="store_true",
+        help="Use durable single-shard write identities for QuePaxa fixture batches",
+    )
+    parser.add_argument(
+        "--protect-quepaxa-replicas",
+        action="store_true",
+        help="Enroll and audit engine-level encryption on source and restore voters",
+    )
+    parser.add_argument(
+        "--protect-quepaxa-restore-replicas",
+        action="store_true",
+        help="Enroll and audit engine-level encryption on restore voters only",
+    )
+    parser.add_argument(
+        "--scratchless-plaintext",
+        action="store_true",
+        help="Require the CLI to restore plaintext bundles without scratch as well",
+    )
+    args = parser.parse_args()
+    if (
+        args.rows < 3
+        or min(args.value_bytes, args.trials, args.restore_wait_seconds) < 1
+    ):
+        parser.error(
+            "provide at least three rows and positive value bytes, trials, and restore wait"
+        )
+    if args.protect_quepaxa_replicas and args.backend != "quepaxa":
+        parser.error("--protect-quepaxa-replicas requires --backend quepaxa")
+    if args.exercise_restore_owner_handoff and args.backend != "quepaxa":
+        parser.error("--exercise-restore-owner-handoff requires --backend quepaxa")
+    if args.identified_seed and args.backend != "quepaxa":
+        parser.error("--identified-seed requires --backend quepaxa")
+    if args.protect_quepaxa_restore_replicas and args.backend != "quepaxa":
+        parser.error("--protect-quepaxa-restore-replicas requires --backend quepaxa")
+    if (
+        args.backup_deadline_seconds is not None
+        and not 1 <= args.backup_deadline_seconds <= 1800
+    ):
+        parser.error("--backup-deadline-seconds must be between 1 and 1800")
+    args.binary = args.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(
+        dir=args.work_dir.resolve(strict=True)
+    ) as directory:
+        os.environ["TMPDIR"] = directory
+        report = {}
+        try:
+            with redirect_stdout(sys.stderr):
+                run(args, Path(directory), report)
+        finally:
+            if report:
+                print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

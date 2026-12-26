@@ -168,9 +168,22 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
     if (std.mem.eql(u8, command, "backup")) {
         var probe = args.*;
         if (probe.next()) |subcommand| {
+            if (std.meta.stringToEnum(cli.backup.EncryptionCommand, subcommand)) |action| {
+                _ = args.next();
+                return cli.backup.runArchiveEncryption(action, init.gpa, io, args);
+            }
             if (std.mem.eql(u8, subcommand, "inspect")) {
                 _ = args.next();
                 return cli.backup.runInspect(init.gpa, io, args);
+            }
+            if (std.mem.eql(u8, subcommand, "manifest-statement") or std.mem.eql(u8, subcommand, "verify-manifest")) {
+                _ = args.next();
+                const action: cli.backup.ManifestCommand = if (std.mem.eql(u8, subcommand, "verify-manifest")) .verify else .statement;
+                return cli.backup.runManifestCommand(action, init.gpa, io, args);
+            }
+            if (std.mem.eql(u8, subcommand, "verify")) {
+                _ = args.next();
+                return cli.backup.runVerify(init.gpa, io, args);
             }
         }
     }
@@ -208,11 +221,21 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
         header_storage[header_count] = .{ name, try std.fmt.bufPrint(&value_storage[i], "{d}", .{number}) };
         header_count += 1;
     };
-    // The server budget starts after delivery. Leave a second for the
-    // request and the final response, including server timeout diagnostics.
-    const sql_timeout = if (std.mem.eql(u8, command, "sql") and deadline_ms != null) deadline_ms.? + 1000 else null;
+    var timeouts: httpx.Timeouts = .{};
+    if (std.mem.eql(u8, command, "backup")) if (deadline_ms) |budget| {
+        // Snapshot creation can use the entire server budget before sending
+        // a response. Allow the normal read timeout for its delivery.
+        timeouts.read_ms +|= budget;
+    };
+    if (std.mem.eql(u8, command, "sql")) if (deadline_ms) |budget| {
+        // Include delivery of the request and server timeout diagnostics.
+        timeouts.request_ms = budget +| 1000;
+        timeouts.read_ms = timeouts.request_ms;
+    };
     var http = httpx.Client.initWithConfig(init.gpa, io, .{
-        .timeouts = if (sql_timeout) |ms| .{ .request_ms = ms, .read_ms = ms } else .{},
+        .timeouts = timeouts,
+        .tls_key_exchange = cli.output.apiTlsKeyExchange() catch |err| return cli.output.argumentFailure(err),
+        .tls_ca_file = cli.output.apiTlsCaFile() catch |err| return cli.output.argumentFailure(err),
         .retry_policy = .{ .max_retries = 0 },
         .redirect_policy = .{ .follow_redirects = false },
         .default_headers = header_storage[0..header_count],

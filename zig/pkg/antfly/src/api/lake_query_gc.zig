@@ -179,7 +179,8 @@ pub fn retireCompleted(a: A, store: *Store, table: u64, proofs: *const Completio
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var client = store.opened.client;
+    const checkpoints = store.checkpointStore();
+    var client = checkpoints.client;
     var complete = true;
     for (proofs.slots, 0..) |proof, category| {
         const revision = switch (proof) {
@@ -193,10 +194,10 @@ pub fn retireCompleted(a: A, store: *Store, table: u64, proofs: *const Completio
         const name = if (category < 3)
             try std.fmt.allocPrint(scratch, "scope-{s}", .{std.fmt.bytesToHex(&(try scopeDomain(scratch, store, table, category)), .lower)})
         else if (category == 3) "recent-search" else "row-enrichment";
-        const key = try std.fmt.allocPrint(scratch, "{s}{s}expiring-gc/{d}/{s}.json", .{ store.opened.prefix, if (store.opened.prefix.len == 0) "" else "/", table, name });
+        const key = try std.fmt.allocPrint(scratch, "{s}{s}expiring-gc/{d}/{s}.json", .{ checkpoints.prefix, if (checkpoints.prefix.len == 0) "" else "/", table, name });
         try budget.visit();
         try budget.remove();
-        client.compareAndDelete(store.opened.bucket, key, revision, .{ .cancellation = .{ .ptr = budget, .is_cancelled_fn = Budget.canceled } }) catch |err| switch (err) {
+        client.compareAndDelete(checkpoints.bucket, key, revision, .{ .cancellation = .{ .ptr = budget, .is_cancelled_fn = Budget.canceled } }) catch |err| switch (err) {
             error.FileNotFound, error.NotFound, error.ObjectNotFound => {},
             error.PreconditionFailed => return error.QueryGcRetainedProgress,
             else => return err,
@@ -291,15 +292,16 @@ fn scanScopes(a: A, target: *artifacts.ArtifactStore, domain: [32]u8, previous: 
 }
 
 fn collectScopes(a: A, store: *Store, table: u64, domain: [32]u8, now: u64, budget: *Budget) !Result {
+    const checkpoints = store.checkpointStore();
     const deadline = budget.deadline_ns;
     defer budget.deadline_ns = deadline;
     budget.deadline_ns -= @min(std.time.ns_per_s, (deadline -| clock.monotonicNs()) / 5);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const key = try std.fmt.allocPrint(scratch, "{s}{s}expiring-gc/{d}/scope-{s}.json", .{ store.opened.prefix, if (store.opened.prefix.len == 0) "" else "/", table, std.fmt.bytesToHex(&domain, .lower) });
-    var client = store.opened.client;
-    var previous = readCheckpoint(client, store.opened.bucket, key, budget) catch |err| switch (err) {
+    const key = try std.fmt.allocPrint(scratch, "{s}{s}expiring-gc/{d}/scope-{s}.json", .{ checkpoints.prefix, if (checkpoints.prefix.len == 0) "" else "/", table, std.fmt.bytesToHex(&domain, .lower) });
+    var client = checkpoints.client;
+    var previous = readCheckpoint(client, checkpoints.bucket, key, budget) catch |err| switch (err) {
         error.FileNotFound, error.NotFound, error.ObjectNotFound => null,
         else => return err,
     };
@@ -332,7 +334,7 @@ fn collectScopes(a: A, store: *Store, table: u64, domain: [32]u8, now: u64, budg
     if (!page.result.more or page.result.progressed) {
         const bytes = try std.json.Stringify.valueAlloc(scratch, page.progress, .{ .emit_null_optional_fields = false });
         if (bytes.len > 16384) return error.InvalidArtifactEnumerationContinuation;
-        var written = client.compareAndPut(store.opened.bucket, key, bytes, if (previous) |value| value.metadata.writeRevision() orelse return error.MissingObjectRevision else null, .{ .cancellation = .{ .ptr = budget, .is_cancelled_fn = Budget.canceled } }) catch |err| switch (err) {
+        var written = client.compareAndPut(checkpoints.bucket, key, bytes, if (previous) |value| value.metadata.writeRevision() orelse return error.MissingObjectRevision else null, .{ .cancellation = .{ .ptr = budget, .is_cancelled_fn = Budget.canceled } }) catch |err| switch (err) {
             error.PreconditionFailed, error.ObjectAlreadyExists => return .{ .more = true, .retained = true },
             else => return err,
         };
@@ -381,13 +383,15 @@ pub fn collectRecords(a: A, store: *Store, table: u64, kind: []const u8, now: u6
     var client = store.opened.client;
     const prefix = try std.fmt.allocPrint(a, "{s}{s}{s}/{d}/", .{ store.opened.prefix, if (store.opened.prefix.len == 0) "" else "/", kind, table });
     defer a.free(prefix);
-    const checkpoint = try std.fmt.allocPrint(a, "{s}{s}expiring-gc/{d}/{s}.json", .{ store.opened.prefix, if (store.opened.prefix.len == 0) "" else "/", table, kind });
+    const checkpoints = store.checkpointStore();
+    var journal = checkpoints.client;
+    const checkpoint = try std.fmt.allocPrint(a, "{s}{s}expiring-gc/{d}/{s}.json", .{ checkpoints.prefix, if (checkpoints.prefix.len == 0) "" else "/", table, kind });
     defer a.free(checkpoint);
-    var previous = readCheckpoint(client, store.opened.bucket, checkpoint, budget) catch |err| switch (err) {
+    var previous = readCheckpoint(journal, checkpoints.bucket, checkpoint, budget) catch |err| switch (err) {
         error.FileNotFound, error.NotFound, error.ObjectNotFound => null,
         else => return err,
     };
-    defer if (previous) |*v| v.deinit(client.allocator);
+    defer if (previous) |*v| v.deinit(journal.allocator);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -444,11 +448,11 @@ pub fn collectRecords(a: A, store: *Store, table: u64, kind: []const u8, now: u6
     };
     // This bounded progress write is part of the same deadline. A failed CAS
     // simply replays idempotent discovery on the next pass.
-    var written = client.compareAndPut(store.opened.bucket, checkpoint, bytes, if (previous) |v| v.metadata.writeRevision() orelse return error.MissingObjectRevision else null, .{ .cancellation = .{ .ptr = budget, .is_cancelled_fn = Budget.canceled } }) catch |err| switch (err) {
+    var written = journal.compareAndPut(checkpoints.bucket, checkpoint, bytes, if (previous) |v| v.metadata.writeRevision() orelse return error.MissingObjectRevision else null, .{ .cancellation = .{ .ptr = budget, .is_cancelled_fn = Budget.canceled } }) catch |err| switch (err) {
         error.PreconditionFailed, error.ObjectAlreadyExists => return .{ .more = true, .retained = true },
         else => return err,
     };
-    defer written.deinit(client.allocator);
+    defer written.deinit(journal.allocator);
     if (!result.more) try budget.completion(written.writeRevision() orelse return error.MissingObjectRevision, result.retained, progress.sweep_started_ms.?);
     return result;
 }

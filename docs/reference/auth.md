@@ -1550,6 +1550,22 @@ after the SDK succeeds and the output is durably flushed and closed.
   exactly the same file after an interruption. Use `FollowTenantLog`
   with the saved cursor for subsequent replication.
 
+**Migrating an in-memory archive.** Use
+`sdk.MigrateTenantBackup(ctx, writer, archive, tenantID, source, key, sourceSHA256)`
+to convert a complete plaintext archive from `BackupTenantDocuments`
+or `AdvanceTenantBackup` into the encrypted `WriteTenantSnapshot` format.
+Supply the trusted lowercase SHA-256 of the exact input bytes recorded
+at export. The embedded checksum alone cannot establish provenance.
+The SDK validates the tenant, source and checksum before writing the
+first frame. It sorts the keys in memory and preserves the log cursor.
+Keep room for the input and decoded archive. No plaintext staging file
+is required. Clear caller-owned plaintext and key buffers after use.
+
+Discard partial output on any error. Record the ciphertext digest
+separately, verify the durable file with `VerifyTenantBackupInventory`,
+and perform a cold restore before retiring the original. Start a new
+incremental chain from that encrypted file.
+
 **Incremental recovery with bounded memory.** Start with a file from
 `WriteTenantSnapshot`. With source replication permission and
 `raw_changes` enabled on the table and grant, call
@@ -1672,7 +1688,9 @@ including grants created by new provisioning. The Go SDK exposes
 `TenantGrant.GrantEpoch` and retains it when rotating publications.
 
 Ask the current permission issuer to sign the exact UTF-8 bytes of a
-JSON manifest like the one below with its Ed25519 key. Pin its public
+JSON manifest like the one below using pure ML-DSA-87 with ASCII context
+`antfly-grant-recovery-v1`. Live confirmations sign the 64-byte challenge
+with context `antfly-grant-current-v1`. Pin the issuer’s public
 key independently. Supply the recovered table ID and the
 `X-Antfly-Version` of each existing grant to the issuer. The issuer
 chooses the full current grant from its own records, including any
@@ -1714,7 +1732,7 @@ from the current authority using the same envelope. Each entry must
 contain `tenant`, `principal` and the full current `grant` without
 `grant_epoch`. Omit revoked identities and include any contribution
 withdrawals in continuing grants. Supply the target URL, ID and epoch
-independently. Keep the Ed25519 private key on the issuer.
+independently. Keep the ML-DSA-87 private key on the issuer.
 
 ```sh
 uv run zig/scripts/tenant_grant_recovery.py proposal.json \
@@ -1755,10 +1773,16 @@ identities through the normal issuer path.
 
 For recoveries that must observe changes during reissue, run
 `zig/scripts/tenant_grant_authority.py` on a separate issuer. Keep its
-SQLite database, its directory and its Ed25519 private key private to
+SQLite database, its directory and its ML-DSA-87 private key private to
 the permission administrator. Use one database and key per grant domain.
 Maintain this database independently of cluster backups. Rolling it
 back could revive old decisions and permit reuse of an epoch.
+
+Live confirmation requires ML-DSA-87 for both loaded key objects and PEM
+files. Preserve the 64-byte challenge (32-byte manifest digest and 32-byte
+nonce) and the 4,627-byte signature through any TLS proxy. Send one
+explicit Content-Length in each direction and disable chunked transfer
+encoding for this endpoint.
 
 Initialize once with the highest epoch ever assigned in this domain.
 Supply a complete `approved.json` from your permission system. It has
@@ -1814,7 +1838,7 @@ list requires a higher epoch. The earlier expiry of the proposal and approvals w
 
 The confirmation service listens on `127.0.0.1`. Use a private HTTPS
 reverse proxy on the issuer to forward `POST /current` to it. Preserve
-the 64-byte request and response bodies and their content lengths.
+the 64-byte request, 4,627-byte response and their content lengths.
 Transfer the signed list and detached signature to the recovery
 host. There, set `ANTFLY_RECOVERY_PASSWORD` and use the pinned public key.
 
@@ -1829,8 +1853,10 @@ uv run zig/scripts/tenant_grant_recovery.py current.json \
 Live manifests require the confirmation URL. The client sends a digest
 and fresh random challenge over a separate connection without database
 credentials. It verifies the signed answer at startup, immediately
-before each commit and after the last readback. An unreachable issuer,
-a changed decision, a stale answer or an expired list stops recovery.
+before each commit and after the last readback. It checks the local
+manifest, signature and issuer public key on both sides of each request.
+An unreachable issuer, a changed decision, a stale answer or an expired
+list stops recovery.
 Keep the target private if any check fails.
 
 On the issuer, use `revoke` to remove one principal or supply
@@ -2460,8 +2486,11 @@ Dense or high-dimensional collections can hit memory limits first. The
 original `SEARCH TENANT` command retains its 4,095-row limit.
 
 Use `sdk.NewTenantReader` with distinct trusted HTTPS origins in the
-same cluster, one bearer credential and a per-host timeout. Its two
-search methods retry a failed connection or retryable service error
+same cluster, one bearer credential and a per-host timeout. A nil transport
+requires TLS 1.3 and hybrid ML-KEM key exchange on every attempt. If you
+supply a transport, you control its TLS policy and connection lifetime.
+The tenant indexer and the authorizer's upstream HTTPS connection use
+the same hybrid requirement. Both reader search methods retry a failed connection or retryable service error
 on the next endpoint. They do not replay writes, authorization denials
 or quota errors. Redirects are disabled. Failover can observe newer data
 or a newer grant. Each host independently authorizes the new attempt.
@@ -2973,14 +3002,15 @@ target deployment's results for provisioning decisions.
 
 Use `--qualify-deployment controller.pem` for a run that requires an
 independent controller's signed inventory and fault records. Obtain the
-controller's Ed25519 public key over a trusted channel. The private key
+controller's ML-DSA-87 public key over a trusted channel. The private key
 stays with the controller. Sign the exact bytes of each JSON file and
-place the raw 64-byte detached signature beside it, for example
+use the exact ASCII `kind` value as the ML-DSA-87 context. Place the
+raw 4,627-byte detached signature beside it, for example
 `inventory.json.sig` and `events.json.sig`. Keep the signed files with
 the report. For an independently verifiable report, also include
 `revision` in the signed inventory envelope. Use the deployed commit or
 immutable build digest. Supply `--report-signing-key` as shown below with
-a separate Ed25519 private key on the measurement host. Omit this option
+a separate ML-DSA-87 private key on the measurement host. Omit this option
 for unsigned local output. From `zig/`, run
 `uv run --project e2e/antfly pytest -q e2e/antfly/test_tenant_capacity.py`
 to exercise the verifier with synthetic records without contacting a cluster.
@@ -3139,7 +3169,8 @@ deployment separately to establish capacity and host fault tolerance.
 
 #### Checking deployed search endpoints
 
-To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
+The probe requires hybrid TLS on both origins and verifies certificates
+against system roots. To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
 to a test reader's bearer credential. Only supply trusted endpoints of
 the same cluster. Save a reference from an isolated dataset as
 `reference.json`. For the single-contribution example above, use
@@ -3354,3 +3385,76 @@ Minimum tests:
 - Vector and full-text searches receive the same table row filters.
 - Caller-supplied filters cannot override security predicates.
 - Missing principal attributes fail closed.
+
+## Direct OAuth access tokens
+
+See the [enterprise identity design](../design/enterprise-identity.md) for the provider boundaries, revocation guarantees and protected provisioning API. Managed tokens require the current user and group authorization revision and credential generation at admission. The server checks the effective revision at execution and commit. Unrelated directory edits leave these sessions valid. To configure multiple directories, supply arrays of directory and managed verifier entries as described in the [configuration guide](../design/enterprise-identity.md#multiple-directories). The expiration-only behavior below describes external tokens without a managed directory.
+
+The standalone local engine and metadata API can verify RS256 JWT access tokens locally with authenticated mode enabled. Keep a working local recovery login. Place the following JSON string under the key `antfly.oauth.config` in the secret store and restart the server. The example uses an absolute path to a public key set.
+
+```json
+{
+  "issuer": "https://login.example.com",
+  "audience": "antfly-production",
+  "jwks_file": "/etc/antfly/issuer.jwks",
+  "max_lifetime_seconds": 300,
+  "groups_claim": "groups",
+  "attributes": ["attr_region"],
+  "mappings": [{"group":"engineering","role":"role:reader"}],
+  "table_grants": [{"role":"role:reader","table":"docs","operation":"read"}]
+}
+```
+
+Require a JWT header with `alg=RS256`, `typ=at+jwt` and a unique signing `kid`, one string audience, issuer, subject, integer iat and exp and a string array of group IDs. Optional nbf is honored. The default lifetime limit is 300 seconds, configurable up to 3600. An unmapped identity is denied. An identity provider issuing only ID tokens or opaque access tokens needs a broker such as [antfly-identity](../../go/pkg/identity/README.md).
+
+The server derives a stable username from issuer and subject. Each mapped role contributes its configured table grants (read or write), stored subject permissions, inherited roles and row filters. Configure a stored filter on `role:reader` using `{"term":{"region":{"$auth":"metadata.attr_region"}}}` to restrict reads. Only allowlisted string attributes are copied. Use separate role and local login names. With the existing internal row-policy signing authority configured, ordinary row-policy reads can use the mapped role names. The proof expires with the token or earlier. Delegated views, SQL role impersonation and row-policy writes requiring local credential proofs remain unavailable.
+
+For example, on a table with a declared text column named `region`, the administrator can restrict SQL reads to one region with a policy matching the local role. Keep traffic off the table until the policy has published. Configure the internal signing authority independently of the external OAuth issuer.
+
+```sql
+CREATE POLICY west_read ON docs FOR SELECT TO "role:reader"
+  USING (region = 'west');
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+```
+
+The document filter uses the mapped metadata value. This SQL example uses a fixed predicate and the mapped role. Arbitrary OAuth attributes are never forwarded in a storage proof. A SQL role with the same display name has its own identity. Avoid using its name for a mapped role.
+
+Use `Authorization: Bearer <access-token>` for HTTP and MCP. A period selects the JWT path and prevents fallback to base64 API keys. The Go SDK's `WithTokenSource` accepts a context-aware function that obtains a current token. Do not send a trusted-principal header alongside an OAuth token.
+
+For pgwire use username `__antfly_oauth__` with the access token in the password field or `__antfly_oauth_sasl__` for the SASL OAUTHBEARER exchange. Require verified TLS at the deployment boundary. In OAuth-enabled libpq, configure the issuer and client ID. Reconnect on expiry or a change to a mapped role or group. Do not pool connections between users. Use the `default` database for unqualified tables in the default namespace. HTTP, MCP, both pgwire modes and the portable issuer accept raw access tokens up to 16 KiB. SASL framing is counted separately. Ordinary pgwire passwords retain their 4 KiB limit. For example, a client with OAuth-enabled libpq 18 and the portable issuer can request device login with these connection settings.
+
+```sh
+psql "host=db.example.com dbname=default user=__antfly_oauth_sasl__ sslmode=verify-full require_auth=oauth oauth_issuer=https://login.example.com oauth_client_id=antfly-cli"
+```
+
+The password mode works with older drivers. Supply a fresh token on each new connection. A valid managed token with a stale authorization revision gets SQLSTATE `28A01` during login or HTTP 401 with `X-Antfly-Auth-Error: stale_authorization`. Refresh that token once before reconnecting. A revoked generation requires a new login. Put the standalone listener behind a PostgreSQL-aware TLS endpoint before sending bearer credentials over a network.
+
+### Verification keys
+
+Choose exactly one source in `antfly.oauth.config`.
+
+| Setting | Operation |
+| --- | --- |
+| `"jwks_file": "/etc/antfly/issuer.jwks"` | Install a trusted file and replace it atomically. Each login rereads the file and reuses parsed keys only when the file contents match. |
+| `"discovery": true` | Fetch `/.well-known/openid-configuration` below the issuer over HTTPS. The returned issuer must match exactly and `jwks_uri` must have the same host and port. |
+| `"jwks_uri": "https://keys.example.com/jwks"` | Fetch a fixed HTTPS endpoint, including when keys use a different host. |
+
+Discovery and remote key downloads require hybrid TLS by default. The optional `jwks_tls_key_exchange` setting applies to both HTTPS requests. Use `require_hybrid` for the default, `require_mlkem1024` to require SecP384r1MLKEM1024, or `require_mlkem1024_mldsa87` to additionally require ML-DSA-87 server authentication. Omit this setting for local `jwks_file` verification. These policies protect the key download. The OAuth verifier still requires RS256 access tokens.
+
+Remote URLs disallow credentials, queries, fragments and redirects. Configure an absolute `jwks_ca_file` for a private CA. The verifier refreshes on demand after `jwks_refresh_seconds` (60 by default) or for an unknown key ID. Attempts are separated by at least five seconds. A failed refresh can reuse the last successful set only until `jwks_max_age_seconds` (300 by default). Configure 5 ≤ refresh ≤ maximum age ≤ 3600. An empty valid set removes all keys immediately on refresh. Concurrent logins share a single refresh. A usable cached key remains available during refresh. Requests without a matching usable key wait up to seven seconds for the in-flight fetch. Temporary key unavailability returns HTTP 503 or SQLSTATE `57P03`. Invalid credentials still fail authentication. The limit is 128 KiB and 256 keys per set.
+
+For a planned rotation, publish the new verification key alongside the current key. With the portable service put the next public RS256 signing JWK in a `{"keys":[...]}` document at `AdditionalJWKSFile` and restart. Allow every verifier to fetch both keys and verify a canary. Switch `SigningKeyFile` to the new key, put only the previous public key in the additional set and restart. After the last old token expires, remove the additional set. During an incident, remove the compromised key and restart or refresh every verifier, then close affected sessions. A cached old key can admit new connections until it ages out.
+
+Track `antfly_oauth_admissions_total`, `antfly_oauth_denials_total`, `antfly_oauth_jwks_refresh_total` and `antfly_oauth_jwks_errors_total`. Before migration verify a recovery login and an unmapped test user. Enable one test role first, check denied writes and group removal, then enable other roles. Preserve the file configuration as a fallback if discovery is unavailable.
+
+### Revocation and rollback
+
+Existing pgwire sessions recheck token expiry and the local policies for their mapped roles and inherited groups at credential checkpoints. Unrelated credential and role edits leave these sessions valid. A local account created under a mapped principal or role name invalidates affected sessions. A table listing checks managed authority before and after building each page. Signed row-policy proofs include the complete role closure and must fit in 16 KiB after encoding. Key removal alone does not kill an open session. After the issuer stops issuing an old grant, the remaining stale window is at most the configured token lifetime at the next credential checkpoint. In-flight work can finish later. The optional identity service checks SCIM membership on redemption and each refresh. Deactivation invalidates refresh grants even after reactivation. Refreshes omit login-time SSO groups. SSO attributes are captured during login and can remain in a pending device approval for up to ten minutes before the five-minute access token starts. Provider propagation delays are additional. For immediate containment, withdraw the role locally and close affected sessions.
+
+Federated SQL clients can use ordinary transactions, including the implicit transactions that drivers such as Psycopg start by default. Use `BEGIN READ ONLY` for a read-only block or `BEGIN` for a block that can write. Table grants and row filters still apply. The server checks authorization again at commit. After expiry or a change to the session’s mapped policies, reconnect with a current token. A disconnected client should check the outcome of an interrupted commit before retrying writes.
+
+A federated login does not create a local catalog user. A prepared statement belongs to its connection. Two-phase commit with `PREPARE TRANSACTION` still requires a local catalog identity.
+
+The standalone OAuth tests in `zig/e2e/antfly/test_auth.py` provision SCIM records, sign a SAML assertion with an ephemeral test IdP, redeem a device code and check HTTP and MCP access. Psycopg exercises commit, rollback, isolation across connections and rejection of stale writes. With stock psql and libpq 18 development headers installed the suite also exercises SQL reads, read-only transactions, prepared statements and held cursors. It uses loopback for the database and a test auth hook to supply the device token to libpq.
+
+To roll back, remove the OAuth configuration and restart. Local Basic, API keys and trusted gateway configuration remain independent.

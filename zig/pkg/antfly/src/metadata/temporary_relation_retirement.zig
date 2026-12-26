@@ -96,6 +96,7 @@ pub fn read(reader: anytype, child: scopes.Child) !?Checkpoint {
     const checkpoint = try CheckpointRecord.decode(raw);
     try checkpoint.validate();
     if (checkpoint.sequence == 0 or !std.meta.eql(checkpoint.child, child)) return error.InvalidScopeRetirement;
+    if (checkpoint.before.initialized) |proof| try proof.verifyRetainedPq(reader, child.lookup.group);
     return checkpoint;
 }
 

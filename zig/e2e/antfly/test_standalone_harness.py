@@ -15,6 +15,7 @@
 
 """Fast regression tests for the standalone inference test harness."""
 
+import json
 import pytest
 import requests
 import json
@@ -54,10 +55,14 @@ def test_embeddinggemma2_availability_requires_complete_bundle(tmp_path, missing
 
 def test_embeddinggemma2_model_dir_uses_managed_variant_path(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert e2e_conftest._embeddinggemma2_model_dir() == (
-        tmp_path
-        / ".antfly/inference/models/google/embeddinggemma-2--antfly-b093c73188527d2b"
-    )
+    models = tmp_path / ".antfly/inference/models/google"
+    current = models / "embeddinggemma-2/bf16-safetensors-bundle-v1"
+    legacy = models / "embeddinggemma-2--antfly-b093c73188527d2b"
+    assert e2e_conftest._embeddinggemma2_model_dir() == current
+    legacy.mkdir(parents=True)
+    assert e2e_conftest._embeddinggemma2_model_dir() == legacy
+    current.mkdir(parents=True)
+    assert e2e_conftest._embeddinggemma2_model_dir() == current
 
 
 def test_embeddinggemma2_download_uses_quickstart_bundle(tmp_path, monkeypatch):
@@ -607,6 +612,7 @@ def _create_not_admitted():
     "rejection_body",
     [
         _create_not_admitted()[1],
+        b"catalog index names are being published; retry later",
         b"metadata cluster upgrade in progress; retry later",
         b"catalog index names are being published; retry later",
         b"metadata mutation deadline exceeded before admission; retry later",
@@ -658,6 +664,61 @@ def test_cluster_create_retries_only_proven_non_admission(
 
 
 @pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        ("committed_visibility_pending", "committed-visibility-pending-v1"),
+        ("committed_repair_required", "committed-repair-required-v1"),
+    ],
+)
+def test_cluster_create_observes_committed_table_id(monkeypatch, status, outcome):
+    receipt = json.dumps({"status": status}).encode()
+    cluster, session, posts = _seed_cluster(
+        monkeypatch, [(202, receipt, {"X-Antfly-Raft-Mutation-Outcome": outcome})]
+    )
+    cluster.table_ids = {}
+    absent = session.get
+    observations = iter([404, 503, 200])
+    table = {"name": "patients", "table_id": 37, "shards": {"1": {}}}
+
+    def get(url, **kwargs):
+        response = absent(url, **kwargs)
+        response.status_code = next(observations)
+        if response.status_code == 200:
+            response._content = json.dumps(table).encode()
+        return response
+
+    session.get = get
+    observed = backups._create_cluster_table_when_admitted(
+        cluster, session, "patients", {"num_shards": 1}
+    )
+    assert observed == table
+    assert cluster.table_ids == {"patients": 37}
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize(
+    "status", ["committed_repair_unavailable", "committed_visibility_pending"]
+)
+def test_cluster_create_refuses_unavailable_or_inconsistent_repair(monkeypatch, status):
+    receipt = json.dumps({"status": status}).encode()
+    cluster, session, posts = _seed_cluster(
+        monkeypatch,
+        [
+            (
+                202,
+                receipt,
+                {"X-Antfly-Raft-Mutation-Outcome": "committed-repair-required-v1"},
+            )
+        ],
+    )
+    with pytest.raises(AssertionError, match="cannot be reconciled"):
+        backups._create_cluster_table_when_admitted(
+            cluster, session, "patients", {"num_shards": 1}
+        )
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize(
     "outcome",
     [
         (
@@ -697,6 +758,15 @@ def test_cluster_create_retries_only_proven_non_admission(
             503,
             b'{"code":"different_error","retryable":true}',
             _create_not_admitted()[2],
+        ),
+        (503, b"catalog index names are being published; retry later"),
+        (
+            503,
+            b"catalog index names are being published; retry later",
+            {
+                **_create_not_admitted()[2],
+                "X-Antfly-Raft-Mutation-Outcome": "committed-v1",
+            },
         ),
         (503, b"metadata cluster upgrade in progress; retry later"),
         (
@@ -1002,6 +1072,52 @@ def test_cluster_delete_waits_for_visibility_after_committed_response(
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"local_voter": False},
+        {"voter_set_known": False},
+        {"joint_consensus": True},
+        {"transition_pending": True},
+        {"raft_applied_index": 6},
+        {"raft_applied_index": 8.0},
+        {"raft_membership_index": 0},
+        {"raft_membership_index": True},
+        {"local_voter": 1},
+        {"voter_set_fingerprint": 32},
+        {"voter_set_fingerprint": [256] * 32},
+        {"voter_count": 4},
+        {"voter_set_fingerprint": [0] * 32},
+    ],
+)
+def test_cold_restart_requires_applied_replacement_membership(change):
+    expected = {17: {101, 102, 104}}
+    report = dict(
+        group_id=17,
+        local_voter=True,
+        voter_set_known=True,
+        joint_consensus=False,
+        transition_pending=False,
+        raft_applied_index=8,
+        raft_membership_index=7,
+        voter_count=3,
+        voter_set_fingerprint=list(
+            bytes.fromhex(
+                "c95ccb1ae75c96f28e30de53be8cf686c644067e6b8e476edba56c8a2089420b"
+            )
+        ),
+    )
+    stores = [
+        {"store_id": node, "group_statuses": [dict(report)]} for node in (101, 102, 104)
+    ]
+    assert backups._raft_roster_applied({"stores": stores}, expected)
+    assert not backups._raft_roster_applied({"stores": stores[:2]}, expected)
+    assert not backups._raft_roster_applied({"stores": stores + stores[:1]}, expected)
+    assert not backups._raft_roster_applied({"stores": stores}, {})
+    stores[-1]["group_statuses"][0].update(change)
+    assert not backups._raft_roster_applied({"stores": stores}, expected)
+
+
 def _replicated_cluster_snapshot(table_id=7, groups=(71, 72, 73)):
     return {
         "tables": [{"table_id": table_id, "name": "docs"}],
@@ -1024,6 +1140,42 @@ def _replicated_cluster_snapshot(table_id=7, groups=(71, 72, 73)):
     }
 
 
+def _topology_cluster(*, data_backend="raft", nodes=range(4, 7), **attrs):
+    return SimpleNamespace(
+        data_backend=data_backend,
+        data_node_ids=nodes,
+        assert_processes_alive=lambda: None,
+        **attrs,
+    )
+
+
+@pytest.mark.parametrize("data_backend", ["raft", "quepaxa"])
+def test_cluster_placement_requires_the_selected_voter_pool(data_backend):
+    snapshots = [_replicated_cluster_snapshot(groups=(71,)) for _ in range(3)]
+    cluster = _topology_cluster(
+        backend="quepaxa",
+        data_backend=data_backend,
+        nodes=range(4, 10),
+        repair_placements=True,
+        table_ids={},
+        metadata_snapshots=lambda: snapshots,
+    )
+    for snapshot in snapshots:
+        snapshot["merged_group_statuses"][0].update(
+            leader_known=data_backend == "raft", voter_set_known=True
+        )
+    topology = backups.ThreeByThreeBackupCluster.fully_replicated_topology
+    assert topology(cluster, "docs", shard_count=1, replica_count=3) == (7, {71})
+    assert topology(cluster, "docs", shard_count=1, node_ids=(7, 8, 9)) is None
+    assert topology(cluster, "docs", shard_count=1, node_ids=(4, 5, 6)) == (7, {71})
+    # Correct placement and healthy counts cannot stand in for a current
+    # quorum report from every catalog replica after voter retirement.
+    snapshots[2]["merged_group_statuses"][0].update(
+        leader_known=False, voter_set_known=False
+    )
+    assert topology(cluster, "docs", shard_count=1, node_ids=(4, 5, 6)) is None
+
+
 def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch):
     response = SimpleNamespace(
         status_code=200,
@@ -1031,10 +1183,9 @@ def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch
         json=lambda: {"table_id": 8},
     )
     monkeypatch.setattr(backups.requests, "get", lambda *_args, **_kwargs: response)
-    cluster = SimpleNamespace(
+    cluster = _topology_cluster(
         data_api_urls=["http://data/db/v1"],
         table_ids={"docs": 7},
-        assert_processes_alive=lambda: None,
         metadata_snapshots=lambda: [
             _replicated_cluster_snapshot(table_id=8, groups=(81, 82, 83))
             for _ in range(3)
@@ -1051,8 +1202,7 @@ def test_cluster_replication_returns_topology_without_a_second_probe():
     observations = iter(
         [[_replicated_cluster_snapshot() for _ in range(3)], [None] * 3]
     )
-    cluster = SimpleNamespace(
-        assert_processes_alive=lambda: None,
+    cluster = _topology_cluster(
         metadata_snapshots=lambda: next(observations),
         table_ids={},
     )
@@ -1083,8 +1233,7 @@ def test_cluster_replication_requires_matching_ready_topology_on_every_node(defe
         snapshots[2]["merged_group_statuses"][0]["healthy_voter_reports"] = 2
     else:
         snapshots[2] = None
-    cluster = SimpleNamespace(
-        assert_processes_alive=lambda: None,
+    cluster = _topology_cluster(
         metadata_snapshots=lambda: snapshots,
         table_ids={},
     )

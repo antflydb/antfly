@@ -36,6 +36,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/evidence"
 )
 
 // Decisions and the page projection share a transaction. The journal lives in
@@ -352,6 +354,10 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment
 				if artifact == correctedUnits {
 					response["comparison"] = comparison
+					response["differences"] = map[string]evidence.LiteralDifferences{
+						"v1": evidence.CompareLiteral(comparison.Primary, transcript),
+						"v2": evidence.CompareLiteral(comparison.Secondary, transcript),
+					}
 					response["publication_pending"] = pending
 					response["correction_displaced"] = displaced
 				}

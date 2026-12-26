@@ -107,6 +107,8 @@ pub const Command = union(enum) {
     }
 };
 
+const detached = @import("../../hybrid_proof.zig").detached;
+const EncodedSignature = detached.EncodedSignature;
 pub const Request = struct {
     version: u8 = 1,
     metadata_group_id: u64,
@@ -121,6 +123,66 @@ pub const Request = struct {
     command: Command,
     signature: [64]u8 = @splat(0),
 
+    sql_binding_mldsa87: ?EncodedSignature = null,
+    // The retained binding and the enclosing process action have different
+    // lifetimes. Sign the action even when there is no image to retain.
+    boot_mldsa87: ?EncodedSignature = null,
+
+    fn bootMessage(self: *const Request, key_id: [32]u8) ![128]u8 {
+        return (try self.digest()) ++ self.signature ++ key_id;
+    }
+
+    pub fn countersignBoot(self: *Request, pq: *const signing.PqIdentity) !void {
+        if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        try self.verify();
+        self.boot_mldsa87 = try detached.Family.boot.sign(pq, &try self.bootMessage(pq.key_id));
+    }
+
+    /// Called after parse has verified the classical signature. Only the
+    /// verifier selected by the metadata transaction determines the policy.
+    pub fn verifyBootPq(self: *const Request, public: *const signing.PqPublicKey) !void {
+        const evidence = detached.Family.boot.require(public, &self.boot_mldsa87) catch return error.InvalidSqlRelationPersistence;
+        evidence.verify(&try self.bootMessage(evidence.keyId())) catch return error.InvalidSqlRelationPersistence;
+    }
+
+    pub fn nativeJsonSkipField(self: *const Request, comptime name: []const u8) bool {
+        return (std.mem.eql(u8, name, "sql_binding_mldsa87") and self.sql_binding_mldsa87 == null) or
+            (std.mem.eql(u8, name, "boot_mldsa87") and self.boot_mldsa87 == null);
+    }
+
+    pub fn jsonStringify(self: Request, writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
+
+    pub fn bindingProof(self: *const Request) ?*const @import("attestation.zig").SignedBinding {
+        return switch (self.command) {
+            .initialized => &self.command.initialized,
+            .adopted => &self.command.adopted,
+            .initialized_empty => &self.command.initialized_empty.proof,
+            else => null,
+        };
+    }
+
+    pub fn countersign(self: *Request, root: signing.State, pq: *const signing.PqIdentity) !void {
+        const proof = switch (self.command) {
+            .initialized => &self.command.initialized,
+            .adopted => &self.command.adopted,
+            .initialized_empty => &self.command.initialized_empty.proof,
+            else => return error.InvalidSqlRelationPersistence,
+        };
+        const raw = try proof.signHybrid(root, pq);
+        self.sql_binding_mldsa87 = detached.encodeSignature(&raw);
+    }
+
+    pub fn decodeBindingSignature(self: *const Request) !signing.PqSignature {
+        return decodeDetachedBindingSignature(&self.sql_binding_mldsa87);
+    }
+
+    pub fn decodeDetachedBindingSignature(signature: *const ?detached.EncodedSignature) !signing.PqSignature {
+        const encoded = &(signature.* orelse return error.InvalidSqlRelationPersistence);
+        return detached.decodeSignature(encoded) catch return error.InvalidSqlRelationPersistence;
+    }
+
     pub fn digest(self: Request) ![32]u8 {
         if (self.version != 1 or self.metadata_group_id == 0 or self.reporter_incarnation == 0 or
             self.identity.node_id != self.command.node() or
@@ -128,6 +190,8 @@ pub const Request = struct {
             ((self.command == .finish_drain) == std.mem.allEqual(u8, &self.clean_digest, 0)))
             return error.InvalidSqlRelationPersistence;
         try self.command.validate();
+        const hybrid = if (self.bindingProof()) |proof| proof.version == 2 else false;
+        if (hybrid != (self.sql_binding_mldsa87 != null)) return error.InvalidSqlRelationPersistence;
         if (self.command == .initialized or self.command == .adopted) {
             const proof = if (self.command == .initialized) self.command.initialized else self.command.adopted;
             if (proof.metadata_group_id != self.metadata_group_id or proof.reporter_incarnation != self.reporter_incarnation or
@@ -149,6 +213,7 @@ pub const Request = struct {
         hash.update(&self.clean_digest);
         var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(hash, &.{});
         try std.json.Stringify.value(self.command, .{}, &writer.writer);
+        if (self.sql_binding_mldsa87) |*signature| writer.hasher.update(signature);
         var result: [32]u8 = undefined;
         writer.hasher.final(&result);
         return result;
@@ -195,6 +260,19 @@ pub const Request = struct {
         result.signature = try root.sign(&try self.digest());
         return result;
     }
+    /// Live submissions must include both layers before proposal, even on
+    /// older metadata groups. Preflight verifies them against enrollment.
+    /// Replay uses parse and the policy recorded at the original log position.
+    pub fn parseSubmission(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
+        var parsed = try parse(a, bytes);
+        errdefer parsed.deinit();
+        if (parsed.value.boot_mldsa87 == null) return error.Forbidden;
+        if (parsed.value.bindingProof()) |proof| {
+            if (proof.version != 2 or parsed.value.sql_binding_mldsa87 == null) return error.Forbidden;
+        }
+        return parsed;
+    }
+
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidSqlRelationPersistence;
         var parsed = try std.json.parseFromSlice(Request, a, bytes, .{});
@@ -216,6 +294,16 @@ test "SQL relation boot proof binds actual process action reporter root and clea
         .command = .{ .claim = .{ .node_id = 9, .instance = @splat(1), .expected_generation = 0, .expected_instance = null } },
     }).sign(root);
     try request.verify();
+    const a = std.testing.allocator;
+    const historical = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(historical);
+    var replay = try Request.parse(a, historical);
+    defer replay.deinit();
+    // Decoding a released request cannot authorize it as a new boot.
+    try replay.value.verify();
+    const enrolled = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(29))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, replay.value.verifyBootPq(&enrolled));
+    try std.testing.expectError(error.Forbidden, Request.parseSubmission(a, historical));
     var changed = request;
     changed.native_instance = @splat(2);
     try std.testing.expectError(error.InvalidSqlRelationPersistence, changed.verify());

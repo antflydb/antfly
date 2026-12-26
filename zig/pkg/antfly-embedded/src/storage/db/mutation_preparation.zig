@@ -2952,6 +2952,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             rows: []?mapper.PreparedRelationalWrite,
             durable_rows: ?*const std.StringHashMapUnmanaged([]const u8),
             restore_timestamps: ?*const std.StringHashMapUnmanaged(u64),
+            restore_ttl_sources: ?*const std.StringHashMapUnmanaged(i128),
             preserve_logical_values: bool,
         ) !void {
             if (writes.len != rows.len) return error.InvalidArgument;
@@ -2971,7 +2972,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .shadow = &S.ownerField(receiver, "shadow").*,
                 .transaction_recovery_local_context = &S.ownerField(receiver, "transaction_recovery_local_context").*,
             } else null;
-            return prepareRelationalRowsOwned(allocator_guard, io, if (owner) |*view| view else null, writes, validator, table_schema, physical_layout, write_plan, retain_text_roots, preparation_timestamp_ns, rows, durable_rows, restore_timestamps, preserve_logical_values);
+            return prepareRelationalRowsOwned(allocator_guard, io, if (owner) |*view| view else null, writes, validator, table_schema, physical_layout, write_plan, retain_text_roots, preparation_timestamp_ns, rows, durable_rows, restore_timestamps, restore_ttl_sources, preserve_logical_values);
         }
 
         // Borrow state rather than cloning DB/recovery scratch or capturing a
@@ -3013,6 +3014,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             rows: []?mapper.PreparedRelationalWrite,
             durable_rows: ?*const std.StringHashMapUnmanaged([]const u8),
             restore_timestamps: ?*const std.StringHashMapUnmanaged(u64),
+            restore_ttl_sources: ?*const std.StringHashMapUnmanaged(i128),
             preserve_logical_values: bool,
         ) !void {
             const RowPreparationContext = struct {
@@ -3029,6 +3031,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 rows: []?mapper.PreparedRelationalWrite,
                 durable_rows: ?*const std.StringHashMapUnmanaged([]const u8),
                 restore_timestamps: ?*const std.StringHashMapUnmanaged(u64),
+                restore_ttl_sources: ?*const std.StringHashMapUnmanaged(i128),
                 preserve_logical_values: bool,
                 next: std.atomic.Value(usize) = .init(0),
                 failed: std.atomic.Value(bool) = .init(false),
@@ -3149,7 +3152,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 };
                             if (shouldWriteTimestamp(ctx.writes[index].key)) {
                                 const retained_timestamp = if (ctx.restore_timestamps) |timestamps| timestamps.get(ctx.writes[index].key) else null;
-                                const write_timestamp_ns = retained_timestamp orelse (resolveWriteTimestampForSchemaValue(
+                                const source = if (ctx.restore_ttl_sources) |sources| sources.get(ctx.writes[index].key) else null;
+                                const write_timestamp_ns = (if (source) |value| std.math.cast(u64, value) else null) orelse retained_timestamp orelse (resolveWriteTimestampForSchemaValue(
                                     ctx.table_schema,
                                     ctx.preparation_timestamp_ns,
                                     prepared.parsedValue(),
@@ -3221,6 +3225,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .rows = rows,
                 .durable_rows = durable_rows,
                 .restore_timestamps = restore_timestamps,
+                .restore_ttl_sources = restore_ttl_sources,
                 .preserve_logical_values = preserve_logical_values,
                 .io = io orelse std.Options.debug_io,
             };

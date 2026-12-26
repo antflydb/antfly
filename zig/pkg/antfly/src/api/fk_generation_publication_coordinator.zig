@@ -19,9 +19,11 @@ const std = @import("std");
 const publication = @import("../metadata/fk_generation_publication.zig");
 const owner = @import("relational_fk_generation_publication.zig");
 
+const Selection = @import("table_retirement_preparation.zig").Selection;
+
 pub const Target = union(enum) {
-    child: struct { owner: @import("table_retirement_preparation.zig").Selection, action: owner.SourceAction },
-    parent: struct { owner: @import("table_retirement_preparation.zig").Selection, action: owner.Action },
+    child: struct { selection: Selection, action: owner.SourceAction },
+    parent: struct { selection: Selection, action: owner.Action },
     publish_child,
 };
 
@@ -40,7 +42,7 @@ fn childWithoutReceipt(value: publication.Publication, receipts: []const publica
     for (0..ranges.len) |index| {
         const range = ranges[(offset % ranges.len + index) % ranges.len];
         if (!contains(receipts, range.group_id)) return .{ .child = .{
-            .owner = .{ .table = value.plan.child_before, .range = range },
+            .selection = .{ .table = value.plan.child_before, .range = range },
             .action = action,
         } };
     }
@@ -52,7 +54,7 @@ fn parentWithoutReceipt(value: publication.Publication, receipts: []const public
         if (value.phase == .acknowledging_reference_coverage and !value.plan.needsParentCoverage(parent)) continue;
         for (parent.ranges) |range| {
             if (!contains(receipts, range.group_id)) return .{ .parent = .{
-                .owner = .{ .table = parent.table, .range = range },
+                .selection = .{ .table = parent.table, .range = range },
                 .action = action,
             } };
         }
@@ -99,9 +101,15 @@ test "FK generation publication coordinator resumes from durable owner receipts"
         .revision = 1,
         .phase = .fencing_child,
     };
-    try std.testing.expectEqual(owner.SourceAction.fence, (try next(value)).?.child.action);
+    const child = (try next(value)).?.child;
+    try std.testing.expectEqual(owner.SourceAction.fence, child.action);
+    try std.testing.expectEqualDeep(child_range, child.selection.range);
+    try std.testing.expectEqualDeep(value.plan.child_before, child.selection.table);
     value.phase = .staging_parents;
-    try std.testing.expectEqual(owner.Action.stage, (try next(value)).?.parent.action);
+    const parent = (try next(value)).?.parent;
+    try std.testing.expectEqual(owner.Action.stage, parent.action);
+    try std.testing.expectEqualDeep(parent_range, parent.selection.range);
+    try std.testing.expectEqualDeep(value.plan.parents[0].table, parent.selection.table);
     value.phase = .activating_parents;
     try std.testing.expectEqual(owner.Action.activate, (try next(value)).?.parent.action);
     value.phase = .acknowledging_parents;
@@ -113,11 +121,11 @@ test "FK generation publication coordinator resumes from durable owner receipts"
     var second_range = child_range;
     second_range.group_id = 12;
     value.plan.child_ranges = &.{ child_range, second_range };
-    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 0)).?.child.owner.range.group_id);
-    try std.testing.expectEqual(@as(u64, 12), (try nextWithInstallOffset(value, 1)).?.child.owner.range.group_id);
-    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 2)).?.child.owner.range.group_id);
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 0)).?.child.selection.range.group_id);
+    try std.testing.expectEqual(@as(u64, 12), (try nextWithInstallOffset(value, 1)).?.child.selection.range.group_id);
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 2)).?.child.selection.range.group_id);
     value.child_installed = &.{.{ .group_id = 12, .digest = @splat(4) }};
-    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 1)).?.child.owner.range.group_id);
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 1)).?.child.selection.range.group_id);
     value.phase = .canceling;
     try std.testing.expectEqual(owner.Action.cancel, (try next(value)).?.parent.action);
     value.parent_canceled = &.{.{ .group_id = 13, .digest = @splat(3) }};

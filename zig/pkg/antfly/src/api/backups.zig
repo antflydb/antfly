@@ -149,6 +149,10 @@ const backup_list_max_pages: usize = 10_000;
 const table_backup_attempt_reservation_version: u32 = 1;
 const max_table_backup_attempt_reservation_bytes: usize = 4 * 1024;
 pub const manifest_too_large_message = "backup manifest exceeds 16 MiB limit";
+pub const backup_decoder_unavailable_body =
+    \\{"code":"backup_decoder_unavailable","error":"backup decoder unavailable","message":"Backup activation requires all voters to be reachable and support the required decoder. Check voter health and versions before retrying."}
+;
+
 pub const metadata_capability_unavailable_body =
     "{\"code\":\"metadata_capability_unavailable\",\"error\":\"metadata capability unavailable\",\"message\":\"backup requires metadata capability linearizable_snapshot; upgrade metadata nodes before retrying\",\"required_capability\":\"linearizable_snapshot\",\"retryable\":true,\"retry_after_ms\":5000}";
 pub const metadata_capability_retry_after_seconds: u32 = 5;
@@ -628,6 +632,40 @@ fn acquireRemoteRepositoryCoordinatorAt(
     return .{ .alloc = alloc, .store = store, .owner = owner, .etag = etag };
 }
 
+/// The offline recovery CLI only needs access to the local manifest namespace.
+pub const LocalManifestRepository = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+
+    pub fn access(self: *LocalManifestRepository) backup_repository.ManifestAccess {
+        return .{ .context = self, .read_alloc = read, .put_immutable = put };
+    }
+
+    fn read(context: *anyopaque, alloc: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
+        const self: *LocalManifestRepository = @ptrCast(@alignCast(context));
+        var root = try openBackupRootNoFollow(self.io, self.root);
+        defer root.close(self.io);
+        return readFileFromBackupRootAlloc(alloc, self.io, root, path, limit);
+    }
+
+    fn put(context: *anyopaque, path: []const u8, bytes: []const u8) !void {
+        const self: *LocalManifestRepository = @ptrCast(@alignCast(context));
+        return putLocalRepositoryImmutable(self.alloc, self.io, self.root, path, bytes);
+    }
+};
+
+fn putLocalRepositoryImmutable(alloc: std.mem.Allocator, io: std.Io, backup_root: []const u8, path: []const u8, bytes: []const u8) !void {
+    try validateArtifactRelativePath(path);
+    var root = try openOrCreateBackupRootNoFollow(io, backup_root);
+    defer root.close(io);
+    try ensureBackupRelativeParentNoFollow(io, root, path);
+    if (try writeFileToBackupRootIfAbsentLocked(alloc, io, root, path, bytes)) return;
+    const existing = try readFileFromBackupRootAlloc(alloc, io, root, path, bytes.len +| 1);
+    defer alloc.free(existing);
+    if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
+}
+
 fn publishRemoteRef(
     alloc: std.mem.Allocator,
     store: *RemoteBackupStore,
@@ -706,21 +744,7 @@ pub const RepositoryLocationBackend = struct {
         const self = fromContext(context);
         try validateArtifactRelativePath(path);
         switch (self.location.*) {
-            .file => |backup_root| {
-                var root = try openOrCreateBackupRootNoFollow(self.io, backup_root);
-                defer root.close(self.io);
-                try ensureBackupRelativeParentNoFollow(self.io, root, path);
-                if (try writeFileToBackupRootIfAbsentLocked(self.alloc, self.io, root, path, bytes)) return;
-                const existing = try readFileFromBackupRootAlloc(
-                    self.alloc,
-                    self.io,
-                    root,
-                    path,
-                    bytes.len +| 1,
-                );
-                defer self.alloc.free(existing);
-                if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
-            },
+            .file => |backup_root| return putLocalRepositoryImmutable(self.alloc, self.io, backup_root, path, bytes),
             .remote => |*store| {
                 store.writeBytesIfAbsent(self.alloc, path, bytes, "application/json") catch |err| switch (err) {
                     error.BackupAlreadyExists => {
@@ -6606,6 +6630,8 @@ fn fileExistsFromBackupRoot(
     return true;
 }
 
+const Publication = @import("antfly_local_sources").api_local_backups.Publication;
+
 fn openOrCreateBackupLockFile(
     io: std.Io,
     backup_root: std.Io.Dir,
@@ -6621,7 +6647,7 @@ fn openOrCreateBackupLockFile(
             .follow_symlinks = false,
             .resolve_beneath = true,
         }) catch |err| switch (err) {
-            error.FileNotFound => parent.dir.createFile(io, parent.basename, .{
+            error.FileNotFound => Publication.createPrivate(io, parent.dir, parent.basename, .{
                 .read = true,
                 .truncate = false,
                 .exclusive = true,
@@ -6712,34 +6738,7 @@ fn writeFileToBackupRootIfAbsentWithCancellation(
     try cancellation.check();
     var parent = try openBackupRelativeParentNoFollow(io, backup_root, relative_path);
     defer parent.deinit(io);
-    // Stage the complete bytes on the same filesystem and materialize them
-    // with a no-replace link. A crash can leave at most an unnamed/private
-    // staging inode, never a truncated visible lease or quarantine record.
-    var atomic_file = try parent.dir.createFileAtomic(io, parent.basename, .{
-        .make_path = false,
-        .replace = false,
-    });
-    defer atomic_file.deinit(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = atomic_file.file.writer(io, &buffer);
-    const cancellation_chunk_bytes = 1024 * 1024;
-    var offset: usize = 0;
-    while (offset < data.len) {
-        try cancellation.check();
-        const chunk_len = @min(cancellation_chunk_bytes, data.len - offset);
-        try writer.interface.writeAll(data[offset..][0..chunk_len]);
-        offset += chunk_len;
-    }
-    try writer.end();
-    try cancellation.check();
-    try atomic_file.file.sync(io);
-    try cancellation.check();
-    atomic_file.link(io) catch |err| switch (err) {
-        error.PathAlreadyExists => return false,
-        else => return err,
-    };
-    try fs_paths.syncDirectoryHandlePortable(io, parent.dir);
-    return true;
+    return Publication.writeIfAbsent(io, parent.dir, parent.basename, data, cancellation);
 }
 
 fn writeFileToBackupRootIfAbsentLocked(
@@ -6808,10 +6807,7 @@ fn copyFileToBackupRootIfAbsentLocked(
         try std.Io.Dir.cwd().openFile(io, source_path, .{});
     defer source.close(io);
     const source_stat = try source.stat(io);
-    var atomic_file = try parent.dir.createFileAtomic(io, parent.basename, .{
-        .make_path = false,
-        .replace = false,
-    });
+    var atomic_file = try Publication.stage(io, parent.dir, parent.basename);
     defer atomic_file.deinit(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
     var writer = atomic_file.file.writer(io, &writer_buffer);
@@ -6826,12 +6822,7 @@ fn copyFileToBackupRootIfAbsentLocked(
         !std.meta.eql(final_source_stat.mtime, source_stat.mtime))
         return error.SourceFileChanged;
     try atomic_file.file.sync(io);
-    atomic_file.link(io) catch |err| switch (err) {
-        error.PathAlreadyExists => return false,
-        else => return err,
-    };
-    try fs_paths.syncDirectoryHandlePortable(io, parent.dir);
-    return true;
+    return Publication.commit(io, &atomic_file);
 }
 
 fn validateFileIntegrity(
@@ -6987,30 +6978,15 @@ fn replaceFileInBackupRootUnderHeldLockWithHookAndCancellation(
     const nonce = std.fmt.bytesToHex(entropy, .lower);
     const tmp_name = try std.fmt.allocPrint(alloc, "{s}.tmp-{s}", .{ parent.basename, &nonce });
     defer alloc.free(tmp_name);
-    var file = try parent.dir.createFile(io, tmp_name, .{
+    var file = try Publication.createPrivate(io, parent.dir, tmp_name, .{
         .truncate = true,
         .exclusive = true,
         .resolve_beneath = true,
     });
     var file_open = true;
-    errdefer {
-        if (file_open) file.close(io);
-        parent.dir.deleteFile(io, tmp_name) catch {};
-    }
+    errdefer parent.dir.deleteFile(io, tmp_name) catch {};
     defer if (file_open) file.close(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &buffer);
-    const cancellation_chunk_bytes = 1024 * 1024;
-    var offset: usize = 0;
-    while (offset < data.len) {
-        try cancellation.check();
-        const chunk_len = @min(cancellation_chunk_bytes, data.len - offset);
-        try writer.interface.writeAll(data[offset..][0..chunk_len]);
-        offset += chunk_len;
-    }
-    try writer.end();
-    try cancellation.check();
-    try file.sync(io);
+    try Publication.writeAndSync(io, file, data, cancellation);
     if (test_hook) |hook| hook.pauseAfterSyncInDir(parent.dir, tmp_name);
     try cancellation.check();
     file.close(io);
@@ -7043,22 +7019,15 @@ fn replaceFileFromBackupStagingDirUnderHeldLockWithHook(
         error.FileNotFound => {},
         else => return err,
     };
-    var file = try staging.dir.createFile(io, staging.basename, .{
+    var file = try Publication.createPrivate(io, staging.dir, staging.basename, .{
         .truncate = false,
         .exclusive = true,
         .resolve_beneath = true,
     });
     var file_open = true;
-    errdefer {
-        if (file_open) file.close(io);
-        staging.dir.deleteFile(io, staging.basename) catch {};
-    }
+    errdefer staging.dir.deleteFile(io, staging.basename) catch {};
     defer if (file_open) file.close(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = file.writer(io, &buffer);
-    try writer.interface.writeAll(data);
-    try writer.end();
-    try file.sync(io);
+    try Publication.writeAndSync(io, file, data, .none);
     file.close(io);
     file_open = false;
     if (test_hook) |hook| hook.pauseAfterSyncInDir(staging.dir, staging.basename);
@@ -11898,6 +11867,7 @@ pub fn readRangesFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, locat
         .file => |root| for (ranges, 0..) |range, index| {
             const bytes = try alloc.alloc(u8, @intCast(range.length));
             defer alloc.free(bytes);
+            defer std.crypto.secureZero(u8, bytes);
             if (bytes.len > 0) {
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, range.relative_path });
                 defer alloc.free(path);
@@ -12395,64 +12365,6 @@ const writeFileAbsoluteIfAbsentWithIo = @import("antfly_local_sources").api_loca
 
 const writeFileAbsoluteIfAbsentWithIoAndCancellation = @import("antfly_local_sources").api_local_backups.writeFileAbsoluteIfAbsentWithIoAndCancellation;
 
-fn replaceFileAbsoluteUnderHeldLock(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    data: []const u8,
-) !void {
-    if (std.fs.path.dirname(path)) |dir_name| try ensureDirPathWithIo(io, dir_name);
-    var entropy: [8]u8 = undefined;
-    try io.randomSecure(&entropy);
-    const nonce = std.fmt.bytesToHex(entropy, .lower);
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{s}", .{ path, &nonce });
-    defer alloc.free(tmp_path);
-    errdefer if (std.fs.path.isAbsolute(tmp_path))
-        std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-
-    var file = if (std.fs.path.isAbsolute(tmp_path))
-        try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true })
-    else
-        try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
-    var file_open = true;
-    defer if (file_open) file.close(io);
-    var buf: [4096]u8 = undefined;
-    var writer = file.writer(io, &buf);
-    try writer.interface.writeAll(data);
-    try writer.end();
-    try file.sync(io);
-    file.close(io);
-    file_open = false;
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.renameAbsolute(tmp_path, path, io)
-    else
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io);
-    try syncPathAncestorsWithIo(io, std.fs.path.dirname(path) orelse ".");
-}
-
-/// Replace a small mutable control record with an fsync + atomic rename. The
-/// sibling lock serializes writers that share a filesystem.
-fn writeFileAbsoluteAtomicallyWithIo(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    data: []const u8,
-) !void {
-    if (std.fs.path.dirname(path)) |dir_name| try ensureDirPathWithIo(io, dir_name);
-    const lock_path = try std.fmt.allocPrint(alloc, "{s}.publish.lock", .{path});
-    defer alloc.free(lock_path);
-    var lock_file = if (std.fs.path.isAbsolute(lock_path))
-        try std.Io.Dir.createFileAbsolute(io, lock_path, .{ .truncate = false })
-    else
-        try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false });
-    defer lock_file.close(io);
-    try lock_file.lock(io, .exclusive);
-    defer lock_file.unlock(io);
-    try replaceFileAbsoluteUnderHeldLock(alloc, io, path, data);
-}
-
 const readFileAbsoluteAlloc = @import("antfly_local_sources").api_local_backups.readFileAbsoluteAlloc;
 
 const readFileAbsoluteAllocWithIo = @import("antfly_local_sources").api_local_backups.readFileAbsoluteAllocWithIo;
@@ -12935,6 +12847,14 @@ test "restore source identities are bounded and canonical" {
     );
     defer alloc.free(canonical_gcs);
     try std.testing.expectEqualStrings("gs://archive/backups/daily", canonical_gcs);
+
+    const azure = "abfss://archive@acct.dfs.core.windows.net/backups";
+    try validateCanonicalRestoreSourceIdentity(alloc, azure);
+    const canonical_azure = try canonicalRestoreSourceIdentityAlloc(alloc, "abfs://archive@acct.dfs.core.windows.net/backups/");
+    defer alloc.free(canonical_azure);
+    try std.testing.expectEqualStrings(azure, canonical_azure);
+    try validateCanonicalRestoreSourceIdentity(alloc, "az://archive/backups");
+    try std.testing.expectError(error.InvalidBackupRequest, canonicalRestoreSourceIdentityAlloc(alloc, "az://archive/backups?sig=private"));
 
     try validateCanonicalRestoreSourceIdentity(alloc, "s3://archive/backups");
     try std.testing.expectError(
@@ -18479,6 +18399,78 @@ test "native backup directory copy preserves nested files" {
     );
 }
 
+test "legacy native checkpoint identity is captured from the verified tree" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const snapshot = try std.fs.path.join(alloc, &.{ root, "native" });
+    defer alloc.free(snapshot);
+    const native = @import("antfly_local_sources").storage_db_native_backup;
+    const primary_path = "primary-lsm/manifest.bin";
+    const primary = "checkpoint";
+    var primary_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(primary, &primary_digest, .{});
+    const primary_hex = std.fmt.bytesToHex(primary_digest, .lower);
+    const manifest: native.Manifest = .{
+        .format_version = native.format_version,
+        .capture_target_sequence = 0,
+        .primary = .{ .artifact_format = "antfly-lsm-checkpoint", .artifact_version = 1, .source_backend = "lsm" },
+        .projections = &.{},
+        .artifacts = &.{.{
+            .path = primary_path,
+            .install_path = "manifest.bin",
+            .size_bytes = primary.len,
+            .sha256 = &primary_hex,
+            .role = .primary,
+            .projection_name = "",
+        }},
+    };
+    const encoded = try std.json.Stringify.valueAlloc(alloc, manifest, .{});
+    defer alloc.free(encoded);
+    const raw = encoded;
+    var local_location: BackupLocation = .{ .file = root };
+    const manifest_path = "native/" ++ native.manifest_file_name;
+    try writeFileToLocation(alloc, &local_location, "native/" ++ primary_path, primary, "application/octet-stream");
+    try writeFileToLocation(alloc, &local_location, manifest_path, raw, "application/json");
+    var integrity = try artifactIntegrityAlloc(alloc, io, .native, snapshot);
+    defer integrity.deinit(alloc);
+    const shard: ShardSnapshot = .{ .group_id = 7, .start_key = "", .snapshot_path = "native", .artifact_size_bytes = integrity.size_bytes, .artifact_sha256 = integrity.sha256 };
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var remote_location: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer remote_location.deinit(alloc);
+    try remote_location.remote.uploadDirectoryRecursive(alloc, io, snapshot, shard.snapshot_path, .none);
+    const local_backups = @import("antfly_local_sources").api_local_backups;
+    var expected = try local_backups.portableBytesIntegrityAlloc(alloc, raw);
+    defer expected.deinit(alloc);
+
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        var pin = (try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, false, .none)) orelse return error.TestUnexpectedResult;
+        defer pin.deinit(alloc);
+        try std.testing.expectEqual(expected.size_bytes, pin.size_bytes);
+        try std.testing.expectEqualStrings(expected.sha256, pin.sha256);
+        try std.testing.expect((try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, true, .none)) == null);
+    }
+    const version = std.mem.indexOf(u8, raw, "\"artifact_version\":1") orelse return error.TestUnexpectedResult;
+    raw[version + "\"artifact_version\":".len] = '2';
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        try writeFileToLocation(alloc, location, manifest_path, raw, "application/json");
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, false, .none));
+        try writeFileToLocation(alloc, location, "native/undeclared", "extra", "application/octet-stream");
+    }
+    var changed = try artifactIntegrityAlloc(alloc, io, .native, snapshot);
+    defer changed.deinit(alloc);
+    var inconsistent = shard;
+    inconsistent.artifact_size_bytes = changed.size_bytes;
+    inconsistent.artifact_sha256 = changed.sha256;
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        try std.testing.expect((try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &inconsistent, false, .none)) == null);
+    }
+}
+
 test "native artifact verification consistently rejects empty directories" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
@@ -19115,7 +19107,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
     const json = try std.fmt.allocPrint(alloc,
         \\{{
         \\  "connections": {{
-        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
+        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"sse_kms_key_id":"alias/archive","credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
         \\    "web": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"credentials":{{"source":"web_identity","role_arn":"arn:aws:iam::123456789012:role/archive","token_file":"{s}","session_name":"antfly-test","sts_endpoint":"http://sts.invalid"}}}}}}
         \\  }}
         \\}}
@@ -19127,6 +19119,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
     var profile_context: ?*AwsCredentialContext = null;
     var profile_cfg = try s3ConfigForConnection(alloc, config.connections.get("profile").?.external_io.?, &profile_context, network_io, filesystem_io);
     defer profile_cfg.deinit(alloc);
+    try std.testing.expectEqualStrings("alias/archive", profile_cfg.sse_kms_key_id.?);
     defer {
         profile_context.?.deinit();
         alloc.destroy(profile_context.?);

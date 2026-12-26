@@ -107,6 +107,28 @@ test "embedding reprocess generations preserve legacy hashes and isolate complet
     try std.testing.expect(first != hashEmbeddingSourceForGeneration("same text", "replacement model", 1));
 }
 
+/// Portable vectors already contain little-endian words in artifact order.
+/// Import never infers authored or seeded origin from an absent source hash.
+pub fn encodeImportedVectorAlloc(alloc: Allocator, source_hash: ?u64, indices: ?[]const u8, values: []const u8) ![]u8 {
+    if (values.len % 4 != 0 or (indices != null and indices.?.len != values.len)) return error.InvalidEmbedding;
+    const index_bytes = indices orelse "";
+    const limit = @min(std.math.maxInt(usize) - header_len, std.math.maxInt(u32));
+    if (values.len > (limit - 4) / @as(usize, if (indices == null) 1 else 2)) return error.InvalidEmbedding;
+    const payload_len = 4 + index_bytes.len + values.len;
+    const out = try alloc.alloc(u8, header_len + payload_len);
+    writeHeader(out[0..header_len], .{
+        .version = codec_version,
+        .kind = if (indices == null) .dense_embedding else .sparse_embedding,
+        .flags = .{ .has_source_hash = source_hash != null },
+        .source_hash = source_hash orelse 0,
+        .payload_len = @intCast(payload_len),
+    });
+    std.mem.writeInt(u32, out[header_len..][0..4], @intCast(values.len / 4), .little);
+    @memcpy(out[header_len + 4 ..][0..index_bytes.len], index_bytes);
+    @memcpy(out[header_len + 4 + index_bytes.len ..], values);
+    return out;
+}
+
 pub fn encodeDenseEmbeddingAlloc(alloc: Allocator, source_hash: ?u64, vector: []const f32) ![]u8 {
     return encodeDenseEmbeddingWithOriginAlloc(alloc, source_hash, false, false, vector);
 }

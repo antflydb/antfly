@@ -51,6 +51,8 @@ type TenantSQLJob struct {
 
 var tenantJobID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
+var errInvalidTenantResult = errors.New("invalid tenant maintenance result")
+
 func (c *AntflyClient) tenantWork(ctx context.Context, table, command, column string, input, output any) error {
 	if !tenantIdentifier.MatchString(table) {
 		return errors.New("invalid tenant table")
@@ -66,7 +68,7 @@ func (c *AntflyClient) tenantWork(ctx context.Context, table, command, column st
 	}
 	var raw string
 	if len(resp.Rows) != 1 || len(resp.Rows[0]) != 1 || len(resp.Columns) != 1 || resp.Columns[0].Name != column || json.Unmarshal(resp.Rows[0][0], &raw) != nil || json.Unmarshal([]byte(raw), output) != nil {
-		return errors.New("invalid tenant maintenance result")
+		return errInvalidTenantResult
 	}
 	return nil
 }

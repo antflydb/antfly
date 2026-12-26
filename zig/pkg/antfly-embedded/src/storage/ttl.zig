@@ -49,6 +49,15 @@ pub const TtlConfig = struct {
 /// that version in the first eight bytes and append the signed TTL source instant.
 /// Keeping the two separate avoids turning historical event time into version zero.
 pub const TimestampMetadata = struct { version: u64, source: i128 };
+
+/// Managed relational owners admit positive i64 wall clocks in the legacy
+/// format. The upper half of u64 is reserved for exact Raft positions, so an
+/// older timestamp observation cannot alias a version written after activation.
+pub fn orderedRelationalVersion(index: u64) !u64 {
+    const tag: u64 = 1 << 63;
+    if (index == 0 or index >= tag) return error.InvalidOrderedApplyReceipt;
+    return tag | index;
+}
 pub const document_version_watermark_key = "\x00\x00__metadata__:document_version_watermark_v1";
 
 /// Called under the primary apply fence. One sorted metadata read seeds a
@@ -190,6 +199,17 @@ pub fn readTimestamp(store: *DocStore, alloc: Allocator, key: []const u8) !?u64 
     };
     defer alloc.free(val);
     return writeVersion(val);
+}
+
+/// Read the write version through the transaction that supplied the row.
+pub fn readSnapshotWriteVersion(txn: *DocStore.Txn, alloc: Allocator, key: []const u8) !u64 {
+    const timestamp_key = try internal_keys.ttlKeyAlloc(alloc, key);
+    defer alloc.free(timestamp_key);
+    const bytes = txn.get(timestamp_key) catch |err| switch (err) {
+        error.NotFound => return 0,
+        else => return err,
+    };
+    return writeVersion(bytes) orelse error.InvalidTimestamp;
 }
 
 // ============================================================================

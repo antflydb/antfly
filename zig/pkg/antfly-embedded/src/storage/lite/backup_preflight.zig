@@ -36,7 +36,17 @@ pub const inspector_version = "antfly-backup-preflight/1";
 pub const Digest = [64]u8;
 pub const Verdict = enum { compatible, blocked, unknown };
 pub const Kind = enum { embedded, source_local, source_external, source_expiring, archive_retrieval, page_retrieval, connection, replication_source, model, producer_model, dynamic_loader, source_unresolved };
+pub const NativePrimaryKeys = struct {
+    keyring: []const u8,
+    /// Versioned shard-to-owner bindings from the caller's trusted recovery catalog.
+    owners_json: []const u8,
+};
+
 pub const Options = struct {
+    native_primary_keys: ?NativePrimaryKeys = null,
+    archive_keyring: ?[]const u8 = null,
+    file_keyring: ?[]const u8 = null,
+    staging_dir: ?[]const u8 = null,
     max_input_bytes: u64 = 64 * 1024 * 1024 * 1024,
     max_expanded_bytes: u64 = 128 * 1024 * 1024 * 1024,
     max_definitions: usize = 4096,
@@ -88,10 +98,61 @@ pub const Requirement = struct {
     }
 };
 pub const Evaluation = struct { requirement_sha256: []const u8, verdict: Verdict, reason_code: []const u8, remediation: []const u8 };
+const KeyDependency = @import("../../common/secret_record.zig").KeyDependency;
+
+pub const FileProtection = struct {
+    dependency: KeyDependency,
+    cipher: []const u8,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try self.dependency.writeReport(writer, .file, .{ .file_id = self.dependency.identity.key, .cipher = self.cipher }, .{});
+    }
+};
+
+pub const NativePrimaryProtection = struct {
+    group_id: u64,
+    dependency: KeyDependency,
+    envelope_sha256: Digest,
+    checkpoint_ciphers: @import("../db/managed_primary_transfer.zig").CipherInventory,
+    projection_ciphers: @import("../db/native_backup.zig").ProjectionCiphers,
+    export_receipt_verified: bool = false,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try self.dependency.writeReport(writer, .directory, .{
+            .group_id = self.group_id,
+            .envelope_sha256 = self.envelope_sha256[0..],
+            .checkpoint_ciphers = self.checkpoint_ciphers,
+            .projection_ciphers = self.projection_ciphers,
+            .export_receipt_verified = self.export_receipt_verified,
+        }, .{});
+    }
+};
+
+pub const ArchiveProtection = struct {
+    dependency: KeyDependency,
+    ciphertext_sha256: Digest,
+    ciphertext_size_bytes: u64,
+    cipher: []const u8,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try self.dependency.writeReport(writer, .backup_stream, .{
+            .ciphertext_sha256 = self.ciphertext_sha256[0..],
+            .ciphertext_size_bytes = self.ciphertext_size_bytes,
+            .stream_id = self.dependency.identity.key,
+            .cipher = self.cipher,
+        }, .{});
+    }
+};
+
 pub const Report = struct {
     allocator: Allocator,
     format: []const u8 = "unknown",
     format_version: u32 = 0,
+    encrypted_lite: bool = false,
+    file_protection: ?FileProtection = null,
+    archive_protection: ?ArchiveProtection = null,
+    native_primary_protection: std.ArrayList(NativePrimaryProtection) = .empty,
+    native_cipher_unclassified_artifacts: ?u64 = null,
     source_sha256: ?Digest = null,
     source_bytes: u64 = 0,
     catalog_source: ?[]const u8 = null,
@@ -117,6 +178,10 @@ pub const Report = struct {
             r.examples.deinit(self.allocator);
         }
         self.requirements.deinit(self.allocator);
+        if (self.file_protection) |p| p.dependency.free(self.allocator);
+        if (self.archive_protection) |p| p.dependency.free(self.allocator);
+        for (self.native_primary_protection.items) |p| p.dependency.free(self.allocator);
+        self.native_primary_protection.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -171,7 +236,24 @@ pub const Report = struct {
         return std.json.Stringify.valueAlloc(self.allocator, .{
             .report_version = report_version,
             .inspector_version = inspector_version,
-            .source = .{ .catalog_source = self.catalog_source, .catalog_sha256 = if (self.catalog_sha256) |*d| d[0..] else null, .format = self.format, .format_version = self.format_version, .size_bytes = self.source_bytes, .sha256 = if (self.source_sha256) |*d| d[0..] else null },
+            .source = .{
+                .file_protection = if (self.scan_complete) self.file_protection else null,
+                .archive_protection = if (self.scan_complete) self.archive_protection else null,
+                .native_primary_protection = if (self.scan_complete and self.native_primary_protection.items.len != 0)
+                    self.native_primary_protection.items
+                else
+                    null,
+                .native_cipher_unclassified_artifacts = if (self.scan_complete and self.native_primary_protection.items.len == self.shards)
+                    self.native_cipher_unclassified_artifacts
+                else
+                    null,
+                .catalog_source = self.catalog_source,
+                .catalog_sha256 = if (self.catalog_sha256) |*d| d[0..] else null,
+                .format = self.format,
+                .format_version = self.format_version,
+                .size_bytes = self.source_bytes,
+                .sha256 = if (self.source_sha256) |*d| d[0..] else null,
+            },
             .completeness = .{ .scan_complete = self.scan_complete, .dependency_analysis_complete = self.analysis_complete, .counts_complete = self.counts_complete, .failure_code = self.failure_code },
             .inventory = .{ .documents = self.documents, .metadata_records = self.metadata_records, .artifact_records = self.artifact_records, .shards = self.shards, .requirements = self.requirements.items },
             .destination = .{ .capabilities_sha256 = if (dest_digest) |*d| d[0..] else null, .supplied = destination != null },
@@ -361,9 +443,8 @@ pub const Inspector = struct {
                 }
             },
             .document_batch => {
-                const entries = try codec.decodeDocumentBatchBorrowed(self.allocator, payload);
-                defer self.allocator.free(entries);
-                for (entries) |e| {
+                var entries = try codec.DocumentBatchReader.init(payload);
+                while (try entries.next()) |e| {
                     try self.options.cancellation.check();
                     const json = self.decoder.documentJsonLimitedAlloc(self.allocator, e, self.options.max_document_bytes) catch |err| switch (err) {
                         error.StreamTooLong => return error.PreflightLimitExceeded,
@@ -407,32 +488,11 @@ pub const Inspector = struct {
                     try self.storedModel(name, doc);
                 }
             },
-            .embedding_batch => {
-                const batch = try codec.decodeEmbeddingBatch(self.allocator, payload);
-                defer {
-                    self.allocator.free(batch.index_name);
-                    for (batch.entries) |e| {
-                        self.allocator.free(e.doc_key);
-                        self.allocator.free(e.vector);
-                    }
-                    self.allocator.free(batch.entries);
-                }
-                for (batch.entries) |e| try self.storedModel(batch.index_name, e.doc_key);
-                self.report.artifact_records += batch.entries.len;
-            },
-            .sparse_batch => {
-                const batch = try codec.decodeSparseBatch(self.allocator, payload);
-                defer {
-                    self.allocator.free(batch.index_name);
-                    for (batch.entries) |e| {
-                        self.allocator.free(e.doc_key);
-                        self.allocator.free(e.indices);
-                        self.allocator.free(e.values);
-                    }
-                    self.allocator.free(batch.entries);
-                }
-                for (batch.entries) |e| try self.storedModel(batch.index_name, e.doc_key);
-                self.report.artifact_records += batch.entries.len;
+            .embedding_batch, .sparse_batch => {
+                var reader = try codec.VectorBatchReader.init(kind, payload);
+                const vector_count = reader.remaining;
+                while (try reader.next()) |e| try self.storedModel(reader.index_name, e.doc_key);
+                self.report.artifact_records += vector_count;
             },
             else => {}, // Integrity and the remaining inert records are validated by the core reader.
         }
@@ -1985,8 +2045,18 @@ test "backup preflight stored vectors alone cannot establish a model contract" {
     defer inspector.deinit();
     try inspector.indexCatalogJson("{\"known\":{\"type\":\"embeddings\",\"dimension\":3,\"embedder\":{\"model\":\"exact-model\"}}}");
     const before = count(report, .model);
-    try inspector.storedModel("known", "d");
+    const dense = try codec.encodeEmbeddingBatch(a, "known", 3, &.{.{ .doc_key = "d", .hash_id = 0, .vector = &.{ 1, 2, 3 } }});
+    defer a.free(dense);
+    try inspector.visit(.embedding_batch, dense);
+    try std.testing.expectEqual(1, report.artifact_records);
     try std.testing.expectEqual(before, count(report, .model));
+    const sparse = try codec.encodeSparseBatch(a, "missing", &.{.{ .doc_key = "d", .hash_id = 0, .indices = &.{42}, .values = &.{1} }});
+    defer a.free(sparse);
+    try std.testing.expectError(error.Truncated, inspector.visit(.sparse_batch, sparse[0 .. sparse.len - 1]));
+    try std.testing.expectEqual(1, report.artifact_records);
+    try std.testing.expectEqual(before, count(report, .model));
+    try inspector.visit(.sparse_batch, sparse);
+    try std.testing.expectEqual(2, report.artifact_records);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const b = arena.allocator();
@@ -1997,8 +2067,9 @@ test "backup preflight stored vectors alone cannot establish a model contract" {
         .{ .key = try internal_keys.derivedEmbeddingArtifactKeyAlloc(b, parent, "missing\x00v"), .value = try @import("../db/enrichment/artifact_codec.zig").encodeSeededDenseEmbeddingAlloc(b, 3, &.{ 1, 2, 3 }) },
     });
     try inspector.visit(.producer_input_batch, payload);
-    try std.testing.expectEqual(2, report.artifact_records);
-    try std.testing.expectEqual(before + 1, count(report, .model));
+    try std.testing.expectEqual(4, report.artifact_records);
+    // Both the sparse stream and the seeded dense stream lack a catalog.
+    try std.testing.expectEqual(before + 2, count(report, .model));
     const requirement = &report.requirements.items[report.requirements.items.len - 1];
     const caps = [_]Capability{.{ .requirement_sha256 = &requirement.sha256, .supported = true, .query_embedding = true, .future_ingestion = true, .model_revision_verified = true, .preprocessing_verified = true, .vector_space_verified = true, .dimensions = 3 }};
     const result = evaluate(requirement, .{ .version = 1, .configuration_id = "current", .requirements = &caps });

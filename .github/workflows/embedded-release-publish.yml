@@ -203,6 +203,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Load pinned toolchain policy
         id: toolchain
         uses: ./.github/actions/load-toolchain-policy
@@ -232,6 +233,22 @@ jobs:
           python scripts/release/embedded_cargo.py preflight \
             --version "$VERSION" --commit "$SOURCE_COMMIT" --snapshot dist/cargo-snapshot \
             --github-output "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: antfly-embedded-package-snapshot
+          path: dist/lite-snapshot
+          run-id: ${{ needs.verify-snapshot.outputs.snapshot_run_id }}
+          github-token: ${{ github.token }}
+      - name: Exchange encrypted archives between candidate crates and wheel
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          python scripts/release/lite_snapshot.py verify \
+            --snapshot-dir dist/lite-snapshot --version "$VERSION" --commit "$SOURCE_COMMIT"
+          python scripts/packaging/check_embedded_cargo.py \
+            --snapshot dist/cargo-snapshot --version "$VERSION" --commit "$SOURCE_COMMIT" \
+            --wheel dist/lite-snapshot/antfly_embedded-*-py3-none-manylinux_*_x86_64.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           retention-days: 90

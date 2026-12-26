@@ -18,9 +18,8 @@ checkpoint contracts; it does not imply those additional source APIs exist today
 
 For native CDC intake with exact cutover or automatic handoff, configure the
 same provisioned replication spool on every metadata node that can lead the
-catalog. Run `antfly storage provision-pgwire-spool DIRECTORY` on the shared
-mount, then set `pgwire.replication_spool.directory` and
-`pgwire.replication_spool.namespace` in those nodes' config. The intake worker
+catalog. Follow the [spool provisioning instructions](#replication-spool-encryption)
+and configure the same namespace and protection mode on those nodes. The intake worker
 uses the spool even when the pgwire listener is disabled.
 
 An existing scoped source can continue using its original delivery path during
@@ -108,17 +107,24 @@ table. The qualified deployment used one metadata node, one data node, and
 a dedicated local spool. The qualification driver and exact deployment details
 are recorded in the [Debezium README](e2e/antfly/clients/debezium/README.md).
 
-Provision a dedicated mounted directory for the slot spool. Every data node
-serving the publication or reclaiming its spool must see the same files and
-fencing inventory. The filesystem must provide cross-node advisory locking,
-atomic rename, and durable file and directory synchronization. Keep the volume
-mounted at the configured path while these nodes are active.
+### Replication spool encryption
+
+Mount a dedicated shared volume on every data or metadata node serving the
+publication, recovering CDC payloads or reclaiming uploads. The filesystem
+must support cross-node advisory locks, atomic rename, and durable file and
+directory synchronization. Keep the volume mounted while these nodes run.
+
+For a protected spool, choose a **new subdirectory** on the mount and keep
+the wrapping keyring outside that volume. Provision once from one node.
 
 ```sh
-antfly storage provision-pgwire-spool /srv/antfly/pgwire-spool
+antfly storage provision-pgwire-spool /srv/antfly/pgwire-spool \
+  --keyring /run/keys/replication.json
 ```
 
-Use the returned namespace in each participating data node's config.
+Copy the returned namespace into each participating node's configuration.
+The keyring path is local to that node. The provider must be able to unwrap
+the same envelope on each node, including nodes with the listener disabled.
 
 ```json
 {
@@ -127,16 +133,64 @@ Use the returned namespace in each participating data node's config.
     "replication_publication": "changes",
     "replication_spool": {
       "directory": "/srv/antfly/pgwire-spool",
-      "namespace": "<64 hexadecimal digits returned by provisioning>"
+      "namespace": "<64 hexadecimal digits returned by provisioning>",
+      "keyring_path": "/run/keys/replication.json"
     }
   }
 }
 ```
 
-Keep the namespace and the fencing inventory with the spool volume. At startup,
-a missing or different spool incarnation prevents the node from serving that
-configuration. A replacement spool requires resynchronizing consumers that were
-bound to the original incarnation.
+The configured namespace binds the inventory incarnation to the spool data
+key. Back up the whole root including `artifact.key`, `artifact.key.lock`
+and the hidden upload inventory. Object names, sizes and fencing metadata
+remain visible. Keep volume encryption enabled.
+
+To rotate the wrapping key, stop the owners, keep both keyrings available,
+and run the following command once with the configured namespace.
+
+```sh
+antfly storage rewrap-pgwire-spool /srv/antfly/pgwire-spool "$NAMESPACE" \
+  /run/keys/replication.json /run/keys/successor.json
+```
+
+The command verifies the replacement key and reopens the same namespace.
+Update each owner's keyring path or mounted secret before restarting.
+Verify consumer resume and keep earlier wrapping keys for retained copies
+that still reference them. Rewrap preserves the data key and payloads.
+
+Existing plaintext spools keep their original configuration without
+`keyring_path`. The command `antfly storage provision-pgwire-spool DIRECTORY`
+without a keyring uses an existing directory and creates a plaintext spool
+identity if absent. To encrypt existing payloads or change the data key,
+stop **all** data and metadata owners, including cleanup workers. Keep
+the source immutable and choose a new destination directory on an
+encrypted volume. Use absolute paths and the source's configured
+namespace. Choose one of these two commands.
+
+```sh
+antfly storage encrypt-pgwire-spool /srv/antfly/plain "$NAMESPACE" \
+  /srv/antfly/protected /run/keys/replication.json
+
+antfly storage rekey-pgwire-spool /srv/antfly/protected "$NAMESPACE" \
+  /run/keys/replication.json /srv/antfly/rekeyed /run/keys/successor.json
+```
+
+Both commands stream the payloads into a private staging directory,
+copy the fencing inventory, reopen the destination and authenticate
+each object against its content ID before publishing the new directory.
+Use `--max-input-bytes N` to bound the total size of source files.
+Save the resulting JSON report. Set `directory`, `namespace` and
+`keyring_path` on every owner to the new directory, the report's
+**new namespace** and the destination keyring before restarting.
+
+The replacement inventory preserves the logical identity used by saved
+slots and seals. The new mount authenticates it with the new data key.
+A fresh empty spool has a different logical identity and requires
+consumer resynchronization. Keep both generations isolated. Never serve
+them concurrently or switch back to the stale copy after writes resume.
+Verify slot progress and consumer delivery before retiring the old root.
+The source remains intact, including any plaintext. Include retained
+encrypted copies in the [key retirement audit](../docs/reference/backup-preflight.md#filesystem-artifact-and-logical-replication-roots).
 
 For cross-node connections, configure the same trusted principal issuer and
 signing authority on each data node. Connect with username
@@ -144,6 +198,15 @@ signing authority on each data node. Connect with username
 password. The issuer, subject, tenant, and signing authority bind publication
 and slot ownership. Rotating the signing authority changes that ownership
 binding. Local credentials bind ownership to the authenticated user instance.
+
+For SQL transactions with retained history, the data server routes owner
+discovery, participant writes and recovery through the same coordinator.
+A QuePaxa group can use a mounted voter without a Raft leader. The catalog
+checks decoder activation against the current membership before admitting
+a history plan. During failover, wait for the old slot lease to expire and
+check the confirmed LSN on the new node before resuming. See the
+[cross-node drill](e2e/antfly/test_pgwire_replication.py) for the owner
+and delivery checks on Raft and QuePaxa.
 
 ## Public HTTP changefeeds
 

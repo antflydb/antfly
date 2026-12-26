@@ -63,7 +63,7 @@ jobs:
         env:
           AUTH_VERSION: ${{ matrix.version }}
         run: |
-          pnpm --filter @antfly/better-auth add -D "better-auth@$AUTH_VERSION" "@better-auth/test-utils@$AUTH_VERSION"
+          pnpm --filter @antfly/better-auth add -D "better-auth@$AUTH_VERSION" "@better-auth/test-utils@$AUTH_VERSION" "@better-auth/scim@$AUTH_VERSION" "@better-auth/sso@$AUTH_VERSION" "@better-auth/oauth-provider@$AUTH_VERSION"
           pnpm --filter @antfly/better-auth add "@better-auth/core@$AUTH_VERSION"
       - name: Build and test
         working-directory: ts
@@ -75,6 +75,16 @@ jobs:
           pnpm --filter @antfly/sdk exec vitest run test/sql.test.ts
           pnpm --filter @antfly/better-auth test
           pnpm --filter @antfly/better-auth test:integration
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.version == 'supported'
+      - name: Verify enterprise OAuth, SCIM and revocation on the native runtime
+        if: matrix.version == 'supported'
+        working-directory: zig
+        env:
+          ANTFLY_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly
+        run: |
+          test -d ../ts/packages/better-auth/node_modules/@better-auth/scim
+          uv run --project e2e/antfly --locked pytest -q e2e/antfly/test_native_identity.py -k better_auth_native
       - name: Test installed npm packages outside the workspace
         if: matrix.version == 'supported'
         env:

@@ -88,6 +88,29 @@ def test_cypher_semantic_and_hybrid_owner_cut_search(
         backup_api.delete_table(table)
 
 
+def _publish_visibility(call, table, condition, expected):
+    import time
+
+    change = call(
+        "/sql",
+        {"statement": f"ALTER POLICY visible ON {table} USING ({condition})"},
+    )
+    assert change["mutation_outcome"] in ("committed", "committed_pending")
+    # DDL commits the draft. Wait for SQL to observe publication
+    # independently of graph resolution and vector retrieval.
+    deadline = time.monotonic() + 30
+    while True:
+        sql = call(
+            "/sql",
+            {"statement": f"SELECT id FROM {table} ORDER BY id"},
+            accepted=(200, 403, 409, 503),
+        )
+        if sql.get("rows") == [[key] for key in sorted(expected)]:
+            break
+        assert time.monotonic() < deadline, sql
+        time.sleep(0.1)
+
+
 @pytest.mark.parametrize("num_shards", [1, 2])
 @pytest.mark.parametrize("predicate_label", [False, True])
 @pytest.mark.e2e_resource("antfly_process")
@@ -222,16 +245,23 @@ def test_authenticated_cypher_protected_semantic_and_hybrid(
                 break
             assert time.monotonic() < deadline, visible
             time.sleep(0.1)
-        for mode in ("semantic", "hybrid"):
-            result = call(
-                f"/graphs/{graph}/query",
-                {
-                    "query": f"CALL antfly.search('{table}', {{query:'beta concept',mode:'{mode}',indexes:['semantic_idx'],limit:10}}) YIELD node,score RETURN node.id,score"
-                },
-            )
-            assert result["complete"] is True, result
-            assert result["rows"][0][0] == {"type": "string", "value": "b"}, result
-            assert {row[0]["value"] for row in result["rows"]} == {"a", "b"}, result
+
+        def assert_ranked(expected):
+            for mode in ("semantic", "hybrid"):
+                result = call(
+                    f"/graphs/{graph}/query",
+                    {
+                        "query": f"CALL antfly.search('{table}', {{query:'beta concept',mode:'{mode}',indexes:['semantic_idx'],limit:10}}) YIELD node,score RETURN node.id,score"
+                    },
+                )
+                assert result["complete"] is True, result
+                if expected == {"a", "b"}:
+                    assert result["rows"][0][0] == {"type": "string", "value": "b"}, (
+                        result
+                    )
+                assert {row[0]["value"] for row in result["rows"]} == expected, result
+
+        assert_ranked({"a", "b"})
         created = call(
             f"/graphs/{graph}/query",
             {
@@ -250,13 +280,31 @@ def test_authenticated_cypher_protected_semantic_and_hybrid(
             },
         )
         assert {row[0]["value"] for row in result["rows"]} == {"a", "b", "c"}, result
+
+        # Reuse the same session, graph and populated vector index. A policy
+        # revision must remove the highest scoring hit once published.
+        for condition, expected in (
+            ("id='a'", {"a"}),
+            ("tenant='visible'", {"a", "b", "c"}),
+        ):
+            _publish_visibility(call, table, condition, expected)
+            rows = call(
+                f"/graphs/{graph}/query",
+                {"query": "MATCH (n:Document) RETURN n.id"},
+            )
+            assert rows["complete"] is True, rows
+            assert {row[0]["value"] for row in rows["rows"]} == expected, rows
+            assert_ranked(expected)
     finally:
         session.close()
         server.stop()
 
 
+@pytest.mark.parametrize("num_shards", [1, 2])
 @pytest.mark.e2e_resource("antfly_process")
-def test_authenticated_cypher_hides_relationship_from_hidden_producer(monkeypatch):
+def test_authenticated_cypher_hides_relationship_from_hidden_producer(
+    monkeypatch, num_shards
+):
     import os
     import time
     from pathlib import Path
@@ -316,7 +364,7 @@ def test_authenticated_cypher_hides_relationship_from_hidden_producer(monkeypatc
                 }
             },
         }
-        call(f"/tables/{table}", {"schema": schema})
+        call(f"/tables/{table}", {"num_shards": num_shards, "schema": schema})
         call(
             f"/tables/{table}/indexes/links",
             {"type": "graph", "edge_types": [{"name": "cites"}]},
@@ -358,12 +406,31 @@ def test_authenticated_cypher_hides_relationship_from_hidden_producer(monkeypatc
                 ],
             },
         )
-        query = {
-            "query": "MATCH (:Document {id:'a'})-[r:CITES]->(:Document {id:'b'}) RETURN r.note"
-        }
-        assert call(f"/graphs/{graph}/query", query)["rows"] == [
-            [{"type": "string", "value": "secret edge"}]
-        ]
+
+        def check_relationship(visible):
+            # The endpoints remain visible. Only the document that owns
+            # the relationship changes audience between these reads.
+            for pattern in (
+                "(:Document {id:'a'})-[r:CITES]->(:Document {id:'b'})",
+                "(:Document {id:'b'})<-[r:CITES]-(:Document {id:'a'})",
+            ):
+                for projection, expected in (
+                    (
+                        "r.note",
+                        [[{"type": "string", "value": "secret edge"}]]
+                        if visible
+                        else [],
+                    ),
+                    ("count(*)", [[{"type": "integer", "value": str(int(visible))}]]),
+                ):
+                    result = call(
+                        f"/graphs/{graph}/query",
+                        {"query": f"MATCH {pattern} RETURN {projection}"},
+                    )
+                    assert result["complete"] is True, result
+                    assert result["rows"] == expected, result
+
+        check_relationship(True)
         call(
             "/sql",
             {
@@ -384,7 +451,11 @@ def test_authenticated_cypher_hides_relationship_from_hidden_producer(monkeypatc
                 break
             assert time.monotonic() < deadline, result
             time.sleep(0.1)
-        assert call(f"/graphs/{graph}/query", query)["rows"] == []
+        check_relationship(False)
+        _publish_visibility(call, table, "true", {"a", "b", "h"})
+        check_relationship(True)
+        _publish_visibility(call, table, "tenant='visible'", {"a", "b"})
+        check_relationship(False)
     finally:
         session.close()
         server.stop()

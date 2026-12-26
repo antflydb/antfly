@@ -33,6 +33,30 @@ pub fn actor(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity)
     if (!try manager.sqlCredentialPermits(user.username, instance, user.credential_principal, "", 0)) return error.Forbidden;
     return .{ .session_user = .{ .kind = .user, .instance = instance }, .credential = user.credential_principal };
 }
+/// Identifies a verified session to the command and lock ledger only. Keep
+/// catalog authorization, object ownership and prepared transaction recovery
+/// on actor(), which requires an actual managed user incarnation.
+pub fn lockActor(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity) !auth.Actor {
+    const user = identity orelse return actor(server, null);
+    if (user.oauth_policy == null and user.trusted_changefeed_owner == null) return actor(server, identity);
+    if (user.is_internal_service or user.live_user_manager != null or user.user_instance_id != null or
+        user.tenant_session.len != 0 or user.gateway_policy != null or !user.oauthCurrent()) return error.Forbidden;
+    const credential = user.credential_principal;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("antfly:sql:federated-lock-owner:v1");
+    if (user.oauth_policy != null) {
+        if (user.trusted_changefeed_owner != null or !std.mem.startsWith(u8, credential, "oauth-token:")) return error.Forbidden;
+    } else {
+        if (!std.mem.startsWith(u8, credential, "trusted:")) return error.Forbidden;
+        h.update(&user.trusted_changefeed_owner.?);
+    }
+    h.update(credential);
+    // The ledger encodes a non-bootstrap owner in its 16-byte user slot.
+    // Never install this identifier as user_instance_id or consult local ACLs with it.
+    const id = h.finalResult();
+    return .{ .session_user = .{ .kind = .user, .instance = id[0..16].* }, .credential = credential };
+}
+
 /// Existing trusted-principal/native-service table creation remains native.
 /// Only authenticated local instances participate in SQL creator defaults.
 pub fn creator(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity) !?auth.Principal {

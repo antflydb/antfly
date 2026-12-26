@@ -26,6 +26,7 @@ pub const SharedBytes = struct {
     reservation: ?@import("../resource_manager.zig").Reservation = null,
     cache_admitted: bool = false,
     result_pins_allowed: bool = true,
+    wipe_on_release: bool = false,
 
     pub fn create(allocator: std.mem.Allocator, bytes: []u8) !*SharedBytes {
         const self = try allocator.create(SharedBytes);
@@ -39,6 +40,7 @@ pub const SharedBytes = struct {
     pub fn release(self: *SharedBytes) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             const allocator = self.allocator;
+            if (self.wipe_on_release) std.crypto.secureZero(u8, self.bytes);
             allocator.free(self.bytes);
             var reservation = self.reservation;
             allocator.destroy(self);

@@ -64,6 +64,13 @@ pub const HostedGroupRouter = struct {
         observe_read_endpoint_failure: ?*const fn (ptr: *anyopaque, uri: []const u8) void = null,
     };
 
+    pub fn observeReadEndpointFailure(self: HostedGroupRouter, uri: []const u8, err: anyerror) bool {
+        if (!@import("read_operational_errors.zig").isReadEndpointFailure(err)) return false;
+        const observe = self.vtable.observe_read_endpoint_failure orelse return false;
+        observe(self.ptr, uri);
+        return true;
+    }
+
     pub fn withBudget(self: HostedGroupRouter, budget: RouteBudget) HostedGroupRouter {
         var result = self;
         result.budget = budget;
@@ -101,6 +108,18 @@ pub const HostedGroupRouter = struct {
 
     pub fn nodeBaseUri(self: HostedGroupRouter, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
         return try self.vtable.node_base_uri(self.ptr, alloc, node_id);
+    }
+
+    fn nativeOwnerUri(self: HostedGroupRouter, catalog: table_catalog.CatalogSource, alloc: std.mem.Allocator, node_id: u64, store_id: u64) !?[]u8 {
+        try self.budget.check();
+        // Node addresses can identify a metadata issuer or another store.
+        // Resolve against the same catalog that supplied the native fence.
+        var snapshot = try catalog.adminSnapshotWithBudget(self.budget.clock);
+        defer catalog.freeAdminSnapshot(&snapshot);
+        try self.budget.check();
+        const store = storeForStoreId(snapshot.stores, store_id) orelse return null;
+        if (!storeUsableForRemoteWrites(store)) return null;
+        return metadata_api.nativeOwnerDataUri(alloc, snapshot.stores, node_id, store_id);
     }
 
     pub fn nodeBaseUriForGroup(self: HostedGroupRouter, alloc: std.mem.Allocator, group_id: u64, node_id: u64) !?[]u8 {
@@ -146,6 +165,7 @@ pub const GroupRoute = union(enum) {
 };
 
 pub const CatalogBackedGroupRouter = struct {
+    read_endpoint_backoff: @import("../common/read_endpoint_backoff.zig").ReadEndpointBackoff = .{},
     catalog: table_catalog.CatalogSource,
     local_node_id: u64 = 0,
 
@@ -161,6 +181,16 @@ pub const CatalogBackedGroupRouter = struct {
     }
 
     pub fn routerWithProjectionWork(self: *CatalogBackedGroupRouter, comptime resolve: @FieldType(HostedGroupRouter.VTable, "projection_work_route")) HostedGroupRouter {
+        return self.configuredRouter(catalogBackedRouterNodeBaseUri, resolve);
+    }
+
+    /// A metadata issuer uses orchestration addresses for session RPCs.
+    /// Group-specific data requests must keep the placement-aware resolver.
+    pub fn withNodeResolver(self: *CatalogBackedGroupRouter, comptime resolve: @TypeOf(&catalogBackedRouterNodeBaseUri)) HostedGroupRouter {
+        return self.configuredRouter(resolve, null);
+    }
+
+    fn configuredRouter(self: *CatalogBackedGroupRouter, comptime node_resolver: @TypeOf(&catalogBackedRouterNodeBaseUri), comptime resolve: @FieldType(HostedGroupRouter.VTable, "projection_work_route")) HostedGroupRouter {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -168,8 +198,9 @@ pub const CatalogBackedGroupRouter = struct {
                 .local_status = catalogBackedRouterLocalStatus,
                 .group_leader_node_id = catalogBackedRouterGroupLeaderNodeId,
                 .group_node_ids = catalogBackedRouterGroupNodeIds,
+                .observe_read_endpoint_failure = catalogBackedReadFailure,
                 .node_status = catalogBackedRouterNodeStatus,
-                .node_base_uri = catalogBackedRouterNodeBaseUri,
+                .node_base_uri = node_resolver,
                 .node_base_uri_for_group = catalogBackedRouterNodeBaseUriForGroup,
                 .quorum_voter_endpoint = catalogBackedQuorumVoterEndpoint,
                 .prefer_projection_worker = resolve != null,
@@ -194,7 +225,7 @@ fn nativeGroupRoute(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSour
     try fence.validate();
     const descriptor = fence.route.execution.native_local;
     if (descriptor.owner_node_id == router.localNodeId()) return .local;
-    const uri = (try router.nodeBaseUri(alloc, descriptor.owner_node_id)) orelse return error.SqlRelationOwnerUnavailable;
+    const uri = (try router.nativeOwnerUri(catalog, alloc, descriptor.owner_node_id, descriptor.owner_store_id)) orelse return error.SqlRelationOwnerUnavailable;
     return .{ .remote = .{ .node_id = descriptor.owner_node_id, .base_uri = uri } };
 }
 
@@ -204,7 +235,7 @@ pub fn resolveCapturedGroupRoute(alloc: std.mem.Allocator, catalog: table_catalo
     if (fence.route.execution == .native_local) {
         const descriptor = fence.route.execution.native_local;
         if (descriptor.owner_node_id == router.localNodeId()) return .local;
-        const uri = (try router.nodeBaseUri(alloc, descriptor.owner_node_id)) orelse return error.SqlRelationOwnerUnavailable;
+        const uri = (try router.nativeOwnerUri(catalog, alloc, descriptor.owner_node_id, descriptor.owner_store_id)) orelse return error.SqlRelationOwnerUnavailable;
         return .{ .remote = .{ .node_id = descriptor.owner_node_id, .base_uri = uri } };
     }
     return resolveGroupRoute(alloc, catalog, router, fence.route.group_id, policy);
@@ -440,6 +471,25 @@ fn catalogBackedRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
     return store.node_id;
 }
 
+fn catalogBackedReadFailure(ptr: *anyopaque, uri: []const u8) void {
+    const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+    router.read_endpoint_backoff.observe(uri, @import("antfly_platform").time.monotonicNs());
+}
+
+// A QuePaxa quorum can serve through any admitted voter. Store reports may
+// still list a stopped voter as healthy. Prefer reachable endpoints on the
+// next resolution without admitting new candidates or replaying an RPC.
+fn preferReachable(router: *CatalogBackedGroupRouter, ids: []u64, stores: []const metadata_table_manager.StoreRecord, now: u64) void {
+    if (router.read_endpoint_backoff.latest_until_ns.load(.acquire) <= now) return;
+    var next: usize = 0;
+    for (ids, 0..) |id, index| {
+        const store = storeForNode(stores, id) orelse continue;
+        if (!storeUsableForRemoteWrites(store) or router.read_endpoint_backoff.coolingDown(store.api_url, now)) continue;
+        std.mem.swap(u64, &ids[next], &ids[index]);
+        next += 1;
+    }
+}
+
 fn catalogBackedRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, _: RouteBudget) ![]u64 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
     var snapshot = try router.catalog.adminSnapshot();
@@ -447,12 +497,16 @@ fn catalogBackedRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, gr
 
     var node_ids = std.ArrayListUnmanaged(u64).empty;
     errdefer node_ids.deinit(alloc);
+    var quepaxa = true;
     for (snapshot.placement_intents) |intent| {
         if (intent.record.group_id != group_id) continue;
         if (!raft_reconciler.placementReadableWithPeers(snapshot.placement_intents, intent)) continue;
+        if (intent.record.bootstrap_mode != .quepaxa_genesis) quepaxa = false;
         if (containsNodeId(node_ids.items, intent.record.local_node_id)) continue;
         try node_ids.append(alloc, intent.record.local_node_id);
     }
+    if (quepaxa and node_ids.items.len > 1)
+        preferReachable(router, node_ids.items, snapshot.stores, @import("antfly_platform").time.monotonicNs());
     return try node_ids.toOwnedSlice(alloc);
 }
 
@@ -558,8 +612,20 @@ fn consumerTests() type {
         test "SQL relation lifetime native local routing bypasses active raft replicas and bulk leader fallback" {
             const Stub = struct {
                 missing: bool = false,
-                fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
-                    return error.UnexpectedRaftCatalogRead;
+                fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{
+                        .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                        .tables = &.{},
+                        .ranges = &.{},
+                        .stores = if (self.missing) &.{} else @constCast((&[_]metadata_table_manager.StoreRecord{
+                            .{ .store_id = 8, .node_id = 7, .role = "data", .api_url = "http://native-owner", .health_class = "healthy", .live = true },
+                        })[0..]),
+                        .placement_intents = &.{},
+                        .split_transitions = &.{},
+                        .merge_transitions = &.{},
+                        .merged_group_statuses = &.{},
+                    };
                 }
                 fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
                 fn fence(_: *anyopaque, group: u64) !?metadata_api.CatalogRouteFence {
@@ -579,11 +645,8 @@ fn consumerTests() type {
                 fn leader(_: *anyopaque, _: u64) ?u64 {
                     return 1;
                 }
-                fn endpoint(ptr: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
-                    const self: *@This() = @ptrCast(@alignCast(ptr));
-                    if (node != 7) return error.UnexpectedReplicaFallback;
-                    if (self.missing) return null;
-                    return try a.dupe(u8, "http://native-owner");
+                fn endpoint(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                    return error.UnexpectedReplicaFallback;
                 }
                 fn bulk(_: *anyopaque, _: std.mem.Allocator, _: []const u64, _: RoutePolicy, _: RouteBudget) !?[]GroupRoute {
                     return error.UnexpectedRaftFanout;
@@ -850,6 +913,43 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 4), state.batch_calls);
         }
 
+        test "SQL relation lifetime native routing keeps session issuers separate from exact data stores" {
+            const Stub = struct {
+                fn issuer(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                    return error.UnexpectedSessionLookup;
+                }
+                fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+                    return .{
+                        .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                        .tables = &.{},
+                        .ranges = &.{},
+                        .stores = @constCast((&[_]metadata_table_manager.StoreRecord{
+                            .{ .store_id = 1, .node_id = 7, .role = "metadata", .api_url = "http://issuer", .health_class = "healthy", .live = true },
+                            .{ .store_id = 3, .node_id = 7, .role = "data", .api_url = "http://offline", .health_class = "unhealthy", .live = false },
+                            .{ .store_id = 2, .node_id = 7, .role = "data", .api_url = "http://owner", .health_class = "healthy", .live = true },
+                        })[0..]),
+                        .placement_intents = &.{},
+                        .split_transitions = &.{},
+                        .merge_transitions = &.{},
+                        .merged_group_statuses = &.{},
+                    };
+                }
+                fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+            };
+            var stub: Stub = .{};
+            const catalog: table_catalog.CatalogSource = .{ .ptr = &stub, .vtable = &.{ .admin_snapshot = Stub.snapshot, .free_admin_snapshot = Stub.release } };
+            var backed = CatalogBackedGroupRouter.init(catalog, 1);
+            const router = backed.withNodeResolver(Stub.issuer);
+            const a = std.testing.allocator;
+            const uri = (try router.nativeOwnerUri(catalog, a, 7, 2)).?;
+            defer a.free(uri);
+            try std.testing.expectEqualStrings("http://owner", uri);
+            try std.testing.expect(try router.nativeOwnerUri(catalog, a, 7, 1) == null);
+            try std.testing.expect(try router.nativeOwnerUri(catalog, a, 8, 2) == null);
+            try std.testing.expect(try router.nativeOwnerUri(catalog, a, 7, 3) == null);
+            try std.testing.expectError(error.UnexpectedSessionLookup, router.nodeBaseUri(a, 7));
+        }
+
         test "catalog backed router routes metadata-owned writes to placement leader api url" {
             const FakeCatalog = struct {
                 fn iface() table_catalog.CatalogSource {
@@ -896,6 +996,25 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("http://node-2", remote.base_uri);
                 },
             }
+        }
+
+        test "catalog backed router defers only failed origins within the admitted roster" {
+            var router = CatalogBackedGroupRouter.init(undefined, 0);
+            const stores = [_]metadata_table_manager.StoreRecord{
+                .{ .store_id = 1, .node_id = 1, .api_url = "http://a:123" },
+                .{ .store_id = 2, .node_id = 2, .api_url = "http://a:1234" },
+                .{ .store_id = 3, .node_id = 3, .api_url = "http://extra" },
+            };
+            const routes = router.router();
+            try std.testing.expect(!routes.observeReadEndpointFailure("http://a:123/read", error.ReadIndexTimeout));
+            try std.testing.expect(routes.observeReadEndpointFailure("http://a:123/read", error.ConnectionRefused));
+            const until = router.read_endpoint_backoff.latest_until_ns.load(.acquire);
+            var ids = [_]u64{ 1, 2 };
+            preferReachable(&router, &ids, &stores, until - 1);
+            try std.testing.expectEqualSlices(u64, &.{ 2, 1 }, &ids);
+            ids = .{ 1, 2 };
+            preferReachable(&router, &ids, &stores, until);
+            try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, &ids);
         }
 
         test "catalog backed router skips non-serving relocation placements" {

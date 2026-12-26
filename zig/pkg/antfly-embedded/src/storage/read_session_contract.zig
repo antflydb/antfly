@@ -59,6 +59,7 @@ pub const Operations = struct {
     foreign_validation_replay: ?*const fn (Handle, std.mem.Allocator, ?native.IoBorrow, ReaderValues.ForeignKeyReplayBoundary, *ReaderValues.foreign_validation.ChildPlan, ReaderValues.nullability.Control) Outcome(ReaderValues.ForeignKeyValidationPage) = null,
     resume_nullability: ?*const fn (Handle, *const ReaderValues.nullability.Plan, ReaderValues.NullabilityResume, ReaderValues.nullability.Control) Outcome(void) = null,
     resume_foreign_validation: ?*const fn (Handle, *const ReaderValues.foreign_validation.ChildPlan, ReaderValues.NullabilityResume, ReaderValues.nullability.Control) Outcome(void) = null,
+    reader_ordered_apply_receipt: ?*const fn (Handle) Outcome(?Types.OrderedApplyReceipt) = null,
     normalize_domains: ?*const fn (Handle, std.mem.Allocator, []const Types.BatchWrite, []const ?ReaderValues.domain_row.Admission, *ReaderValues.domain_handoff.Contract) Outcome([]Types.BatchWrite) = null,
 };
 pub const Boundary = callback.Boundary(Operations);

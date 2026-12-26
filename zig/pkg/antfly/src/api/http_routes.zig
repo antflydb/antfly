@@ -23,6 +23,9 @@ pub const internal_lookup_control_max_body_bytes: usize = 16 << 20;
 /// Transport admission shared by native and linked-kernel registrars. Resolve
 /// before buffering so a SQL request cannot consume the much larger batch cap.
 pub fn publicPostBodyLimit(path: []const u8) ?usize {
+    const replay = @import("native_restore_replay.zig");
+    if (std.mem.eql(u8, path, replay.path)) return replay.max_request_bytes;
+    if (std.mem.eql(u8, path, replay.completion_path) or std.mem.eql(u8, path, replay.progress_path)) return replay.max_completion_request_bytes;
     if (isInternalSourcePlanPath(path)) return 2 * 1024 * 1024;
     if (isInternalHistoryControlPath(path) or isInternalHistoryPagePath(path) or isInternalHistoryBootstrapPagePath(path) or isInternalHistoryGrantPath(path) or isInternalHistoryResolutionPath(path) or isInternalHistoryPublicationPath(path) or isInternalHistoryArtifactPath(path) or isInternalHistoryOwnerPath(path) or isInternalHistoryDecisionPath(path)) return 4096;
     if (isInternalDocumentReadPath(path)) return @import("antfly_public_limits").max_document_read_body_bytes;
@@ -213,6 +216,23 @@ pub fn isPublicRestorePath(path: []const u8) bool {
         return job.len != 0 and std.mem.indexOfScalar(u8, job, '/') == null;
     }
     return tablePathWithSuffix(path, Routes.restore_suffix, false);
+}
+
+/// Match both the generated route pattern and a concrete request. The
+/// authenticated handler parses the ID and checks the transaction principal.
+pub fn isTransactionStatusPath(path: []const u8) bool {
+    const prefix = "/db/v1/transactions/";
+    const suffix = "/status";
+    if (path.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return false;
+    return std.mem.indexOfScalar(u8, path[prefix.len .. path.len - suffix.len], '/') == null;
+}
+
+test "restore worker routes transaction status without mounting session mutations" {
+    try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/:transaction_id/status"));
+    try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/0123456789abcdef0123456789abcdef/status"));
+    for ([_][]const u8{ "/db/v1/transactions//status", "/db/v1/transactions/id/commit", "/db/v1/transactions/id/extra/status", "/internal/v1/transactions/id/status" }) |path| {
+        try std.testing.expect(!isTransactionStatusPath(path));
+    }
 }
 
 /// SQL rewrite submission and its receipt endpoint run on the restore worker.

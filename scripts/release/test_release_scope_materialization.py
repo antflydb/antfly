@@ -116,6 +116,148 @@ def workflow_step():
 
 
 class ReleaseScopeTests(unittest.TestCase):
+    def test_offline_slh_dsa_verifies_pinned_ledger_and_payload(self):
+        configured_openssl = os.environ.get("ANTFLY_RELEASE_OPENSSL")
+        openssl = configured_openssl or "openssl"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            private_key = root / "release.pem"
+            key = root / "release.der"
+            signature = root / "ledger.sig"
+            ledger = root / "artifacts.json"
+            generated = subprocess.run(
+                [
+                    openssl,
+                    "genpkey",
+                    "-algorithm",
+                    "SLH-DSA-SHA2-256s",
+                    "-out",
+                    private_key,
+                ],
+                capture_output=True,
+            )
+            if generated.returncode and configured_openssl is None:
+                self.skipTest("default openssl lacks SLH-DSA")
+            generated.check_returncode()
+
+            def export_public_key(private, public):
+                subprocess.run(
+                    [
+                        openssl,
+                        "pkey",
+                        "-in",
+                        private,
+                        "-pubout",
+                        "-outform",
+                        "DER",
+                        "-out",
+                        public,
+                    ],
+                    check=True,
+                )
+
+            export_public_key(private_key, key)
+            payload = root / "recovery"
+            payload.mkdir()
+            artifact = payload / "antfly.tar.gz"
+            artifact.write_bytes(b"verified recovery executable")
+            original = json.dumps(
+                {
+                    "schema_version": 1,
+                    "tag": TAG,
+                    "commit": COMMIT,
+                    "artifacts": [
+                        {
+                            "name": artifact.name,
+                            "size": artifact.stat().st_size,
+                            "sha256": digest(artifact),
+                        }
+                    ],
+                }
+            ).encode()
+            ledger.write_bytes(original)
+            sign = [
+                openssl,
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                private_key,
+                "-in",
+                ledger,
+                "-out",
+                signature,
+                "-pkeyopt",
+            ]
+            subprocess.run(
+                [*sign, "context-string:antfly-release-ledger-v1"], check=True
+            )
+            original_signature = signature.read_bytes()
+
+            verify = [
+                sys.executable,
+                ROOT / "scripts/release/verify_release_ledger.py",
+                "--ledger",
+                ledger,
+                "--payload-dir",
+                payload,
+                "--commit",
+                COMMIT,
+                "--openssl",
+                openssl,
+            ]
+            proof = ["--slh-dsa-public-key", key, "--slh-dsa-signature", signature]
+
+            def run_verifier(arguments, tag=TAG):
+                return subprocess.run(
+                    [
+                        *verify,
+                        "--tag",
+                        tag,
+                        "--ledger-sha256",
+                        digest(ledger),
+                        *arguments,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            def rejected(arguments, expected_error, tag=TAG):
+                result = run_verifier(arguments, tag)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected_error, result.stderr)
+
+            verified = run_verifier(proof)
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+            rejected(proof[:2], "must be supplied together")
+            rejected(proof, "requested tag and commit", "v0.3.0")
+
+            ledger.write_bytes(original + b"\n")
+            rejected(proof, "SLH-DSA signature verification failed")
+            ledger.write_bytes(original)
+            signature.write_bytes(original_signature[:-1])
+            rejected(proof, "invalid SLH-DSA signature size")
+            subprocess.run(
+                [*sign, "context-string:antfly-backup-manifest-v1"], check=True
+            )
+            rejected(proof, "SLH-DSA signature verification failed")
+            signature.write_bytes(original_signature)
+
+            other_key = root / "wrong.der"
+            other_proof = ["--slh-dsa-public-key", other_key, *proof[2:]]
+            for algorithm, error in (
+                ("SLH-DSA-SHA2-256s", "SLH-DSA signature verification failed"),
+                ("ED25519", "must be a DER SLH-DSA"),
+            ):
+                subprocess.run(
+                    [openssl, "genpkey", "-algorithm", algorithm, "-out", private_key],
+                    check=True,
+                )
+                export_public_key(private_key, other_key)
+                rejected(other_proof, error)
+            artifact.write_bytes(b"modified recovery executable")
+            rejected(proof, "promoted artifact differs")
+
     def test_promotion_restores_sealed_scopes_without_bulk_reuploads(self):
         workflow = (ROOT / ".github/workflows/antfly-release.yml").read_text()
         prepare = workflow.split("\n  publish-cli-pypi:", 1)[0]

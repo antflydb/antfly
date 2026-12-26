@@ -105,6 +105,28 @@ export function takeBuffer(native: NativeLibrary, out: DecodedBuffer): Buffer {
   }
 }
 
+/** Consume an owned plaintext archive. The view must not escape the callback. */
+export async function withArchive<T>(
+  native: NativeLibrary,
+  out: DecodedBuffer,
+  consume: (bytes: Uint8Array) => T | Promise<T>
+): Promise<T> {
+  let view: Uint8Array | undefined;
+  try {
+    view =
+      out.ptr && out.len ? new Uint8Array(koffi.view(out.ptr, Number(out.len))) : new Uint8Array();
+    // Wait for file writes before releasing memory owned by libantfly.
+    return await consume(view);
+  } finally {
+    if (native.bufferFreeZero) {
+      native.bufferFreeZero(out);
+    } else {
+      view?.fill(0);
+      native.bufferFree(out);
+    }
+  }
+}
+
 /** Any koffi-declared function: callAsync only needs its `.async` member. */
 export interface AnyNativeFn {
   // biome-ignore lint/suspicious/noExplicitAny: koffi function signatures vary per call site

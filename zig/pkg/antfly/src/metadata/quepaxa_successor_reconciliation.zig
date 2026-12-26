@@ -45,7 +45,7 @@ pub const Client = struct {
                 .{ .name = "X-Antfly-Timeout-Ms", .value = if (copying) "30000" else "5000" },
             },
             .timeout_ms = if (copying) 30_000 else 5_000,
-            .max_response_bytes = control.max_request_bytes,
+            .max_response_bytes = if (T == successor.ReadyReceipt) successor.ReadyReceipt.max_response_bytes else control.max_request_bytes,
             .body = body,
         }, self.service);
         defer response.deinit(a);
@@ -289,14 +289,16 @@ pub const Reconciler = struct {
             .action = .{ .seal = {} },
         };
 
+        if (!try group.store.consensusQuorumEnrolled(cut.group, cut.incarnation, plan.successor)) return false;
         // Each data request is constrained to the exact reserved plan. An
         // in-flight retry can only help finish that plan after a handoff.
         _ = try group.readWorkCut(work);
         try precopyLearners(a, group.store, plan, client, path, request);
         _ = try group.readWorkCut(work);
         const majority = plan.successor.len / 2 + 1;
-        var receipts: [@import("initial_placement.zig").max_hosted_voters]successor.ReadyReceipt = undefined;
-        var staged: [receipts.len]bool = @splat(false);
+        const receipts = try a.alloc(successor.ReadyReceipt, plan.successor.len);
+        defer a.free(receipts);
+        var staged: [@import("initial_placement.zig").max_hosted_voters]bool = @splat(false);
         var count: usize = 0;
         var sealed: ?successor.ReadyCut = null;
         for (plan.predecessor) |donor| {
@@ -325,7 +327,9 @@ pub const Reconciler = struct {
                     if (was_voter != retained) continue;
                     const endpoint = (try endpointFor(a, group.store, cut.group, member, .receiver)) orelse continue;
                     const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
-                    try receipt.verify(ready, member);
+                    const pin = (try group.store.consensusMemberPin(cut.group, cut.incarnation, member)) orelse continue;
+                    receipt.verify(ready, member) catch continue;
+                    if (!std.meta.eql(pin, try receipt.proof.keyId())) continue;
                     staged[ordinal] = true;
                     receipts[count] = receipt;
                     count += 1;

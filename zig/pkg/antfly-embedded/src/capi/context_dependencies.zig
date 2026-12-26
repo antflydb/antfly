@@ -66,6 +66,7 @@ fn resolveName(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) anye
     if (std.mem.eql(u8, name, "default")) return try alloc.dupe(u8, root_identity);
     try tables.loadCatalog(handle);
     const id = handle.embedded_table_records.get(name) orelse return null;
+    if (handle.protected_records.contains(id)) return error.Forbidden;
     return try identityAlloc(alloc, id);
 }
 
@@ -494,7 +495,9 @@ fn syncTables(root: *h.Handle, refresh: bool) !void {
 /// has not opened yet. Never write during open.
 pub fn attach(root: *h.Handle, table: ?*tables.Table) !void {
     const registry = if (table) |t| t.context_host.get(root, t) else root.context_host.get(root, null);
-    if (try registry.own.restoreContextDependencyHost(registry.reader(), .{ .ptr = root, .deliver = deliver })) {
+    var reader = registry.reader();
+    reader.capture_document_rows = true;
+    if (try registry.own.restoreContextDependencyHost(reader, .{ .ptr = root, .deliver = deliver })) {
         _ = registry.own.pruneLocalContextDependents(&root.context_directory, .restore);
     }
 }
@@ -1517,6 +1520,17 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
         const json = try dependenciesJsonAlloc(a, &handle.db, "doc:a", "summary", 4);
         defer a.free(json);
         try std.testing.expect(std.mem.indexOf(u8, json, "\"state\":\"current\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"row_digest\"") == null);
+        const raw = (try handle.db.contextDependencyManifest(a, "doc:a", "summary", 1)).?;
+        defer a.free(raw);
+        var manifest = try store.decodeManifestAlloc(a, raw);
+        defer manifest.deinit();
+        const object = manifest.value().object;
+        try std.testing.expectEqual(@as(i64, store.manifest_format_with_row_digests), object.get("format").?.integer);
+        const row = (try orgs.get(a, "org:1")).?;
+        defer a.free(row);
+        const input = object.get("inputs").?.array.items[0];
+        try std.testing.expectEqual(store.sourceRowDigest(row), (try store.manifestRowDigest(input)).?);
     }
 
     // Unconsumed field in the foreign table: no rebuild.

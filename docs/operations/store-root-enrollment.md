@@ -20,12 +20,14 @@ Enroll each participating data store before using these workflows.
      --node-id NODE_ID --store-id STORE_ID > store-root-proof.json
    ```
 
-   This reads the local signing checkpoint and emits only the public identity
-   and signature. It neither creates a replacement identity nor exports the
-   private seed. The proof is a JSON artifact in every CLI presentation mode;
-   agent envelopes, tables and display limits do not alter its file format.
-   Inspect the node, store, cluster and root identity before
-   approving the proof.
+   The command reads the Ed25519 checkpoint and prepares the ML-DSA-87
+   checkpoint on the same root if it is missing. It needs write access for
+   that first preparation. Protect both private checkpoints with the volume
+   and preserve them through restarts. The JSON proof contains the public
+   identity, verifier fingerprint (`pq_key_id`), public keys and signatures.
+   Both private seeds stay on the node. Check the node, store, cluster, root
+   identity and fingerprint against the intended data owner before approval.
+   The command `prepare-pq-enrollment` produces the same proof format.
 3. With the CLI configured for the target API and a cluster-administrator
    credential, submit the proof once:
 
@@ -34,9 +36,15 @@ Enroll each participating data store before using these workflows.
    ```
 
    The equivalent public operation is `POST /db/v1/store-roots/enroll`.
-   Enrollment is immutable for the exact store/root identity. Replacing a disk
-   or changing its signing key requires explicit enrollment of the new root;
-   possession of a service credential is insufficient.
+   Metadata must support protocol 335 or later. Enrollment commits both
+   verifiers in one transaction. A historical Ed25519 enrollment can acquire
+   its first ML-DSA-87 pin through this same command. A classical proof alone
+   cannot enroll a root. A retry must preserve the pinned verifier.
+
+   For a disk or signing key replacement, add `--replaces-root OLD_INCARNATION`
+   to the proof command on the new root. Use the approved former root's decimal
+   incarnation. Both signatures bind this value to the new identity. Check
+   the former and new identities before submitting the replacement.
 
    A `503` with `X-Antfly-Raft-Mutation-Outcome: not-applied-v1` confirms
    that the attempt did not apply. Retry the same proof after the delay in
@@ -49,11 +57,11 @@ Enroll each participating data store before using these workflows.
    ```
 
    This uses the read-only `POST /db/v1/store-roots/enrollment-status` operation.
-   A successful response confirms the exact enrollment, not an enrollment for
-   another root on the same node. An unavailable metadata quorum is not proof
-   that the original enrollment failed; retry the status read after recovery.
-   A `409` means the exact identity is not enrolled or its registration changed;
-   investigate the current registration before approving a replacement.
+   A successful response confirms the exact enrollment. If the proposal or
+   its verifier pin is still absent, the outcome can remain unknown. Retry
+   the status read after the metadata quorum recovers. A `409` indicates a
+   conflicting identity or changed registration. Investigate the current
+   registration before approving a replacement.
 
 ## Retirement and recovery
 
@@ -72,6 +80,6 @@ manually remove retirement intents or generation fences to force progress.
 
 These signatures attest to possession of a durable root identity, not to a
 unique physical device or hardware-backed erasure. A byte-for-byte copy that
-includes the private signing checkpoint shares that identity. Portable backups
-must not export the checkpoint; restore into a different physical root uses
-its own identity and enrollment.
+includes both private checkpoints shares that identity. Keep both checkpoints
+out of portable backups. A restore into a different physical root uses its own
+identity and enrollment.

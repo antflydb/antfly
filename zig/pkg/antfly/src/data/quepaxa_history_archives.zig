@@ -19,13 +19,61 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const qp = @import("quepaxa");
 const replicas = @import("quepaxa_replica.zig");
 const replica_root = @import("../replication/replica_root.zig");
-const WalOptions = @import("../storage/wal_runtime.zig").WalOptions;
+const protection = @import("../storage/replica_protection.zig");
+const replica_wal = @import("../quepaxa/replica_wal.zig");
 const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 const Snapshot = @import("../quepaxa/application_snapshot.zig").Snapshot;
 const Results = @import("../quepaxa/results.zig").Results;
 const voter_wal = @import("../quepaxa/voter_wal.zig");
 const rejection = @import("runtime.zig").RaftTableApplyStateMachine.QuePaxaResults.rejection;
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
+
+const managed = @import("storage/managed_apply_snapshot.zig");
+
+/// A peer-authenticated checkpoint can still require historical transfer keys.
+/// Only the offline audit opens the nested payload, witness and native stores.
+const TransferAudit = struct {
+    alloc: std.mem.Allocator,
+    scope: [16]u8 = undefined,
+    index: u64 = 0,
+    keys: ?managed.TransferKeys = null,
+
+    pub fn jsonStringify(self: TransferAudit, stream: anytype) @TypeOf(stream.*).Error!void {
+        const keys = self.keys.?;
+        try stream.write(.{
+            .index = self.index,
+            .transfer_scope = std.fmt.bytesToHex(self.scope, .lower),
+            .transfer_ciphers = keys.ciphers,
+            .transfer_dependencies = keys.descriptors(),
+            .transfer_materialization = std.fmt.bytesToHex(keys.materialization, .lower),
+            .payload_key_id = keys.payload.key_id,
+            .primary_key_id = keys.primary.?.key_id,
+            .witness_key_id = keys.witness.?.key_id,
+            .frozen_key_id = if (keys.frozen) |dep| dep.key_id else null,
+        });
+    }
+
+    fn verify(self: *TransferAudit, io: std.Io, file: std.Io.File, image: Snapshot.NativeFile, epoch: u64) !void {
+        if (!image.protected_native) return error.InvalidApplicationSnapshot;
+        const backend = protection.Backend.quepaxa;
+        const transfer = try backend.transfer(@import("../storage/wal_runtime.zig").keyringPath) orelse return error.InvalidConfiguration;
+        self.scope = transfer.scope;
+        var audit = try managed.RetainedTransfer.begin(self.alloc, io, transfer.keyring_path, transfer.scope);
+        const witness = try self.alloc.alloc(u8, image.native_offset - Snapshot.header_len);
+        defer self.alloc.free(witness);
+        if (try file.readPositionalAll(io, witness, Snapshot.header_len) != witness.len) return error.InvalidApplicationSnapshot;
+        var buffer: [32 * 1024]u8 = undefined;
+        var input = file.reader(io, &buffer);
+        try input.seekTo(image.native_offset);
+        var frame_buffer: [8192]u8 = undefined;
+        var native = input.interface.limited(.limited(image.results_offset - image.native_offset), &frame_buffer);
+        const keys = try audit.verify(.quepaxa, image.cut.group, image.cut.index, epoch, &native.interface, witness, std.math.maxInt(u64));
+        errdefer keys.deinit(self.alloc);
+        if (keys.witness == null or keys.primary == null or native.remaining != .nothing or native.interface.bufferedLen() != 0) return error.InvalidApplicationSnapshot;
+        self.index = image.cut.index;
+        self.keys = keys;
+    }
+};
 
 const directory = "quepaxa-history-archives";
 const manifest_name = "archive.v1.json";
@@ -145,6 +193,95 @@ pub fn voterCount(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []co
     return shape.value.config.members.len;
 }
 
+const sameFile = @import("antfly_local_sources").api_local_backups.localArtifactStatsEqual;
+const ReadyCut = @import("../metadata/quepaxa_successor_plan.zig").ReadyCut;
+
+/// Audit the selected data voter's encrypted transfer. This verifies the
+/// package and its key dependencies. Voter recovery separately replays the
+/// WAL and checks the selected prefix against consensus history.
+pub fn verifyCompaction(a: std.mem.Allocator, io: std.Io, path: []const u8, incarnation: [32]u8, application: u64, group: u64, epoch: u64, limit: u64) ![]u8 {
+    const root = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer root.close(io);
+    // A successor can retain its predecessor's verified base beside its
+    // initial WAL. Only later local compactions publish a selector.
+    const generation = try voter_wal.Generation.read(io, root);
+    if (generation == null and epoch == 1) return error.InvalidVoterWalGeneration;
+    const dir = if (generation) |g| try g.openDir(io, root) else root;
+    defer if (generation != null) dir.close(io);
+    const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const initial = try file.stat(io);
+    if (initial.kind != .file) return error.InvalidApplicationSnapshot;
+    var key: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key);
+    try loadPeerKey(&key);
+    const Log = @FieldType(replicas.Replica(3), "log");
+    const image = try Snapshot.openNativeFile(io, file, key, incarnation, @intCast(@min(limit, Log.PeerProtocol.max_handoff_snapshot_bytes)));
+    if (image.cut.group != group or image.cut.application != application) return error.WrongApplicationHistory;
+    if (generation) |g| {
+        if (image.cut.index != g.snapshot.index or !std.meta.eql(image.cut.prefix, g.snapshot.hash)) return error.WrongApplicationHistory;
+    }
+    var transfer = TransferAudit{ .alloc = a };
+    defer if (transfer.keys) |keys| keys.deinit(a);
+    try transfer.verify(io, file, image, epoch);
+    const current = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer current.close(io);
+    if (!std.meta.eql(try voter_wal.Generation.read(io, current), generation)) return error.SourceFileChanged;
+    const selected = if (generation) |g| try g.openDir(io, current) else current;
+    defer if (generation != null) selected.close(io);
+    if (!sameFile(initial, try selected.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+    return std.json.Stringify.valueAlloc(a, .{
+        .version = 1,
+        .incarnation = std.fmt.bytesToHex(incarnation, .lower),
+        .application = application,
+        .group = group,
+        .epoch = epoch,
+        .id = if (generation) |g| std.fmt.bytesToHex(g.id, .lower) else null,
+        .cut_index = if (generation) |g| g.cut.index else null,
+        .cut_hash = if (generation) |g| std.fmt.bytesToHex(g.cut.hash, .lower) else null,
+        .snapshot_index = image.cut.index,
+        .snapshot_hash = std.fmt.bytesToHex(image.cut.prefix, .lower),
+        .transfer = transfer,
+    }, .{});
+}
+
+fn loadPeerKey(key: *[32]u8) !void {
+    const encoded = @import("antfly_platform").env.getenvSlice("ANTFLY_QUEPAXA_PEER_KEY") orelse return error.MissingQuePaxaPeerKey;
+    if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
+    _ = std.fmt.hexToBytes(key, encoded) catch return error.InvalidQuePaxaPeerKey;
+}
+
+/// Inspect a closed, immutable copy. The operator supplies both a trusted
+/// manifest hash (physical origin and roster) and the catalog's ready cut
+/// (approved successor and sealed history). No live voter is mounted.
+pub fn verifyRetained(a: std.mem.Allocator, io: std.Io, path: []const u8, ring: []const u8, manifest_hash: [32]u8, ready_json: []const u8) ![]u8 {
+    const ready = try ReadyCut.decode(a, ready_json);
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const file = try dir.openFile(io, manifest_name, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const initial = try file.stat(io);
+    if (initial.kind != .file) return error.InvalidHistoryArchiveManifest;
+    var buffer: [4096]u8 = undefined;
+    const len = try file.readPositionalAll(io, &buffer, 0);
+    if (len == buffer.len) return error.InvalidHistoryArchiveManifest;
+    const bytes = buffer[0..len];
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+    if (!std.mem.eql(u8, &hash, &manifest_hash)) return error.InvalidHistoryArchiveManifest;
+    const shape = try std.json.parseFromSlice(struct { config: struct { members: []const u64 } }, a, bytes, .{ .ignore_unknown_fields = true });
+    defer shape.deinit();
+    const report = try switch (shape.value.config.members.len) {
+        inline 3, 5 => |n| Archive(replicas.Replica(n)).audit(a, io, dir, path, ring, bytes, hash, ready),
+        else => return error.InvalidHistoryArchiveManifest,
+    };
+    errdefer a.free(report);
+    const selected = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer selected.close(io);
+    if (!sameFile(initial, try selected.statFile(io, manifest_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+    return report;
+}
+
 pub fn Archive(comptime Replica: type) type {
     const Log = @FieldType(Replica, "log");
     const Wal = @FieldType(Replica, "journal");
@@ -155,6 +292,9 @@ pub fn Archive(comptime Replica: type) type {
         config: Log.Config,
         cut: qp.membership.Anchor,
         snapshot: ?qp.membership.Anchor = null,
+        // A full journal may also retain a transfer for future handoffs.
+        // It does not change the base used to replay the journal.
+        handoff: ?qp.membership.Anchor = null,
     };
     return struct {
         const Self = @This();
@@ -201,7 +341,7 @@ pub fn Archive(comptime Replica: type) type {
             const has_handoff_image = try isRegularFile(io, dir, Peer.archive_name);
             if (!has_original and !has_retired and !has_compaction_image and !has_handoff_image) return;
             const image = if (self.log.compacted_snapshot) |snapshot| verified: {
-                const verified = try verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut);
+                const verified = try verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut, null);
                 if (!std.meta.eql(snapshotAnchor(verified), snapshot)) return error.WrongApplicationHistory;
                 break :verified verified;
             } else null;
@@ -210,7 +350,7 @@ pub fn Archive(comptime Replica: type) type {
                 const journal_path = try source.path(a, path);
                 defer a.free(journal_path);
                 {
-                    var original = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+                    var original = try replica_wal.readRetained(io, journal_path.ptr, config, .wal);
                     defer original.close();
                     var log = try recoverSource(a, &original, config, cut, self.peer.config.key, source.generation);
                     defer log.deinit();
@@ -224,7 +364,7 @@ pub fn Archive(comptime Replica: type) type {
             if (has_compaction_image or has_handoff_image) {
                 // A full-history archive may omit its optional image. Keep the
                 // source package if we cannot verify custody of that image.
-                const verified: ?Snapshot.NativeFile = if (image) |compacted| compacted else verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut) catch |err| switch (err) {
+                const verified: ?Snapshot.NativeFile = if (image) |compacted| compacted else verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut, null) catch |err| switch (err) {
                     error.FileNotFound => null,
                     error.Canceled => return err,
                     else => failed: {
@@ -294,22 +434,82 @@ pub fn Archive(comptime Replica: type) type {
             defer a.free(journal_path);
             const archive = try a.create(Self);
             errdefer a.destroy(archive);
-            archive.journal = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+            archive.journal = try replica_wal.readRetained(io, journal_path.ptr, manifest.config, .history);
             errdefer archive.journal.close();
-            archive.log = if (manifest.snapshot) |snapshot|
-                try Log.recoverCompactedArchive(a, &archive.journal, manifest.config, manifest.cut, Peer.archiveCompaction(snapshot, peer.key))
-            else
-                try Log.recoverSealedArchive(a, &archive.journal, manifest.config, manifest.cut);
+            archive.log = try recoverHistory(a, io, dir, &archive.journal, manifest, peer.key, null, null);
             errdefer archive.log.deinit();
-            if (manifest.snapshot) |snapshot| {
-                const verified = try verifySnapshot(io, dir, &archive.log, peer.key, manifest.cut);
-                if (!std.meta.eql(snapshotAnchor(verified), snapshot)) return error.WrongApplicationHistory;
-            }
-            if (try archive.log.successorPlanDigest(a) == null) return error.WrongSuccessor;
             archive.dir = dir;
             archive.peer = .{ .io = io, .alloc = a, .log = &archive.log, .config = peer, .transport = executor, .handoff_archive_dir = dir };
             archive.registration = null;
             return archive;
+        }
+
+        fn recoverHistory(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, journal: *Wal, manifest: Manifest, key: [32]u8, expected_plan: ?[32]u8, transfer: ?*TransferAudit) !Log {
+            var log = if (manifest.snapshot) |snapshot|
+                try Log.recoverCompactedArchive(a, journal, manifest.config, manifest.cut, Peer.archiveCompaction(snapshot, key))
+            else
+                try Log.recoverSealedArchive(a, journal, manifest.config, manifest.cut);
+            errdefer log.deinit();
+            const package = manifest.snapshot orelse if (transfer != null) manifest.handoff else null;
+            if (package) |snapshot| {
+                const verified = try verifySnapshot(io, dir, &log, key, manifest.cut, transfer);
+                if (!std.meta.eql(snapshotAnchor(verified), snapshot)) return error.WrongApplicationHistory;
+            }
+            const plan = try log.successorPlanDigest(a) orelse return error.WrongSuccessor;
+            if (expected_plan) |expected| if (!std.mem.eql(u8, &expected, &plan)) return error.WrongSuccessor;
+            return log;
+        }
+
+        fn audit(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, ring: []const u8, bytes: []const u8, hash: [32]u8, ready: ReadyCut) ![]u8 {
+            const parsed = try std.json.parseFromSlice(Manifest, a, bytes, .{});
+            defer parsed.deinit();
+            const manifest = parsed.value;
+            const config = manifest.config;
+            if (config.group != ready.group or config.epoch != ready.predecessor_epoch or
+                !std.meta.eql(config.incarnation, @as(?[32]u8, manifest.catalog.metadata_incarnation)) or
+                manifest.cut.index != ready.cut.index or !std.mem.eql(u8, &manifest.cut.hash, &ready.cut.hash))
+                return error.WrongPredecessorHistory;
+            var key: [32]u8 = @splat(0);
+            defer std.crypto.secureZero(u8, &key);
+            if (manifest.snapshot != null and manifest.handoff != null) return error.InvalidHistoryArchiveManifest;
+            const packaged = manifest.snapshot != null or manifest.handoff != null;
+            if (packaged != try hasPackage(io, dir)) return error.InvalidHistoryArchiveManifest;
+            if (packaged) try loadPeerKey(&key);
+            const wal_dir = try dir.openDir(io, wal_name, .{ .follow_symlinks = false });
+            defer wal_dir.close(io);
+            const enrolled = try protection.Journal.enrollment(io, wal_dir, .retained) orelse return error.InvalidHistoryArchiveManifest;
+            const ring_stat = try std.Io.Dir.cwd().statFile(io, ring, .{});
+            var owner_buf: protection.OwnerBuffer = undefined;
+            var options: @import("../storage/wal_runtime.zig").WalOptions = .{ .backend = .lsm };
+            try replica_wal.bindJournal(&options, &owner_buf, config, .history, ring, .retained);
+            const owner = options.directory_keyring.?.owner;
+            const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ path, wal_name }, 0);
+            defer a.free(journal_path);
+            var journal = try Wal.open(journal_path.ptr, options);
+            defer journal.close();
+            var transfer = TransferAudit{ .alloc = a };
+            defer if (transfer.keys) |keys| keys.deinit(a);
+            var log = try recoverHistory(a, io, dir, &journal, manifest, key, ready.plan_digest, &transfer);
+            defer log.deinit();
+            const envelope_path = try std.fs.path.join(a, &.{ journal_path, "directory.key" });
+            defer a.free(envelope_path);
+            const envelope = try @import("antfly_local_sources").common_backup_files.verifyDirectoryKey(a, io, envelope_path, owner, ring);
+            defer a.free(envelope);
+            if (!sameFile(enrolled.key, try std.Io.Dir.cwd().statFile(io, envelope_path, .{ .follow_symlinks = false })) or
+                !sameFile(enrolled.marker, try wal_dir.statFile(io, "wal.protection", .{ .follow_symlinks = false })) or
+                !sameFile(ring_stat, try std.Io.Dir.cwd().statFile(io, ring, .{}))) return error.SourceFileChanged;
+            const verified = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
+            defer verified.deinit();
+            return std.json.Stringify.valueAlloc(a, .{
+                .version = 1,
+                .node = config.node,
+                .voters = config.members.len,
+                .manifest_sha256 = std.fmt.bytesToHex(hash, .lower)[0..],
+                .ready = ready,
+                .compacted = manifest.snapshot != null,
+                .transfer = if (transfer.keys != null) transfer else null,
+                .envelope = verified.value,
+            }, .{});
         }
 
         /// Recover a sealed predecessor whose server stopped before retiring its
@@ -335,7 +535,7 @@ pub fn Archive(comptime Replica: type) type {
             if (!try directoryExists(io, journal_source.dir, wal_name)) return null;
             const path = try journal_source.path(a, source);
             defer a.free(path);
-            var journal = try Wal.open(path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
+            var journal = try replica_wal.readRetained(io, path.ptr, config, .wal);
             defer journal.close();
             var original = recoverSource(a, &journal, config, cut, peer_config.key, journal_source.generation) catch |err| switch (err) {
                 error.ParentNotSealed => return null,
@@ -356,13 +556,27 @@ pub fn Archive(comptime Replica: type) type {
             return Log.recoverSealedCompactedSuccessor(a, journal, config, cut, Peer.archiveCompaction(snapshot, key));
         }
 
-        fn verifySnapshot(io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor) !Snapshot.NativeFile {
+        fn hasPackage(io: std.Io, dir: std.Io.Dir) !bool {
+            const stat = dir.statFile(io, Peer.archive_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            if (stat.kind != .file) return error.InvalidHistoryArchiveManifest;
+            return true;
+        }
+
+        fn verifySnapshot(io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor, transfer: ?*TransferAudit) !Snapshot.NativeFile {
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
             const file = try dir.openFile(io, Peer.archive_name, .{ .follow_symlinks = false });
             defer file.close(io);
+            const initial = if (transfer != null) try file.stat(io) else undefined;
             const image = try Snapshot.openNativeFile(io, file, key, log.config.incarnation, limit);
             try Checkpoint.verifySnapshotCut(log, image.cut, seal.index);
             try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, rejection);
+            if (transfer) |audit_context| {
+                try audit_context.verify(io, file, image, log.config.epoch);
+                if (!sameFile(initial, try dir.statFile(io, Peer.archive_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+            }
             return image;
         }
 
@@ -417,12 +631,12 @@ pub fn Archive(comptime Replica: type) type {
                 else
                     false;
                 if (!copied) try preserveSnapshot(a, io, peer, source, dir, capture);
-                manifest.snapshot = snapshotAnchor(try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut));
+                manifest.snapshot = snapshotAnchor(try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null));
             }
             {
                 const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ base, staging, wal_name }, 0);
                 defer a.free(journal_path);
-                var journal = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm });
+                var journal = try replica_wal.createArchive(io, journal_path.ptr, manifest.config);
                 defer journal.close();
                 if (manifest.snapshot) |snapshot| {
                     try peer.log.writeCompactedArchive(a, &journal, Peer.archiveCompaction(snapshot, peer.config.key));
@@ -433,6 +647,9 @@ pub fn Archive(comptime Replica: type) type {
             if (manifest.snapshot == null) preserveSnapshot(a, io, peer, source, dir, capture) catch |err| {
                 std.log.warn("QuePaxa retired snapshot publication failed group_id={d} err={s}", .{ manifest.config.group, @errorName(err) });
             };
+            if (manifest.snapshot == null and try hasPackage(io, dir)) {
+                manifest.handoff = snapshotAnchor(try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null));
+            }
             const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{ .emit_null_optional_fields = false });
             defer a.free(encoded);
             const file = try dir.createFile(io, manifest_name, .{ .exclusive = true });

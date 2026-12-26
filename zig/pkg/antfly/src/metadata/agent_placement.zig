@@ -63,21 +63,24 @@ const marker = "antfly-agent-placement";
 pub const staged_backup_marker = "antfly-agent-backup-staged";
 pub const staged_backup_admission = "antfly-agent-backup-admission.v1";
 pub const staged_backup_receipt = "antfly-agent-backup-stage.v1";
-pub const StageChallenge = [80]u8;
-pub const StagedAdmission = [96]u8;
+const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+pub const AdmissionAuthority = signing.PqPublicKey;
+pub const AdmissionSignature = signing.PqSignature;
+pub const StageChallenge = [112]u8;
+pub const StagedAdmission = [@sizeOf(AdmissionAuthority) + @sizeOf(AdmissionSignature)]u8;
 
 pub fn readStageChallenge(io: std.Io, dir: std.Io.Dir) !StageChallenge {
     var buffer: [@sizeOf(StageChallenge) + 1]u8 = undefined;
     const bytes = try dir.readFile(io, staged_backup_receipt, &buffer);
-    if (bytes.len != @sizeOf(StageChallenge) or !std.mem.eql(u8, bytes[0..8], "AFAGADM1"))
+    if (bytes.len != @sizeOf(StageChallenge) or !std.mem.eql(u8, bytes[0..8], "AFAGADM2"))
         return error.InvalidAgentBackupAdmission;
     return bytes[0..@sizeOf(StageChallenge)].*;
 }
 
 pub fn verifyStagedAdmission(challenge: StageChallenge, admission: StagedAdmission) !void {
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const authority = Ed25519.PublicKey.fromBytes(admission[0..32].*) catch return error.InvalidAgentBackupAdmission;
-    Ed25519.Signature.fromBytes(admission[32..96].*).verify(&challenge, authority) catch return error.InvalidAgentBackupAdmission;
+    const proof = @import("detached_proof.zig").Family.agent_backup_admission;
+    const n = @sizeOf(AdmissionAuthority);
+    proof.verifyPinned(challenge[80..112].*, admission[0..n], &challenge, admission[n..]) catch return error.InvalidAgentBackupAdmission;
 }
 
 /// Raft may create an ordinary root. An independent placement can only win

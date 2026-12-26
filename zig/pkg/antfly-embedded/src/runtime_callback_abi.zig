@@ -17,3 +17,4 @@
 const shared = @import("antfly_runtime_abi").callback_abi;
 pub const CallbackDispatch = shared.CallbackDispatch;
 pub const Boundary = shared.Boundary;
+pub const RequestPort = shared.RequestPort;

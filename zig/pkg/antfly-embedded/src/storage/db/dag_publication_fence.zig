@@ -77,6 +77,13 @@ pub fn stage(txn: anytype, id: TxnId, keys: []const Digest) !void {
     try txn.put(active_key, &raw);
 }
 
+pub fn requireSetDigest(txn: anytype, id: TxnId, expected: Digest) !void {
+    const raw = (try optionalGet(txn, &(owner_prefix.* ++ id))) orelse return error.GraphConstraintNotReady;
+    if (raw.len == 0 or raw.len % @sizeOf(Digest) != 0 or raw.len / @sizeOf(Digest) > maximum)
+        return error.ArtifactCatalogCorrupt;
+    if (!std.mem.eql(u8, &digest(raw), &expected)) return error.GraphConstraintRevisionChanged;
+}
+
 pub fn release(alloc: std.mem.Allocator, txn: anytype, id: TxnId) !void {
     const owner = owner_prefix.* ++ id;
     const raw = (try optionalGet(txn, &owner)) orelse return;

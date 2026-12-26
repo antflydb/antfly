@@ -17,18 +17,396 @@
 
 from __future__ import annotations
 
-import os
+import hashlib
 import json
+import os
+import secrets
 import shutil
 import struct
 import subprocess
 import zlib
 from pathlib import Path
 
+import conftest as harness
+import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, StandaloneAntflyServer, resolve_binary_path
 from helpers import wait_until
 from port_reservations import LoopbackPortReservations
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("migrate", [False, True], ids=["fresh", "migrated"])
+def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, migrate):
+    psycopg = pytest.importorskip("psycopg")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    keyring = tmp_path / "file-keys.json"
+    wrong_keyring = tmp_path / "wrong-file-keys.json"
+
+    def new_keyring(path, name):
+        path.write_text(
+            json.dumps(
+                {"active": name, "keys": [{"id": name, "key": secrets.token_hex(32)}]}
+            )
+        )
+        path.chmod(0o600)
+
+    new_keyring(keyring, "disk")
+    passphrase = secrets.token_hex(32)
+    encrypted_file = tmp_path / "service.aflite"
+    file = tmp_path / "legacy-service.aflite" if migrate else encrypted_file
+    document, row, sample = (secrets.token_hex(32) for _ in range(3))
+    make_config = harness._write_remote_content_e2e_config
+    use_config_keyring = not migrate
+
+    def config(root, **kwargs):
+        path = make_config(root, **kwargs)
+        settings = json.loads(path.read_text())
+        settings.update(
+            deployment_mode="standalone",
+            disable_shard_alloc=True,
+            storage={
+                "engine": "lite",
+                "lite": {"path": str(file)},
+            },
+        )
+        if use_config_keyring:
+            settings["storage"]["lite"]["file_keyring"] = str(keyring)
+        path.write_text(json.dumps(settings))
+        return path
+
+    monkeypatch.setattr(harness, "_write_remote_content_e2e_config", config)
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+    connection = dict(
+        host=server.host,
+        port=server.pgwire_port,
+        dbname="default",
+        user=auth[0],
+        password=auth[1],
+        autocommit=True,
+        sslmode="disable",
+    )
+    failed = True
+    try:
+        with psycopg.connect(**connection) as pg:
+            pg.execute(
+                "CREATE TABLE visits(id BIGINT PRIMARY KEY, notes TEXT NOT NULL, "
+                "value256 TEXT NOT NULL, value512 TEXT NOT NULL, secret BYTEA NOT NULL)"
+            )
+            values = pg.execute(
+                "SELECT crypt(%s,gen_salt('sha256crypt',1000)), "
+                "crypt(%s,gen_salt('sha512crypt',1000))",
+                (sample, sample),
+                prepare=True,
+            ).fetchone()
+            assert values[0].startswith("$5$") and values[1].startswith("$6$")
+            pg.execute(
+                "INSERT INTO visits VALUES (1, %s, %s, %s, "
+                "pgp_sym_encrypt(%s, %s, 'cipher-algo=aes256'))",
+                (row, *values, sample, passphrase),
+            )
+            sealed = pg.execute("SELECT secret FROM visits WHERE id=1").fetchone()[0]
+            assert sealed and sample.encode() not in sealed
+            pg.execute("CREATE INDEX visits_notes ON visits(notes)")
+        url = server.api_url + "/tables/patients"
+        requests.post(
+            url, json={"num_shards": 1}, auth=auth, timeout=30
+        ).raise_for_status()
+        requests.post(
+            url + "/batch",
+            json={"inserts": {"p1": {"note": document}}, "sync_level": "full_text"},
+            auth=auth,
+            timeout=30,
+        ).raise_for_status()
+        if migrate:
+            server.pause(crash=True)
+            source_bytes = file.read_bytes()
+            assert all(value.encode() in source_bytes for value in values)
+            assert sample.encode() not in source_bytes
+            assert passphrase.encode() not in source_bytes
+            assert row.encode() in source_bytes and document.encode() in source_bytes
+            encrypt = [
+                binary,
+                "lite",
+                "encrypt",
+                file,
+                "--out",
+                encrypted_file,
+                "--new-keyring",
+                keyring,
+                "--cipher",
+                "aes256-gcm",
+            ]
+            subprocess.run(encrypt, check=True, capture_output=True, timeout=45)
+            output_digest = hashlib.sha256(encrypted_file.read_bytes()).digest()
+            duplicate = subprocess.run(encrypt, capture_output=True, timeout=45)
+            assert duplicate.returncode != 0, duplicate.stdout
+            assert hashlib.sha256(encrypted_file.read_bytes()).digest() == output_digest
+            assert file.read_bytes() == source_bytes
+            file.unlink()
+            file = encrypted_file
+        use_config_keyring = False
+        command = harness._standalone_stateful_command
+        monkeypatch.setattr(
+            harness,
+            "_standalone_stateful_command",
+            lambda *args, **kwargs: [
+                *command(*args, **kwargs),
+                "--file-keyring",
+                str(keyring),
+            ],
+        )
+        server.restart()
+
+        def search_hits(term):
+            search = requests.post(
+                url + "/query",
+                json={"full_text_search": {"query": term}, "limit": 1},
+                auth=auth,
+                timeout=30,
+            )
+            search.raise_for_status()
+            return search.json()["responses"][0]["hits"]["hits"]
+
+        def verify_reopen(previous=None):
+            with psycopg.connect(**connection) as pg:
+                assert pg.execute(
+                    "SELECT id FROM visits WHERE notes=%s", (row,)
+                ).fetchone() == (1,)
+                if previous:
+                    assert (
+                        pg.execute(
+                            "SELECT id FROM visits WHERE notes=%s", (previous[0],)
+                        ).fetchall()
+                        == []
+                    )
+                assert pg.execute("SELECT notes FROM visits WHERE id=1").fetchone() == (
+                    row,
+                )
+                assert pg.execute(
+                    "SELECT value256, value512, crypt(%s,value256), crypt(%s,value512) "
+                    "FROM visits WHERE id=1",
+                    (sample, sample),
+                    prepare=True,
+                ).fetchone() == (*values, *values)
+                assert pg.execute(
+                    "SELECT secret, pgp_sym_decrypt(secret, %s) FROM visits WHERE id=1",
+                    (passphrase,),
+                    prepare=True,
+                ).fetchone() == (sealed, sample)
+            response = requests.get(url + "/documents/p1", auth=auth, timeout=30)
+            response.raise_for_status()
+            assert response.json() == {"note": document}
+            assert search_hits(document)[0]["_id"] == "p1"
+            if previous:
+                assert not search_hits(previous[1])
+
+        def protected_bytes(target):
+            data = target.read_bytes()
+            assert data and sealed not in data
+            for marker in (*markers, sample, passphrase, *values):
+                assert marker.encode() not in data
+            return data
+
+        def inspect_protection(target, ring):
+            result = subprocess.run(
+                [
+                    binary,
+                    "backup",
+                    "inspect",
+                    "--input",
+                    target,
+                    "--file-keyring",
+                    ring,
+                    "--staging-dir",
+                    tmp_path,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=45,
+            )
+            report = json.loads(result.stdout)
+            assert report["completeness"]["scan_complete"], report
+            assert report["inventory"]["documents"] == 2
+            return report["source"]["file_protection"]
+
+        markers = [row, document]
+        verify_reopen()
+        # Only the successor keyring is present on each restart. The rotated
+        # copy contains both storage models and their derived indexes.
+        for action in ("rewrap", "rekey"):
+            server.pause(crash=True)
+            before = inspect_protection(file, keyring)
+            source_digest = hashlib.sha256(protected_bytes(file)).digest()
+            successor = tmp_path / f"{action}.json"
+            new_keyring(successor, action)
+            output = tmp_path / f"{action}.aflite"
+            subprocess.run(
+                [
+                    binary,
+                    "lite",
+                    "--file-keyring",
+                    keyring,
+                    action,
+                    file,
+                    "--out",
+                    output,
+                    "--new-keyring",
+                    successor,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=45,
+            )
+            protected_bytes(output)
+            after = inspect_protection(output, successor)
+            assert after["wrapping_key_id"] == action
+            assert after["cipher"] == "aes256-gcm"
+            assert (before["file_id"] == after["file_id"]) == (action == "rewrap")
+            assert hashlib.sha256(file.read_bytes()).digest() == source_digest
+            refused = subprocess.run(
+                [binary, "lite", "--file-keyring", keyring, "check", output],
+                capture_output=True,
+                timeout=45,
+            )
+            assert refused.returncode != 0
+            file.unlink()
+            keyring.unlink()
+            file, keyring = output, successor
+            server.resume()
+            verify_reopen()
+
+            # New durable writes must update both indexes under the successor.
+            previous = (row, document)
+            row, document = secrets.token_hex(32), secrets.token_hex(32)
+            markers.extend((row, document))
+            with psycopg.connect(**connection) as pg:
+                pg.execute("UPDATE visits SET notes=%s WHERE id=1", (row,))
+            requests.post(
+                url + "/batch",
+                json={"inserts": {"p1": {"note": document}}, "sync_level": "full_text"},
+                auth=auth,
+                timeout=30,
+            ).raise_for_status()
+            server.pause(crash=True)
+            server.resume()
+            verify_reopen(previous)
+        failed = False
+    finally:
+        server.stop(test_failed=failed)
+
+    stored = protected_bytes(file)
+    # The negative restart also uses the current key ID with different bytes.
+    new_keyring(wrong_keyring, "rekey")
+    subprocess.run(
+        [binary, "lite", "--file-keyring", keyring, "check", file],
+        check=True,
+        capture_output=True,
+        timeout=45,
+    )
+    inspected = subprocess.run(
+        [
+            binary,
+            "backup",
+            "inspect",
+            "--input",
+            file,
+            "--file-keyring",
+            keyring,
+            "--staging-dir",
+            keyring,
+        ],
+        check=True,
+        capture_output=True,
+        timeout=45,
+    )
+    inventory = json.loads(inspected.stdout)
+    assert inventory["completeness"]["scan_complete"], inventory
+    assert inventory["inventory"]["documents"] == 2, inventory
+    assert inventory["compatibility"]["verdict"] == "blocked", inventory
+    assert inventory["compatibility"]["restore_blocker"] == (
+        "coordinated_portable_export_required"
+    ), inventory
+    assert hashlib.sha256(file.read_bytes()).digest() == hashlib.sha256(stored).digest()
+    plain = tmp_path / "plain.aflite"
+    subprocess.run(
+        [binary, "lite", "init", plain], check=True, capture_output=True, timeout=45
+    )
+    data_dir = tmp_path / "bad-restart"
+    data_dir.mkdir()
+    for target, flags in (
+        (file, []),
+        (file, ["--file-keyring", wrong_keyring]),
+        (plain, ["--file-keyring", keyring]),
+    ):
+        digest = hashlib.sha256(target.read_bytes()).digest()
+        refused = subprocess.run(
+            [
+                binary,
+                "standalone",
+                "--storage-engine",
+                "lite",
+                "--storage-path",
+                target,
+                "--data-dir",
+                data_dir,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--health",
+                "false",
+                *flags,
+            ],
+            capture_output=True,
+            timeout=45,
+        )
+        assert refused.returncode != 0, refused.stdout
+        assert hashlib.sha256(target.read_bytes()).digest() == digest
+
+
+def write_pre_enrollment_lite(binary: str, directory: Path) -> Path:
+    db = directory / "legacy.aflite"
+    schema = directory / "legacy-schema.json"
+    schema.write_text(json.dumps({"managed_encryption": {"field": "notes"}}))
+    batch = directory / "legacy-batch.json"
+    batch.write_text(json.dumps({"inserts": {"patient-1": {"notes": "legacy-note"}}}))
+    for args in (
+        ["init", db],
+        ["schema", "set", db, "--file", schema],
+        ["batch", db, "--file", batch],
+    ):
+        subprocess.run(
+            [binary, "lite", *args], check=True, capture_output=True, timeout=90
+        )
+    return db
+
+
+def test_pre_enrollment_lite_schema_refuses_cold_row_access_after_upgrade(tmp_path):
+    old = os.environ.get("ANTFLY_BASELINE_BIN")
+    new = os.environ.get("ANTFLY_BIN")
+    if not old or not new:
+        pytest.skip(
+            "Set ANTFLY_BASELINE_BIN and ANTFLY_BIN to qualify the Lite upgrade"
+        )
+    old = resolve_binary_path(old)
+    new = resolve_binary_path(new)
+    assert not os.path.samefile(old, new)
+    db = write_pre_enrollment_lite(old, tmp_path)
+    lookup = ["lite", "lookup", db, "--key", "patient-1"]
+    original = subprocess.run(
+        [old, *lookup], check=True, capture_output=True, timeout=90
+    )
+    assert b"legacy-note" in original.stdout
+    refused = subprocess.run([new, *lookup], capture_output=True, timeout=90)
+    assert refused.returncode != 0, refused.stdout
+    assert b"InvalidSchemaUpdateRequest" in refused.stderr
+    assert b"legacy-note" not in refused.stdout + refused.stderr
+    recovered = subprocess.run(
+        [old, *lookup], check=True, capture_output=True, timeout=90
+    )
+    assert recovered.stdout == original.stdout
 
 
 class SeededLiteServer(StandaloneAntflyServer):
@@ -305,3 +683,38 @@ def test_embedded_text_segments_survive_standalone_adoption(tmp_path):
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def test_offline_schema_setter_rejects_unenrolled_field_policy(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    db = tmp_path / "records.aflite"
+    schema_file = tmp_path / "schema.json"
+
+    def lite(*args, check=True):
+        return subprocess.run(
+            [binary, "lite", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            timeout=90,
+            check=check,
+        )
+
+    lite("init", db)
+    ordinary = {"storage_mode": "document"}
+    initial = json.loads(lite("schema", "get", db).stdout)
+    policy = {
+        "field": "notes",
+        "read_role": "reader",
+        "write_role": "author",
+        "decrypt_role": "clinician",
+    }
+    for declaration in (
+        {"managed_encryption": policy},
+        {"schema": {"managed_encryption": policy}},
+    ):
+        schema_file.write_text(json.dumps(declaration))
+        assert lite("schema", "set", db, "--file", schema_file, check=False).returncode
+        assert json.loads(lite("schema", "get", db).stdout) == initial
+    schema_file.write_text(json.dumps(ordinary))
+    lite("schema", "set", db, "--file", schema_file)
+    assert json.loads(lite("schema", "get", db).stdout) == ordinary

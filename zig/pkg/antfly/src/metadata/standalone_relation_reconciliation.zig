@@ -34,6 +34,11 @@ pub fn startupPublicationReady(work: r.Work) bool {
 pub const Coordinator = struct {
     next_round_at_ns: u64 = 0,
     prefer_gc: bool = false,
+    test_decoder_version: if (@import("builtin").is_test) u16 else void = if (@import("builtin").is_test) protocol.current_version else {},
+
+    pub fn decoderVersion(self: *const Coordinator) u16 {
+        return if (@import("builtin").is_test) self.test_decoder_version else protocol.current_version;
+    }
 
     /// Caller serializes this lane with catalog mutations and excludes HA
     /// owners. One durable intent at most per round; scans are bounded by the
@@ -44,19 +49,31 @@ pub const Coordinator = struct {
             self.next_round_at_ns = now_ns +| worker.round_interval_ns;
         }
         try store.expireRelationPublicationProofs(now_ns);
-        const activation: protocol.Activation = .{
+        var activation: protocol.Activation = .{
             // Standalone has one binary and one metadata/data membership.
             // Advertise its current decoder cohort, not the original relation
             // mutation floor: later view, role-default and sequence records
             // must not rely on a synthetic test-only activation. Feature
             // readiness, publication/owner ACKs and SQL ingress capabilities
             // remain separate gates. HA is excluded by the caller.
-            .version = protocol.current_version,
+            .version = self.decoderVersion(),
             .incarnation = identity,
             .member_count = 1,
             .membership_fingerprint = @import("reallocation_request.zig").membershipFingerprint(&.{node_id}),
         };
         const admitted = try store.topologyActivation(group);
+        // The physical owner resumes an interrupted registration after this
+        // startup barrier acquires its catalog cut. Keep the previous proof
+        // policy until that exact cursor finishes under its original lease
+        // requirements. Fresh admission runs only after the upgrade below.
+        if (admitted) |prior| {
+            if (!@import("hybrid_proof.zig").Policy.native_reporter.active(prior.version)) {
+                if (try store.standaloneNativeOwnerBinding(group)) |owner| {
+                    if (try store.nativeReporterRestartProgress(group, owner.store_id) != null)
+                        activation.version = prior.version;
+                }
+            }
+        }
         if (admitted == null or !admitted.?.satisfies(activation)) {
             const bytes = try std.json.Stringify.valueAlloc(alloc, activation, .{});
             defer alloc.free(bytes);

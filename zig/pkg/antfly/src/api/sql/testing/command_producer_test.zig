@@ -2210,6 +2210,70 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
     };
 }
 
+test "SQL command producer native idle renewal during observation preserves one execution permit" {
+    const execution = @import("../session/command_execution.zig");
+    const Race = struct {
+        native: *Native,
+        store: *transactions.DurableSessionStore,
+        action: enum { staged, completed, before_read, unproven, recovery },
+        fired: bool = false,
+        begins: usize = 0,
+
+        fn interleave(self: *@This()) !void {
+            self.fired = true;
+            var prior = (try producer.load(self.store, a, connection)).?;
+            defer prior.deinit();
+            switch (self.action) {
+                .staged => try producer.renew(self.store, "alice", prior.value, instance, 85000, try self.native.head(), self.native.nonce(), 25000),
+                .completed, .before_read => try producer.maintain(self.store, a, prior.value, instance, 25000, self.native.nonce(), self.native.port(), .idle),
+                .unproven => try self.native.submit(prior.value, .{ .renew = .{ .expected_expiry = 60002, .expires_at_ms = 85000, .observed_at_ms = 25000 } }),
+                .recovery => try producer.requestRecovery(self.store, "alice", prior.value),
+            }
+        }
+
+        fn call(raw: *anyopaque, alloc: A, input: Call) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input == .sql_lock_mutate and input.sql_lock_mutate.operation == .begin) self.begins += 1;
+            const race = !self.fired and input == .sql_lock_read;
+            if (race and (self.action == .before_read or self.action == .unproven)) try self.interleave();
+            const result = try Native.call(self.native, alloc, input);
+            errdefer alloc.free(result);
+            if (race and !self.fired) try self.interleave();
+            return result;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]@FieldType(Race, "action"){ .staged, .completed, .before_read, .unproven, .recovery }) |action| {
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/idle-renewal-{s}", .{ tmp.sub_path, @tagName(action) });
+        defer a.free(path);
+        var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
+        defer metadata.deinit();
+        var store = transactions.DurableSessionStore.init(a, &metadata.store);
+        var native: Native = .{ .metadata = &metadata, .replicated = true, .expiry_ms = 60002 };
+        try setup(&metadata, &store, false, &native);
+        try native.until(&store, .idle, 2);
+        var hooks: IngressRuntime = .{ .native = &native, .now_ms = 25000 };
+        var race: Race = .{ .native = &native, .store = &store, .action = action };
+        const owner: execution.Controller = .{ .store = &store, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = 9, .standalone = false, .port = .{ .ptr = &race, .call = Race.call }, .runtime = hooks.runtime() };
+        if (action == .recovery or action == .unproven) {
+            try std.testing.expectError(error.SqlConnectionChanged, owner.take(a, @splat(8)));
+            try std.testing.expect(race.fired and race.begins == 0);
+            continue;
+        }
+        var loan = try owner.take(a, @splat(8));
+        try std.testing.expect(race.fired and race.begins == 1);
+        try std.testing.expectEqual(@as(u64, 1), loan.ticket.command.sequence);
+        var executing = (try producer.load(&store, a, connection)).?;
+        defer executing.deinit();
+        try std.testing.expectEqual(@as(u64, 85000), executing.value.registration.lease.expires_at_ms);
+        try std.testing.expectError(error.SqlConnectionBusy, owner.take(a, @splat(8)));
+        try loan.finish(a);
+        try native.until(&store, .idle, 25001);
+        try std.testing.expectEqual(@as(usize, 1), race.begins);
+    }
+}
+
 test "SQL command producer native exact command heartbeat renews through cold lost replies and rejects replacement admissions" {
     const execution = @import("../session/command_execution.zig");
     const admission = @import("../session/connection_admission.zig");

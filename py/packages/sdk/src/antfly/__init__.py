@@ -19,6 +19,15 @@ from .client import (
     antfly_embedder,
 )
 from .client_generated.models import (
+    BackupRequest,
+    BackupRequestFormat,
+    BackupTableResponse201,
+    ClusterBackupRequest,
+    ClusterBackupRequestFormat,
+    ClusterBackupResponse,
+    ClusterBackupResponseStatus,
+    ClusterRestoreRequest,
+    ClusterRestoreRequestRestoreMode,
     CommitRequires,
     CreateAlgebraicIndexRequest,
     CreateAlgebraicIndexRequestType,
@@ -101,6 +110,10 @@ from .client_generated.models import (
     RelationalScalarExpression,
     RelationalUniqueConstraint,
     RelationalUniqueConstraintOrigin,
+    RestoreJob,
+    RestoreJobPhase,
+    RestoreRequest,
+    RestoreRoutineMapping,
     SchemaValidationFailure,
     SchemaValidationPhase,
     SQLArrayColumnSchema,
@@ -127,6 +140,8 @@ from .client_generated.models import (
     SQLPrepareRequest,
     SQLRequest,
     SQLResponse,
+    TableBackupStatus,
+    TableBackupStatusStatus,
 )
 from .client_generated.models.embedding_type_1 import EmbeddingType1 as SparseEmbedding
 from .client_generated.models.embedding_type_3 import EmbeddingType3 as PackedSparseEmbedding
@@ -173,6 +188,22 @@ __version__ = "0.4.0"
 from .read_requirements import read_after_write
 
 __all__ = [
+    "BackupRequest",
+    "BackupRequestFormat",
+    "BackupTableResponse201",
+    "ClusterBackupRequest",
+    "ClusterBackupRequestFormat",
+    "ClusterBackupResponse",
+    "ClusterBackupResponseStatus",
+    "ClusterRestoreRequest",
+    "ClusterRestoreRequestRestoreMode",
+    "RestoreJob",
+    "RestoreJobPhase",
+    "RestoreRequest",
+    "RestoreRoutineMapping",
+    "TableBackupStatus",
+    "TableBackupStatusStatus",
+    "BackupError",
     "CommitRequires",
     "GraphCatalogEntry",
     "GraphDefinition",
@@ -392,7 +423,7 @@ from .provenance import resource_reference, trace_event
 
 __all__ += ["resource_reference", "trace_event"]
 
-from .exceptions import AntflyHTTPError, AntflyNotFoundError, AntflyResponseError
+from .exceptions import AntflyHTTPError, AntflyNotFoundError, AntflyResponseError, BackupError
 
 __all__ += ["AntflyHTTPError", "AntflyNotFoundError", "AntflyResponseError"]
 

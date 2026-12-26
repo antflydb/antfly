@@ -20,6 +20,7 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 pub const claim_prefix = "quepaxa-genesis-v1-";
 pub const ready_name = "quepaxa-serving.v1";
 pub const lock_name = "quepaxa-replica.lock";
+pub const metadata_migration_pending = "quepaxa-metadata-encryption-pending.v1";
 
 pub fn lockReplica(io: std.Io, dir: std.Io.Dir) !std.Io.File {
     return dir.createFile(io, lock_name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {

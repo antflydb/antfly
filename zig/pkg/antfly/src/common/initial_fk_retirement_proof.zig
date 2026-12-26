@@ -20,7 +20,8 @@ const std = @import("std");
 
 /// Immutable metadata identity carried by a crash-safe local retirement
 /// intent. The owning metadata publication, not this sidecar, decides whether
-/// cancellation committed; the cold physical AICH record must match it too.
+/// cancellation committed. Cold inspection separately verifies the stamp
+/// or the exact empty native root before first provision.
 pub const InitialFkRetirementProof = struct {
     child_table_id: u64,
     plan_id: [16]u8,

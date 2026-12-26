@@ -25,6 +25,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Crc32 = @import("antfly_hash").Crc32;
 const platform_sync = @import("antfly_platform").sync;
+const staging = @import("artifact_staging.zig");
+const artifact_spool = @import("../artifact_spool.zig");
 const docstore = @import("docstore.zig");
 const native = @import("native.zig");
 const storage_io = @import("../lsm_backend/storage_io.zig");
@@ -80,6 +82,12 @@ pub const Store = struct {
         .rename_is_atomic = true,
     };
 
+    const encrypted_vtable = blk: {
+        var methods = vtable;
+        methods.map_immutable_artifact = null;
+        break :blk methods;
+    };
+
     pub fn init(allocator: Allocator, docs: *docstore.Store) Store {
         return initWithNamespace(allocator, docs, "");
     }
@@ -94,13 +102,14 @@ pub const Store = struct {
 
     fn privateScratchDirectory(raw: *anyopaque) ?[]const u8 {
         const self: *Store = @ptrCast(@alignCast(raw));
+        if (self.docs.file.requiresArtifactProtection()) return null;
         return std.fs.path.dirname(self.docs.file.path) orelse ".";
     }
 
     pub fn storage(self: *Store) StorageIo {
         return .{
             .ptr = self,
-            .vtable = &vtable,
+            .vtable = if (self.docs.file.requiresArtifactProtection()) &encrypted_vtable else &vtable,
         };
     }
 };
@@ -212,30 +221,6 @@ fn openLeasedImmutableSource(ptr: *anyopaque, _: Allocator, path: []const u8) !S
     return self.docs.openArtifactSource(path);
 }
 
-/// A private, unlinked file is a lease for exactly one immutable artifact.
-/// Closing Lite or vacuuming/reusing its native pages cannot change a mapping.
-/// Mapping pages are clean and reclaimable; no anonymous full-segment buffer
-/// or checkpoint-wide pin survives this synchronous materialization.
-fn privateArtifactFile(allocator: Allocator, docs: *docstore.Store) !std.Io.File {
-    const io = docs.file.runtime();
-    var random: [16]u8 = undefined;
-    try io.randomSecure(&random);
-    const basename = try std.fmt.allocPrint(allocator, ".aflite-view-{x}", .{random});
-    defer allocator.free(basename);
-    const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(docs.file.path) orelse ".", basename });
-    defer allocator.free(path);
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
-    errdefer file.close(io);
-    errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    try std.Io.Dir.cwd().deleteFile(io, path);
-    return file;
-}
-
-fn mapArtifact(file: std.Io.File, length: usize) ![]align(std.heap.page_size_min) u8 {
-    if (length == 0) return error.EmptySegment;
-    return std.posix.mmap(null, length, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
-}
-
 fn mapImmutableArtifact(ptr: *anyopaque, allocator: Allocator, path: []const u8) !MappedArtifact {
     const self: *Store = @ptrCast(@alignCast(ptr));
     try validateIndexPath(self, path);
@@ -245,16 +230,9 @@ fn mapImmutableArtifact(ptr: *anyopaque, allocator: Allocator, path: []const u8)
     defer value.deinit(allocator);
     const lease = try self.docs.reserveArtifactBytes(value.length);
     errdefer docstore.ArtifactLease.release(lease);
-    var fd_permit = try storage_io.ProcessNativeFdPermit.acquire(self.docs.file.runtime());
-    defer fd_permit.release();
-    const file = privateArtifactFile(allocator, self.docs) catch |err| switch (err) {
-        error.AccessDenied, error.ReadOnlyFileSystem => if (self.docs.read_only) return error.MappedArtifactUnavailable else return err,
-        else => return err,
-    };
-    defer file.close(self.docs.file.runtime());
-    try snapshot.copyIndexValueTo(value, file);
+    const mapped = try staging.mapSnapshot(allocator, self.docs, &snapshot, value);
     lease.noteMaterialized(value.length);
-    return .{ .bytes = try mapArtifact(file, value.length), .context = lease, .release = docstore.ArtifactLease.release };
+    return .{ .bytes = mapped, .context = lease, .release = docstore.ArtifactLease.release };
 }
 
 fn fileSize(ptr: *anyopaque, path: []const u8) !u64 {
@@ -518,13 +496,11 @@ fn rootIdentityAlloc(
 /// Staging never reserves the document writer slot or pins a file generation;
 /// finish imports it into the current generation under the publication mutex.
 const NativeAtomicWriteSink = struct {
-    const buffer_size = 64 * 1024;
+    const buffer_size = artifact_spool.block_size;
     allocator: Allocator,
     storage: *Store,
     path: []u8,
-    file: ?std.Io.File = null,
-    fd_permit: ?storage_io.ProcessNativeFdPermit = null,
-    tmp_path: ?[]u8 = null,
+    stage: staging.Staging,
     persisted: usize = 0,
     buffered: usize = 0,
     buffer: [buffer_size]u8 = undefined,
@@ -545,31 +521,30 @@ const NativeAtomicWriteSink = struct {
         .set_cache_intent = setCacheIntent,
     };
 
+    const encrypted_vtable = blk: {
+        var methods = vtable;
+        methods.finish_mapped = null;
+        break :blk methods;
+    };
+
     fn create(allocator: Allocator, storage: *Store, path: []const u8) !AtomicWriteSink {
         const self = try allocator.create(NativeAtomicWriteSink);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .storage = storage, .path = try allocator.dupe(u8, path) };
-        return .{ .ptr = self, .vtable = &vtable };
+        self.* = .{ .allocator = allocator, .storage = storage, .stage = .inherit(&storage.docs.file), .path = try allocator.dupe(u8, path) };
+        return .{ .ptr = self, .vtable = if (self.stage.protected()) &encrypted_vtable else &vtable };
     }
 
     pub fn deinit(self: *NativeAtomicWriteSink) void {
         const io = self.storage.docs.file.runtime();
-        if (self.file) |file| file.close(io);
-        if (self.fd_permit) |*permit| permit.release();
-        if (self.tmp_path) |path| {
-            // A staging path can remain if its initial unlink failed.
-            // Abort and failed publication must remove it even if canceled.
-            const previous = io.swapCancelProtection(.blocked);
-            defer _ = io.swapCancelProtection(previous);
-            std.Io.Dir.cwd().deleteFile(io, path) catch {};
-            self.allocator.free(path);
-        }
+        if (self.stage.protected()) std.crypto.secureZero(u8, &self.buffer);
+        self.stage.deinit(self.allocator, io);
         if (self.artifact_lease) |lease| docstore.ArtifactLease.release(lease);
         self.allocator.free(self.path);
         self.allocator.destroy(self);
     }
 
-    fn reserveArtifact(self: *NativeAtomicWriteSink, bytes: usize) !void {
+    fn reserveArtifact(self: *NativeAtomicWriteSink, length: usize) !void {
+        const bytes = self.stage.wireLength(length);
         if (self.artifact_lease) |lease| {
             try self.storage.docs.growArtifactBytes(lease, bytes);
         } else {
@@ -577,43 +552,18 @@ const NativeAtomicWriteSink = struct {
         }
     }
 
-    fn ensureFile(self: *NativeAtomicWriteSink) !std.Io.File {
-        if (self.file) |file| return file;
-        try self.reserveArtifact(len(self));
-        const io = self.storage.docs.file.runtime();
-        var random: [16]u8 = undefined;
-        try io.randomSecure(&random);
-        // Keep the basename independent of the database name so every valid
-        // database basename can spill. Retain sibling placement and exclusive
-        // creation; the random name is private to this writer.
-        const basename = try std.fmt.allocPrint(self.allocator, ".aflite-write-{x}", .{random});
-        defer self.allocator.free(basename);
-        const parent = std.fs.path.dirname(self.storage.docs.file.path) orelse ".";
-        const path = try std.fs.path.join(self.allocator, &.{ parent, basename });
-        errdefer self.allocator.free(path);
-        var fd_permit = try storage_io.ProcessNativeFdPermit.acquire(io);
-        errdefer fd_permit.release();
-        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
-        self.file = file;
-        self.fd_permit = fd_permit;
-        self.tmp_path = path;
-        // On POSIX the descriptor owns the staging file after unlink. Abort,
-        // cancellation, and process death then reclaim it without a scavenger.
-        if (comptime builtin.os.tag != .windows) {
-            std.Io.Dir.cwd().deleteFile(io, path) catch return file;
-            self.allocator.free(path);
-            self.tmp_path = null;
-        }
-        return file;
+    fn ensureFile(self: *NativeAtomicWriteSink) !void {
+        if (!self.stage.materialized()) try self.reserveArtifact(len(self));
+        try self.stage.open(self.allocator, &self.storage.docs.file);
     }
 
     fn flush(self: *NativeAtomicWriteSink) !void {
         if (self.buffered == 0) return;
-        const file = try self.ensureFile();
-        try file.writePositionalAll(self.storage.docs.file.runtime(), self.buffer[0..self.buffered], self.persisted);
+        try self.ensureFile();
+        try self.stage.writeBlock(self.storage.docs.file.runtime(), self.persisted, self.buffer[0..self.buffered]);
         self.persisted += self.buffered;
         self.buffered = 0;
-        self.artifact_lease.?.noteMaterialized(self.persisted);
+        self.artifact_lease.?.noteMaterialized(self.stage.wireLength(self.persisted));
     }
 
     fn len(ptr: *anyopaque) usize {
@@ -632,7 +582,7 @@ const NativeAtomicWriteSink = struct {
         errdefer {
             if (zig017_return_error) |err| self.failure = err;
         }
-        if (self.file != null or len(ptr) + bytes.len >= buffer_size) (self.reserveArtifact(len(ptr) + bytes.len) catch |err| {
+        if (self.stage.materialized() or len(ptr) + bytes.len >= buffer_size) (self.reserveArtifact(len(ptr) + bytes.len) catch |err| {
             zig017_return_error = err;
             return err;
         });
@@ -661,11 +611,19 @@ const NativeAtomicWriteSink = struct {
             if (zig017_return_error) |err| self.failure = err;
         }
         const on_disk = if (offset < self.persisted) @min(bytes.len, self.persisted - offset) else 0;
-        if (on_disk > 0) (self.file.?.writePositionalAll(self.storage.docs.file.runtime(), bytes[0..on_disk], offset) catch |zig017_err| {
+        if (on_disk > 0) (self.patchPersisted(bytes[0..on_disk], offset) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
         });
         if (on_disk < bytes.len) @memcpy(self.buffer[offset + on_disk - self.persisted ..][0 .. bytes.len - on_disk], bytes[on_disk..]);
+    }
+
+    fn patchPersisted(self: *NativeAtomicWriteSink, data: []const u8, offset: usize) !void {
+        try self.stage.patch(self.storage.docs.file.runtime(), self.persisted, offset, data);
+    }
+
+    pub fn readPositionalAll(self: *NativeAtomicWriteSink, io: std.Io, out: []u8, offset: u64) !usize {
+        return self.stage.read(io, self.persisted, offset, out);
     }
 
     fn crc32Prefix(ptr: *anyopaque, len_prefix: usize) !u32 {
@@ -685,11 +643,14 @@ const NativeAtomicWriteSink = struct {
         }
         var crc = Crc32.init();
         var scratch: [buffer_size]u8 = undefined;
+        var used: usize = 0;
+        defer if (self.stage.protected()) std.crypto.secureZero(u8, scratch[0..used]);
         var pos = offset;
         const end = offset + range_len;
         while (pos < @min(end, self.persisted)) {
             const n = @min(scratch.len, @min(end, self.persisted) - pos);
-            if ((self.file.?.readPositionalAll(self.storage.docs.file.runtime(), scratch[0..n], pos) catch |zig017_err| {
+            used = @max(used, n);
+            if ((self.readPositionalAll(self.storage.docs.file.runtime(), scratch[0..n], pos) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             }) != n)
@@ -719,7 +680,7 @@ const NativeAtomicWriteSink = struct {
         if (self.failure) |err| return err;
         const wal_trace_scope = wal_trace.scope(.vfs_finish);
         defer wal_trace_scope.end();
-        if (self.file != null) try self.flush();
+        if (self.stage.materialized()) try self.flush();
         try self.storage.docs.submitIndexMutation(self, publish, true);
     }
 
@@ -729,7 +690,7 @@ const NativeAtomicWriteSink = struct {
         if (self.failure) |err| return err;
         const wal_trace_scope = wal_trace.scope(.vfs_finish);
         defer wal_trace_scope.end();
-        if (self.file != null) try self.flush();
+        if (self.stage.materialized()) try self.flush();
         try self.storage.docs.submitIndexMutation(self, publish, true);
         return self.storage.docs.openArtifactSource(self.path);
     }
@@ -742,9 +703,9 @@ const NativeAtomicWriteSink = struct {
         defer wal_trace_scope.end();
         // Map the builder's existing staging inode, avoiding a second export
         // after native publication. Small buffered artifacts spill once here.
-        const file = try self.ensureFile();
+        try self.ensureFile();
         try self.flush();
-        const mapped = try mapArtifact(file, self.persisted);
+        const mapped = try self.stage.map(self.persisted);
         errdefer std.posix.munmap(mapped);
         try self.storage.docs.submitIndexMutation(self, publish, true);
         const lease = self.artifact_lease.?;
@@ -754,8 +715,9 @@ const NativeAtomicWriteSink = struct {
 
     fn publish(ptr: *anyopaque, destination: *native.NativeFile) !void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
-        if (self.file) |file| {
-            try destination.putIndexCatalogRecordFromFile(self.path, file, self.persisted, self.write_options);
+        try self.stage.prepareImport(destination);
+        if (self.stage.materialized()) {
+            try destination.putIndexCatalogRecordFromReader(self.path, self, self.persisted, self.write_options);
         } else {
             try destination.putIndexCatalogRecordWithOptions(self.path, self.buffer[0..self.buffered], self.write_options);
         }
@@ -1137,15 +1099,15 @@ test "lite native staged abort removes staging despite pending cancellation" {
             const chunk: [64 * 1024]u8 = @splat('x');
             try sink.appendSlice(&chunk); // Force a physical staging file.
             const native_sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(sink.ptr));
-            if (native_sink.tmp_path == null) {
+            if (native_sink.stage.tmp_path == null) {
                 // Model a failed initial unlink on POSIX, retaining a named
                 // staging inode so this exercises deletion on every host.
                 const retained_path = try std.fs.path.join(std.testing.allocator, &.{ std.fs.path.dirname(native_sink.storage.docs.file.path).?, ".aflite-write-canceled-regression" });
                 errdefer std.testing.allocator.free(retained_path);
                 const retained_file = try std.Io.Dir.cwd().createFile(i, retained_path, .{ .read = true, .exclusive = true });
-                if (native_sink.file) |file| file.close(i);
-                native_sink.file = retained_file;
-                native_sink.tmp_path = retained_path;
+                if (native_sink.stage.file) |file| file.close(i);
+                native_sink.stage.file = retained_file;
+                native_sink.stage.tmp_path = retained_path;
             }
             self.started.set(i);
             // Re-arm the cancellation delivered by the gate so it is
@@ -1364,8 +1326,8 @@ test "lite native staged atomic writes bound heap and survive concurrent commits
         try writer.appendSlice(expected[33..]);
         try std.testing.expectEqual(expected.len, writer.len());
         const impl: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
-        try std.testing.expect(impl.file != null);
-        if (comptime builtin.os.tag != .windows) try std.testing.expect(impl.tmp_path == null);
+        try std.testing.expect(impl.stage.file != null);
+        if (comptime builtin.os.tag != .windows) try std.testing.expect(impl.stage.tmp_path == null);
         const patch_offsets = [_]usize{ 3, 65530, impl.persisted - 3, expected.len - 8 };
         for (patch_offsets) |offset| {
             const patch = "PATCHED!";
@@ -1434,7 +1396,7 @@ test "lite native staged atomic writes discard failed imports and poisoned sourc
         var writer = try storage.beginAtomicWrite(alloc, "/stable");
         try writer.appendSlice(&bytes);
         const impl: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
-        try impl.file.?.setLength(std.testing.io, 65536);
+        try impl.stage.file.?.setLength(std.testing.io, 65536);
         if (checksum_first) {
             try std.testing.expectError(error.EndOfStream, writer.crc32Prefix(bytes.len));
             try std.testing.expectError(error.EndOfStream, writer.appendSlice("must not recover silently"));
@@ -1458,6 +1420,155 @@ test "lite native staged atomic writes discard failed imports and poisoned sourc
     const value = try storage.readFileAlloc(alloc, "/stable", bytes.len);
     defer alloc.free(value);
     try std.testing.expectEqualSlices(u8, &bytes, value);
+    try std.testing.expect((try docs.checkWithCancel(null)).valid);
+}
+
+test "lite encrypted index spills patch and verify blocks before publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "index.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = "{\"active\":\"index\",\"keys\":[{\"id\":\"index\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}" });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var docs = try docstore.Store.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+    defer docs.close();
+    var indexes = Store.init(a, &docs);
+    const storage = indexes.storage();
+    const block = artifact_spool.block_size;
+    const bytes = try a.alloc(u8, block * 2 + 17);
+    defer a.free(bytes);
+    @memset(bytes, 's');
+    // In-memory and spilled writers inherit the same policy. A missing
+    // disposable key must never select a plaintext write or mapping.
+    const plain_path = try testPath(a, tmp, "plain.aflite");
+    defer a.free(plain_path);
+    var plain = try docstore.Store.createWithOptions(a, plain_path, .{ .io = io, .reclamation = .{ .enabled = false } });
+    defer plain.close();
+    const Catalog = @import("native_catalog_sink.zig").Sink;
+    const Sink = @import("../native_catalog_backend.zig").Sink;
+    var protected_catalog: Catalog = .{ .store = &docs, .allocator = a };
+    var plain_catalog: Catalog = .{ .store = &plain, .allocator = a };
+    try std.testing.expect(Sink.protectScratch(protected_catalog.sink()));
+    try std.testing.expect(!Sink.protectScratch(plain_catalog.sink()));
+    {
+        var small = try storage.beginAtomicWrite(a, "/small-run");
+        defer small.abort();
+        try small.appendSlice("private");
+        const impl: *NativeAtomicWriteSink = @ptrCast(@alignCast(small.ptr));
+        try std.testing.expect(!impl.stage.materialized());
+        try std.testing.expectEqual(artifact_spool.wireLength(block + 1), impl.stage.wireLength(block + 1));
+        try std.testing.expectError(error.ArtifactNotStaged, impl.stage.writeBlock(io, 0, "private"));
+        try std.testing.expectError(error.ArtifactProtectionChanged, impl.stage.open(a, &plain.file));
+        try std.testing.expectError(error.ArtifactProtectionChanged, impl.stage.prepareImport(&plain.file));
+        var plain_stage = staging.Staging.inherit(&plain.file);
+        defer plain_stage.deinit(a, io);
+        try std.testing.expectError(error.ArtifactProtectionChanged, plain_stage.open(a, &docs.file));
+        try std.testing.expectError(error.ArtifactProtectionChanged, plain_stage.prepareImport(&docs.file));
+    }
+    // Sharing the same wrapping key does not make two encrypted mounts
+    // interchangeable, even when the destination is a forwarded writer.
+    const other_path = try testPath(a, tmp, "other.aflite");
+    defer a.free(other_path);
+    var other = try docstore.Store.createWithOptions(a, other_path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+    defer other.close();
+    {
+        var stage = staging.Staging.inherit(&docs.file);
+        defer stage.deinit(a, io);
+        try std.testing.expectError(error.LiteFileKeyMismatch, stage.open(a, &other.file));
+        try std.testing.expect(!stage.materialized());
+        try std.testing.expectError(error.LiteFileKeyMismatch, stage.prepareImport(&other.file));
+    }
+    const Target = struct {
+        fn resolve(ptr: *anyopaque) ?*docstore.Store {
+            const target: *docstore.Store = @ptrCast(@alignCast(ptr));
+            return target;
+        }
+    };
+    for ([_]*docstore.Store{ &other, &plain }) |target| {
+        docs.write_target = .{ .ptr = target, .resolve = Target.resolve };
+        defer docs.write_target = null;
+        try std.testing.expectError(error.LiteFileKeyMismatch, storage.writeFileAbsolute("/forwarded", "private"));
+        var target_indexes = Store.init(a, target);
+        try std.testing.expectError(error.FileNotFound, target_indexes.storage().readFileAlloc(a, "/forwarded", 64));
+    }
+    const marker = "sensitive index payload";
+    @memcpy(bytes[7..][0..marker.len], marker);
+    for ([_]enum { publish, corrupt, replay }{ .publish, .corrupt, .replay }) |mode| {
+        var sink = try storage.beginAtomicWrite(a, "/index-run");
+        var owned = true;
+        defer if (owned) sink.abort();
+        try sink.appendSlice(bytes);
+        try sink.writeAt(block - 3, "changed");
+        @memcpy(bytes[block - 3 ..][0..7], "changed");
+        try sink.writeAt(block * 2 - 2, "patch");
+        @memcpy(bytes[block * 2 - 2 ..][0..5], "patch");
+        try std.testing.expectEqual(Crc32.hash(bytes), try sink.crc32Prefix(bytes.len));
+        const impl: *NativeAtomicWriteSink = @ptrCast(@alignCast(sink.ptr));
+        if (comptime supports_mapped_artifacts)
+            try std.testing.expectError(error.MappedArtifactUnsupported, impl.stage.map(impl.persisted));
+        try std.testing.expectError(error.LiteFileKeyMismatch, impl.stage.open(a, &other.file));
+        try std.testing.expectError(error.LiteFileKeyMismatch, impl.stage.prepareImport(&other.file));
+        const fd = impl.stage.file.?;
+        const wire_len = artifact_spool.wireLength(2 * block);
+        try std.testing.expectEqual(wire_len, (try fd.stat(io)).size);
+        const wire = try a.alloc(u8, @intCast(wire_len));
+        defer a.free(wire);
+        try std.testing.expectEqual(wire.len, try fd.readPositionalAll(io, wire, 0));
+        try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+        try std.testing.expectError(error.MappedArtifactUnsupported, sink.finishMapped());
+        try std.testing.expect(storage.privateScratchDirectory(".") == null);
+        if (mode != .publish) {
+            try sink.writeAt(block + 10, "unpublished");
+            if (mode == .corrupt) {
+                wire[0] ^= 1;
+                try fd.writePositionalAll(io, wire[0..1], 0);
+            } else {
+                // This was valid ciphertext at the same offset before the patch.
+                try fd.writePositionalAll(io, wire, 0);
+            }
+        }
+        owned = false;
+        if (mode != .publish) {
+            try std.testing.expectError(error.AuthenticationFailed, sink.finish());
+        } else try sink.finish();
+        const published = try storage.readFileAlloc(a, "/index-run", bytes.len);
+        defer a.free(published);
+        try std.testing.expectEqualSlices(u8, bytes, published);
+    }
+    try storage.writeFileAbsolute("/inline", "private");
+    {
+        var snapshot = try pinSnapshot(&docs);
+        defer snapshot.abort();
+        try storage.writeFileAbsolute("/index-run", "replacement");
+        _ = try docs.vacuum();
+        try std.testing.expect((try snapshot.readFile()).requiresArtifactProtection());
+        try std.testing.expect(docs.file.requiresArtifactProtection());
+        // A pinned pre-vacuum generation and its successor retain the same
+        // mounted file key even though they have different physical handles.
+        var retained = staging.Staging.inherit(try snapshot.readFile());
+        defer retained.deinit(a, io);
+        try retained.prepareImport(&docs.file);
+        const output = try tmp.dir.createFile(io, "export", .{ .read = true });
+        defer output.close(io);
+        for ([_][]const u8{ "/inline", "/index-run" }) |key| {
+            var value = try snapshot.openIndexValue(a, key);
+            defer value.deinit(a);
+            if (std.mem.eql(u8, key, "/index-run")) {
+                var sample: [marker.len]u8 = undefined;
+                try snapshot.readIndexValueInto(value, 7, &sample);
+                try std.testing.expectEqualStrings(marker, &sample);
+            }
+            try std.testing.expectError(error.MappedArtifactUnsupported, snapshot.copyIndexValueTo(value, output));
+            try std.testing.expectEqual(0, (try output.stat(io)).size);
+        }
+    }
+    try std.testing.expectError(error.MappedArtifactUnsupported, storage.mapImmutableArtifact(a, "/index-run"));
+    if (comptime supports_mapped_artifacts)
+        try std.testing.expectError(error.MappedArtifactUnsupported, mapImmutableArtifact(&indexes, a, "/index-run"));
     try std.testing.expect((try docs.checkWithCancel(null)).valid);
 }
 

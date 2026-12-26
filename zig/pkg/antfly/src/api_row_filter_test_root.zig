@@ -21,6 +21,7 @@ pub const antfly_sources = @import("source_owner_physical.zig");
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
 
 test {
+    _ = @import("api/context_index_access.zig");
     _ = @import("api/http_server.zig");
     _ = @import("api/sql/transport/pgwire.zig");
 }

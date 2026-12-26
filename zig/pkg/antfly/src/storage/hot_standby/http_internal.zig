@@ -170,11 +170,14 @@ pub const Server = struct {
         else
             0;
 
+        const format = replication_api.parseArtifactJournalFormat(req.artifact_journal_format) catch
+            return try textResponse(response_alloc, 400, "invalid HA artifact journal format");
         var response = replication_api.startReplication(self.alloc, primary, .{
             .slot_name = parsed.value.slot_name,
             .from_lsn = from_lsn,
             .max_records = max_records,
             .max_encoded_bytes = max_encoded_bytes,
+            .artifact_journal_format = format,
         }) catch |err| return try commandErrorResponse(response_alloc, err);
         defer response.deinit(self.alloc);
 
@@ -203,6 +206,8 @@ pub const Server = struct {
         else
             null;
 
+        const format = replication_api.parseArtifactJournalFormat(req.artifact_journal_format) catch
+            return try textResponse(response_alloc, 400, "invalid HA artifact journal format");
         const response = replication_api.standbyStatusUpdate(primary, .{
             .slot_name = parsed.value.slot_name,
             .timeline_id = timeline_id,
@@ -210,6 +215,7 @@ pub const Server = struct {
             .applied_lsn = applied_lsn,
             .safe_read_lsn = safe_read_lsn,
             .restore_job_format = parsed.value.restore_job_format orelse 0,
+            .artifact_journal_format = format,
         }) catch |err| return try commandErrorResponse(response_alloc, err);
         return try jsonResponse(response_alloc, response);
     }
@@ -236,6 +242,7 @@ fn requestFromLegacy(req: http_common.HttpRequest) http_operation.Request {
         },
         .target = req.uri,
         .authorization = req.authorization orelse req.header("authorization"),
+        .artifact_journal_format = req.header(replication_api.artifact_journal_header),
         .content_type = req.content_type,
         .body = req.body,
     };
@@ -392,6 +399,7 @@ fn commandErrorStatus(err: anyerror) u16 {
         error.SlotInactive,
         error.SlotRequiresReseed,
         error.WalNoLongerRetained,
+        error.ArtifactJournalFormatUpgradeRequired,
         => 409,
         error.SlotNotFound => 404,
         error.InvalidInternalRequest,
@@ -570,7 +578,7 @@ test "storage.hot_standby internal http adapter serves replication pull and stat
     var primary = try primary_mod.Primary.open(alloc, paths.primary_log.ptr, paths.primary_slots.ptr, testIdentity(), .{});
     defer primary.close();
     _ = try primary.append(.{ .payload = "one" });
-    _ = try primary.append(.{ .payload = "two" });
+    _ = try primary.append(.{ .payload_codec = .json, .payload = "{\"schema_version\":41}" });
 
     var server = Server.init(alloc, &primary);
 
@@ -633,6 +641,34 @@ test "storage.hot_standby internal http adapter serves replication pull and stat
     defer upgraded.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), upgraded.status);
     try std.testing.expect(primary.slots.supportsRestoreJobFormat(1, 5));
+
+    const headers: []const http_common.RequestHeader = &.{.{ .name = replication_api.artifact_journal_header, .value = "41" }};
+    const fetch_body = "{\"slot_name\":\"standby-a\",\"from_lsn\":2}";
+    var blocked = try server.handle(.{ .method = .POST, .uri = internal_api.routes.standby_replication_start, .body = fetch_body });
+    defer blocked.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 409), blocked.status);
+    try std.testing.expectEqualStrings("ArtifactJournalFormatUpgradeRequired", blocked.body);
+
+    var capable = try server.handle(.{ .method = .POST, .uri = internal_api.routes.standby_replication_start, .headers = headers, .body = fetch_body });
+    defer capable.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), capable.status);
+    try expectContains(capable.body, "\"last_sent_lsn\":2");
+    try std.testing.expect(!primary.slots.supportsArtifactJournalFormat(1, 41));
+
+    var acknowledged = try server.handle(.{
+        .method = .POST,
+        .uri = internal_api.routes.standby_replication_status,
+        .headers = headers,
+        .body = "{\"slot_name\":\"standby-a\",\"timeline_id\":1,\"received_lsn\":2,\"applied_lsn\":2}",
+    });
+    defer acknowledged.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), acknowledged.status);
+    try std.testing.expect(primary.slots.supportsArtifactJournalFormat(1, 41));
+
+    var downgraded = try server.handle(.{ .method = .POST, .uri = internal_api.routes.standby_replication_start, .body = "{\"slot_name\":\"standby-a\",\"from_lsn\":3}" });
+    defer downgraded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), downgraded.status);
+    try std.testing.expect(!primary.slots.supportsArtifactJournalFormat(1, 41));
 }
 
 test "storage.hot_standby internal http adapter reports seeding slot as a lifecycle conflict" {

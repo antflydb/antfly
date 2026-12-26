@@ -4666,11 +4666,15 @@ pub const OpenedSessionStore = struct {
     lease: SessionLeaseStore,
 
     pub fn open(alloc: std.mem.Allocator, path: []const u8) !OpenedSessionStore {
+        return openWithOptions(alloc, path, .{});
+    }
+
+    pub fn openWithOptions(alloc: std.mem.Allocator, path: []const u8, options: docstore_mod.DocStoreOptions) !OpenedSessionStore {
         const path_z = try alloc.dupeSentinel(u8, path, 0);
         errdefer alloc.free(path_z);
         const docstore = try alloc.create(docstore_mod.DocStore);
         errdefer alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, .{});
+        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, options);
         errdefer docstore.close();
         return .{
             .alloc = alloc,

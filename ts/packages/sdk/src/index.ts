@@ -223,6 +223,8 @@ export type {
   // Chat types (used by retrieval agent)
   // Retrieval Agent result types
   ClassificationTransformationResult,
+  ClusterBackupRequest,
+  ClusterBackupResponse,
   ClusterRestoreRequest,
   // Connection types
   ConnectedModel,
@@ -510,6 +512,7 @@ export type {
   SSEToolMode,
   // Table types
   Table,
+  TableBackupStatus,
   TableMigration,
   TableQueryRequest,
   TableSchema,

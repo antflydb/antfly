@@ -39,6 +39,8 @@ const Assignment = struct {
             .table_id = self.genesis.table_id,
             .epoch = self.source_epoch orelse 1,
             .node_id = 0,
+            .root_incarnation = 0,
+            .pq_key_id = @splat(0),
         };
     }
 };
@@ -111,16 +113,14 @@ pub const Reconciler = struct {
         } else &.{};
 
         if (decision.next_phase == .finalizing or status.phase == .finalized) {
-            if (source.source_epoch != null) {
-                var destination = source.readiness(cut);
-                destination.epoch = 1;
-                if (!try readinessQuorum(client, source.genesis.group_id, source_voters, source.readiness(cut)) or
-                    !try readinessQuorum(client, record.destination_group_id, destination_voters, destination)) return;
-            }
+            var destination = source.readiness(cut);
+            destination.epoch = 1;
+            if (!try readinessQuorum(group.store, client, source.genesis.group_id, source_voters, source.readiness(cut)) or
+                !try readinessQuorum(group.store, client, record.destination_group_id, destination_voters, destination)) return;
             // Enroll before the source can finalize so a surviving metadata
             // quorum can publish even if one voter later becomes unavailable.
             try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
-            const floor = topology.lake_index_catalog_version;
+            const floor = topology.consensus_proof_version;
             const activation = try group.store.topologyActivation(cut.group);
             if (activation == null or activation.?.version < floor) {
                 const bytes = try std.json.Stringify.valueAlloc(a, group.topologyActivation(floor), .{});
@@ -160,8 +160,8 @@ pub const Reconciler = struct {
             .sequence = status.dest_delta_sequence,
             .source_epoch = source.source_epoch,
         };
-        const source_quorum = (try collect(a, client, source_voters, .{ .scope = scope, .role = .source })) orelse return;
-        const destination_quorum = (try collect(a, client, destination_voters, .{ .scope = scope, .role = .destination })) orelse return;
+        const source_quorum = (try collect(a, group.store, client, source_voters, .{ .scope = scope, .role = .source })) orelse return;
+        const destination_quorum = (try collect(a, group.store, client, destination_voters, .{ .scope = scope, .role = .destination })) orelse return;
         const bytes = try std.json.Stringify.valueAlloc(a, cutover.Command{
             .scope = scope,
             .source = source_quorum,
@@ -196,7 +196,7 @@ pub fn planRanges(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, 
     for (snapshot.tables) |table| try manager.upsertTable(table);
     for (snapshot.ranges) |range| try manager.upsertRange(range);
     const Lookup = AdmissionLookup(@TypeOf(group.*));
-    var lookup = Lookup{ .group = group, .cut = cut.?, .client = client };
+    var lookup = Lookup{ .group = group, .cut = cut.?, .client = client, .tables = snapshot.tables };
     var plan = try planner.computePlan(&manager, &.{}, &.{}, .{
         .topology_guard = .init(group.store, cut.?.group),
         .quepaxa_guard = .{ .ptr = &lookup, .can_merge = Lookup.canMerge, .split_key = Lookup.splitKey },
@@ -255,6 +255,7 @@ fn AdmissionLookup(comptime Group: type) type {
         group: *Group,
         cut: ReadCut,
         client: *ApiHttpClient,
+        tables: []const stores.TableRecord,
 
         // A successor can seal the serving configuration before its
         // placement changes. Both transitions publish only at our read
@@ -263,7 +264,12 @@ fn AdmissionLookup(comptime Group: type) type {
             const id = intents[0].record.group_id;
             if (try self.group.store.hasPendingQuePaxaSuccessor(self.cut.group, id)) return null;
             const source = (try admittedAssignment(a, self.group.store, self.cut.group, id, null, intents)) orelse return null;
-            if (source.genesis.members.len != 3 and source.genesis.members.len != 5) return null;
+            const count = source.genesis.members.len;
+            if (!placement.supportsHostedVoterCount(count) or (count == 5 and !self.group.allow_five_voter_shards)) return null;
+            const table = for (self.tables) |table| {
+                if (table.table_id == source.genesis.table_id) break table;
+            } else return null;
+            if (table.desired_replica_count != count) return null;
             return source;
         }
 
@@ -282,11 +288,8 @@ fn AdmissionLookup(comptime Group: type) type {
             defer arena.deinit();
             const source = (try self.available(arena.allocator(), intents)) orelse return null;
             const group_id = source.genesis.group_id;
-            if (source.source_epoch == null) {
-                if (boundary) |key| return try a.dupe(u8, key);
-            }
             const voters = try activeVoters(arena.allocator(), self.group.store, self.cut.group, source.genesis);
-            if (source.source_epoch != null and !try readinessQuorum(self.client, group_id, voters, source.readiness(self.cut))) return null;
+            if (!try readinessQuorum(self.group.store, self.client, group_id, voters, source.readiness(self.cut))) return null;
             if (boundary) |key| return try a.dupe(u8, key);
             for (voters) |candidate| {
                 const voter = candidate orelse continue;
@@ -357,12 +360,14 @@ fn countVoters(voters: []const ?Voter) usize {
     return count;
 }
 
-fn readinessQuorum(client: anytype, group: u64, voters: []const ?Voter, request: cutover.Readiness) !bool {
+fn readinessQuorum(store: anytype, client: anytype, group: u64, voters: []const ?Voter, request: cutover.Readiness) !bool {
     var ready: usize = 0;
     for (voters) |candidate| {
         const voter = candidate orelse continue;
         var probe = request;
         probe.node_id = voter.member.node_id;
+        probe.root_incarnation = voter.member.root_incarnation;
+        probe.pq_key_id = (try store.consensusMemberPin(request.metadata_group, request.metadata_incarnation, voter.member)) orelse continue;
         if (client.fetchSplitCutoverReadiness(voter.endpoint, group, probe) catch |err| switch (@as(anyerror, err)) {
             error.Canceled, error.Cancelled, error.OutOfMemory => return err,
             else => false,
@@ -389,8 +394,11 @@ fn observeSource(client: anytype, voters: []const ?Voter, record: transitions.Sp
     return null;
 }
 
-fn collect(a: std.mem.Allocator, client: anytype, voters: []const ?Voter, request: cutover.Request) !?cutover.Quorum {
-    var seen: [placement.max_hosted_voters]cutover.Observation = undefined;
+fn collect(a: std.mem.Allocator, store: anytype, client: anytype, voters: []const ?Voter, request: cutover.Request) !?cutover.Quorum {
+    const seen = try a.alloc(cutover.Observation, voters.len);
+    defer a.free(seen);
+    const matching = try a.alloc(cutover.Receipt, majority(voters.len));
+    defer a.free(matching);
     const needed = majority(voters.len);
     var count: usize = 0;
     for (voters) |candidate| {
@@ -400,11 +408,12 @@ fn collect(a: std.mem.Allocator, client: anytype, voters: []const ?Voter, reques
             else => continue,
         };
         reply.receipt.verify(request.scope, request.role, reply.cut, voter.member) catch continue;
+        const pin = (try store.consensusMemberPin(request.scope.metadata_group, request.scope.metadata_incarnation, voter.member)) orelse continue;
+        if (!std.meta.eql(pin, try reply.receipt.proof.keyId())) continue;
         seen[count] = reply;
         count += 1;
-        var matching: [majority(placement.max_hosted_voters)]cutover.Receipt = undefined;
         var matched: usize = 0;
-        for (seen[0..count]) |previous| {
+        for (seen[0..count]) |*previous| {
             if (!std.meta.eql(reply.cut, previous.cut)) continue;
             matching[matched] = previous.receipt;
             matched += 1;

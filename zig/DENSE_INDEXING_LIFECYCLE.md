@@ -514,11 +514,14 @@ replication.
 
 The authoritative definition is `IndexRepairIntent` in
 [`index_repair_state.zig`](pkg/antfly-embedded/src/storage/db/derived/index_repair_state.zig).
-Intents and their `IndexRepairReplayPin`s live in one checksummed
-`index_repair.checkpoint` file (magic `AFIDXRP1`), rewritten atomically
-(fsync+rename natively; equivalent atomic publication for externally owned
-roots such as `.aflite`), so restart never observes an intent without its pin
-or vice versa. The intent records:
+Intents and their `IndexRepairReplayPin`s share one checksummed
+`index_repair.checkpoint` payload (magic `AFIDXRP1`). Directory encryption
+wraps this payload in an authenticated AES-256-GCM frame under a dedicated
+key derived from the mounted primary. The native writer uses fsync and
+rename. Externally owned roots such as `.aflite` publish atomically through
+their storage adapter. Restart observes the intent and pin together.
+
+Each intent records the following fields.
 
 - identity: `repair_id`, `db_identity`, `group_id`, `replica_id`,
   `root_generation`, `index_name`, `kind`, `config_hash`

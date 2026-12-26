@@ -21,6 +21,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const DB = @import("antfly_source_root").antfly_sources.physical_db.DB;
 const pin = @import("source_pin.zig");
+const storage = @import("source_artifact_file.zig");
 const seal = @import("native_backup_seal.zig");
 const backup = @import("native_backup.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -64,6 +65,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: Request, cancellation: Ca
             if (size == 0 or size > max_chunk_bytes) return error.InvalidSourceSnapshot;
             const data = try alloc.alloc(u8, size);
             defer alloc.free(data);
+            defer std.crypto.secureZero(u8, data);
             std.base64.standard.Decoder.decode(data, value.data_base64) catch return error.InvalidSourceSnapshot;
             break :blk std.json.Stringify.valueAlloc(alloc, try receive(db, value.descriptor, .{ .offset = value.offset, .data = data, .digest = value.digest }, cancellation), .{});
         },
@@ -72,6 +74,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: Request, cancellation: Ca
             defer chunk.deinit(alloc);
             const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(chunk.data.len));
             defer alloc.free(encoded);
+            defer std.crypto.secureZero(u8, encoded);
             break :blk std.json.Stringify.valueAlloc(alloc, ReadResponse{ .offset = chunk.offset, .data_base64 = std.base64.standard.Encoder.encode(encoded, chunk.data), .digest = chunk.digest }, .{});
         },
     };
@@ -81,6 +84,7 @@ pub const OwnedChunk = struct {
     data: []u8,
     digest: [32]u8,
     pub fn deinit(self: *@This(), alloc: Allocator) void {
+        std.crypto.secureZero(u8, self.data);
         alloc.free(self.data);
         self.* = undefined;
     }
@@ -196,11 +200,12 @@ pub fn transferredCertificate(db: *DB, scope: Scope, root: []const u8) !?snapsho
     if (raw.len != body_size + 32 or !std.mem.eql(u8, raw[body_size..], &checksum(raw[0..body_size])) or !std.mem.eql(u8, raw[certificate_size..][0..32], &scope.pin())) return error.SourceSnapshotCorrupt;
     const certificate = try snapshot.Certificate.decode(raw[0..certificate_size]);
     const size = std.mem.readInt(u64, raw[certificate_size + 40 ..][0..8], .little);
-    try authorize(db, .{ .scope = scope, .certificate = certificate, .total_bytes = size });
     const artifact = try std.fmt.allocPrint(db.alloc, "{s}/source.afb2", .{root});
     defer db.alloc.free(artifact);
     const stat = try backup.statRegularFile(io, artifact);
     if (stat.inode != std.mem.readInt(u64, raw[certificate_size + 32 ..][0..8], .little) or stat.size != size or stat.mtime.toNanoseconds() != std.mem.readInt(i128, raw[certificate_size + 48 ..][0..16], .little)) return error.BackupSealSourceChanged;
+    const logical_size = try storage.logicalSize(db.alloc, io, artifact, db.core.primary_store_owner.storageMount(), scope.pin());
+    try authorize(db, .{ .scope = scope, .certificate = certificate, .total_bytes = logical_size });
     return certificate;
 }
 
@@ -213,7 +218,7 @@ pub fn describe(db: *DB, scope: Scope, cancellation: Cancellation) !Descriptor {
     defer lease.deinit();
     const path = try lease.path("source.afb2");
     defer lease.alloc.free(path);
-    const descriptor: Descriptor = .{ .scope = scope, .certificate = certificate, .total_bytes = (try backup.statRegularFile(lease.io, path)).size };
+    const descriptor: Descriptor = .{ .scope = scope, .certificate = certificate, .total_bytes = try storage.logicalSize(db.alloc, lease.io, path, db.core.primary_store_owner.storageMount(), scope.pin()) };
     try authorize(db, descriptor);
     return descriptor;
 }
@@ -231,18 +236,22 @@ pub fn read(db: *DB, alloc: Allocator, descriptor: Descriptor, offset: u64, canc
     defer file.close(lease.io);
     const data = try alloc.alloc(u8, @intCast(@min(max_chunk_bytes, descriptor.total_bytes - offset)));
     errdefer alloc.free(data);
-    if (try file.readPositionalAll(lease.io, data, offset) != data.len) return error.SourceSnapshotCorrupt;
+    errdefer std.crypto.secureZero(u8, data);
+    var archive = try storage.Artifact.init(alloc, lease.io, file, db.core.primary_store_owner.storageMount(), descriptor.scope.pin(), .read);
+    defer archive.deinit();
+    if (archive.size != descriptor.total_bytes or try archive.reader().readAt(data, offset) != data.len) return error.SourceSnapshotCorrupt;
     try cancellation.check();
     try authorize(db, descriptor);
     return .{ .offset = offset, .data = data, .digest = checksum(data) };
 }
 
 fn currentStatus(db: *DB, lease: Lease, descriptor: Descriptor) !Status {
+    const mount = db.core.primary_store_owner.storageMount();
     if (try transferredCertificate(db, descriptor.scope, lease.root)) |certificate| {
         if (!certificate.eql(descriptor.certificate)) return error.SourceSnapshotCutMismatch;
         const path = try lease.path("source.afb2");
         defer lease.alloc.free(path);
-        if ((try backup.statRegularFile(lease.io, path)).size != descriptor.total_bytes) return error.SourceSnapshotCutMismatch;
+        if ((try backup.statRegularFile(lease.io, path)).size != try storage.physicalSize(mount, descriptor.total_bytes)) return error.SourceSnapshotCutMismatch;
         return .{ .next_offset = descriptor.total_bytes, .complete = true };
     }
     const receipt = try loadReceipt(lease, descriptor);
@@ -258,7 +267,7 @@ fn currentStatus(db: *DB, lease: Lease, descriptor: Descriptor) !Status {
             },
             else => return err,
         };
-        if (stat.size < receipt.next or stat.size > receipt.total) return error.SourceSnapshotCorrupt;
+        if (stat.size < try storage.physicalSize(mount, receipt.next) or stat.size > try storage.physicalSize(mount, receipt.total)) return error.SourceSnapshotCorrupt;
     }
     return .{ .next_offset = receipt.next, .complete = false };
 }
@@ -301,18 +310,20 @@ pub fn receive(db: *DB, descriptor: Descriptor, chunk: Chunk, cancellation: Canc
     else
         try std.Io.Dir.cwd().createFile(lease.io, path, .{ .read = true, .truncate = false });
     defer file.close(lease.io);
+    var archive = try storage.Artifact.init(db.alloc, lease.io, file, db.core.primary_store_owner.storageMount(), descriptor.scope.pin(), if (current.next_offset == 0) .create else .{ .reopen = current.next_offset });
+    defer archive.deinit();
     if (chunk.offset < current.next_offset) {
         const prior = try db.alloc.alloc(u8, chunk.data.len);
         defer db.alloc.free(prior);
-        if (try file.readPositionalAll(lease.io, prior, chunk.offset) != prior.len or !std.mem.eql(u8, prior, chunk.data)) return error.SourceSnapshotCorrupt;
+        defer std.crypto.secureZero(u8, prior);
+        if (try archive.reader().readAt(prior, chunk.offset) != prior.len or !std.mem.eql(u8, prior, chunk.data)) return error.SourceSnapshotCorrupt;
         return current;
     }
-    try file.writePositionalAll(lease.io, chunk.data, chunk.offset);
+    try archive.append(chunk.data);
     const next = chunk.offset + chunk.data.len;
     // Discard any unacknowledged tail from a crash before its receipt. This
     // never preallocates the claimed total or retains abandoned physical data.
-    try file.setLength(lease.io, next);
-    try file.sync(lease.io);
+    try archive.sync();
     try cancellation.check();
     try authorize(db, descriptor);
     try saveReceipt(lease, .{ .pin_digest = descriptor.scope.pin(), .certificate_digest = try descriptor.certificate.digest(), .total = descriptor.total_bytes, .next = next });
@@ -337,8 +348,11 @@ pub fn finish(db: *DB, descriptor: Descriptor, cancellation: Cancellation) !Stat
         else => return err,
     };
     defer file.close(lease.io);
-    if ((try file.stat(lease.io)).size != descriptor.total_bytes) return error.SourceSnapshotCorrupt;
-    const verified = try @import("../portable_source_verifier.zig").step(db.alloc, lease.io, file, lease.root, descriptor.scope.pin(), descriptor.certificate, cancellation, .{});
+    var archive = try storage.Artifact.init(db.alloc, lease.io, file, db.core.primary_store_owner.storageMount(), descriptor.scope.pin(), .read);
+    defer archive.deinit();
+    if (archive.size != descriptor.total_bytes) return error.SourceSnapshotCorrupt;
+    const source = archive.reader();
+    const verified = try @import("../portable_source_verifier.zig").stepReader(db.alloc, &source, lease.root, descriptor.scope.pin(), descriptor.certificate, cancellation, .{}, archive.verifierKey());
     if (!verified.complete) return .{ .next_offset = descriptor.total_bytes, .complete = false, .verification_bytes = verified.verified_bytes };
     try cancellation.check();
     try authorize(db, descriptor);

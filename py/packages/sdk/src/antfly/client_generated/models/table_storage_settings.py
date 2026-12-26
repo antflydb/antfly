@@ -31,10 +31,14 @@ class TableStorageSettings:
                 a fresh local single-shard standalone table without HA or replication. An explicit empty storage object keeps
                 primary_lsm; omit the storage object to use the deployment default. Default:
                 TableStorageSettingsDenseEmbeddings.PRIMARY_LSM.
+            primary_key_policy_id (str | Unset): Operator-configured key policy for an encrypted local document primary in
+                default.public. Requires enrolled data stores and an active native primary protocol. Initial indexes must be
+                empty or omitted. Retry an unconfirmed creation using the same table name and definition.
     """
 
     engine: TableStorageSettingsEngine | Unset = TableStorageSettingsEngine.LOCAL
     dense_embeddings: TableStorageSettingsDenseEmbeddings | Unset = TableStorageSettingsDenseEmbeddings.PRIMARY_LSM
+    primary_key_policy_id: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         engine: str | Unset = UNSET
@@ -45,6 +49,8 @@ class TableStorageSettings:
         if not isinstance(self.dense_embeddings, Unset):
             dense_embeddings = self.dense_embeddings.value
 
+        primary_key_policy_id = self.primary_key_policy_id
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -52,6 +58,8 @@ class TableStorageSettings:
             field_dict["engine"] = engine
         if dense_embeddings is not UNSET:
             field_dict["dense_embeddings"] = dense_embeddings
+        if primary_key_policy_id is not UNSET:
+            field_dict["primary_key_policy_id"] = primary_key_policy_id
 
         return field_dict
 
@@ -72,9 +80,12 @@ class TableStorageSettings:
         else:
             dense_embeddings = TableStorageSettingsDenseEmbeddings(_dense_embeddings)
 
+        primary_key_policy_id = d.pop("primary_key_policy_id", UNSET)
+
         table_storage_settings = cls(
             engine=engine,
             dense_embeddings=dense_embeddings,
+            primary_key_policy_id=primary_key_policy_id,
         )
 
         return table_storage_settings

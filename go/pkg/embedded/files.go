@@ -19,23 +19,12 @@ package embedded
 
 import (
 	"encoding/json"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
 )
 
-// BackupToFile writes a portable Antfly backup archive (.afb) of this
-// database.
+// BackupToFile streams a plaintext portable archive and replaces path atomically.
 func (db *DB) BackupToFile(path string) error {
-	if !strings.HasSuffix(path, ".afb") {
-		return InvalidArgument
-	}
-	backup, err := db.Backup()
-	if err != nil {
-		return err
-	}
-	return writeFileAtomically(path, backup, 0o600)
+	return db.BackupToFileJSON(path, nil)
 }
 
 // CopyStableSnapshotFile opens srcPath read-only, copies a stable physical
@@ -61,7 +50,7 @@ func CopyStableSnapshotFile(srcPath, destPath string, replace bool) (*StableSnap
 // crash durability could not be confirmed; inspect it and do not retry
 // automatically.
 func Restore(path string, backup []byte, opts RestoreOptions) error {
-	if len(backup) == 0 || (opts.Storage == StorageLite && !strings.HasSuffix(path, ".aflite")) {
+	if len(backup) == 0 || !validRestorePath(path, opts.Storage) {
 		return InvalidArgument
 	}
 	return restoreBackupBytes(path, backup, opts)
@@ -74,45 +63,12 @@ func Restore(path string, backup []byte, opts RestoreOptions) error {
 // means the source filesystem lacks required advisory locking; copy the
 // archive to a supported local filesystem.
 func RestoreFile(path, backupPath string, opts RestoreOptions) error {
-	if !strings.HasSuffix(backupPath, ".afb") || (opts.Storage == StorageLite && !strings.HasSuffix(path, ".aflite")) {
+	if strings.IndexByte(backupPath, 0) >= 0 || !strings.HasSuffix(backupPath, ".afb") || !validRestorePath(path, opts.Storage) {
 		return InvalidArgument
 	}
 	return restoreBackupFile(path, backupPath, opts)
 }
 
-func writeFileAtomically(path string, data []byte, perm fs.FileMode) error {
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-	file, err := os.CreateTemp(dir, "."+base+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := file.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Chmod(perm); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanupTmp = false
-	return nil
+func validRestorePath(path string, storage Storage) bool {
+	return path != "" && strings.IndexByte(path, 0) < 0 && (storage != StorageLite || strings.HasSuffix(path, ".aflite"))
 }

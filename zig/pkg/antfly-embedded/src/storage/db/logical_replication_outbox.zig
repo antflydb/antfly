@@ -774,6 +774,18 @@ pub fn collectionHeader(a: A, read: anytype, reference: publisher.CaptureRef) !c
     if (!value.reference.sameLogical(reference) or !std.mem.eql(u8, &value.rows_digest, &reference.changes_digest)) return error.InvalidLogicalOutbox;
     return value;
 }
+/// Commit to the validated header as seen by the owner named in the debt.
+/// Raft stores the same capture with a different image identity on each disk.
+pub fn collectionHeaderDigest(a: A, header: contract.Header, reference: publisher.CaptureRef) ![32]u8 {
+    if (!header.reference.sameLogical(reference)) return error.InvalidLogicalOutbox;
+    var logical = header;
+    logical.reference = reference;
+    const bytes = try encode(a, logical, max_guard_bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    return digest;
+}
+
 pub fn collectionRoster(a: A, raw: []const u8, reference: publisher.CaptureRef) !publisher.PublishedRelation {
     const value = try decode(publisher.PublishedRelation, a, raw, publisher.max_roster_bytes + 32);
     try value.validate();

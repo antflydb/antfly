@@ -580,9 +580,7 @@ class TestAntflyClient:
         mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
         bounds = {"frames": {"max_distance": 0.0}}
         client = AntflyClient(base_url="http://localhost:8080")
-        client.query(
-            table="docs", semantic_search="headshot", indexes=["frames"], index_distance_bounds=bounds
-        )
+        client.query(table="docs", semantic_search="headshot", indexes=["frames"], index_distance_bounds=bounds)
         assert mock_httpx.stream.call_args.kwargs["json"] == {
             "indexes": ["frames"],
             "semantic_search": "headshot",
@@ -1065,6 +1063,34 @@ class TestAntflyClient:
         with pytest.raises(AntflyHTTPError) as error:
             client.get("users", "forbidden")
         assert error.value.status_code == 403
+        client.close()
+
+    def test_managed_lookup_projection(self) -> None:
+        from antfly import AntflyHTTPError
+
+        client = AntflyClient(base_url="http://test")
+        requests = []
+
+        def handler(request):
+            requests.append(dict(request.url.params))
+            if request.url.path.endswith("/denied"):
+                return httpx.Response(403, json={"error": "denied"})
+            return httpx.Response(200, json={"title": "A"}, headers={"X-Antfly-Version": "9007199254740993"})
+
+        install_transport(client, httpx.MockTransport(handler))
+        fields = ["patient.*", "-patient.notes"]
+        expected = {"consistency": "read_index", "fields": ",".join(fields), "decrypt": "true"}
+        assert client.get("docs", "a") == {"title": "A"}
+        assert client.get("docs", "a", fields=fields, decrypt=True) == {"title": "A"}
+        assert client.get_with_version("docs", "a", fields=fields, decrypt=True) == ({"title": "A"}, "9007199254740993")
+        with pytest.raises(AntflyHTTPError):
+            client.get("docs", "denied", fields=fields, decrypt=True)
+        for invalid in ([], [""], ["title,notes"]):
+            with pytest.raises(ValueError):
+                client.get("docs", "a", fields=invalid, decrypt=True)
+        with pytest.raises(TypeError):
+            client.get("docs", "a", decrypt="false")  # type: ignore[arg-type]
+        assert requests == [{"consistency": "read_index"}, expected, expected, expected]
         client.close()
 
     def test_public_transport_projection_snapshot_and_inference(self) -> None:

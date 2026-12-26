@@ -136,6 +136,9 @@ pub const SnapshotFetchRequest = struct {
     /// the same ownership semantics as the snapshot itself.
     admission_reserved: bool = false,
     admitted_snapshot_bytes: usize = 0,
+    /// Borrowed transport proof, valid during receive_snapshot. A deferred
+    /// installer preserves it to recheck current authorization at publication.
+    authorization: []const u8 = &.{},
 };
 
 pub const SnapshotReceiver = struct {

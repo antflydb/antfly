@@ -70,7 +70,13 @@ test "restore input plan stages aflite as portable table restore" {
         try db.runUntilIdle();
     }
 
-    var plan = try @import("../cmd/cli/backup.zig").prepareInputRestorePlan(allocator, src_path, "docs", null, location, "local-reader");
+    const prepare = @import("../cmd/cli/backup.zig").prepareInputRestorePlan;
+    const private_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(private_dir);
+    const missing = try std.fs.path.join(allocator, &.{ private_dir, "missing-volume" });
+    defer allocator.free(missing);
+    try std.testing.expectError(error.FileNotFound, prepare(allocator, src_path, "docs", null, location, "local-reader", missing));
+    var plan = try prepare(allocator, src_path, "docs", null, location, "local-reader", private_dir);
     defer plan.deinit(allocator);
 
     try std.testing.expectEqualStrings("docs", plan.tableName());

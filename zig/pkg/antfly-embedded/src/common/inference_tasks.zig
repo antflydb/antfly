@@ -39,6 +39,7 @@ const Json = std.json.Value;
 pub const ConstrainedRuntime = @import("../generating/constrained_runtime.zig").Runtime;
 
 pub const Executor = struct {
+    embedding_guard: ?@import("provider_limits.zig").AdmissionGuard = null,
     view: gateway.View,
     generator_override: ?generating.GeneratorConfig = null,
     http: *httpx.Client,
@@ -333,6 +334,7 @@ pub const Executor = struct {
         const indexes = try std.fmt.allocPrint(a, "{{\"gateway\":{{\"type\":\"embeddings\",\"field\":\"text\",\"sparse\":{s},\"embedder\":{s}{s}}}}}", .{ if (cfg.sparse orelse false) "true" else "false", config_json, dimension_field });
         defer a.free(indexes);
         return managed.ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, .{
+            .admission_guard = self.embedding_guard,
             .antfly_provider = self.antfly_provider,
             .io = self.http.io,
             .provider_http = if (self.use_scoped_provider_http) self.http else null,

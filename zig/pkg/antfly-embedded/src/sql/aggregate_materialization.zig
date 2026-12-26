@@ -190,12 +190,17 @@ pub fn reuseFromBound(a: A, table: catalog.Table, bound: binding.Bound) !?Reuse 
 fn groupConstant(program: scalar.Program, columns: []const u32) bool {
     for (program.instructions) |instruction| switch (instruction.operation) {
         .literal, .parameter, .in_list => {},
-        // The comparison binder widens integer keys to NUMERIC for decimal
-        // literals. This lossless conversion depends only on the group key.
         .cast => |cast| {
-            if (cast.type != .number or cast.element_type != .numeric or
-                cast.numeric_modifier != null or cast.domain_check or
-                program.instructions[cast.operand].type.kind != .integer) return false;
+            if (cast.numeric_modifier != null or cast.domain_check) return false;
+            const operand = program.instructions[cast.operand];
+            // The comparison binder can widen an integer key to NUMERIC
+            // or coerce a numeric literal to the integer column's type.
+            // The latter is constant even if the conversion rounds. Keep
+            // the original VM instruction to apply the same SQL semantics.
+            const widening = cast.type == .number and cast.element_type == .numeric and operand.type.kind == .integer;
+            const literal = cast.type == .integer and cast.element_type == null and operand.operation == .literal and
+                (operand.type.kind == .integer or operand.type.element_type == .numeric);
+            if (!widening and !literal) return false;
         },
         .column => |column| if (std.mem.indexOfScalar(u32, columns, column) == null) return false,
         .unary => |unary| switch (unary.op) {
@@ -261,6 +266,8 @@ test "SQL native materialization recipe proves bound columns and null semantics"
         "SELECT COUNT(n) FROM docs",
         "SELECT COUNT(DISTINCT n) FROM docs",
         "SELECT n, COUNT(*) FROM docs WHERE n = 3.0 GROUP BY n",
+        "SELECT n, COUNT(*) FROM docs WHERE n >= 3 GROUP BY n",
+        "SELECT k, COUNT(*) FROM docs WHERE n >= 3 GROUP BY k",
     };
     var reference: ?[32]u8 = null;
     var count_star: ?[32]u8 = null;
@@ -298,7 +305,11 @@ test "SQL native materialization recipe proves bound columns and null semantics"
                 owned.deinit();
             }
         }
-        if (index == 10) {
+        if (index == 12) {
+            try std.testing.expect(try reuseFromBound(scratch, table, bound) == null);
+            continue;
+        }
+        if (index == 10 or index == 11) {
             const reuse = try reuseFromBound(scratch, table, bound);
             try std.testing.expect(reuse != null);
             try std.testing.expectEqualStrings("n", reuse.?.recipe.keys[0].path);

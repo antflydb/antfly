@@ -2586,9 +2586,14 @@ quorum path with local wire dispatch.
 
 ### QuePaxa voter replacement
 
-Run the hosted replacement scenario from `zig/` with both server binaries.
+Run the hosted replacement scenario from `zig/` with both server binaries
+and the `antfly` CLI. The drill uses the CLI alongside the data binary
+or the path supplied by `--store-root-cli`. Before successor readiness,
+it enrolls each physical store root, binds its ML-DSA-87 verifier and checks
+both enrollment stages on the metadata voters.
 
 ```sh
+zig build antfly -Dstrip=true
 zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
 zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
 TMPDIR="$PWD/.zig-cache/tmp" PYTHONDONTWRITEBYTECODE=1 \
@@ -3183,15 +3188,75 @@ placement. The fixture then grows the successor shard past the split threshold,
 checks that both ranges use the successor voters, and reads all seeded
 documents after cold restarts of the metadata and data majorities.
 
+To exercise the encrypted document and relational variants with one
+packaged binary, run from `zig/` with Python 3.11 or later. Obtain the
+expected SHA-256 from the build or release manifest.
+
+```sh
+python3 bench/consensus/packaged_voter_recovery.py zig-out/bin/antfly \
+  --binary-sha256 "$binary_sha256"
+```
+
+The runner starts disposable loopback voters with separate temporary
+keys for metadata, WAL, data, primary and snapshot protection. The
+metadata and data launchers both execute the pinned binary. The runner
+checks its digest before starting and after each scenario. Progress
+goes to stderr and a successful run emits one JSON report on stdout.
+Use `--mode document` or `--mode relational` to isolate a failure.
+
+After the split, each scenario updates a row on either side of the
+boundary in one batch and cold-starts the data quorum again. It checks
+local projections, new and superseded index entries, and directory
+enrollment for both groups. The two groups share the voter root and
+transaction session stores. The third voter then catches up. The drill
+stops each voter separately, rewraps its ten active envelopes, tests
+retries after a lost response, and checks both surviving voters. After
+all three restart, each must read both updated projections using only
+the new local keys.
+
+All three scenarios reconcile live and retained directories. In the
+split case the original offline voter still has six directories, and
+two survivors hold archived journals. Those eight retained copies must
+block retirement until the drill rewraps them, replays the archives
+and cold-starts the successor roster again. The verifier checks the
+exported dependency manifest against each directory owner and recovery
+receipt. Only live voters receive cold-read receipts. The verifier also
+checks the authenticated storage role against each replica path. The
+table and its explicit journal need full index enrollment (`graph`).
+Sessions, consensus logs and apply stores use `primary`. A rotation that
+preserves an incorrect role fails verification.
+
+Use `--scenario five-drain` or `--scenario five-outage` for a five-voter
+replacement without a split. Both cases retain ten copies across six
+data roots, including five or four sealed journals respectively.
+In the encrypted document drill with a single package version, the
+predecessor writes a graph edge. The replacement redirects it on a cold
+majority and again after key rotation. Forward and reverse traversals must
+agree after each restart. The verifier authenticates both adjacency
+stores and the full-text segments with each voter's replacement keyring
+while that voter is stopped. It includes published repair generations.
+Run from a checkout with `scripts/recovery` and the retirement verifiers
+available. The container needs no cloud credentials or external network.
+
+The JSON field `rotations` contains one summary per mode. Counts refer
+to physical directories. `dependencies_before` counts copies still using
+retiring keys after the live rollout. `dependencies_after` covers those
+same copies after retained rotation and another cold recovery. The
+runner rejects changed owners, missing copies and changes to live
+envelopes during the retained phase. The summary covers the disposable
+fixture and cannot authorize removal of any deployment key.
+
 ### Cold handoff between engines
 
 To exercise production metadata cutover and the destination data processes
-from `zig/`, build both server binaries and run the process test.
+from `zig/`, build the enrollment CLI and both server binaries, then run the
+process test.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=metadata
-zig build runtime-artifact -Druntime-artifact-role=data
-zig build quepaxa-native-return-live-test
+zig build runtime-artifact -Druntime-artifact-role=metadata -Dstrip=true -j1
+zig build runtime-artifact -Druntime-artifact-role=data -Dstrip=true -j1
+zig build antfly -Dstrip=true -j1
+zig build quepaxa-native-return-live-test -Dstrip=true -j1
 ```
 
 The test provisions a source placement through the metadata API, exports
@@ -3261,9 +3326,13 @@ and linearizable metadata placement. It installs the native checkpoint and
 exits before starting listeners. While metadata still lists the QuePaxa
 placement, successful staging reopens the durable Raft checkpoint and writes
 one JSON readiness receipt to standard output. Keep the receipt from every
-destination voter. Each receipt binds the approved plan and catalog identity
-to the enrolled store and disk. A retry at the same cut emits the same
-receipt. A destination that has advanced its Raft history cannot issue one.
+destination voter. Before staging, use the store-root enrollment procedure
+to register each physical identity and its ML-DSA-87 verifier. Each receipt
+binds the approved plan and catalog identity to the enrolled store and disk
+with both Ed25519 and ML-DSA-87 signatures. Staging requires the existing
+private keys and stops if either one is missing. A retry at the same cut
+emits the same receipt. A destination that has advanced its Raft history
+cannot issue one.
 Submit the approved plan, catalog scope, and complete receipt set through
 the signed `native_raft_return_cutover` system-catalog operation with an
 administrative grant. A successful response reports `"applied": true`. Metadata
@@ -3336,7 +3405,9 @@ python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --p
 
 The rolling test starts three previous-build processes and upgrades them one at a time on their original disks. It temporarily stops the third voter so that the previous writer must commit with the candidate follower, then the candidate writer must commit with the previous follower. After the last upgrade, the candidate cancels a job and the controller kills all three processes. The previous executable reopens the two non-writers, transfers ownership and accepts another job. The test checks every acknowledged job and the exact terminal cancellation on the cold majority. The returning candidate reads those rows and refuses both mutations under its stale nomination.
 
-Start a metadata voter with its usual `--quepaxa-agents` profile and `--write-agent-backup /path/to/agent-backup.bin` to export one authenticated catalog and job backup after both quorums are available. The destination directory must exist, and each export uses a new filename. To recover missing projections, set `recover_paired_projections_from_backup` to the backup path in the agent profile and use `"mode": "recover"`. Recovery verifies both retained WALs and reapplies commits after the backup.
+Configure a separate backup keyring through `ANTFLY_AGENT_BACKUP_KEYRING` for export, recovery, staging and admission. Preserve the original peer key too. See [paired backup storage](../../../docs/operations/metadata-storage.md#encrypt-paired-backups) for recovery memory and key requirements.
+
+Start a metadata voter with its usual `--quepaxa-agents` profile and `--write-agent-backup /path/to/agent-backup.bin` to export one encrypted catalog and job backup after both quorums are available. Record the catalog cut and source grant from the export log. The destination directory must exist, and each export uses a new filename. To recover missing projections, set `recover_paired_projections_from_backup` to the backup path in the agent profile and use `"mode": "recover"`. Recovery verifies both retained WALs and reapplies commits after the backup.
 
 New backup files also carry the job voter roster and the committed QuePaxa commands through the job snapshot cut. Readers verify that those commands reproduce the authenticated prefix hash. When the Raft catalog has the same stable roster at the capture cut, the backup certifies that roster for both groups. Earlier backup formats remain readable for recovery with retained WALs.
 
@@ -3364,13 +3435,13 @@ Use a backup that certifies the same stable voter roster for both groups. Prepar
 }
 ```
 
-Supply the backup authentication key through `ANTFLY_QUEPAXA_PEER_KEY` or the `antfly.quepaxa.peer_key` secret. Stage each voter offline.
+Supply the backup authentication key through `ANTFLY_QUEPAXA_PEER_KEY` or the `antfly.quepaxa.peer_key` secret. Configure the trusted fencing authority’s 2,592-byte ML-DSA-87 public key as hex through `ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY` or the `antfly.agent_recovery.authority_key` secret before staging. Set the [destination journal and projection keyrings](../../../docs/operations/metadata-storage.md) for both groups. Stage each voter offline.
 
 ```sh
 antfly-metadata --stage-agent-recovery recovery-voter-2.json
 ```
 
-The command prints a hex challenge and also stores the raw 80-byte challenge at `<root>/catalog/antfly-agent-backup-stage.v1`. After permanently fencing the prior deployment, have the trusted fencing authority sign those raw bytes with Ed25519. Save the signature as 128 hex characters. Configure the trusted authority's 32-byte public key in hex through `ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY` or the `antfly.agent_recovery.authority_key` secret. Admit each voter with its own signed receipt.
+The stage command prints a hex challenge and stores the 112 raw bytes at `<root>/catalog/antfly-agent-backup-stage.v1`. The challenge binds the authority fingerprint, backup digest, voter ID and a fresh nonce. After permanently fencing the prior deployment, have the authority sign these raw bytes with ML-DSA-87 using the context `antfly/agent-backup-admission/mldsa87/v1`. Save the resulting 4,627-byte signature as 9,254 hex characters. Admit each voter with its own signed receipt.
 
 ```sh
 antfly-metadata --admit-agent-recovery recovery-voter-2.json --agent-recovery-signature recovery-voter-2.sig

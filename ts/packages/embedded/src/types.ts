@@ -92,6 +92,12 @@ export interface TTLCleanupOptions {
  * fields. All fields are optional; unset numeric budgets mean "automatic".
  */
 export interface OpenOptions {
+  /** File containing the wrapping keys for this encrypted Lite database. */
+  fileKeyring?: string;
+  /** Wrapping-key file for an encrypted directory primary. Requires storage Directory and directoryOwner. */
+  directoryKeyring?: string;
+  /** Stable identity authenticated when opening an encrypted directory and its named tables. */
+  directoryOwner?: string;
   /** Selects a .aflite file (the default) or a directory. Directory storage is created by opening a missing path; createWithOptions only creates .aflite files. */
   storage?: Storage;
   mode?: OpenMode;
@@ -121,6 +127,10 @@ export interface WriteIntent {
 
 /** Configures restore() and restoreFile(). */
 export interface RestoreOptions {
+  /** Import into an open encrypted handle to select its wrapping keys. */
+  fileKeyring?: never;
+  directoryKeyring?: never;
+  directoryOwner?: never;
   /** Selects the kind of database created at the destination: a .aflite file (the default) or a directory. */
   storage?: Storage;
   /** Atomically replaces an existing destination. */

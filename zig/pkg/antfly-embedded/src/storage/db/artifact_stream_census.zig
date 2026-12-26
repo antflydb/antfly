@@ -60,7 +60,7 @@ pub const Progress = struct {
     }
     pub fn digest(self: Progress) !publication.Digest {
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly:verified-stream-census:v1:");
+        hash.update("antfly:verified-stream-census:v2:");
         hash.update(&self.observation.authority.namespace);
         number(&hash, self.observation.authority.epoch);
         hash.update(&self.observation.authority.catalog_digest);
@@ -216,6 +216,7 @@ pub fn scanAtRoot(alloc: std.mem.Allocator, txn: anytype, root: u128, request: R
             };
             defer accepted.deinit();
             try result.observation.observeProof(request.doc_key, accepted.owned.proof);
+            // An accepted deletion is a visited member without an output.
             for (accepted.owned.proof.effects) |effect| {
                 if (effect.family == .derived_vector and effect.value_digest != null) {
                     result.produced = true;
@@ -265,6 +266,9 @@ test "ordered artifact inventory census claims bind causal epochs and framed pro
     try progress.append("scope\x00", @splat(4));
     try progress.validate();
     const one = try progress.digest();
+    progress.produced = true;
+    try std.testing.expect(!std.mem.eql(u8, &one, &try progress.digest()));
+    progress.produced = false;
     progress.enumerated = true;
     try std.testing.expect(!std.mem.eql(u8, &one, &try progress.digest()));
     try std.testing.expectError(error.InvalidBatchRequest, progress.append("tail", @splat(5)));

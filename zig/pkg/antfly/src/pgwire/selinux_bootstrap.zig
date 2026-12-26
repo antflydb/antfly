@@ -19,7 +19,7 @@ const domain = @import("antfly_local_sources").system_catalog_domain;
 const server = @import("server.zig");
 const storage = @import("../system_catalog/storage.zig");
 const LinuxPolicy = domain.selinux_linux.LinuxPolicy;
-const Key = std.crypto.sign.Ed25519.KeyPair;
+const Key = domain.security_labels.MLDSA87.KeyPair;
 
 pub const Control = union(enum) {
     none,
@@ -65,7 +65,10 @@ pub const Owner = struct {
 
     pub fn fromEnvironment(io: std.Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?Owner {
         const name = env.get("ANTFLY_PGWIRE_SELINUX_SOCKET");
-        const seed = env.get("ANTFLY_PGWIRE_SELINUX_SEED_FILE");
+        // Both algorithms have 32-byte seeds. Never reinterpret an existing
+        // classical credential as an ML-DSA signing key.
+        if (env.get("ANTFLY_PGWIRE_SELINUX_SEED_FILE") != null) return error.InvalidPgwireConfig;
+        const seed = env.get("ANTFLY_PGWIRE_SELINUX_MLDSA87_SEED_FILE");
         if (name == null and seed == null) return null;
         if (comptime builtin.os.tag != .linux or !builtin.link_libc) return error.SelinuxUnavailable;
         const socket = name orelse return error.InvalidPgwireConfig;

@@ -28,6 +28,32 @@ pub fn isNative(encoded: []const u8) bool {
         std.mem.eql(u8, encoded[0..snapshot_magic.len], snapshot_magic) and encoded[snapshot_magic.len] == native_version;
 }
 
+/// Raft and QuePaxa dispatch the same storage image. AFDS versions before
+/// the native envelope still belong to the projection decoder. Once the
+/// encrypted magic is present, an incomplete or unsupported cipher header
+/// must never fall through to that decoder.
+pub const Image = enum {
+    projection,
+    native,
+    protected_native,
+
+    /// Compare the storage header against an independent witness, peer grant
+    /// or bootstrap policy. Malformed protected headers match neither mode.
+    /// This only dispatches the image. Its storage owner must authenticate it.
+    pub fn matchesProtection(prefix: []const u8, required: bool) bool {
+        const image = classify(prefix) catch return false;
+        return (image == .protected_native) == required;
+    }
+
+    pub fn classify(prefix: []const u8) !Image {
+        const encrypted = @import("antfly_local_sources").storage_encrypted_backup;
+        if (isNative(prefix)) return .native;
+        if (!std.mem.startsWith(u8, prefix, encrypted.magic)) return .projection;
+        _ = try encrypted.declaredCipher(prefix);
+        return .protected_native;
+    }
+};
+
 pub const Delegate = struct {
     ptr: *anyopaque,
     capture: *const fn (*anyopaque, u64, u64) anyerror!*anyopaque,

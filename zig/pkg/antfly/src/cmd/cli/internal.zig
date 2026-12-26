@@ -29,8 +29,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
 }
 
 fn storeRoot(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, args: *std.process.Args.Iterator) !void {
-    const action = args.next() orelse cli.argumentError("store-root requires proof, enroll, or status", .{});
-    if (std.mem.eql(u8, action, "proof")) return storeRootProof(allocator, io, args);
+    const action = args.next() orelse cli.argumentError("store-root requires proof, prepare-pq-enrollment, enroll, or status", .{});
+    if (std.mem.eql(u8, action, "proof") or std.mem.eql(u8, action, "prepare-pq-enrollment")) return storeRootProof(allocator, io, args);
     if (std.mem.eql(u8, action, "enroll")) return storeRootEnroll(allocator, io, client, args);
     if (std.mem.eql(u8, action, "status")) return storeRootStatus(allocator, io, client, args);
     cli.argumentError("unknown store-root action: {s}", .{action});
@@ -56,26 +56,32 @@ fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     const store_id = try std.fmt.parseInt(u64, store_id_raw orelse cli.argumentError("--store-id is required", .{}), 10);
     const dir = root_dir orelse cli.argumentError("--replica-root-dir is required", .{});
     const replaces = if (replaces_root_raw) |raw| try std.fmt.parseInt(u128, raw, 10) else null;
-    const identity = @import("antfly_local_sources").storage_db_root_signing_identity;
-    const signing = identity.load(allocator, io, dir) catch |err| blk: {
+    const root_keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+    var signing = root_keys.load(allocator, io, dir) catch |err| blk: {
         if (err != error.FileNotFound or replaces == null or replaces.? == 0) return err;
         const directory = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true, .follow_symlinks = false }) catch |open_err| switch (open_err) {
-            error.FileNotFound => break :blk try identity.loadOrCreate(allocator, io, dir),
+            error.FileNotFound => break :blk try root_keys.loadOrCreate(allocator, io, dir),
             else => return open_err,
         };
         defer directory.close(io);
         var entries = directory.iterate();
         if (try entries.next(io) != null) return error.InvalidStoreRootEnrollment;
-        break :blk try identity.loadOrCreate(allocator, io, dir);
+        break :blk try root_keys.loadOrCreate(allocator, io, dir);
     };
-    const request = try @import("../../metadata/store_root_enrollment.zig").Request.signWithReplacement(.{
+    defer std.crypto.secureZero(u8, &signing.seed);
+    const enrollment = @import("../../metadata/store_root_enrollment.zig");
+    const identity: enrollment.Identity = .{
         .metadata_incarnation = incarnation_bytes,
         .node_id = node_id,
         .store_id = store_id,
         .root_incarnation = signing.root_incarnation,
         .public_key = signing.public_key,
-    }, signing.seed, replaces);
-    const encoded = try @import("../../api/store_root_enrollment_http.zig").encodeAlloc(allocator, request);
+    };
+    try identity.validate();
+    const proof_http = @import("../../api/store_root_enrollment_http.zig");
+    var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(allocator, io, root_dir.?);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const encoded = try proof_http.encodePqReplacementAlloc(allocator, identity, signing, pq, replaces);
     defer allocator.free(encoded);
     try cli.output.writeJsonArtifact(allocator, io, encoded);
 }
@@ -90,6 +96,7 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
     const proof_http = @import("../../api/store_root_enrollment_http.zig");
     var parsed = try std.json.parseFromSlice(proof_http.Request, allocator, bytes, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
+    const binding = parsed.value.mldsa87 orelse return error.InvalidStoreRootEnrollment;
     _ = try parsed.value.toDomain();
     if (parsed.value.identity.node_id > std.math.maxInt(i64) or parsed.value.identity.store_id > std.math.maxInt(i64))
         return error.InvalidStoreRootEnrollment;
@@ -100,8 +107,10 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
             .store_id = @intCast(parsed.value.identity.store_id),
             .root_incarnation = parsed.value.identity.root_incarnation,
             .public_key = parsed.value.identity.public_key,
+            .pq_key_id = parsed.value.identity.pq_key_id,
         },
         .signature = parsed.value.signature,
+        .mldsa87 = .{ .public_key = binding.public_key, .signature = binding.signature },
         .replaces_root = parsed.value.replaces_root,
     });
     defer response.deinit();
@@ -128,6 +137,7 @@ fn storeRootStatus(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
         .store_id = @intCast(proof.identity.store_id),
         .root_incarnation = parsed.value.identity.root_incarnation,
         .public_key = parsed.value.identity.public_key,
+        .pq_key_id = parsed.value.identity.pq_key_id,
     });
     defer response.deinit();
     cli.expectHttpSuccess(&response);

@@ -21,6 +21,8 @@
 //! scopes. Durable model/vector provenance must remain credential-free.
 
 const std = @import("std");
+pub const TransportPolicy = @import("issuer_tls.zig").TransportPolicy;
+pub const freeSensitive = @import("issuer_tls.zig").freeSensitive;
 pub const controlled_file = @import("controlled_file.zig");
 
 pub const CredentialSourceIdentity = struct {
@@ -145,6 +147,8 @@ test "credential source identities preserve type locator and presence boundaries
     try std.testing.expect(!Identity.literalSecret("same").eql(Identity.secretReference("same")));
 }
 
+pub const sigv4 = @import("sigv4.zig");
+pub const kms = @import("kms.zig");
 /// AWS discovery requires native synchronous HTTP and filesystem access.
 pub const aws = if (@import("builtin").os.tag == .freestanding) struct {} else @import("aws.zig");
 

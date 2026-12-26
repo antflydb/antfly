@@ -29,6 +29,8 @@ pub const raft_quarantines = raft ++ "/quarantines";
 pub const raft_groups = raft ++ "/groups";
 pub const raft_group_quarantine_suffix = "/quarantine";
 pub const raft_group_quarantine_resume_suffix = raft_group_quarantine_suffix ++ "/resume";
+pub const raft_group_replica_rotation_suffix = "/replica-rotation";
+pub const raft_group_replica_rotation_cancel_suffix = raft_group_replica_rotation_suffix ++ "/cancel";
 // Public standby control-plane routes.
 pub const standby = base ++ "/standby";
 pub const standby_primary_status = standby ++ "/primary/status";

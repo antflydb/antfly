@@ -20,10 +20,12 @@ const backup_bundle_io = @import("antfly_local_sources").storage_backup_bundle_i
 const backup_repository = @import("storage/backup_repository.zig");
 
 test {
+    _ = @import("backup_encryption_test.zig");
     std.testing.refAllDecls(portable_backup);
     std.testing.refAllDecls(backup_bundle);
     std.testing.refAllDecls(backup_bundle_io);
     std.testing.refAllDecls(backup_repository);
+    _ = @import("storage/native_backup_signers.zig");
 }
 
 /// Server fixtures retain this compilation root's source and type identity.

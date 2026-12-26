@@ -22,10 +22,25 @@ const store = @import("enrichment/context_dependency_store.zig");
 const ctx = @import("enrichment/context_sources.zig");
 
 pub fn dependenciesJsonAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []const u8, artifact: []const u8, max_versions: usize) ![]u8 {
+    return (try dependencyReportAlloc(alloc, db, doc_key, artifact, max_versions, .public)).json;
+}
+
+pub const DependencyReportView = enum { public, internal_evidence };
+
+pub const DependencyReport = struct {
+    json: []u8,
+    has_row_evidence: bool,
+};
+
+pub fn dependencyReportAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []const u8, artifact: []const u8, max_versions: usize, view: DependencyReportView) !DependencyReport {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"freshness\":");
-    var state = try db.contextDependencyState(alloc, doc_key, artifact);
+    var snapshot = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer snapshot.abort();
+    var txn_reader: store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    const reader = txn_reader.reader();
+    var state = try store.loadState(alloc, reader, null, doc_key, artifact);
     defer if (state) |*value| value.deinit(alloc);
     if (state) |value| {
         const fresh = try store.freshnessJsonAlloc(alloc, value);
@@ -35,22 +50,67 @@ pub fn dependenciesJsonAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
     } else try out.appendSlice(alloc, "null");
     try out.appendSlice(alloc, ",\"versions\":[");
     var first = true;
+    var has_row_evidence = false;
     if (state) |value| {
         var version = value.published_version;
         var emitted: usize = 0;
         while (version > 0 and emitted < max_versions) : (version -= 1) {
-            const manifest = (try db.contextDependencyManifest(alloc, doc_key, artifact, version)) orelse break;
+            const key = try store.historyKeyAlloc(alloc, doc_key, artifact, version);
+            defer alloc.free(key);
+            const manifest = (try reader.get(alloc, key)) orelse break;
             defer alloc.free(manifest);
             if (!first) try out.append(alloc, ',');
             first = false;
-            try out.appendSlice(alloc, manifest);
+            if (std.mem.indexOf(u8, manifest, "\"row_digest\":") != null) {
+                var decoded = try store.decodeManifestAlloc(alloc, manifest);
+                defer decoded.deinit();
+                has_row_evidence = true;
+                if (view == .public) {
+                    if (!try redactManifestRowDigests(alloc, &decoded.parsed.value)) return error.InvalidDependencyState;
+                    const public = try std.json.Stringify.valueAlloc(alloc, decoded.value(), .{});
+                    defer alloc.free(public);
+                    try out.appendSlice(alloc, public);
+                } else {
+                    const fields = decoded.value().object;
+                    const evidence = try store.manifestEvidence(alloc, fields);
+                    if (!evidence.hasRows()) return error.InvalidDependencyState;
+                    if (evidence.inherited_rows and
+                        !try store.manifestAudienceQualified(alloc, reader, artifact, fields, evidence))
+                        return error.NotFound;
+                    try out.appendSlice(alloc, manifest);
+                }
+            } else try out.appendSlice(alloc, manifest);
             emitted += 1;
         }
     }
     try out.appendSlice(alloc, "],\"sources\":[");
     try appendSourcesTracking(alloc, &out, db, artifact);
     try out.appendSlice(alloc, "]}");
-    return out.toOwnedSlice(alloc);
+    return .{ .json = try out.toOwnedSlice(alloc), .has_row_evidence = has_row_evidence };
+}
+
+fn redactManifestRowDigests(a: std.mem.Allocator, manifest: *std.json.Value) !bool {
+    if (manifest.* != .object) return error.InvalidDependencyState;
+    const obj = &manifest.object;
+    const format = obj.getPtr("format") orelse return error.InvalidDependencyState;
+    if (format.* != .integer) return error.InvalidDependencyState;
+    const evidence = try store.manifestEvidence(a, obj.*);
+    if (!evidence.hasRows()) return false;
+    if (evidence.direct_rows) {
+        for (obj.get("inputs").?.array.items) |*input| _ = input.object.orderedRemove("row_digest");
+    }
+    if (evidence.inherited_rows) _ = obj.orderedRemove("inherited_rows");
+    format.* = .{ .integer = if (obj.contains("inherited_source_table_ids")) store.manifest_format_with_inherited_audience else store.manifest_format };
+    return true;
+}
+
+/// Keep the public report compatible with readers of manifests without
+/// private row-image evidence.
+pub fn redactDependencyReportRowDigests(a: std.mem.Allocator, report: std.json.Value) !void {
+    if (report != .object) return error.InvalidDependencyState;
+    const versions = report.object.get("versions") orelse return error.InvalidDependencyState;
+    if (versions != .array) return error.InvalidDependencyState;
+    for (versions.array.items) |*manifest| _ = try redactManifestRowDigests(a, manifest);
 }
 
 /// Each declared source of `artifact` with its effective tracking: ranked
@@ -361,45 +421,67 @@ test "transitive impact reports each version once and follows each output once" 
 
 /// One shard's impact rows for an input key: direct dependents confirmed
 /// against retained manifests and, with `transitive`, the same-document
-/// artifacts that consume them. `{"rows":[...],"complete":bool}`.
-pub fn groupImpactJsonAlloc(alloc: std.mem.Allocator, db: anytype, own_identity: []const u8, input_identity: []const u8, key: []const u8, revision: ?store.Digest, limit: usize, transitive: bool, max_depth: u32) ![]u8 {
+/// artifacts that consume them. The private view references each exact
+/// source manifest once even when a producer has many descendant paths.
+pub fn groupImpactJsonAlloc(alloc: std.mem.Allocator, db: anytype, own_identity: []const u8, input_identity: []const u8, key: []const u8, revision: ?store.Digest, limit: usize, transitive: bool, max_depth: u32, include_evidence: bool) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"rows\":[");
     var emitted: usize = 0;
-    var complete = true;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var visited = ImpactVisits{};
-    var page = try db.contextImpact(alloc, input_identity, key, revision, "", limit);
+    const max_impact_manifest_bytes = 2 * 1024 * 1024;
+    var page = if (include_evidence)
+        try db.contextImpactEvidence(alloc, input_identity, key, revision, limit, max_impact_manifest_bytes)
+    else
+        try db.contextImpact(alloc, input_identity, key, revision, "", limit);
     defer page.deinit(alloc);
-    if (page.resume_after != null) complete = false;
+    var complete = page.resume_after == null and !page.evidence_truncated;
+    var direct_rows: usize = 0;
     for (page.rows.items) |r| {
         if (emitted >= limit) {
             complete = false;
             break;
         }
+        direct_rows += 1;
         const visit = (try visited.record(arena.allocator(), 0, r.doc_key, r.artifact, r.version)) orelse continue;
-        try appendImpactRow(alloc, &out, &emitted, own_identity, r.doc_key, r.artifact, r.version, r.current_version, @tagName(r.freshness), &.{r.artifact});
+        const evidence = if (include_evidence) direct_rows - 1 else null;
+        try appendImpactRowWithEvidence(alloc, &out, &emitted, own_identity, r.doc_key, r.artifact, r.version, r.current_version, @tagName(r.freshness), &.{r.artifact}, evidence);
         if (!transitive or !visit.expand) continue;
         const manager = db.core.index_manager;
         manager.catalog_mutex.lockShared();
         defer manager.catalog_mutex.unlockShared();
-        if (!try appendDownstreamImpact(alloc, &out, &emitted, manager.enrichments.items, own_identity, r.doc_key, r.artifact, max_depth, limit)) complete = false;
+        if (!try appendDownstreamImpact(alloc, &out, &emitted, manager.enrichments.items, own_identity, r.doc_key, r.artifact, max_depth, limit, evidence)) complete = false;
     }
-    try out.print(alloc, "],\"complete\":{}}}", .{complete});
+    try out.print(alloc, "],\"complete\":{}", .{complete});
+    if (include_evidence) {
+        try out.appendSlice(alloc, ",\"evidence\":[");
+        for (page.rows.items[0..direct_rows], 0..) |r, index| {
+            if (index != 0) try out.append(alloc, ',');
+            try out.appendSlice(alloc, "{\"key\":");
+            try ctx.appendJsonString(alloc, &out, r.doc_key);
+            try out.appendSlice(alloc, ",\"artifact\":");
+            try ctx.appendJsonString(alloc, &out, r.artifact);
+            try out.appendSlice(alloc, ",\"manifest\":");
+            try out.appendSlice(alloc, r.manifest orelse return error.InvalidDependencyState);
+            try out.append(alloc, '}');
+        }
+        try out.append(alloc, ']');
+    }
+    try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }
 
 /// Emit every same-document artifact that transitively consumes `root`, each
 /// with its path. Returns false when the depth or row budget cut a branch
 /// short (an existing consumer was left out).
-pub fn appendDownstreamImpact(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, consumers: anytype, table_id: []const u8, doc_key: []const u8, root: []const u8, max_depth: u32, limit: usize) !bool {
+fn appendDownstreamImpact(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, consumers: anytype, table_id: []const u8, doc_key: []const u8, root: []const u8, max_depth: u32, limit: usize, evidence: ?usize) !bool {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const budget = if (emitted.* >= limit) 0 else limit - emitted.*;
     const walk = try downstreamImpactPaths(arena.allocator(), consumers, root, max_depth, budget);
-    for (walk.paths) |path| try appendImpactRow(alloc, out, emitted, table_id, doc_key, path[path.len - 1], 0, true, "candidate", path);
+    for (walk.paths) |path| try appendImpactRowWithEvidence(alloc, out, emitted, table_id, doc_key, path[path.len - 1], 0, true, "candidate", path, evidence);
     return walk.complete;
 }
 
@@ -460,6 +542,10 @@ test "transitive impact pins only the catalog view and emits a shared downstream
         };
         core: struct { index_manager: *Manager },
 
+        fn contextImpactEvidence(_: *@This(), _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?store.Digest, _: usize, _: usize) !store.ImpactPage {
+            unreachable;
+        }
+
         fn contextImpact(self: *@This(), a: std.mem.Allocator, _: []const u8, _: []const u8, _: ?store.Digest, _: []const u8, _: usize) !store.ImpactPage {
             try std.testing.expect(!self.core.index_manager.catalog_mutex.held);
             var page = store.ImpactPage{};
@@ -477,7 +563,7 @@ test "transitive impact pins only the catalog view and emits a shared downstream
             var manager = Manager{};
             var db = @This(){ .core = .{ .index_manager = &manager } };
             defer std.debug.assert(!manager.catalog_mutex.held);
-            const rows = try groupImpactJsonAlloc(a, &db, "t", "src", "org", null, 3, true, 2);
+            const rows = try groupImpactJsonAlloc(a, &db, "t", "src", "org", null, 3, true, 2, false);
             defer a.free(rows);
             try std.testing.expect(manager.catalog_mutex.acquisitions != 0);
             try std.testing.expectEqual(1, std.mem.count(u8, rows, "\"path\":[\"summary\",\"tags\"]"));
@@ -536,6 +622,7 @@ pub const ImpactRow = struct {
     freshness: []const u8,
     path: []const []const u8,
     table: ?[]const u8 = null,
+    evidence_ref: ?usize = null,
     via: ?[]const Hop = null,
 
     pub fn appendJson(row: ImpactRow, alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize) !void {
@@ -547,6 +634,7 @@ pub const ImpactRow = struct {
 
 pub const ImpactPage = struct {
     rows: []ImpactRow,
+    evidence: []const @import("context_host_wire.zig").ImpactWitness = &.{},
     complete: bool,
 
     pub fn parse(a: std.mem.Allocator, raw: []const u8) !ImpactPage {
@@ -555,6 +643,10 @@ pub const ImpactPage = struct {
 };
 
 pub fn appendImpactRow(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, table_id: []const u8, doc_key: []const u8, artifact: []const u8, version: u64, current: bool, freshness: []const u8, path: []const []const u8) !void {
+    return appendImpactRowWithEvidence(alloc, out, emitted, table_id, doc_key, artifact, version, current, freshness, path, null);
+}
+
+fn appendImpactRowWithEvidence(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, table_id: []const u8, doc_key: []const u8, artifact: []const u8, version: u64, current: bool, freshness: []const u8, path: []const []const u8, evidence: ?usize) !void {
     const row = ImpactRow{
         .table_id = table_id,
         .key = doc_key,
@@ -564,6 +656,7 @@ pub fn appendImpactRow(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8
         .live_candidate = if (version == 0) true else null,
         .freshness = freshness,
         .path = path,
+        .evidence_ref = evidence,
     };
     try row.appendJson(alloc, out, emitted);
 }
@@ -596,4 +689,109 @@ test "impact page preserves escaped keys, full versions and candidate fields acr
     try std.testing.expectEqualStrings(
         \\{"table_id":"srv:1","key":"people:\u0000\"abc\\","artifact":"tags","live_candidate":true,"freshness":"candidate","path":["summary","tags"],"table":"people","via":[{"table":"teams","key":"t:1","artifact":"name"}]}
     , response.items);
+}
+
+test "dependency report redacts historical row evidence without changing revisions" {
+    const alloc = std.testing.allocator;
+    const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    var report = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"versions":[
+        \\  {"format":3,"inputs":[{"key":"source:1","revision":"projection","row_digest":"
+    ++ digest ++
+        \\"}],"absent":[]},
+        \\  {"format":3,"inputs":[{"key":"source:2","row_digest":"
+    ++ digest ++
+        \\"}],"absent":[],"inherited_source_table_ids":["srv:2"]}
+        \\]}
+    , .{});
+    defer report.deinit();
+
+    try redactDependencyReportRowDigests(alloc, report.value);
+    const versions = report.value.object.get("versions").?.array.items;
+    try std.testing.expectEqual(@as(i64, store.manifest_format), versions[0].object.get("format").?.integer);
+    try std.testing.expectEqual(@as(i64, store.manifest_format_with_inherited_audience), versions[1].object.get("format").?.integer);
+    try std.testing.expectEqualStrings("projection", versions[0].object.get("inputs").?.array.items[0].object.get("revision").?.string);
+    const public = try std.json.Stringify.valueAlloc(alloc, report.value, .{});
+    defer alloc.free(public);
+    try std.testing.expect(std.mem.indexOf(u8, public, "row_digest") == null);
+    try redactDependencyReportRowDigests(alloc, report.value);
+}
+
+test "dependency report strips inherited row keys and digests before returning public lineage" {
+    const a = std.testing.allocator;
+    const raw = try store.encodeManifestAlloc(a, .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(0),
+        .config_digest = @splat(0),
+        .output_digest = @splat(3),
+        .inherited_source_table_ids = &.{"srv:1"},
+        .inherited_rows = &.{.{ .table_id = "srv:1", .key = "private-key", .row_digest = @splat(2) }},
+    });
+    defer a.free(raw);
+    var manifest = try store.decodeManifestAlloc(a, raw);
+    defer manifest.deinit();
+    try std.testing.expect(try redactManifestRowDigests(a, &manifest.parsed.value));
+    const fields = manifest.value().object;
+    try std.testing.expectEqual(@as(i64, store.manifest_format_with_inherited_audience), fields.get("format").?.integer);
+    try std.testing.expectEqualStrings("srv:1", fields.get("inherited_source_table_ids").?.array.items[0].string);
+    try std.testing.expect(!fields.contains("inherited_rows"));
+    try std.testing.expect(!try redactManifestRowDigests(a, &manifest.parsed.value));
+}
+
+test "private reverse lineage shares its evidence across descendant rows" {
+    const Producer = struct { name: []const u8, source_artifact_name: []const u8 };
+    const Fixture = struct {
+        core: struct {
+            index_manager: struct {
+                catalog_mutex: struct {
+                    fn lockShared(_: @This()) void {}
+                    fn unlockShared(_: @This()) void {}
+                } = .{},
+                enrichments: struct { items: []const Producer },
+            },
+        } = .{ .index_manager = .{ .enrichments = .{ .items = &.{
+            .{ .name = "derived", .source_artifact_name = "root" },
+        } } } },
+
+        fn page(a: std.mem.Allocator, include_evidence: bool) !store.ImpactPage {
+            const artifact = try a.dupe(u8, "root");
+            errdefer a.free(artifact);
+            const key = try a.dupe(u8, "dependent");
+            errdefer a.free(key);
+            const manifest = if (include_evidence) try a.dupe(u8, "{\"version\":1}") else null;
+            errdefer if (manifest) |raw| a.free(raw);
+            var out: store.ImpactPage = .{};
+            errdefer out.deinit(a);
+            try out.rows.append(a, .{ .artifact = artifact, .doc_key = key, .version = 1, .revision = @splat(0), .current_version = true, .freshness = .current, .manifest = manifest });
+            return out;
+        }
+
+        pub fn contextImpact(_: @This(), a: std.mem.Allocator, _: []const u8, _: []const u8, _: ?store.Digest, _: []const u8, _: usize) !store.ImpactPage {
+            return page(a, false);
+        }
+
+        pub fn contextImpactEvidence(_: @This(), a: std.mem.Allocator, _: []const u8, _: []const u8, _: ?store.Digest, _: usize, _: usize) !store.ImpactPage {
+            return page(a, true);
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |private| {
+        const raw = try groupImpactJsonAlloc(a, Fixture{}, "srv:1", "srv:2", "source", null, 8, true, 3, private);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const report = parsed.value.object;
+        const rows = report.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        if (private) {
+            const witnesses = report.get("evidence").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), witnesses.len);
+            try std.testing.expectEqualStrings("root", witnesses[0].object.get("artifact").?.string);
+            for (rows) |row| try std.testing.expectEqual(@as(i64, 0), row.object.get("evidence_ref").?.integer);
+        } else {
+            try std.testing.expect(report.get("evidence") == null);
+            for (rows) |row| try std.testing.expect(row.object.get("evidence_ref") == null);
+        }
+    }
 }

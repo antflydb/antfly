@@ -33,14 +33,17 @@ from __future__ import annotations
 
 import ctypes
 import enum
+import os
 import struct
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from . import _ffi, errors
 from ._json import JSONInput, decode_json_response, encode_json_input, encode_text
+from ._protected import ProtectedTable, protected_call
 
 __all__ = [
     "TxnStatus",
@@ -107,7 +110,7 @@ def _normalize_write(write: WriteLike) -> WriteIntent:
 
 
 def _coerce_value(value: Any) -> bytes:
-    if isinstance(value, (bytes, bytearray)):
+    if isinstance(value, bytes | bytearray):
         return bytes(value)
     if isinstance(value, str):
         return value.encode("utf-8")
@@ -154,7 +157,7 @@ def encode_batch_wire(writes: Sequence[WriteLike], sync_level: str = "write") ->
 
 
 def _validate_txn_id(txn_id: TxnID) -> bytes:
-    if not isinstance(txn_id, (bytes, bytearray)) or len(txn_id) != 16:
+    if not isinstance(txn_id, bytes | bytearray) or len(txn_id) != 16:
         raise TypeError("txn_id must be 16 bytes")
     return bytes(txn_id)
 
@@ -266,7 +269,7 @@ class Database:
     def _with_input(self, fn, data: bytes) -> None:
         handle = self._acquire()
         try:
-            sl, _keep = _ffi.make_slice(data)
+            sl = _ffi.borrow_slice(data)
             errors.raise_for_code(fn(ctypes.c_void_p(handle), sl))
         finally:
             self._release()
@@ -274,7 +277,7 @@ class Database:
     def _with_input_output(self, fn, data: bytes) -> bytes:
         handle = self._acquire()
         try:
-            sl, _keep = _ffi.make_slice(data)
+            sl = _ffi.borrow_slice(data)
             out = _ffi.AntflyBuffer()
             errors.raise_for_code(fn(ctypes.c_void_p(handle), sl, ctypes.byref(out)))
             return _ffi.take_buffer(out)
@@ -366,6 +369,81 @@ class Database:
         finally:
             self._release()
 
+    def configure_protected_tables(self, options: JSONInput, *, signing_secret: bytes) -> None:
+        """Mount trusted keyrings and proof authority for named managed tables on this directory root."""
+        if not isinstance(signing_secret, bytes):
+            raise TypeError("signing_secret must be bytes")
+        protected_call(self, "set_protected_table_authority", encode_json_input(options), signing_secret)
+
+    def set_protected_table_revisions(self, auth_revision: int, catalog_epoch: int) -> None:
+        """Advance the authenticated principal revision and SQL grant epoch supplied by the host."""
+        for revision in (auth_revision, catalog_epoch):
+            if not isinstance(revision, int) or not 1 <= revision < 2**64:
+                raise ValueError("authorization revisions must be positive uint64 values")
+        protected_call(self, "set_protected_table_revisions", auth_revision, catalog_epoch)
+
+    def pending_plaintext_migrations(self, *, operator_secret: bytes) -> list[dict[str, Any]]:
+        """Discover authenticated reservations without opening pending files."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (result,) = protected_call(self, "protected_pending_migrations", operator_secret, outputs=1)
+        return decode_json_response(result, False)
+
+    def cancel_plaintext_copy(self, name: str, *, file_id: str, operator_secret: bytes) -> None:
+        """Discard an interrupted, unverified import and release the reserved name.
+
+        Supply the exact file_id from pending_plaintext_migrations. Retry with
+        that same ID if cleanup was interrupted. Verified jobs cannot be cancelled.
+        The plaintext source is never opened or removed by this method.
+        """
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        protected_call(
+            self,
+            "protected_cancel_plaintext_copy",
+            encode_text(name),
+            operator_secret,
+            encode_text(file_id),
+        )
+
+    def migrate_plaintext_table(
+        self,
+        name: str,
+        schema: JSONInput,
+        *,
+        source: str,
+        source_sha256: str,
+        operator_secret: bytes,
+        stage_only: bool = False,
+    ) -> dict[str, Any]:
+        """Import a single-table Lite file or .afb export into a new protected table.
+
+        Supply the trusted SHA-256 hex digest of the closed source file.
+        The source is retained. The returned receipt identifies the installed
+        file, verified row count and source digest. With stage_only=True
+        the catalog reserves the name without serving it. Repeat with the
+        same schema and digest after an interruption. A copying job requires
+        the unchanged source. A verified job can publish with it unmounted.
+        The receipt includes resumed_rows from the last saved copy cursor.
+        """
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (receipt,) = protected_call(
+            self,
+            "protected_stage_plaintext" if stage_only else "protected_migrate_plaintext",
+            encode_text(name),
+            operator_secret,
+            encode_json_input(schema),
+            encode_text(source),
+            encode_text(source_sha256),
+            outputs=1,
+        )
+        return decode_json_response(receipt, False)
+
+    def protected_table(self, name: str) -> ProtectedTable:
+        """Access an enrolled table by name. Each data operation accepts its own signed proof."""
+        return ProtectedTable(self, name)
+
     def drop_table(self, name: str) -> None:
         self._with_input(self._lib.antfly_db_drop_table, encode_text(name))
 
@@ -438,15 +516,30 @@ class Database:
 
     # -- backup / import ----------------------------------------------------
 
+    @contextmanager
+    def _backup_view(self, tables: list[str] | None) -> Iterator[memoryview]:
+        handle = self._acquire()
+        try:
+            out = _ffi.AntflyBuffer()
+            if tables is None:
+                code = self._lib.antfly_db_backup(ctypes.c_void_p(handle), ctypes.byref(out))
+            else:
+                scope = _ffi.borrow_slice(encode_json_input({"tables": tables}))
+                code = self._lib.antfly_db_backup_json(ctypes.c_void_p(handle), scope, ctypes.byref(out))
+            errors.raise_for_code(code)
+            with _ffi.sensitive_buffer(out) as view:
+                yield view
+        finally:
+            self._release()
+
     def backup(self, *, tables: list[str] | None = None) -> bytes:
         """Return a portable archive for either storage kind.
 
         ``tables`` explicitly scopes named tables; default is always included.
         Full backups fail if any table is unavailable, without omitting data.
         """
-        if tables is not None:
-            return self._with_input_output(self._lib.antfly_db_backup_json, encode_json_input({"tables": tables}))
-        return self._read_buffer(self._lib.antfly_db_backup)
+        with self._backup_view(tables) as view:
+            return bytes(view)
 
     def import_backup(self, backup: bytes) -> None:
         """Import a portable Antfly backup archive into this empty
@@ -455,10 +548,86 @@ class Database:
         inspect the handle and do not retry automatically."""
         self._with_input(self._lib.antfly_db_import_backup, bytes(backup))
 
-    def backup_to_file(self, path: str) -> None:
-        if not str(path).endswith(".afb"):
+    def backup_to_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        keyring: str | os.PathLike[str] | None = None,
+        tables: list[str] | None = None,
+    ) -> None:
+        """Write a portable backup, including named tables unless scoped.
+
+        With a keyring, stream to a new .afe file under an independent archive key.
+        """
+        destination = _archive_path(path)
+        options = _ffi.borrow_slice(encode_json_input({"tables": tables} if tables is not None else {}))
+        if keyring is None:
+            if not destination.endswith(b".afb"):
+                raise errors.InvalidArgumentError()
+            export = getattr(self._lib, "antfly_db_backup_file", None)
+            if export is None:
+                # Older libraries can only return an owned archive buffer.
+                with self._backup_view(tables) as view:
+                    _write_file_atomically(os.fspath(path), view)
+                return
+            args = (destination, options)
+        else:
+            if not destination.endswith(b".afe"):
+                raise errors.InvalidArgumentError()
+            export = getattr(self._lib, "antfly_db_backup_encrypted_file", None)
+            if export is None:
+                raise errors.UnsupportedError(message="This native library lacks encrypted database archives")
+            args = (destination, _archive_path(keyring), options)
+        handle = self._acquire()
+        try:
+            errors.raise_for_code(export(ctypes.c_void_p(handle), *args))
+        finally:
+            self._release()
+
+    def import_encrypted_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        keyring: str | os.PathLike[str],
+        staging_dir: str | os.PathLike[str] | None = None,
+        source_sha256: str | None = None,
+    ) -> None:
+        """Authenticate a .afe archive and import it into this empty database.
+
+        The native reader streams into an unpublished generation of this database.
+        source_sha256 pins the entire AFE file, including the wrapping envelope,
+        to a trusted SHA-256 hex digest. Older libraries cannot verify a pin.
+        """
+        if not str(path).endswith(".afe"):
             raise errors.InvalidArgumentError()
-        _write_file_atomically(path, self.backup())
+        symbol = "antfly_db_import_encrypted_file"
+        extra: tuple[_ffi.AntflySlice, ...] = ()
+        if source_sha256 is not None:
+            if (
+                not isinstance(source_sha256, str)
+                or len(source_sha256) != 64
+                or any(c not in "0123456789abcdefABCDEF" for c in source_sha256)
+            ):
+                raise errors.InvalidArgumentError()
+            symbol += "_pinned"
+            pin, _keep = _ffi.make_slice(source_sha256.encode("ascii"))
+            extra = (pin,)
+        restore = getattr(self._lib, symbol, None)
+        if restore is None:
+            raise errors.UnsupportedError(message=f"This native library lacks {symbol}")
+        handle = self._acquire()
+        try:
+            errors.raise_for_outcome_code(
+                restore(
+                    ctypes.c_void_p(handle),
+                    _archive_path(path),
+                    _archive_path(keyring),
+                    _archive_path(staging_dir) if staging_dir is not None else None,
+                    *extra,
+                )
+            )
+        finally:
+            self._release()
 
     # -- data ---------------------------------------------------------------
 
@@ -980,7 +1149,14 @@ def _build_participants(participants: Sequence[str]):
     return arr, keep
 
 
-def _write_file_atomically(path: str, data: bytes) -> None:
+def _archive_path(path: str | os.PathLike[str]) -> bytes:
+    encoded = _ffi.path_to_bytes(path)
+    if not encoded or b"\0" in encoded:
+        raise errors.InvalidArgumentError()
+    return encoded
+
+
+def _write_file_atomically(path: str, data: memoryview) -> None:
     import os
     import tempfile
 

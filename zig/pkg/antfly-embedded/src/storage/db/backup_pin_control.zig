@@ -27,7 +27,12 @@ pub fn execute(alloc: std.mem.Allocator, db: *@import("mod.zig").DB, group_id: u
     if (fence.owner_group_id != group_id or fence.role != .backup_snapshot) return error.InvalidBackupFence;
     switch (request) {
         .seal => |value| {
-            const handle = try db.sealBackupCohort(value.id, value.fence, control.token());
+            // Preserve the definite pre-publication wait across the owner
+            // ABI. Unknown outcomes and integrity errors must not be retried.
+            const handle = db.sealBackupCohort(value.id, value.fence, control.token()) catch |err| switch (err) {
+                error.NativeBackupRepairStateNotQuiescent, error.NativeBackupProjectionNotQuiescent => return error.IndexRebuilding,
+                else => return err,
+            };
             return try std.json.Stringify.valueAlloc(alloc, handle, .{});
         },
         .release => |handle| {

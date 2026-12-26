@@ -261,6 +261,8 @@ pub const LookupNamespaceTableDocumentParams = struct {
     artifact_view: ?[]const u8 = null,
     /// Read consistency; defaults to read_index.
     consistency: ?[]const u8 = null,
+    /// Return protected fields from a published managed document table. Requires table read permission and the table's live reader and decrypt roles. If false or omitted, protected fields are redacted. Ordinary document tables reject true.
+    decrypt: ?[]const u8 = null,
 };
 
 pub const NamespaceListEntityResolverProgressParams = struct {
@@ -519,6 +521,8 @@ pub const LookupKeyParams = struct {
     artifact_view: ?[]const u8 = null,
     /// Read consistency for the lookup. The default `read_index` routes to the primary for linearizable reads. `stale` allows a hot standby to serve the lookup at its safe-read LSN. Owned object document tables support only explicit `stale` reads of published generations. The default `read_index` and `leader_lease` are rejected with HTTP 400. Use `sync_level=full_index` on writes to wait for publication before a stale lookup.
     consistency: ?[]const u8 = null,
+    /// Return protected fields from a published managed document table. Requires table read permission and the table's live reader and decrypt roles. If false or omitted, protected fields are redacted. Ordinary document tables reject true.
+    decrypt: ?[]const u8 = null,
 };
 
 pub const ListDocumentArtifactManifestsParams = struct {
@@ -1900,7 +1904,7 @@ pub const Client = struct {
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
-        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.ClusterBackupResponse).fromResponse(self.allocator, &resp);
     }
 
@@ -1945,7 +1949,7 @@ pub const Client = struct {
             self.allocator.free(url);
             url = new_url;
         }
-        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.BackupListResponse).fromResponse(self.allocator, &resp);
     }
 
@@ -2385,7 +2389,7 @@ pub const Client = struct {
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
-        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
     }
 
@@ -2636,6 +2640,14 @@ pub const Client = struct {
             defer self.allocator.free(encoded_query_value);
             try query_buf.appendSlice(self.allocator, &.{sep});
             try query_buf.appendSlice(self.allocator, "consistency=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (params.decrypt) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "decrypt=");
             try query_buf.appendSlice(self.allocator, encoded_query_value);
             sep = '&';
         }
@@ -3536,7 +3548,7 @@ pub const Client = struct {
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
         if (idempotency_key) |value| try request_headers.append(self.allocator, .{ "Idempotency-Key", value });
-        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJob).fromResponse(self.allocator, &resp);
     }
 
@@ -3836,7 +3848,7 @@ pub const Client = struct {
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
         if (idempotency_key) |value| try request_headers.append(self.allocator, .{ "Idempotency-Key", value });
-        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJob).fromResponse(self.allocator, &resp);
     }
 
@@ -3885,7 +3897,7 @@ pub const Client = struct {
             self.allocator.free(url);
             url = new_url;
         }
-        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJobList).fromResponse(self.allocator, &resp);
     }
 
@@ -3896,7 +3908,7 @@ pub const Client = struct {
         defer self.allocator.free(encoded_job_id);
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore/jobs/{s}", .{ self.base_url, encoded_job_id });
         defer self.allocator.free(url);
-        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJob).fromResponse(self.allocator, &resp);
     }
 
@@ -3907,7 +3919,7 @@ pub const Client = struct {
         defer self.allocator.free(encoded_job_id);
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore/jobs/{s}", .{ self.base_url, encoded_job_id });
         defer self.allocator.free(url);
-        var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
+        var resp = try self.http.delete(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJob).fromResponse(self.allocator, &resp);
     }
 
@@ -4342,7 +4354,7 @@ pub const Client = struct {
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
-        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
     }
 
@@ -4590,6 +4602,14 @@ pub const Client = struct {
             defer self.allocator.free(encoded_query_value);
             try query_buf.appendSlice(self.allocator, &.{sep});
             try query_buf.appendSlice(self.allocator, "consistency=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (params.decrypt) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "decrypt=");
             try query_buf.appendSlice(self.allocator, encoded_query_value);
             sep = '&';
         }
@@ -5642,7 +5662,7 @@ pub const Client = struct {
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
         if (idempotency_key) |value| try request_headers.append(self.allocator, .{ "Idempotency-Key", value });
-        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJob).fromResponse(self.allocator, &resp);
     }
 

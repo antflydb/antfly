@@ -24,6 +24,7 @@ pub const ReplicaRaftConfig = struct {
     heartbeat_tick: u32 = 1,
     random_seed: ?u64 = null,
     applied: core.types.Index = 0,
+    conf_state_covers_applied: bool = false,
     max_size_per_msg: usize = std.math.maxInt(usize),
     max_committed_size_per_ready: usize = 0,
     max_inflight_msgs: u32 = 256,
@@ -56,6 +57,7 @@ pub const ReplicaRaftConfig = struct {
             .heartbeat_tick = cfg.heartbeat_tick,
             .random_seed = cfg.random_seed,
             .applied = cfg.applied,
+            .conf_state_covers_applied = cfg.conf_state_covers_applied,
             .max_size_per_msg = cfg.max_size_per_msg,
             .max_committed_size_per_ready = cfg.max_committed_size_per_ready,
             .max_inflight_msgs = cfg.max_inflight_msgs,
@@ -81,6 +83,7 @@ pub const ReplicaRaftConfig = struct {
             .heartbeat_tick = self.heartbeat_tick,
             .random_seed = self.random_seed,
             .applied = self.applied,
+            .conf_state_covers_applied = self.conf_state_covers_applied,
             .max_size_per_msg = self.max_size_per_msg,
             .max_committed_size_per_ready = self.max_committed_size_per_ready,
             .max_inflight_msgs = self.max_inflight_msgs,
@@ -111,11 +114,13 @@ pub const SnapshotBootstrap = struct {
     fetch_immediately: bool = true,
 
     pub fn clone(self: SnapshotBootstrap, alloc: std.mem.Allocator) !SnapshotBootstrap {
+        const snapshot_id = try alloc.dupe(u8, self.locator.snapshot_id);
+        errdefer alloc.free(snapshot_id);
         return .{
             .from = self.from,
             .term = self.term,
             .locator = .{
-                .snapshot_id = try alloc.dupe(u8, self.locator.snapshot_id),
+                .snapshot_id = snapshot_id,
                 .uri = try alloc.dupe(u8, self.locator.uri),
                 .format = self.locator.format,
             },

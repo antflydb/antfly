@@ -89,6 +89,7 @@ def environment(url=None, **updates):
         "ANTFLY_TOKEN",
         "ANTFLY_USERNAME",
         "ANTFLY_PASSWORD",
+        "ANTFLY_TLS_KEY_EXCHANGE",
         "ANTFLY_DATABASE",
         "ANTFLY_NAMESPACE",
     ):
@@ -470,28 +471,46 @@ def check_review_regressions(binary):
             "--store-id",
             "1",
         ]
+        proof = root / "proof.json"
         original = None
-        for flags in (
-            ["--no-agent"],
-            ["--agent"],
-            ["--agent", "--output", "table"],
-            ["--agent", "--output", "compact"],
-            ["--agent", "--display-cell-bytes", "1", "--display-bytes", "1024"],
+        for operation, flags in (
+            ("proof", ["--no-agent"]),
+            ("proof", ["--agent"]),
+            ("proof", ["--agent", "--output", "table"]),
+            ("proof", ["--agent", "--output", "compact"]),
+            (
+                "proof",
+                ["--agent", "--display-cell-bytes", "1", "--display-bytes", "1024"],
+            ),
+            ("prepare-pq-enrollment", ["--no-agent"]),
         ):
+            arguments[2] = operation
             result, _ = invoke(binary, [*flags, *arguments], environment())
             require(result.returncode == 0, str(result.stderr))
             document = json.loads(result.stdout)
             require(
-                set(document) == {"identity", "signature"}, "proof artifact reformatted"
+                set(document) == {"identity", "signature", "mldsa87"},
+                "proof artifact reformatted",
             )
-            original = original or result.stdout
+            binding = document["mldsa87"]
             require(
-                result.stdout == original, "presentation flags changed artifact bytes"
+                len(document["identity"]["pq_key_id"]) == 64,
+                "missing PQ key identifier",
             )
-            proof = root / "proof.json"
+            require(
+                len(binding["public_key"]) == 5184, "incomplete ML-DSA-87 public key"
+            )
+            require(len(binding["signature"]) == 9254, "incomplete ML-DSA-87 proof")
+            # Only the randomized countersignature can change across invocations.
+            normalized = result.stdout.replace(
+                binding["signature"].encode(), b"<signature>", 1
+            )
+            original = original or normalized
+            require(
+                normalized == original,
+                "presentation flags or retry changed the pinned proof",
+            )
             proof.write_bytes(result.stdout)
-            # Real enroll parsing/signature verification must reach the HTTP
-            # endpoint once; an HTTP failure proves no live enrollment occurs.
             with server(diagnostic, status=500) as (url, calls):
                 enrolled, _ = invoke(
                     binary,
@@ -507,9 +526,116 @@ def check_review_regressions(binary):
                 )
             require(enrolled.returncode != 0 and len(calls) == 1, str(enrolled.stderr))
             require(
+                json.loads(calls[0][2]) == document, "enroll dropped PQ enrollment data"
+            )
+            require(
                 lines(enrolled.stderr)[-1]["error"]["category"] == "http",
                 str(enrolled.stderr),
             )
+
+        # A valid v1 signature from the synthetic checkpoint above distinguishes
+        # historical status lookup from admission of a new classical enrollment.
+        identity = dict(document["identity"])
+        del identity["pq_key_id"]
+        legacy = {
+            "identity": identity,
+            "signature": (
+                "17af3857c7d3240123df8f673ad9c5a522d66b1f455a88a8bf893b55a2f5a4b4"
+                "3e66bd75b9b25c74d3ad682246e9a796e8834ba6eeaa6a9240303f28e4a2e20e"
+            ),
+        }
+        for artifact in (document, legacy):
+            proof.write_text(json.dumps(artifact))
+            with server(diagnostic, status=500) as (url, calls):
+                result, _ = invoke(
+                    binary,
+                    [
+                        "--agent",
+                        "internal",
+                        "store-root",
+                        "status",
+                        "--file",
+                        str(proof),
+                    ],
+                    environment(url),
+                )
+            require(
+                len(calls) == 1 and json.loads(calls[0][2]) == artifact["identity"],
+                f"status changed the requested enrollment: {result.stderr!r}",
+            )
+
+        proof.write_text(json.dumps(legacy))
+        with server(diagnostic, status=500) as (url, calls):
+            result, _ = invoke(
+                binary,
+                ["--agent", "internal", "store-root", "enroll", "--file", str(proof)],
+                environment(url),
+            )
+        require(
+            result.returncode != 0 and not calls, "classical enrollment reached HTTP"
+        )
+
+
+def check_encrypted_restore_request(binary):
+    policy = "1234567890abcdef1234567890abcdef"
+    accepted = {
+        "job_id": "42",
+        "attempt_id": 0,
+        "scope": "table",
+        "table_name": "docs",
+        "backup_id": "daily",
+        "phase": "queued",
+        "cancel_requested": False,
+        "durability_pending_table_count": 0,
+        "published_table_count": 0,
+        "completed_table_count": 0,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+    }
+    for flag in ([], ["--destination-primary-key-policy-id", policy]):
+        with server(accepted, 202) as (url, calls):
+            result, _ = invoke(
+                binary,
+                [
+                    "restore",
+                    "--table",
+                    "docs",
+                    "--backup-id",
+                    "daily",
+                    "--connection",
+                    "reader",
+                    "--location",
+                    "file:///backups",
+                    "--idempotency-key",
+                    "restore-docs",
+                    *flag,
+                ],
+                environment(url),
+            )
+        require(result.returncode == 0, f"restore admission failed: {result.stderr!r}")
+        require(len(calls) == 1, f"unexpected restore requests: {len(calls)}")
+        path, headers, encoded = calls[0]
+        expected = {
+            "backup_id": "daily",
+            "connection": "reader",
+            "location": "file:///backups",
+        }
+        if flag:
+            expected["destination_primary_key_policy_id"] = policy
+        require(
+            path == "/db/v1/tables/docs/restore", f"unexpected restore path: {path}"
+        )
+        require(
+            {key.lower(): value for key, value in headers.items()}.get(
+                "idempotency-key"
+            )
+            == "restore-docs",
+            "restore changed idempotency",
+        )
+        require(
+            json.loads(encoded) == expected,
+            "restore changed the destination key policy",
+        )
 
 
 def check_load_contract(binary):
@@ -824,6 +950,21 @@ def run(binary):
             len(lines(result.stderr)) == 1 and "error" in lines(result.stderr)[0],
             str(result.stderr),
         )
+
+    with server(sql([[1]])) as (url, calls):
+        arguments = ["--agent", "sql", "--statement", "SELECT 1"]
+        for policy in ("require_hybrid", "require_mlkem1024", "invalid"):
+            result, _ = invoke(
+                binary, arguments, environment(url, ANTFLY_TLS_KEY_EXCHANGE=policy)
+            )
+            require(
+                result.returncode != 0 and not calls,
+                f"{policy} must stop the request before sending SQL over HTTP",
+            )
+        result, _ = invoke(
+            binary, arguments, environment(url, ANTFLY_TLS_KEY_EXCHANGE="compatible")
+        )
+        require(result.returncode == 0 and len(calls) == 1, str(result.stderr))
 
     with server(
         {
@@ -1293,6 +1434,7 @@ def run(binary):
 
     check_sync_publication_errors(binary)
     check_review_regressions(binary)
+    check_encrypted_restore_request(binary)
 
     child = subprocess.Popen(
         [binary, "--agent", "capabilities"],

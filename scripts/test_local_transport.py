@@ -1,0 +1,1586 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for the local packaged qualification inventory."""
+
+import hashlib
+import os
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from recovery import local_transport as local
+
+
+TIMINGS = {
+    "key_rotation_to_publication_seconds": 13.125,
+    "key_rotation_to_verified_restore_seconds": 24.0,
+    "aes_restore_to_verified_read_seconds": 6.25,
+    "detached_restart_to_verified_reads_seconds": 10.4,
+}
+
+
+def expiry_metrics(backend):
+    return dict(
+        original_voter=1,
+        admitting_voter=3,
+        initial_denial_ns=12,
+        restart_denial_ns=30,
+        poll_start_ns=40,
+        admitted_ns=60_000_000_000,
+        quota_denials=2,
+        probe="fresh" if backend == "raft" else "persistent",
+        **(
+            dict(
+                fresh_admitted_ns=120_000_000_000,
+                second_poll_start_ns=61_000_000_000,
+                second_quota_denials=5,
+            )
+            if backend == "quepaxa"
+            else {}
+        ),
+    )
+
+
+def continuity_metrics(backend):
+    values = expiry_metrics(backend)
+    values.update(probe="fresh", quota_denials=4)
+    if backend == "raft":
+        values.update(
+            second_quota_denials=5,
+            second_poll_start_ns=61_000_000_000,
+            persistent_admitted_ns=120_000_000_000,
+        )
+    return values
+
+
+def results(path, names, *, volume=False):
+    suite = ET.Element("testsuite")
+    for name in names:
+        module, test = name.split(".py::")
+        case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        for focus, backend in (
+            (local.RAFT_DERIVED_FOCUS, "raft"),
+            (local.QUEPAXA_DERIVED_FOCUS, "quepaxa"),
+        ):
+            if name not in local.expected_cases(local.FOCUSED[focus]):
+                continue
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name=f"{backend}_derived_storage",
+                value="authenticated-and-scanned",
+            )
+        if name in local.CATALOG_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name=local.CATALOG_CASES[name],
+                value="[[3,15],[1,26],[2,48]]",
+            )
+        if name in local.DISCONNECT_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="commit_disconnect",
+                value=f"{local.DISCONNECT_CASES[name]}:1:2:6",
+            )
+        if volume:
+            marker = "encrypted_checkpoint_volume"
+            if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS]):
+                marker = "encrypted_archive_destination_remount"
+            elif any(
+                name in local.expected_cases(local.FOCUSED[f])
+                for f in (local.STANDBY_FOCUS, local.STANDBY_UPGRADE_FOCUS)
+            ):
+                marker = "encrypted_standby_verifier_remount"
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name=marker,
+                value=local.volume_profile(),
+            )
+        if volume and name in local.expected_cases(
+            local.FOCUSED[local.PEER_DISK_FOCUS]
+        ):
+            ET.SubElement(
+                case.find("properties"),
+                "property",
+                name="peer_recovery",
+                value="raft:42" if "test_data_raft_" in name else "quepaxa:24",
+            )
+        if name in local.SESSION_BACKENDS or name in local.CONTINUITY_BACKENDS:
+            metrics = (
+                expiry_metrics(local.SESSION_BACKENDS[name])
+                if name in local.SESSION_BACKENDS
+                else continuity_metrics(local.CONTINUITY_BACKENDS[name])
+            )
+            for key, value in metrics.items():
+                ET.SubElement(
+                    case.find("properties"),
+                    "property",
+                    name="session_expiry_" + key,
+                    value=str(value),
+                )
+        if (
+            name in (local.TENANT_INCREMENTAL_CASE, local.TENANT_FLEET_CASE)
+            or name in local.TENANT_STORAGE_CASES
+        ):
+            cold = (
+                local.TENANT_FLEET_COLD
+                if name == local.TENANT_FLEET_CASE
+                else local.TENANT_COLD.copy()
+            )
+            if route := local.TENANT_STORAGE_CASES.get(name):
+                cold["remounts"] = 0
+                if name in local.TENANT_CHAIN_CASES:
+                    cold["admitted_members"] = 2
+                if name in local.TENANT_VOLUME_CASES:
+                    cold.update(
+                        remounts=1,
+                        source_detached=1,
+                        archive_remounts=2,
+                        rewrapped_primary_stores=21,
+                        verified_successor_envelopes=21,
+                    )
+                cold["migrated_base_rows"] = 9 if route[0] != route[1] else 0
+                for stage, backend in zip(("source", "target"), route, strict=True):
+                    cold[f"{stage}_{backend}_stores"] = 42
+                    cold[f"{stage}_{backend}_catalog_stores"] = 6
+            properties = case.find("properties")
+            if properties is None:
+                properties = ET.SubElement(case, "properties")
+            for field, value in cold.items():
+                ET.SubElement(
+                    properties,
+                    "property",
+                    name="tenant_cold_" + field,
+                    value=str(value),
+                )
+        if name == local.TENANT_LARGE_CASE:
+            properties = case.find("properties")
+            if properties is None:
+                properties = ET.SubElement(case, "properties")
+            for key, (phase, field) in local.TENANT_METRICS.items():
+                ET.SubElement(
+                    properties,
+                    "property",
+                    name=key,
+                    value=str(
+                        local.TENANT_EXPECTED.get(phase, {}).get(
+                            field, 0 if field == "gc_cycles" else 1234
+                        )
+                    ),
+                )
+        if name.startswith("test_auth.py::test_standalone_ranked_grant_revocation["):
+            props = ET.SubElement(case, "properties")
+            outcome = (
+                "mapped-token-expired"
+                if name.endswith("[local]")
+                else "encrypted-lite-key-revoked"
+            )
+            for step in ("rerank-regrant", "embedding-regrant", outcome):
+                ET.SubElement(props, "property", name="ranked_revocation", value=step)
+        if name in local.ISSUER_TESTS:
+            mode, policy, group, leaf, accepted = local.ISSUER_VARIANTS[
+                local.ISSUER_TESTS[name]
+            ]
+            props = ET.SubElement(case, "properties")
+            if accepted:
+                routes = ["discovery", "jwks"] if mode == "discovery" else ["jwks"]
+                for index, route in enumerate(routes * 2):
+                    phase = "initial" if index < len(routes) else "rotated"
+                    ET.SubElement(
+                        props,
+                        "property",
+                        name="issuer_session",
+                        value=f"{mode} {phase} {policy} {leaf} GET {route} TLS 1.3 {group} TLS_AES_128_GCM_SHA256",
+                    )
+            else:
+                ET.SubElement(
+                    props,
+                    "property",
+                    name="issuer_rejection",
+                    value=f"{mode} {policy} {group} {leaf} {'signature' if leaf == 'classical' else 'group'}",
+                )
+        if name == local.RELAY_CASE:
+            props = ET.SubElement(case, "properties")
+            for scenario in (*local.RELAY_ALLOWED, *local.RELAY_DENIED):
+                outcome = "124 --" if scenario in local.RELAY_ALLOWED else "0 SC"
+                for channel in ("api", "pgwire"):
+                    ET.SubElement(
+                        props,
+                        "property",
+                        name=f"relay_session.{scenario}.{channel}",
+                        value=f"relay {channel}~ {channel} TLSv1.3 SecP384r1MLKEM1024 "
+                        f"TLSv1.3 SecP384r1MLKEM1024 {outcome} "
+                        "TLS_AES_256_GCM_SHA384 TLS_AES_256_GCM_SHA384",
+                    )
+        if name == local.CUTOVER_CASE:
+            properties = ET.SubElement(case, "properties")
+            for key, value in TIMINGS.items():
+                ET.SubElement(properties, "property", name=key, value=str(value))
+    ET.ElementTree(suite).write(path)
+    return suite
+
+
+@pytest.mark.parametrize(
+    "missing", sorted(local.expected_cases(local.VERIFIER_ARCHIVE))
+)
+def test_require_historical_verifier_evidence(tmp_path, missing):
+    path = tmp_path / "report.xml"
+    for matrix in (local.VERIFIER_ARCHIVE, local.SERVER, local.SIGNED_SERVER):
+        names = local.expected_cases(matrix)
+        assert missing in names
+        results(path, names - {missing})
+        with pytest.raises(ValueError, match="missing"):
+            local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("channel", ["api", "pgwire"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "misplaced",
+        "channel",
+        "front-group",
+        "missing-mutual",
+        "back-group",
+        "back-tls",
+        "back-cipher",
+        "no-response",
+        "disconnect",
+        "data-on-denial",
+    ],
+)
+def test_relay_requires_paired_sessions(tmp_path, channel, change):
+    matrix = local.FOCUSED[local.GO_TLS_FOCUS]
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.find("properties") is not None)
+    properties = case.find("properties")
+    scenario = (
+        "wrong-host" if change in ("disconnect", "data-on-denial") else "edge-drained"
+    )
+    if change == "missing-mutual":
+        scenario = "mutual"
+    prop = properties.find(f"property[@name='relay_session.{scenario}.{channel}']")
+    if change in ("missing", "missing-mutual"):
+        properties.remove(prop)
+    elif change == "duplicate":
+        properties.append(prop)
+    elif change == "misplaced":
+        other = next(item for item in suite if item is not case)
+        ET.SubElement(other, "properties").append(prop)
+    else:
+        fields = prop.get("value").split()
+        index, value = {
+            "channel": (2, "api" if channel == "pgwire" else "pgwire"),
+            "front-group": (4, "X25519"),
+            "back-group": (6, "X25519MLKEM768"),
+            "back-tls": (5, "-"),
+            "back-cipher": (10, "TLS_AES_128_GCM_SHA256"),
+            "no-response": (7, "0"),
+            "disconnect": (8, "CC"),
+            "data-on-denial": (7, "124"),
+        }[change]
+        fields[index] = value
+        prop.set("value", " ".join(fields))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="relay"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
+def test_derived_inventory_matches_pytest_collection(focus, backend):
+    # Catch missing or renamed evidence before starting any voter. The
+    # recovery CI environment does not install the E2E xdist scheduler.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "--color=no",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:e2e_scheduler",
+            "test_context_sources_auth.py",
+            "-k",
+            backend,
+        ],
+        cwd=local.E2E,
+        env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout
+    cases = [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith("test_context_sources_auth.py::")
+    ]
+    assert sorted(cases) == sorted(local.expected_cases(local.FOCUSED[focus]))
+
+
+def test_exact_inventory(tmp_path):
+    path = tmp_path / "report.xml"
+    for matrix, size in (
+        (local.SERVER, 59),
+        (local.SIGNED_SERVER, 61),
+        (local.ARCHIVE, 1),
+        (local.SDK_RECOVERY, 18),
+    ):
+        names = sorted(local.expected_cases(matrix))
+        assert len(names) == size
+        results(path, reversed(names))
+        expected = TIMINGS if matrix is local.SIGNED_SERVER else {}
+        cases, metrics = local.verify_results(path, matrix)
+        if matrix in (local.SERVER, local.SIGNED_SERVER):
+            assert len(metrics.pop("relay_sessions")) == 15
+            assert len(metrics.pop("issuer_tls")) == 18
+        assert (cases, metrics) == (names, expected)
+    assert local.expected_cases(local.ARCHIVE) < local.expected_cases(
+        local.SDK_RECOVERY
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "misplaced",
+        "nan",
+        "inf",
+        "-1",
+        "0",
+        "invalid",
+        "inconsistent",
+    ],
+)
+def test_reject_invalid_cutover_evidence(tmp_path, change):
+    path = tmp_path / "report.xml"
+    suite = results(path, sorted(local.expected_cases(local.SIGNED_SERVER)))
+    case = next(
+        item for item in suite if item.get("name") == local.CUTOVER_CASE.split("::")[1]
+    )
+    properties = case.find("properties")
+    if change == "missing":
+        properties.remove(properties[0])
+    elif change == "duplicate":
+        properties.append(properties[0])
+    elif change == "misplaced":
+        other = next(item for item in suite if item is not case)
+        other.append(properties)
+    elif change == "inconsistent":
+        properties[2].set("value", "11")
+    else:
+        properties[0].set("value", change)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError):
+        local.verify_results(path, local.SIGNED_SERVER)
+
+
+def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(local.SIGNED_SERVER))
+    properties = next(
+        item for item in suite if item.get("name") == local.CUTOVER_CASE.split("::")[1]
+    ).find("properties")
+    # Exercise the 1 ms rounding allowance on a complete inventory.
+    properties[2].set("value", "10.876")
+    ET.SubElement(properties, "property", name="debug", value="omit this")
+    ET.ElementTree(suite).write(path)
+    _, measurements = local.verify_results(path, local.SIGNED_SERVER)
+    assert len(measurements.pop("relay_sessions")) == 15
+    assert len(measurements.pop("issuer_tls")) == 18
+    assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
+
+
+@pytest.mark.parametrize("outcome", ["failure", "error", "skipped"])
+def test_unsuccessful_case(tmp_path, outcome):
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(local.SERVER))
+    ET.SubElement(suite[0], outcome)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="did not pass"):
+        local.verify_results(path, local.SERVER)
+
+
+@pytest.mark.parametrize("replacement", [None, "duplicate", "substitute"])
+def test_missing_required_case(tmp_path, replacement):
+    path = tmp_path / "report.xml"
+    names = sorted(local.expected_cases(local.SERVER))
+    names.pop()
+    if replacement:
+        names.append(names[0] if replacement == "duplicate" else "other.py::test_other")
+    results(path, names)
+    with pytest.raises(ValueError, match="missing|unexpected"):
+        local.verify_results(path, local.SERVER)
+
+
+@pytest.fixture
+def tools(tmp_path, monkeypatch):
+    for name in ("candidate", "released", "proxy", "utility"):
+        (tmp_path / name).write_bytes(name.encode())
+    monkeypatch.setattr(local.shutil, "which", lambda name: str(tmp_path / "utility"))
+    return (
+        tmp_path / "candidate",
+        tmp_path / "released",
+        tmp_path / "proxy",
+        hashlib.sha256(b"released").hexdigest(),
+    )
+
+
+def test_isolated_projects_and_local_identities(tools, monkeypatch):
+    ambient = {
+        "AWS_PROFILE",
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "GCE_METADATA_HOST",
+        "ANTFLY_PQ_OPENSSL_LIBRARY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+        "ANTFLY_KMS_TEST_TLS_CERT",
+        "PYTEST_ADDOPTS",
+        "ANTFLY_TOKEN",
+    }
+    for key in ambient:
+        monkeypatch.setenv(key, "ambient")
+    calls = []
+
+    def run(directory, matrix, env):
+        assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1"
+        assert ambient.isdisjoint(env)
+        assert env["ANTFLY_BIN"] == env["ANTFLY_BINARY"] == str(tools[0])
+        assert env["ANTFLY_RELEASED_LAKE_BIN"] == str(tools[1])
+        assert (
+            env["ANTFLY_ISSUER_PROXY"]
+            == env["ANTFLY_KMS_TEST_TLS_PROXY"]
+            == env["ANTFLY_S3_TEST_TLS_PROXY"]
+            == str(tools[2])
+        )
+        assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        calls.append(directory)
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    report = local.qualify(*tools)
+    assert calls == [local.E2E, local.EMBEDDED]
+    assert report["scope"] == "local-loopback"
+    assert len(report["passed"]) == 60
+    assert "signed_recovery" not in report
+    assert report["sha256"]["released"] == tools[3]
+
+
+@pytest.mark.parametrize("change", ["copy", "same", "digest"])
+def test_reject_unqualified_writer_before_start(tools, monkeypatch, change):
+    binary, released, proxy, digest = tools
+    if change == "copy":
+        released.write_bytes(binary.read_bytes())
+    elif change == "same":
+        released = binary
+    else:
+        digest = "0" * 64
+    monkeypatch.setattr(local, "run_suite", lambda *args: pytest.fail("started"))
+    with pytest.raises(ValueError, match="released"):
+        local.qualify(binary, released, proxy, digest)
+
+
+def test_build_replaced_during_run(tools, monkeypatch):
+    def run(directory, matrix, env):
+        tools[0].write_bytes(b"another build")
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    with pytest.raises(ValueError, match="changed during"):
+        local.qualify(*tools)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
+    tools, monkeypatch, tmp_path, replace
+):
+    library = tmp_path / "libcrypto"
+    library.write_bytes(b"local library")
+
+    def run(directory, matrix, env):
+        assert env["ANTFLY_PQ_OPENSSL_LIBRARY"] == str(library.resolve())
+        if directory == local.E2E:
+            assert matrix is local.SIGNED_SERVER
+            if replace:
+                library.write_bytes(b"other")
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if replace:
+        with pytest.raises(ValueError, match="changed during qualification"):
+            local.qualify(*tools, openssl_library=library)
+        return
+    report = local.qualify(*tools, openssl_library=library)
+    assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
+    assert len(report["passed"]) == 62
+    assert report["signed_recovery"] == TIMINGS
+    for coordinator in ("data", "metadata"):
+        assert (
+            f"test_hosted_backup_signers.py::test_hosted_native_backup_round_trips_with_two_signatures[{coordinator}]"
+            in report["passed"]
+        )
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, replace):
+    library = tmp_path / "libantfly"
+    library.write_bytes(b"embedded")
+    monkeypatch.setenv("ANTFLY_LIBRARY", "ambient")
+
+    def run(directory, matrix, env):
+        if directory == local.EMBEDDED:
+            assert matrix is local.SDK_RECOVERY
+            assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+            assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+            assert env["PYTHONPATH"] == str(local.EMBEDDED.parent / "src")
+            if replace:
+                library.write_bytes(b"changed")
+        else:
+            assert "ANTFLY_LIBRARY" not in env
+        return sorted(
+            local.expected_cases(matrix)
+        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if replace:
+        with pytest.raises(ValueError, match="changed during qualification"):
+            local.qualify(*tools, embedded_library=library)
+        return
+    report = local.qualify(*tools, embedded_library=library)
+    assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
+    assert set(local.expected_cases(local.SDK_RECOVERY)) <= set(report["passed"])
+
+
+@pytest.mark.parametrize(
+    "focus,count,expected_tools",
+    [
+        ("managed-grants", 5, {"antfly"}),
+        ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
+        ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+        ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
+        ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
+        ("encrypted-quepaxa-derived-grants", 27, {"antfly"}),
+        ("encrypted-raft-derived-grants", 38, {"antfly"}),
+        ("encrypted-derived-grants", 24, {"antfly"}),
+        ("checkpoint-verifier-archive", 10, {"antfly"}),
+        ("encrypted-replica-recovery", 51, {"antfly"}),
+        ("encrypted-session-expiry", 2, {"antfly"}),
+        ("encrypted-session-continuity", 2, {"antfly"}),
+        ("encrypted-sql-owners", 16, {"antfly"}),
+        ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
+        ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("tenant-fleet-recovery", 3, {"antfly", "tenant_sdk"}),
+        ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("ranked-grant-revocation", 2, {"antfly", "go"}),
+        ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
+        ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
+        ("encrypted-native-archives", 4, {"antfly"}),
+        ("encrypted-managed-rotation", 1, {"antfly"}),
+        ("encrypted-standby-recovery", 3, {"antfly"}),
+        ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+    ],
+)
+def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
+    monkeypatch.setenv("ANTFLY_ISSUER_PROXY", "ambient")
+    monkeypatch.setenv("ANTFLY_GO_TLS_PROBE", "probe")
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
+    monkeypatch.setenv("ANTFLY_PRE_FIELD_ROLES_BIN", "ambient")
+    monkeypatch.setenv("AWS_PROFILE", "ambient")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
+    monkeypatch.setenv("ANTFLY_MANAGED_RAFT_TEST_BIN", "ambient")
+    matrix = local.FOCUSED[focus]
+    expected = local.expected_cases(matrix)
+    assert len(expected) == count
+    if focus.endswith("checkpoints") or focus in (
+        local.PEER_FOCUS,
+        local.PEER_DISK_FOCUS,
+    ):
+        assert expected <= local.expected_cases(local.SERVER)
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == local.E2E
+        if focus == "managed-snapshot-tls":
+            assert env["ANTFLY_MANAGED_RAFT_TEST_BIN"] == str(tools[0])
+            assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
+        else:
+            assert env["ANTFLY_BIN"] == str(tools[0])
+            assert "ANTFLY_MANAGED_RAFT_TEST_BIN" not in env
+        assert not {
+            "ANTFLY_PRE_FIELD_ROLES_BIN",
+            "AWS_PROFILE",
+            "PYTEST_ADDOPTS",
+            "ANTFLY_RELEASED_LAKE_BIN",
+            "ANTFLY_S3_TEST_TLS_PROXY",
+        }.intersection(env)
+        assert ("ANTFLY_ISSUER_GO" in env) == ("go" in expected_tools)
+        if focus == local.ISSUER_FOCUS:
+            assert env["ANTFLY_ISSUER_PROXY"] == str(tools[2])
+            assert env["ANTFLY_ISSUER_GO"] == str(tools[0].parent / "utility")
+        else:
+            assert "ANTFLY_ISSUER_PROXY" not in env
+        assert ("ANTFLY_GO_TLS_PROBE" in env) == (focus == local.GO_TLS_FOCUS)
+        assert ("ANTFLY_TENANT_SDK_PROBE" in env) == ("tenant_sdk" in expected_tools)
+        assert ("ANTFLY_HAPROXY" in env) == ("haproxy" in expected_tools)
+        assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
+        assert command[command.index("-p") + 1] == "no:cacheprovider"
+        selectors = {arg for arg in command if ".py::" in arg}
+        if focus in local.DERIVED_BACKENDS:
+            backend = local.DERIVED_BACKENDS[focus]
+            assert command[-3:] == ["test_context_sources_auth.py", "-k", backend]
+        else:
+            assert selectors == {
+                name.split("[")[0]
+                if "column_replacement" in name
+                or "multi_roster_retirement" in name
+                or focus
+                in (
+                    local.REPLICA_FOCUS,
+                    local.PEER_FOCUS,
+                    local.PEER_DISK_FOCUS,
+                    local.TENANT_FOCUS,
+                    local.TENANT_STORAGE_FOCUS,
+                    local.TENANT_CHAIN_FOCUS,
+                    local.TENANT_FLEET_FOCUS,
+                    local.TENANT_VOLUME_FOCUS,
+                    local.GO_TLS_FOCUS,
+                    local.ISSUER_FOCUS,
+                    local.RANKED_FOCUS,
+                )
+                else name
+                for name in expected
+            }
+        path = next(
+            arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
+        )
+        mounted = focus in (
+            local.PEER_DISK_FOCUS,
+            local.DERIVED_FOCUS,
+            local.ROTATION_FOCUS,
+            local.STANDBY_FOCUS,
+            "managed-encrypted-checkpoints",
+            local.REPLICA_FOCUS,
+            local.SESSION_FOCUS,
+            local.CONTINUITY_FOCUS,
+            local.NATIVE_FOCUS,
+            local.TENANT_FOCUS,
+            local.TENANT_VOLUME_FOCUS,
+            local.OWNER_FOCUS,
+        )
+        assert env.get("ANTFLY_E2E_QUEPAXA") == (
+            "1"
+            if focus
+            in (
+                local.REPLICA_FOCUS,
+                local.SESSION_FOCUS,
+                local.CONTINUITY_FOCUS,
+                local.NATIVE_FOCUS,
+                local.PEER_FOCUS,
+                local.PEER_DISK_FOCUS,
+                local.OWNER_FOCUS,
+                local.QUEPAXA_DERIVED_FOCUS,
+                local.TENANT_STORAGE_FOCUS,
+                local.TENANT_CHAIN_FOCUS,
+                local.TENANT_FLEET_FOCUS,
+                local.TENANT_VOLUME_FOCUS,
+            )
+            else None
+        )
+        assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
+        results(path, expected, volume=mounted)
+        calls.append(command)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    report = local.qualify_focused(
+        tools[0], focus, proxy=tools[2] if focus == local.ISSUER_FOCUS else None
+    )
+    if focus == local.ISSUER_FOCUS:
+        assert set(report["issuer_tls"]) == set(local.ISSUER_VARIANTS)
+        assert (
+            report["issuer_tls"]["classical-kex-direct"]["rejected_offer"]
+            == "CurveP384"
+        )
+        rotated = report["issuer_tls"]["strict-discovery"]["rotated"]
+        assert [row["route"] for row in rotated] == ["discovery", "jwks"]
+        assert all(row["group"] == "SecP384r1MLKEM1024" for row in rotated)
+    assert len(calls) == 1
+    assert report["scope"] == "local-loopback/" + focus
+    if focus == local.PEER_DISK_FOCUS:
+        assert report["peer_recovery"] == {
+            name: dict(backend="raft", verified_directories=42)
+            if "test_data_raft_" in name
+            else dict(backend="quepaxa", verified_directories=24)
+            for name in expected
+        }
+    if focus == local.GO_TLS_FOCUS:
+        sessions = report["relay_sessions"]
+        assert len(sessions) == 15
+        for channel in ("api", "pgwire"):
+            valid = sessions["overlap-new"][channel]
+            assert (
+                valid["frontend"]
+                == valid["upstream"]
+                == dict(
+                    protocol="TLSv1.3",
+                    group="SecP384r1MLKEM1024",
+                    cipher="TLS_AES_256_GCM_SHA384",
+                )
+            )
+            assert valid["response_bytes"] == 124
+            assert sessions["retired-issuer"][channel]["upstream"] == {"rejected": True}
+    if focus in (
+        local.TENANT_STORAGE_FOCUS,
+        local.TENANT_CHAIN_FOCUS,
+        local.TENANT_VOLUME_FOCUS,
+    ):
+        mounted = focus == local.TENANT_VOLUME_FOCUS
+        for source, target in local.TENANT_STORAGE_ROUTES.values():
+            assert report[f"{source}_to_{target}_tenant_recovery"] == {
+                **local.TENANT_COLD,
+                "admitted_members": 2 if focus == local.TENANT_CHAIN_FOCUS else 1,
+                **(
+                    dict(
+                        source_detached=1,
+                        archive_remounts=2,
+                        rewrapped_primary_stores=21,
+                        verified_successor_envelopes=21,
+                    )
+                    if mounted
+                    else {"remounts": 0}
+                ),
+                "migrated_base_rows": 9 if source != target else 0,
+                f"source_{source}_stores": 42,
+                f"target_{target}_stores": 42,
+                f"source_{source}_catalog_stores": 6,
+                f"target_{target}_catalog_stores": 6,
+            }
+    if focus == local.TENANT_FLEET_FOCUS:
+        assert set(report["passed"]) == {
+            local.TENANT_FLEET_CASE,
+            "test_tenant_failover.py::test_protected_tenant_source_lost_commit_reply[raft-protected]",
+            "test_tenant_failover.py::test_protected_tenant_source_lost_commit_reply[quepaxa-protected]",
+        }
+        assert report["tenant_fleet_recovery"] == {
+            ref: dict(local.TENANT_COLD, remounts=0, admitted_members=count)
+            for ref, count in (("chain", 2), ("merged", 1), ("rotated", 1))
+        }
+    if focus == local.TENANT_FOCUS:
+        assert report["tenant_cold_recovery"] == dict(
+            inventory_members=4,
+            admitted_members=1,
+            admitted_end_after=2,
+            restarted_processes=6,
+            remounts=1,
+            readback_rows=138,
+            source_status=403,
+        )
+        assert report["tenant_restore"] == {
+            phase: dict(
+                elapsed_ns=1234,
+                peak_rss_bytes=1234,
+                allocated_bytes=1234,
+                gc_cycles=0,
+                **(
+                    {}
+                    if phase == "export"
+                    else {"verified_source_pin": 1, "source_status": 403}
+                ),
+                **(
+                    {"committed_rows": 4096, "log_head": 64}
+                    if phase.startswith("checkpoint_")
+                    else {}
+                ),
+                **(
+                    {
+                        "committed_rows": 8193,
+                        "log_head": 129,
+                        "readback_rows": 8193,
+                    }
+                    if phase == "verify"
+                    else {}
+                ),
+            )
+            for phase in (
+                "export",
+                "interrupt",
+                "checkpoint_1",
+                "checkpoint_2",
+                "checkpoint_3",
+                "resume",
+                "verify",
+            )
+        }
+    else:
+        assert "tenant_restore" not in report
+    if focus == local.CONTINUITY_FOCUS:
+        assert report["raft_session_continuity"] == continuity_metrics("raft")
+        assert report["quepaxa_session_continuity"] == continuity_metrics("quepaxa")
+        assert "signed_recovery" not in report
+    if focus in (local.REPLICA_FOCUS, local.SESSION_FOCUS):
+        assert report["raft_session_expiry"] == expiry_metrics("raft")
+        assert report["quepaxa_session_expiry"] == expiry_metrics("quepaxa")
+        assert "signed_recovery" not in report
+    if focus in local.VOLUME_FOCUSES:
+        assert report["volume_recovery"] == {
+            "profile": local.volume_profile(),
+            "kernel": local.platform.release(),
+            "architecture": local.platform.machine(),
+            "verified_cases": count,
+            **(
+                dict(
+                    verified_remounts=3 * count,
+                    verified_destination_remounts=count,
+                    verified_archive_remounts=2 * count,
+                )
+                if focus == local.TENANT_VOLUME_FOCUS
+                else {"verified_remounts": count}
+                if focus
+                in (local.NATIVE_FOCUS, local.STANDBY_FOCUS, local.PEER_DISK_FOCUS)
+                else {}
+            ),
+        }
+    else:
+        assert "volume_recovery" not in report
+    assert report["passed"] == sorted(expected)
+    assert set(report["sha256"]) == expected_tools
+    assert "signed_recovery" not in report
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--released", "old"],
+        ["--focus", "managed-grants", "--embedded-library", "sdk"],
+        ["--focus", "managed-checkpoints", "--released", "old"],
+        ["--focus", local.STANDBY_UPGRADE_FOCUS],
+        ["--focus", local.STANDBY_UPGRADE_FOCUS, "--released", "old"],
+    ],
+)
+def test_reject_incomplete_or_ambiguous_scope(monkeypatch, args):
+    monkeypatch.setattr(sys, "argv", ["local_transport", *args])
+    with pytest.raises(SystemExit) as error:
+        local.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "focus,default",
+    [
+        ("managed-snapshot-tls", "managed-raft-recovery-tests"),
+        ("managed-checkpoints", "antfly"),
+    ],
+)
+def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
+    calls = []
+
+    def qualify(binary, selected):
+        calls.append((binary, selected))
+        return {}
+
+    monkeypatch.setattr(local, "qualify_focused", qualify)
+    args = ["local_transport", "--focus", focus]
+    monkeypatch.setattr(sys, "argv", args)
+    local.main()
+    override = tmp_path / "candidate"
+    monkeypatch.setattr(sys, "argv", [*args, "--binary", str(override)])
+    local.main()
+    assert calls == [(local.OUT / "bin" / default, focus), (override, focus)]
+
+
+def volume_evidence(case):
+    # Rotation, disconnect and session evidence can precede the volume
+    # marker. Mutate only the property under test, regardless of case order.
+    for properties in case.findall("properties"):
+        for marker in properties.findall("property"):
+            if marker.get("name") in {
+                "encrypted_checkpoint_volume",
+                "encrypted_archive_destination_remount",
+                "encrypted_standby_verifier_remount",
+            }:
+                return properties, marker
+    raise AssertionError("missing volume fixture")
+
+
+@pytest.mark.parametrize(
+    "focus",
+    [
+        "managed-encrypted-checkpoints",
+        *local.RELEASE_FOCUSES,
+        local.PEER_DISK_FOCUS,
+        local.DERIVED_FOCUS,
+        local.REPLICA_FOCUS,
+        local.NATIVE_FOCUS,
+        local.ROTATION_FOCUS,
+        local.STANDBY_FOCUS,
+        local.TENANT_VOLUME_FOCUS,
+    ],
+)
+def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, focus):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[focus]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    properties, marker = volume_evidence(suite[0])
+    properties.remove(marker)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize(
+    "case_name", sorted(local.expected_cases(local.FOCUSED[local.PEER_DISK_FOCUS]))
+)
+@pytest.mark.parametrize(
+    "change", ["missing", "duplicate", "wrong-backend", "incomplete"]
+)
+def test_peer_recovery_requires_each_voter_store(tmp_path, case_name, change):
+    matrix = local.FOCUSED[local.PEER_DISK_FOCUS]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(item for item in suite if item.get("name") == case_name.split("::")[1])
+    props = case.find("properties")
+    receipt = props.find("property[@name='peer_recovery']")
+    if change == "missing":
+        props.remove(receipt)
+    elif change == "duplicate":
+        props.append(receipt)
+    elif change == "wrong-backend":
+        receipt.set(
+            "value", "quepaxa:24" if "test_data_raft_" in case_name else "raft:42"
+        )
+    else:
+        backend, stores = receipt.get("value").split(":")
+        receipt.set("value", f"{backend}:{int(stores) - 1}")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="peer recovery evidence"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["checkpoint-only", "unverified", "duplicate", "conflicting", "other-archive"],
+)
+@pytest.mark.parametrize(
+    "focus", [local.NATIVE_FOCUS, local.STANDBY_FOCUS, local.STANDBY_UPGRADE_FOCUS]
+)
+def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[focus]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    properties = suite[0].find("properties")
+    marker = properties.find("property")
+    if change == "checkpoint-only":
+        marker.set("name", "encrypted_checkpoint_volume")
+    elif change == "other-archive":
+        marker.set(
+            "name",
+            "encrypted_archive_destination_remount"
+            if focus != local.NATIVE_FOCUS
+            else "encrypted_standby_verifier_remount",
+        )
+    elif change == "unverified":
+        marker.set("value", "unverified")
+    elif change == "conflicting":
+        ET.SubElement(
+            properties, "property", name="encrypted_checkpoint_volume", value="verified"
+        )
+    else:
+        properties.append(marker)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize(
+    "host,unexpected",
+    [("linux", "apfs"), ("darwin", "luks2-ext4"), ("linux", "verified")],
+)
+@pytest.mark.parametrize("focus", local.VOLUME_FOCUSES)
+def test_volume_reports_cannot_mix_platforms(
+    tmp_path, monkeypatch, host, unexpected, focus
+):
+    monkeypatch.setattr(local.sys, "platform", host)
+    matrix = local.FOCUSED[focus]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    _, marker = volume_evidence(suite[-1])
+    marker.set("value", unexpected)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(
+            path, matrix, require_volume=focus == "managed-encrypted-checkpoints"
+        )
+
+
+@pytest.mark.parametrize("bad", [None, "0", "2", "01"])
+def test_tenant_checkpoint_requires_pin(tmp_path, bad):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.TENANT_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    node = suite.find(".//property[@name='tenant_checkpoint_2_verified_source_pin']")
+    if bad is None:
+        node.set("name", "unrelated")
+    else:
+        node.set("value", bad)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize(
+    "field,wrong",
+    [
+        ("interrupt_source_status", None),
+        ("checkpoint_1_source_status", "200"),
+        ("checkpoint_2_source_status", "401"),
+        ("checkpoint_3_source_status", "503"),
+        ("resume_source_status", "404"),
+        ("verify_source_status", None),
+        ("checkpoint_1_committed_rows", "4032"),
+        ("checkpoint_2_log_head", "63"),
+        ("checkpoint_3_committed_rows", "8193"),
+        ("verify_committed_rows", "8192"),
+        ("verify_log_head", "128"),
+        ("verify_readback_rows", "8192"),
+        ("verify_readback_rows", None),
+        ("cold_inventory_members", "1"),
+        ("cold_restarted_processes", "5"),
+        ("cold_remounts", None),
+        ("cold_readback_rows", "137"),
+        ("cold_source_status", "200"),
+    ],
+)
+def test_tenant_restore_requires_complete_readback(tmp_path, field, wrong):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.TENANT_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    node = suite.find(f".//property[@name='tenant_{field}']")
+    if wrong is None:
+        node.set("name", "unrelated")
+    else:
+        node.set("value", wrong)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize("bad", ["missing", "duplicate", "unknown", "0", "nan", "-1"])
+def test_tenant_phase_evidence(tmp_path, bad):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.TENANT_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    node = suite.find(".//property[@name='tenant_resume_peak_rss_bytes']")
+    if bad == "duplicate":
+        case = next(case for case in suite if case.get("name").endswith("[large]"))
+        case.find("properties").append(node)
+    elif bad == "unknown":
+        node.set("name", "tenant_resume_estimate")
+    elif bad == "missing":
+        node.set("name", "unrelated")
+    else:
+        node.set("value", bad)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "focus,setting",
+    [
+        (local.TENANT_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.TENANT_STORAGE_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.TENANT_CHAIN_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.TENANT_FLEET_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.TENANT_VOLUME_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.GO_TLS_FOCUS, "ANTFLY_GO_TLS_PROBE"),
+    ],
+)
+def test_sdk_focus_requires_explicit_probe(tools, monkeypatch, focus, setting):
+    monkeypatch.delenv(setting, raising=False)
+    with pytest.raises(ValueError, match=setting):
+        local.qualify_focused(tools[0], focus)
+
+
+@pytest.mark.parametrize(
+    "backend,field,value",
+    [
+        ("raft", "original_voter", "3"),
+        ("raft", "admitting_voter", "4"),
+        ("raft", "initial_denial_ns", "30"),
+        ("raft", "restart_denial_ns", "41"),
+        ("raft", "poll_start_ns", "60000000000"),
+        ("raft", "admitted_ns", "59999999999"),
+        ("raft", "admitted_ns", "150000000041"),
+        ("raft", "quota_denials", "1"),
+        ("raft", "probe", "persistent"),
+        ("raft", "original_voter", "01"),
+        ("raft", "original_voter", "duplicate"),
+        ("quepaxa", "admitted_ns", "150000000041"),
+        ("quepaxa", "second_poll_start_ns", "60000000000"),
+        ("quepaxa", "second_quota_denials", "0"),
+        ("quepaxa", "second_quota_denials", None),
+        ("quepaxa", "fresh_admitted_ns", "119999999999"),
+        ("quepaxa", "fresh_admitted_ns", "151000000001"),
+        ("quepaxa", "fresh_admitted_ns", "60000000000"),
+        ("quepaxa", "fresh_admitted_ns", None),
+        ("quepaxa", "probe", "fresh"),
+        ("quepaxa", "poll_start_ns", "-1"),
+    ],
+)
+def test_session_quota_evidence(tmp_path, backend, field, value):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.SESSION_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    props = suite.find(
+        f"./testcase[@name='test_encrypted_{backend}_session_expiry']/properties"
+    )
+    node = props.find(f"property[@name='session_expiry_{field}']")
+    if value is None:
+        props.remove(node)
+    elif value == "duplicate":
+        props.append(node)
+    else:
+        node.set("value", value)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("focus", [local.SESSION_FOCUS, local.CONTINUITY_FOCUS])
+@pytest.mark.parametrize("overrun_ns", [0, 1])
+def test_quepaxa_detached_abort_and_rollback_deadlines(tmp_path, focus, overrun_ns):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[focus]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(c for c in suite if "quepaxa" in c.get("name"))
+    # Shift both admissions together so a late initial admission cannot
+    # fail merely because the subsequent rollback interval became shorter.
+    for prop in case.findall("./properties/property"):
+        if prop.get("name") in {
+            "session_expiry_admitted_ns",
+            "session_expiry_second_poll_start_ns",
+            "session_expiry_fresh_admitted_ns",
+        }:
+            prop.set("value", str(int(prop.get("value")) + 90_000_000_040 + overrun_ns))
+    ET.ElementTree(suite).write(path)
+    if overrun_ns:
+        with pytest.raises(ValueError, match="session expiry measurements"):
+            local.verify_results(path, matrix)
+    else:
+        local.verify_results(path, matrix)
+
+
+def test_expiry_evidence_must_come_from_a_session_case(tmp_path):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    props = suite.find(
+        "./testcase[@name='test_encrypted_quepaxa_metadata_sessions']/properties"
+    )
+    ET.SubElement(props, "property", name="session_expiry_probe", value="fresh")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "backend,field,value",
+    [
+        ("raft", "second_poll_start_ns", "60000000000"),
+        ("raft", "persistent_admitted_ns", "119999999999"),
+        ("raft", "persistent_admitted_ns", "151000000001"),
+        ("raft", "second_quota_denials", "0"),
+        ("quepaxa", "quota_denials", "2"),
+        ("quepaxa", "probe", "persistent"),
+        ("quepaxa", "fresh_admitted_ns", "60000000000"),
+    ],
+)
+def test_session_continuity_requires_both_intervals(tmp_path, backend, field, value):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.CONTINUITY_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(
+        name for name, owner in local.CONTINUITY_CASES.items() if owner == backend
+    )
+    node = suite.find(
+        f"./testcase[@name='{case}']/properties/property[@name='session_expiry_{field}']"
+    )
+    node.set("value", value)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "focus, consensus",
+    [(local.RAFT_DERIVED_FOCUS, "Raft"), (local.QUEPAXA_DERIVED_FOCUS, "QuePaxa")],
+)
+@pytest.mark.parametrize("change", ["missing", "duplicate", "wrong", "foreign"])
+def test_derived_storage_evidence(tmp_path, change, focus, consensus):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[focus]
+    suite = results(path, local.expected_cases(matrix))
+    properties = suite[0].find("properties")
+    marker = properties.find("property")
+    if change == "missing":
+        properties.remove(marker)
+    elif change == "duplicate":
+        properties.append(marker)
+    elif change == "foreign":
+        marker.set(
+            "name",
+            "raft_derived_storage"
+            if consensus == "QuePaxa"
+            else "quepaxa_derived_storage",
+        )
+    else:
+        marker.set("value", "unverified")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match=f"{consensus} storage evidence"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "missing", "wrong", "candidate", "replaced"]
+)
+@pytest.mark.parametrize("focus", local.RELEASE_FOCUSES)
+def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
+    binary, old, _, pin = tools
+    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
+    monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
+
+    def run(directory, matrix, env):
+        assert change in ("none", "replaced")
+        assert directory == local.E2E
+        assert env["ANTFLY_BIN"] == str(binary)
+        assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
+        assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
+        assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
+        if change == "replaced":
+            old.write_bytes(b"different")
+        return sorted(local.expected_cases(matrix)), {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if change == "candidate":
+        old.write_bytes(binary.read_bytes())
+        pin = hashlib.sha256(binary.read_bytes()).hexdigest()
+    elif change == "wrong":
+        pin = "0" * 64
+    elif change == "missing":
+        pin = None
+    if change != "none":
+        with pytest.raises(ValueError, match="requires|pinned|copy|changed"):
+            local.qualify_focused(binary, focus, released=old, released_sha256=pin)
+        return
+    report = local.qualify_focused(binary, focus, released=old, released_sha256=pin)
+    assert report["sha256"]["released"] == pin
+    assert report["volume_recovery"]["verified_cases"] == (
+        1 if focus == local.STANDBY_UPGRADE_FOCUS else 4
+    )
+    assert report["volume_recovery"].get("verified_remounts", 0) == int(
+        focus == local.STANDBY_UPGRADE_FOCUS
+    )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], ["raft:1:2:6"] * 2, ["quepaxa:1:2:6"], ["raft:1:1:6"], ["raft:1:2:5"]],
+)
+def test_commit_disconnect_requires_new_owner_and_all_catalog_keys(tmp_path, values):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    _, report = local.verify_results(path, matrix)
+    assert set(report["commit_disconnect"]) == {"raft", "quepaxa"}
+    props = suite.find(
+        "./testcase[@name='test_encrypted_commit_disconnect_cold_receipt[raft]']/properties"
+    )
+    props.clear()
+    for value in values:
+        ET.SubElement(props, "property", name="commit_disconnect", value=value)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="commit disconnect"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        None,
+        "[]",
+        "[[1,15],[1,26],[2,48]]",
+        "[[1,15],[2,15],[3,48]]",
+        "[[true,15],[2,26],[3,48]]",
+        "[[1,15],[2,26],[3,18446744073709551616]]",
+    ],
+)
+@pytest.mark.parametrize("backend", ["Raft", "QuePaxa"])
+def test_replica_report_requires_distinct_rolling_voters_and_advancing_cuts(
+    tmp_path, evidence, backend
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    _, report = local.verify_results(path, matrix)
+    key = f"{backend.lower()}_catalog_rotation"
+    assert report[key][-1] == {"voter": 2, "applied_through": 48}
+    props = suite.find(
+        f"./testcase[@name='test_encrypted_{backend.lower()}_rolling_catalog_rotation']/properties"
+    )
+    props.clear()
+    if evidence is not None:
+        ET.SubElement(props, "property", name=key, value=evidence)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match=f"{backend} catalog rotation"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("route", local.TENANT_STORAGE_ROUTES)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "repeat",
+        "wrong_backend",
+        "count",
+        "remount",
+        "readback",
+        "migration",
+        "catalog",
+    ],
+)
+def test_protected_tenant_requires_authenticated_stores(tmp_path, route, fault):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.TENANT_STORAGE_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    source, backend = local.TENANT_STORAGE_ROUTES[route]
+    case = next(c for c in suite if c.get("name").endswith(f"[{route}]"))
+    node = case.find(f".//property[@name='tenant_cold_target_{backend}_stores']")
+    if fault == "missing":
+        node.set("name", "unrelated")
+    elif fault == "repeat":
+        node.set("name", f"tenant_cold_source_{source}_stores")
+    elif fault == "wrong_backend":
+        other = "raft" if backend == "quepaxa" else "quepaxa"
+        node.set("name", f"tenant_cold_target_{other}_stores")
+    elif fault == "count":
+        node.set("value", "41")
+    elif fault == "catalog":
+        case.find(
+            f".//property[@name='tenant_cold_source_{source}_catalog_stores']"
+        ).set("value", "5")
+    else:
+        field = {
+            "remount": "remounts",
+            "readback": "readback_rows",
+            "migration": "migrated_base_rows",
+        }[fault]
+        case.find(f".//property[@name='tenant_cold_{field}']").set("value", "1")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("route", local.TENANT_STORAGE_ROUTES)
+@pytest.mark.parametrize(
+    "field",
+    [
+        "remounts",
+        "archive_remounts",
+        "source_detached",
+        "rewrapped_primary_stores",
+        "verified_successor_envelopes",
+    ],
+)
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong"])
+def test_mounted_tenant_requires_detach_evidence(tmp_path, route, field, fault):
+    path = tmp_path / "mounted.xml"
+    matrix = local.FOCUSED[local.TENANT_VOLUME_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(c for c in suite if c.get("name").endswith(f"[{route}]"))
+    properties = case.find("properties")
+    marker = properties.find(f"property[@name='tenant_cold_{field}']")
+    if fault == "missing":
+        properties.remove(marker)
+    elif fault == "duplicate":
+        properties.append(marker)
+    else:
+        marker.set("value", "1" if field == "archive_remounts" else "0")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("field", ["admitted_members", "admitted_end_after"])
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "standalone"])
+def test_chain_receipt_requires_both_inputs_at_terminal_cursor(tmp_path, field, fault):
+    path = tmp_path / "chain.xml"
+    matrix = local.FOCUSED[local.TENANT_CHAIN_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    properties = suite[0].find("properties")
+    marker = properties.find(f"property[@name='tenant_cold_{field}']")
+    if fault == "missing":
+        properties.remove(marker)
+    elif fault == "duplicate":
+        properties.append(marker)
+    else:
+        marker.set("value", "1")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("generation", ["chain", "merged", "rotated"])
+@pytest.mark.parametrize("field", sorted(local.TENANT_COLD))
+@pytest.mark.parametrize("fault", ["missing", "changed", "duplicate"])
+def test_tenant_fleet_requires_each_observation(tmp_path, generation, field, fault):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.TENANT_FLEET_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    props = suite.find(".//properties")
+    node = props.find(f"property[@name='tenant_cold_{generation}_{field}']")
+    if fault == "missing":
+        props.remove(node)
+    elif fault == "changed":
+        node.set("value", str(int(node.get("value")) + 1))
+    else:
+        ET.SubElement(props, "property", node.attrib)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("variant", sorted(local.ISSUER_VARIANTS))
+@pytest.mark.parametrize(
+    "change",
+    ["missing", "extra", "wrong-policy", "swapped", "wrong-offer", "wrong-kind"],
+)
+def test_issuer_evidence_binds_route_policy_and_rotation(tmp_path, variant, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.ISSUER_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.get("name").endswith(f"[{variant}]"))
+    props = case.find("properties")
+    last = props[-1]
+    if change == "missing":
+        props.remove(last)
+    elif change == "extra":
+        props.append(last)
+    elif change == "wrong-kind":
+        last.set(
+            "name",
+            "issuer_rejection"
+            if last.get("name") == "issuer_session"
+            else "issuer_session",
+        )
+    elif change == "swapped":
+        other = next(item for item in suite if item is not case)
+        last.set("value", other.find("properties")[0].get("value"))
+    else:
+        _, policy, group, _, _ = local.ISSUER_VARIANTS[variant]
+        last.set(
+            "value",
+            last.get("value").replace(
+                policy if change == "wrong-policy" else group, "unknown"
+            ),
+        )
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="issuer"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("mode", ["direct", "discovery"])
+def test_issuer_rejects_replayed_initial_download(tmp_path, mode):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.ISSUER_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.get("name").endswith(f"[strict-{mode}]"))
+    props = case.find("properties")
+    props[-1].set("value", props[len(props) // 2 - 1].get("value"))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid issuer session"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "variant,field,replacement",
+    [
+        ("strict-discovery", "TLS 1.3", "TLS 1.2"),
+        ("strict-direct", "TLS_AES_128_GCM_SHA256", "unknown"),
+        ("default-discovery", "GET jwks", "GET discovery"),
+        ("mlkem1024-direct", "GET jwks", "POST jwks"),
+        ("classical-cert-direct", "signature", "group"),
+        ("strict-smaller-discovery", "group", "signature"),
+    ],
+)
+def test_issuer_rejects_wrong_handshake_or_http_evidence(
+    tmp_path, variant, field, replacement
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.ISSUER_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.get("name").endswith(f"[{variant}]"))
+    final = case.find("properties")[-1]
+    value = final.get("value")
+    assert field in value
+    final.set("value", value.replace(field, replacement))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="issuer"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("change", ["missing", "repeated", "swapped", "wrong-engine"])
+def test_ranked_revocation_requires_both_model_checks_and_credential(tmp_path, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.RANKED_FOCUS]
+    suite = results(path, sorted(local.expected_cases(matrix)))
+    _, report = local.verify_results(path, matrix)
+    assert set(report["ranked_revocation"]) == {"local", "lite"}
+    props = suite[0].find("properties")
+    if change == "missing":
+        props.remove(props[0])
+    elif change == "repeated":
+        props.append(props[0])
+    elif change == "swapped":
+        props[0], props[1] = props[1], props[0]
+    else:
+        props[-1].set("value", suite[1].find("properties")[-1].get("value"))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="ranked revocation"):
+        local.verify_results(path, matrix)

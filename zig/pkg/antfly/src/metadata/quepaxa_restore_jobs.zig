@@ -218,7 +218,7 @@ pub fn Store(comptime Group: type) type {
             if (required > catalog.table_topology_version) {
                 const active = (try group.store.topologyActivation(token.group)) orelse
                     return error.TableTopologyProtocolUpgradeRequired;
-                if (required > catalog.restore_topology_version or !active.satisfies(group.topologyActivation(required))) {
+                if (catalog.restoreTopologyDecoderVersion(required) == null or !active.satisfies(group.topologyActivation(required))) {
                     std.log.debug("QuePaxa restore command={s} requires decoder={} active={} limit={}", .{ @tagName(command), required, active.version, catalog.restore_topology_version });
                     return error.TableTopologyProtocolUpgradeRequired;
                 }

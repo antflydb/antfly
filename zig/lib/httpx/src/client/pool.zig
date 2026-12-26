@@ -158,6 +158,8 @@ pub const TlsPoolContext = struct {
     address_filter: ?AddressFilter = null,
     verify_ssl: bool,
     ca_file: ?[]const u8 = null,
+    key_exchange_policy: @FieldType(TlsConfig, "key_exchange_policy") = .hybrid_on_tls,
+    handshake_observer: @FieldType(TlsConfig, "handshake_observer") = null,
 };
 
 /// Pooled TLS connection bundle.
@@ -216,6 +218,8 @@ pub const TlsConnection = struct {
         // live at its final heap address — which it does.
         var tls_cfg = if (ctx.verify_ssl) TlsConfig.init(allocator) else TlsConfig.insecure(allocator);
         tls_cfg.ca_file = ctx.ca_file;
+        tls_cfg.key_exchange_policy = ctx.key_exchange_policy;
+        tls_cfg.handshake_observer = ctx.handshake_observer;
         entry.session = TlsSession.init(tls_cfg, io);
         errdefer entry.session.deinit();
 

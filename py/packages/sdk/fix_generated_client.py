@@ -58,6 +58,7 @@ KEYWORD_ONLY_FIELDS = {
         "content_aware",
         "detector",
         "preserve_from",
+        "compare_with",
         "recovery_render",
     ),
     "aggregation_request": ("from_",),

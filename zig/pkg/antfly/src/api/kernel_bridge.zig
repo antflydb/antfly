@@ -501,7 +501,8 @@ const OpaqueHttpxHandler = struct {
                 .restore => {
                     const routes = @import("http_routes.zig");
                     const schema_mutation = (entry.method == .patch or entry.method == .put) and routes.isPublicTableSchemaPath(path);
-                    if (!schema_mutation and !routes.isRestoreWorkerPath(path) and !routes.isAgentCatalogPath(path) and !routes.isSecretCatalogPath(path) and !routes.isPrivacyControlPath(path)) continue;
+                    const transaction_status = entry.method == .get and routes.isTransactionStatusPath(path);
+                    if (!schema_mutation and !transaction_status and !routes.isRestoreWorkerPath(path) and !routes.isAgentCatalogPath(path) and !routes.isSecretCatalogPath(path) and !routes.isPrivacyControlPath(path)) continue;
                 },
             }
             const route = try alloc.create(RuntimeRoute);
@@ -925,14 +926,16 @@ test "linked transport admits a streaming body before the kernel pulls it" {
     try std.testing.expectEqual(@as(usize, 1), body_state.calls);
 }
 
-/// The metadata listener exposes public APIs and these two authenticated
-/// control routes, while continuing to exclude data-node and group protocols.
+/// Expose public routes and the protected identity and privacy controls.
+/// Keep contextual data-node and group protocols off the metadata listener.
 pub fn isMetadataApiPath(path: []const u8) bool {
     const routes = @import("http_routes.zig").Routes;
-    return isGeneratedPublicPath(path) or std.mem.eql(u8, path, routes.privacy_control_pattern) or std.mem.eql(u8, path, routes.privacy_scan_control_pattern);
+    return isGeneratedPublicPath(path) or std.mem.startsWith(u8, path, "/identity/v1/directories/") or std.mem.eql(u8, path, routes.privacy_control_pattern) or std.mem.eql(u8, path, routes.privacy_scan_control_pattern);
 }
 
-test "privacy control routes survive compiled metadata registrar filtering" {
+test "identity and privacy controls survive compiled metadata registrar filtering" {
+    try std.testing.expect(isMetadataApiPath("/identity/v1/directories/:directory/provision"));
+    try std.testing.expect(!isMetadataApiPath("/identity/v1/unrelated"));
     const routes = @import("http_routes.zig").Routes;
     try std.testing.expect(isMetadataApiPath(routes.privacy_control_pattern));
     try std.testing.expect(isMetadataApiPath(routes.privacy_scan_control_pattern));

@@ -458,7 +458,7 @@ pub fn allSourcesComplete(alloc: std.mem.Allocator, txn: anytype, plan: *const M
 
 /// Build the union of requested producer dependencies in O(nodes + edges + roots).
 /// Borrowed names and map storage belong to the caller's scratch allocator.
-fn sourceClosure(scratch: std.mem.Allocator, requirements: *const @import("artifact_completion_plan.zig").Plan, artifacts: []const []const u8, budget: ?*@import("artifact_scan_budget.zig").Budget) !std.StringHashMapUnmanaged(void) {
+fn sourceClosure(scratch: std.mem.Allocator, requirements: *const @import("artifact_completion_plan.zig").Plan, artifacts: []const []const u8, budget: ?*@import("artifact_scan_budget.zig").Budget) !std.StringHashMapUnmanaged(bool) {
     const Link = struct { upstream: []const u8, next: ?usize };
     var heads: std.StringHashMapUnmanaged(usize) = .empty;
     var links: std.ArrayList(Link) = .empty;
@@ -473,12 +473,15 @@ fn sourceClosure(scratch: std.mem.Allocator, requirements: *const @import("artif
             head.value_ptr.* = links.items.len - 1;
         }
     }
-    var relevant: std.StringHashMapUnmanaged(void) = .empty;
+    var relevant: std.StringHashMapUnmanaged(bool) = .empty;
     var work: std.ArrayList([]const u8) = .empty;
     for (artifacts) |artifact| {
         if (budget) |b| try b.consume(artifact.len);
         const found = try relevant.getOrPut(scratch, artifact);
-        if (!found.found_existing) try work.append(scratch, artifact);
+        if (!found.found_existing) {
+            found.value_ptr.* = false;
+            try work.append(scratch, artifact);
+        }
     }
     while (work.pop()) |name| {
         var next = heads.get(name);
@@ -486,7 +489,10 @@ fn sourceClosure(scratch: std.mem.Allocator, requirements: *const @import("artif
             const link = links.items[position];
             if (budget) |b| try b.consume(link.upstream.len);
             const found = try relevant.getOrPut(scratch, link.upstream);
-            if (!found.found_existing) try work.append(scratch, link.upstream);
+            if (!found.found_existing) {
+                found.value_ptr.* = false;
+                try work.append(scratch, link.upstream);
+            }
             next = link.next;
         }
     }
@@ -496,6 +502,18 @@ fn sourceClosure(scratch: std.mem.Allocator, requirements: *const @import("artif
 /// Check only the producer closure consumed by this read. Catalog, authority,
 /// baseline and root fences remain shared; sibling producer debt is irrelevant.
 pub fn sourcesComplete(alloc: std.mem.Allocator, txn: anytype, plan: *const Manager.WritePlanSnapshot, root: u128, artifacts: []const []const u8, inputs_empty: bool, budget: ?*@import("artifact_scan_budget.zig").Budget) !bool {
+    return checkSources(alloc, txn, plan, root, artifacts, inputs_empty, budget, false);
+}
+
+/// Replica repair needs affirmative publication evidence for each declared
+/// source. Ordinary reads also support authored inputs without a producer.
+pub fn replicaSourcesComplete(alloc: std.mem.Allocator, txn: anytype, plan: *const Manager.WritePlanSnapshot, root: u128, artifacts: []const []const u8) !bool {
+    if (artifacts.len == 0) return false;
+    for (artifacts) |name| if (name.len == 0) return false;
+    return checkSources(alloc, txn, plan, root, artifacts, false, null, true);
+}
+
+fn checkSources(alloc: std.mem.Allocator, txn: anytype, plan: *const Manager.WritePlanSnapshot, root: u128, artifacts: []const []const u8, inputs_empty: bool, budget: ?*@import("artifact_scan_budget.zig").Budget, comptime require_producer: bool) !bool {
     const requirements = if (plan.completion_plan) |*value| value else return false;
     if (budget) |b| try b.check();
     var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
@@ -517,6 +535,13 @@ pub fn sourcesComplete(alloc: std.mem.Allocator, txn: anytype, plan: *const Mana
             authority_checked = true;
         }
         if (try count(txn, &counterKey(current.authority, current.root, node.id)) != 0) return false;
+        if (require_producer) {
+            if (relevant.getPtr(node.artifact)) |matched| matched.* = true;
+            if (relevant.getPtr(node.embedding)) |matched| matched.* = true;
+        }
+    }
+    if (require_producer) {
+        for (artifacts) |name| if (!(relevant.get(name) orelse false)) return false;
     }
     if (budget) |b| try b.check();
     return true;
@@ -1053,11 +1078,18 @@ test "privacy ordered artifact inventory producer readiness isolates streams and
     const Node = @import("artifact_completion_plan.zig").Node;
     const nodes = [_]Node{
         .{ .id = ids[0], .kind = .generated, .scope = .document, .name = "text", .artifact = "text" },
-        .{ .id = ids[1], .kind = .generated, .scope = .document, .name = "graph", .artifact = "relations", .upstream = "text" },
+        .{ .id = ids[1], .kind = .generated, .scope = .document, .name = "graph", .artifact = "relations", .embedding = "dense", .upstream = "text" },
     };
     var plan: Manager.WritePlanSnapshot = .{ .alloc = a, .generation = 1, .dense_fields = &.{}, .sparse_fields = &.{}, .graph_fields = &.{}, .generated_templates = &.{}, .chunk_dependents = &.{}, .artifact_catalogs = .{}, .catalog_empty = @splat(true), .completion_plan = .{ .arena = std.heap.ArenaAllocator.init(a), .catalog = authority.catalog_digest, .digest = authority.catalog_digest, .nodes = &nodes, .providers = &.{}, .definitions = .empty } };
     defer plan.completion_plan.?.deinit();
     try std.testing.expect(try sourceComplete(a, &memory, &plan, 1, "text", false));
+    try std.testing.expect(try replicaSourcesComplete(a, &memory, &plan, 1, &.{"text"}));
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 1, &.{}));
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 1, &.{""}));
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 1, &.{"authored"}));
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 1, &.{ "text", "authored" }));
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 1, &.{"relations"}));
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 2, &.{"text"}));
     try std.testing.expect(try sourcesComplete(a, &memory, &plan, 1, &.{"text"}, false, null));
     try std.testing.expect(!try sourcesComplete(a, &memory, &plan, 1, &.{ "text", "relations" }, false, null));
     try std.testing.expect(!try sourcesComplete(a, &memory, &plan, 2, &.{"text"}, false, null));
@@ -1065,9 +1097,15 @@ test "privacy ordered artifact inventory producer readiness isolates streams and
     try std.testing.expectError(error.ResourceBudgetExceeded, sourcesComplete(a, &memory, &plan, 1, &.{"text"}, false, &closure_limited));
     try std.testing.expect(!try allSourcesComplete(a, &memory, &plan, 1, false, null));
     try std.testing.expect(try settle(&memory, authority, 1, graph, current));
+    try std.testing.expect(try replicaSourcesComplete(a, &memory, &plan, 1, &.{ "dense", "text" }));
+    // A settled embedding cannot discharge the upstream producer.
+    try putNumber(&memory, &counterKey(authority, 1, ids[0]), 1);
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 1, &.{"dense"}));
+    try putNumber(&memory, &counterKey(authority, 1, ids[0]), 0);
     try std.testing.expect(try allSourcesComplete(a, &memory, &plan, 1, false, null));
     try std.testing.expect(!try allSourcesComplete(a, &memory, &plan, 2, false, null));
     try publication.stageAuthority(&memory, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch + 1, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+    try std.testing.expect(!try replicaSourcesComplete(a, &memory, &plan, 1, &.{"dense"}));
     try std.testing.expect(!try allSourcesComplete(a, &memory, &plan, 1, false, null));
     try publication.stageAuthority(&memory, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
     var expired: @import("artifact_scan_budget.zig").Budget = .{ .deadline_ns = 0 };

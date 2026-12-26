@@ -25,12 +25,13 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
 import requests
+from catalog_mutations import create_catalog_table
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
@@ -209,25 +210,21 @@ class AuthApi:
                 raise_request_error_with_logs(err, self._server)
 
     def create_table(self, table_name: str, payload: dict | None = None):
-        body = payload or {"num_shards": 1}
-        deadline = time.monotonic() + AUTH_SETUP_RETRY_TIMEOUT_SECONDS
-        while True:
+        return self.create_table_at(f"/tables/{table_name}", payload)
+
+    def create_table_at(self, path: str, payload: dict | None = None):
+        with self._request_lock:
             raise_if_server_process_exited(self._server)
             try:
-                with self._request_lock:
-                    response = self.s.post(
-                        f"{self.url}/tables/{table_name}", json=body, timeout=30
-                    )
+                response = create_catalog_table(
+                    self.s,
+                    self._url_for(path),
+                    payload or {"num_shards": 1},
+                    timeout_s=AUTH_SETUP_RETRY_TIMEOUT_SECONDS,
+                )
             except requests.RequestException as err:
-                if time.monotonic() >= deadline:
-                    raise_request_error_with_logs(err, self._server)
-                time.sleep(0.1)
-                continue
-            if response.status_code not in (404, 500, 503):
-                return self._check(response)
-            if time.monotonic() >= deadline:
-                return self._check(response)
-            time.sleep(0.1)
+                raise_request_error_with_logs(err, self._server)
+            return self._check(response)
 
     def batch_write(self, table_name: str, payload: dict):
         return self.post(f"/tables/{table_name}/batch", payload)
@@ -249,7 +246,17 @@ class AuthApi:
 
 class StandaloneAuthServer:
     def __init__(
-        self, binary: str, host: str, port: int, *, storage_engine: str | None = None
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        storage_engine: str | None = None,
+        file_keyring: Path | None = None,
+        root_parent: Path | None = None,
+        oauth: dict | list[dict] | None = None,
+        identity: dict | list[dict] | None = None,
+        pgwire_port: int | None = None,
     ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
@@ -257,20 +264,57 @@ class StandaloneAuthServer:
             port = self.port_reservations.reserve_requested(port)
             self.url = f"http://{host}:{port}"
             self.api_url = antfly_public_api_url(self.url)
-            self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-zig-auth-e2e-")
+            self.tempdir = tempfile.TemporaryDirectory(
+                prefix="antfly-zig-auth-e2e-", dir=root_parent
+            )
             setup.callback(self.tempdir.cleanup)
             root = Path(self.tempdir.name)
             self.root = root
             self.log_path = root / "server.log"
             self.log_file = setup.enter_context(self.log_path.open("w"))
             command = _standalone_stateful_command(
-                binary, host=host, port=port, root=root
+                binary, host=host, port=port, root=root, pgwire_port=pgwire_port
             )
             command.extend(["--auth", "true"])
+            if oauth is not None:
+                secrets = root / "oauth-secrets.json"
+                secrets.write_text(
+                    json.dumps(
+                        {
+                            "secrets": [
+                                *(
+                                    [
+                                        {
+                                            "key": "antfly.identity.config",
+                                            "value": json.dumps(identity),
+                                        }
+                                    ]
+                                    if identity is not None
+                                    else []
+                                ),
+                                {
+                                    "key": "antfly.oauth.config",
+                                    "value": json.dumps(oauth),
+                                },
+                                {
+                                    "key": "antfly.trusted_principal.secret",
+                                    "value": os.urandom(32).hex(),
+                                },
+                                {
+                                    "key": "antfly.trusted_principal.issuer",
+                                    "value": "test-gateway",
+                                },
+                            ]
+                        }
+                    )
+                )
+                command.extend(["--secret-store-path", str(secrets)])
             if storage_engine is not None:
                 command.extend(["--storage-engine", storage_engine])
                 if storage_engine == "lite":
                     command.extend(["--storage-path", str(root / "db.aflite")])
+            if file_keyring is not None:
+                command.extend(["--file-keyring", str(file_keyring)])
             self.command = tuple(command)
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
@@ -294,8 +338,8 @@ class StandaloneAuthServer:
         if not wait_for_server(
             self.api_url, allow_unauthorized=True, processes=[("server", self.proc)]
         ):
+            out = self.debug_logs()
             self.stop()
-            out = _read_log_tail(self.log_path)
             raise RuntimeError(
                 f"Auth standalone failed to start at {self.api_url}\n{out}"
             )
@@ -362,8 +406,12 @@ class StandaloneAuthServer:
 
 
 class SplitAuthServer:
-    def __init__(self, binary: str, host: str, port: int):
-        self._server = StatefulAntflyServer(binary, host, port, auth_enabled=True)
+    def __init__(
+        self, binary: str, host: str, port: int, *, root_parent: Path | None = None
+    ):
+        self._server = StatefulAntflyServer(
+            binary, host, port, auth_enabled=True, root_parent=root_parent
+        )
         self.url = self._server.url
         self.api_url = self._server.api_url
         if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
@@ -375,6 +423,11 @@ class SplitAuthServer:
 
     def debug_logs(self) -> str:
         return self._server.debug_logs()
+
+    def restart(self) -> None:
+        self._server.restart()
+        if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
+            raise RuntimeError(self.debug_logs())
 
     def stop(self) -> None:
         self._server.stop()
@@ -530,6 +583,7 @@ def test_authenticated_cli_backup_restore(auth_api: AuthApi, tmp_path: Path):
     rejected = subprocess.run(
         [binary, "backup", *args],
         env={**env, "ANTFLY_TOKEN": "invalid"},
+        check=False,
         capture_output=True,
         timeout=30,
     )
@@ -1138,7 +1192,7 @@ def test_system_catalog_scoped_permissions_and_row_filters(request, fixture_name
     for namespace in ("allowed", "secret"):
         api.post(f"/databases/tenant/namespaces/{namespace}", {})
         path = f"/databases/tenant/namespaces/{namespace}/tables/events"
-        api.post(path, {"num_shards": 1})
+        api.create_table_at(path)
         api.post(
             path + "/batch",
             {
@@ -1289,9 +1343,9 @@ def test_system_catalog_scoped_permissions_and_row_filters(request, fixture_name
 def test_system_catalog_exact_star_grant_is_not_global(auth_api):
     api = auth_api
     api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.post("/tables/%21", {"num_shards": 1})
+    api.create_table("%21")
     for name in ("%2A", "other"):
-        api.post("/tables/" + name, {"num_shards": 1})
+        api.create_table(name)
         api.post(
             "/tables/" + name + "/batch",
             {
@@ -1446,33 +1500,8 @@ def test_resolver_entity_state_requires_source_scopes_on_api_keys(auth_api: Auth
         assert "private source text" not in str(owned)
 
 
-@pytest.mark.parametrize("candidate_search", ["exact_key", "prefix"])
-def test_resolver_query_enforces_destination_scopes_and_row_filters(
-    auth_api: AuthApi, candidate_search
-):
-    api = auth_api
-    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.s.headers["Authorization"] = admin
-    api.create_table("resolver_entities")
-    api.batch_write(
-        "resolver_entities",
-        {
-            "inserts": {
-                "concept/alpha": {
-                    "entity_type": "concept",
-                    "canonical_name": "CONFIDENTIAL_ENTITY",
-                    "tier": "private",
-                },
-                "concept/beta": {
-                    "entity_type": "concept",
-                    "canonical_name": "Public entity",
-                    "tier": "public",
-                },
-            },
-            "sync_level": "full_index",
-        },
-    )
-    graph = {
+def _resolver_graph(candidate_search):
+    return {
         "type": "graph",
         "source": {
             "artifact": "kg",
@@ -1496,13 +1525,160 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
                 "key_template": "concept/{{uslug _entity.text}}",
                 "candidate_search": candidate_search,
                 "scorer": {
-                    "comparisons": [],
-                    "combine": {"bias": 5},
+                    "comparisons": [
+                        {
+                            "name": "name",
+                            "left": "canonical_text",
+                            "right": "match_name",
+                            "levels": [
+                                {"when": "exact", "weight": 8.0},
+                                {"else": True, "weight": -6.0},
+                            ],
+                        }
+                    ],
+                    "combine": {"bias": -3.0},
                     "decision": {"match": 0.9, "review": 0.6},
                 },
             }
         ],
     }
+
+
+def test_resolver_rejects_regrant_during_extraction(auth_api: AuthApi):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from helpers import start_http_server
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Extractor(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            entered.set()
+            if not release.wait(20):
+                return self.send_error(504)
+            entity = {
+                "label": "concept",
+                "text": "Alpha",
+                "start": 0,
+                "end": 5,
+                "score": 1.0,
+            }
+            result = {"offset_unit": "utf8_bytes", "entities": [entity]}
+            if "id" in body["inputs"][0]:
+                result["id"] = body["inputs"][0]["id"]
+            data = json.dumps(
+                {
+                    "object": "extraction",
+                    "model": body["model"],
+                    "schema_version": 2,
+                    "data": [result],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    api = auth_api
+    api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("resolver_entities")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Extractor) as server:
+        thread = start_http_server(server)
+        try:
+            graph = _resolver_graph("exact_key")
+            # Register the producer before the graph so the same named
+            # enrichment is available to the interactive resolver.
+            del graph["artifact"]
+            asset = {
+                "kind": "asset",
+                "content_type": "application/json",
+                "field": "body",
+                "producer": {
+                    "type": "extractor",
+                    "config": {
+                        "model": "fixture",
+                        "provider": "antfly",
+                        "schema_version": 2,
+                        "schema": {"entities": ["concept"]},
+                        "api_url": f"http://127.0.0.1:{server.server_port}",
+                    },
+                },
+            }
+            api.create_table("resolver_notes", {"num_shards": 1})
+            api.put("/tables/resolver_notes/artifacts/kg/enrichment", asset)
+            api.post("/tables/resolver_notes/indexes/knowledge", graph)
+            api.post(
+                "/auth/v1/users/query_reader",
+                {
+                    "password": "password123",
+                    "initial_policies": [
+                        {"resource": "*", "resource_type": "table", "type": "read"}
+                    ],
+                },
+            )
+
+            def resolve():
+                return requests.post(
+                    api.url + "/tables/resolver_notes/resolvers/concepts:resolve",
+                    auth=("query_reader", "password123"),
+                    json={"text": "Alpha"},
+                    timeout=30,
+                )
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(resolve)
+                try:
+                    assert entered.wait(10), pending.result().text
+                    path = "/auth/v1/users/query_reader/row-filters/resolver_entities"
+                    api.put(path, {"term": {"tier": "public"}})
+                    api.delete(path)
+                finally:
+                    release.set()
+                stale = pending.result()
+            assert stale.status_code == 403, stale.text
+            assert "Alpha" not in stale.text
+            fresh = resolve()
+            assert fresh.status_code == 200, fresh.text
+            assert "Alpha" in fresh.text
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("candidate_search", ["exact_key", "prefix"])
+def test_resolver_query_enforces_destination_scopes_and_row_filters(
+    auth_api: AuthApi, candidate_search
+):
+    api = auth_api
+    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.s.headers["Authorization"] = admin
+    api.create_table("resolver_entities")
+    api.batch_write(
+        "resolver_entities",
+        {
+            "inserts": {
+                "concept/alpha": {
+                    "entity_type": "concept",
+                    "canonical_name": "CONFIDENTIAL_ENTITY",
+                    "match_name": "Alpha",
+                    "tier": "private",
+                },
+                "concept/beta": {
+                    "entity_type": "concept",
+                    "canonical_name": "Public entity",
+                    "match_name": "Beta",
+                    "tier": "public",
+                },
+            },
+            "sync_level": "full_index",
+        },
+    )
+    graph = _resolver_graph(candidate_search)
     api.create_table(
         "resolver_notes", {"num_shards": 1, "indexes": {"knowledge": graph}}
     )
@@ -1600,7 +1776,9 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
             "inserts": {
                 "concept/redirect": {
                     "entity_type": "concept",
+                    "name": "Redirect",
                     "canonical_name": "Redirect",
+                    "match_name": "Redirect",
                     "tier": "public",
                     "merged_into": "concept/hidden",
                     "merged_into_table": "private_survivors",
@@ -1819,7 +1997,7 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
     literal = "/tables/notes"
     policy = {"mode": "monitor", "fields": ["absent"]}
     for path in (literal, scoped):
-        api.post(path, {"num_shards": 1})
+        api.create_table_at(path)
         api.post(
             path + "/batch",
             {"inserts": {"doc": {"value": path}}, "sync_level": "full_index"},
@@ -1864,9 +2042,48 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
     preview_body = {"policy": policy, "sample": {"keys": ["doc"]}}
     preview = api.post(path + "/preview", preview_body)
     assert preview["documents"][0]["fields"][0]["findings"] == []
-    saved = api.put(path, policy)
-    scan = api.post(path + "/scans", {"limit": 1})
-    assert api.get(path + "/scans/" + scan["scan_id"])["scan_id"] == scan["scan_id"]
+
+    def wait_for_scan(scan_id):
+        # The worker and scan admission both replace the table definition.
+        # Finish this fixture's prior job before submitting the next change.
+        def completed():
+            progress = api.get(f"{path}/scans/{scan_id}")
+            assert progress["scan_id"] == scan_id
+            assert progress["phase"] not in ("failed", "superseded"), progress
+            return progress["phase"] == "succeeded"
+
+        assert _wait_until(completed), api.get(f"{path}/scans/{scan_id}")
+
+    def accepted_scan(response, previous_id=None):
+        if response.status_code == 202:
+            result = response.json()
+        else:
+            assert response.status_code == 409, response.text
+            assert response.json()["code"] == "privacy_mutation_outcome_unknown"
+
+            # The worker can advance the catalog before the writer observes
+            # its receipt. Only this test starts scans on this fresh table.
+            # Confirm a new scan without replaying a possibly committed write.
+            def newly_committed():
+                current = api.get(path)
+                if current.get("scan_id") and current["scan_id"] != previous_id:
+                    return current
+
+            result = _wait_until(newly_committed)
+            assert result is not None, (response.text, api.get(path))
+        assert result["scan_id"] and result["scan_id"] != previous_id
+        return result
+
+    saved = accepted_scan(api.s.put(api.url + path, json=policy, timeout=30))
+    assert saved["policy_version"] == preview["policy_version"]
+    wait_for_scan(saved["scan_id"])
+    scan = accepted_scan(
+        api.s.post(api.url + path + "/scans", json={"limit": 1}, timeout=30),
+        saved["scan_id"],
+    )
+    progress = api.get(path + "/scans/" + scan["scan_id"])
+    assert progress["scan_id"] == scan["scan_id"]
+    assert progress["policy_version"] == saved["policy_version"]
     assert api.get(path + "/findings")["findings"] == []
     assert api.post(path + "/findings", {"limit": 1})["findings"] == []
     operations = [
@@ -1893,17 +2110,20 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
     api.s.headers["Authorization"] = admin
     assert not api.get(literal + "/privacy")["configured"]
     assert api.get(path)["policy_version"] == saved["policy_version"]
-    # The public lifecycle remains terminal across A -> B -> A, even if the
-    # background worker completed the job before either replacement.
+    # The public lifecycle remains terminal across A -> B -> A, including
+    # jobs that completed before the replacement.
     for replacement in ({**policy, "replacement": "mask"}, policy):
         before = api.get(path)
+        wait_for_scan(before["scan_id"])
         response = api.s.put(
             api.url + path,
             json=replacement,
             headers={"If-Match": before["etag"]},
             timeout=30,
         )
-        assert response.status_code == 202, response.text
+        replaced = accepted_scan(response, before["scan_id"])
+        assert replaced["resource_version"] == before["resource_version"] + 1
+        assert replaced["policy_version"] != before["policy_version"]
         assert api.get(path + "/scans/" + saved["scan_id"])["phase"] == "superseded"
     assert api.get(path)["policy_version"] == saved["policy_version"]
 
@@ -1968,6 +2188,7 @@ def test_auth_create_file_owns_nested_strings(auth_api, tmp_path):
             "--url",
             root,
         ],
+        check=False,
         capture_output=True,
         text=True,
         timeout=30,
@@ -1991,3 +2212,942 @@ def test_auth_create_file_owns_nested_strings(auth_api, tmp_path):
     )
     assert me.status_code == 200, me.text
     assert any(p["resource"] == "docs" for p in me.json()["permissions"])
+
+
+ISSUER_GO = os.environ.get("ANTFLY_ISSUER_GO", "go")
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_standalone_oauth_role_and_rotation(tmp_path):
+    """Exercise Go-issued JWTs against real HTTP and pgwire ingress."""
+    import shutil
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
+        pytest.skip("requires standalone Antfly and Go")
+    role = "role:engineering"
+    jwks = tmp_path / "oauth.jwks"
+    pg_port = find_free_port()
+    server = StandaloneAuthServer(
+        binary,
+        "127.0.0.1",
+        find_free_port(),
+        pgwire_port=pg_port,
+        oauth={
+            "issuer": "https://id.example",
+            "audience": "antfly",
+            "jwks_file": str(jwks),
+            "mappings": [{"group": "engineering", "role": role}]
+            + [
+                {"group": "engineering", "role": f"role:additional-{i}"}
+                for i in range(128)
+            ],
+            "attributes": ["attr_region"],
+            "table_grants": [
+                {"role": role, "table": table, "operation": "read"}
+                for table in ("docs", "secured")
+            ],
+        },
+    )
+    try:
+        api = AuthApi(server.api_url, server)
+        api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.create_table("docs")
+        api.batch_write(
+            "docs",
+            {
+                "inserts": {
+                    "visible": {"region": "west", "title": "shown"},
+                    "hidden": {"region": "east", "title": "other"},
+                },
+                "sync_level": "full_index",
+            },
+        )
+        api.put(
+            f"/auth/v1/subjects/{role}/row-filters/docs",
+            {"term": {"region": {"$auth": "metadata.attr_region"}}},
+        )
+        for statement in (
+            "CREATE TABLE secured (id BIGINT PRIMARY KEY, region TEXT)",
+            "INSERT INTO secured (id, region) VALUES (1, 'west'), (2, 'east')",
+            f"""CREATE POLICY west_read ON secured FOR SELECT TO "{role}" USING (region = 'west')""",
+            "ALTER TABLE secured ENABLE ROW LEVEL SECURITY",
+        ):
+            api.post("/sql", {"statement": statement})
+        token = _oauth_fixture(tmp_path, "https://id.example")
+        api.s.headers["Authorization"] = "Bearer " + token
+        assert api.get("/auth/v1/me")["username"].startswith("oauth:")
+        assert (
+            api.s.get(
+                api.auth_url + "/me",
+                headers={"X-Antfly-Trusted-Principal": "invalid"},
+                timeout=15,
+            ).status_code
+            == 401
+        )
+        assert (
+            _wait_until(lambda: _try_lookup(api, "docs", "visible"))["title"] == "shown"
+        )
+        assert (
+            api.request_raw("GET", "/tables/docs/documents/hidden").status_code == 404
+        )
+        assert (
+            api.request_raw(
+                "POST", "/tables/docs/batch", json={"inserts": {"x": {}}}
+            ).status_code
+            == 403
+        )
+        headers = {}
+
+        def mcp(method, params):
+            return api.s.post(
+                server.url + "/mcp/v1",
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                headers=headers,
+                timeout=15,
+            )
+
+        initialized = mcp(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "oauth", "version": "1"},
+            },
+        )
+        initialized.raise_for_status()
+        headers["Mcp-Session-Id"] = initialized.headers["Mcp-Session-Id"]
+        headers["Mcp-Protocol-Version"] = "2025-06-18"
+
+        def lookup(key):
+            return mcp(
+                "tools/call",
+                {
+                    "name": "get_document",
+                    "arguments": {"tableName": "docs", "key": key},
+                },
+            )
+
+        assert (
+            lookup("visible").json()["result"]["structuredContent"]["title"] == "shown"
+        )
+        hidden = lookup("hidden").json()["result"]
+        assert hidden["isError"] and "other" not in json.dumps(hidden)
+
+        if shutil.which("psql"):
+            # Test-only loopback. Deployed pgwire requires a TLS terminator.
+            args = [
+                "psql",
+                "-X",
+                "-w",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                str(pg_port),
+                "-U",
+                "__antfly_oauth__",
+                "-d",
+                "default",
+                "-Atc",
+                "SELECT _id FROM docs",
+            ]
+            env = {**os.environ, "PGPASSWORD": token, "PGSSLMODE": "disable"}
+
+            def read_rows(statement):
+                # Only retry a read while newly installed catalog policy propagates.
+                deadline = time.monotonic() + 10
+                while True:
+                    result = subprocess.run(
+                        args[:-1] + [statement],
+                        env=env,
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if result.returncode == 0:
+                        return result.stdout.strip()
+                    assert (
+                        b'retryable":true' in result.stderr
+                        and time.monotonic() < deadline
+                    ), result.stderr
+                    time.sleep(0.25)
+
+            assert read_rows("SELECT _id FROM docs") == b"visible"
+        if shutil.which("pg_config") and shutil.which("cc"):
+
+            def pg_config(flag):
+                return subprocess.check_output(["pg_config", flag], text=True).strip()
+
+            if int(pg_config("--version").split()[1].split(".")[0]) >= 18:
+                helper = tmp_path / "oauth-libpq"
+                subprocess.run(
+                    [
+                        "cc",
+                        "-I" + pg_config("--includedir"),
+                        "-L" + pg_config("--libdir"),
+                        str(Path(__file__).with_name("oauth_libpq.c")),
+                        "-lpq",
+                        "-o",
+                        str(helper),
+                    ],
+                    check=True,
+                )
+                import select
+                from contextlib import contextmanager
+
+                @contextmanager
+                def held_session(kind, credential):
+                    with subprocess.Popen(
+                        [str(helper), kind],
+                        env={
+                            **os.environ,
+                            "PGPORT": str(pg_port),
+                            "PGPASSWORD": credential,
+                        },
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                    ) as proc:
+                        try:
+                            assert select.select([proc.stdout], [], [], 15)[0]
+                            assert proc.stdout.readline().strip() == b"ready"
+                            yield
+                            proc.communicate(input=b"1", timeout=15)
+                            assert proc.returncode == 0
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+
+                short = (tmp_path / "expiring.jwt").read_text()
+                expiry = json.loads(
+                    base64.urlsafe_b64decode(short.split(".")[1] + "==")
+                )["exp"]
+                subprocess.run(
+                    [str(helper), "transaction"],
+                    env={**os.environ, "PGPORT": str(pg_port), "PGPASSWORD": token},
+                    check=True,
+                    timeout=15,
+                )
+                with held_session("cursor", short):
+                    time.sleep(max(0, expiry - time.time() + 0.1))
+                assert (
+                    api.s.get(
+                        api.auth_url + "/me",
+                        headers={"Authorization": "Bearer " + short},
+                        timeout=15,
+                    ).status_code
+                    == 401
+                )
+
+                wide = (tmp_path / "wide.jwt").read_text()
+                for mode in ["explicit", "discovery"]:
+                    subprocess.run(
+                        [str(helper), mode],
+                        env={
+                            **os.environ,
+                            "PGPORT": str(pg_port),
+                            "ANTFLY_TEST_TOKEN": wide,
+                        },
+                        check=True,
+                        timeout=15,
+                    )
+                with held_session("prepared", token):
+                    admin = AuthApi(server.api_url, server)
+                    admin.s.headers["Authorization"] = _basic_auth(
+                        "admin", AUTH_BOOTSTRAP_PASSWORD
+                    )
+                    admin.put(
+                        f"/auth/v1/subjects/{role}/row-filters/docs",
+                        {"term": {"region": "north"}},
+                    )
+                assert (
+                    api.request_raw("GET", "/tables/docs/documents/visible").status_code
+                    == 404
+                )
+
+        if shutil.which("psql"):
+            assert read_rows("SELECT id FROM secured") == b"1"
+            denied = subprocess.run(
+                args[:-1] + ["DELETE FROM secured"],
+                check=False,
+                env=env,
+                timeout=15,
+                capture_output=True,
+            )
+            assert denied.returncode != 0 and b"denied" in denied.stderr.lower()
+
+        jwks.write_text('{"keys":[]}')
+        assert lookup("visible").status_code == 401
+        assert api.request_raw("GET", "/auth/v1/me").status_code == 401
+        if shutil.which("psql"):
+            assert (
+                subprocess.run(args, env=env, timeout=15, check=False).returncode != 0
+            )
+    finally:
+        server.stop()
+
+
+def _oauth_fixture(tmp_path, issuer, **env):
+    subprocess.run(
+        [
+            ISSUER_GO,
+            "test",
+            "-run",
+            "^TestSAMLDeviceAssertion$",
+            "-count=1",
+            ".",
+        ],
+        cwd=Path(__file__).resolve().parents[3] / "go/pkg/identity",
+        env={
+            **os.environ,
+            **env,
+            "ANTFLY_TEST_FIXTURE_DIR": str(tmp_path),
+            "ANTFLY_TEST_ISSUER": issuer,
+            "GOWORK": "off",
+        },
+        check=True,
+        timeout=120,
+    )
+    return (tmp_path / "oauth.jwt").read_text()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_standalone_oauth_transactions(tmp_path):
+    """Psycopg opens transactions implicitly, including for simple SELECTs."""
+    import shutil
+
+    import psycopg
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
+        pytest.skip("requires standalone Antfly and Go")
+
+    role = "role:engineering"
+    issuer = "https://id.example"
+    port = find_free_port()
+    server = StandaloneAuthServer(
+        binary,
+        "127.0.0.1",
+        find_free_port(),
+        pgwire_port=port,
+        oauth={
+            "issuer": issuer,
+            "audience": "antfly",
+            "jwks_file": str(tmp_path / "oauth.jwks"),
+            "mappings": [{"group": "engineering", "role": role}],
+            "table_grants": [
+                {"role": role, "table": "tx_rows", "operation": op}
+                for op in ("read", "write")
+            ],
+        },
+    )
+
+    def connect(token):
+        return psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname="default",
+            user="__antfly_oauth__",
+            password=token,
+            sslmode="disable",
+            connect_timeout=10,
+        )
+
+    try:
+        admin = AuthApi(server.api_url, server)
+        admin.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        for statement in (
+            "CREATE TABLE tx_rows (id BIGINT PRIMARY KEY, region TEXT)",
+            "CREATE TABLE restricted_rows (id BIGINT PRIMARY KEY)",
+        ):
+            admin.post("/sql", {"statement": statement})
+        token = _oauth_fixture(tmp_path, issuer)
+        short = (tmp_path / "expiring.jwt").read_text()
+        expiry = json.loads(base64.urlsafe_b64decode(short.split(".")[1] + "=="))["exp"]
+
+        def ids(conn):
+            return conn.execute("SELECT id FROM tx_rows ORDER BY id").fetchall()
+
+        wide = (tmp_path / "wide.jwt").read_text()
+        assert 4096 < len(wide) <= 16384
+        assert requests.get(
+            server.url + "/auth/v1/me",
+            headers={"Authorization": "Bearer " + wide},
+            timeout=15,
+        ).ok
+        with connect(wide) as reader:
+            assert ids(reader) == []
+        with connect(token) as writer, connect(token) as observer:
+            writer.execute("INSERT INTO tx_rows (id,region) VALUES (1,'west')")
+            assert ids(writer) == [(1,)]
+            assert ids(observer) == []
+            observer.rollback()
+            # Unrelated native changes must leave a staged OAuth write valid.
+            admin.post("/auth/v1/users/admin/api-keys", {"name": "integration-only"})
+            admin.post("/auth/v1/users/unrelated", {"password": "password123"})
+            admin.put(
+                "/auth/v1/subjects/role:unrelated/row-filters/tx_rows",
+                {"term": {"region": "north"}},
+            )
+            writer.commit()
+            assert ids(observer) == [(1,)]
+            observer.commit()
+            writer.execute("INSERT INTO tx_rows (id,region) VALUES (2,'west')")
+            writer.rollback()
+            assert ids(observer) == [(1,)]
+            observer.rollback()
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                writer.execute("SELECT id FROM restricted_rows")
+            writer.rollback()
+            assert ids(writer) == [(1,)]
+            writer.commit()
+            # Even a valid table writer cannot create a persistent two-phase
+            # transaction that would need a local catalog identity to recover.
+            writer.execute("INSERT INTO tx_rows (id,region) VALUES (5,'west')")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                writer.execute("PREPARE TRANSACTION 'oauth_detached'")
+            writer.rollback()
+            assert ids(observer) == [(1,)]
+
+        # An expired credential cannot commit a write it staged when valid.
+        with closing(connect(short)) as expiring:
+            expiring.execute("INSERT INTO tx_rows (id,region) VALUES (3,'west')")
+            assert ids(expiring) == [(1,), (3,)]
+            time.sleep(max(0, expiry - time.time() + 0.1))
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                expiring.commit()
+
+        # Also fence a transaction on a local authorization revision change.
+        with closing(connect(token)) as changing:
+            assert ids(changing) == [(1,)]
+            changing.execute("INSERT INTO tx_rows (id,region) VALUES (4,'east')")
+            admin.put(
+                f"/auth/v1/subjects/{role}/row-filters/tx_rows",
+                {"term": {"region": "west"}},
+            )
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                changing.commit()
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=port,
+            dbname="default",
+            user="admin",
+            password=AUTH_BOOTSTRAP_PASSWORD,
+            sslmode="disable",
+            autocommit=True,
+        ) as local:
+            assert ids(local) == [(1,)]
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("source_mode", ["discovery", "direct"])
+@pytest.mark.parametrize(
+    "policy,group,leaf,accepted",
+    [
+        (None, "X25519MLKEM768", "rsa", True),
+        (None, "CurveP384", "rsa", False),
+        ("require_mlkem1024", "SecP384r1MLKEM1024", "rsa", True),
+        ("require_mlkem1024", "X25519MLKEM768", "rsa", False),
+        ("require_mlkem1024", "CurveP384", "rsa", False),
+        ("require_mlkem1024_mldsa87", "CurveP384", "pq", False),
+        ("require_mlkem1024_mldsa87", "X25519MLKEM768", "pq", False),
+        ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "pq", True),
+        ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "classical", False),
+    ],
+    ids=[
+        "default",
+        "classical-kex",
+        "mlkem1024",
+        "smaller-group",
+        "mlkem1024-classical",
+        "strict-classical",
+        "strict-smaller",
+        "strict",
+        "classical-cert",
+    ],
+)
+def test_standalone_oauth_discovery(
+    tmp_path, policy, group, leaf, accepted, source_mode, record_property
+):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
+        pytest.skip("requires standalone Antfly and Go")
+    # The loopback proxy offers one TLS group and records each negotiated GET.
+    proxy = os.environ.get("ANTFLY_ISSUER_PROXY")
+    if not proxy:
+        proxy = tmp_path / "oauth-tls-proxy"
+        source = Path(__file__).resolve().parents[1] / "fixtures/s3_tls_proxy/main.go"
+        subprocess.run(
+            [ISSUER_GO, "build", "-o", proxy, source],
+            check=True,
+            timeout=120,
+            env={**os.environ, "GOWORK": "off"},
+        )
+    if leaf == "rsa":
+        openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
+        if not shutil.which(openssl):
+            pytest.skip("requires OpenSSL for the RSA fixture")
+        cert, key = tmp_path / "ca.pem", tmp_path / "key.pem"
+        config = tmp_path / "openssl.cnf"
+        config.write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nbasicConstraints=critical,CA:true\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+        )
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+                "-config",
+                str(config),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        ca = cert
+    else:
+        identity = tmp_path / "tls"
+        subprocess.run(
+            [proxy, "--generate-test-identity", identity], check=True, timeout=30
+        )
+        ca = identity / "ca.pem"
+        prefix = "classical-" if leaf == "classical" else ""
+        cert, key = identity / f"{prefix}cert.pem", identity / f"{prefix}key.pem"
+    flags = {
+        "CurveP384": ["--classical"],
+        "X25519MLKEM768": ["--mlkem768"],
+        "SecP384r1MLKEM1024": [],
+    }
+    log = tmp_path / "oauth-tls.log"
+    offline = threading.Event()
+    downloads = []
+
+    class Directory(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if offline.is_set():
+                self.send_error(503)
+                return
+            if self.path == "/.well-known/openid-configuration":
+                body = json.dumps(
+                    {"issuer": issuer, "jwks_uri": issuer + "/jwks"}
+                ).encode()
+            elif self.path == "/jwks":
+                downloads.append(self.path)
+                time.sleep(0.3)
+                body = (tmp_path / "oauth.jwks").read_bytes()
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ExitStack() as cleanup:
+        directory = cleanup.enter_context(
+            ThreadingHTTPServer(("127.0.0.1", 0), Directory)
+        )
+        relay = cleanup.enter_context(
+            subprocess.Popen(
+                [
+                    proxy,
+                    "--issuer",
+                    "--upstream",
+                    f"http://127.0.0.1:{directory.server_port}",
+                    "--cert",
+                    cert,
+                    "--key",
+                    key,
+                    *flags[group],
+                ],
+                stdout=subprocess.PIPE,
+                stderr=cleanup.enter_context(log.open("w")),
+                text=True,
+            )
+        )
+        cleanup.callback(relay.terminate)
+        issuer = relay.stdout.readline().strip()
+        assert issuer.startswith("https://localhost:"), log.read_text()
+        thread = threading.Thread(target=directory.serve_forever, daemon=True)
+        thread.start()
+        cleanup.callback(thread.join)
+        cleanup.callback(directory.shutdown)
+        old = _oauth_fixture(tmp_path, issuer)
+        server = StandaloneAuthServer(
+            binary,
+            "127.0.0.1",
+            find_free_port(),
+            oauth={
+                "issuer": issuer,
+                "audience": "antfly",
+                **(
+                    {"discovery": True}
+                    if source_mode == "discovery"
+                    else {"jwks_uri": issuer + "/jwks"}
+                ),
+                "jwks_ca_file": str(ca),
+                **({"jwks_tls_key_exchange": policy} if policy else {}),
+                "jwks_refresh_seconds": 5,
+                "jwks_max_age_seconds": 12,
+                "table_grants": [
+                    {"role": "role:engineering", "table": "docs", "operation": "read"}
+                ],
+                "mappings": [{"group": "engineering", "role": "role:engineering"}],
+            },
+        )
+        cleanup.callback(server.stop)
+        api = AuthApi(server.api_url, server)
+
+        def status(token):
+            api.s.headers["Authorization"] = "Bearer " + token
+            return api.request_raw("GET", "/auth/v1/me").status_code
+
+        def burst(token):
+            # AuthApi serializes access to its requests.Session, so use
+            # independent sockets to exercise overlapping admissions.
+            barrier = threading.Barrier(12)
+
+            def login(_):
+                barrier.wait(timeout=10)
+                return requests.get(
+                    server.url + "/auth/v1/me",
+                    headers={"Authorization": "Bearer " + token},
+                    timeout=12,
+                ).status_code
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                assert list(pool.map(login, range(12))) == [200] * 12
+
+        if not accepted:
+            assert status(old) == 503
+            trace = log.read_text()
+            assert f"ClientHello for {group}" in trace
+            reason, message = (
+                (
+                    "signature",
+                    "peer doesn't support any of the certificate's signature algorithms",
+                )
+                if leaf == "classical"
+                else ("group", "no key exchanges supported by both client and server")
+            )
+            failures = [
+                line for line in trace.splitlines() if "TLS handshake error" in line
+            ]
+            assert failures and all(line.endswith(message) for line in failures)
+            assert not downloads and "issuer " not in trace
+            record_property(
+                "issuer_rejection",
+                f"{source_mode} {policy or 'require_hybrid'} {group} {leaf} {reason}",
+            )
+            return
+
+        def record_download(phase, offset):
+            sessions = [
+                line.split("issuer ", 1)[1]
+                for line in log.read_text().splitlines()
+                if "issuer " in line
+            ]
+            routes = ["discovery", "jwks"] if source_mode == "discovery" else ["jwks"]
+            assert len(sessions) == offset + len(routes)
+            for route, session in zip(routes, sessions[offset:], strict=True):
+                assert session.startswith(f"GET {route} TLS 1.3 {group} ")
+                record_property(
+                    "issuer_session",
+                    f"{source_mode} {phase} {policy or 'require_hybrid'} {leaf} {session}",
+                )
+            return len(sessions)
+
+        burst(old)
+        offset = record_download("initial", 0)
+        assert len(downloads) == 1
+        new = _oauth_fixture(tmp_path, issuer)
+        time.sleep(5.1)
+        burst(new)
+        record_download("rotated", offset)
+        assert len(downloads) == 2
+        assert status(old) == 401
+        offline.set()
+        time.sleep(5.1)
+        assert status(new) == 200
+        time.sleep(7.1)
+        assert status(new) == 503
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_standalone_ranked_grant_revocation(
+    tmp_path,
+    inference_reranker_server,
+    progressive_openai_embedder,
+    storage_engine,
+    record_property,
+):
+    """A regrant during reranking cannot release an earlier ranked page or graph."""
+    import shutil
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or (
+        storage_engine == "local" and not shutil.which(ISSUER_GO)
+    ):
+        pytest.skip("requires standalone Antfly and Go")
+    issuer = "https://id.example"
+    role = "role:engineering"
+    # The standalone runtime admits mapped identities only on local storage.
+    # Lite uses an independently revocable native bearer credential.
+    lite = storage_engine == "lite"
+    ring = None
+    if lite:
+        ring = tmp_path / "file-keyring.json"
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                {
+                    "active": "owner",
+                    "keys": [{"id": "owner", "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+    server = StandaloneAuthServer(
+        binary,
+        "127.0.0.1",
+        find_free_port(),
+        storage_engine=storage_engine,
+        file_keyring=ring,
+        oauth=None
+        if lite
+        else {
+            "issuer": issuer,
+            "audience": "antfly",
+            "jwks_file": str(tmp_path / "oauth.jwks"),
+            "mappings": [{"group": "engineering", "role": role}],
+            "table_grants": [{"role": role, "table": "docs", "operation": "read"}],
+        },
+    )
+    model = inference_reranker_server
+    try:
+        admin = AuthApi(server.api_url, server)
+        admin.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        admin.create_table("docs")
+        admin.post(
+            "/tables/docs/indexes/links",
+            {"type": "graph", "edge_types": [{"name": "cites", "field": "links"}]},
+        )
+        admin.put(
+            "/tables/docs/artifacts/dense/enrichment",
+            {
+                "kind": "embedding",
+                "field": "body",
+                "expected_dims": 3,
+                "producer": {
+                    "provider": "openai",
+                    "model": "text-embedding-3-small",
+                    "url": progressive_openai_embedder.url,
+                },
+            },
+        )
+        admin.post(
+            "/tables/docs/indexes/semantic",
+            {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+        )
+        admin.batch_write(
+            "docs",
+            {
+                "sync_level": "enrichments",
+                "inserts": {
+                    "origin": {
+                        "body": "classified comet",
+                        "region": "west",
+                        "links": ["destination"],
+                    },
+                    "destination": {"body": "protected target", "region": "east"},
+                },
+            },
+        )
+        if lite:
+            with (server.root / "db.aflite").open("rb") as stream:
+                assert b"antfly/lite-file-key/aes256-gcm/v1" in stream.read(65536)
+            admin.post(
+                "/auth/v1/users/reader",
+                {
+                    "password": "reader",
+                    "initial_policies": [
+                        {"resource_type": "table", "resource": "docs", "type": "read"}
+                    ],
+                },
+            )
+            keys = "/auth/v1/users/reader/api-keys"
+            token = admin.post(keys, {"name": "reader"})["encoded"]
+            policy = "/auth/v1/users/reader/row-filters/docs"
+        else:
+            token = _oauth_fixture(tmp_path, issuer)
+            policy = f"/auth/v1/subjects/{role}/row-filters/docs"
+        reader = AuthApi(server.api_url, server)
+        reader.s.headers["Authorization"] = "Bearer " + token
+        path = "/tables/docs/query"
+        query = {
+            "full_text_search": {"field": "body", "match": "comet"},
+            "highlight": {"fields": ["body"]},
+            "aggregations": {
+                "regions": {"type": "terms", "field": "region", "size": 10}
+            },
+            "graph_queries": {
+                "walk": {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"result_ref": "$query_results", "limit": 1},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "reranker": {
+                "provider": "antfly",
+                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                "url": model.url,
+                "field": "body",
+            },
+            "profile": True,
+            "limit": 10,
+        }
+
+        def visible():
+            page = reader.post(path, query)["responses"][0]
+            assert page["profile"]["reranker"]["documents_reranked"] == 1
+            (hit,) = page["hits"]["hits"]
+            assert hit["_id"] == "origin" and hit["_highlights"]["body"]
+            assert page["aggregations"]["regions"]["buckets"][0]["key"] == "west"
+            assert [n["key"] for n in page["graph_results"]["walk"]["nodes"]] == [
+                "destination"
+            ]
+
+        def during_model(change, credential=token, *, provider=model, payload=query):
+            changed = threading.Event()
+
+            def before_reply(inputs=None):
+                if inputs is not None and payload["semantic_search"] not in inputs:
+                    return
+                provider.before_reply = None
+                change()
+                changed.set()
+
+            provider.before_reply = before_reply
+            response = reader.request_raw(
+                "POST",
+                path,
+                json=payload,
+                headers={"Authorization": "Bearer " + credential},
+            )
+            assert changed.is_set(), response.text
+            return response
+
+        def withheld(response):
+            assert response.status_code == 403, response.text
+            for marker in (
+                "classified",
+                "origin",
+                "destination",
+                "west",
+                '"hits"',
+                '"graph_results"',
+                '"_highlights"',
+                '"aggregations"',
+                '"profile"',
+            ):
+                assert marker not in response.text
+
+        def revoke_and_regrant():
+            admin.put(policy, {"term": {"region": "north"}})
+            # Observe effective revocation on a separate connection before regrant.
+            hidden = requests.get(
+                reader.url + "/tables/docs/documents/origin",
+                headers={"Authorization": "Bearer " + token},
+                timeout=10,
+            )
+            assert hidden.status_code == 404
+            admin.delete(policy)
+
+        def unrelated():
+            admin.put(
+                "/auth/v1/subjects/role:unrelated/row-filters/docs",
+                {"term": {"region": "north"}},
+            )
+
+        visible()
+        if not lite:
+            allowed = during_model(unrelated)
+            assert allowed.status_code == 200, allowed.text
+            assert allowed.json()["responses"][0]["hits"]["hits"][0]["_id"] == "origin"
+        withheld(during_model(revoke_and_regrant))
+        record_property("ranked_revocation", "rerank-regrant")
+        visible()
+
+        # A policy change in query embedding must also prevent sending
+        # the candidate documents to a downstream model.
+        semantic = {
+            **query,
+            "indexes": ["semantic"],
+            "semantic_search": "comet revision check",
+        }
+        before = model.requests_received
+        withheld(
+            during_model(
+                revoke_and_regrant,
+                provider=progressive_openai_embedder,
+                payload=semantic,
+            )
+        )
+        assert model.requests_received == before
+        record_property("ranked_revocation", "embedding-regrant")
+        page = reader.post(path, semantic)["responses"][0]
+        assert page["profile"]["reranker"]["documents_reranked"] > 0
+        assert model.requests_received > before
+
+        if lite:
+            temporary = admin.post(keys, {"name": "revoke"})
+            retired = temporary["encoded"]
+
+            def invalidate():
+                admin.delete(f"{keys}/{temporary['key_id']}")
+        else:
+            # Park only the last few seconds of the token's life inside the model.
+            retired = (tmp_path / "expiring.jwt").read_text()
+            expiry = json.loads(base64.urlsafe_b64decode(retired.split(".")[1] + "=="))[
+                "exp"
+            ]
+            time.sleep(max(0, expiry - time.time() - 4))
+
+            def invalidate():
+                time.sleep(max(0, expiry - time.time() + 0.1))
+
+        withheld(during_model(invalidate, retired))
+        before = model.requests_received
+        retry = reader.request_raw(
+            "POST", path, json=query, headers={"Authorization": "Bearer " + retired}
+        )
+        assert retry.status_code == 401, retry.text
+        assert model.requests_received == before
+        visible()
+        record_property(
+            "ranked_revocation",
+            "encrypted-lite-key-revoked" if lite else "mapped-token-expired",
+        )
+    finally:
+        progressive_openai_embedder.before_reply = None
+        model.before_reply = None
+        server.stop()

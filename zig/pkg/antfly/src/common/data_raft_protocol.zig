@@ -110,7 +110,9 @@ pub const statement_install_format: u16 = 5;
 // Profile 8 supports atomic narrowing but cannot replay a source abort.
 // Profile 12 carries authenticated original bounds for unseeded voters.
 // Profile 13 decodes ordered backup controls on activated groups.
-pub const statement_v1_profile: u16 = 13;
+// Profile 14 understands the new mounted successor floor beyond the
+// optional protected checkpoint and generation decoder versions.
+pub const statement_v1_profile: u16 = 14;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
@@ -148,19 +150,116 @@ pub const batch_group_receiver_cut_protocol_version: u16 = 102;
 /// outlives its mapping, a unit chunk seed or direct seed metadata.
 pub const batch_seed_effects_protocol_version: u16 = batch_group_receiver_cut_protocol_version + 1;
 pub const batch_retained_literal_protocol_version: u16 = batch_seed_effects_protocol_version + 1;
+pub const batch_multi_literal_protocol_version: u16 = batch_retained_literal_protocol_version + 1;
+/// Version 106 binds an ordered context artifact's exact bytes to its
+/// lineage in the same write transaction.
+pub const batch_context_artifact_output_binding_protocol_version: u16 = 106;
+/// Version 107 retains the historical source audience alongside the output.
+pub const batch_context_artifact_audience_protocol_version: u16 = 107;
+/// Version 108 carries certified source audience memberships to merge receivers.
+pub const batch_merge_context_audience_protocol_version: u16 = 108;
+/// Version 109 negotiates retained audience capture and replays those effects.
+pub const batch_merge_context_audience_tail_protocol_version: u16 = 109;
+/// Version 110 imports unresolved context audiences with staged restore artifacts.
+pub const batch_restore_context_audience_protocol_version: u16 = 110;
+/// Version 111 admits verified table bindings while restoring audiences.
+pub const batch_restore_owner_audience_protocol_version: u16 = 111;
+/// Version 112 fences restored producers whose historical records are absent.
+pub const batch_restore_missing_audience_protocol_version: u16 = 112;
+/// Version 113 carries publication intents that recorded inherited audiences.
+pub const batch_inherited_context_audience_protocol_version: u16 = 113;
+/// Version 114 carries versioned artifact upload journal controls.
+pub const batch_artifact_standby_journal_protocol_version: u16 = 114;
+/// Version 115 carries an ordered abort of a specific marked graph upload.
+pub const batch_graph_publication_abort_protocol_version: u16 = 115;
+/// Version 116 carries journaled authority votes for generated graph transactions.
+pub const batch_graph_authority_journal_protocol_version: u16 = 116;
+/// Version 117 carries ordered terminal decisions for marked graph authorities.
+pub const batch_graph_authority_terminal_protocol_version: u16 = 117;
+/// Version 118 carries ordered receipt release for marked graph transactions.
+pub const batch_graph_receipt_release_protocol_version: u16 = 118;
+/// Version 119 binds the graph journal to a staged upload on its first write.
+pub const batch_graph_upload_journal_protocol_version: u16 = 119;
+/// Version 120 commits source-row evidence in a publication intent.
+pub const batch_context_row_evidence_protocol_version: u16 = 120;
+/// Version 121 retains exact inherited rows in a publication intent.
+pub const batch_context_inherited_rows_protocol_version: u16 = 121;
+/// Version 122 restores bound lineage through an authenticated owner mapping.
+pub const batch_restore_artifact_lineage_protocol_version: u16 = 122;
+/// Version 123 rebinds and validates complete filter-query membership on restore.
+pub const batch_restore_query_lineage_protocol_version: u16 = 123;
+pub const batch_protocol_version: u16 = batch_restore_query_lineage_protocol_version;
+
+pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
+    if (req.context_dependency) |command| if (command.carries_inherited_rows) return batch_context_inherited_rows_protocol_version;
+    if (req.context_dependency) |command| if (command.carries_row_digests) return batch_context_row_evidence_protocol_version;
+    if (req.artifact_publication_transport) |upload| {
+        if (upload.graph_journal) return batch_graph_upload_journal_protocol_version;
+        if (upload.standby_journal) return batch_artifact_standby_journal_protocol_version;
+    }
+    if (req.context_dependency) |command| if (command.carries_inherited_audience) return batch_inherited_context_audience_protocol_version;
+    if (req.restore_staging) |command| {
+        if (command.restoresQueryLineage()) return batch_restore_query_lineage_protocol_version;
+        if (command.carriesArtifactLineage()) return batch_restore_artifact_lineage_protocol_version;
+        if (command.qualifiesMissingArtifactAudiences()) return batch_restore_missing_audience_protocol_version;
+        if (command.bindsArtifactAudiences()) return batch_restore_owner_audience_protocol_version;
+        if (command.carriesArtifactAudiences()) return batch_restore_context_audience_protocol_version;
+    }
+    if (req.online_source) |command| if (command.capturesContextAudiences()) return batch_merge_context_audience_tail_protocol_version;
+    if (req.merge_page) |page| if (page.context_audience_keys.len != 0) {
+        return if (page.phase == .tail) batch_merge_context_audience_tail_protocol_version else batch_merge_context_audience_protocol_version;
+    };
+    if (req.record_context_artifact_audience) return batch_context_artifact_audience_protocol_version;
+    if (req.bind_context_artifact_output) return batch_context_artifact_output_binding_protocol_version;
+    return null;
+}
+/// QuePaxa protected checkpoints can re-encrypt native runs under transfer keys.
+pub const quepaxa_portable_native_snapshot_protocol_version: u16 = 124;
+/// Raft native checkpoints rewrap the primary and frozen base under
+/// recipient-independent transfer keys. Only configured peers advertise it.
+pub const raft_portable_native_snapshot_protocol_version: u16 = 125;
+// Probe-only generation capability. Keep these assignments independent
+// of ordinary batch and protected snapshot negotiation.
+pub const quepaxa_generation_successor_decoder_version: u16 = 126;
 // Mounted baseline preparation must survive process downgrade. The ordered
 // barrier precedes the drain, so a predecessor cannot mount the projection
 // or replay the drain after losing the transient voter probe.
-pub const mounted_baseline_batch_floor: u16 = batch_retained_literal_protocol_version + 1;
+pub const mounted_baseline_batch_floor: u16 = quepaxa_generation_successor_decoder_version + 1;
 // A work transfer after installation also advances the native statement
 // position. Fence older decoders before drain, while all voters are present.
 pub const mounted_timeline_batch_floor: u16 = mounted_baseline_batch_floor + 1;
-pub const mounted_timeline_profile: u16 = 15;
+pub const mounted_timeline_profile: u16 = 16;
 pub const advertised_mounted_timeline: u16 = if (statement_v1_ready) mounted_timeline_profile else 0;
 // Mixed split decisions carry authenticated mounted parent prefixes.
 // Probe every voter before admission and retain the floor on replay.
 pub const mounted_successor_batch_floor: u16 = mounted_timeline_batch_floor + 1;
-pub const batch_protocol_version: u16 = mounted_successor_batch_floor;
+pub const maximum_decodable_batch_protocol_version: u16 = mounted_successor_batch_floor;
+
+pub fn isMountedStatementFloor(version: u16) bool {
+    return version >= mounted_baseline_batch_floor and version <= mounted_successor_batch_floor;
+}
+
+pub fn validBatchBarrier(version: u16) bool {
+    return (version != 0 and version <= raft_portable_native_snapshot_protocol_version) or isMountedStatementFloor(version);
+}
+
+pub fn supportsPortableSnapshotFloor(version: u16) bool {
+    return version == quepaxa_portable_native_snapshot_protocol_version or supportsRaftPortableSnapshotFloor(version);
+}
+
+pub fn supportsRaftPortableSnapshotFloor(version: u16) bool {
+    return version == raft_portable_native_snapshot_protocol_version;
+}
+
+// Only the named statement probe can advertise these higher floors.
+// A protected checkpoint or generation probe never grants that authority.
+pub fn mountedStatementDecoder(decoder: u16, profile: u16, format: u16) u16 {
+    if (profile != mounted_timeline_profile or format != statement_install_format) return 0;
+    return switch (decoder) {
+        batch_protocol_version, quepaxa_generation_successor_decoder_version => mounted_successor_batch_floor,
+        else => if (isMountedStatementFloor(decoder)) decoder else 0,
+    };
+}
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
     return switch (req.transaction orelse return false) {
@@ -175,7 +274,6 @@ pub fn replicationSourceProtocol(req: @import("antfly_local_sources").storage_db
     const permit = req.replicationSourcePermit() orelse return null;
     return if (permit.ordered_image) batch_subscription_ordered_image_protocol_version else batch_replication_source_prepare_protocol_version;
 }
-pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;
 
@@ -354,6 +452,10 @@ pub fn nativeSnapshotOriginEnabled(activated_protocol: u16) bool {
     return activated_protocol >= native_snapshot_origin_protocol_version;
 }
 
+/// Reserved decoder barrier for NRSP4. Advance the advertised batch protocol
+/// only once followers can install and reopen independently keyed generations.
+pub const native_managed_snapshot_protocol_version: u16 = 79;
+
 pub fn graphCapabilityCoupled(data_version: u16, batch_version: u16) bool {
     return (data_version < 7 or batch_version >= batch_graph_transaction_protocol_version) and
         (data_version < 8 or batch_version >= batch_coupled_schema_policy_protocol_version);
@@ -367,6 +469,28 @@ test "graph capability never treats the decoder ceiling as serving support" {
     try testing.expect(!graphCapabilityCoupled(8, batch_coupled_schema_policy_protocol_version - 1));
     try testing.expect(graphCapabilityCoupled(8, batch_coupled_schema_policy_protocol_version));
     try testing.expect(maximum_decodable_batch_protocol_version >= batch_protocol_version);
+}
+
+test "upstream split finalization and draft artifact gates use distinct protocol versions" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u16, 80), batch_split_finalize_ack_protocol_version);
+    try testing.expectEqual(@as(u16, 104), batch_retained_literal_protocol_version);
+    try testing.expect(batch_context_artifact_output_binding_protocol_version > batch_retained_literal_protocol_version);
+    try testing.expectEqual(batch_restore_query_lineage_protocol_version, batch_protocol_version);
+    try testing.expect(raft_portable_native_snapshot_protocol_version < quepaxa_generation_successor_decoder_version);
+    try testing.expect(quepaxa_generation_successor_decoder_version < mounted_baseline_batch_floor);
+    try testing.expect(!validBatchBarrier(0));
+    try testing.expect(validBatchBarrier(raft_portable_native_snapshot_protocol_version));
+    try testing.expect(!validBatchBarrier(quepaxa_generation_successor_decoder_version));
+    try testing.expect(!validBatchBarrier(maximum_decodable_batch_protocol_version + 1));
+    for ([_]u16{ mounted_baseline_batch_floor, mounted_timeline_batch_floor, mounted_successor_batch_floor }) |floor| {
+        try testing.expect(isMountedStatementFloor(floor));
+        try testing.expect(validBatchBarrier(floor));
+        try testing.expect(!supportsPortableSnapshotFloor(floor));
+    }
+    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, 15, statement_install_format));
+    try testing.expectEqual(mounted_successor_batch_floor, mountedStatementDecoder(batch_protocol_version, mounted_timeline_profile, statement_install_format));
+    try testing.expectEqual(mounted_baseline_batch_floor, mountedStatementDecoder(mounted_baseline_batch_floor, mounted_timeline_profile, statement_install_format));
 }
 /// Version 25 carries leader-planned LEANN records (`_leann_record`), which
 /// replicas persist and apply verbatim in log order. Older peers cannot

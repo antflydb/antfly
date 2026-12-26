@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const raft_engine = @import("raft_engine");
+const protection = @import("../../storage/replica_protection.zig");
 const catalog = @import("catalog.zig");
 const host = @import("../host.zig");
 const state_machine = @import("../state_machine/mod.zig");
@@ -22,7 +23,32 @@ const storage_mod = @import("mod.zig");
 const wal_replica_state = @import("wal_replica_state.zig");
 const returned = @import("../return_admission.zig");
 
+/// The enclosing host owns this already authenticated WAL for the entire
+/// provider lifetime. Placement ordinals are checked for this admission;
+/// they do not participate in the cryptographic owner of the stable node.
+pub const ControlledWal = struct {
+    record: catalog.ReplicaRecord,
+    state: *wal_replica_state.WalReplicaState,
+    cohort_voters: ?[]const u64 = null,
+    recovered_checkpoint: ?@import("snapshot_payload_store.zig").PayloadReceipt = null,
+    validator_context: *anyopaque,
+    validate_recovered_entry: *const fn (*anyopaque, raft_engine.core.Entry) anyerror!void,
+
+    fn admits(self: ControlledWal, r: catalog.ReplicaRecord) bool {
+        return r.group_id == self.record.group_id and r.local_node_id == self.record.local_node_id and r.replica_id == self.record.replica_id and
+            r.metadata_version == self.record.metadata_version and r.bootstrap_mode == self.record.bootstrap_mode and
+            r.bootstrap_mode != .fetch_snapshot and r.snapshot_bootstrap == null and r.backup_restore_bootstrap == null and r.initial_fk_root_generation == 0;
+    }
+};
+
+pub const NodeWalProtection = struct {
+    root_incarnation: u128,
+    keyring_path: []const u8,
+};
+
 pub const WalReplicaProviderConfig = struct {
+    node_wal: ?NodeWalProtection = null,
+    controlled: ?ControlledWal = null,
     root_dir: []const u8,
     state: wal_replica_state.WalReplicaStateConfig = .{},
     flush_on_deinit: bool = true,
@@ -51,6 +77,7 @@ pub const WalReplicaProvider = struct {
     cfg: WalReplicaProviderConfig,
     root_dir: []u8,
     base_factory: host.ReplicaDescriptorFactory,
+    controlled_retired: bool = false,
     native_return_arena: ?std.heap.ArenaAllocator = null,
     states: std.AutoHashMapUnmanaged(u64, *wal_replica_state.WalReplicaState) = .empty,
 
@@ -59,6 +86,8 @@ pub const WalReplicaProvider = struct {
         cfg: WalReplicaProviderConfig,
         base_factory: host.ReplicaDescriptorFactory,
     ) !WalReplicaProvider {
+        if (cfg.node_wal != null and (cfg.controlled != null or cfg.state.wal.directory_keyring != null or
+            cfg.native_raft_returns.len != 0 or cfg.raft_returns.len != 0)) return error.InvalidConfiguration;
         var effective = cfg;
         var owned: ?std.heap.ArenaAllocator = null;
         errdefer if (owned) |*arena| arena.deinit();
@@ -92,8 +121,10 @@ pub const WalReplicaProvider = struct {
         var it = self.states.valueIterator();
         while (it.next()) |state| {
             if (self.cfg.flush_on_deinit) state.*.flushForShutdown() catch {};
-            state.*.deinit();
-            self.alloc.destroy(state.*);
+            if (self.cfg.controlled == null) {
+                state.*.deinit();
+                self.alloc.destroy(state.*);
+            }
         }
         self.states.deinit(self.alloc);
         if (self.native_return_arena) |*arena| arena.deinit();
@@ -106,8 +137,27 @@ pub const WalReplicaProvider = struct {
         while (it.next()) |state| try state.*.flushForShutdown();
     }
 
+    /// The provider configuration and controlled owner outlive snapshot transport.
+    /// Read this before a group opens or while reconciliation holds the Raft lock.
+    /// A null group asks whether the descriptor factory uses encrypted storage.
+    pub fn hasManagedWal(self: *const WalReplicaProvider, group: ?u64) bool {
+        return self.cfg.node_wal != null or self.hasPolicyBoundWal(group);
+    }
+
+    /// Only policy-bound groups must reject the node transfer scope. An
+    /// ordinary encrypted voter uses its own local WAL key and the shared
+    /// node transfer scope for peer checkpoints.
+    pub fn hasPolicyBoundWal(self: *const WalReplicaProvider, group: ?u64) bool {
+        if (self.cfg.controlled) |controlled| {
+            if (group) |id| if (id != controlled.record.group_id) return false;
+            return controlled.state.managed_wal;
+        }
+        return self.cfg.state.wal.directory_keyring != null;
+    }
+
     pub fn descriptorFactory(self: *WalReplicaProvider) host.ReplicaDescriptorFactory {
         return .{
+            .encrypted_wal = self.hasManagedWal(null),
             .ptr = self,
             .vtable = &.{
                 .build_descriptor = buildDescriptor,
@@ -149,6 +199,115 @@ pub const WalReplicaProvider = struct {
         return self.states.get(group_id);
     }
 
+    const PlacementIntent = @import("../reconciler.zig").PlacementIntent;
+    fn placementOwner(intent: PlacementIntent) wal_replica_state.WalReplicaState.PlacementOwner {
+        return .{ .node = intent.record.local_node_id, .replica = intent.record.replica_id, .generation = intent.relocation_generation };
+    }
+
+    pub fn bindPlacements(self: *WalReplicaProvider, previous: []const PlacementIntent, current: []const PlacementIntent) void {
+        // Preserve observations across unrelated metadata updates. Invalidate
+        // removed owners without allocating a second index of active groups.
+        for (previous) |intent| {
+            if (self.stateForGroup(intent.record.group_id)) |state| state.placement_removed = true;
+        }
+        for (current) |intent| {
+            if (self.stateForGroup(intent.record.group_id)) |state| {
+                state.placement_removed = false;
+                state.bindPlacement(placementOwner(intent));
+            }
+        }
+        for (previous) |intent| {
+            if (self.stateForGroup(intent.record.group_id)) |state| {
+                if (state.placement_removed) state.bindPlacement(null);
+            }
+        }
+    }
+
+    pub const CommittedPlacement = struct {
+        group_id: u64,
+        node_id: u64,
+        relocation_generation: u64,
+        voters: []const u64,
+        outgoing: []const u64,
+        membership_index: u64,
+        applied_index: u64,
+    };
+
+    /// Capture under the Raft owner lock. Both voter slices borrow the
+    /// current configuration until the owner next advances. Placement
+    /// supplies only identity and generation, never the voting sets.
+    pub fn committedPlacement(
+        self: *WalReplicaProvider,
+        status: raft_engine.core.Status,
+        placement: @import("../reconciler.zig").PlacementIntent,
+    ) !CommittedPlacement {
+        return self.placementAt(status, placement, 0);
+    }
+
+    pub fn placementAt(self: *WalReplicaProvider, status: raft_engine.core.Status, placement: PlacementIntent, prior_to_exit: u64) !CommittedPlacement {
+        if (status.id == 0 or status.group_id == 0 or status.id != placement.record.local_node_id or
+            status.group_id != placement.record.group_id) return error.PlacementIdentityMismatch;
+        const state = self.stateForGroup(status.group_id) orelse return error.UnknownGroup;
+        const conf = status.conf_state;
+        if (!state.managed_wal or state.append_in_progress or state.asynchronous_failure != null or
+            !state.store.conf_state.eql(conf) or status.applied_index > status.hard.commit_index or
+            state.store.hard_state.commit_index != status.hard.commit_index or
+            state.store.hard_state.current_term != status.hard.current_term)
+            return error.PlacementNotReady;
+        const owner = state.placement_owner orelse return error.MembershipEntryUnavailable;
+        if (!std.meta.eql(owner, placementOwner(placement))) return error.PlacementIdentityMismatch;
+        const observed = if (prior_to_exit != 0) blk: {
+            const joint = state.observed_joint orelse return error.MembershipEntryUnavailable;
+            if (conf.voters_outgoing.len != 0 or joint.applied >= prior_to_exit or
+                !std.mem.eql(u64, joint.conf.voters, conf.voters)) return error.MembershipEntryUnavailable;
+            break :blk joint.conf;
+        } else conf;
+        if (std.mem.indexOfScalar(u64, observed.voters, status.id) == null and
+            std.mem.indexOfScalar(u64, observed.voters_outgoing, status.id) == null)
+            return error.PlacementNotVoter;
+
+        // A commit-only Ready can leave the persisted HardState behind.
+        // Use the completed durable watermark, never the last log index.
+        const applied = @min(status.applied_index, state.durableCompletedAppliedIndex());
+        const entries = state.store.entries_state.items;
+        var cursor = entries.len;
+        var need_exit = prior_to_exit != 0;
+        while (cursor > 0) {
+            cursor -= 1;
+            const entry = entries[cursor];
+            if (entry.index > status.hard.commit_index) continue;
+            if (entry.index <= state.store.snapshot_state.metadata.index) break;
+            if (entry.entry_type != .conf_change and entry.entry_type != .conf_change_v2) continue;
+            if (entry.index > applied or entry.index > state.durable_last_index) return error.PlacementNotReady;
+            if (prior_to_exit != 0) {
+                if (entry.entry_type != .conf_change_v2) return error.MembershipEntryUnavailable;
+                var change = try raft_engine.core.ConfChangeV2.decode(entry.data, self.alloc);
+                defer change.deinit(self.alloc);
+                if (need_exit) {
+                    if (entry.index != prior_to_exit or change.changes.len != 0) return error.MembershipEntryUnavailable;
+                    need_exit = false;
+                    continue;
+                }
+                // The automatic single-change form never enters joint
+                // consensus. Only a joint entry can precede the named exit.
+                if (change.changes.len == 0 or (change.transition == .auto and change.changes.len == 1) or
+                    entry.index > state.observed_joint.?.applied)
+                    return error.MembershipEntryUnavailable;
+            }
+            return .{
+                .group_id = status.group_id,
+                .node_id = status.id,
+                .relocation_generation = placement.relocation_generation,
+                .voters = observed.voters,
+                .outgoing = observed.voters_outgoing,
+                .membership_index = entry.index,
+                .applied_index = if (prior_to_exit == 0) applied else state.observed_joint.?.applied,
+            };
+        }
+        // Snapshot metadata records the cut, not the configuration entry.
+        return error.MembershipEntryUnavailable;
+    }
+
     pub fn diagnostics(self: *const WalReplicaProvider) Diagnostics {
         var out = Diagnostics{ .groups = self.states.count() };
         var it = self.states.valueIterator();
@@ -170,21 +329,72 @@ pub const WalReplicaProvider = struct {
 
     fn buildDescriptor(ptr: *anyopaque, record: catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
         const self: *WalReplicaProvider = @ptrCast(@alignCast(ptr));
+        const peer = @import("../transport/managed_snapshot_peer.zig");
+        try peer.requireBootstrapStorage(record, self.cfg.state.wal.directory_keyring != null);
         const state = try self.ensureState(record);
         // A fetched snapshot becomes the local restart authority after its WAL
         // state is durable. Do not re-consume an intentionally short-lived
         // bootstrap artifact on every process restart.
         var effective_record = record;
-        if (try state.storage().lastIndex() > 0) {
+        const managed = if (record.snapshot_bootstrap) |pin| peer.isArtifactId(pin.snapshot_id) else false;
+        const restart = if (managed) validated: {
+            const pin = record.snapshot_bootstrap.?;
+            break :validated try state.resumeManagedBootstrap(.{ .group = record.group_id, .from = pin.from_node_id, .term = pin.term, .generation = try peer.artifactGeneration(pin.snapshot_id) });
+        } else try state.storage().lastIndex() > 0;
+        if (restart) {
             effective_record.bootstrap_mode = .persisted;
             effective_record.snapshot_bootstrap = null;
             effective_record.native_return_plan = null;
         }
         var desc = try self.base_factory.buildDescriptor(effective_record);
         errdefer self.base_factory.freeDescriptor(self.alloc, &desc);
-        try state.seedConfStateIfEmpty(desc.initial_voters orelse desc.group.raft_config.peers);
+        if (self.cfg.controlled) |controlled| {
+            const voters = desc.initial_voters orelse desc.group.raft_config.peers;
+            const peers = desc.group.raft_config.peers;
+            const expected = controlled.cohort_voters orelse &[_]u64{controlled.record.local_node_id};
+            if (desc.group.group_id != controlled.record.group_id or desc.group.local_node_id != controlled.record.local_node_id or
+                !std.mem.eql(u64, voters, expected) or !std.mem.eql(u64, peers, expected)) return error.InvalidPrimaryKeyPolicyBinding;
+            const conf = state.store.conf_state;
+            if (((controlled.cohort_voters != null or conf.voters.len != 0) and !std.mem.eql(u64, conf.voters, expected)) or
+                conf.learners.len > 0 or conf.voters_outgoing.len > 0 or conf.learners_next.len > 0 or conf.auto_leave)
+                return error.InvalidPrimaryKeyPolicyBinding;
+            const snapshot = state.store.snapshot_state.metadata;
+            if (controlled.recovered_checkpoint) |receipt| {
+                if (controlled.cohort_voters == null or !state.managed_wal or receipt.manifest_len == 0 or
+                    snapshot.index != receipt.identity.index or snapshot.term != receipt.identity.term or
+                    state.store.compactedIndex() != snapshot.index or state.durableCompletedAppliedIndex() < snapshot.index or
+                    !snapshot.conf_state.eql(conf) or !std.meta.eql(receipt, try state.publishedSnapshotReceipt(receipt.identity)))
+                    return error.InvalidPrimaryKeyPolicyBinding;
+            } else if (snapshot.index != 0 or state.store.compactedIndex() != 0) {
+                return error.InvalidPrimaryKeyPolicyBinding;
+            }
+            // The recovered suffix may contain commands this storage-only
+            // placement has no authority to apply.
+            const applied = state.completedAppliedIndex();
+            var tail = state.store.entries_state.items.len;
+            while (tail > 0) {
+                tail -= 1;
+                const entry = state.store.entries_state.items[tail];
+                if (entry.index <= applied) break;
+                try controlled.validate_recovered_entry(controlled.validator_context, entry);
+            }
+        }
+        // A replacement may need a checkpoint before it can replay the
+        // learner admission entry. Seed only the local non-voting role when
+        // it is the sole extra peer of an empty, protected replica.
+        const initial = desc.initial_voters orelse desc.group.raft_config.peers;
+        const local_id = desc.group.local_node_id;
+        const routes = desc.group.raft_config.peers;
+        const learner = desc.initial_voters != null and routes.len == initial.len + 1 and
+            std.mem.indexOfScalar(u64, initial, local_id) == null and
+            std.mem.indexOfScalar(u64, routes, local_id) != null and state.emptyForManagedBootstrap();
+        if (learner) {
+            for (initial) |id| if (std.mem.indexOfScalar(u64, routes, id) == null) return error.InvalidPrimaryKeyPolicyBinding;
+        }
+        try state.seedMembershipIfEmpty(initial, if (learner) &.{local_id} else &.{});
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
+        desc.group.raft_config.conf_state_covers_applied = true;
         desc.recover_persisted_snapshot = state.completedAppliedIndex() < state.store.snapshot_state.metadata.index;
         if (self.returnBinding(record.group_id)) |binding| {
             const downstream = self.cfg.data_proposal_admission orelse desc.group.raft_config.proposal_admission;
@@ -202,6 +412,7 @@ pub const WalReplicaProvider = struct {
 
     fn acceptsRecord(ptr: *anyopaque, record: catalog.ReplicaRecord) bool {
         const self: *WalReplicaProvider = @ptrCast(@alignCast(ptr));
+        if (self.cfg.controlled) |controlled| if (self.controlled_retired or !controlled.admits(record)) return false;
         record.validateNativeReturn() catch return false;
         const binding = self.returnBinding(record.group_id);
         var downstream = record;
@@ -314,13 +525,22 @@ pub const WalReplicaProvider = struct {
             std.log.err("raft WAL replica retirement flush failed group_id={d} error={s}", .{ group_id, @errorName(err) });
         };
         const removed = self.states.fetchRemove(group_id) orelse unreachable;
-        removed.value.deinit();
-        self.alloc.destroy(removed.value);
+        if (self.cfg.controlled != null) {
+            self.controlled_retired = true;
+        } else {
+            removed.value.deinit();
+            self.alloc.destroy(removed.value);
+        }
     }
 
     fn ensureState(self: *WalReplicaProvider, record: catalog.ReplicaRecord) !*wal_replica_state.WalReplicaState {
         if ((record.bootstrap_mode == .native_raft_return or self.returnBinding(record.group_id) != null) and
             !acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
+        if (self.cfg.controlled) |controlled| {
+            if (self.controlled_retired or !controlled.admits(record)) return error.InvalidPrimaryKeyPolicyBinding;
+            if (!self.states.contains(record.group_id)) try self.states.put(self.alloc, record.group_id, controlled.state);
+            return controlled.state;
+        }
         if (self.states.get(record.group_id)) |state| return state;
 
         const state = try self.alloc.create(wal_replica_state.WalReplicaState);
@@ -333,7 +553,23 @@ pub const WalReplicaProvider = struct {
         } else blk: {
             var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
             defer layout.deinit(self.alloc);
-            break :blk try wal_replica_state.WalReplicaState.init(self.alloc, layout, self.cfg.state);
+            const peer = @import("../transport/managed_snapshot_peer.zig");
+            const bootstrap: ?wal_replica_state.WalReplicaState.BootstrapPin = if (record.snapshot_bootstrap) |pin|
+                if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
+            else
+                null;
+            var config = self.cfg.state;
+            var owner: protection.OwnerBuffer = undefined;
+            if (self.cfg.node_wal) |keys| {
+                // The snapshot inherits the same stable node identity at open.
+                const journal: protection.Journal = .{ .raft = .{
+                    .root_incarnation = keys.root_incarnation,
+                    .group = record.group_id,
+                    .node = record.local_node_id,
+                } };
+                try journal.bind(&config.wal, &owner, keys.keyring_path, .provision);
+            }
+            break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, config, bootstrap);
         };
         errdefer state.deinit();
 
@@ -401,6 +637,16 @@ test "wal replica provider wires host through WAL-backed local state" {
     var dummy_store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
     defer dummy_store.deinit();
     var base_factory = BaseFactory{ .alloc = std.testing.allocator, .dummy_store = &dummy_store };
+    {
+        var provider = try WalReplicaProvider.init(std.testing.allocator, .{
+            .root_dir = root,
+            .node_wal = .{ .root_incarnation = 1, .keyring_path = "unopened" },
+        }, base_factory.iface());
+        defer provider.deinit();
+        try std.testing.expect(provider.descriptorFactory().encrypted_wal);
+        try std.testing.expect(provider.hasManagedWal(501));
+        try std.testing.expect(!provider.hasPolicyBoundWal(501));
+    }
     {
         var provider = try WalReplicaProvider.init(std.testing.allocator, .{ .root_dir = root }, base_factory.iface());
         defer provider.deinit();

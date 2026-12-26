@@ -115,6 +115,11 @@ const NullabilityJobFixture = struct {
     }
 };
 
+fn prepareAuditKey(io: std.Io, path: []const u8) !void {
+    var key = try @import("../../root_signing_identity.zig").preparePqIdentity(alloc, io, path);
+    std.crypto.secureZero(u8, &key.seed);
+}
+
 test "relational index system nullability job retained history audit yields and binds one immutable cut" {
     const F = NullabilityJobFixture;
     const outcomes = @import("../schema_change/schema_apply_outcome.zig");
@@ -329,6 +334,7 @@ test "relational index system nullability job seals source prefix and preserves 
         try Write.at(path, &raw);
     }
     const identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, directory.path());
+    try prepareAuditKey(io, directory.path());
     const budget: rows.Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
     const proof = try F.completeAudit(&database, binding, candidate.inputs, budget, directory.path(), identity.root_incarnation);
     try std.testing.expect(proof == .complete);
@@ -1308,6 +1314,7 @@ test "relational index system nullability job Raft committed controls preserve c
             for ([_]*db_mod.DB{ &primary, &peer }) |database| {
                 const path = if (database == &primary) primary_path else peer_path;
                 const key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, path);
+                try prepareAuditKey(std.testing.io, path);
                 const captured_cut = (try database.orderedApplyReceipt()).?;
                 var writes_after_capture: u64 = 0;
                 // One-record turns include independent history coverage;
@@ -1583,6 +1590,7 @@ test "relational index system nullability job row audit checkpoints survive reop
         try std.testing.expectEqual(F.job.Phase.ready, (try F.page(&database, &page)).phase);
     }
     const signing_identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, directory.path());
+    try prepareAuditKey(io, directory.path());
     const physical_root = database.root_incarnation;
     {
         var unsigned = try @import("../../../../common/test_directory.zig").TestDirectory.init("schema-audit-unprovisioned-key");
@@ -1591,7 +1599,11 @@ test "relational index system nullability job row audit checkpoints survive reop
         var audit = try F.job.RowAudit.init(alloc, database.core, binding, candidate.inputs, .{});
         defer audit.deinit();
         try std.testing.expectError(error.FileNotFound, Checkpoint.open(alloc, io, unsigned.path(), identity.incarnation, physical_root, &audit, .{}));
-        try std.testing.expectError(error.FileNotFound, @import("../../root_signing_identity.zig").load(alloc, io, unsigned.path()));
+        const keys = @import("../../root_signing_identity.zig");
+        try std.testing.expectError(error.FileNotFound, keys.load(alloc, io, unsigned.path()));
+        _ = try keys.loadOrCreate(alloc, io, unsigned.path());
+        try std.testing.expectError(error.FileNotFound, Checkpoint.open(alloc, io, unsigned.path(), identity.incarnation, physical_root, &audit, .{}));
+        try std.testing.expect(try keys.loadPqIdentity(alloc, io, unsigned.path(), identity.incarnation) == null);
     }
     const budget: rows.Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
     {
@@ -1603,6 +1615,9 @@ test "relational index system nullability job row audit checkpoints survive reop
         try std.testing.expect(try guard.load() == null);
         try guard.save(&audit);
         try std.testing.expectError(error.SchemaValidationNotReady, guard.evidence(&audit));
+        guard.pq_key_id[0] ^= 1;
+        try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, guard.load());
+        try std.testing.expectError(error.InvalidRootSigningIdentity, guard.save(&audit));
     }
     database.close();
     live = false;
@@ -1648,13 +1663,17 @@ test "relational index system nullability job row audit checkpoints survive reop
         old_progress = try eof_audit.checkpoint(alloc);
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, guard.path, alloc, .limited(256 * 1024));
         defer alloc.free(raw);
-        for ([_]usize{ 0, 8, 12, 16, raw.len - 65, raw.len - 1 }) |offset| {
+        const Progress = @import("../../root_audit_checkpoint_io.zig").Progress;
+        const trailer = Progress.trailer;
+        try Progress.schema.authenticate(guard.pq_key_id, raw);
+        try std.testing.expectError(error.SignatureVerificationFailed, Progress.index.authenticate(guard.pq_key_id, raw));
+        for ([_]usize{ 0, 8, 12, 16, raw.len - trailer - 1, raw.len - trailer, raw.len - 1 }) |offset| {
             raw[offset] ^= 1;
             try Write.at(guard.path, raw);
             try std.testing.expectError(error.InvalidSchemaValidationJob, guard.load());
             raw[offset] ^= 1;
         }
-        for ([_]usize{ 0, 7, 15, 16, raw.len - 64, raw.len - 1 }) |len| {
+        for ([_]usize{ 0, 7, 15, 16, raw.len - trailer, raw.len - 1 }) |len| {
             try Write.at(guard.path, raw[0..len]);
             try std.testing.expectError(error.InvalidSchemaValidationJob, guard.load());
         }
@@ -1668,13 +1687,9 @@ test "relational index system nullability job row audit checkpoints survive reop
             std.mem.writeInt(u32, noncanonical[8..12], json_len + 1, .little);
             @memcpy(noncanonical[16..][0..json_len], raw[16..][0..json_len]);
             noncanonical[16 + json_len] = ' ';
-            @memcpy(noncanonical[17 + json_len .. noncanonical.len - 64], raw[16 + json_len .. raw.len - 64]);
-            var hash_state = std.crypto.hash.Blake3.init(.{});
-            hash_state.update("antfly/schema-validation-root-row-checkpoint/v1");
-            hash_state.update(noncanonical[0 .. noncanonical.len - 64]);
-            var digest: [32]u8 = undefined;
-            hash_state.final(&digest);
-            @memcpy(noncanonical[noncanonical.len - 64 ..], &try signing_identity.sign(&digest));
+            @memcpy(noncanonical[17 + json_len .. noncanonical.len - trailer], raw[16 + json_len .. raw.len - trailer]);
+            try Progress.schema.seal(&guard, noncanonical);
+            try Progress.schema.authenticate(guard.pq_key_id, noncanonical);
             try Write.at(guard.path, noncanonical);
             try std.testing.expectError(error.InvalidSchemaValidationJob, guard.load());
         }
@@ -1689,6 +1704,7 @@ test "relational index system nullability job row audit checkpoints survive reop
         var peer = try @import("../../../../common/test_directory.zig").TestDirectory.init("schema-audit-foreign-key");
         defer peer.cleanup();
         const peer_key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, peer.path());
+        try prepareAuditKey(io, peer.path());
         var foreign = try Checkpoint.open(alloc, io, peer.path(), peer_key.root_incarnation, physical_root, &eof_audit, .{});
         defer foreign.deinit();
         try Write.at(foreign.path, raw);
@@ -1762,13 +1778,23 @@ test "relational index system nullability job row audit checkpoints survive reop
         try result.complete.verify(signing_identity.public_key);
         const namespace_bytes = @import("../../online_source_contract.zig").namespaceBytes(F.namespace);
         try std.testing.expectEqualDeep(result.complete, (try RootEvidence.load(alloc, io, directory.path(), signing_identity.root_incarnation, namespace_bytes, .{})).?);
+        const keys = @import("../../root_signing_identity.zig");
+        var pq = (try keys.loadPqIdentity(alloc, io, directory.path(), signing_identity.root_incarnation)).?;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const pq_public = try pq.verifier();
+        try result.requireFor(binding, signing_identity.root_incarnation, signing_identity.public_key, &pq_public);
+        try std.testing.expectError(error.InvalidSchemaValidationJob, result.requireFor(binding, signing_identity.root_incarnation, signing_identity.public_key, null));
+        var stripped = result.complete;
+        stripped.image_mldsa87 = null;
+        try std.testing.expectError(error.InvalidSchemaValidationJob, stripped.verify(signing_identity.public_key));
+        try std.testing.expectError(error.InvalidSchemaValidationJob, stripped.encode(alloc));
         const proof_bytes = try result.complete.encode(alloc);
         defer alloc.free(proof_bytes);
-        try std.testing.expectEqualDeep(result.complete, try RootEvidence.Evidence.decode(alloc, proof_bytes, signing_identity.public_key));
+        try std.testing.expectEqualDeep(result.complete, try RootEvidence.Evidence.decode(alloc, proof_bytes, signing_identity.public_key, &pq_public));
         {
             const Decode = struct {
-                fn run(a: std.mem.Allocator, bytes: []const u8, public_key: [32]u8) !void {
-                    const decoded = try @import("../schema_change/schema_root_evidence.zig").Evidence.decode(a, bytes, public_key);
+                fn run(a: std.mem.Allocator, bytes: []const u8, public_key: [32]u8, verifier: *const keys.PqPublicKey) !void {
+                    const decoded = try @import("../schema_change/schema_root_evidence.zig").Evidence.decode(a, bytes, public_key, verifier);
                     try decoded.verify(public_key);
                     const encoded = try decoded.encode(a);
                     defer a.free(encoded);
@@ -1776,7 +1802,7 @@ test "relational index system nullability job row audit checkpoints survive reop
                 }
             };
             var non_resizing = std.testing.FailingAllocator.init(alloc, .{ .resize_fail_index = 0 });
-            try std.testing.checkAllAllocationFailures(non_resizing.allocator(), Decode.run, .{ proof_bytes, signing_identity.public_key });
+            try std.testing.checkAllAllocationFailures(non_resizing.allocator(), Decode.run, .{ proof_bytes, signing_identity.public_key, &pq_public });
         }
         {
             var changed = result.complete;
@@ -1797,23 +1823,38 @@ test "relational index system nullability job row audit checkpoints survive reop
                 defer alloc.free(corrupted);
                 corrupted[offset] ^= 1;
                 var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-                try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(fail.allocator(), corrupted, signing_identity.public_key));
+                try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(fail.allocator(), corrupted, signing_identity.public_key, &pq_public));
             }
             var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-            try std.testing.expectError(error.OutOfMemory, RootEvidence.Evidence.decode(fail.allocator(), proof_bytes, signing_identity.public_key));
-            // A trusted signature still does not permit alternate JSON bytes.
-            const noncanonical = try alloc.alloc(u8, proof_bytes.len + 1);
-            defer alloc.free(noncanonical);
-            @memcpy(noncanonical[0 .. proof_bytes.len - 64], proof_bytes[0 .. proof_bytes.len - 64]);
-            noncanonical[proof_bytes.len - 64] = ' ';
-            std.mem.writeInt(u32, noncanonical[8..12], @intCast(noncanonical.len - 76), .little);
-            var state = std.crypto.hash.Blake3.init(.{});
-            state.update("antfly/schema-validation-qualified-root-image/v1");
-            state.update(noncanonical[12 .. noncanonical.len - 64]);
-            var signed_digest: [32]u8 = undefined;
-            state.final(&signed_digest);
-            @memcpy(noncanonical[noncanonical.len - 64 ..], &try signing_identity.sign(&signed_digest));
-            try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(alloc, noncanonical, signing_identity.public_key));
+            try std.testing.expectError(error.OutOfMemory, RootEvidence.Evidence.decode(fail.allocator(), proof_bytes, signing_identity.public_key, &pq_public));
+            try prepareAuditKey(io, peer.path());
+            var other = (try keys.loadPqIdentity(alloc, io, peer.path(), peer_identity.root_incarnation)).?;
+            defer std.crypto.secureZero(u8, &other.seed);
+            try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(fail.allocator(), proof_bytes, signing_identity.public_key, &try other.verifier()));
+
+            // Only the historical reader accepts a released ASRP v1 frame.
+            const json_len = std.mem.readInt(u32, proof_bytes[8..12], .little);
+            const legacy = try alloc.alloc(u8, json_len + 76 + 1);
+            defer alloc.free(legacy);
+            @memcpy(legacy[0 .. 12 + json_len], proof_bytes[0 .. 12 + json_len]);
+            legacy[4] = 1;
+            for (0..2) |extra| {
+                const frame = legacy[0 .. json_len + 76 + extra];
+                if (extra == 1) frame[12 + json_len] = ' ';
+                std.mem.writeInt(u32, frame[8..12], @intCast(json_len + extra), .little);
+                var state = std.crypto.hash.Blake3.init(.{});
+                state.update("antfly/schema-validation-qualified-root-image/v1");
+                state.update(frame[12 .. frame.len - 64]);
+                var signed_digest: [32]u8 = undefined;
+                state.final(&signed_digest);
+                @memcpy(frame[frame.len - 64 ..], &try signing_identity.sign(&signed_digest));
+                try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(alloc, frame, signing_identity.public_key, &pq_public));
+                if (extra == 0) {
+                    const historical = try RootEvidence.Evidence.decodeHistorical(alloc, frame, signing_identity.public_key);
+                    try std.testing.expectEqualDeep(result.complete.value, historical.value);
+                    try std.testing.expectError(error.InvalidSchemaValidationJob, historical.verifyCountersignature(&pq_public));
+                } else try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decodeHistorical(alloc, frame, signing_identity.public_key));
+            }
         }
         {
             var lease = try database.schema_audit_cache.acquire(io, alloc, database.core.index_manager.resource_manager, database.backend_runtime, false, database.core, physical_root, try F.current(&database), candidate.inputs, .{});
@@ -1974,6 +2015,7 @@ test "relational index system nullability job owned cache joins maintenance and 
             try std.testing.expectEqual(F.job.Phase.ready, (try F.page(database, &page)).phase);
         }
         const key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, directory.path());
+        try prepareAuditKey(std.testing.io, directory.path());
         const budget: rows.Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
         const first = try database.stepSchemaOwnerRowAudit(F.namespace.shard_id, binding, candidate.inputs, budget, directory.path(), key.root_incarnation, .{});
         try std.testing.expect(first == .pending);
@@ -4654,6 +4696,7 @@ test "relational index system Raft owner controls commit authentic phase cuts at
         defer signing_dir.cleanup();
         const signing = @import("../../root_signing_identity.zig");
         const root = try signing.loadOrCreate(alloc, std.testing.io, signing_dir.path());
+        try prepareAuditKey(std.testing.io, signing_dir.path());
         var audit_request = try owner_control.BuildRequest.initRaft(identity, reserved_binding, .{ .records = 1, .time_ns = std.time.ns_per_s });
         audit_request.target_expectation = expected;
         var turns: usize = 0;
@@ -4866,6 +4909,7 @@ test "relational index system Raft owner controls commit authentic phase cuts at
         defer audit_directory.cleanup();
         const signing = @import("../../root_signing_identity.zig");
         const root = try signing.loadOrCreate(alloc, std.testing.io, audit_directory.path());
+        try prepareAuditKey(std.testing.io, audit_directory.path());
         const budget: @import("jobs.zig").Budget = .{ .records = 1, .time_ns = std.time.ns_per_s };
         var turns: usize = 0;
         const audited = audited: while (turns < 64) : (turns += 1) {
@@ -6217,6 +6261,7 @@ fn testInstalledIndexCheckpoint(database: *db_mod.DB, root_path: []const u8, int
     const native = @import("owner_control.zig");
     const io = database.backend_runtime.io().?;
     const signer = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, root_path);
+    try prepareAuditKey(io, root_path);
     const start_compilations = database.native_index_build_cache.compilations;
     const page_budget: @import("jobs.zig").Budget = .{ .records = 4, .time_ns = std.time.ns_per_s };
     const installation: native.InstallationRequest = .{ .intent = intent, .budget = page_budget };
@@ -7738,6 +7783,7 @@ test "relational index build pages identity dispatch caches immutable candidates
             const checkpoint = @import("audit_checkpoint.zig");
             const io = std.testing.io;
             _ = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, directory.path());
+            try prepareAuditKey(io, directory.path());
             try std.testing.expectError(error.PrivateIndexAuditScopeChanged, db.stepNativeIndexOwnerAudit("items", validation_request, directory.path(), db.root_incarnation ^ 1, .{}));
             const original = original: {
                 var read = try db.core.store.beginReadTxn();
@@ -7846,6 +7892,9 @@ test "relational index build pages identity dispatch caches immutable candidates
                         try file.sync(std.testing.io);
                     }
                 };
+                const Progress = @import("../../root_audit_checkpoint_io.zig").Progress;
+                try Progress.index.authenticate(guard.pq_key_id, raw);
+                try std.testing.expectError(error.SignatureVerificationFailed, Progress.schema.authenticate(guard.pq_key_id, raw));
                 const corrupted = try alloc.dupe(u8, raw);
                 defer alloc.free(corrupted);
                 corrupted[corrupted.len - 1] ^= 1;
@@ -7860,6 +7909,7 @@ test "relational index build pages identity dispatch caches immutable candidates
                 var peer = try @import("../../../../common/test_directory.zig").TestDirectory.init("native-index-audit-peer-root");
                 defer peer.cleanup();
                 const peer_key = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, io, peer.path());
+                try prepareAuditKey(io, peer.path());
                 var guard = try checkpoint.open(alloc, io, peer.path(), peer_key.root_incarnation, peer_key.root_incarnation, binding, validation_request.target_expectation.?, .{});
                 defer guard.deinit();
                 {
@@ -8216,6 +8266,7 @@ test "relational index build pages identity dispatch caches immutable candidates
                     try std.testing.expectError(error.InvalidPrivateIndexNativeReceipt, InstallPreparationChecks.run(&install_primary, mismatched_command));
                     const pending_install = pending_install: {
                         const primary_signer = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, install_primary.backend_runtime.io().?, install_primary_directory.path());
+                        try prepareAuditKey(install_primary.backend_runtime.io().?, install_primary_directory.path());
                         const installation: native.InstallationRequest = .{ .intent = install_command.intent(), .budget = .{ .records = 4, .time_ns = std.time.ns_per_s } };
                         var partial_pages: usize = 0;
                         for (0..128) |_| {
@@ -12755,6 +12806,7 @@ test "relational index system compatible default retirement drains zero rows and
         live = true;
         try std.testing.expectEqualDeep(ready_header, try F.current(&database));
         const signing_identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, directory.path());
+        try prepareAuditKey(std.testing.io, directory.path());
         const audit = try F.completeAudit(&database, binding, candidate.inputs, .{ .records = 1, .time_ns = std.time.ns_per_s }, directory.path(), signing_identity.root_incarnation);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.rows);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.records);
@@ -12855,6 +12907,7 @@ test "dependent retirement owner preserves relational LSM bytes through cold ins
         live = true;
         try std.testing.expectEqualDeep(ready_header, try F.current(&database));
         const signing_identity = try @import("../../root_signing_identity.zig").loadOrCreate(alloc, std.testing.io, directory.path());
+        try prepareAuditKey(std.testing.io, directory.path());
         const audit = try F.completeAudit(&database, binding, candidate.inputs, .{ .records = 1, .time_ns = std.time.ns_per_s }, directory.path(), signing_identity.root_incarnation);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.rows);
         try std.testing.expectEqual(@as(u64, 0), audit.complete.value.rows.records);
@@ -13241,6 +13294,12 @@ test "native publication capture observes actual owner and binds ordered replay 
         try std.testing.expectEqual(if (i == 2) base_index - 1 else base_index, observed_capacity.position.raft.index);
         demand.capacity = try observed_capacity.grant(a);
         intent.publication_capture = demand;
+        var proposal = intent.asBatch(id, 1);
+        for ([_]bool{ false, true }) |revisions| {
+            try std.testing.expectEqual(db_mod.types.DocumentVersionScheme.admit_current, proposal.admittedDocumentVersionScheme(revisions));
+        }
+        proposal.document_version_scheme = .revision_v1;
+        try std.testing.expectEqual(db_mod.types.DocumentVersionScheme.revision_v1, proposal.admittedDocumentVersionScheme(true));
         try std.testing.expect((try database.observePublicationOutbox(observed_capacity)) == null);
         try std.testing.expect((try database.observePublicationTerminal(observed_capacity)) == null);
         if (i == 2) {
@@ -13354,6 +13413,11 @@ test "native publication capture observes actual owner and binds ordered replay 
     try database.applyOrderedCommittedMutation(decoded_cleanup.req, purge_cut, false);
     const purged = (try database.observePublicationCollection(purge)).?;
     try purged.require(purge, a);
+    var sibling = page.header;
+    sibling.reference.physical_root_incarnation = if (page.header.reference.physical_root_incarnation == 1) 2 else 1;
+    try std.testing.expectEqual(purged.header_digest, try outbox.collectionHeaderDigest(a, sibling, purge.debt.reference));
+    sibling.reference.position.raft.index += 1;
+    try std.testing.expectError(error.InvalidLogicalOutbox, outbox.collectionHeaderDigest(a, sibling, purge.debt.reference));
     try std.testing.expect((try database.observePublicationOutbox(probes[1])) == null);
     database.close();
     live = false;
@@ -13364,9 +13428,18 @@ test "native publication capture observes actual owner and binds ordered replay 
 
     var clear = purge;
     clear.action = .clear_marker;
-    clear.purged = purged;
-    clear.purged_digest = try purged.digest(a);
+    // A different Raft voter reported the purge. A recomputed digest
+    // over a changed header must still leave this replica's marker intact.
+    var peer = purged;
+    peer.physical_root_incarnation = if (purged.physical_root_incarnation == 1) 2 else 1;
+    clear.purged = peer;
+    clear.purged_digest = try peer.digest(a);
     const clear_cut: db_mod.OrderedApplyReceipt = .{ .term = 7, .index = 31 };
+    var forged = clear;
+    forged.purged.?.header_digest[0] ^= 1;
+    forged.purged_digest = try forged.purged.?.digest(a);
+    try std.testing.expectError(error.InvalidLogicalOutbox, database.applyPublicationCollection(forged, clear_cut, .{}));
+    try std.testing.expectEqual(purged, (try database.observePublicationCollection(purge)).?);
     const cleared = (try database.applyPublicationCollection(clear, clear_cut, .{})).?;
     try cleared.require(clear, a);
     database.close();
@@ -13377,6 +13450,396 @@ test "native publication capture observes actual owner and binds ordered replay 
     const replayed_clear = (try database.applyPublicationCollection(clear, clear_cut, .{})).?;
     try std.testing.expectEqual(.absence, replayed_clear.evidence);
     try replayed_clear.require(clear, a);
+}
+
+test "relational index system standby contextual primary effect replay is idempotent after restart" {
+    const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
+    const dependency = @import("../../enrichment/context_dependency_store.zig");
+    const journal = @import("../../derived/change_journal.zig");
+    const effects = @import("../../replication_effects.zig");
+    var directory = try TestDirectory.init("context-primary-effect");
+    defer directory.cleanup();
+    const options: db_mod.OpenOptions = .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .primary_backend = .{ .lsm = .{} },
+        .identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 12 },
+    };
+    const asset = try internal.artifactNamedPrefixAlloc(alloc, "doc", "asset", "brief");
+    defer alloc.free(asset);
+    const history = try dependency.historyKeyAlloc(alloc, "doc", "brief", 1);
+    defer alloc.free(history);
+    const output = "accepted output";
+    var digest: dependency.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(output, &digest, .{});
+    const manifest = try dependency.encodeManifestAlloc(alloc, .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = @splat(2),
+        .output_digest = digest,
+        .inputs = &.{.{ .source = "title", .table_id = "srv:7", .key = "source", .revision = @splat(3), .row_digest = dependency.sourceRowDigest("{\"layout\":1}") }},
+    });
+    defer alloc.free(manifest);
+    const notification = try journal.encodeRecord(alloc, .{ .sequence = 23, .changed_artifact_keys = &.{asset} });
+    defer alloc.free(notification);
+    const writes = [_]docstore.KVPair{ .{ .key = asset, .value = output }, .{ .key = history, .value = manifest } };
+    const payload = try effects.primary_effect.encodeAlloc(alloc, &writes, &.{}, notification);
+    defer alloc.free(payload);
+    const contract = @import("../../replication_contract.zig");
+    const outbox = @import("../../durable_outbox.zig");
+    var source = try TestDirectory.init("context-primary-recovery");
+    defer source.cleanup();
+    const log_path = try std.fmt.allocPrintSentinel(alloc, "{s}/log", .{source.path()}, 0);
+    defer alloc.free(log_path);
+    const slots_path = try std.fmt.allocPrintSentinel(alloc, "{s}/slots", .{source.path()}, 0);
+    defer alloc.free(slots_path);
+    const path = try std.fmt.allocPrint(alloc, "{s}/db", .{source.path()});
+    defer alloc.free(path);
+    var log = try primary_mod.Primary.open(alloc, log_path, slots_path, .{ .cluster_id = 1, .table_id = 101, .shard_id = 11, .timeline_id = 1, .epoch = 1 }, .{});
+    defer log.close();
+    _ = try log.append(.{ .kind = .checkpoint, .payload_codec = .raw, .payload = "" });
+    const binding = contract.ContextAssetReplication{ .mirror = hot_standby_publisher_adapter.bindMirror(&log, .{}) };
+    const view = std.mem.asBytes(&binding);
+    try std.testing.expectError(error.InvalidAbiVersion, contract.ContextAssetReplication.receiveNative(view, "invalid"));
+    var owner_options = options;
+    owner_options.context_replication = try contract.ContextAssetReplication.receiveNative(view, contract.ContextAssetReplication.nativeContractBytes());
+    const from = binding.mirror.?.publisher.nextLsn();
+    const key = try outbox.durableReplicationOutboxKeyAlloc(alloc, .primary_effect, from, 1, payload);
+    defer alloc.free(key);
+    const encoded = try outbox.encodeDurableReplicationOutboxAlloc(alloc, from, payload);
+    defer alloc.free(encoded);
+    // Simulate a crash after local acceptance and before journal append.
+    {
+        var primary = try db_mod.DB.open(alloc, path, options);
+        defer primary.close();
+        try primary.core.store.putBatch(&.{.{ .key = key, .value = encoded }}, &.{});
+    }
+    {
+        var primary = try db_mod.DB.open(alloc, path, owner_options);
+        defer primary.close();
+        try primary.flushDurableReplicationOutboxes();
+        try std.testing.expectEqual(from, log.lastLsn());
+        try std.testing.expectError(error.NotFound, primary.core.store.get(alloc, key));
+    }
+    var entry = (try log.log.entryAt(alloc, from)).?;
+    defer entry.deinit(alloc);
+    const frame = entry.record;
+    try std.testing.expectEqualSlices(u8, payload, frame.payload);
+    const sequence = blk: {
+        var standby = try db_mod.DB.open(alloc, directory.path(), options);
+        defer standby.close();
+        const appended = try replication_ingress.applyDerivedRecord(&standby, frame);
+        try std.testing.expect(appended > 0);
+        try std.testing.expectEqual(@as(u64, 0), try replication_ingress.applyDerivedRecord(&standby, frame));
+        break :blk appended;
+    };
+    var standby = try db_mod.DB.open(alloc, directory.path(), options);
+    defer standby.close();
+    try std.testing.expectEqual(frame.lsn, try standby.replicationAppliedSequence());
+    try std.testing.expectEqual(@as(u64, 0), try replication_ingress.applyDerivedRecord(&standby, frame));
+    try std.testing.expectEqual(sequence, standby.core.store.lastReplaySequence(0));
+    for (writes) |item| {
+        const actual = try standby.core.store.get(alloc, item.key);
+        defer alloc.free(actual);
+        try std.testing.expectEqualStrings(item.value, actual);
+    }
+}
+
+test "relational index system standby preserves committed context dependency effects" {
+    const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
+    const store = @import("../../enrichment/context_dependency_store.zig");
+    const command_mod = @import("../../enrichment/context_dependency_command.zig");
+    const replication_effects = @import("../../replication_effects.zig");
+    const output = "published asset bytes";
+    var output_digest: store.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(output, &output_digest, .{});
+    const row_digest = store.sourceRowDigest("{\"title\":\"same projection\",\"layout\":2}");
+    const fingerprint: store.Digest = @splat(0x23);
+    const prior_fingerprint: store.Digest = @splat(0x13);
+    const key = try store.intentKeyAlloc(alloc, "doc", "summary");
+    defer alloc.free(key);
+    var expected = store.MemoryStore{ .alloc = alloc };
+    defer expected.deinit();
+    var bootstrap = store.Plan.init(alloc);
+    defer bootstrap.deinit();
+    const capture = try store.planRegister(alloc, expected.reader(), &bootstrap, "doc", "summary", &.{}, @splat(1));
+    try bootstrap.put(key, "{}");
+    try expected.apply(&bootstrap);
+    var recorder = command_mod.Recorder.init(alloc, expected.reader());
+    defer recorder.deinit();
+    const prior = (try recorder.reader().get(alloc, key)).?;
+    defer alloc.free(prior);
+    try std.testing.expectEqualStrings("{}", prior);
+    var update = store.Plan.init(alloc);
+    defer update.deinit();
+    try store.planPublishIntent(alloc, recorder.reader(), &update, "doc", "summary", output_digest, .{
+        .capture = capture,
+        .tuples = &.{},
+        .input_fingerprint = fingerprint,
+        .frontier = "{\"srv:20\":\"43\"}",
+        .inputs = &.{.{ .source = "source", .table_id = "srv:20", .key = "row:1", .revision = @splat(0x03), .row_digest = row_digest }},
+        .record_publication_audience = true,
+    });
+    const selected = update.pending(key).put;
+    const options: db_mod.OpenOptions = .{
+        .start_optional_runtimes = false,
+        .primary_backend = .{ .lsm = .{} },
+        .identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 12 },
+    };
+    var primary_dir = try TestDirectory.init("context-effects-primary");
+    defer primary_dir.cleanup();
+    var standby_dir = try TestDirectory.init("context-effects-standby");
+    defer standby_dir.cleanup();
+    var barrier: TestNativeIndexPublisher.Barrier = .{};
+    var publisher: TestNativeIndexPublisher = .{ .barrier = &barrier };
+    defer if (publisher.payload) |bytes| alloc.free(bytes);
+    var primary = try db_mod.DB.open(alloc, primary_dir.path(), options);
+    defer primary.close();
+    {
+        var standby = try db_mod.DB.open(alloc, standby_dir.path(), options);
+        defer standby.close();
+        for ([_]*db_mod.DB{ &primary, &standby }) |owner| {
+            var txn = try owner.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            try store.applyPlanToTxn(&txn, &bootstrap);
+            try txn.commit();
+        }
+        try standby.core.store.putBatch(&.{.{ .key = key, .value = "{\"different\":true}" }}, &.{});
+        const command = try recorder.commandAlloc(&update);
+        try std.testing.expect(command.carries_row_digests);
+        try std.testing.expect(!command.carries_inherited_audience);
+        const request: db_mod.types.BatchRequest = .{ .context_dependency = command };
+        const entry: db_mod.OrderedApplyReceipt = .{ .term = 3, .index = 9 };
+
+        primary.local_execution.replication_async_batch_mirror = publisher.asMirror();
+        defer primary.local_execution.replication_async_batch_mirror = null;
+        try std.testing.expectError(error.TestPublicationUnavailable, server_test_adapter.applyOrdered(&primary, request, entry));
+        try std.testing.expectEqual(entry, (try primary.orderedApplyReceipt()).?);
+        const payload = publisher.payload.?;
+        try std.testing.expectEqual(replication_effects.committed_context_row_evidence_version, try replication_effects.batchMutationEnvelopeVersion(alloc, payload));
+        publisher.fail = false;
+        try server_test_adapter.applyOrdered(&primary, request, entry);
+        try std.testing.expectEqual(@as(usize, 2), publisher.attempts);
+
+        const frame: @import("../../replication_record.zig").RecordView = .{
+            .kind = .batch_mutation,
+            .payload_codec = .json,
+            .cluster_id = 1,
+            .timeline_id = 1,
+            .epoch = 1,
+            .lsn = publisher.lsn,
+            .previous_lsn = 1,
+            .payload = payload,
+        };
+        standby.core.identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 13 };
+        try std.testing.expectError(error.IdentityNamespaceMismatch, replication_ingress.applyRecord(&standby, frame));
+        try std.testing.expectEqual(@as(u64, 0), try standby.replicationAppliedSequence());
+        standby.core.identity_namespace = options.identity_namespace.?;
+        try replication_ingress.applyRecord(&standby, frame);
+        try replication_ingress.applyRecord(&standby, frame);
+    }
+
+    var reopened = try db_mod.DB.open(alloc, standby_dir.path(), options);
+    defer reopened.close();
+    try std.testing.expectEqual(publisher.lsn, try reopened.replicationAppliedSequence());
+    try std.testing.expectEqual(db_mod.OrderedApplyReceipt{ .term = 3, .index = 9 }, (try reopened.orderedApplyReceipt()).?);
+    const received = (try reopened.core.getStoreValue(alloc, key)).?;
+    defer alloc.free(received);
+    try std.testing.expectEqualStrings(selected, received);
+
+    var txn = try reopened.core.store.beginWriteTxn();
+    errdefer txn.abort();
+    var reader = store.TxnReader(@TypeOf(txn)){ .txn = &txn };
+    var promotion = store.Plan.init(alloc);
+    defer promotion.deinit();
+    try std.testing.expectError(error.EnrichmentSourceChanged, store.planPromoteIntent(alloc, reader.reader(), &promotion, "doc", "summary", output_digest, true, true, store.contextExecutionIdentity(&prior_fingerprint)));
+    try std.testing.expect((try store.loadBoundManifest(alloc, reader.reader(), "doc", "summary", output)) == null);
+    try std.testing.expectEqual(store.Promotion.inherited, try store.planPromoteIntent(alloc, reader.reader(), &promotion, "doc", "summary", output_digest, true, true, store.contextExecutionIdentity(&fingerprint)));
+    try store.applyPlanToTxn(&txn, &promotion);
+    const asset_key = try internal.artifactNamedPrefixAlloc(alloc, "doc", "asset", "summary");
+    defer alloc.free(asset_key);
+    try txn.put(asset_key, output);
+    try txn.commit();
+    const bound = (try reopened.readContextArtifactPublication(alloc, "doc", "summary")).?;
+    defer bound.deinit(alloc);
+    try std.testing.expectEqualStrings(output, bound.payload);
+    var manifest = try store.decodeManifestAlloc(alloc, bound.manifest);
+    defer manifest.deinit();
+    const inputs = manifest.value().object.get("inputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), inputs.len);
+    try std.testing.expectEqual(@as(?store.Digest, row_digest), try store.manifestRowDigest(inputs[0]));
+}
+
+test "relational index system standby replays marked upload stages in order" {
+    const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
+    const transport = @import("../../artifact_publication_transport.zig");
+    const effects = @import("../../replication_effects.zig");
+    const publication = @import("../../artifact_publication.zig");
+    const codec = @import("../../artifact_publication_transport_codec.zig");
+    const record_mod = @import("../../replication_record.zig");
+    const options: db_mod.OpenOptions = .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .primary_backend = .{ .lsm = .{} },
+        .identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 12 },
+        .online_source_authority = .raft,
+    };
+    var primary_dir = try TestDirectory.init("journal-upload-primary");
+    defer primary_dir.cleanup();
+    var standby_dir = try TestDirectory.init("journal-upload-standby");
+    defer standby_dir.cleanup();
+    var standby = try db_mod.DB.open(alloc, standby_dir.path(), options);
+    defer standby.close();
+    var primary = try db_mod.DB.open(alloc, primary_dir.path(), options);
+    defer primary.close();
+    var barrier: TestNativeIndexPublisher.Barrier = .{};
+    var publisher: TestNativeIndexPublisher = .{ .barrier = &barrier };
+    defer if (publisher.payload) |bytes| alloc.free(bytes);
+    primary.local_execution.replication_async_batch_mirror = publisher.asMirror();
+    defer primary.local_execution.replication_async_batch_mirror = null;
+    const namespace = @import("../../online_source_contract.zig").namespaceBytes(options.identity_namespace.?);
+    const row = try internal.relationalRowKeyAlloc(alloc, "row-a");
+    defer alloc.free(row);
+    var command: publication.Command = .{
+        .mode = .baseline,
+        .namespace = namespace,
+        .authority_epoch = 2,
+        .catalog_digest = @splat(3),
+        .producer_name = "",
+        .producer_generation = 0,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(0),
+        .baseline = .{ .observed_term = 1, .observed_index = 1, .expected_cursor = "", .next_cursor = row, .upper_bound = row, .row_keys = &.{row}, .at_end = true },
+    };
+    command.publication_digest = command.digest();
+    const chunk_bytes = try codec.encodeAlloc(alloc, command);
+    defer alloc.free(chunk_bytes);
+    const begin: transport.Request = .{
+        .action = .begin,
+        .standby_journal = true,
+        .namespace = namespace,
+        .publication_digest = command.publication_digest,
+        .command_digest = command.publication_digest,
+        .encoded_len = @intCast(chunk_bytes.len),
+        .control = transport.usesReservedControl(command.mode, chunk_bytes.len),
+        .chunk_hashes = &.{transport.chunkDigest(0, chunk_bytes)},
+    };
+    const root = begin.proposedManifest().root();
+    var legacy = begin;
+    legacy.standby_journal = false;
+    try std.testing.expect(!std.mem.eql(u8, &root, &legacy.proposedManifest().root()));
+    const begin_req: db_mod.types.BatchRequest = .{ .artifact_publication_transport = begin };
+    const begin_entry: db_mod.OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+
+    try std.testing.expectError(error.TestPublicationUnavailable, server_test_adapter.applyOrdered(&primary, begin_req, begin_entry));
+    try std.testing.expectEqual(begin_entry, (try primary.orderedApplyReceipt()).?);
+    publisher.fail = false;
+    try server_test_adapter.applyOrdered(&primary, begin_req, begin_entry);
+    try std.testing.expectEqual(@as(usize, 2), publisher.attempts);
+    const upload_lookup = transport.UploadLookup.fromBegin(begin);
+    const lookup_json = try std.json.Stringify.valueAlloc(alloc, .{ .mode = transport.UploadLookup.mode, .artifact_upload = upload_lookup }, .{});
+    defer alloc.free(lookup_json);
+    try std.testing.expect(try @import("../../context_host_wire.zig").isPrivateArtifactEvidenceRead(alloc, lookup_json));
+    var selected = (try primary.lookup(alloc, "", .{ .relational_topology_json = lookup_json })).?;
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("true", selected.json);
+
+    const begin_record: record_mod.RecordView = .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 2,
+        .previous_lsn = 1,
+        .payload = publisher.payload.?,
+    };
+    defer alloc.free(begin_record.payload);
+    publisher.payload = null;
+    publisher.lsn = 3;
+
+    const text = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(chunk_bytes.len));
+    defer alloc.free(text);
+    const chunk: transport.Request = .{
+        .action = .chunk,
+        .standby_journal = true,
+        .namespace = namespace,
+        .publication_digest = begin.publication_digest,
+        .manifest_root = root,
+        .chunk_base64 = std.base64.standard.Encoder.encode(text, chunk_bytes),
+    };
+    const chunk_entry: db_mod.OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    try server_test_adapter.applyOrdered(&primary, .{ .artifact_publication_transport = chunk }, chunk_entry);
+    var chunk_record = begin_record;
+    chunk_record.lsn = 3;
+    chunk_record.previous_lsn = 2;
+    chunk_record.payload = publisher.payload.?;
+    var decoded = try effects.decodeBatchMutationRequest(alloc, chunk_record);
+    defer decoded.deinit();
+    try std.testing.expectEqual(effects.artifact_upload_journal_version, decoded.value.schema_version);
+    try std.testing.expectEqualDeep(chunk, decoded.value.request.artifact_publication_transport.?);
+
+    try std.testing.expectError(error.ArtifactPublicationUploadMissing, replication_ingress.applyRecord(&standby, chunk_record));
+    try std.testing.expectEqual(@as(u64, 0), try standby.replicationAppliedSequence());
+    try replication_ingress.applyRecord(&standby, begin_record);
+    try replication_ingress.applyRecord(&standby, chunk_record);
+    try replication_ingress.applyRecord(&standby, chunk_record);
+    try std.testing.expectEqual(chunk_entry, (try standby.orderedApplyReceipt()).?);
+    try std.testing.expectEqual(@as(u64, 3), try standby.replicationAppliedSequence());
+    const finalize = blk: {
+        var read = try standby.core.store.beginReadTxn();
+        defer read.abort();
+        const inventory = try transport.recoveryInventory(&read, namespace);
+        try std.testing.expectEqual(@as(usize, 1), inventory.count);
+        try std.testing.expect(inventory.entries[0].complete);
+        const hint = (try transport.RecoveryHint.decode(&inventory.entries[0].hint.encode())).?;
+        try std.testing.expect(hint.request().standby_journal);
+        try std.testing.expectEqualDeep(root, hint.root);
+        try std.testing.expectEqualStrings(chunk_bytes, try read.get(&try transport.chunkKey(namespace, begin.publication_digest, 0)));
+        break :blk hint.request();
+    };
+
+    alloc.free(publisher.payload.?);
+    publisher.payload = null;
+    publisher.lsn = 4;
+    const finalize_entry: db_mod.OrderedApplyReceipt = .{ .term = 1, .index = 4 };
+    const finalize_req: db_mod.types.BatchRequest = .{ .artifact_publication_transport = finalize };
+    try server_test_adapter.applyOrdered(&primary, finalize_req, finalize_entry);
+    var finalize_record = begin_record;
+    finalize_record.lsn = 4;
+    finalize_record.previous_lsn = 3;
+    finalize_record.payload = publisher.payload.?;
+    var finalized = try effects.decodeBatchMutationRequest(alloc, finalize_record);
+    defer finalized.deinit();
+    try std.testing.expectEqual(effects.artifact_upload_finalize_outcome_version, finalized.value.schema_version);
+    try std.testing.expectEqual(finalize.created_index, finalized.value.request.artifact_publication_transport.?.created_index);
+    try std.testing.expectEqual(publication.Rejection.stale_catalog, finalized.value.journaled_finalize_outcome.?.rejected);
+
+    // Local catalog state would reject this publication. An accepted decision
+    // cannot advance the cursor by substituting that local rejection.
+    const accepted = try effects.encodeJournaledFinalizeOutcomeAlloc(alloc, finalize_req, finalize_entry, .accepted);
+    defer alloc.free(accepted);
+    var accepted_record = finalize_record;
+    accepted_record.payload = accepted;
+    try std.testing.expectError(error.ArtifactPublicationOutcomeMismatch, replication_ingress.applyRecord(&standby, accepted_record));
+    try std.testing.expectEqual(chunk_entry, (try standby.orderedApplyReceipt()).?);
+    try std.testing.expectEqual(@as(u64, 3), try standby.replicationAppliedSequence());
+
+    try replication_ingress.applyRecord(&standby, finalize_record);
+    try replication_ingress.applyRecord(&standby, finalize_record);
+    try std.testing.expectEqual(finalize_entry, (try standby.orderedApplyReceipt()).?);
+    try std.testing.expectEqual(@as(u64, 4), try standby.replicationAppliedSequence());
+    for ([_]*db_mod.DB{ &primary, &standby }) |db| {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const rejection = (try publication.rejected(&read, command)).?;
+        try std.testing.expectEqual(publication.Rejection.stale_catalog, rejection.reason);
+        try std.testing.expectEqual(finalize_entry.index, rejection.applied_index);
+        try std.testing.expect((try transport.terminal(&read, namespace, begin.publication_digest)) != null);
+        try std.testing.expectEqual(@as(usize, 0), (try transport.recoveryInventory(&read, namespace)).count);
+    }
 }
 
 test "relational index system tenant automatic ranges retain primary ownership and row policy" {
@@ -13426,6 +13889,20 @@ test "relational index system tenant automatic ranges retain primary ownership a
     try std.testing.expectEqualStrings("t/YQ/one", page.rows[0].key);
     try std.testing.expectEqual(2, calls);
     try std.testing.expectEqual(3, page.records_examined);
+    // Neither a tenant prefix nor the owner's mandatory equality grants
+    // permission to probe an otherwise excluded secondary index.
+    const restricted = [_][]const []const u8{ &.{}, &.{"global_label"} };
+    for (restricted) |allowed| {
+        var primary_only = request;
+        primary_only.allowed_indexes = allowed;
+        var fallback = try db.beginRelationalRows(alloc, primary_only);
+        defer fallback.deinit();
+        try std.testing.expect(fallback.index == null);
+        var filtered = try fallback.nextPage(alloc, std.testing.io, .{ .time_ns = std.time.ns_per_s });
+        defer filtered.deinit();
+        try std.testing.expectEqual(1, filtered.rows.len);
+        try std.testing.expectEqualStrings("t/YQ/one", filtered.rows[0].key);
+    }
     request.primary_lower = .{ .key = "t/YQ/deny", .inclusive = false };
     var resumed = try db.beginRelationalRows(alloc, request);
     defer resumed.deinit();

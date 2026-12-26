@@ -57,6 +57,7 @@ pub const SplitRebuildResult = struct {
 };
 
 pub const SparseIndexOptions = struct {
+    directory_index: ?struct { parent: *const lsm_backend.WalProtection, index_name: []const u8 } = null,
     map_size: usize = 256 * 1024 * 1024,
     chunk_size: u32 = 1024,
     no_sync: bool = false,

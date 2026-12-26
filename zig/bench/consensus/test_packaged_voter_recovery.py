@@ -1,0 +1,617 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression checks for encrypted split qualification."""
+
+import base64
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+import packaged_voter_recovery as runner
+from hosted_catalog_recovery import require_encrypted_contents, sealed_segment
+
+
+@pytest.mark.parametrize("encoded", (True, False))
+def test_marker_crosses_scan_boundary(tmp_path, encoded):
+    label = "sensitive-split-marker"
+    token = label.encode()
+    if encoded:
+        token = base64.b64encode(token)
+    file = tmp_path / "index.seg"
+    file.write_bytes(bytes((1 << 20) - 3) + token)
+    with pytest.raises(AssertionError, match="index.seg"):
+        require_encrypted_contents([tmp_path], label)
+    file.write_bytes(bytes(1 << 20) + b"AFSR\x01" + bytes(79))
+    require_encrypted_contents([tmp_path], label)
+    assert sealed_segment(file)
+    file.write_bytes(bytes(79))
+    assert not sealed_segment(file)
+
+
+def test_package_change_stops_before_next_scenario(tmp_path, monkeypatch, capsys):
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"fixture")
+    modes = []
+
+    def swap(package, mode, scenario):
+        modes.append(mode)
+        package.write_bytes(b"changed")
+
+    monkeypatch.setattr(runner, "exercise", swap)
+    monkeypatch.setattr(
+        sys, "argv", ["runner", str(binary), "--binary-sha256", runner.digest(binary)]
+    )
+    with pytest.raises(RuntimeError, match="package changed"):
+        runner.main()
+    assert modes == ["document"]
+    assert not capsys.readouterr().out
+
+
+def test_failed_drill_cleans_up_private_keys(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", "unrelated")
+    keys = []
+
+    def fail(command, *, env, check, stdout):
+        assert check and "-E" in command and "--relational-replacement" in command
+        assert "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD" not in env
+        keys.extend(
+            Path(v)
+            for k, v in env.items()
+            if k.endswith("_KEYRING") and k.startswith("ANTFLY_")
+        )
+        assert len(keys) == 5
+        assert len({json.loads(k.read_text())["keys"][0]["key"] for k in keys}) == 5
+        assert all(k.stat().st_mode & 0o077 == 0 for k in keys)
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(runner.subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        runner.exercise(tmp_path / "antfly", "relational", "split")
+    assert not keys[0].parent.exists()
+
+
+def test_split_projection_requires_the_addressed_local_copy(monkeypatch):
+    from types import SimpleNamespace
+
+    import hosted_catalog_recovery as hosted
+
+    cluster = SimpleNamespace(credentials={})
+    monkeypatch.setattr(hosted, "service_token", lambda creds: "service")
+    monkeypatch.setattr(hosted.time, "sleep", lambda seconds: None)
+    replies = iter(
+        [(404, b""), (200, b'{"label":"old"}'), (200, b'{"label":"new"}'), (403, b"")]
+    )
+
+    def read(uri, method, headers):
+        assert method == "GET"
+        assert (
+            uri
+            == "http://voter/internal/v1/groups/92/tables/placed/documents/split:095?read_consistency=stale"
+        )
+        assert headers == {"X-Antfly-Trusted-Principal": "service"}
+        return next(replies)
+
+    monkeypatch.setattr(hosted, "json_request", read)
+    args = (cluster, "http://voter", 104, 92, "split:095", {"label": "new"})
+    hosted.require_split_projection(*args)
+    with pytest.raises(AssertionError, match="403"):
+        hosted.require_split_projection(*args)
+
+
+def test_cold_document_probe_only_retries_unavailable_loopback_address(monkeypatch):
+    import errno
+    from urllib.error import URLError
+    import hosted_catalog_recovery as hosted
+
+    errors = iter([errno.EADDRNOTAVAIL, None, errno.EADDRNOTAVAIL, errno.ECONNREFUSED])
+
+    def read(uri, method, timeout):
+        assert method == "GET" and 0 < timeout <= 8
+        error = next(errors)
+        if error:
+            raise URLError(OSError(error, "loopback"))
+        return 200, b'{"count":4}'
+
+    monkeypatch.setattr(hosted, "json_request", read)
+    monkeypatch.setattr(hosted.time, "sleep", lambda seconds: None)
+    args = ("http://voter", "first", 4, False)
+    assert hosted.assert_mixed_document(*args, cold=True) == {"loopback_unavailable": 1}
+    with pytest.raises(URLError):
+        hosted.assert_mixed_document(*args)
+    with pytest.raises(URLError):
+        hosted.assert_mixed_document(*args, cold=True)
+
+
+def test_rewrap_requires_every_pinned_envelope_before_first_change(
+    monkeypatch, tmp_path
+):
+    import hosted_catalog_recovery as hosted
+
+    stores = [(tmp_path / "first", "a", "PRIMARY"), (tmp_path / "second", "b", "DATA")]
+    expected = {path: {"sha256": owner} for path, owner, _ in stores}
+    observed = dict(expected)
+    observed[stores[-1][0]] = {"sha256": "changed"}
+    monkeypatch.setattr(hosted, "verify_directories", lambda *args: observed)
+    monkeypatch.setattr(
+        hosted.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected rewrap")
+    )
+    with pytest.raises(AssertionError):
+        hosted.rewrap_directories("antfly", stores, {}, {}, expected)
+
+
+@pytest.mark.parametrize("recipient", ["initial", "", None])
+def test_rewrap_preflights_all_successors(tmp_path, monkeypatch, recipient):
+    import hosted_catalog_recovery as hosted
+
+    stores = [(tmp_path / "first", "a", "PRIMARY"), (tmp_path / "last", "b", "DATA")]
+    expected = {path: {"wrapping_key_id": "initial"} for path, _, _ in stores}
+    fresh = {role: tmp_path / role for _, _, role in stores}
+    fresh["PRIMARY"].write_text(json.dumps({"active": "replacement"}))
+    fresh["DATA"].write_text(json.dumps({"active": recipient}))
+    monkeypatch.setattr(hosted, "verify_directories", lambda *args: expected)
+    monkeypatch.setattr(
+        hosted.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected rewrap")
+    )
+    with pytest.raises(ValueError, match="successor"):
+        hosted.rewrap_directories("antfly", stores, {}, fresh, expected)
+
+
+def test_rotation_collector_agrees_on_members_and_envelopes():
+    from rotation_evidence import bind_collected
+
+    key = dict(
+        ref="key",
+        format="directory_key",
+        path="change_journal/directory.key",
+        sha256="a",
+        recovery_profile="new",
+    )
+    control = dict(
+        ref="wal",
+        format="directory_manifest_artifact",
+        path="change_journal/wal/index",
+        envelope=key["path"],
+        envelope_sha256="a",
+        sha256="b",
+        recovery_profile="new",
+    )
+    observed = [
+        dict(control, ref="node/wal", recovery_profile="PRIMARY"),
+        dict(key, ref="node/key", recovery_profile="PRIMARY"),
+    ]
+    copies = [key, control]
+    bind_collected(copies, observed)
+    assert copies == [key, control]
+    for invalid in (
+        observed[1:],
+        [dict(observed[0], envelope_sha256="other"), observed[1]],
+    ):
+        with pytest.raises(AssertionError):
+            bind_collected(copies, invalid)
+
+
+def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():
+    from rotation_evidence import check_directory_manifest
+
+    copies = [
+        dict(
+            ref="online",
+            sha256="a",
+            owner="root-a",
+            format="directory_key",
+            path="live/directory.key",
+        ),
+        dict(
+            ref="offline",
+            sha256="b",
+            owner="root-b",
+            format="directory_key",
+            path="retained/directory.key",
+        ),
+    ]
+    voters = [
+        dict(
+            voter="1",
+            stores={"online": dict(store_id="store-a", wrapping_key_id="shared")},
+        )
+    ]
+    resources = [
+        dict(
+            resource=dict(ref=copy["ref"], format="directory_key"),
+            sha256=copy["sha256"],
+            directory_use="live_voter" if i == 0 else "retained",
+            components=[
+                dict(
+                    role="directory",
+                    envelope=dict(member=copy["owner"]),
+                    key_reference="shared",
+                    key_version=None,
+                    matched_retiring_keys=[],
+                )
+            ],
+        )
+        for i, copy in enumerate(copies)
+    ]
+    proof = dict(voter="1", store_id="store-a")
+    resources[0]["voter_recovery"] = proof
+    uses = [
+        dict(scope_id="data", resource_index=i, component_indices=[0]) for i in range(2)
+    ]
+    manifest = dict(
+        version=1,
+        scopes=[dict(id="data", audit="retained-backup-keys", resources=resources)],
+        key_index=[dict(key_reference="shared", key_version=None, resources=uses)],
+    )
+
+    def check():
+        check_directory_manifest(manifest, copies, voters, {"offline": "shared"}, set())
+
+    check()
+    resources[1]["voter_recovery"] = proof
+    with pytest.raises(AssertionError):
+        check()
+    del resources[1]["voter_recovery"]
+    copies.append(
+        dict(
+            ref="control",
+            sha256="c",
+            owner="root-b",
+            format="directory_manifest_artifact",
+            envelope="retained/directory.key",
+            envelope_sha256="b",
+        )
+    )
+    resources.append(
+        dict(
+            resource=dict(ref="control", format="directory_manifest_artifact"),
+            sha256="c",
+            components=resources[1]["components"],
+        )
+    )
+    uses.append(dict(scope_id="data", resource_index=2, component_indices=[0]))
+    check()
+    resources[2]["voter_recovery"] = proof
+    with pytest.raises(AssertionError):
+        check()
+    del resources[2]["voter_recovery"]
+    for role, name in (
+        ("graph_forward", "links"),
+        ("graph_reverse", "links"),
+        ("change_journal", "change_journal"),
+    ):
+        copies[2].update(lsm_scope=role, index_name=name)
+        with pytest.raises(AssertionError):
+            check()
+        resources[2]["components"] = [
+            dict(resources[1]["components"][0], role=role, member=name)
+        ]
+        check()
+        resources[2]["components"][0]["member"] = "other"
+        with pytest.raises(AssertionError):
+            check()
+        resources[2]["components"][0]["member"] = name
+    uses.pop()
+    with pytest.raises(AssertionError):
+        check()
+
+
+def test_summary_requires_stable_live_voters_and_rewrapped_histories():
+    from copy import deepcopy
+
+    live = dict(
+        resource=dict(ref="current"),
+        directory_use="live_voter",
+        sha256="live",
+        components=[
+            dict(
+                role="directory",
+                envelope=dict(member="root"),
+                key_reference="current",
+                matched_retiring_keys=[],
+            )
+        ],
+        voter_recovery=dict(cluster="one", rollout="split", voter="3", store_id="root"),
+    )
+    retained = dict(
+        resource=dict(ref="journal"),
+        directory_use="retained",
+        sha256="previous",
+        components=[
+            dict(
+                role="directory",
+                envelope=dict(member="quepaxa-history-archive/fixture"),
+                key_reference="old",
+                matched_retiring_keys=["old"],
+            )
+        ],
+    )
+    before = dict(scopes=[dict(resources=[live, retained])])
+    after = deepcopy(before)
+    journal, voter = after["scopes"][0]["resources"] = list(
+        reversed(after["scopes"][0]["resources"])
+    )
+    journal["sha256"] = "rewrapped"
+    journal["components"][0].update(key_reference="new", matched_retiring_keys=[])
+    assert runner.rotation_summary(before, after) == dict(
+        voters=1,
+        live_directories=1,
+        retained_directories=1,
+        sealed_journals=1,
+        dependencies_before=1,
+        dependencies_after=0,
+    )
+    for role in ("primary", "frozen", "payload", "witness"):
+        component = dict(role=role, key_reference="transfer", matched_retiring_keys=[])
+        retained["components"].append(component)
+        journal["components"].append(deepcopy(component))
+    assert runner.rotation_summary(before, after)["sealed_journals"] == 1
+    missing = journal["components"].pop()
+    with pytest.raises(ValueError, match="unresolved history transfer"):
+        runner.rotation_summary(before, after)
+    journal["components"].append(missing)
+    with pytest.raises(ValueError, match="retirement mismatch"):
+        runner.rotation_summary(before, before)
+    journal["sha256"] = "previous"
+    with pytest.raises(ValueError, match="not rewrapped"):
+        runner.rotation_summary(before, after)
+    journal["sha256"] = "rewrapped"
+    for changes in (
+        {},
+        {"store_id": "second", "cluster": "two"},
+        {"store_id": "second", "rollout": "other"},
+    ):
+        extra = deepcopy(live)
+        extra["resource"]["ref"] = "second"
+        extra["voter_recovery"].update(changes)
+        for manifest in (before, after):
+            manifest["scopes"][0]["resources"].append(deepcopy(extra))
+        with pytest.raises(ValueError, match="mixed rotation or repeated live store"):
+            runner.rotation_summary(before, after)
+        for manifest in (before, after):
+            manifest["scopes"][0]["resources"].pop()
+    voter["voter_recovery"]["store_id"] = "substituted"
+    with pytest.raises(ValueError, match="live store changed"):
+        runner.rotation_summary(before, after)
+    after["scopes"][0]["resources"].pop()
+    with pytest.raises(ValueError, match="inventory changed"):
+        runner.rotation_summary(before, after)
+
+
+@pytest.mark.parametrize("suffix", ["", "/change_journal"])
+def test_voter_rejects_primary_only_table_receipt(tmp_path, monkeypatch, suffix):
+    import hosted_catalog_recovery as hosted
+
+    path = tmp_path / f"group-91/table-db{suffix}"
+    receipt = dict(
+        format="directory_key", index_format="primary", required_wal_cipher="aes256-gcm"
+    )
+    result = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+    monkeypatch.setattr(hosted.subprocess, "run", lambda *args, **kwargs: result)
+    with pytest.raises(ValueError, match="graph enrollment"):
+        hosted.verify_directories(
+            "antfly", [(path, "owner", "PRIMARY")], {"PRIMARY": tmp_path / "ring"}
+        )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "members", "stores", "retained", "archives"),
+    [
+        ("five-drain", 5, 6, 10, 5),
+        ("five-outage", 5, 6, 10, 4),
+        ("split", 3, 10, 8, 2),
+    ],
+)
+def test_rotation_roster_requires_every_voter_and_predecessor(
+    scenario, members, stores, retained, archives
+):
+    roster = dict.fromkeys(range(members), stores)
+    runner.require_roster(scenario, roster, retained, archives)
+    for total, history in ((retained - 1, archives), (retained, archives - 1)):
+        with pytest.raises(ValueError, match="coverage"):
+            runner.require_roster(scenario, roster, total, history)
+    # Equal aggregate numbers do not establish equal per-voter coverage.
+    roster[0] -= 1
+    roster[1] += 1
+    with pytest.raises(ValueError, match="coverage"):
+        runner.require_roster(scenario, roster, retained, archives)
+
+
+def _rotation_with_artifacts(rewrapped):
+    from copy import deepcopy
+
+    rows = []
+
+    def directory(ref, owner, retained=False):
+        old = retained and not rewrapped
+        key = "old" if old else "new"
+        row = dict(
+            resource=dict(ref=ref, format="directory_key"),
+            directory_use="retained" if retained else "live_voter",
+            sha256=f"{key}/{owner}",
+            components=[
+                dict(
+                    role="directory",
+                    envelope=dict(member=owner, key_reference=key),
+                    key_reference=key,
+                    key_version=None,
+                    matched_retiring_keys=[key] if old else [],
+                )
+            ],
+        )
+        if not retained:
+            row["voter_recovery"] = dict(
+                cluster="one", rollout="test", voter="voter", store_id=owner
+            )
+        rows.append(row)
+        return row
+
+    def file(parent, path, fmt, **fields):
+        component = deepcopy(parent["components"][0])
+        component.update(fields)
+        rows.append(
+            dict(
+                resource=dict(ref=parent["resource"]["ref"] + "/" + path, format=fmt),
+                sha256=path,
+                components=[component],
+            )
+        )
+
+    table = directory("live/table-db", "live")
+    journal = directory("live/table-db/change_journal", "journal")
+    directory("history", "quepaxa-history-archive/file", True)
+    offline = directory("retired/table-db", "offline", True)
+    archived = directory("retired/table-db/change_journal", "archived", True)
+    file(
+        offline,
+        "indexes/links/forward/runs/7.tbl",
+        "directory_index_artifact",
+        role="graph_forward",
+        member="links",
+    )
+    file(archived, "manifest.bin", "directory_manifest_artifact")
+    file(
+        table,
+        "indexes/links/reverse/runs/5.tbl",
+        "directory_index_artifact",
+        role="graph_reverse",
+        member="links",
+    )
+    file(journal, "manifest.bin", "directory_manifest_artifact")
+    if rewrapped:
+        rows[-1]["sha256"] = "new manifest"
+        file(journal, "wal/2.log", "directory_wal_segment")
+    else:
+        file(journal, "wal/1.log", "directory_wal_segment")
+        file(journal, "manifest-1.journal", "directory_manifest_artifact")
+    return dict(scopes=[dict(resources=rows)])
+
+
+def test_rotation_counts_retained_artifacts_without_inflating_roster():
+    before, after = _rotation_with_artifacts(False), _rotation_with_artifacts(True)
+    after["scopes"][0]["resources"].reverse()
+    assert runner.rotation_summary(before, after) == dict(
+        voters=1,
+        live_directories=2,
+        retained_directories=3,
+        sealed_journals=1,
+        dependencies_before=5,
+        dependencies_after=0,
+        live_artifacts_before=4,
+        live_artifacts_after=3,
+        retained_artifacts=2,
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "owner",
+        "key",
+        "version",
+        "retirement",
+        "stale",
+        "missing",
+        "changed",
+        "role",
+        "receipt",
+        "classification",
+        "orphan",
+        "format",
+        "parent",
+        "duplicate",
+    ],
+)
+def test_rotation_rejects_misbound_or_lost_artifacts(fault):
+    before, after = _rotation_with_artifacts(False), _rotation_with_artifacts(True)
+    rows = after["scopes"][0]["resources"]
+    retired = next(
+        row
+        for row in rows
+        if row["resource"]["ref"] == "retired/table-db/change_journal/manifest.bin"
+    )
+    live = rows[-1]
+    component = live["components"][0]
+    if fault == "owner":
+        component["envelope"]["member"] = "other"
+    elif fault == "key":
+        component["key_reference"] = "other"
+    elif fault == "version":
+        component["key_version"] = "other"
+    elif fault == "retirement":
+        retired["components"][0]["matched_retiring_keys"] = ["old"]
+    elif fault == "stale":
+        previous = before["scopes"][0]["resources"]
+        next(row for row in previous if row["resource"] == retired["resource"])[
+            "components"
+        ][0]["matched_retiring_keys"] = []
+    elif fault == "missing":
+        rows.remove(retired)
+    elif fault == "changed":
+        retired["sha256"] = "different"
+    elif fault == "role":
+        retired["components"][0]["role"] = "graph_reverse"
+    elif fault == "receipt":
+        live["voter_recovery"] = rows[0]["voter_recovery"]
+    elif fault == "classification":
+        live["directory_use"] = "live_voter"
+    elif fault == "orphan":
+        live["resource"]["ref"] = "other/wal/2.log"
+    elif fault == "format":
+        live["resource"]["format"] = "afe"
+    elif fault == "parent":
+        live["components"] = rows[0]["components"]
+    elif fault == "duplicate":
+        rows.append(live)
+    with pytest.raises(ValueError):
+        runner.rotation_summary(before, after)
+
+
+@pytest.mark.parametrize("protected", (True, False))
+def test_receipt_header_requires_the_enrolled_format(tmp_path, protected):
+    from hosted_catalog_recovery import snapshot_receipt_bytes
+
+    path = tmp_path / "quepaxa-compaction-snapshot.v1"
+    for magic in (b"AFQASNP2", b"AFQASNP3", b"AFQASNP4"):
+        header = bytearray(88)
+        header[:8] = magic
+        header[24:32] = (300).to_bytes(8, "big")
+        header[80:88] = (300).to_bytes(8, "big")
+        path.write_bytes(header)
+        if magic == (b"AFQASNP4" if protected else b"AFQASNP3"):
+            assert snapshot_receipt_bytes(path, protected=protected) == (300, 76800)
+        else:
+            with pytest.raises(AssertionError):
+                snapshot_receipt_bytes(path, protected=protected)
+        if magic == b"AFQASNP2":
+            assert snapshot_receipt_bytes(path, predecessor=True) == (300, 76800)
+
+
+def test_agent_recovery_requires_separate_journal_and_projection_envelopes(tmp_path):
+    from hosted_agent_recovery import _private_keyring, _verify_staged_voter
+
+    rings = [Path(_private_keyring(tmp_path, name)) for name in ("agent", "catalog")]
+    assert all(not path.stat().st_mode & 0o077 for path in rings)
+    assert len({json.loads(path.read_text())["keys"][0]["key"] for path in rings}) == 2
+    voter = tmp_path / "voter"
+    files = []
+    for role in ("catalog", "catalog.quepaxa-agents"):
+        for store in ("wal", "metadata-apply-store"):
+            key = voter / role / store / "directory.key"
+            key.parent.mkdir(parents=True)
+            key.write_bytes(f"{role}-{store}".encode())
+            files.append(key)
+    _verify_staged_voter(voter)
+    for key in files:
+        saved = key.read_bytes()
+        key.unlink()
+        with pytest.raises(AssertionError, match="enrollment"):
+            _verify_staged_voter(voter)
+        key.write_bytes(saved)
+    files[-1].write_bytes(files[0].read_bytes())
+    with pytest.raises(AssertionError, match="reused"):
+        _verify_staged_voter(voter)
+    files[-1].write_bytes(b"captured before cancellation")
+    with pytest.raises(AssertionError, match="directory.key"):
+        _verify_staged_voter(voter)

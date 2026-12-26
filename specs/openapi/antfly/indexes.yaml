@@ -472,6 +472,14 @@ components:
         preserve_from:
           type: string
           description: Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+        compare_with:
+          type: array
+          description: Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items:
+            type: string
         recovery_render:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
     DocumentExtractionReaderConfig:

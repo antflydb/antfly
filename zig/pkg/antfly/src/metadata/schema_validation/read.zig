@@ -230,7 +230,7 @@ pub const ReplayControl = struct {
         if (!std.meta.eql(address, OwnerAddress.fromBinding(self.owner.binding))) return error.SchemaValidationJobChanged;
     }
 
-    pub fn prepareQuePaxaAdoption(self: @This(), proposal: @FieldType(@import("root_epoch.zig").Request, "proposal"), work: @import("../../replication/shard_work_routing.zig").Token, key: local.storage_db_root_signing_identity.State) !@import("root_epoch.zig").Request {
+    pub fn prepareQuePaxaAdoption(self: @This(), proposal: @FieldType(@import("root_epoch.zig").Request, "proposal"), work: @import("../../replication/shard_work_routing.zig").Token, key: local.storage_db_root_signing_identity.State, pq: *const local.storage_db_root_signing_identity.PqIdentity) !@import("root_epoch.zig").Request {
         const lookup = Lookup.fromHead(self.head);
         try self.requireFor(lookup, .fromBinding(self.owner.binding));
         if (self.head.phase == .succeeded or self.head.phase == .canceled) return error.GenerationPublicationChanged;
@@ -240,10 +240,10 @@ pub const ReplayControl = struct {
             .revision = self.head.revision,
             .owner_digest = try @import("parent.zig").ownerDigest(self.owner, self.head),
             .expected_epoch = self.owner.root_epoch,
-            .lineage = .{ .quepaxa_replay = .{ .work = work.encode(), .signature = @splat(0) } },
+            .lineage = .{ .quepaxa_replay = .{ .work = work.encode(), .proof = std.mem.zeroes(@import("../detached_proof.zig").ConsensusProof) } },
             .proposal = proposal,
         };
-        try request.signQuePaxaReplay(key);
+        try request.signQuePaxaReplay(key, pq);
         try request.requireDestination(self.head, self.owner, null);
         return request;
     }

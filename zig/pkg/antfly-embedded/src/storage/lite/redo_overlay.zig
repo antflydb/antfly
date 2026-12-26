@@ -284,6 +284,9 @@ pub const SharedRedoOverlay = struct {
     /// record is appended (`stampPendingPages`). Lets a peer's fold drop the
     /// images it already wrote (`dropPagesFoldedThrough`). Under `mutex`.
     page_sequences: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Physical checkpoint already observed on this inode. A reader replay
+    /// that started before the fold must not reinstall its old page images.
+    pages_folded_through: u64 = 0,
     /// Own pages staged since the last appended record: the ones
     /// `stampPendingPages` stamps, without walking every staged page.
     unstamped_pages: std.ArrayListUnmanaged(u64) = .empty,
@@ -516,27 +519,17 @@ pub const SharedRedoOverlay = struct {
         const allocator = owned_allocator;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var dropped = false;
+        if (folded_through <= self.pages_folded_through) return;
+        self.pages_folded_through = folded_through;
+        const before = self.pages.count();
         var it = self.page_sequences.iterator();
         while (it.next()) |kv| {
             if (kv.value_ptr.* == unstamped_page or kv.value_ptr.* > folded_through) continue;
             if (self.pages.fetchRemove(kv.key_ptr.*)) |page| allocator.free(page.value);
-            dropped = true;
+            self.page_sequences.removeByPtr(kv.key_ptr);
         }
-        if (!dropped) return;
-        // Rebuild the sequence map from the pages that remain.
-        var kept: std.AutoHashMapUnmanaged(u64, u64) = .empty;
-        var keep_it = self.page_sequences.iterator();
-        while (keep_it.next()) |kv| if (self.pages.contains(kv.key_ptr.*)) {
-            kept.put(allocator, kv.key_ptr.*, kv.value_ptr.*) catch {
-                // Out of memory: keep the old map; stale entries for removed
-                // pages are harmless (they name no image).
-                kept.deinit(allocator);
-                return;
-            };
-        };
-        self.page_sequences.deinit(allocator);
-        self.page_sequences = kept;
+        if (self.pages.count() == before) return;
+        compactAfterRemovals(&self.page_sequences, std.hash_map.AutoContext(u64){});
         compactAfterRemovals(&self.pages, std.hash_map.AutoContext(u64){});
     }
 
@@ -1732,6 +1725,10 @@ pub const SharedRedoOverlay = struct {
             const len = std.mem.readInt(u32, payload[pos + 8 ..][0..4], .little);
             pos += 12;
             if (pos + len > payload.len) return error.InvalidNativeRedoRecord;
+            if (sequence <= self.pages_folded_through) {
+                pos += len;
+                continue;
+            }
             const owned = try allocator.dupe(u8, payload[pos..][0..len]);
             errdefer allocator.free(owned);
             pos += len;
@@ -1766,9 +1763,18 @@ test "redo overlay drops the page images a peer's fold already wrote" {
     // The peer folded through 7: page 40 is on disk now, and may be retired
     // or reused there; pages 41 and 42 are not covered.
     overlay.dropPagesFoldedThrough(io, 7);
+    // A replay that captured the old extent before the fold completes late.
+    std.mem.writeInt(u64, group[0..8], 40, .little);
+    try overlay.decodeRedoGroupPayload(std.testing.allocator, &group, 5);
     try std.testing.expect(!overlay.pages.contains(40));
     try std.testing.expect(overlay.pages.contains(41));
     try std.testing.expect(overlay.pages.contains(42));
+    // A later record can legitimately reuse the same physical page number.
+    @memcpy(group[12..15], "use");
+    try overlay.decodeRedoGroupPayload(std.testing.allocator, &group, 8);
+    @memcpy(group[12..15], "old");
+    try overlay.decodeRedoGroupPayload(std.testing.allocator, &group, 5);
+    try std.testing.expectEqualStrings("use", overlay.pages.get(40).?);
     // Once stamped with its record's sequence, the own page drops too when a
     // later fold covers it.
     overlay.stampPendingPages(io, 10);

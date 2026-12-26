@@ -739,7 +739,7 @@ pub const Batch = union(enum) {
             .columns => |v| blk: {
                 const definition = v.definitions[column];
                 const value = try v.page.typedCell(a, index, definition.name, definition.element_type == .numeric);
-                break :blk try @import("describe.zig").coerceDatumTyped(a, value, scalar.columnType(definition));
+                break :blk try @import("describe.zig").coerceStorageDatumTyped(a, value, scalar.columnType(definition));
             },
         };
     }

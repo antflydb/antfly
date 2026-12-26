@@ -263,3 +263,184 @@ fn independent_writable_connections_observe_commits_and_close_independently() {
         second.close().unwrap();
     });
 }
+
+#[test]
+fn encrypted_lite_requires_credentials_for_each_connection() {
+    run_with_stack(|| {
+        let dir = tmp_dir("encrypted");
+        let path = dir.join("db.aflite");
+        let ring = dir.join("ring.json");
+        let fixture = format!(
+            r#"{{"active":"k","keys":[{{"id":"k","key":"{}"}}]}}"#,
+            "ab".repeat(32)
+        );
+        std::fs::write(&ring, fixture).unwrap();
+        let keyed = OpenOptions::new().file_keyring(&ring);
+        let db = Database::create(&path, &keyed).unwrap();
+        assert!(Database::open(&path, &OpenOptions::new()).is_err());
+        let peer = Database::open(&path, &keyed).unwrap();
+        drop(peer);
+        db.batch_json(r#"{"inserts":{"record":{"title":"encrypted archive"}}}"#)
+            .unwrap();
+        let portable = dir.join("portable.afb");
+        db.backup_to_file(&portable).unwrap();
+        db.backup_to_file_json(&portable, r#"{"tables":["default"]}"#)
+            .unwrap();
+        assert!(
+            db.backup_to_file_json(&portable, r#"{"tables":["missing"]}"#)
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(portable.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        let restored = dir.join("portable-copy.aflite");
+        let opts = antfly_embedded::RestoreOptions::default();
+        assert!(
+            antfly_embedded::restore_file(&restored, dir.join("portable.afb\0suffix.afb"), &opts)
+                .is_err()
+        );
+        assert!(
+            antfly_embedded::restore_file(
+                dir.join("portable-copy.aflite\0suffix.aflite"),
+                &portable,
+                &opts
+            )
+            .is_err()
+        );
+        antfly_embedded::restore_file(&restored, &portable, &opts).unwrap();
+        let reopened = Database::open(&restored, &OpenOptions::new()).unwrap();
+        assert!(reopened.lookup_json("record").is_ok());
+        drop(reopened);
+        let from_file = Database::create(dir.join("file.aflite"), &keyed).unwrap();
+        from_file
+            .import_backup(std::fs::read(portable).unwrap())
+            .unwrap();
+        assert!(
+            String::from_utf8(from_file.lookup_json("record").unwrap())
+                .unwrap()
+                .contains("encrypted archive")
+        );
+        drop(from_file);
+        for (name, bytes) in [
+            ("full", db.backup().unwrap()),
+            (
+                "scoped",
+                db.backup_json(r#"{"tables":["default"]}"#).unwrap(),
+            ),
+        ] {
+            let target = dir.join(format!("{name}.aflite"));
+            let imported = Database::create(&target, &keyed).unwrap();
+            imported.import_backup(&bytes).unwrap();
+            drop(imported);
+            drop(bytes);
+            let reopened = Database::open(&target, &keyed).unwrap();
+            assert!(
+                String::from_utf8(reopened.lookup_json("record").unwrap())
+                    .unwrap()
+                    .contains("encrypted archive")
+            );
+        }
+        let archive = dir.join("logical.afe");
+        db.backup_encrypted_file(&archive, &ring, []).unwrap();
+
+        use sha2::{Digest, Sha256};
+        let pin = format!("{:x}", Sha256::digest(std::fs::read(&archive).unwrap()));
+        let pinned_path = dir.join("pinned.aflite");
+        let pinned = Database::create(&pinned_path, &keyed).unwrap();
+        for invalid in ["", &pin[..63], &"x".repeat(64), &"0".repeat(64)] {
+            assert!(
+                pinned
+                    .import_encrypted_file_pinned(&archive, &ring, "", invalid)
+                    .is_err()
+            );
+        }
+        // A second valid archive with identical records has a different envelope.
+        let other = dir.join("another.afe");
+        db.backup_encrypted_file(&other, &ring, []).unwrap();
+        assert!(
+            pinned
+                .import_encrypted_file_pinned(&other, &ring, "", &pin)
+                .is_err()
+        );
+        drop(pinned);
+        let pinned = Database::open(&pinned_path, &keyed).unwrap();
+        pinned
+            .import_encrypted_file_pinned(&archive, &ring, "", &pin)
+            .unwrap();
+        drop(pinned);
+        let reopened = Database::open(&pinned_path, &keyed).unwrap();
+        assert!(
+            String::from_utf8(reopened.lookup_json("record").unwrap())
+                .unwrap()
+                .contains("encrypted archive")
+        );
+        drop(reopened);
+
+        let recovered = Database::create(dir.join("restored.aflite"), &keyed).unwrap();
+        recovered
+            .import_encrypted_file(&archive, &ring, "")
+            .unwrap();
+        assert!(
+            String::from_utf8(recovered.lookup_json("record").unwrap())
+                .unwrap()
+                .contains("encrypted archive")
+        );
+        drop(recovered);
+
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
+fn managed_directory_keyring_reopens_named_table() {
+    run_with_stack(|| {
+        let dir = tmp_dir("directory-keyring");
+        let path = dir.join("store");
+        let ring = dir.join("ring.json");
+        std::fs::write(
+            &ring,
+            format!(
+                r#"{{"active":"a","keys":[{{"id":"a","key":"{}"}}]}}"#,
+                "ab".repeat(32)
+            ),
+        )
+        .unwrap();
+        let options = OpenOptions::new().directory_keyring("store-17", &ring);
+        let db = Database::open(&path, &options).unwrap();
+        db.create_table_json("orders", "{}").unwrap();
+        db.open_table("orders")
+            .unwrap()
+            .batch_json(r#"{"inserts":{"order-1":{"note":"packed"}}}"#)
+            .unwrap();
+        drop(db);
+
+        assert!(
+            Database::open(
+                &path,
+                &OpenOptions::new().storage(antfly_embedded::Storage::Directory)
+            )
+            .is_err()
+        );
+        assert!(
+            Database::open(
+                &path,
+                &OpenOptions::new().directory_keyring("wrong-owner", &ring)
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            Database::open(&path, &options.clone().file_keyring(&ring)),
+            Err(Error::InvalidArgument)
+        ));
+        let reopened = Database::open(&path, &options).unwrap();
+        let orders = reopened.open_table("orders").unwrap();
+        let row = orders.lookup_json("order-1").unwrap();
+        assert!(String::from_utf8(row).unwrap().contains("packed"));
+        drop(orders);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}

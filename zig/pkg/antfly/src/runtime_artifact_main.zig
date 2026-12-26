@@ -103,6 +103,8 @@ fn mainImpl(init: std.process.Init) anyerror!void {
         .environment_ptr = if (environment.len == 0) null else environment.ptr,
         .environment_len = environment.len,
     };
+    if (!worker_invocation and (role_options.role == .data or role_options.role == .standalone))
+        @import("server_main_stack.zig").reserveForReplay();
     const code = switch (role_options.role) {
         .cli => antfly_runtime_cli(&context),
         .data => antfly_runtime_data(&context),

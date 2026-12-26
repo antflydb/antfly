@@ -18,6 +18,9 @@ const std = @import("std");
 const handoff = @import("handoff.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 
+const detached = @import("../metadata/detached_proof.zig");
+const family = detached.Family.raft_return_readiness;
+
 pub const Scope = struct {
     metadata_group: u64,
     metadata_incarnation: [32]u8,
@@ -31,6 +34,8 @@ pub const Destination = struct {
     store_id: u64,
     root_incarnation: u128,
     public_key: [32]u8,
+    // The verifier is supplied from catalog enrollment, never the wire.
+    pq_key_id: ?[32]u8 = null,
 };
 
 pub const Receipt = struct {
@@ -38,11 +43,11 @@ pub const Receipt = struct {
     node_id: u64,
     store_id: u64,
     root_incarnation: u128,
-    signature: [64]u8,
+    proof: detached.ConsensusProof,
 
     /// The issuer holds the exclusive WAL owner after verifying the checkpoint.
-    pub fn sign(scope: Scope, destination: Destination, root: signing.State) !Receipt {
-        if (root.root_incarnation != destination.root_incarnation or
+    pub fn sign(scope: Scope, destination: Destination, root: signing.State, pq: *const signing.PqIdentity) !Receipt {
+        if (root.root_incarnation != destination.root_incarnation or pq.root_incarnation != destination.root_incarnation or
             !std.mem.eql(u8, &root.public_key, &destination.public_key))
             return error.WrongReplicaRoot;
         var receipt: Receipt = .{
@@ -50,21 +55,24 @@ pub const Receipt = struct {
             .node_id = destination.node_id,
             .store_id = destination.store_id,
             .root_incarnation = destination.root_incarnation,
-            .signature = undefined,
+            .proof = undefined,
         };
-        receipt.signature = try root.sign(&try receipt.message());
+        receipt.proof = try detached.ConsensusProof.sign(family, root, pq, try receipt.message());
         return receipt;
     }
 
-    pub fn verify(self: Receipt, scope: Scope, destination: Destination) !void {
+    pub fn verify(self: *const Receipt, scope: Scope, destination: Destination) !void {
         if (!std.meta.eql(self.scope, scope) or self.node_id != destination.node_id or
             self.store_id != destination.store_id or self.root_incarnation != destination.root_incarnation)
             return error.ConflictingReturnReadiness;
-        signing.verify(destination.public_key, &try self.message(), self.signature) catch
+        const pin = destination.pq_key_id orelse return error.InvalidReturnReadinessSignature;
+        const actual = self.proof.keyId() catch return error.InvalidReturnReadinessSignature;
+        if (!std.mem.eql(u8, &pin, &actual)) return error.InvalidReturnReadinessSignature;
+        self.proof.verify(family, destination.public_key, try self.message()) catch
             return error.InvalidReturnReadinessSignature;
     }
 
-    fn message(self: Receipt) ![32]u8 {
+    fn message(self: *const Receipt) ![32]u8 {
         if (self.scope.metadata_group == 0 or self.scope.table_id == 0 or self.scope.target_group == 0 or
             self.node_id == 0 or self.store_id == 0 or self.root_incarnation == 0 or
             std.mem.allEqual(u8, &self.scope.metadata_incarnation, 0) or
@@ -72,7 +80,7 @@ pub const Receipt = struct {
             return error.ConflictingReturnReadiness;
 
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly-native-raft-return-readiness-v1");
+        hash.update(family.domain());
         hash.update(&self.scope.metadata_incarnation);
         hash.update(&self.scope.plan_digest);
         for ([_]u64{ self.scope.metadata_group, self.scope.table_id, self.scope.target_group, self.node_id, self.store_id }) |id| {
@@ -98,13 +106,15 @@ pub fn verifyAll(plan: handoff.ReturnPlan, scope: Scope, enrolled: []const Desti
     var seen: [255]bool = @splat(false);
     for (enrolled, plan.target_voters, 0..) |destination, node_id, index| {
         if (destination.node_id != node_id) return error.ConflictingReturnReadiness;
+        const pin = destination.pq_key_id orelse return error.InvalidReturnReadinessSignature;
         for (enrolled[0..index]) |prior| {
             if (destination.store_id == prior.store_id or destination.root_incarnation == prior.root_incarnation or
+                std.mem.eql(u8, &pin, &prior.pq_key_id.?) or
                 std.mem.eql(u8, &destination.public_key, &prior.public_key))
                 return error.ConflictingReturnReadiness;
         }
     }
-    for (ready) |receipt| {
+    for (ready) |*receipt| {
         const index = std.mem.indexOfScalar(u64, plan.target_voters, receipt.node_id) orelse
             return error.ConflictingReturnReadiness;
         if (seen[index]) return error.ConflictingReturnReadiness;

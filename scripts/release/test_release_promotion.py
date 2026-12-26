@@ -1522,11 +1522,12 @@ class ReleasePromotionTests(unittest.TestCase):
                     {
                         "id": 1,
                         "name": artifact.name,
+                        "state": "uploaded",
                         "digest": f"sha256:{github.sha256(artifact)}",
                     }
                 ],
             }
-            with mock.patch.object(github, "request_bytes") as upload:
+            with mock.patch.object(github, "post_asset") as upload:
                 github.upload_asset(
                     "antflydb/antfly", release, artifact, "token", False, True
                 )
@@ -1540,7 +1541,7 @@ class ReleasePromotionTests(unittest.TestCase):
 
             with (
                 mock.patch.object(github, "github_api") as api,
-                mock.patch.object(github, "request_bytes") as upload,
+                mock.patch.object(github, "post_asset") as upload,
             ):
                 github.upload_asset(
                     "antflydb/antfly",
@@ -1557,7 +1558,12 @@ class ReleasePromotionTests(unittest.TestCase):
                 upload.assert_called_once()
 
             release["assets"].append(
-                {"id": 2, "name": "unledgered.bin", "digest": f"sha256:{'1' * 64}"}
+                {
+                    "id": 2,
+                    "name": "unledgered.bin",
+                    "state": "uploaded",
+                    "digest": f"sha256:{'1' * 64}",
+                }
             )
             with self.assertRaisesRegex(SystemExit, "unledgered assets"):
                 github.reconcile_release_asset_names(

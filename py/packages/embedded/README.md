@@ -75,6 +75,26 @@ and `restore_file` take the destination's `storage=` too). `Storage.LITE`
 destinations still require a `.aflite` path client-side; `Storage.DIRECTORY`
 has no suffix requirement.
 
+`backup()` returns **plaintext** bytes even from a keyed database. The SDK
+borrows immutable archive bytes during `restore()` and `import_backup()`.
+`backup_to_file("copy.afb")` streams plaintext and atomically replaces the
+destination. Older libraries buffer the full archive. For encrypted backups,
+stream an `.afe` file with a separate keyring
+and import into a new keyed destination.
+
+```python
+db.backup_to_file("copy.afe", keyring=archive_keys, tables=["orders"])
+with antfly_embedded.create("restored.aflite", file_keyring=destination_keys) as restored:
+    restored.import_encrypted_file("copy.afe", keyring=archive_keys, source_sha256=inventory_sha256)
+```
+
+Supply `inventory_sha256` from a trusted record of the exported AFE file.
+The optional `source_sha256` parameter covers the complete ciphertext,
+including the wrapping envelope. Refresh it after rewrapping or rekeying.
+An older native library without pinned import raises `UnsupportedError`
+when a pin is requested. The default table is always included alongside
+the selected named tables.
+
 ## Embedded inference (no database)
 
 `antfly_embedded.Inference` runs the same embedded inference runtime as a
@@ -402,6 +422,74 @@ backups.
 
 See [the native SQL contract](../../../zig/CAPI.md#database-sql) for
 savepoints, supported isolation, and unknown commit outcomes.
+
+### Reading encrypted relational columns
+
+For an enrolled relational table in a configured directory database,
+`db.protected_table("reports").select(...)` exposes only public columns by
+default. To include protected columns, pass `decrypt=True` and a signed
+read proof granting decryption of every private column used in the query.
+The proof's projection also applies to predicates and expressions.
+
+```python
+reports = db.protected_table("reports")
+result = reports.select(
+    signed_read_proof,
+    "SELECT notes, octet_length(notes) FROM reports WHERE visits = $1",
+    [4],
+    decrypt=True,
+)
+```
+
+Direct `bytea` results use PostgreSQL hex text such as `\x00ff`.
+With `raw=True`, the result is the JSON response as bytes. Treat either
+result as plaintext. A native library without decrypted SQL support
+raises `UnsupportedError` if you request it.
+
+### Inspecting retained encryption keys
+
+After a rotation, use the version from the table's file inventory to inspect a
+retained generation. The original unsuffixed file has version `None`.
+
+```python
+table = db.protected_table("reports")
+inventory = table.file_inventory(operator_secret=secret)
+for generation in inventory["file_generations"]:
+    if generation["role"] == "retired" and generation["presence"] == "file":
+        report = table.retired_key_dependencies(generation["version"], operator_secret=secret)
+        descriptors = report["key_dependencies"]
+```
+
+The report includes authenticated file and field descriptors, just like
+`table.key_dependencies(operator_secret=secret, include_descriptors=True)`
+for the active generation. Keep both historical wrapping keys available for
+verification. A missing or unverifiable predecessor cannot establish that a
+key is safe to retire.
+
+### Verifying an offline fleet
+
+From an Antfly source checkout with the embedded package installed, keep
+writers stopped and use the original rollout plan and private state directory.
+For example, to check a completed rotation against an approved dry-run report,
+run the following command from the repository root.
+
+```sh
+python scripts/managed_fleet.py --plan fleet.json --state-dir rotation-state \
+  --operator-secret-file fleet.secret --verify-phase complete \
+  --expect-progress approved-progress.json
+```
+
+Use `--dry-run` separately to obtain the progress report without opening
+stores. Verification requires the requested phase to be durable before it
+opens any store. It reopens each member with a receipt and leaves all
+checkpoints unchanged. The JSON result includes `verified_members` and each
+target's progress. For a cancelled rotation, untouched members have null
+progress and do not count toward verification.
+
+Use `--verify-phase verified` to check a retirement before reclaim and
+`--verify-phase cancelled` to check a cancelled rotation. Verification
+never reclaims files or resumes work. Check retained copies and backups
+separately before retiring a wrapping key.
 
 ## Cypher and SQL graph composition
 

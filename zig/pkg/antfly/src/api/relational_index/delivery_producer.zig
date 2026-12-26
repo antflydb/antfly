@@ -39,6 +39,7 @@ pub const SignedClosure = struct {
 };
 
 pub const Phase = enum { status, consume_prefix, source, target, close, accept, resolve_accept, consume_batch, complete, resolve_completion, done };
+/// Advanced evidence borrows its detached signature from the producer.
 pub const Result = union(enum) {
     pending: Phase,
     idle,
@@ -83,14 +84,22 @@ pub const Producer = struct {
     pub fn deinit(self: *Producer) void {
         self.releaseBatch();
         self.releaseClosure();
+        self.releasePrefix();
         self.* = undefined;
+    }
+    fn releasePrefix(self: *Producer) void {
+        if (self.prefix) |old| if (old.consumption_mldsa87) |signature| self.alloc.free(signature);
+        self.prefix = null;
     }
     fn releaseBatch(self: *Producer) void {
         if (self.read) |*read| read.deinit();
         self.read = null;
         if (self.plan) |plan| self.alloc.destroy(plan);
         self.plan = null;
-        if (self.delivered) |values| self.alloc.free(values);
+        if (self.delivered) |values| {
+            for (values[0..self.next_target]) |target| target.signed.freeCountersignature(self.alloc);
+            self.alloc.free(values);
+        }
         self.delivered = null;
     }
     fn releaseClosure(self: *Producer) void {
@@ -125,15 +134,17 @@ pub const Producer = struct {
             .raft_consumed => |value| if (value.proof == null) return null,
             else => return error.InvalidPrivateIndexClaimReceipt,
         }
-        const consumed = try response.value.requireSignedConsumption(request);
+        var consumed = try response.value.requireSignedConsumption(request);
         if (consumed.ordinal != head.ordinal or consumed.rows != head.rows or journal.orderedValue(consumed.position) <= head.source_sequence or
             !std.mem.eql(u8, &consumed.metadata_incarnation, &head.metadata_incarnation) or !std.mem.eql(u8, &consumed.binding_digest, &head.binding_digest) or
             !std.mem.eql(u8, &consumed.batch_digest, &head.batch_digest) or !std.mem.eql(u8, &consumed.decision_digest, &head.decision_digest)) return error.InvalidPrivateIndexClaimReceipt;
+        if (consumed.consumption_mldsa87) |bytes| consumed.consumption_mldsa87 = try self.alloc.dupe(u8, bytes);
+        self.releasePrefix();
         return consumed;
     }
     fn acceptance(self: *const Producer) journal.Request {
         const value = self.closed.?;
-        return .{ .signed = .{ .data = value.owned.data, .proof = value.proof }, .consumed = self.prefix };
+        return .{ .signed = value.owned.signed(value.proof), .consumed = self.prefix };
     }
     fn completion(self: *const Producer) journal.CompletionRequest {
         return .{ .query = self.query(), .consumed = self.prefix.? };
@@ -242,7 +253,7 @@ pub const Producer = struct {
                 }
                 const signed = try response.value.requireSignedDelivery(request);
                 try signed.verifyPartition(self.plan.?, self.cohort, self.next_target);
-                self.delivered.?[self.next_target] = .{ .index = @intCast(self.next_target), .signed = signed };
+                self.delivered.?[self.next_target] = .{ .index = @intCast(self.next_target), .signed = try signed.clone(self.alloc) };
                 self.next_target += 1;
                 if (self.next_target == self.plan.?.group_count) self.phase = .close;
             },
@@ -258,11 +269,10 @@ pub const Producer = struct {
                 if (response.value != .closed or !std.mem.eql(u8, &try response.value.closed.data.source.encode(), &try self.read.?.binding.encode()) or
                     !std.mem.eql(u8, &response.value.closed.data.header.bytes, &batch.header.bytes)) return error.InvalidPrivateIndexClaimReceipt;
                 self.closed = if (comptime @hasDecl(@TypeOf(response), "takeClosed")) try response.takeClosed() else blk: {
-                    var data = response.value.closed.data;
-                    // Validated parts contain fixed values and null error names.
-                    // Do not retain the remote JSON arena or borrowed row data.
-                    data.parts.items = try self.alloc.dupe(closure.Part, data.parts.items);
-                    break :blk .{ .owned = .{ .alloc = self.alloc, .data = data }, .proof = response.value.closed.proof.? };
+                    var owned = try closure.own(self.alloc, response.value.closed.data);
+                    errdefer owned.deinit();
+                    if (response.value.closed.closure_mldsa87) |bytes| owned.closure_mldsa87 = try self.alloc.dupe(u8, bytes);
+                    break :blk .{ .owned = owned, .proof = response.value.closed.proof.? };
                 };
                 // The compact signed closure owns all subsequent authority.
                 // Drop decoded rows and target reply storage before proposing.
@@ -340,7 +350,7 @@ pub const testing = struct {
             .logical_digest = logical,
             .previous_decision = if (previous) |prior| prior.decision_digest else @splat(0),
             .decision_digest = @splat(0),
-            .accepted_root = try request.signed.proof.commitment(try data.digest()),
+            .accepted_root = try request.signed.commitment(),
             .provenance = @splat(0),
             .previous_rows = if (previous) |prior| prior.rows else 0,
             .previous_provenance = if (previous) |prior| prior.provenance else @splat(0),

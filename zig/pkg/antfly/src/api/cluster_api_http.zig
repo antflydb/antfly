@@ -41,6 +41,7 @@ pub const ClusterApi = struct {
         BackupAlreadyExists,
         BackupRepositoryBusy,
         BackupOutcomeAmbiguous,
+        BackupDecoderUnavailable,
         BackupManifestTooLarge,
         MethodNotAllowed,
         InternalFailure,
@@ -51,6 +52,7 @@ pub const ClusterApi = struct {
         InvalidRequest,
         BackupRepositoryBusy,
         RestoreValidationPending,
+        NativeBackupRestoreKeyringUnavailable,
         RestoreStagingYield,
         RestoreStagingWait,
         BackupManifestTooLarge,
@@ -213,6 +215,11 @@ pub fn handleClusterBackup(
 
     const response_body = api.executeClusterBackup(alloc, req, &location, request) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
+        error.BackupDecoderUnavailable => return .{
+            .status = 503,
+            .body = try alloc.dupe(u8, backups_api.backup_decoder_unavailable_body),
+            .json = true,
+        },
         error.MetadataCapabilityUnavailable => return .{
             .status = 503,
             .body = try alloc.dupe(u8, backups_api.metadata_capability_unavailable_body),
@@ -279,6 +286,7 @@ pub fn handleClusterRestore(
         error.InvalidRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid restore request") },
         error.BackupRepositoryBusy => return .{ .status = 409, .body = try alloc.dupe(u8, "backup repository is busy; retry later") },
         error.RestoreValidationPending, error.RestoreStagingYield, error.RestoreStagingWait => return .{ .status = 503, .body = try alloc.dupe(u8, "restore validation is temporarily unavailable; retry later"), .retry_after_seconds = 1 },
+        error.NativeBackupRestoreKeyringUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "native backup recovery key is unavailable"), .retry_after_seconds = 5 },
         error.BackupManifestTooLarge => return .{ .status = 400, .body = try alloc.dupe(u8, backups_api.manifest_too_large_message) },
         error.BackupIntegrityFailure => return .{ .status = 422, .body = try alloc.dupe(u8, backups_api.integrity_failure_message) },
         error.PortableForeignKeyRestoreUnavailable => return .{ .status = 501, .body = try alloc.dupe(u8, "independent portable foreign-key restore is unavailable; use a sealed, dependency-complete cluster backup and restore") },
