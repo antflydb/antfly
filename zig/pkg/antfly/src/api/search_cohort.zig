@@ -598,6 +598,7 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
     const Lane = struct {
         turn: CaptureQueue.Turn = .{},
         failure: ?anyerror = null,
+        failed_index: usize = 0,
         finished: u64 = 0,
         longest_ns: u64 = 0,
         longest_group: u64 = 0,
@@ -623,6 +624,7 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
                 lane.turn.enter(.admit, part.group_id);
                 lane.capture(part, &work.destinations[index], local, a) catch |err| {
                     lane.failure = err;
+                    lane.failed_index = index;
                     // Already assigned work must join, including the other
                     // initial lanes. No unclaimed range needs a new lease.
                     work.next.store(work.parts.len, .monotonic);
@@ -665,8 +667,8 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
     var work = Work{ .parts = participants, .destinations = readers, .ready = ready, .next = .init(width) };
     var lanes: [4]Lane = @splat(.{});
     var group: std.Io.Group = .init;
-    const submitted = if (profile) time.monotonicNs() else null;
     for (lanes[0..width], 0..) |*lane, i| {
+        const submitted = if (profile) time.monotonicNs() else null;
         group.async(pool.io, Lane.run, .{ lane, &work, i, opts, a, submitted });
     }
     var failure: ?anyerror = null;
@@ -681,6 +683,7 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         pinned.* += 1;
     }
     var priority: u8 = if (failure == null) 0 else std.math.maxInt(u8);
+    var failed_index = participants.len;
     var last = &lanes[0];
     for (lanes[0..width]) |*lane| {
         if (lane.finished > last.finished) last = lane;
@@ -690,7 +693,10 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         }
         if (lane.failure) |cause| {
             const next = captureFailurePriority(&lane.turn, cause);
-            if (priority >= next) continue;
+            // Equal-priority failures preserve route order, including
+            // admission failures that can safely rediscover the owner.
+            if (priority > next or (priority == next and failed_index <= lane.failed_index)) continue;
+            failed_index = lane.failed_index;
             priority = next;
             failure = cause;
             if (opts.capture_turn) |turn| turn.enter(lane.turn.phase, lane.turn.group);
@@ -3361,7 +3367,7 @@ test "retained read client search cohort advances past a blocked owner and unwin
         owner: Fixture.Owner,
         reached: *std.atomic.Value(bool),
         io: std.Io,
-        outcome: enum { deliver, reject, cancel },
+        outcome: enum { deliver, reject, cancel, tied },
 
         fn admit(ptr: *anyopaque) !void {
             const owner = Fixture.Owner.get(ptr);
@@ -3376,7 +3382,7 @@ test "retained read client search cohort advances past a blocked owner and unwin
                 }
                 switch (self.outcome) {
                     .deliver => {},
-                    .reject => return error.NotLeader,
+                    .reject, .tied => return error.NotLeader,
                     .cancel => return error.Cancelled,
                 }
             }
@@ -3386,6 +3392,10 @@ test "retained read client search cohort advances past a blocked owner and unwin
         fn pin(ptr: *anyopaque, a: std.mem.Allocator, fence: Fence) !Reader(Fixture.Pin) {
             const owner = Fixture.Owner.get(ptr);
             const self: *@This() = @fieldParentPtr("owner", owner);
+            if (owner.id == 65 and self.outcome == .tied) {
+                self.reached.store(true, .release);
+                return error.CatalogGenerationChanged;
+            }
             const reader = try Fixture.Owner.pin(ptr, a, fence);
             if (owner.id == 65) self.reached.store(true, .release);
             return reader;
@@ -3396,7 +3406,7 @@ test "retained read client search cohort advances past a blocked owner and unwin
     defer threaded.deinit();
     const pool = try ParallelCapture.create(a, threaded.io(), 2);
     defer pool.destroy();
-    for ([_]@FieldType(Probe, "outcome"){ .deliver, .reject, .cancel }) |outcome| {
+    for ([_]@FieldType(Probe, "outcome"){ .deliver, .reject, .cancel, .tied }) |outcome| {
         const rejected = outcome != .deliver;
         var reached = std.atomic.Value(bool).init(false);
         var states: [65]Fixture = @splat(.{ .independent = true, .width = 1 });
@@ -3412,6 +3422,8 @@ test "retained read client search cohort advances past a blocked owner and unwin
             part.pin = Probe.pin;
         }
         var opts = Fixture.options;
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
         opts.required_lineage = @splat(1);
         var pinned: usize = 0;
         {
@@ -3419,10 +3431,14 @@ test "retained read client search cohort advances past a blocked owner and unwin
             const result = captureIndependentWindows(Fixture.Pin, false, &parts, &readers, &pinned, opts, pool);
             switch (outcome) {
                 .deliver => try result,
-                .reject => try std.testing.expectError(error.NotLeader, result),
+                .reject, .tied => {
+                    try std.testing.expectError(error.NotLeader, result);
+                    try std.testing.expectEqual(2, turn.group);
+                    try std.testing.expect(turn.canRediscoverOwner(error.NotLeader));
+                },
                 .cancel => try std.testing.expectError(error.Cancelled, result),
             }
-            try std.testing.expectEqual(@as(usize, if (rejected) 64 else 65), pinned);
+            try std.testing.expectEqual(@as(usize, if (outcome == .tied) 63 else if (rejected) 64 else 65), pinned);
             for (readers[0..pinned], 1..) |entry, id| {
                 try std.testing.expectEqual(id + @as(usize, @intFromBool(rejected and id >= 2)), entry.proof.group_id);
             }
