@@ -19,6 +19,7 @@
 //! slot exclusively. Neither readers nor writers wait for a busy slot.
 const std = @import("std");
 const resources = @import("resource_manager.zig");
+const testing = @import("builtin").is_test;
 pub const page_size = 16 * 1024;
 const slot_count = 2048; // 32 MiB by default. Pages are admitted lazily on reuse.
 
@@ -75,6 +76,7 @@ pub const Cache = struct {
     idle_hand: usize = 0,
     entries: [slot_count]Entry = @splat(.{}),
     extra: []Entry = &.{},
+    test_mapping_slots: if (testing) ?usize else void = if (testing) null else {},
 
     hits: @import("antfly_platform").atomic.Value(u64) = .init(0),
     misses: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -89,8 +91,18 @@ pub const Cache = struct {
         return if (index < slot_count) &self.entries[index] else &self.extra[index - slot_count];
     }
 
+    // Exercise the mapping capacity boundary in a small database without
+    // changing file page placement or limiting the reclaimer's coverage.
+    fn mappingSlots(self: *const Cache) usize {
+        if (testing) if (self.test_mapping_slots) |limit| {
+            std.debug.assert(std.math.isPowerOfTwo(limit) and limit <= self.capacitySlots());
+            return limit;
+        };
+        return self.capacitySlots();
+    }
+
     fn mappingEntry(self: *Cache, hash: u64) *Entry {
-        return self.slotAt(@intCast(hash & (self.capacitySlots() - 1)));
+        return self.slotAt(@intCast(hash & (self.mappingSlots() - 1)));
     }
 
     pub fn create(manager: *resources.ResourceManager) !*Cache {
@@ -266,7 +278,7 @@ pub const Cache = struct {
         pub fn copy(self: *MappingScan, page: usize, ordinals: []const u32, ids: []u64) union(enum) { hit, miss, admit: Mapping } {
             // Visit each slot at most once. Wrapping can evict the scan's
             // own probation history before the next access.
-            if (page >= self.cache.capacitySlots()) return .miss;
+            if (page >= self.cache.mappingSlots()) return .miss;
             const window = if (self.windows) ordinals[0] / Mapping.width else null;
             if (window) |w| {
                 if (w >= self.window_end) return .miss;
@@ -280,7 +292,7 @@ pub const Cache = struct {
                 .window = window,
             };
             if (self.cache.manager.ordinal_two_way and self.cache.manager.dense_snapshot_ordinal_windows) {
-                const alternate = key.hash ^ (self.cache.capacitySlots() / 2);
+                const alternate = key.hash ^ (self.cache.mappingSlots() / 2);
                 const first = self.cache.mappingPriority(key.hash, key);
                 if (first < 2 and self.cache.mappingPriority(alternate, key) > first)
                     key.hash = alternate;
@@ -326,7 +338,7 @@ pub const Cache = struct {
         const density_limit: usize = if (self.manager.ordinal_expand) 16 else 8;
         if ((last - first) / density_limit >= ordinals.len or source.len > 512)
             return self.mappingScan(source, ordinals);
-        const end = first / Mapping.width + self.capacitySlots();
+        const end = first / Mapping.width + self.mappingSlots();
         // Keep compact mappings for wide, scattered filters. An aligned
         // prefix is eligible only when it covers a majority of positions.
         if (last / Mapping.width >= end and
