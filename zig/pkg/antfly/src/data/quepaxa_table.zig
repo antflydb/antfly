@@ -2169,24 +2169,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn observeWork(self: *@This(), observation: *WorkObservation, random: std.Random) !u64 {
-            while (true) {
-                // A returning voter may need its storage owner opened before
-                // it can apply the prefix that authorizes the assignment.
-                return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation) catch |err| switch (err) {
-                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                        // Unowned controls can retry from the durable ledger.
-                        // Leave replay to the follower instead of issuing
-                        // a fresh quorum read every millisecond for each job.
-                        if (observation.artifact_control) {
-                            self.work_probe.local_owner.store(false, .release);
-                            return error.ShardWorkChanged;
-                        }
-                        try self.peer.io.sleep(.fromMilliseconds(1), .awake);
-                        continue;
-                    },
-                    else => return err,
-                };
-            }
+            if (!observation.artifact_control)
+                return self.peer.readWorkSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation);
+
+            // Unowned controls can retry from the durable ledger. Leave
+            // replay to the follower while the local writer is unavailable.
+            return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation) catch |err| switch (err) {
+                error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                    self.work_probe.local_owner.store(false, .release);
+                    return error.ShardWorkChanged;
+                },
+                else => return err,
+            };
         }
 
         pub fn acquireWork(self: *@This(), cancellation: types.CancellationToken) !WorkToken {

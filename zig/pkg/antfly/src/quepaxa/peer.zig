@@ -1296,8 +1296,16 @@ pub fn Peer(comptime Log: type) type {
 
         /// A timed-out caller may still have a completed application receipt.
         /// Do not queue behind an active apply or attempt to advance the log.
+        pub fn tryCommandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            return self.tryCommandResultByDigest(index, Log.digest(request_id, bytes), sink);
+        }
+
         pub fn trySlotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes);
+            return self.tryCommandResultByDigest(index, value, sink);
+        }
+
+        fn tryCommandResultByDigest(self: *Self, index: u64, value: u256, sink: anytype) !replicated.CommandResult {
             if (!self.mutex.tryLock()) return error.ReadUnavailable;
             defer self.mutex.unlock(self.io);
             return self.commandResultLocked(index, value, sink);
@@ -1851,14 +1859,14 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn readBarrierWithCapabilities(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
-            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0);
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0, false);
         }
 
         /// Only for a feature already activated by the complete membership.
         /// A legacy peer cannot contribute a bound to this read quorum.
         pub fn readActivated(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
             if (required == 0) return error.ReadCapabilityUnavailable;
-            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false);
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false, false);
         }
 
         /// Capture a local view of multiple apply destinations at one cursor.
@@ -1867,15 +1875,25 @@ pub fn Peer(comptime Log: type) type {
         /// must not reenter this peer. A failed capture does not yield a view.
         pub fn readSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
             if (@TypeOf(capture) == @TypeOf(null)) @compileError("readSnapshot requires a capture object");
-            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false);
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, false);
         }
 
-        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool) !u64 {
+        /// Work discovery runs under the mount's cancellation deadline. Keep
+        /// its quorum proof and repair budget while waiting for local apply.
+        pub fn readWorkSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
+            if (@TypeOf(capture) == @TypeOf(null)) @compileError("work discovery requires a capture object");
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, true);
+        }
+
+        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool, comptime wait_for_writer: bool) !u64 {
             const upper = if (required == 0 and !all) try self.readQuorum() else try self.readQuorumWithLocal(null, required, all);
             var entries = max_entries;
             var repair: ReadRepair = .{ .rounds = max_rounds };
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);
+            var retry_ms: u8 = 0;
             while (true) {
+                if (wait_for_writer and retry_ms != 0)
+                    try self.io.sleep(.fromMilliseconds(retry_ms), .awake);
                 const progress = blk: {
                     try self.io.checkCancel();
                     try self.mutex.lock(self.io);
@@ -1885,7 +1903,15 @@ pub fn Peer(comptime Log: type) type {
                     // local entry before opening a cross-store view.
                     const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
                     if (self.log.raftReturnCut() != null) return error.ConfigurationSealed;
-                    const progress = try self.advanceApplicationLocked(sink, target, &entries);
+                    const progress = self.advanceApplicationLocked(sink, target, &entries) catch |err| {
+                        if (!wait_for_writer or (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending))
+                            return err;
+                        // Continue unwinds the mutex before the cancellable
+                        // sleep. Recheck the seal and current commit on wake.
+                        retry_ms = @min(20, @max(1, retry_ms * 2));
+                        continue;
+                    };
+                    retry_ms = 0;
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         if (@TypeOf(capture) != @TypeOf(null)) try capture.open(progress.ready);

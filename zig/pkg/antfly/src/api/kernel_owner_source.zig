@@ -2302,6 +2302,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // One short turn per historical owner. Repeated publications
         // cannot extend it and starve a waiting current-catalog reader.
         artifact_replay_until_ns: std.atomic.Value(u64) = .init(0),
+        artifact_inspection_after_ns: std.atomic.Value(u64) = .init(0),
         restore_bootstrap_json: []u8,
         initial_child_bootstrap_json: []u8,
         initial_range: ?db_types.ByteRange = null,
@@ -11958,11 +11959,19 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn reserveArtifactReplay(entry: *Entry) void {
-        // Reopening the historical DB for each individual publication can
-        // leave a returning voter permanently behind the live prefix.
-        if (!entry.opened_for_historical_apply or entry.artifact_replay_until_ns.load(.acquire) != 0) return;
-        const until = platform_time.monotonicNs() +| 100 * std.time.ns_per_ms;
-        _ = entry.artifact_replay_until_ns.cmpxchgStrong(0, until, .release, .monotonic);
+        if (!entry.opened_for_historical_apply) return;
+        reserveArtifactReplayAt(entry, platform_time.monotonicNs());
+    }
+
+    fn reserveArtifactReplayAt(entry: *Entry, now: u64) void {
+        // Readers wait at most one turn. Idle-only catalog inspection can
+        // otherwise close the writer between publications. Yield inspection
+        // only while progress continues, capped at one second per open.
+        const turn = 100 * std.time.ns_per_ms;
+        const until = now +| turn;
+        const first = entry.artifact_replay_until_ns.cmpxchgStrong(0, until, .acq_rel, .acquire) orelse until;
+        const limit = first +| (std.time.ns_per_s - turn);
+        _ = entry.artifact_inspection_after_ns.fetchMax(@min(until, limit), .release);
     }
 
     fn applyHandoffProtectedLocked(self: *const ProvisionedKernelOwnerSource, entry: *const Entry, controls: ReadControls) bool {
@@ -12193,6 +12202,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             {
                 // Compatible acquisitions take the shared path below.
                 // Protect only the replacement of the prepared owner.
+                if (admission == .exclusive_if_idle and !controls.historical_raft_apply and
+                    !self.apply_control_stopping and !control_binding_changed and entry.opened_for_historical_apply and
+                    entry.artifact_inspection_after_ns.load(.acquire) > platform_time.monotonicNs())
+                    return error.StorageKernelOwnerTransitionRequired;
                 if (self.applyHandoffProtectedLocked(entry, controls))
                     return error.StorageReadTemporarilyUnavailable;
                 if (!controls.historical_raft_apply and !self.apply_control_stopping and
@@ -16637,6 +16650,17 @@ test "committed owner apply gets a bounded cold turn after retirement" {
     try std.testing.expect(opened.entry.opened_for_historical_apply);
 }
 
+test "committed owner apply bounds periodic inspection deferral during artifact replay" {
+    const Source = ProvisionedKernelOwnerSource;
+    var entry: Source.Entry = undefined;
+    entry.artifact_replay_until_ns = .init(0);
+    entry.artifact_inspection_after_ns = .init(0);
+    const ms = std.time.ns_per_ms;
+    for (1..25) |n| Source.reserveArtifactReplayAt(&entry, n * 50 * ms);
+    try std.testing.expectEqual(150 * ms, entry.artifact_replay_until_ns.load(.acquire));
+    try std.testing.expectEqual(1050 * ms, entry.artifact_inspection_after_ns.load(.acquire));
+}
+
 test "committed owner apply resumes the historical open after serving refresh" {
     const a = std.testing.allocator;
     const Source = ProvisionedKernelOwnerSource;
@@ -16684,6 +16708,15 @@ test "committed owner apply resumes the historical open after serving refresh" {
     try std.testing.expect(request.cold_handoff_until_ns != 0);
     request.cold_handoff_until_ns = std.math.maxInt(u64);
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
+    {
+        var idle = try source.acquireApplyControlOwner(request, &failure);
+        idle.entry.apply_handoff_until_ns.store(0, .release);
+        idle.entry.artifact_inspection_after_ns.store(std.math.maxInt(u64), .release);
+        idle.deinit();
+        try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .exclusive_if_idle, .resident, .{}));
+        try std.testing.expectEqual(1, source.entries.items.len);
+        try std.testing.expect(!source.entries.items[0].retired);
+    }
     var opened = try source.acquireApplyControlOwner(request, &failure);
     defer opened.deinit();
     try std.testing.expect(opened.entry.opened_for_historical_apply);

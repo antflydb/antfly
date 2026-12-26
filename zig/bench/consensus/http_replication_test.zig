@@ -1016,6 +1016,49 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
 
+test "QuePaxa HTTP work discovery keeps one quorum and one apply budget while the writer opens" {
+    const Sink = struct {
+        index: u64 = 0,
+        attempts: usize = 0,
+        captured: ?u64 = null,
+
+        pub fn appliedIndex(self: *@This(), _: u64) !u64 {
+            return self.index;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: anytype) !void {
+            try std.testing.expectEqual(self.index + 1, entry.slot.index);
+            self.attempts += 1;
+            if (self.attempts == 1) return error.RaftApplyWriterUnavailable;
+            if (self.attempts == 2) return error.StorageOwnerAdmissionPending;
+            self.index = entry.slot.index;
+        }
+
+        pub fn open(self: *@This(), index: u64) !void {
+            self.captured = index;
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(512);
+    const reader = &cluster.peers[0];
+    reader.config.batch_read_probes = true;
+    _ = try reader.submit(1, "first", rng.random(), 64);
+    _ = try reader.submit(2, "second", rng.random(), 64);
+    var sink: Sink = .{};
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, reader.readSnapshot(&sink, rng.random(), 2, 64, &sink));
+    sink.attempts = 0;
+    const rounds = reader.read_probes.rounds;
+    try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readWorkSnapshot(&sink, rng.random(), 1, 64, &sink));
+    try std.testing.expectEqual(rounds + 1, reader.read_probes.rounds);
+    try std.testing.expectEqual(3, sink.attempts);
+    try std.testing.expectEqual(1, sink.index);
+    try std.testing.expectEqual(null, sink.captured);
+    try std.testing.expectEqual(2, try reader.readWorkSnapshot(&sink, rng.random(), 1, 64, &sink));
+    try std.testing.expectEqual(2, sink.captured.?);
+}
+
 test "QuePaxa HTTP follower resumes the same slot after apply admission is deferred" {
     const Sink = struct {
         index: u64 = 0,
