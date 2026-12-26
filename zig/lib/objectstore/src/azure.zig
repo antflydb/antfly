@@ -483,13 +483,17 @@ pub const TransportRequest = struct {
 };
 const RequestFn = *const fn (?*anyopaque, Allocator, TransportRequest) anyerror!TransportResponse;
 
+/// Azure Storage has no hybrid key exchange, so the common default would refuse
+/// every connection. `ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE` can require it.
+pub const default_tls_key_exchange: httpx.tls.KeyExchangePolicy = .prefer_hybrid;
+
 const HttpxTransport = struct {
     alloc: Allocator,
     io_impl: ?*std.Io.Threaded,
     client: httpx.Client,
 
     fn init(alloc: Allocator, cfg: Config) !HttpxTransport {
-        var client_config = try @import("storage_tls.zig").forEndpoints("AZURE_BLOB", cfg.http_client_config, &.{cfg.endpoint});
+        var client_config = try @import("storage_tls.zig").forEndpoints("AZURE_BLOB", cfg.http_client_config orelse .{ .tls_key_exchange = default_tls_key_exchange }, &.{cfg.endpoint});
         const io_impl: ?*std.Io.Threaded = if (cfg.io == null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
             owned.* = std.Io.Threaded.init(alloc, .{});
@@ -1624,6 +1628,18 @@ test "azure blob transport enforces the configured TLS minimum before opening a 
     alloc.free(cfg.endpoint);
     cfg.endpoint = plain;
     try std.testing.expectError(error.StorageTlsRequired, Client.init(alloc, cfg));
+}
+
+test "azure blob transport accepts classical key exchange unless a minimum forbids it" {
+    const alloc = std.testing.allocator;
+    const minimum = @import("antfly_platform").env.getenvSlice("ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE");
+    if (minimum != null or @import("antfly_platform").env.getenvSlice("ANTFLY_AZURE_BLOB_TLS_CA_FILE") != null) return error.SkipZigTest;
+    var client = try Client.init(alloc, try testConfig(alloc));
+    defer client.deinit();
+    try std.testing.expectEqual(.prefer_hybrid, client.owned_httpx.?.client.config.tls_key_exchange);
+    const storage_tls = @import("storage_tls.zig");
+    const strict = try storage_tls.configure(.{ .tls_key_exchange = default_tls_key_exchange }, true, "require_hybrid", null);
+    try std.testing.expectEqual(.require_hybrid, strict.tls_key_exchange);
 }
 
 test "azure bucket authorities pin the storage account and a Microsoft host" {

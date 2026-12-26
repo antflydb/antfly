@@ -116,6 +116,15 @@ private CA rules. Configure each provider independently.
 | Google Cloud Storage JSON API | `ANTFLY_GCS_TLS_KEY_EXCHANGE` | `ANTFLY_GCS_TLS_CA_FILE` |
 | Azure Blob Storage | `ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE` | `ANTFLY_AZURE_BLOB_TLS_CA_FILE` |
 
+Azure Blob Storage and Microsoft Entra ID do not offer hybrid key exchange.
+Their default is `prefer_hybrid` instead of `hybrid_on_tls`: it requires TLS
+1.3 and offers the hybrid groups first, but accepts a classical group. Data
+recorded on such a connection could be decrypted by a future quantum computer.
+Set `hybrid_on_tls` or stronger in the provider's variable to refuse classical
+key exchange. Connections to Azure itself then fail until it supports a hybrid
+group. S3, GCS and the AWS and Google issuers keep `hybrid_on_tls` as their
+lowest default.
+
 For example, set `ANTFLY_GCS_TLS_KEY_EXCHANGE=require_hybrid` to require
 HTTPS for both the storage API and the upload endpoint. For resumable uploads,
 the session URL must use the upload endpoint’s scheme, host and effective
