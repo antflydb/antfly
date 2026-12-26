@@ -164,7 +164,9 @@ The `auth;dur` value in `Server-Timing` measures credential verification and ide
 
 ### 5. Sign In Through Your Identity Provider
 
-Antfly does not speak SAML or OIDC itself. Single sign-on works through a trusted gateway: a proxy you run completes the sign-in with your identity provider, maps the user's groups to tables, operations, and row filters, and forwards each request with an HS256-signed JWT in the `X-Antfly-Trusted-Principal` header. Antfly verifies the signature and applies the claims as that request's identity.
+Standalone can [verify OAuth access tokens directly](/docs/reference/auth#direct-oauth-access-tokens). For SAML or OIDC browser sign-in with SCIM provisioning, run [antfly-identity](https://github.com/antflydb/antfly/tree/main/go/pkg/identity) alongside Antfly. Clients connect directly to the database after sign-in.
+
+If you already run a trusted gateway, it can complete sign-in, map groups to tables, operations and row filters, and forward each request with an HS256-signed JWT in the `X-Antfly-Trusted-Principal` header. Antfly verifies the signature and applies the claims as that request's identity.
 
 Give Antfly the shared secret and the issuer name. Set both or neither; one without the other fails at startup. The secret must differ from the internal-service key.
 

@@ -339,7 +339,7 @@ pub fn invoke(raw: *anyopaque, a: A, function: effects.Function, args: []const s
             .principal = @import("../../http_server.zig").transactionPrincipal(root.identity.*) orelse "",
             .instance = try root.server.sql_connection_admission.executionInstance(io),
             .fence = fence.*,
-            .actor = try @import("../recovery/authorization_recovery.zig").actor(root.server, root.identity.*),
+            .actor = try @import("../recovery/authorization_recovery.zig").lockActor(root.server, root.identity.*),
         },
         .port = port.port(),
         .runtime = .{ .ptr = root, .now_ms = Hooks.now, .nonce = Hooks.nonce, .active = Hooks.active, .pause = Hooks.pause },

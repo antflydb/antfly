@@ -1591,7 +1591,7 @@ pub const Adapter = struct {
 
     pub fn backend(self: *Adapter) wire.Backend {
         if (self.server.tenantProfile() != null) return .{ .context = self, .vtable = &tenant_backend };
-        return .{ .context = self, .vtable = if (self.replicationFactory() != null) &replication_backend else &sql_backend };
+        return .{ .context = self, .oauth_issuer = if (self.server.cfg.oauth_verifier) |v| v.config.issuer else null, .vtable = if (self.replicationFactory() != null) &replication_backend else &sql_backend };
     }
 
     fn replicationFactory(self: *Adapter) ?ReplicationFactory {
@@ -1931,9 +1931,14 @@ pub const Adapter = struct {
         // Neither a startup username nor database name creates authority.
         if (self.server.tenantProfile()) |profile| if (!profile.pgwire_reads) return error.Unauthorized;
         const manager = self.server.cfg.user_manager;
-        if (username.len == 0 or username.len > 256 or password.len > 4096) return error.Unauthorized;
-        const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
+        const trusted = std.mem.eql(u8, username, trusted_principal_username);
+        const oauth = self.server.cfg.oauth_verifier != null and (std.mem.eql(u8, username, "__antfly_oauth__") or std.mem.eql(u8, username, "__antfly_oauth_sasl__"));
+        const limit: usize = if (trusted) max_trusted_principal_bytes else if (oauth) wire.max_oauth_token_bytes else 4096;
+        if (username.len == 0 or username.len > 256 or password.len > limit) return error.Unauthorized;
+        const credential = if (trusted) blk: {
             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
+        } else if (oauth) blk: {
+            break :blk try Credential.authenticateOAuth(alloc, self.server, password);
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
         errdefer Credential.release(credential, alloc);
         if (self.server.tenantProfile() != null and credential.tenant_session == null) return error.Unauthorized;
@@ -3429,6 +3434,8 @@ const StreamJob = struct {
 
 /// Reserved proxy login. A username alone never grants access: the password
 /// must be a valid token signed with this instance's configured HTTP authority.
+// Per-table SQL capabilities travel on both admission and renewal.
+const max_trusted_principal_bytes = wire.max_trusted_principal_bytes;
 pub const trusted_principal_username = "__antfly_trusted_principal__";
 
 const ImportedSnapshot = struct {
@@ -3442,6 +3449,7 @@ const Credential = struct {
     principal: []u8,
     user_instance_id: ?[16]u8 = null,
     verifier_mac: [Mac.mac_length]u8,
+    oauth_revision: ?u64 = null,
     trusted_server: ?*http.ApiHttpServer = null,
     trusted_identity: ?http.AuthenticatedIdentity = null,
     trusted_issuer: ?[]u8 = null,
@@ -3542,8 +3550,21 @@ const Credential = struct {
         return self;
     }
 
+    fn authenticateOAuth(alloc: std.mem.Allocator, server: *http.ApiHttpServer, token: []const u8) !*Credential {
+        var admission = try server.authenticateOAuth(token);
+        defer admission.identity.deinit(server.alloc);
+        const self = try alloc.create(Credential);
+        errdefer alloc.destroy(self);
+        const username = try alloc.dupe(u8, admission.identity.username);
+        errdefer alloc.free(username);
+        const principal = try alloc.dupe(u8, admission.identity.credential_principal);
+        errdefer alloc.free(principal);
+        self.* = .{ .manager = server.cfg.user_manager, .username = username, .principal = principal, .verifier_mac = @splat(0), .oauth_revision = admission.revision, .trusted_expires = admission.expires, .trusted_identity = try http.cloneCatalogIdentity(alloc, admission.identity) };
+        return self;
+    }
+
     fn authenticateTrusted(alloc: std.mem.Allocator, server: *http.ApiHttpServer, manager: ?*usermgr.UserManager, token: []const u8) !*Credential {
-        if (token.len == 0 or token.len > 4096) return error.Unauthorized;
+        if (token.len == 0 or token.len > max_trusted_principal_bytes) return error.Unauthorized;
         var admitted = try server.authenticateRequest(.{ .trusted_principal = token });
         defer admitted.deinit(server.alloc);
         if (admitted.is_internal_service) return error.Unauthorized;
@@ -3576,6 +3597,11 @@ const Credential = struct {
     }
 
     pub fn validate(self: *const Credential) !void {
+        if (self.oauth_revision) |revision| {
+            const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s;
+            if (now >= self.trusted_expires or revision != self.grantRevision() or self.trusted_identity == null or !self.trusted_identity.?.oauthCurrent()) return error.Unauthorized;
+            return;
+        }
         if (self.trusted_server) |server| {
             // Fast page/work checkpoint: expiry and authority rotation never
             // take the native user-manager lock or decode the immutable JWT.
@@ -3595,6 +3621,11 @@ const Credential = struct {
     }
 
     fn grantRevision(self: *const Credential) u64 {
+        if (self.oauth_revision) |revision| {
+            const admitted = self.trusted_identity orelse return 0;
+            const mapped = admitted.oauth_policy orelse return 0;
+            return if (mapped.watch.current()) revision else 0;
+        }
         return if (self.manager) |m| m.authorization_revision.load(.acquire) else 0;
     }
 
