@@ -657,10 +657,38 @@ pub const Store = struct {
     fn sourceAuthorityDigest(self: *Store) !payload.Digest {
         const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "CURRENT" });
         defer self.alloc.free(path);
-        const current = try self.opened.store.storage.readFileAlloc(self.alloc, path, 4 * 1024 * 1024);
-        defer self.alloc.free(current);
+        const store = &self.opened.store;
+        const protected_wal = @import("protected_vector_wal.zig");
+        const scope = store.directoryScope();
+        const overhead: usize = if (scope != null) protected_wal.manifest_overhead else 0;
+        const current = try store.storage.readFileAlloc(self.alloc, path, protected_wal.max_vector_manifest_bytes + overhead);
+        defer {
+            if (scope != null) std.crypto.secureZero(u8, current);
+            self.alloc.free(current);
+        }
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(current);
+        if (scope) |owner| {
+            // Writer recovery republishes CURRENT when it finds committed
+            // transactions past the recorded extent. Bind the receipt to
+            // that same logical cut even before recovery reseals it.
+            const manifest = @import("antfly_vectorindex").vector_block_manifest;
+            const bytes = try protected_wal.openManifest(owner, current);
+            var decoded = try manifest.decodeAlloc(self.alloc, bytes);
+            defer decoded.deinit(self.alloc);
+            if (decoded.manifest.wal_generation != store.wal_generation or
+                decoded.manifest.wal_committed_bytes > store.wal_committed_bytes)
+                return error.InvalidVectorBlockManifest;
+            decoded.manifest.wal_committed_bytes = store.wal_committed_bytes;
+            const canonical = try decoded.manifest.encodeAlloc(self.alloc);
+            defer {
+                std.crypto.secureZero(u8, canonical);
+                self.alloc.free(canonical);
+            }
+            hash.update("source-protected-cut-v1");
+            hash.update(canonical);
+        } else {
+            hash.update(current);
+        }
         for ([_]u64{ self.opened.store.wal_generation, self.opened.store.wal_committed_bytes, self.opened.store.last_committed_batch orelse 0, self.opened.store.covered_source_sequence }) |value| {
             var bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &bytes, value, .little);
@@ -8568,6 +8596,13 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     defer cold.deinit();
     try Put.check(a, &cold, key, refs[2], third);
     try std.testing.expect(try cold.loadCheckpointReceipt());
+    const generation = cold.opened.store.wal_generation;
+    vector[0] = 97.0;
+    const fourth = try codec.encodeDenseEmbeddingAlloc(a, 24, &vector);
+    defer a.free(fourth);
+    _ = try Put.commit(a, &cold, key, fourth);
+    try std.testing.expectEqual(generation, cold.opened.store.wal_generation);
+    try std.testing.expect(!try cold.loadCheckpointReceipt());
     var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));
     defer wrong.deinit();
     wrong.index_format = .graph;
