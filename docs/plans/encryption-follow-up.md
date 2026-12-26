@@ -1265,3 +1265,23 @@ and rejected all 45 stale checkpoint substitutions. Both clusters and
 their temporary images were removed. This qualifies the collector on
 local kind with the pinned CLI. It does not qualify the latest Zig code
 or any cloud provider.
+
+### Atomic API key withdrawal during user deletion
+
+The user manager now submits every active and pending key for one owner
+in one store operation. The LSM adapter checks each persisted owner and
+key ID in the write transaction. A mismatched record aborts the batch.
+Retries tolerate missing rows, including a single key whose earlier
+deletion committed without an acknowledgement. Loading credentials
+also requires the stored key ID to match the namespace key.
+
+The storage test reloads a manager from the same LSM backend before
+retrying a lost acknowledgement. Two live siblings and the previously
+withdrawn key stay absent. A different owner's key survives. A mixed
+owner batch rolls back even after staging a valid deletion.
+
+This covers manager reinitialization after commit. A failed write
+before commit still requires a retry while the original manager denies
+access and blocks seed capture. The account row and policy removal are
+separate operations. Process termination before commit, power loss and
+cross-voter revocation require separate qualification.

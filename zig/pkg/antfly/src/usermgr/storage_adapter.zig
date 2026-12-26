@@ -89,7 +89,7 @@ pub const StorageUserStore = struct {
         .delete_user = deleteUser,
         .load_api_keys = loadApiKeys,
         .save_api_key = saveApiKey,
-        .delete_api_key = deleteApiKey,
+        .revoke_api_keys = revokeApiKeys,
         .export_portable_seed = exportPortableSeed,
     };
 
@@ -242,7 +242,9 @@ pub const StorageUserStore = struct {
                 .allocate = .alloc_always,
             });
             defer parsed.deinit();
-            try out.append(alloc, try recordFromPersisted(alloc, parsed.value));
+            if (!std.mem.eql(u8, entry.key["apikey:".len..], parsed.value.key_id)) return error.InvalidApiKeyRecord;
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(try recordFromPersisted(alloc, parsed.value));
         }
         return try out.toOwnedSlice(alloc);
     }
@@ -260,23 +262,27 @@ pub const StorageUserStore = struct {
         try txn.commit();
     }
 
-    pub fn deleteApiKey(ptr: *anyopaque, key_id: []const u8) !bool {
+    fn revokeApiKeys(ptr: *anyopaque, username: []const u8, ids: []const []const u8) !void {
         const self: *StorageUserStore = @ptrCast(@alignCast(ptr));
         var txn = try self.store.beginWrite();
         errdefer txn.abort();
-        const key = try std.fmt.allocPrint(self.alloc, "apikey:{s}", .{key_id});
-        defer self.alloc.free(key);
-        const existed = txn.get(users_namespace, key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        if (existed != null) {
+        var changed = false;
+        for (ids) |id| {
+            const key = try std.fmt.allocPrint(self.alloc, "apikey:{s}", .{id});
+            defer self.alloc.free(key);
+            const body = txn.get(users_namespace, key) catch |err| switch (err) {
+                error.NotFound => continue,
+                else => return err,
+            };
+            const Identity = struct { username: []const u8, key_id: []const u8 };
+            const parsed = try std.json.parseFromSlice(Identity, self.alloc, body, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            if (!std.mem.eql(u8, parsed.value.username, username) or
+                !std.mem.eql(u8, parsed.value.key_id, id)) return error.ApiKeyNotFound;
             try txn.delete(users_namespace, key);
-            try txn.commit();
-            return true;
+            changed = true;
         }
-        txn.abort();
-        return false;
+        if (changed) try txn.commit() else txn.abort();
     }
 
     fn exportPortableSeed(ptr: *anyopaque, alloc: Allocator, generation: []const u8) ![]u8 {
@@ -891,11 +897,11 @@ fn checkPortableAuthSeed(split: bool) !void {
 
 test "usermgr.uncertain API key deletion denies reads and seed capture until retry" {
     const Fault = struct {
-        fn unavailable(_: *anyopaque, _: []const u8) !bool {
+        fn unavailable(_: *anyopaque, _: []const u8, _: []const []const u8) !void {
             return error.StoreUnavailable;
         }
-        fn lostReply(ptr: *anyopaque, id: []const u8) !bool {
-            _ = try StorageUserStore.deleteApiKey(ptr, id);
+        fn lostReply(ptr: *anyopaque, owner: []const u8, ids: []const []const u8) !void {
+            try StorageUserStore.revokeApiKeys(ptr, owner, ids);
             return error.StoreUnavailable;
         }
     };
@@ -916,6 +922,8 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         const id = key.key.key_id;
         var sibling = try manager.createApiKey("reader", "second", &.{}, &.{}, null);
         defer sibling.deinit(a);
+        var last = try manager.createApiKey("reader", "last", &.{}, &.{}, null);
+        defer last.deinit(a);
         const principal = try std.fmt.allocPrint(a, "api-key:{s}", .{id});
         defer a.free(principal);
         const instance = try manager.currentUserInstance("reader");
@@ -925,8 +933,19 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         defer manager.releaseDocumentGrant(grant);
         try manager.confirmDocumentGrant(grant, digest);
         try std.testing.expect(try manager.sqlRetainedCredentialPermits(instance, principal, "docs", 1));
+        var other = try manager.createUser("other", "initial", &.{});
+        defer other.deinit(a);
+        var unrelated = try manager.createApiKey("other", "third", &.{}, &.{}, null);
+        defer unrelated.deinit(a);
+        try std.testing.expectError(error.ApiKeyNotFound, manager.store.revokeApiKeys("reader", &.{ id, unrelated.key.key_id }));
+        const rows = try manager.store.loadApiKeys(a);
+        defer {
+            for (rows) |*row| row.deinit(a);
+            a.free(rows);
+        }
+        try std.testing.expectEqual(@as(usize, 4), rows.len);
         var broken = manager.store.vtable.*;
-        broken.delete_api_key = if (lost_reply) Fault.lostReply else Fault.unavailable;
+        broken.revoke_api_keys = if (lost_reply) Fault.lostReply else Fault.unavailable;
         manager.store.vtable = &broken;
         try std.testing.expectError(error.StoreUnavailable, manager.deleteApiKey("reader", id));
         try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(id, key.key_secret));
@@ -940,10 +959,19 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         try std.testing.expectError(error.StoreUnavailable, manager.deleteUser("reader"));
         _ = try manager.currentUserInstance("reader");
         try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(sibling.key.key_id, sibling.key_secret));
+        try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(last.key.key_id, last.key_secret));
         {
             var lease = manager.acquireSeedCaptureLease();
             defer lease.release();
             try std.testing.expectError(error.ApiKeyRevocationPending, manager.exportPortableSeedWithLease(a, "generation", &lease));
+        }
+        if (lost_reply) {
+            // Rehydrate from the store before the original manager can retry.
+            var cold = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+            defer cold.deinit();
+            try std.testing.expectError(error.ApiKeyNotFound, cold.validateApiKey(id, key.key_secret));
+            try std.testing.expectError(error.ApiKeyNotFound, cold.validateApiKey(sibling.key.key_id, sibling.key_secret));
+            try std.testing.expectError(error.ApiKeyNotFound, cold.validateApiKey(last.key.key_id, last.key_secret));
         }
         manager.store = users.iface();
         if (lost_reply) {
@@ -951,6 +979,7 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         } else {
             try manager.deleteApiKey("reader", id);
             try manager.deleteApiKey("reader", sibling.key.key_id);
+            try manager.deleteApiKey("reader", last.key.key_id);
         }
         try std.testing.expectEqual(@as(usize, 0), manager.pending_key_deletes.count());
         try std.testing.expectError(error.ApiKeyNotFound, manager.deleteApiKey("reader", id));
@@ -958,6 +987,8 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         defer reopened.deinit();
         try std.testing.expectError(error.ApiKeyNotFound, reopened.validateApiKey(id, key.key_secret));
         try std.testing.expectError(error.ApiKeyNotFound, reopened.validateApiKey(sibling.key.key_id, sibling.key_secret));
+        try std.testing.expectError(error.ApiKeyNotFound, reopened.validateApiKey(last.key.key_id, last.key_secret));
+        try std.testing.expect(reopened.api_keys.contains(unrelated.key.key_id));
         if (lost_reply) try std.testing.expectError(error.UserNotFound, reopened.currentUserInstance("reader"));
     }
 }

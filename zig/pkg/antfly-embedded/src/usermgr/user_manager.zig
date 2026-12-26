@@ -324,7 +324,8 @@ pub const UserStore = struct {
         delete_user: *const fn (ptr: *anyopaque, username: []const u8) anyerror!bool,
         load_api_keys: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror![]ApiKeyRecord,
         save_api_key: *const fn (ptr: *anyopaque, alloc: Allocator, record: *const ApiKeyRecord) anyerror!void,
-        delete_api_key: *const fn (ptr: *anyopaque, key_id: []const u8) anyerror!bool,
+        // Commit all withdrawals together. Missing IDs are safe on retry.
+        revoke_api_keys: *const fn (ptr: *anyopaque, username: []const u8, ids: []const []const u8) anyerror!void,
         export_portable_seed: ?*const fn (ptr: *anyopaque, alloc: Allocator, generation: []const u8) anyerror![]u8 = null,
     };
 
@@ -348,8 +349,8 @@ pub const UserStore = struct {
         return try self.vtable.save_api_key(self.ptr, alloc, record);
     }
 
-    pub fn deleteApiKey(self: UserStore, key_id: []const u8) !bool {
-        return try self.vtable.delete_api_key(self.ptr, key_id);
+    pub fn revokeApiKeys(self: UserStore, username: []const u8, ids: []const []const u8) !void {
+        if (ids.len > 0) try self.vtable.revoke_api_keys(self.ptr, username, ids);
     }
 
     pub fn exportPortableSeed(self: UserStore, alloc: Allocator, generation: []const u8) ![]u8 {
@@ -396,7 +397,7 @@ pub const MemoryStore = struct {
         .delete_user = deleteUser,
         .load_api_keys = loadApiKeys,
         .save_api_key = saveApiKey,
-        .delete_api_key = deleteApiKey,
+        .revoke_api_keys = revokeApiKeys,
     };
 
     pub fn init(alloc: Allocator) MemoryStore {
@@ -489,6 +490,17 @@ pub const MemoryStore = struct {
         }
         try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
         self.api_keys.appendAssumeCapacity(try record.clone(self.alloc));
+    }
+
+    fn revokeApiKeys(ptr: *anyopaque, username: []const u8, ids: []const []const u8) !void {
+        const self: *MemoryStore = @ptrCast(@alignCast(ptr));
+        for (self.api_keys.items) |record| {
+            if (std.mem.eql(u8, record.key.username, username)) continue;
+            for (ids) |id| {
+                if (std.mem.eql(u8, record.key.key_id, id)) return error.ApiKeyNotFound;
+            }
+        }
+        for (ids) |id| _ = try deleteApiKey(ptr, id);
     }
 
     pub fn deleteApiKey(ptr: *anyopaque, key_id: []const u8) !bool {
@@ -1202,7 +1214,8 @@ pub const UserManager = struct {
         }
         // Stop admission for every sibling before the first fallible store call.
         for (active) |key_id| self.stageKeyDeleteAssumeCapacity(key_id);
-        for (owned_key_ids.items) |key_id| try self.deleteApiKeyUnlocked(username, key_id);
+        try self.store.revokeApiKeys(username, owned_key_ids.items);
+        for (owned_key_ids.items) |key_id| try self.finishKeyDelete(username, key_id);
         const removed = self.users.fetchRemove(username) orelse return error.UserNotFound;
         if (self.user_instances.fetchRemove(username)) |instance| self.alloc.free(instance.key);
         defer {
@@ -2602,7 +2615,11 @@ pub const UserManager = struct {
             self.stageKeyDeleteAssumeCapacity(key_id);
         }
         // A lost acknowledgement may leave the key absent on retry.
-        _ = try self.store.deleteApiKey(key_id);
+        try self.store.revokeApiKeys(username, &.{key_id});
+        try self.finishKeyDelete(username, key_id);
+    }
+
+    fn finishKeyDelete(self: *UserManager, username: []const u8, key_id: []const u8) !void {
         const confirmed = self.pending_key_deletes.fetchRemove(key_id).?;
         defer self.alloc.free(confirmed.key);
         defer self.alloc.free(confirmed.value);
