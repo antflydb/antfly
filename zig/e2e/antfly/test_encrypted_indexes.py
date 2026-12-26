@@ -223,6 +223,23 @@ def test_text_audit_covers_direct_and_repaired_generations(
     assert sorted(segments) == seen
 
 
+def _inventory_keys(rows):
+    parents = {}
+    for row in rows:
+        key = Path(row["envelope"])
+        if key not in parents:
+            key.write_bytes(str(key.parent).encode())
+            parents[key] = dict(
+                format="directory_key",
+                path=str(key),
+                owner=str(key.parent),
+                sha256=encrypted_indexes.file_sha256(key).hex(),
+            )
+        parent = parents[key]
+        row.update(owner=parent["owner"], envelope_sha256=parent["sha256"])
+    return list(parents.values())
+
+
 @pytest.mark.parametrize(
     "fault", ["missing", "duplicate", "owner", "index", "identity", "format"]
 )
@@ -244,7 +261,8 @@ def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
                     artifact_id=1,
                 )
             )
-    encrypted_indexes.verify_text_inventory(primaries, copies)
+    parents = _inventory_keys(copies)
+    encrypted_indexes.verify_text_inventory(primaries, copies + parents)
     if fault == "missing":
         copies.pop()
     elif fault == "duplicate":
@@ -258,7 +276,7 @@ def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
     else:
         copies[-1]["format"] = "directory_index_control"
     with pytest.raises(ValueError):
-        encrypted_indexes.verify_text_inventory(primaries, copies)
+        encrypted_indexes.verify_text_inventory(primaries, copies + parents)
 
 
 def test_replacement_graph_rejects_stale_reverse_entries():
@@ -516,8 +534,10 @@ def test_stopped_vector_inventory_keeps_retired_segments_and_nonempty_wals(tmp_p
         if path.name != "wal-2.afpw":
             rows.append(dict(identity, path=str(path), envelope=envelope))
 
+    parents = _inventory_keys(rows)
+
     def check(items):
-        encrypted_indexes.verify_vector_inventory([table], items)
+        encrypted_indexes.verify_vector_inventory([table], items + parents)
 
     check(rows)
     for index, row in enumerate(rows):
@@ -553,16 +573,19 @@ def test_sparse_inventory_reconciles_retained_generations(tmp_path):
                 envelope=str(tmp_path / "directory.key"),
             )
         )
+    parents = _inventory_keys(rows)
     verify = encrypted_indexes.verify_sparse_inventory
-    verify([tmp_path], rows)
+    verify([tmp_path], rows + parents)
     for i in range(len(rows)):
         with pytest.raises(ValueError, match="missing retained sparse"):
-            verify([tmp_path], [rows[i]])
+            verify([tmp_path], [rows[i]] + parents)
         with pytest.raises(ValueError, match="unexpected sparse"):
-            verify([tmp_path], rows + [rows[i]])
+            verify([tmp_path], rows + [rows[i]] + parents)
+    with pytest.raises(ValueError, match="audited primary"):
+        verify([tmp_path], [rows[0], dict(rows[1], owner="other"), *parents])
     rows[-1]["lsm_scope"] = "graph_forward"
     with pytest.raises(ValueError, match="native lsm_scope"):
-        verify([tmp_path], rows)
+        verify([tmp_path], rows + parents)
 
 
 def test_vector_inventory_binds_nested_frozen_owner(tmp_path):
@@ -582,10 +605,20 @@ def test_vector_inventory_binds_nested_frozen_owner(tmp_path):
                 envelope=str(owner / "directory.key"),
             )
         )
+    parents = _inventory_keys(rows)
     verify = encrypted_indexes.verify_vector_inventory
-    verify([tmp_path, frozen], rows)
+    verify([tmp_path, frozen], rows + parents)
     with pytest.raises(ValueError, match="missing frozen vector primary"):
-        verify([tmp_path], rows[:1])
+        verify([tmp_path], rows[:1] + parents)
+    with pytest.raises(ValueError, match="audited primary"):
+        verify(
+            [tmp_path, frozen],
+            [
+                rows[0],
+                dict(rows[1], envelope_sha256=rows[0]["envelope_sha256"]),
+                *parents,
+            ],
+        )
     rows[1]["envelope"] = rows[0]["envelope"]
     with pytest.raises(ValueError, match="unexpected vector member"):
-        verify([tmp_path, frozen], rows)
+        verify([tmp_path, frozen], rows + parents)

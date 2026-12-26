@@ -841,7 +841,7 @@ class PublishedRoots:
                 raise ValueError("incomplete authenticated active index stores")
 
 
-def _verify_index_parent(base, parent, item):
+def verify_index_parent(base, parent, item):
     if (
         "envelope" not in item
         or Path(os.path.abspath(base / item["envelope"]))
@@ -893,7 +893,7 @@ def frozen_index_controls(base, key, controls, observed):
     root = (base / key["path"]).parent
     expected = {}
     for path, item in controls.items():
-        _verify_index_parent(base, key, item)
+        verify_index_parent(base, key, item)
         if item["format"] == "directory_index_checkpoint":
             # The aggregate digest includes all runs. The full audit pins
             # the manifest separately so restart needs only this control.
@@ -1184,7 +1184,7 @@ def secondary_commitment(root, base, copies, results):
         ):
             continue
         parent = independent[child] if direct else primaries[primary]
-        _verify_index_parent(base, parent, item)
+        verify_index_parent(base, parent, item)
         if item.get("kind", "").startswith("hbc_posting"):
             require_posting_owner(Path(*relative), item)
         sealed = Path(parent["path"]).parent.name == "primary-lsm"
@@ -1602,7 +1602,7 @@ class SecondaryInventory:
             if path not in self.vectors:
                 raise ValueError("missing vector member in physical primary scope")
             base, item, result = self.vectors[path]
-            _verify_index_parent(base, primaries[primary], item)
+            verify_index_parent(base, primaries[primary], item)
             if path.name == "CURRENT" and identity["kind"] == "hbc_posting":
                 published.record(primary, path, item, result)
         independent = journal_envelopes(Path(), self.journal_keys, primaries)

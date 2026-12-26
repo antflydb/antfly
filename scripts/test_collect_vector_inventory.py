@@ -903,6 +903,28 @@ def test_retained_extent_requires_approved_historical_control(
     assert row["committed_bytes"] == 54 and "control_ref" not in row
 
 
+def _bind_index_owners(rows):
+    parents = {}
+    for row in rows:
+        key = Path(row["envelope"])
+        if key not in parents:
+            key.write_bytes(str(key.parent).encode())
+            parents[key] = dict(
+                format="directory_key",
+                path=str(key),
+                owner=str(key.parent),
+                sha256=collector.file_sha256(key).hex(),
+                recovery_profile=key.parent.name,
+            )
+        parent = parents[key]
+        row.update(
+            owner=parent["owner"],
+            envelope_sha256=parent["sha256"],
+            recovery_profile=parent["recovery_profile"],
+        )
+    return list(parents.values())
+
+
 @pytest.mark.parametrize("replicated", [False, True])
 def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
     from recovery.encrypted_indexes import verify_leann_inventory
@@ -924,9 +946,14 @@ def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
                 artifact_id=int(replicated),
             )
         )
-    verify_leann_inventory([primary], copies, "profiles", replicated=replicated)
+    parents = _bind_index_owners(copies)
+    verify_leann_inventory(
+        [primary], copies + parents, "profiles", replicated=replicated
+    )
     with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
-        verify_leann_inventory([primary], copies[:1], "profiles", replicated=replicated)
+        verify_leann_inventory(
+            [primary], copies[:1] + parents, "profiles", replicated=replicated
+        )
 
 
 @pytest.mark.parametrize("replicated", [False, True])
@@ -952,14 +979,19 @@ def test_leann_inventory_requires_frozen_owner(tmp_path, replicated):
             )
         )
 
+    parent, key = _bind_index_owners(copies)
+
     def check(rows):
-        verify_leann_inventory([primary], rows, "profiles", replicated=replicated)
+        verify_leann_inventory(
+            [primary], [parent, *rows], "profiles", replicated=replicated
+        )
 
     with pytest.raises(ValueError, match="missing retained LEANN envelope"):
         check(copies)
-    key = dict(format="directory_key", path=str(frozen / "directory.key"))
     check([key, *copies])
     live, archived = copies
+    with pytest.raises(ValueError, match="audited primary"):
+        check([key, live, dict(archived, recovery_profile=live["recovery_profile"])])
     with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
         check([key, live])
     with pytest.raises(ValueError, match="unexpected LEANN graph or envelope"):
@@ -2159,12 +2191,11 @@ def test_text_inventory_distinguishes_nested_frozen_owner(tmp_path, staged):
     assert set(text_segments(frozen, "body")) == {
         Path(row["path"]) for row in copies[2:]
     }
-    for roots in ([table, frozen], [frozen, table]):
+    copies.extend(_bind_index_owners(copies))
+    for roots in ([table], [table, frozen], [frozen, table]):
+        with pytest.raises(ValueError, match="missing retained text envelope"):
+            verify_text_inventory(roots, copies[:-1], "body")
         verify_text_inventory(roots, copies, "body")
-    with pytest.raises(ValueError, match="missing retained text envelope"):
-        verify_text_inventory([table], copies, "body")
-    copies.append(dict(format="directory_key", path=str(frozen / "directory.key")))
-    verify_text_inventory([table], copies, "body")
     changed = [*copies]
     changed[2] = dict(copies[2], disposition="destroyed")
     with pytest.raises(ValueError, match="missing text segment in inventory"):
@@ -2533,20 +2564,24 @@ def test_graph_inventory_reconciles_each_primary_and_retained_generation(
     lane(b, "reverse")
     lane(frozen, "forward")
     lane(frozen, "reverse")
+    parents = _bind_index_owners(rows)
     with pytest.raises(ValueError, match="missing retained"):
-        verify_graph_inventory([a, b], rows)
-    rows.append(dict(format="directory_key", path=str(frozen / "directory.key")))
-    verify_graph_inventory([a, b], rows)
-    for i, row in enumerate(rows[:-1]):
-        changed = rows.copy()
+        verify_graph_inventory([a, b], rows + parents[:-1])
+    verify_graph_inventory([a, b], rows + parents)
+    for i, row in enumerate(rows):
+        changed = rows + parents
         changed.pop(i)
         with pytest.raises(ValueError, match="missing retained"):
             verify_graph_inventory([a, b], changed)
         with pytest.raises(ValueError, match="unexpected graph"):
-            verify_graph_inventory([a, b], rows + [row])
-    rows[-2]["envelope"] = str(b / "directory.key")
+            verify_graph_inventory([a, b], rows + [row] + parents)
+        changed = rows + parents
+        changed[i] = dict(row, owner="other")
+        with pytest.raises(ValueError, match="audited primary"):
+            verify_graph_inventory([a, b], changed)
+    rows[-1]["envelope"] = str(b / "directory.key")
     with pytest.raises(ValueError, match="unexpected graph"):
-        verify_graph_inventory([a, b], rows)
+        verify_graph_inventory([a, b], rows + parents)
 
 
 @pytest.mark.parametrize(
@@ -2582,3 +2617,78 @@ def test_detached_native_vector_identity(tmp_path, member, changes):
     for displaced in (path.with_name("renamed"), store.parents[1] / "renamed"):
         with pytest.raises(ValueError, match="vector identity|posting index owner"):
             replay(dict(record, path=str(displaced)))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "owner",
+        "envelope_sha256",
+        "recovery_profile",
+        "duplicate",
+        "replaced",
+        "missing",
+        "deleted",
+        "symlink",
+    ],
+)
+def test_stopped_index_requires_current_unique_envelope(tmp_path, fault):
+    from recovery.encrypted_indexes import verify_text_inventory
+
+    primary = tmp_path / "table-db"
+    segment = primary / ".repair-shadow-2-1/indexes/body/segments/1.seg"
+    segment.parent.mkdir(parents=True)
+    segment.touch()
+    key = primary / "directory.key"
+    member = dict(
+        format="directory_index_artifact",
+        kind="text_segment",
+        artifact_id=1,
+        index_name="body",
+        path=str(segment),
+        envelope=str(key),
+    )
+    (parent,) = _bind_index_owners([member])
+    copies = [member, parent]
+    verify_text_inventory([primary], iter(copies), "body")
+    if fault == "duplicate":
+        copies.append(parent.copy())
+    elif fault == "replaced":
+        key.write_bytes(b"new generation")
+    elif fault == "missing":
+        copies.pop()
+    elif fault == "deleted":
+        key.unlink()
+    elif fault == "symlink":
+        target = key.rename(tmp_path / "other")
+        key.symlink_to(target)
+    else:
+        member[fault] = "ab" * 32
+    with pytest.raises(ValueError, match="envelope|audited primary"):
+        verify_text_inventory([primary], copies, "body")
+
+
+def test_stopped_index_rechecks_pinned_envelope_after_reading_all_rows(tmp_path):
+    from recovery.encrypted_indexes import verify_text_inventory
+
+    segment = tmp_path / "indexes/body/segments/1.seg"
+    segment.parent.mkdir(parents=True)
+    segment.touch()
+    key = tmp_path / "directory.key"
+    member = dict(
+        format="directory_index_artifact",
+        kind="text_segment",
+        artifact_id=1,
+        index_name="body",
+        path=str(segment),
+        envelope=str(key),
+    )
+    (parent,) = _bind_index_owners([member])
+
+    def rows():
+        yield parent
+        key.write_bytes(b"rotated while listing")
+        yield member
+
+    with pytest.raises(ValueError, match="envelope"):
+        verify_text_inventory([tmp_path], rows(), "body")

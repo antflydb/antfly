@@ -35,6 +35,7 @@ from .index_controls import (
     posting_authority,
     posting_index_name,
     secondary_members,
+    verify_index_parent,
 )
 from .key_dependency import EnvelopeDependency, valid_cipher_count
 
@@ -293,6 +294,52 @@ def _require_fields(report, path, **expected):
             raise ValueError(f"index member differs from native {field}: {path}")
 
 
+def _index_inventory(owners, copies, family):
+    """Bind each stopped generation to its own current key, even when explicitly supplied."""
+    required = {owner / "directory.key" for owner in owners}
+    if not required:
+        raise ValueError(f"missing {family} primary")
+    parents = {}
+    observed = []
+    members = []
+    for row in copies:
+        if "disposition" in row:
+            continue
+        if row.get("format") != "directory_key":
+            members.append(row)
+            continue
+        key = Path(row["path"])
+        if key not in required:
+            continue
+        if key in parents:
+            raise ValueError(f"duplicate {family} envelope: {key}")
+        if (
+            not isinstance(row.get("owner"), str)
+            or not row["owner"].strip()
+            or (
+                "recovery_profile" in row
+                and (
+                    not isinstance(row["recovery_profile"], str)
+                    or not row["recovery_profile"].strip()
+                )
+            )
+            or key.is_symlink()
+            or not key.is_file()
+        ):
+            raise ValueError(f"invalid {family} envelope: {key}")
+        pins = pin_file(key)
+        if row.get("sha256") != digest_pinned(pins):
+            raise ValueError(f"stale {family} envelope: {key}")
+        observed.extend(pins)
+        parents[key] = row
+    if required - parents.keys():
+        raise ValueError(f"missing retained {family} envelope")
+    for member in members:
+        yield parents, member
+    if not current_generations(observed):
+        raise ValueError(f"{family} envelope changed during verification")
+
+
 def partition_vector_files(paths, primaries):
     """Assign each physical member to its nearest declared primary exactly once."""
     grouped = {}
@@ -346,9 +393,7 @@ def verify_vector_inventory(primaries, copies):
                 continue
             expected[path] = (primary / "directory.key", identity)
 
-    for row in copies:
-        if "disposition" in row:
-            continue
+    for parents, row in _index_inventory(primaries, copies, "vector"):
         if (
             row.get("format")
             not in (
@@ -363,6 +408,7 @@ def verify_vector_inventory(primaries, copies):
         entry = expected.pop(path, None)
         if entry is None or Path(row["envelope"]) != entry[0]:
             raise ValueError(f"unexpected vector member or envelope: {path}")
+        verify_index_parent(Path(), parents[entry[0]], row)
         _require_fields(row, path, **entry[1])
     if expected:
         raise ValueError(f"missing vector member: {next(iter(expected))}")
@@ -550,20 +596,16 @@ def _verify_lsm_inventory(primaries, copies, name, family):
         if family == "sparse":
             raise ValueError("missing sparse index on a primary")
         raise ValueError("missing paired graph directions on a primary")
-    retained = {owner / "directory.key" for owner in owners - primaries}
-    for row in copies:
-        if "disposition" in row:
-            continue
-        if row.get("format") == "directory_key":
-            retained.discard(Path(row["path"]))
+    for parents, row in _index_inventory(owners, copies, family):
         if row.get("index_name") != name:
             continue
         path = Path(row["path"])
         entry = expected.pop(path, None)
         if entry is None or Path(row["envelope"]) != entry[0] / "directory.key":
             raise ValueError(f"unexpected {family} member or envelope: {path}")
+        verify_index_parent(Path(), parents[entry[0] / "directory.key"], row)
         _require_fields(row, path, **entry[1])
-    if retained or expected:
+    if expected:
         raise ValueError(f"missing retained {family} envelope or member")
 
 
@@ -594,28 +636,20 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
         expected[path] = owner / "directory.key"
     if missing := primaries - found:
         raise ValueError(f"missing text segments: {next(iter(missing))}")
-    # A caller checking live primaries may also discover retained copies.
-    # Require the independently inventoried parent for each of them.
-    retained = {owner / "directory.key" for owner in found - primaries}
-    for row in copies:
-        if "disposition" in row:
-            continue
-        if row.get("format") == "directory_key":
-            retained.discard(Path(row["path"]))
+    for parents, row in _index_inventory(found, copies, "text"):
         if row.get("kind") != "text_segment" or row.get("index_name") != name:
             continue
         path = Path(row["path"])
         envelope = expected.pop(path, None)
         if envelope is None or Path(row["envelope"]) != envelope:
             raise ValueError(f"unexpected text segment or envelope: {path}")
+        verify_index_parent(Path(), parents[envelope], row)
         _require_fields(
             row,
             path,
             format="directory_index_artifact",
             artifact_id=int(path.stem),
         )
-    if retained:
-        raise ValueError("missing retained text envelope")
     if expected:
         raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
 
@@ -651,36 +685,31 @@ def verify_leann_inventory(primaries, copies, name, *, replicated):
     if not primaries:
         raise ValueError("no LEANN primary supplied")
     expected = {}
-    retained = set()
+    owners = set(primaries)
     for owner, path in _leann_generations(primaries, name):
         if path.name != filename:
             raise ValueError(f"unexpected LEANN writer role: {path}")
         expected[path] = owner / "directory.key"
-        if owner not in primaries:
-            retained.add(expected[path])
+        owners.add(owner)
     for primary in primaries:
         if primary / "indexes" / name / filename not in expected:
             raise ValueError(f"missing live LEANN graph: {primary}")
-    for row in copies:
-        if "disposition" in row:
-            continue
-        if row.get("format") == "directory_key":
-            retained.discard(Path(row["path"]))
+    for parents, row in _index_inventory(owners, copies, "LEANN"):
         if row.get("index_name") != name:
             continue
         if row.get("kind") != "leann_graph":
             continue
         path = Path(row["path"])
-        if expected.pop(path, None) != Path(row["envelope"]):
+        envelope = expected.pop(path, None)
+        if envelope != Path(row["envelope"]):
             raise ValueError(f"unexpected LEANN graph or envelope: {path}")
+        verify_index_parent(Path(), parents[envelope], row)
         _require_fields(
             row,
             path,
             format="directory_index_artifact",
             artifact_id=LEANN_FILES[filename],
         )
-    if retained:
-        raise ValueError("missing retained LEANN envelope")
     if expected:
         raise ValueError(f"missing LEANN graph in inventory: {next(iter(expected))}")
 
