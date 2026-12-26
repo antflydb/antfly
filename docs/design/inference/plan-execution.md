@@ -7156,6 +7156,67 @@ speaker checkpoint test waits for the deferred writes before it counts
 disk reads; without the wait it fails ("expected 1, found 2": the
 background write's look for an earlier file lands after the count).
 
+### Batched encoder forwards and the decode under host load, 2026-12-26
+
+M4 Max (wolfspider), ReleaseFast `-Dstrip=true`, warm servers, medians
+in ms, our rows and PyTorch MPS in one session (load average 2 to 3).
+Path: the Parakeet encoder runs as one planned forward (plan path); the
+TDT decode runs eagerly on the host native backend (non-plan). Nothing
+from this section is committed; both changes below were measured and
+rejected.
+
+**Equal-length windows of concurrent callers in one encoder forward.**
+Tried: the conformer over `batch` stacked sequences (`[batch * t,
+hidden]` rows; projections, norms and feed-forward networks over every
+row, the relative attention core and the depthwise convolution per
+sequence), recorded as its own planned forward per (samples, batch), and
+a queue at the device gate: the caller that takes the gate runs its own
+piece and every waiting piece of its length together (up to
+`ANTFLY_PARAKEET_ENCODER_BATCH`). A caller alone ran its own forward
+unchanged. The batched rows were not bit-identical to each window's own
+forward (Debug test on the checkpoint: largest difference 3.3e-7 over
+three pieces; transcripts were the same on every timed request). Same
+session, two rounds each:
+
+| 29.5 s requests at once | One forward at a time (base) | Batches of up to 4 | Batches of up to 8 | PyTorch MPS, one batch |
+|------|------|------|------|------|
+| 4 | 352.9 / 358.9 | 377.2 / 380.7 | 379.2 | 414.5 |
+| 8 | 661.7 / 666.7 | 673.6 / 674.9 | 672.7 | 666.0 |
+
+Batching is 1 to 7% slower: the encoder's matrix products at one
+window's 375 rows already keep the device busy, so stacking rows buys
+little, while the batch adds the gathers of the per-sequence stages and
+makes every request in a batch wait for the whole batch. Not committed.
+Base stays level with PyTorch at eight (0.6% ahead) and 13 to 15% ahead
+at four, at under half its memory (peak 3,230 against 6,512 MB at
+eight). Single requests the same session: 5 s 38.5 to 38.8 against
+44.1, 30 s 139.5 to 141.1 against 187.3, 180 s 484.1 to 488.7 against
+1,048.7.
+
+**The decode under host CPU load.** The 180 s request beside busy
+default-class threads (`while :; do :; done`), seven requests a row,
+decode and encoder times from the server's request timing
+(`ANTFLY_SERVER_GENERATE_TIMING=1`), two rounds:
+
+| Busy threads | Request | Host decode | Encoder |
+|------|------|------|------|
+| 0 | 473.9 / 478.6 | 313 / 323 | 423 / 425 |
+| 12 | 573.2 / 581.8 | 449 / 443 | 474 / 477 |
+| 14 | 529.6 / 530.1 | 413 / 420 | 440 / 441 |
+
+The 935 to 965 ms of the section above did not reproduce: twelve busy
+threads cost 21% here, the decode 40%. Tested, by a switch that ran every
+host decoder kernel on the decoding thread instead of splitting it over
+the server's Io pool: no difference (474.2, 589.6 and 528.6 ms at 0, 12
+and 14 busy threads), so the pool's joins are not the cause; the decode
+thread itself loses its core (inferred: with 12 spinning threads on 10
+performance cores the decode thread shares a core or lands on an
+efficiency core). The switch was removed. What remains: moving the TDT
+decode onto the ops path planned on the device (the encoder's backend),
+where host load cannot reach it; it then shares the device with the next
+window's encoder instead of overlapping it, which has to be measured
+against the overlap it gives up.
+
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
 One M4 Max (36 GB, stinkbug), ReleaseFast. Ours is the warm server over
@@ -9731,6 +9792,57 @@ wolfspider, stinkbug and glowworm) when the variable is unset. It passed
 that way with the variable unset. Tile kernel tests and `zig build
 check` passed on the laptop; tile codegen was run twice and the Metal
 artifacts regenerated (779 pipelines in each shader library).
+
+### Batched decode steps across requests: a non-plan prototype, 2026-12-26
+
+Built on the non-plan decoder and not committed here: the Whisper
+decoder is being moved onto plans, and batched decoding belongs on the
+planned decoder. Kept on the local branch `plan-2106-speechbatch-whisper-proto`
+as a reference for that work. What it did:
+
+- Every open window of a Metal model (a request's current window) kept
+  its decoder cache on one shared compute, with the decoder weights
+  prepared once; the encoder forward, the prompt, sampled steps and a
+  lone window's pipelined run took the compute alone between batched
+  steps.
+- Concurrent greedy steps ran as one step over all windows' rows: the
+  projections over every row at once (the several-row float16 kernel,
+  `antfly_dense_gemv_batch`, which keeps the one-row kernel's schedule),
+  each row's self and cross attention over its own caches, each row's
+  token statistics into its own statistics slot (the Metal runtime kept
+  two; the prototype raised it to 18 with a partials region each).
+- Verified cause of the one difference from a window's own step, by an
+  op-by-op bisect in the Debug test: the one-row step takes the tanh
+  GELU in fc1's store (`antfly_apply_linear_f16_gemv_rows4_activation`),
+  and the separate activation kernel differs from it in the last bits.
+  A several-row twin with the same store
+  (`antfly_apply_linear_f16_gemv_rows4_batch4_activation`) made every
+  row's statistics bit-identical to its window's own step (Debug test
+  over three windows at different positions, stepped together and on
+  three threads).
+
+Measured, ReleaseFast, 30 s clip, N requests at once, wall ms (medians
+of three rounds), transcripts byte-identical to the serial requests in
+every round (path: non-plan decoder for both columns):
+
+| Size | N | Serial (base) | Batched steps |
+|------|---|---------------|---------------|
+| tiny | 1 | 33.9 | 32.8 |
+| | 4 | 130.4 | 111.7 |
+| | 8 | 240.6 | 235.6 |
+| small | 1 | 205.1 | 200.4 |
+| | 2 | 395.6 | 382.6 |
+| | 4 | 786.3 | 656.7 |
+| | 8 | 1,561.0 | 1,107.3 |
+| large-v3-turbo | 4 | 1,423.7 | not measured (stopped) |
+
+Small at four is 16% faster and at eight 29%; tiny gains little because
+its windows are mostly encoder and host turnaround. The earlier
+references (same clip, earlier sessions): PyTorch's batch of four on
+small 547 ms, whisper.cpp 1,215; the prototype is still 20% behind
+PyTorch at four, since the windows' encoder forwards still run one at a
+time (small's 48 ms each). Peak memory at eight rose from 942 to
+1,531 MB (eight windows' caches open at once).
 
 ## CUDA reference rows on the GB10, 2026-12-26
 
