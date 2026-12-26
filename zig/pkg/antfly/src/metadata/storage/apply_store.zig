@@ -20563,6 +20563,57 @@ test "standalone metadata migration and listeners are failure atomic" {
     try std.testing.expect(!observer.saw_uncommitted);
 }
 
+test "metadata HA proof policy verifies complete replacement chains and forbids rollback" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var store = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/authority", .{tmp.sub_path}) });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const cluster = "11111111111111111111111111111111".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.current_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) };
+    var buf: [192]u8 = undefined;
+    try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), try std.json.Stringify.valueAlloc(a, activation, .{}));
+    const fixture = @import("../consensus_proof_fixture.zig");
+    var roots: [3]store_root_enrollment.Identity = undefined;
+    for (&roots, 1..) |*id, n| {
+        const seed: [32]u8 = @splat(@intCast(n));
+        const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        const state: fixture.State = .{ .seed = seed, .public_key = pair.public_key.toBytes(), .root_incarnation = n };
+        const raw = try fixture.hybridEnrollment(a, cluster, 2, 3, state, if (n == 1) null else n - 1);
+        const request = try std.json.parseFromSliceLeaky(store_root_enrollment.Request, a, raw, .{});
+        try store.persistRootEnrollmentTxn(&txn, group, request);
+        id.* = request.identity;
+    }
+    const Link = store_root_enrollment.Authority;
+    const first = try std.json.Stringify.valueAlloc(a, Link{ .origin = 1, .successor = roots[1] }, .{});
+    const terminal = try std.json.Stringify.valueAlloc(a, Link{ .origin = 1, .generation = 1 }, .{});
+    const middle = try std.json.Stringify.valueAlloc(a, Link{ .origin = 1, .generation = 1, .successor = roots[2] }, .{});
+    const last = try std.json.Stringify.valueAlloc(a, Link{ .origin = 1, .generation = 2 }, .{});
+    try txn.put(try store_root_enrollment.authorityKey(&buf, group, 3, 1), first);
+    try txn.put(try store_root_enrollment.authorityKey(&buf, group, 3, 3), last);
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
+    const key = try store_root_enrollment.authorityKey(&buf, group, 3, 2);
+    try txn.put(key, terminal);
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
+    try std.testing.expect(try retainsRootEnrollment(a, key, terminal, middle));
+    try std.testing.expect(!try retainsRootEnrollment(a, key, middle, terminal));
+    try txn.put(key, middle);
+    _ = try store.validateHotStandbyRootEnrollments(&txn);
+    _ = try store.buildMetadataSnapshotTxn(a, &txn, group, null);
+    var substituted = roots[2];
+    substituted.pq_key_id = roots[1].pq_key_id;
+    try txn.put(key, try std.json.Stringify.valueAlloc(a, Link{ .origin = 1, .generation = 1, .successor = substituted }, .{}));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(a, &txn, group, null));
+}
+
 test "schema validation publication rejects foreign classical enrollments in snapshots and standby checkpoints" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -21942,6 +21993,9 @@ pub const ApplyStore = struct {
         var jobs_buf: [128]u8 = undefined;
         const jobs_prefix = try restoreJobPrefixForGroup(&jobs_buf, descriptor.group_id);
         var pending_root: StandbyEnrollment = .{};
+        var authority_buf: [96]u8 = undefined;
+        const authority_prefix = try store_root_enrollment.authorityPrefix(&authority_buf, descriptor.group_id);
+        var authority_changed = false;
         var seen_policies: metadata_hot_standby.ProofPolicies = .{};
         var floor_buf: [96]u8 = undefined;
         var rollout_buf: [96]u8 = undefined;
@@ -22044,7 +22098,13 @@ pub const ApplyStore = struct {
                     new_publication = candidate;
                 }
             }
-            if (std.mem.startsWith(u8, row.key, root_prefix)) {
+            if (std.mem.startsWith(u8, row.key, authority_prefix)) {
+                const next = row.value orelse return error.InvalidMetadataHAEffect;
+                if (try stagingGet(&txn, row.key)) |previous| {
+                    if (!try retainsRootEnrollment(self.alloc, row.key, previous, next)) return error.InvalidMetadataHAEffect;
+                }
+                authority_changed = true;
+            } else if (std.mem.startsWith(u8, row.key, root_prefix)) {
                 pending_root.observe(self.alloc, &txn, descriptor.group_id, row.key, row.value) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => return error.InvalidMetadataHAEffect,
@@ -22092,6 +22152,13 @@ pub const ApplyStore = struct {
             error.OutOfMemory, error.Canceled => return err,
             else => return error.InvalidMetadataHAEffect,
         };
+        if (authority_changed) {
+            if (descriptor.group_id != group_ids.main_metadata_group_id) return error.InvalidMetadataHAEffect;
+            _ = self.validateHotStandbyRootEnrollments(&txn) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return error.InvalidMetadataHAEffect,
+            };
+        }
         if (seen_policies.managed_checkpoint) {
             // Approval rows sort before the intent. Check the final transaction
             // after deletions and replacements, including untouched approvals.
@@ -22230,15 +22297,24 @@ pub const ApplyStore = struct {
         const prefix = try store_root_enrollment.prefix(&buf, group);
         var cursor = try txn.openCursor();
         defer cursor.close();
+        var history: RootHistory = .{};
+        defer history.incoming.deinit(self.alloc);
         var has_pin = false;
         var entry = try cursor.seekAtOrAfter(prefix);
         while (entry) |row| : (entry = try cursor.next()) {
             if (!std.mem.startsWith(u8, row.key, prefix)) break;
-            validateSnapshotRootEnrollment(self.alloc, group, row, txn) catch |err| switch (err) {
+            history.observe(self.alloc, group, row, txn) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
                 else => return error.InvalidMetadataHACheckpoint,
             };
             if (store_root_enrollment.nativeRestorePqRequiredParent(group, row.key) != null) has_pin = true;
+        }
+        history.finish() catch return error.InvalidMetadataHACheckpoint;
+        if (history.successors != 0) {
+            _ = self.requireTopologyActivationTxn(txn, group, topology_protocol.store_root_replacement_version) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return error.InvalidMetadataHACheckpoint,
+            };
         }
         return has_pin;
     }
@@ -72963,6 +73039,48 @@ fn freeMetadataSnapshotRows(alloc: std.mem.Allocator, rows: []const docstore.Own
     alloc.free(rows);
 }
 
+// Authority records share the enrollment namespace. Each non-origin must
+// have exactly one incoming edge. Strict generation increments rule out
+// cycles, so this check remains linear even after repeated replacements.
+const RootHistory = struct {
+    incoming: std.AutoHashMapUnmanaged(struct { store: u64, root: u128 }, void) = .empty,
+    successors: usize = 0,
+
+    fn finish(self: *const RootHistory) !void {
+        if (self.incoming.count() != self.successors) return error.InvalidMetadataSnapshot;
+    }
+
+    fn observe(self: *RootHistory, a: std.mem.Allocator, group: u64, row: anytype, values: anytype) !void {
+        var buf: [192]u8 = undefined;
+        const prefix = try store_root_enrollment.authorityPrefix(&buf, group);
+        if (!std.mem.startsWith(u8, row.key, prefix)) return validateSnapshotRootEnrollment(a, group, row, values);
+        const suffix = row.key[prefix.len..];
+        if (suffix.len != 49 or suffix[16] != ':') return error.InvalidMetadataSnapshot;
+        const store = try std.fmt.parseInt(u64, suffix[0..16], 16);
+        const root = try std.fmt.parseInt(u128, suffix[17..], 16);
+        if (!std.mem.eql(u8, row.key, try store_root_enrollment.authorityKey(&buf, group, store, root))) return error.InvalidMetadataSnapshot;
+        const parsed = try std.json.parseFromSlice(store_root_enrollment.Authority, a, row.value, .{});
+        defer parsed.deinit();
+        const link = parsed.value;
+        if (link.origin == 0 or ((link.generation == 0) != (link.origin == root))) return error.InvalidMetadataSnapshot;
+        if (link.generation != 0) self.successors += 1;
+        const current = try store_root_enrollment.Identity.decodeRecord(a, try values.get(try store_root_enrollment.key(&buf, group, store, root)));
+        const next = link.successor orelse {
+            if (link.generation == 0) return error.InvalidMetadataSnapshot;
+            return;
+        };
+        try next.validate();
+        if (!current.sameStore(next) or next.root_incarnation == root) return error.InvalidMetadataSnapshot;
+        const enrolled = try store_root_enrollment.Identity.decodeRecord(a, try values.get(try store_root_enrollment.key(&buf, group, store, next.root_incarnation)));
+        if (!enrolled.matchesClaim(next)) return error.InvalidMetadataSnapshot;
+        const raw = try values.get(try store_root_enrollment.authorityKey(&buf, group, store, next.root_incarnation));
+        const child = try std.json.parseFromSlice(store_root_enrollment.Authority, a, raw, .{});
+        defer child.deinit();
+        if (child.value.origin != link.origin or child.value.generation != try std.math.add(u64, link.generation, 1)) return error.InvalidMetadataSnapshot;
+        if ((try self.incoming.getOrPut(a, .{ .store = store, .root = next.root_incarnation })).found_existing) return error.InvalidMetadataSnapshot;
+    }
+};
+
 fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: anytype, values: anytype) !void {
     const suffix: ?[]const u8 = if (std.mem.endsWith(u8, row.key, store_root_enrollment.pq_key_suffix))
         store_root_enrollment.pq_key_suffix
@@ -73012,6 +73130,16 @@ const metadata_snapshot_group_policy_floors = GroupFloor.all;
 /// incoming enrollment (including the public key matching the new pin).
 fn retainsRootEnrollment(alloc: std.mem.Allocator, key: []const u8, previous: []const u8, next: []const u8) !bool {
     if (std.mem.eql(u8, previous, next)) return true;
+    // A terminal record may acquire a successor once. Never rewrite a
+    // published edge, change ancestry, or return to a terminal record.
+    if (std.mem.indexOf(u8, key, ":store-root-enrollment:authority:") != null) {
+        const old = try std.json.parseFromSlice(store_root_enrollment.Authority, alloc, previous, .{});
+        defer old.deinit();
+        const updated = try std.json.parseFromSlice(store_root_enrollment.Authority, alloc, next, .{});
+        defer updated.deinit();
+        return old.value.successor == null and updated.value.successor != null and
+            old.value.origin == updated.value.origin and old.value.generation == updated.value.generation;
+    }
     const parent = store_root_enrollment.recordParent(key) orelse return false;
     if (key.len != parent.len) return false;
     const prior = try store_root_enrollment.Identity.decodeRecord(alloc, previous);
@@ -73228,15 +73356,18 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         }
     };
     var reference_reader: ReferenceReader = .{ .values = &seen };
+    var history: RootHistory = .{};
+    defer history.incoming.deinit(alloc);
     const root_enrollment_prefix = try store_root_enrollment.prefix(&root_enrollment_buf, group_id);
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (!std.mem.startsWith(u8, row.key, root_enrollment_prefix)) continue;
-        validateSnapshotRootEnrollment(alloc, group_id, row, &reference_reader) catch |err| switch (err) {
+        history.observe(alloc, group_id, row, &reference_reader) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidMetadataSnapshot,
         };
     }
+    try history.finish();
     try validateQuePaxaPlacementSnapshot(alloc, group_id, rows, &seen, cancelled);
     validateSchemaReaderSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
         error.OutOfMemory, error.SnapshotBuildCancelled => return err,

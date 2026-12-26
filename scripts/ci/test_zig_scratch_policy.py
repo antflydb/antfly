@@ -418,7 +418,9 @@ def argument_count(ts, pairs, opening):
 
 def root_signing_calls(source):
     """Review loaded identities and receipt signers, including static calls."""
-    if "sign" not in source or not re.search(r"\bsign\b(?!\s*\.)", source):
+    if "sign" not in source or not re.search(
+        r"\bsign(?:WithReplacement)?\b(?!\s*\.)", source
+    ):
         return
     ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
@@ -448,11 +450,21 @@ def root_signing_calls(source):
             target = namespace_alias_target(ts, pairs, i)
             if target is not None:
                 aliases.append((ts[i + 1].value, ts[target].value))
-        if token.value != "sign" or i < 2 or ts[i - 1].value != ".":
+        if (
+            token.value not in {"sign", "signWithReplacement"}
+            or i < 2
+            or ts[i - 1].value != "."
+        ):
             continue
         while functions and functions[-1][0] < i:
             functions.pop()
         owner = functions[-1][1] if functions else None
+        # Replacement enrollment signs a different commitment and may
+        # receive an explicit HybridProof as the first argument.
+        if token.value == "signWithReplacement":
+            arity = argument_count(ts, pairs, i + 1) if ts[i + 1].value == "(" else None
+            yield owner, ts[i - 2].value + ".signWithReplacement", arity
+            continue
         # State.sign takes one argument, Proof.sign and PqIdentity.sign
         # take two. An explicit self adds one more, including through an
         # alias. Counting by arity also covers inferred receiver types.
@@ -661,6 +673,8 @@ class HybridProofPolicy(unittest.TestCase):
                 _ = try self.root.sign(&hash(a, b),);
                 _ = try @field(key, "sign")(.{a, b});
                 _ = try Alias.sign(key, message);
+                _ = try proof.signWithReplacement(id, root, pq, prior);
+                const replacement = @field(HybridProof, "signWithReplacement");
                 const issueFn = Identity.sign;
                 _ = try pq.sign(message, domain);
                 _ = try @field(self.proof, "sign")(root, hash(a, b),);
@@ -681,6 +695,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("issue", "root", 1),
                 ("issue", "key", 1),
                 ("issue", "Alias", 2),
+                ("issue", "proof.signWithReplacement", 4),
+                ("issue", "HybridProof.signWithReplacement", None),
                 ("issue", "pq", 2),
                 ("issue", "proof", 2),
                 ("issue", "Holder", 3),
@@ -858,8 +874,14 @@ class HybridProofPolicy(unittest.TestCase):
                 ("register", "Request", 2, 1),
             ],
             meta + "consensus_proof_fixture.zig": [
-                ("enrollment", "Request", 2, 2),
-                ("enrollment", "pq", 2, 1),
+                ("enrollment", "Request", 2, 1),
+                ("hybridEnrollment", "proof.signWithReplacement", 4, 1),
+            ],
+            meta + "store_root_enrollment.zig": [
+                ("sign", "self.signWithReplacement", 4, 1),
+            ],
+            server + "api/store_root_enrollment_http.zig": [
+                ("encodePqReplacementAlloc", "proof.signWithReplacement", 4, 1),
             ],
             meta + "detached_proof.zig": [
                 ("signRaw", "root", 2, 1),

@@ -360,7 +360,13 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         module.addImport("raft_engine", raft_engine_mod);
         module.addImport("quepaxa", quepaxa_mod);
         if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) module.addImport("httpx", httpx_mod);
-        const run = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} }));
+        const http_tests = b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} });
+        // The Debug catalog fixtures keep a quorum and hybrid proof
+        // payloads on the test thread while replaying retained snapshots.
+        if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) {
+            if (optimize == .debug) http_tests.stack_size = 32 * 1024 * 1024;
+        }
+        const run = b.addRunArtifact(http_tests);
         b.step(suite[0], suite[2]).dependOn(&run.step);
         quepaxa_http.dependOn(&run.step);
     }

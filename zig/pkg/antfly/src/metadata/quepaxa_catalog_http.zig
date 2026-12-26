@@ -397,6 +397,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Hybrid root enrollment requires the full SQL proof decoder.
                 // Neither a restore nor a lower intermediate floor enables it.
                 const proof = ready == topology_protocol.pq_store_root_version or ready == ProofPolicy.sql_binding.version() or
+                    ready == ProofPolicy.initial_fk_retirement.version() or
                     (self.restore_control and ready == ProofPolicy.native_restore.version());
                 if (ready == topology_protocol.sql_external_completion_version) {
                     // The graph registry decoder includes SQL history plans.
@@ -662,7 +663,11 @@ fn AdapterFor(comptime Group: type) type {
                     .apply_system_catalog => required == ProofPolicy.logical_collection.version(),
                     else => false,
                 };
-                const supported = if (proof_command)
+                // Retirement has a wire version below the first supported
+                // hybrid enrollment. Never activate that intermediate floor.
+                const supported = if (command == .ack_initial_fk_retirement and required == ProofPolicy.initial_fk_retirement.version())
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(ProofPolicy.sql_binding.version()))
+                else if (proof_command)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
                 else if (private_relation)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(Catalog.restore_topology_version))
