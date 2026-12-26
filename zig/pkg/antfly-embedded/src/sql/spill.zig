@@ -34,6 +34,8 @@ var search_spill_mutex: std.atomic.Mutex = .unlocked;
 var search_spill_budget: ?Manager = null;
 
 pub fn initSearchSpill(alloc: Allocator, io: std.Io, context: *anyopaque, checkpoint: *const fn (*anyopaque) anyerror!void) Manager {
+    // Search can combine keys from independent storage owners. Protect all
+    // runs, including the ordinal directory and primary identity merge.
     return .{ .alloc = alloc, .io = io, .context = context, .checkpoint = checkpoint, .admit_search_on_create = true };
 }
 
@@ -565,12 +567,19 @@ pub const Manager = struct {
     }
 };
 pub const Decoded = struct { row: Row, next: u64, matched: bool, following: u64 };
+/// Only ciphertext reaches disk. The statement retains current page tags
+/// to reject stale writes without expanding shared-run offsets or quotas.
+/// Each logical file has its own key, including runs reusing an extent.
+const ProtectedPages = @import("antfly_platform").scratch.ProtectedPages(error.InvalidSqlSpill, error.SqlProgramLimitExceeded);
+
 pub const File = struct {
     manager: *Manager,
     file: std.Io.File,
     id: u64,
     size: u64 = 0,
     closed: bool = false,
+    protected_pages: ?*ProtectedPages = null,
+    write_failed: bool = false,
     run_store: ?*RunStore = null,
     run_blocks: std.ArrayList(u64) = .empty,
     write_buffer: []u8 = &.{},
@@ -594,26 +603,43 @@ pub const File = struct {
             try job.file.writePositionalAll(job.io, job.buffer[0..job.len], job.offset);
         }
     };
+    /// Additional resident storage owned by the per-file cipher and page tags.
+    pub fn protectionBytes(self: *const File) usize {
+        const pages = self.protected_pages orelse return 0;
+        return pages.residentBytes();
+    }
+
     fn awaitWrite(self: *File) !void {
         const job = self.pending orelse return;
         const result = job.future.?.await(self.manager.io);
         self.pending = null;
         self.spare = job.buffer;
+        errdefer self.write_failed = true;
         try result;
     }
     // One in-flight buffer per file. Worker code owns stable bytes and never
     // touches the statement allocator, quota counters, or mutable operators.
     fn submit(self: *File) !void {
+        if (self.write_failed) return error.InvalidSqlSpill;
         if (self.write_len == 0) return;
         try self.awaitWrite();
         try self.manager.check();
-        if (self.run_store == null and self.manager.async_writes and self.write_buffer.len >= 4096 and self.write_len >= self.write_buffer.len / 2) {
+        const page_size = ProtectedPages.page_size;
+        if (self.run_store == null and self.manager.async_writes and
+            self.write_len >= self.write_buffer.len / 2 and self.write_len % page_size == 0 and
+            self.write_start % page_size == 0 and self.write_start == (if (self.protected_pages) |pages| pages.length else 0))
+        {
             const job = (try self.prepareAsync()) orelse {
                 try self.writePhysical(self.write_buffer[0..self.write_len], self.write_start);
                 self.manager.increment("write_calls", 1);
                 self.write_len = 0;
                 return;
             };
+            // The worker gets only ciphertext. A failed submission must
+            // never retry the sealed buffer as plaintext.
+            const pages = try self.cipher();
+            try pages.prepareAppend(self.manager.allocator(), self.write_buffer[0..self.write_len], self.write_start);
+            errdefer self.write_failed = true;
             job.* = .{ .io = self.manager.io, .file = self.file, .buffer = self.write_buffer, .len = self.write_len, .offset = self.write_start };
             const future = @import("parallel_scheduler.zig").global().submit(self.manager.io, job.buffer.len, WriteJob.write, .{job}) orelse {
                 try WriteJob.write(job);
@@ -689,7 +715,26 @@ pub const File = struct {
         @memcpy(self.write_buffer[self.write_len..][0..bytes.len], bytes);
         self.write_len += bytes.len;
     }
+    // Only the scratch cipher can reach physical I/O through this adapter.
+    // SQL owns extent translation, quotas and scheduling.
+    const Backing = struct {
+        owner: *File,
+        pub fn readStored(self: @This(), bytes: []u8, offset: u64) !usize {
+            return self.owner.readStored(bytes, offset);
+        }
+        pub fn writeStored(self: @This(), bytes: []const u8, offset: u64) !void {
+            try self.owner.writeStored(bytes, offset);
+        }
+    };
+    fn cipher(self: *File) !*ProtectedPages {
+        if (self.protected_pages == null) self.protected_pages = try ProtectedPages.init(self.manager.allocator(), self.manager.io);
+        return self.protected_pages.?;
+    }
     fn writePhysical(self: *File, bytes: []const u8, offset: u64) !void {
+        const pages = try self.cipher();
+        try pages.transfer(self.manager.allocator(), Backing{ .owner = self }, true, bytes, offset);
+    }
+    fn writeStored(self: *File, bytes: []const u8, offset: u64) !void {
         if (self.run_store == null) return self.file.writePositionalAll(self.manager.io, bytes, offset);
         var position: usize = 0;
         while (position < bytes.len) {
@@ -704,6 +749,12 @@ pub const File = struct {
         }
     }
     fn readPhysical(self: *File, bytes: []u8, offset: u64) !usize {
+        if (bytes.len == 0) return 0;
+        const pages = self.protected_pages orelse return error.InvalidSqlSpill;
+        try pages.transfer(self.manager.allocator(), Backing{ .owner = self }, false, bytes, offset);
+        return bytes.len;
+    }
+    fn readStored(self: *File, bytes: []u8, offset: u64) !usize {
         if (self.run_store == null) return self.file.readPositionalAll(self.manager.io, bytes, offset);
         var position: usize = 0;
         while (position < bytes.len) {
@@ -731,6 +782,7 @@ pub const File = struct {
         }
         if (self.read_start == none or offset < self.read_start or offset - self.read_start > self.read_len or bytes.len > self.read_len -| (offset - self.read_start)) {
             self.read_start = offset;
+            errdefer self.read_start = none;
             self.read_len = @intCast(@min(self.read_buffer.len, self.size - offset));
             const count = try self.readPhysical(self.read_buffer[0..self.read_len], offset);
             self.manager.increment("read_calls", 1);
@@ -741,6 +793,8 @@ pub const File = struct {
     }
     pub fn close(self: *File) void {
         if (self.closed) return;
+        if (self.protected_pages) |pages| pages.deinit(self.manager.allocator());
+        self.protected_pages = null;
         if (self.pending) |job| {
             job.future.?.cancel(self.manager.io) catch {};
             self.manager.allocator().free(job.buffer);
@@ -2710,6 +2764,8 @@ pub const Sequential = struct {
     write_arena: std.heap.ArenaAllocator,
     read_arena: std.heap.ArenaAllocator,
     pending: std.ArrayList(Row) = .empty,
+    /// Logical row width before compression, for sizing parallel readers.
+    max_row_bytes: usize = 0,
     pending_bytes: usize = 0,
     read_rows: []const Row = &.{},
     read_single: [1]Row = undefined,
@@ -2743,6 +2799,7 @@ pub const Sequential = struct {
         var bytes: usize = @sizeOf(Row);
         for (row.values) |value| bytes +|= try operators.datumBytes(value);
         for (row.keys) |value| bytes +|= try operators.datumBytes(value);
+        self.max_row_bytes = @max(self.max_row_bytes, bytes);
         if (self.pending.items.len != 0 and (self.pending.items.len >= 256 or bytes > self.block_bytes -| self.pending_bytes or row.values.len != self.pending.items[0].values.len or row.keys.len != self.pending.items[0].keys.len)) try self.flush();
         if (bytes > self.block_bytes / 2) {
             try self.flush();
@@ -2805,6 +2862,7 @@ pub const Sequential = struct {
                 var cost: usize = 8;
                 for (physical_values, 0..) |view, column| cost +|= if (view) |native| try native.bytes(end) else try values.cellBytes(sizing.allocator(), end, column);
                 for (physical_keys, 0..) |view, column| cost +|= if (view) |native| try native.bytes(end) else try keys.cellBytes(sizing.allocator(), end, column);
+                self.max_row_bytes = @max(self.max_row_bytes, cost);
                 if (end != begin and cost > self.block_bytes -| estimated) break;
                 estimated +|= cost;
                 end += 1;
@@ -7020,7 +7078,10 @@ test "SQL spill quotas cancellation and corrupt records fail without leaked file
     try std.testing.expectError(error.Cancelled, file.read(a, 0));
     canceled = false;
     try file.flush();
-    try file.file.writePositionalAll(manager.io, &.{255}, frame_bytes);
+    var corrupt: [1]u8 = undefined;
+    try std.testing.expectEqual(1, try file.file.readPositionalAll(manager.io, &corrupt, frame_bytes));
+    corrupt[0] ^= 1;
+    try file.file.writePositionalAll(manager.io, &corrupt, frame_bytes);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     try std.testing.expectError(error.InvalidSqlSpill, file.read(arena.allocator(), 0));
@@ -11224,4 +11285,131 @@ test "SQL memory-only spill manager can retire twice with reserved pattern capac
     manager.deinit();
     try std.testing.expectEqual(@as(usize, 0), manager.patterns.capacity);
     manager.deinit();
+}
+
+test "protected spill rejects replay, swapped pages, truncation and partial edits to unauthenticated data" {
+    const Hook = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    var marker: u8 = 0;
+    var manager: Manager = .{ .alloc = std.testing.allocator, .io = std.testing.io, .context = &marker, .checkpoint = Hook.check, .max_bytes = 8199 };
+    defer manager.deinit();
+    var file = try manager.create();
+    defer file.close();
+    try std.testing.expectEqual(0, file.protectionBytes());
+    var plain: [8199]u8 = @splat('p');
+    const secret = "encrypted-temp-private-column";
+    @memcpy(plain[4050..][0..secret.len], secret);
+    // Both the ordinarily asynchronous path and direct oversized writes.
+    try file.writeRaw(0, plain[0..4096]);
+    try file.flush();
+    try std.testing.expect(file.pending == null);
+    try file.writeRaw(4096, plain[4096..]);
+    try file.flush();
+    try std.testing.expect(file.protectionBytes() >= @sizeOf(ProtectedPages) + 3 * @sizeOf(ProtectedPages.Page));
+    try std.testing.expectEqual(plain.len, manager.live_bytes);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, file.writeRaw(file.size, "x"));
+    var raw: [8199]u8 = undefined;
+    try std.testing.expectEqual(raw.len, try file.file.readPositionalAll(manager.io, &raw, 0));
+    try std.testing.expect(std.mem.indexOf(u8, &raw, secret) == null);
+    try std.testing.expect(!std.mem.eql(u8, raw[0..4096], raw[4096..8192]));
+    var decoded: [8199]u8 = undefined;
+    try file.readRaw(0, &decoded);
+    try std.testing.expectEqualSlices(u8, &plain, &decoded);
+    plain[4094..4100].* = "update".*;
+    try file.writeRaw(4094, "update");
+    try file.seal();
+    try file.readRaw(0, &decoded);
+    try std.testing.expectEqualSlices(u8, &plain, &decoded);
+    try file.file.writePositionalAll(manager.io, raw[0..4096], 0);
+    // Failed cache fills must never be reusable as readable pages.
+    for (0..2) |_| try std.testing.expectError(error.InvalidSqlSpill, file.readRaw(0, decoded[0..32]));
+    try file.file.writePositionalAll(manager.io, raw[4096..8192], 0);
+    try std.testing.expectError(error.InvalidSqlSpill, file.readRaw(0, &decoded));
+    try std.testing.expect(std.mem.allEqual(u8, &decoded, 0));
+    try file.file.setLength(manager.io, 8198);
+    try std.testing.expectError(error.InvalidSqlSpill, file.readRaw(8192, decoded[0..7]));
+    try file.writeRaw(1, "bad");
+    try std.testing.expectError(error.InvalidSqlSpill, file.flush());
+    file.close();
+    try std.testing.expectEqual(0, manager.live_bytes);
+}
+
+test "protected spill scopes preserve quotas and isolate recycled shared run blocks" {
+    const Hook = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    var marker: u8 = 0;
+    var parent: Manager = .{ .alloc = std.testing.allocator, .io = std.testing.io, .context = &marker, .checkpoint = Hook.check, .max_bytes = 3 * RunStore.block_bytes };
+    defer parent.deinit();
+    var manager = parent.scoped(std.testing.allocator);
+    defer manager.deinit();
+    var runs = RunFiles{ .manager = &manager };
+    defer runs.deinit();
+    var first = try runs.create();
+    defer first.close();
+    var other = try runs.create();
+    defer other.close();
+    const value = "only-in-the-join";
+    try first.writeRaw(0, value);
+    try first.seal();
+    try other.writeRaw(0, value);
+    try other.seal();
+    var old: [value.len]u8 = undefined;
+    try std.testing.expectEqual(value.len, try first.readStored(&old, 0));
+    try std.testing.expect(!std.mem.eql(u8, &old, value));
+    const released = first.run_blocks.items[0];
+    first.close();
+    var replacement = try runs.create();
+    defer replacement.close();
+    try replacement.writeRaw(0, value);
+    try replacement.seal();
+    try std.testing.expectEqual(released, replacement.run_blocks.items[0]);
+    try std.testing.expectEqual(2 * RunStore.block_bytes, parent.live_bytes);
+    try replacement.writeStored(&old, 0);
+    var out: [value.len]u8 = undefined;
+    try std.testing.expectError(error.InvalidSqlSpill, replacement.readRaw(0, &out));
+    try other.readRaw(0, &out);
+    try std.testing.expectEqualSlices(u8, value, &out);
+}
+
+test "protected spill default managers and scoped runs seal complete batches before dispatch" {
+    const a = std.heap.page_allocator;
+    const Check = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    var marker: u8 = 0;
+    var parent: Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Check.check, .buffer_bytes = 8192 };
+    defer parent.deinit();
+    var scoped = parent.scoped(a);
+    defer scoped.deinit();
+    var task = parent.admit(a, 32768).?;
+    defer task.deinit();
+    const plain: [8192]u8 = @splat(0x37);
+    var prior: [8192]u8 = undefined;
+    // A process admission reserves 64 file slots. Allow a local file too.
+    parent.max_files = 65;
+    for ([_]*Manager{ &parent, &scoped, &task }, 0..) |manager, i| {
+        var file = try manager.create();
+        defer file.close();
+        try file.writeRaw(0, &plain);
+        try file.submit();
+        try std.testing.expect(file.write_job != null);
+        if (file.pending) |job| try std.testing.expect(!std.mem.eql(u8, job.buffer[0..job.len], &plain));
+        try file.flush();
+        var disk: [8192]u8 = undefined;
+        try std.testing.expectEqual(disk.len, try file.file.readPositionalAll(manager.io, &disk, 0));
+        try std.testing.expect(!std.mem.eql(u8, &plain, &disk));
+        if (i != 0) try std.testing.expect(!std.mem.eql(u8, &prior, &disk));
+        prior = disk;
+        var decoded: [8192]u8 = undefined;
+        try file.readRaw(0, &decoded);
+        try std.testing.expectEqualSlices(u8, &plain, &decoded);
+        try file.writeRaw(4095, "ab");
+        try file.seal();
+        try file.readRaw(0, &decoded);
+        try std.testing.expectEqualStrings("ab", decoded[4095..4097]);
+    }
+    try std.testing.expectEqual(0, parent.files);
+    try std.testing.expectEqual(0, parent.live_bytes);
 }

@@ -227,6 +227,18 @@ const PublicationCampaign = struct {
                 try proof.verify(expected);
                 try std.testing.expectEqual(@as(u64, 9), proof.identity.store_id);
                 try std.testing.expectEqual(@as(u64, 9), proof.identity.node_id);
+                const keys = local.storage_db_root_signing_identity;
+                var secret = try keys.preparePqIdentity(ctx.alloc, ctx.io, ctx.data.write_source.replica_root_dir);
+                defer std.crypto.secureZero(u8, &secret.seed);
+                var pair = try keys.MLDSA87.KeyPair.generateDeterministic(secret.seed);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+                const public = pair.public_key.toBytes();
+                try proof.verifyPq(&public);
+                var data_client = ctx.internalDataClient();
+                const hybrid = try data_client.fetchInternalControlReceipt(wire_attestation.Proof, ctx.base, wire_attestation.route, wire_attestation.max_request_bytes, expected, 5_000, null);
+                try hybrid.verify(expected);
+                try hybrid.verifyPq(&public);
+                try std.testing.expectEqualDeep(proof.identity, hybrid.identity);
                 return;
             }
             try ctx.io.sleep(.fromMilliseconds(25), .awake);
@@ -491,7 +503,7 @@ const ConnectedCampaign = struct {
         return error.SubscriptionLifecycleTimedOut;
     }
 
-    fn rowsMatch(ctx: *fixture.Context, table: []const u8, expected: []const u8) !bool {
+    fn rowsMatch(ctx: *fixture.Context, table: []const u8, expected: []const u8, mode: RowCheck) !bool {
         const statement = try std.fmt.allocPrint(ctx.alloc, "SELECT id,payload FROM {s} ORDER BY id", .{table});
         defer ctx.alloc.free(statement);
         var response = try client.execute(ctx, statement, .never);
@@ -503,19 +515,37 @@ const ConnectedCampaign = struct {
         defer parsed.deinit();
         const actual = try std.json.Stringify.valueAlloc(ctx.alloc, parsed.value.rows, .{});
         defer ctx.alloc.free(actual);
+        if (mode == .disabled) try std.testing.expectEqualStrings(expected, actual);
         return std.mem.eql(u8, actual, expected);
     }
 
+    const RowCheck = enum { catching_up, disabled };
+
     fn awaitRows(ctx: *fixture.Context, table: []const u8, expected: []const u8) !void {
+        return checkRows(ctx, table, expected, .catching_up);
+    }
+
+    // Cold restart can leave the catalog ready before Raft accepts reads.
+    // While disabled, only unavailability may retry. The first successful
+    // query must already contain exactly the rows observed before the pause.
+    fn checkRows(ctx: *fixture.Context, table: []const u8, expected: []const u8, mode: RowCheck) !void {
         const time = @import("antfly_platform").time;
         const deadline = time.monotonicNs() +| 30 * std.time.ns_per_s;
         while (time.monotonicNs() < deadline) {
             try upkeep(ctx);
-            if (try rowsMatch(ctx, table, expected)) return;
+            if (try rowsMatch(ctx, table, expected, mode)) return;
             try ctx.io.sleep(.fromMilliseconds(40), .awake);
         }
         std.debug.print("subscription rows timeout table={s} expected={s}\n", .{ table, expected });
         return error.SubscriptionRowsTimedOut;
+    }
+
+    fn expectReceiptDecoder(ctx: *fixture.Context, comptime floor: @import("../../../../metadata/hybrid_proof.zig").GroupFloor) !void {
+        const policy = comptime floor.descriptor();
+        const svc = ctx.metadata.server.svc;
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const activated = (try store.topologyActivation(svc.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
+        try std.testing.expect(activated.version >= policy.version);
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
@@ -530,18 +560,22 @@ const ConnectedCampaign = struct {
         try executeStatement(ctx, self.originals[0], "CREATE SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .enabled);
         try awaitRows(ctx, "usage_records", "[[\"1\",\"initial\"]]");
+        try expectReceiptDecoder(ctx, .replication_bootstrap);
         try self.mutatePublisher(ctx, "UPDATE usage_records SET payload='streamed' WHERE id=1; INSERT INTO usage_records VALUES (2,'second')");
         try awaitRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]");
+        try expectReceiptDecoder(ctx, .replication_receipts);
         try executeStatement(ctx, self.originals[2], "ALTER SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .disabled);
         try self.mutatePublisher(ctx, "INSERT INTO usage_records VALUES(3,'paused')");
-        try std.testing.expect(try rowsMatch(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]"));
+        try checkRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]", .disabled);
     }
 
     pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
         ctx.headers = &.{};
+        try expectReceiptDecoder(ctx, .replication_bootstrap);
+        try expectReceiptDecoder(ctx, .replication_receipts);
         try awaitPhase(ctx, "usage_sub", .disabled);
-        try std.testing.expect(try rowsMatch(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]"));
+        try checkRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]", .disabled);
         try executeStatement(ctx, self.originals[3], "ALTER SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .enabled);
         try awaitRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"],[\"3\",\"paused\"]]");

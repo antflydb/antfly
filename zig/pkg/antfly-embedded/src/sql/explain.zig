@@ -146,7 +146,7 @@ fn relationPlan(alloc: Allocator, bound: *const relation.Bound, node: *const rel
         .statement_cte => .{ .node_type = "CTE Scan" },
         .recursive_ref => .{ .node_type = "Recursive Reference" },
         .outer_ref => .{ .node_type = "Outer Reference" },
-        .unnest => |function| .{ .node_type = "Unnest", .plans = try alloc.dupe(Plan, &.{try relationPlan(alloc, bound, function.source, verbose, depth + 1, remaining)}) },
+        .unnest => |function| .{ .node_type = if (function.armor_headers) "PGP Armor Headers" else "Unnest", .plans = try alloc.dupe(Plan, &.{try relationPlan(alloc, bound, function.source, verbose, depth + 1, remaining)}) },
         .apply => |apply| blk: {
             const source: Plan = .{ .node_type = if (apply.demand != null) "Masked Apply" else "Lateral Apply", .join_kind = @tagName(apply.kind), .plans = try alloc.dupe(Plan, &.{ try relationPlan(alloc, bound, apply.left, verbose, depth + 1, remaining), try relationPlan(alloc, bound, apply.right, verbose, depth + 1, remaining) }) };
             var functions: std.ArrayList([]const u8) = .empty;

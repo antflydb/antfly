@@ -22,6 +22,56 @@ and inference).
 go get github.com/antflydb/antfly/go/pkg/sdk
 ```
 
+## Require hybrid post-quantum TLS
+
+SDK-owned HTTPS connections require TLS 1.3 and either X25519MLKEM768 or
+SecP384r1MLKEM1024. This applies to the generated clients, database,
+inference, admin, tenant reader and model downloads. A classical-only
+endpoint fails before receiving an HTTP request. Verify every TLS terminator
+before upgrading. Explicit `http://` URLs remain plaintext. A caller-supplied
+HTTP client or transport controls its own TLS policy.
+
+Use `NewHybridTLSHTTPClient` to require HTTPS even for the initial URL.
+It verifies the certificate and hostname, and refuses plaintext redirects.
+Pass a trusted certificate pool for a private CA or `nil` for system roots.
+
+```go
+httpClient := sdk.NewHybridTLSHTTPClient(nil)
+defer httpClient.CloseIdleConnections()
+
+client, err := sdk.NewClient(sdk.Config{
+    BaseURL:    "https://db.example.com",
+    HTTPClient: httpClient,
+})
+if err != nil {
+    return err
+}
+defer client.Close()
+```
+
+Both database and inference requests use this transport. Any separate
+inference endpoint also needs hybrid TLS support.
+
+Use `NewMLKEM1024TLSHTTPClient` in the same configuration to require
+`SecP384r1MLKEM1024` on every connection. Both constructors apply Go's
+certificate and hostname verification.
+
+With Go 1.27 or later, use
+`sdk.NewMLKEM1024MLDSA87TLSHTTPClient(roots)` as `Config.HTTPClient`
+to require both SecP384r1MLKEM1024 and an ML-DSA-87 server identity.
+Pass the CA pool for your post-quantum PKI. The client requires an
+ML-DSA-87 public key at every level of a verified chain and an
+ML-DSA-87 signature on every link to the trust anchor.
+
+Test the handshake with the TLS implementation deployed at your
+endpoint. Go 1.27.4 and 1.27.5 can fail to negotiate an all-ML-DSA
+chain with OpenSSL 3.5 under the default authentication policy.
+For affected deployments, Go 1.27.5 and later support
+`GODEBUG=tlsauth=pq`, which restricts authentication for every Go TLS
+connection in the process. This setting was verified with OpenSSL 3.5
+and an ML-DSA-87 chain.
+[Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
+
 ## Usage
 
 Reuse one client to share its HTTP connections. Set `Config.RequestAdmission` to bound
@@ -59,7 +109,8 @@ A deadline after transmission does not prove that a mutation had no effect.
 The HTTP client created for bounded admission returns redirects without following them for all operations,
 including table creation and deletion. A redirect does not establish whether
 the original mutation had an effect. Supplied HTTP clients retain their redirect
-policy; SQL continues to enforce its separate no-replay contract. A returned
+policy for unrelated operations. SQL, graph, backup and restore requests
+enforce separate replay protections. A returned
 redirect is a response from a sent operation, not an unsent capacity refusal.
 
 A response holds its slot until EOF, a read failure, or explicit close retires its body. Typed SDK methods own
@@ -132,6 +183,61 @@ Unspecified idle-per-host capacity can retain a full admitted burst; total idle
 retention is bounded across targets. Explicitly tighter transport settings remain
 in effect, and supplied HTTP transports keep their original settings and owner.
 The connection-pool policy adds no operation retry.
+
+## Managed document lookups
+
+`LookupKey` redacts protected fields. To request selected fields, pass the
+projection and decryption opt-in together on the document client.
+
+```go
+doc, version, err := client.Antfly().LookupKeyWithVersionAndOptions(ctx, "records", "row-1", sdk.LookupKeyParams{
+    Fields: "patient.*,-patient.notes",
+    Decrypt: true,
+})
+```
+
+Use `LookupKeyWithOptions` if you do not need the version. An empty
+`Fields` string requests every field your roles permit. A projected document
+can omit values required for a full replacement.
+
+## Portable backups and encrypted document restore
+
+Encrypted document tables require the portable archive format.
+Use separate configured connections for archive writes and recovery. For an
+encrypted document table, supply the destination policy ID to restore into
+a new table. Keep the key material on the server.
+
+```go
+err := client.BackupWithOptions(ctx, "docs", sdk.TableBackupOptions{
+    BackupID: "nightly", Location: "gs://bucket/docs", Connection: "writer",
+    Format: sdk.BackupFormatPortable,
+})
+if err != nil {
+    // Inspect *sdk.BackupOutcomeAmbiguousError before retrying.
+    return err
+}
+job, err := client.Restore(ctx, "recovered_docs", sdk.TableRestoreOptions{
+    BackupID: "nightly", Location: "gs://bucket/docs", Connection: "reader",
+    IdempotencyKey: "recover-nightly",
+    DestinationPrimaryKeyPolicyID: "0123456789abcdef0123456789abcdef",
+})
+if err != nil {
+    return err
+}
+fmt.Println(job.JobId, job.Phase)
+```
+
+Reuse the same idempotency key and request after a lost restore response.
+For cluster backups use `ClusterBackupWithOptions` and inspect the overall
+status and each table result, including any retained artifact IDs. A successful
+HTTP response can report a partial, failed or ambiguous attempt.
+
+Backup and restore requests, including listings and job operations, return
+redirects without following them and ignore the supplied HTTP client's cookie
+jar. Other requests can still use the original client settings. Custom HTTP
+doers must implement `oapi.BackupNoReplayDoer` (`DoBackupNoReplay`) to enforce
+the same restrictions and prevent replay after possible delivery. The SDK
+refuses these requests before sending if that contract is missing.
 
 ## Internal cluster administration
 

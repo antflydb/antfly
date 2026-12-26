@@ -489,12 +489,12 @@ const HttpxTransport = struct {
     client: httpx.Client,
 
     fn init(alloc: Allocator, cfg: Config) !HttpxTransport {
+        var client_config = try @import("storage_tls.zig").forEndpoints("AZURE_BLOB", cfg.http_client_config, &.{cfg.endpoint});
         const io_impl: ?*std.Io.Threaded = if (cfg.io == null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
             owned.* = std.Io.Threaded.init(alloc, .{});
             break :blk owned;
         } else null;
-        var client_config: httpx.ClientConfig = cfg.http_client_config orelse .{};
         if (cfg.request_timeout_ms) |timeout_ms| client_config.timeouts = .{
             .connect_ms = timeout_ms,
             .read_ms = timeout_ms,
@@ -662,12 +662,16 @@ pub const Client = struct {
         try headers.append(arena, .{ "x-ms-version", api_version });
         try headers.appendSlice(arena, req.headers);
         if (req.content_type) |value| try headers.append(arena, .{ "Content-Type", value });
+        var bearer: ?[]u8 = null;
+        defer if (bearer) |value| std.crypto.secureZero(u8, value);
         switch (self.cfg.auth) {
             .none => {},
             .sas => |token| try url.print(arena, "{c}{s}", .{ @as(u8, if (req.query.len == 0) '?' else '&'), token }),
             .token_source => |source| {
                 const token = source.accessTokenAlloc(arena, control) catch |err| return if (err == error.Cancelled) error.Canceled else err;
-                try headers.append(arena, .{ "Authorization", try std.fmt.allocPrint(arena, "Bearer {s}", .{token}) });
+                defer std.crypto.secureZero(u8, token);
+                bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{token});
+                try headers.append(arena, .{ "Authorization", bearer.? });
             },
             .shared_key => |key| {
                 const now: u64 = @intCast(@divTrunc(platform.time.realtimeNs(), std.time.ns_per_s));
@@ -770,16 +774,12 @@ pub const Client = struct {
         return publishResult(alloc, &response, opts);
     }
 
-    fn putFile(self: *Client, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, src_path: []const u8, opts: types.PutOptions) !types.PutResult {
-        return self.putFileWithThreshold(alloc, io, bucket, key, src_path, opts, block_upload_threshold, min_block_bytes);
-    }
-
     const BlockUpload = struct {
         client: *Client,
         alloc: Allocator,
         io: std.Io,
-        source: std.Io.File,
-        size: u64,
+        source: types.UploadSource,
+        source_mutex: *std.Io.Mutex,
         bucket: []const u8,
         key: []const u8,
         block_bytes: u64,
@@ -797,8 +797,8 @@ pub const Client = struct {
 
         pub fn run(self: *const BlockUpload, index: usize, buffer: []u8, cancellation: ?types.CancellationToken) !void {
             const offset = index * self.block_bytes;
-            const block = buffer[0..@intCast(@min(self.size - offset, self.block_bytes))];
-            if (try transfer.readPositionalAllWithCancellation(self.source, self.io, block, offset, cancellation) != block.len) return error.SourceFileChanged;
+            const block = buffer[0..@intCast(@min(self.source.size - offset, self.block_bytes))];
+            try self.source.readPart(self.io, self.source_mutex, offset, block, cancellation);
             var id: Id = undefined;
             var response = try self.client.perform(self.alloc, .{
                 .method = .PUT,
@@ -831,16 +831,23 @@ pub const Client = struct {
         else
             try std.Io.Dir.cwd().openFile(io, src_path, .{});
         defer source.close(io);
-        const stat = try source.stat(io);
-        if (stat.size <= threshold) {
-            const body = try alloc.alloc(u8, @intCast(stat.size));
+        var pinned = try types.FileUploadSource.init(io, source);
+        return self.putSourceWithThreshold(alloc, bucket, key, pinned.source(), opts, threshold, minimum_block);
+    }
+
+    fn putSourceWithThreshold(self: *Client, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions, threshold: u64, minimum_block: u64) !types.PutResult {
+        try validateKey(key);
+        if (opts.cancellation) |token| try token.check();
+        if (source.size <= threshold) {
+            const body = try alloc.alloc(u8, @intCast(source.size));
             defer alloc.free(body);
-            try client_mod.readPositionalAllWithCancellation(source, io, body, opts.cancellation);
-            try ensureUnchanged(source, io, stat, stat.size);
+            defer std.crypto.secureZero(u8, body);
+            try source.readExact(0, body, opts.cancellation);
+            try source.verifyEnd(opts.cancellation);
             return self.putObject(alloc, bucket, key, body, opts);
         }
 
-        const required = ((stat.size - 1) / max_blocks) + 1;
+        const required = ((source.size - 1) / max_blocks) + 1;
         const block_bytes = @max(minimum_block, std.mem.alignForward(u64, required, block_alignment));
         if (block_bytes > max_block_bytes) return error.ObjectTooLarge;
 
@@ -854,28 +861,36 @@ pub const Client = struct {
         // concurrent uploads from mixing bytes. Azure discards uncommitted
         // blocks after a week, so failures need no cleanup request.
         var nonce: [8]u8 = undefined;
+        var fallback: std.Io.Threaded = undefined;
+        const supplied = erasedRequestIo(self) orelse self.cfg.io;
+        const io = supplied orelse blk: {
+            fallback = std.Io.Threaded.init(alloc, .{});
+            break :blk fallback.io();
+        };
+        defer if (supplied == null) fallback.deinit();
         io.random(&nonce);
+        var source_mutex: std.Io.Mutex = .init;
         const upload: BlockUpload = .{
             .client = self,
             .alloc = alloc,
             .io = io,
             .source = source,
-            .size = stat.size,
+            .source_mutex = &source_mutex,
             .bucket = bucket,
             .key = key,
             .block_bytes = block_bytes,
             .nonce = nonce,
         };
-        const block_count: u32 = @intCast(((stat.size - 1) / block_bytes) + 1);
+        const block_count: u32 = @intCast(((source.size - 1) / block_bytes) + 1);
         try parallel.forEach(&upload, .{
             .alloc = alloc,
             .io = if (self.owned_httpx) |transport| transport.client.io else null,
             .workers = transfer.partWorkers(block_bytes),
             .count = block_count,
-            .buffer_bytes = @intCast(@min(block_bytes, stat.size)),
+            .buffer_bytes = @intCast(@min(block_bytes, source.size)),
             .cancellation = opts.cancellation,
         });
-        try ensureUnchanged(source, io, stat, stat.size);
+        try source.verifyEnd(opts.cancellation);
         var commit: std.ArrayList(u8) = .empty;
         try commit.appendSlice(arena, "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>");
         for (0..block_count) |index| {
@@ -1197,7 +1212,7 @@ pub const Client = struct {
         .bucket_exists = erasedBucketExists,
         .make_bucket = erasedMakeBucket,
         .put_object = erasedPutObject,
-        .put_file = erasedPutFile,
+        .put_source = erasedPutSource,
         .get_object = erasedGetObject,
         .get_object_attributes = erasedGetObjectAttributes,
         .stat_object = erasedStatObject,
@@ -1226,9 +1241,10 @@ pub const Client = struct {
     fn erasedPutObject(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, body: []const u8, opts: types.PutOptions) !types.PutResult {
         return from(ptr).putObject(alloc, bucket, key, body, opts);
     }
-    fn erasedPutFile(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, path: []const u8, opts: types.PutOptions) !types.PutResult {
-        return from(ptr).putFile(alloc, io, bucket, key, path, opts);
+    fn erasedPutSource(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
+        return from(ptr).putSourceWithThreshold(alloc, bucket, key, source, opts, block_upload_threshold, min_block_bytes);
     }
+
     fn erasedGetObject(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
         return from(ptr).getObject(alloc, bucket, key, opts);
     }
@@ -1254,13 +1270,6 @@ pub const Client = struct {
         return from(ptr).listObjects(alloc, bucket, opts);
     }
 };
-
-fn ensureUnchanged(source: std.Io.File, io: std.Io, initial: std.Io.File.Stat, end: u64) !void {
-    var extra: [1]u8 = undefined;
-    if (try source.readPositionalAll(io, &extra, end) != 0) return error.SourceFileChanged;
-    const current = try source.stat(io);
-    if (current.size != initial.size or !std.meta.eql(current.mtime, initial.mtime)) return error.SourceFileChanged;
-}
 
 fn validateKey(key: []const u8) !void {
     // Azure blob names are limited to 1,024 characters (not bytes).
@@ -1606,6 +1615,17 @@ fn testClient(alloc: Allocator, fake: *FakeTransport) !Client {
     return Client.initWithRequestFn(alloc, try testConfig(alloc), fake, FakeTransport.request);
 }
 
+test "azure blob transport enforces the configured TLS minimum before opening a pool" {
+    const alloc = std.testing.allocator;
+    var cfg = try testConfig(alloc);
+    defer cfg.deinit(alloc);
+    cfg.http_client_config = .{ .tls_key_exchange = .require_hybrid };
+    const plain = try alloc.dupe(u8, "http://localhost:10000/dev");
+    alloc.free(cfg.endpoint);
+    cfg.endpoint = plain;
+    try std.testing.expectError(error.StorageTlsRequired, Client.init(alloc, cfg));
+}
+
 test "azure bucket authorities pin the storage account and a Microsoft host" {
     const plain = try Location.parse("lake-data");
     try std.testing.expectEqualStrings("lake-data", plain.container);
@@ -1755,6 +1775,42 @@ test "azure listing follows markers past empty pages" {
     try std.testing.expect(last.entries.len == 0 and last.next_continuation_token == null);
     try std.testing.expectError(error.InvalidContinuationToken, listing.listObjects("box", .{ .prefix = "p/", .recursive = true, .max_keys = 2, .continuation_token = "m4" }));
     try std.testing.expectEqual(fake.steps.len, fake.next);
+}
+
+test "azure streaming backup revalidates the borrowed source before committing blocks" {
+    const Probe = struct {
+        staged: usize = 0,
+
+        fn read(_: *anyopaque, offset: u64, dest: []u8) !usize {
+            if (offset == block_upload_threshold + 1) return 0;
+            @memset(dest, 0x42);
+            return dest.len;
+        }
+
+        fn validate(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.staged == 2) return error.SourceFileChanged;
+        }
+
+        fn request(raw: ?*anyopaque, alloc: Allocator, req: TransportRequest) !TransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(self.staged < 2);
+            try std.testing.expectEqual(if (self.staged == 0) min_block_bytes else @as(u64, 1), req.body.?.len);
+            try std.testing.expectEqual(0x42, req.body.?[0]);
+            self.staged += 1;
+            return .{ .status = 201, .body = try alloc.dupe(u8, "") };
+        }
+    };
+    const a = std.testing.allocator;
+    var probe: Probe = .{};
+    var cfg = try testConfig(a);
+    cfg.io = std.testing.io;
+    var azure = Client.initWithRequestFn(a, cfg, &probe, Probe.request);
+    defer azure.deinit();
+    const source: types.UploadSource = .{ .size = block_upload_threshold + 1, .ptr = &probe, .read_at = Probe.read, .validate = Probe.validate };
+    var store = azure.client();
+    try std.testing.expectError(error.SourceFileChanged, store.putSource("box", "k", source, .{}));
+    try std.testing.expectEqual(2, probe.staged);
 }
 
 test "azure file upload stages blocks in parallel and commits them in order" {

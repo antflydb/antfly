@@ -32,12 +32,17 @@ pub fn Runtime(comptime Group: type) type {
     return struct {
         const Self = @This();
         const Jobs = restore_jobs.Store(Group);
+        const Sessions = @import("catalog_sessions.zig").Owned;
+        const Peer = @import("runtime.zig").MetadataClusterPeer;
 
         alloc: std.mem.Allocator,
         group: *Group,
         executor: Executor,
         backend_runtime: backend.BackendRuntimeHandle,
         router: router_mod.CatalogBackedGroupRouter,
+        issuers: router_mod.CatalogBackedGroupRouter,
+        peers: []const Peer,
+        sessions: ?*Sessions = null,
         reads: ReadSource,
         writes: WriteSource,
         api: kernel.ApiHttpServer,
@@ -47,11 +52,10 @@ pub fn Runtime(comptime Group: type) type {
         attached: bool = false,
         progress: restore_jobs.Progress = .{},
 
-        pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig) !*Self {
+        pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig, peers: []const Peer) !*Self {
             const self = try alloc.create(Self);
             errdefer alloc.destroy(self);
             const catalog = catalog_http.catalogSource(group);
-            const status = catalog_http.restoreStatusSource(group);
             self.* = .{
                 .alloc = alloc,
                 .group = group,
@@ -59,6 +63,8 @@ pub fn Runtime(comptime Group: type) type {
                 .backend_runtime = try backend.BackendRuntimeHandle.init(alloc, .{}),
                 // This process reaches every storage owner through its data endpoint.
                 .router = router_mod.CatalogBackedGroupRouter.init(catalog, 0),
+                .issuers = router_mod.CatalogBackedGroupRouter.init(catalog, group.peer.log.config.node),
+                .peers = peers,
                 .reads = undefined,
                 .writes = undefined,
                 .api = undefined,
@@ -89,7 +95,16 @@ pub fn Runtime(comptime Group: type) type {
             cfg.session_maintenance_local_only = true;
             cfg.prepared_transaction_group_id = group.peer.log.config.group;
             cfg.session_store_path_only = true;
-            cfg.session_router = router;
+            // The catalog can verify a command fence only when it owns
+            // both the session journal and the reserved relation generation.
+            if (cfg.session_store == null and cfg.session_store_path == null) {
+                self.sessions = try Sessions.create(alloc, group.peer.log.config.group, @import("quepaxa_sessions.zig").host(group));
+                self.sessions.?.attach(&cfg);
+                cfg.sql_catalog_session_authority = true;
+                cfg.session_cleanup_generation = &self.dispatch.ready;
+            }
+            errdefer if (self.sessions) |sessions| sessions.destroy(alloc);
+            cfg.session_router = self.issuers.withNodeResolver(issuerUri);
             cfg.session_executor = executor;
             cfg.backend_runtime = runtime;
             cfg.subscription_work = .{ .ptr = self, .capture = captureSubscriptionWork };
@@ -97,6 +112,11 @@ pub fn Runtime(comptime Group: type) type {
             errdefer self.progress.detach(group.store);
             cfg.restore_owner_progress_generation = &self.progress.generation;
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
+            cfg.stage_independent_table_restores = true;
+            const status = if (self.sessions != null)
+                catalog_http.catalogStatusSource(group, true)
+            else
+                catalog_http.restoreStatusSource(group);
             cfg.restore_validation = .{
                 .status = status,
                 .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(&self.reads, &self.writes),
@@ -110,11 +130,24 @@ pub fn Runtime(comptime Group: type) type {
             return self;
         }
 
+        fn issuerUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+            const issuers: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+            const self: *Self = @alignCast(@fieldParentPtr("issuers", issuers));
+            if (std.mem.indexOfScalar(u64, &self.group.peer.log.config.members, node) == null) return null;
+            for (self.peers) |peer| {
+                if (peer.node_id != node) continue;
+                const uri = peer.orchestration_url orelse return null;
+                return if (uri.len == 0) null else try a.dupe(u8, uri);
+            }
+            return null;
+        }
+
         pub fn close(self: *Self) void {
             self.subscription_generation.store(0, .release);
             self.dispatch.suspendWork();
             kernel.deinitHandler(&self.handler);
             self.api.deinit();
+            if (self.sessions) |sessions| sessions.destroy(self.alloc);
             self.progress.detach(self.group.store);
             self.group.query_population_jobs = null;
             self.executor.deinit();
@@ -155,7 +188,24 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn port(self: *Self) catalog_runtime.RestorePort {
-            return .{ .ptr = self, .register = register, .update = update, .available = available };
+            return .{ .ptr = self, .register = register, .update = update, .available = available, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
+        }
+
+        fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
+            if (!context.setting_admin) return error.Forbidden;
+            switch (request) {
+                .recover_native_entry, .cancel_lost_native => {},
+                else => return error.UnsupportedOperation,
+            }
+            try context.ensureActive();
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            // A cached scheduler assignment may outlive a quorum change.
+            // Prove ownership before planning. Publication fences it again.
+            _ = capture(ptr, self.dispatch.ready.load(.acquire)) catch |err| switch (err) {
+                error.NotLeader => return error.MetadataMutationNotApplied,
+                else => return err,
+            };
+            return self.api.executeQueryPopulationJob(a, context, request);
         }
 
         fn register(ptr: *anyopaque, server: *@import("httpx").Server) !void {
@@ -179,6 +229,9 @@ pub fn Runtime(comptime Group: type) type {
                 self.attached = true;
             }
             try self.dispatch.prepare(&self.api, generation);
+            if (self.sessions != null) self.api.scheduleSessionMaintenance() catch |err| {
+                std.log.warn("QuePaxa session cleanup deferred err={s}", .{@errorName(err)});
+            };
             try self.api.pollRestoreJobsOnce();
         }
 

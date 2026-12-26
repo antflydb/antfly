@@ -67,6 +67,7 @@ pub const logical_snapshot_manifest_file_name = @import("../backup_codec.zig").l
 const logical_snapshot_manifest_format_version: u32 = 1;
 const store_snapshot_batch_entries: usize = 8192;
 const store_snapshot_batch_bytes: usize = 8 * 1024 * 1024;
+pub const legacy_change_journal_max_bytes: usize = 256 * 1024 * 1024;
 const legacy_store_snapshot_max_bytes: usize = 256 * 1024 * 1024;
 const store_snapshot_max_field_bytes: u64 = 1024 * 1024 * 1024;
 pub const primary_lsm_checkpoint_directory_name = "primary-lsm";
@@ -273,12 +274,15 @@ pub const PrimaryStoreOwner = union(enum) {
         self.* = .none;
     }
 
-    pub fn prepareSplitRightToDir(self: *PrimaryStoreOwner, split_key: []const u8, dest_dir: []const u8) !bool {
+    pub fn prepareSplitRightToDir(self: *PrimaryStoreOwner, split_key: []const u8, dest_dir: []const u8, protection: ?*const lsm_backend_mod.WalProtection, managed: ?lsm_backend_mod.DirectoryKey) !bool {
         return switch (self.*) {
             .none, .mem => false,
             .lsm => |owner| blk: {
                 if (owner.split_options) |split_opts| {
-                    _ = try owner.handle.backend.prepareSplitRightToDir(split_key, dest_dir, split_opts);
+                    var child_opts = split_opts;
+                    child_opts.wal_protection = protection;
+                    child_opts.directory_key = managed;
+                    _ = try owner.handle.backend.prepareSplitRightToDir(split_key, dest_dir, child_opts);
                     break :blk true;
                 }
                 break :blk false;
@@ -373,6 +377,17 @@ pub const PrimaryStoreOwner = union(enum) {
         };
     }
 
+    pub fn storageMount(self: *PrimaryStoreOwner) @import("protection.zig").Mount {
+        return .{ .primary = self.lsmBackend() };
+    }
+
+    /// Reopen an immutable native cut with the credentials its format requires.
+    /// Managed cuts retain the wrapped DEK that was current when the cut was pinned.
+    pub fn openSealedPrimary(self: *PrimaryStoreOwner, alloc: Allocator, io: std.Io, path: []const u8, artifact_version: u32) !lsm_backend_mod.Backend {
+        const opts = try self.storageMount().checkpoint(io, artifact_version);
+        return lsm_backend_mod.Backend.open(alloc, path, opts);
+    }
+
     pub fn runLsmMaintenanceStep(self: *PrimaryStoreOwner) !bool {
         return switch (self.*) {
             .none, .mem => false,
@@ -401,6 +416,7 @@ pub const OpenedPrimaryStore = struct {
 };
 
 pub const IndexRepairCheckpoint = struct {
+    parent: ?*const lsm_backend_mod.WalProtection,
     lock_key: []u8,
     path: []u8,
     storage: ?lsm_backend_mod.Storage = null,
@@ -416,6 +432,7 @@ pub const IndexRepairCheckpoint = struct {
     pub fn location(self: *const @This()) index_repair_state.Location {
         return .{
             .lock_key = self.lock_key,
+            .parent = self.parent,
             .path = self.path,
             .storage = self.storage,
             .io = self.io,
@@ -3561,6 +3578,8 @@ pub fn openCoreResourcesFromPrimaryStore(
     primary_lsm_storage: ?lsm_backend_mod.Storage,
     change_journal_backend: ?change_journal_mod.StorageBackend,
     change_journal_storage: ?lsm_backend_mod.Storage,
+    change_journal_directory_key: ?lsm_backend_mod.DirectoryKey,
+    create_managed_storage: bool,
     index_backends: IndexBackendOptions,
     opened_primary: OpenedPrimaryStore,
     configured_identity_namespace: ?doc_identity.Namespace,
@@ -3632,11 +3651,16 @@ pub fn openCoreResourcesFromPrimaryStore(
     // Progress v2 lives entirely in the primary KV store, for every backend
     // kind; there is no longer an external checkpoint-sidecar file to
     // locate.
+    const repair_parent = switch (owned_primary_store_owner.storageMount().indexes()) {
+        .directory => |parent| parent,
+        .plaintext, .scratch_only => null,
+    };
     const index_repair_checkpoint = if (index_repair_checkpoint_storage) |storage| checkpoint_blk: {
         const checkpoint_path = try index_repair_state.checkpointPathAlloc(alloc, index_base_path);
         errdefer alloc.free(checkpoint_path);
         const lock_key = try storage.rootIdentityAlloc(alloc, checkpoint_path);
         break :checkpoint_blk IndexRepairCheckpoint{
+            .parent = repair_parent,
             .lock_key = lock_key,
             .path = checkpoint_path,
             .storage = storage,
@@ -3646,6 +3670,7 @@ pub fn openCoreResourcesFromPrimaryStore(
             const checkpoint_path = try index_repair_state.checkpointPathAlloc(alloc, path);
             errdefer alloc.free(checkpoint_path);
             break :checkpoint_blk IndexRepairCheckpoint{
+                .parent = repair_parent,
                 .lock_key = try alloc.dupe(u8, checkpoint_path),
                 .path = checkpoint_path,
             };
@@ -3654,10 +3679,6 @@ pub fn openCoreResourcesFromPrimaryStore(
     };
     owned_index_repair_checkpoint = index_repair_checkpoint;
 
-    const change_journal_path = try std.fmt.allocPrint(alloc, "{s}/change_journal", .{path});
-    defer alloc.free(change_journal_path);
-    const change_journal_path_z = try alloc.dupeSentinel(u8, change_journal_path, 0);
-    defer alloc.free(change_journal_path_z);
     var journal_options = changeJournalOpenOptionsForPrimaryKind(
         map_size,
         no_sync,
@@ -3667,8 +3688,12 @@ pub fn openCoreResourcesFromPrimaryStore(
         change_journal_storage,
         read_only,
     );
-    journal_options.lsm_options.wal_enabled = row_wal_enabled;
-    change_journal.* = try change_journal_mod.Journal.open(change_journal_path_z, journal_options);
+    if (change_journal_directory_key) |directory_key| {
+        if (journal_options.backend != .lsm) return error.InvalidPrimaryKeyPolicyBinding;
+        journal_options.lsm_options.directory_key = directory_key;
+        journal_options.lsm_options.backend.create_if_missing = create_managed_storage;
+    }
+    try change_journal_mod.openForPrimary(change_journal, alloc, path, journal_options, owned_primary_store_owner.storageMount().journal(), row_wal_enabled);
     errdefer {
         change_journal.close();
     }
@@ -3684,7 +3709,7 @@ pub fn openCoreResourcesFromPrimaryStore(
     );
     const artifact_cleanup_maybe = try loadArtifactCleanupMaybe(alloc, store);
 
-    index_manager.* = try index_manager_mod.IndexManager.initWithOptions(
+    index_manager.* = try owned_primary_store_owner.storageMount().openIndexes(
         alloc,
         index_base_path,
         index_backends,
@@ -3816,16 +3841,25 @@ pub fn importStoreSnapshotWithIo(
     try validateLogicalSnapshotManifestIfPresent(alloc, io, snapshot_root);
     const snapshot_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_root, store_snapshot_file_name });
     defer alloc.free(snapshot_path);
-    if (try storeSnapshotHasV2Magic(io, snapshot_path)) {
-        try importStreamingStoreSnapshot(alloc, io, store, snapshot_path, cancellation);
+    const file = try std.Io.Dir.cwd().openFile(io, snapshot_path, .{});
+    defer file.close(io);
+    const reader = @import("../backup_codec.zig").FileReader.init(io, file, (try file.stat(io)).size);
+    return importStoreSnapshotFromReader(alloc, store, &reader, cancellation);
+}
+
+pub fn importStoreSnapshotFromReader(alloc: Allocator, store: *docstore_mod.DocStore, reader: *const @import("../backup_codec.zig").FileReader, cancellation: types.CancellationToken) !bool {
+    var magic: [store_snapshot_v2_magic.len]u8 = undefined;
+    if (try reader.readAt(&magic, 0) == magic.len and std.mem.eql(u8, &magic, store_snapshot_v2_magic)) {
+        try importStreamingStoreSnapshot(alloc, store, reader, cancellation);
         try @import("../artifact_footprint.zig").invalidate(store);
         try store.sync(true);
         return true;
     }
 
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, snapshot_path, alloc, .limited(legacy_store_snapshot_max_bytes));
+    if (reader.size > legacy_store_snapshot_max_bytes) return error.FileTooBig;
+    const raw = try alloc.alloc(u8, @intCast(reader.size));
     defer alloc.free(raw);
-
+    if (try reader.readAt(raw, 0) != raw.len) return error.InvalidTableFile;
     var decoded = try lsm_table_file.decodeAlloc(alloc, raw);
     defer decoded.deinit(alloc);
 
@@ -3870,7 +3904,7 @@ pub fn writeLogicalSnapshotManifest(alloc: Allocator, io: std.Io, snapshot_root:
     return @intCast(encoded.len);
 }
 
-fn validateLogicalSnapshotManifestIfPresent(alloc: Allocator, io: std.Io, snapshot_root: []const u8) !void {
+pub fn validateLogicalSnapshotManifestIfPresent(alloc: Allocator, io: std.Io, snapshot_root: []const u8) !void {
     const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_root, logical_snapshot_manifest_file_name });
     defer alloc.free(path);
     const encoded = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096)) catch |err| switch (err) {
@@ -3878,6 +3912,10 @@ fn validateLogicalSnapshotManifestIfPresent(alloc: Allocator, io: std.Io, snapsh
         else => return err,
     };
     defer alloc.free(encoded);
+    try validateLogicalSnapshotManifest(alloc, encoded);
+}
+
+pub fn validateLogicalSnapshotManifest(alloc: Allocator, encoded: []const u8) !void {
     var parsed = std.json.parseFromSlice(LogicalSnapshotManifest, alloc, encoded, .{
         .ignore_unknown_fields = false,
     }) catch return error.InvalidTableFile;
@@ -3902,12 +3940,16 @@ fn importOpaqueLogSnapshot(alloc: Allocator, store: *docstore_mod.DocStore, snap
     var io_impl = threadedIo();
     defer io_impl.deinit();
     const io = io_impl.io();
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, snapshot_path, alloc, .limited(256 * 1024 * 1024)) catch |err| switch (err) {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, snapshot_path, alloc, .limited(legacy_change_journal_max_bytes)) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     defer alloc.free(raw);
 
+    try importChangeJournalSnapshotBytes(alloc, store, raw);
+}
+
+pub fn importChangeJournalSnapshotBytes(alloc: Allocator, store: *docstore_mod.DocStore, raw: []const u8) !void {
     if (raw.len < 8) return error.InvalidTableFile;
     var cursor: usize = 0;
     const entry_count = std.mem.readInt(u64, raw[cursor .. cursor + 8][0..8], .little);
@@ -3915,12 +3957,12 @@ fn importOpaqueLogSnapshot(alloc: Allocator, store: *docstore_mod.DocStore, snap
 
     var i: u64 = 0;
     while (i < entry_count) : (i += 1) {
-        if (cursor + 16 > raw.len) return error.InvalidTableFile;
+        if (raw.len - cursor < 16) return error.InvalidTableFile;
         const sequence = std.mem.readInt(u64, raw[cursor .. cursor + 8][0..8], .little);
         cursor += 8;
-        const payload_len: usize = @intCast(std.mem.readInt(u64, raw[cursor .. cursor + 8][0..8], .little));
+        const payload_len = std.math.cast(usize, std.mem.readInt(u64, raw[cursor .. cursor + 8][0..8], .little)) orelse return error.InvalidTableFile;
         cursor += 8;
-        if (cursor + payload_len > raw.len) return error.InvalidTableFile;
+        if (payload_len > raw.len - cursor) return error.InvalidTableFile;
         try store.appendReplayOpaque(alloc, sequence, raw[cursor .. cursor + payload_len]);
         cursor += payload_len;
     }
@@ -4050,32 +4092,17 @@ pub const PinnedStoreSnapshot = union(enum) {
     pub fn artifactVersion(self: *const PinnedStoreSnapshot) u32 {
         return switch (self.*) {
             .logical => logical_store_artifact_version,
-            .lsm => 1,
+            .lsm => |*checkpoint| checkpoint.artifactVersion(),
         };
     }
 };
 
 fn importStreamingStoreSnapshot(
     alloc: Allocator,
-    io: std.Io,
     store: *docstore_mod.DocStore,
-    path: []const u8,
+    reader: *const @import("../backup_codec.zig").FileReader,
     cancellation: types.CancellationToken,
 ) !void {
-    var file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.size < store_snapshot_v2_magic.len) return error.InvalidTableFile;
-    var magic: [store_snapshot_v2_magic.len]u8 = undefined;
-    if (try file.readPositionalAll(io, &magic, 0) != magic.len or
-        !std.mem.eql(u8, &magic, store_snapshot_v2_magic))
-    {
-        return error.InvalidTableFile;
-    }
-
     var batch = std.ArrayListUnmanaged(docstore_mod.OwnedKVPair).empty;
     defer {
         freeStoreSnapshotBatch(alloc, batch.items);
@@ -4083,11 +4110,11 @@ fn importStreamingStoreSnapshot(
     }
     var batch_bytes: usize = 0;
     var offset: u64 = store_snapshot_v2_magic.len;
-    while (offset < stat.size) {
+    while (offset < reader.size) {
         try cancellation.check();
-        if (stat.size - offset < 16) return error.InvalidTableFile;
+        if (reader.size - offset < 16) return error.InvalidTableFile;
         var lengths: [16]u8 = undefined;
-        if (try file.readPositionalAll(io, &lengths, offset) != lengths.len)
+        if (try reader.readAt(&lengths, offset) != lengths.len)
             return error.InvalidTableFile;
         offset += lengths.len;
         const key_len_u64 = std.mem.readInt(u64, lengths[0..8], .little);
@@ -4096,13 +4123,13 @@ fn importStreamingStoreSnapshot(
             return error.InvalidTableFile;
         const record_len = std.math.add(u64, key_len_u64, value_len_u64) catch
             return error.InvalidTableFile;
-        if (record_len > stat.size - offset) return error.InvalidTableFile;
+        if (record_len > reader.size - offset) return error.InvalidTableFile;
         const key_len = std.math.cast(usize, key_len_u64) orelse return error.InvalidTableFile;
         const value_len = std.math.cast(usize, value_len_u64) orelse return error.InvalidTableFile;
         const key = try alloc.alloc(u8, key_len);
         var key_owned = true;
         errdefer if (key_owned) alloc.free(key);
-        if (try file.readPositionalAll(io, key, offset) != key.len) return error.InvalidTableFile;
+        if (try reader.readAt(key, offset) != key.len) return error.InvalidTableFile;
         offset += key_len_u64;
         if (@import("../artifact_footprint.zig").isKey(key)) {
             // Never import source-local certification/cursors into a different
@@ -4115,7 +4142,7 @@ fn importStreamingStoreSnapshot(
         const value = try alloc.alloc(u8, value_len);
         var value_owned = true;
         errdefer if (value_owned) alloc.free(value);
-        if (try file.readPositionalAll(io, value, offset) != value.len) return error.InvalidTableFile;
+        if (try reader.readAt(value, offset) != value.len) return error.InvalidTableFile;
         offset += value_len_u64;
         try batch.append(alloc, .{ .key = key, .value = value });
         key_owned = false;
@@ -4169,19 +4196,6 @@ fn freeStoreSnapshotBatch(alloc: Allocator, entries: []const docstore_mod.OwnedK
         alloc.free(entry.key);
         alloc.free(entry.value);
     }
-}
-
-fn storeSnapshotHasV2Magic(io: std.Io, path: []const u8) !bool {
-    var file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.size < store_snapshot_v2_magic.len) return false;
-    var magic: [store_snapshot_v2_magic.len]u8 = undefined;
-    if (try file.readPositionalAll(io, &magic, 0) != magic.len) return false;
-    return std.mem.eql(u8, &magic, store_snapshot_v2_magic);
 }
 
 fn threadedIo() if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi) void else std.Io.Threaded {

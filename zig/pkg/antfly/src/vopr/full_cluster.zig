@@ -3210,7 +3210,7 @@ pub const Scenario = struct {
                 cluster.?.graph_authorization_boundary_observed and
                 cluster.?.graph_authorization_revoked and
                 cluster.?.graph_authorization_denied_without_leak and
-                cluster.?.graph_authorization_denied_status == 200 and
+                cluster.?.graph_authorization_denied_status == 403 and
                 cluster.?.graph_authorization_restored and
                 cluster.?.graph_authorization_recovered and
                 cluster.?.graph_authorization_recovered_status == 200));

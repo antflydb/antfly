@@ -48,6 +48,7 @@ if [[ "$sdk" == go || "$sdk" == all ]]; then
   go_args=()
   if [[ "$inference" == 0 ]]; then go_args+=(-skip '^TestInference'); fi
   (cd "$repo_root/go/pkg/embedded" && go test -tags libantfly -count=1 ${go_args[@]+"${go_args[@]}"} ./...)
+  python3 "$repo_root/scripts/recovery/embedded_go.py" "$install_root"
 fi
 if [[ "$sdk" == rust || "$sdk" == all ]]; then
   rust_args=()

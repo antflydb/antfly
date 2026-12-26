@@ -168,6 +168,9 @@ pub fn transactionProducer(tables: []const TableCommitRequest) !@FieldType(db_ty
 }
 
 pub const CommitConflict = struct {
+    /// Only the coordinator may set this after a definite begin miss or
+    /// a fenced abort. A conflicting predicate never implies unavailability.
+    participant_unavailable: bool = false,
     table_name: []const u8,
     key: []const u8,
     message: []const u8,

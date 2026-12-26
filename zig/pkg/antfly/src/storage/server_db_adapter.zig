@@ -43,7 +43,12 @@ pub fn applyOrdered(
     req: types.BatchRequest,
     identity: types.OrderedApplyReceipt,
 ) anyerror!void {
-    return applyOrderedInternal(owner, req, identity) catch |err| return normalizeOrderedApplyError(err);
+    return applyOrderedInternal(owner, req, identity) catch |err| {
+        // The owner control worker must distinguish a missing publication
+        // plan from ordinary writer contention across the storage ABI.
+        if (err == error.StorageOwnerAdmissionPending and types.appliesArtifactPublication(req)) return err;
+        return normalizeOrderedApplyError(err);
+    };
 }
 
 fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types.OrderedApplyReceipt) anyerror!void {
@@ -85,6 +90,9 @@ fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types
             if (current != null and current.?.index == identity.index and current.?.term == identity.term)
                 try db.recoverReplicatedRestoreFinish(command.finish);
         };
+        // Settle a crash after the final page committed but before the
+        // local historical image reached immutable storage.
+        try checkpointFrozenPopulation(db, req, identity);
         return;
     }
     var apply_req = req;
@@ -94,6 +102,28 @@ fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types
         try db.reconcileReplicatedArtifactAdmission(req, identity);
     };
     try db.applyOrderedCommittedMutation(apply_req, identity, !mirror_scoped_restore);
+    try checkpointFrozenPopulation(db, req, identity);
+}
+
+// Only one replica may handle the subsequent capture request. Every voter
+// must be able to export the sealed historical rows from a read-only open,
+// without relying on that replica's local snapshot or a mutable WAL suffix.
+fn checkpointFrozenPopulation(db: anytype, req: types.BatchRequest, identity: types.OrderedApplyReceipt) !void {
+    const control = req.restore_staging orelse return;
+    if (control != .import_page) return;
+    const delivery = control.import_page.population orelse return;
+    if (delivery != .complete) return;
+    const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
+    var completed = try staging.Progress.decode(db.alloc, control.import_page.next);
+    defer completed.deinit();
+    const binding = completed.value.scope.population orelse return;
+    const rows = binding.transaction_rows orelse return;
+    if (rows.image != .frozen or db.primary_backend != .lsm) return;
+    const current = (try db.orderedApplyReceipt()) orelse return error.RestoreStagingScopeChanged;
+    if (current.index != identity.index or current.term != identity.term) return;
+    var pin = try db.pinTransferablePrimarySnapshot();
+    pin.primary.deinit();
+    range_state.freeRange(pin.alloc, pin.byte_range);
 }
 
 /// The group and position originate in the committed-entry callback, not in

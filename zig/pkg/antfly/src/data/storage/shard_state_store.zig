@@ -261,7 +261,7 @@ pub fn currentRaftBatchProtocolVersion(
     defer alloc.free(value);
     if (value.len != @sizeOf(u16)) return error.InvalidRaftBatchProtocolVersion;
     const version = std.mem.readInt(u16, value[0..2], .little);
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     return version;
 }
@@ -275,7 +275,7 @@ pub fn snapshotProtocolVersion(txn: *docstore.DocStore.Txn, alloc: std.mem.Alloc
     };
     if (raw.len != 2) return error.InvalidRaftBatchProtocolVersion;
     const version = std.mem.readInt(u16, raw[0..2], .little);
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version) return error.InvalidRaftBatchProtocolVersion;
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version) return error.InvalidRaftBatchProtocolVersion;
     return version;
 }
 
@@ -981,6 +981,17 @@ pub const GroupStateSnapshotStream = struct {
         return .{ .encoded = self.encoded, .pos = self.entries_pos };
     }
 
+    pub fn batchProtocolVersion(self: GroupStateSnapshotStream, group_id: u64) !u16 {
+        var it = self.controls();
+        while (try it.next()) |entry| {
+            if (groupControlKind(group_id, entry.key)) |kind| if (kind == .raft_batch_protocol) {
+                if (entry.value.len != 2) return error.InvalidGroupStateSnapshot;
+                return std.mem.readInt(u16, entry.value[0..2], .little);
+            };
+        }
+        return 0;
+    }
+
     pub fn withMissingNativeBounds(self: GroupStateSnapshotStream, alloc: std.mem.Allocator, bounds: AppliedDataRange) ![]u8 {
         if (self.native_primary == null or self.byte_range.start.len != 0 or self.byte_range.end.len != 0)
             return error.SnapshotRangeMismatch;
@@ -1068,13 +1079,7 @@ pub fn validateGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64,
         snapshot.last_entry_key,
         snapshot.controls(),
     );
-    var controls = snapshot.controls();
-    var native_required = false;
-    while (try controls.next()) |entry| {
-        if (groupControlKind(group_id, entry.key)) |kind| if (kind == .raft_batch_protocol) {
-            native_required = std.mem.readInt(u16, entry.value[0..2], .little) >= data_raft_protocol.batch_native_snapshot_protocol_version;
-        };
-    }
+    const native_required = try snapshot.batchProtocolVersion(group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
     if (native_required != (snapshot.native_primary != null)) return error.InvalidGroupStateSnapshot;
 }
 
@@ -1096,6 +1101,86 @@ pub fn installSnapshotStreamIntoEmptyStore(
     try validateGroupStateSnapshotStream(alloc, group_id, snapshot);
 
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, external_metadata_writes);
+}
+
+/// Fixed managed cohorts carry their primary separately and cannot apply
+/// topology transitions. Restore their projection directly into the private
+/// recipient generation from authenticated frames.
+pub fn stageCohortProjection(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, input: anytype, metadata: []const docstore.KVPair) !void {
+    var magic: [group_snapshot_magic.len]u8 = undefined;
+    try input.read(&magic);
+    if (!std.mem.eql(u8, &magic, group_snapshot_magic) or try input.int(u8) != group_snapshot_version)
+        return error.InvalidGroupStateSnapshot;
+    const start = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+    defer alloc.free(start);
+    const end = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+    defer alloc.free(end);
+    const range: AppliedDataRange = .{ .start = start, .end = end };
+    if (start.len != 0 and end.len != 0 and std.mem.order(u8, start, end) != .lt) return error.InvalidGroupStateSnapshot;
+    var last: ?[]u8 = null;
+    defer if (last) |key| alloc.free(key);
+    var finished = false;
+    while (!finished) {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        var batch_bytes: usize = 0;
+        for (0..128) |_| {
+            switch (try input.int(u8)) {
+                0 => {
+                    finished = true;
+                    break;
+                },
+                1 => {},
+                else => return error.InvalidGroupStateSnapshot,
+            }
+            const row = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+            errdefer alloc.free(row);
+            if (!range.contains(row) or (last != null and std.mem.order(u8, last.?, row) != .lt)) return error.InvalidGroupStateSnapshot;
+            const value = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+            defer alloc.free(value);
+            const key = try groupDocumentStoreKeyAlloc(alloc, group_id, row);
+            defer alloc.free(key);
+            try txn.put(key, value);
+            if (last) |prior| alloc.free(prior);
+            last = row;
+            batch_bytes += key.len + value.len;
+            if (batch_bytes >= 4 * 1024 * 1024) break;
+        }
+        try txn.commit();
+    }
+    var txn = try store.beginWriteTxn();
+    errdefer txn.abort();
+    const control = try input.int(u8);
+    if (control == 1) {
+        const key = try readCohortBytes(alloc, input, 256);
+        defer alloc.free(key);
+        const value = try readCohortBytes(alloc, input, 2);
+        defer alloc.free(value);
+        const kind = groupControlKind(group_id, key) orelse return error.InvalidGroupStateSnapshot;
+        if (kind != .raft_batch_protocol) return error.InvalidGroupStateSnapshot;
+        try validateGroupControlEntry(alloc, group_id, .{ .key = key, .value = value });
+        if (std.mem.readInt(u16, value[0..2], .little) >= data_raft_protocol.batch_native_snapshot_protocol_version or try input.int(u8) != 0)
+            return error.InvalidGroupStateSnapshot;
+        try txn.put(key, value);
+    } else if (control != 0) return error.InvalidGroupStateSnapshot;
+    try input.finish();
+    const range_key = try groupRangeKeyAlloc(alloc, group_id);
+    defer alloc.free(range_key);
+    const range_value = try range_state.encodeRangeAlloc(alloc, range);
+    defer alloc.free(range_value);
+    try txn.put(range_key, range_value);
+    for (metadata) |entry| try txn.put(entry.key, entry.value);
+    try txn.commit();
+    try store.sync(true);
+}
+
+fn readCohortBytes(alloc: std.mem.Allocator, input: anytype, limit: usize) ![]u8 {
+    const length = try input.int(u32);
+    if (length > limit) return error.InvalidGroupStateSnapshot;
+    const bytes = try alloc.alloc(u8, length);
+    errdefer alloc.free(bytes);
+    try input.read(bytes);
+    return bytes;
 }
 
 /// The source is the verified, unpublished native generation owned by the
@@ -1484,7 +1569,7 @@ fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: App
         .raft_batch_protocol => {
             if (entry.value.len != @sizeOf(u16)) return error.InvalidGroupStateSnapshot;
             const version = std.mem.readInt(u16, entry.value[0..2], .little);
-            if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+            if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
                 return error.InvalidGroupStateSnapshot;
         },
         .split_state => {
@@ -2861,7 +2946,7 @@ fn appendRaftBatchProtocolEffect(
     writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
     deletes: *std.ArrayListUnmanaged([]u8),
 ) !void {
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     const current = try currentRaftBatchProtocolVersion(store, alloc, group_id);
     // A barrier activates a minimum decoder version. A leader can inherit
@@ -3129,7 +3214,9 @@ pub fn appendOperationEffects(
                 if (merge_copy_allowed) if (replication) |context| if (page_progress) |progress| if (progress.value.matches(context)) return error.MergePageRequired;
             },
             .set_raft_batch_protocol => |version| {
-                if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+                // Mixed applies may include a negotiated snapshot barrier.
+                // Match the standalone setter even when this entry is stale.
+                if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
                     return error.InvalidRaftBatchProtocolVersion;
                 // Include stronger barriers staged earlier in this apply batch.
                 if (version <= raft_batch_protocol_version) continue;
@@ -3801,7 +3888,7 @@ fn groupRangeKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_range:{d}", .{group_id});
 }
 
-fn groupRaftBatchProtocolKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+pub fn groupRaftBatchProtocolKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id});
 }
 
@@ -4350,7 +4437,7 @@ test "data raft history control protocol guard follows ordered activation withou
         for ([_]u16{ 0, 2, data_raft_protocol.batch_protocol_version + 1 }) |minimum| try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .require_batch_protocol = minimum }}, &writes, &deletes));
         try std.testing.expectEqual(@as(usize, 0), writes.items.len);
         try std.testing.expectEqual(@as(usize, 0), deletes.items.len);
-        for ([_]u16{ 0, data_raft_protocol.batch_protocol_version + 1 }) |invalid| {
+        for ([_]u16{ 0, data_raft_protocol.maximum_decodable_batch_protocol_version + 1 }) |invalid| {
             try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .set_raft_batch_protocol = invalid }}, &writes, &deletes));
             try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{ .{ .set_raft_batch_protocol = invalid }, .{ .require_batch_protocol = 1 } }, &writes, &deletes));
         }
@@ -4362,6 +4449,21 @@ test "data raft history control protocol guard follows ordered activation withou
         try std.testing.expectEqual(@as(usize, 1), writes.items.len);
         try putOwnedBatch(&store, a, writes.items, deletes.items);
         try std.testing.expectEqual(@as(u16, 3), try currentRaftBatchProtocolVersion(&store, a, 601));
+    }
+    for ([_]u16{ data_raft_protocol.quepaxa_portable_native_snapshot_protocol_version, data_raft_protocol.raft_portable_native_snapshot_protocol_version }) |snapshot| {
+        var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+        defer freeOwnedWrites(a, &writes);
+        var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+        defer deletes.deinit(a);
+        try appendOperationEffects(&store, a, 601, &.{
+            .{ .set_raft_batch_protocol = snapshot },
+            .{ .set_raft_batch_protocol = data_raft_protocol.batch_protocol_version },
+            .{ .require_batch_protocol = data_raft_protocol.batch_protocol_version },
+        }, &writes, &deletes);
+        try std.testing.expectEqual(@as(usize, 1), writes.items.len);
+        try putOwnedBatch(&store, a, writes.items, deletes.items);
+        try std.testing.expectEqual(snapshot, try currentRaftBatchProtocolVersion(&store, a, 601));
+        try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .require_batch_protocol = snapshot }}, &writes, &deletes));
     }
 }
 

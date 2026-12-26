@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/antflydb/antfly/go/pkg/sdk/internal/hybridtls"
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
@@ -150,8 +151,8 @@ func (b *inferenceLimitedBody) Read(p []byte) (int, error) {
 
 func withInferenceResponseLimits() oapi.ClientOption {
 	return func(client *oapi.Client) error {
-		if client.Client == nil {
-			client.Client = http.DefaultClient
+		if h, ok := client.Client.(*http.Client); client.Client == nil || (ok && h == nil) {
+			client.Client = hybridtls.DefaultClient()
 		}
 		client.Client = inferenceResponseLimitDoer{next: client.Client}
 		return nil

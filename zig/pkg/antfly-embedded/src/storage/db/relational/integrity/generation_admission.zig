@@ -317,6 +317,51 @@ pub fn activateTransition(alloc: std.mem.Allocator, txn: anytype, transition: Tr
     try txn.put(&key, encoded);
 }
 
+/// Only the native owner acting on a committed private-child loss may
+/// retire an already active scope. The child was never publicly writable.
+/// Generic aborts still cannot reverse activation.
+pub fn retireLostInitialParent(alloc: std.mem.Allocator, txn: anytype, fence: @import("topology_contract.zig").Fence, transitions: []const Transition) !void {
+    if (fence.role != .child_generation_parent) return error.InvalidGenerationAdmission;
+    const digest = try completionReceipt(fence, transitions);
+    const topology = @import("topology.zig");
+    if (try topology.current(txn)) |current| {
+        if (!current.eql(fence)) return error.IntegrityTopologyChanged;
+    }
+    if (try topology.completed(txn)) |previous| {
+        if (previous.admission_epoch >= fence.admission_epoch and !previous.eql(fence)) return error.IntegrityTopologyChanged;
+    }
+    for (transitions) |transition| try retireLostInitialChild(alloc, txn, transition);
+    // A crash between activation and ACK otherwise leaves the next DDL
+    // permanently fenced. Never clear another plan's publication receipts.
+    if (try readAppliedReceipt(txn, activation_receipt_key)) |active| {
+        if (std.mem.eql(u8, &active.digest, &digest)) {
+            if (try readAppliedReceipt(txn, acknowledged_receipt_key)) |ack| {
+                if (!std.mem.eql(u8, &ack.digest, &digest)) return error.GenerationAdmissionChanged;
+                try txn.delete(acknowledged_receipt_key);
+            }
+            try txn.delete(activation_receipt_key);
+        }
+    }
+}
+
+fn retireLostInitialChild(alloc: std.mem.Allocator, txn: anytype, transition: Transition) !void {
+    try transition.validate();
+    if (transition.expected_generation != null or transition.next_generation == null) return error.GenerationAdmissionChanged;
+    if (try @import("../../empty_generation_handoff.zig").active(txn)) return error.IntegrityTopologyChanged;
+    var before = (try load(txn, transition.child_table_name, transition.constraint_name)) orelse return;
+    if (before.phase == .staged or before.active_generation == null) return cancelTransition(alloc, txn, transition);
+    if (before.child_table_id != transition.child_table_id or
+        !std.mem.eql(u8, &before.plan_id, &transition.plan_id) or
+        !std.mem.eql(u8, &before.decision_digest, &transition.decision_digest) or
+        !std.meta.eql(before.active_generation, transition.next_generation)) return error.GenerationAdmissionChanged;
+    before.revision = std.math.add(u64, before.revision, 1) catch return error.GenerationAdmissionRevisionExhausted;
+    before.active_generation = null;
+    const encoded = try before.encode(alloc);
+    defer alloc.free(encoded);
+    const key = try scopeKey(transition.child_table_name, transition.constraint_name);
+    try txn.put(&key, encoded);
+}
+
 pub fn cancelTransition(alloc: std.mem.Allocator, txn: anytype, transition: Transition) !void {
     if (try @import("../../empty_generation_handoff.zig").active(txn)) return error.IntegrityTopologyChanged;
     try transition.validate();
@@ -713,7 +758,34 @@ test "parent generation publication stages then activates exact successor and re
     scope = (try load(&txn, create.child_table_name, create.constraint_name)).?;
     try std.testing.expectEqual(Phase.active, scope.phase);
     try std.testing.expectEqual(@as(integrity.Generation, @splat(2)), scope.active_generation.?);
-    var dropped = create;
+    // A normal abort cannot undo activation. Even an owner-loss decision
+    // can retire only the matching generation of the unpublished child.
+    try std.testing.expectError(error.GenerationAdmissionChanged, cancelTransition(alloc, &txn, create));
+    var stale = create;
+    stale.child_table_id += 1;
+    try std.testing.expectError(error.GenerationAdmissionChanged, retireLostInitialChild(alloc, &txn, stale));
+    stale = create;
+    stale.plan_id[0] ^= 1;
+    try std.testing.expectError(error.GenerationAdmissionChanged, retireLostInitialChild(alloc, &txn, stale));
+    stale = create;
+    stale.decision_digest[0] ^= 1;
+    try std.testing.expectError(error.GenerationAdmissionChanged, retireLostInitialChild(alloc, &txn, stale));
+    stale = create;
+    stale.next_generation = @splat(9);
+    try std.testing.expectError(error.GenerationAdmissionChanged, retireLostInitialChild(alloc, &txn, stale));
+    try retireLostInitialChild(alloc, &txn, create);
+    try retireLostInitialChild(alloc, &txn, create);
+    scope = (try load(&txn, create.child_table_name, create.constraint_name)).?;
+    try std.testing.expect(scope.active_generation == null);
+    try std.testing.expectError(error.GenerationAdmissionChanged, activateTransition(alloc, &txn, create));
+    var successor = create;
+    successor.child_table_id += 1;
+    successor.plan_id = @splat(9);
+    successor.decision_digest = @splat(10);
+    try stageTransition(alloc, &txn, successor);
+    try activateTransition(alloc, &txn, successor);
+    try std.testing.expectError(error.GenerationAdmissionChanged, retireLostInitialChild(alloc, &txn, create));
+    var dropped = successor;
     dropped.expected_generation = @splat(2);
     dropped.next_generation = null;
     dropped.plan_id = @splat(5);

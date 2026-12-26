@@ -197,6 +197,10 @@ pub fn nativeJob(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.R
 // without relying on an idempotent overwrite or trusting a client offset.
 const RestoreProgress = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log.RestoreProgress;
 
+fn readRestoreHead(x: docs.Access) !u64 {
+    return (try docs.Stream.open(x)).state.sequence;
+}
+
 pub fn restore(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
     const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
     if (!cut.whole_tenant or !x.entry.restore_rows or !x.grant.restore_rows or x.entry.replica_source != null) return error.Forbidden;
@@ -219,7 +223,11 @@ pub fn restore(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.Rou
     var progress: RestoreProgress = .{ .archive = input.archive, .scope = stamp, .total = input.total };
     if (prior) |row| {
         progress = try std.json.parseFromSliceLeaky(RestoreProgress, x.a, row.json, .{});
-        try progress.validate(input.archive, stamp, input.total, s.state.sequence);
+        if (input.inserts == null and input.after == null and input.scope == null) {
+            try progress.validateProbe(input.archive, stamp, input.total, s.state.sequence, x, readRestoreHead);
+        } else {
+            try progress.validate(input.archive, stamp, input.total, s.state.sequence);
+        }
     } else {
         if (s.version != 0 or (try x.scan("{\"limit\":1}", false)).len != 0) return error.VersionConflict;
     }

@@ -252,6 +252,8 @@ class StandaloneAuthServer:
         port: int,
         *,
         storage_engine: str | None = None,
+        file_keyring: Path | None = None,
+        root_parent: Path | None = None,
         oauth: dict | list[dict] | None = None,
         identity: dict | list[dict] | None = None,
         pgwire_port: int | None = None,
@@ -262,7 +264,9 @@ class StandaloneAuthServer:
             port = self.port_reservations.reserve_requested(port)
             self.url = f"http://{host}:{port}"
             self.api_url = antfly_public_api_url(self.url)
-            self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-zig-auth-e2e-")
+            self.tempdir = tempfile.TemporaryDirectory(
+                prefix="antfly-zig-auth-e2e-", dir=root_parent
+            )
             setup.callback(self.tempdir.cleanup)
             root = Path(self.tempdir.name)
             self.root = root
@@ -309,6 +313,8 @@ class StandaloneAuthServer:
                 command.extend(["--storage-engine", storage_engine])
                 if storage_engine == "lite":
                     command.extend(["--storage-path", str(root / "db.aflite")])
+            if file_keyring is not None:
+                command.extend(["--file-keyring", str(file_keyring)])
             self.command = tuple(command)
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
@@ -332,8 +338,8 @@ class StandaloneAuthServer:
         if not wait_for_server(
             self.api_url, allow_unauthorized=True, processes=[("server", self.proc)]
         ):
+            out = self.debug_logs()
             self.stop()
-            out = _read_log_tail(self.log_path)
             raise RuntimeError(
                 f"Auth standalone failed to start at {self.api_url}\n{out}"
             )
@@ -400,8 +406,12 @@ class StandaloneAuthServer:
 
 
 class SplitAuthServer:
-    def __init__(self, binary: str, host: str, port: int):
-        self._server = StatefulAntflyServer(binary, host, port, auth_enabled=True)
+    def __init__(
+        self, binary: str, host: str, port: int, *, root_parent: Path | None = None
+    ):
+        self._server = StatefulAntflyServer(
+            binary, host, port, auth_enabled=True, root_parent=root_parent
+        )
         self.url = self._server.url
         self.api_url = self._server.api_url
         if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
@@ -413,6 +423,11 @@ class SplitAuthServer:
 
     def debug_logs(self) -> str:
         return self._server.debug_logs()
+
+    def restart(self) -> None:
+        self._server.restart()
+        if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
+            raise RuntimeError(self.debug_logs())
 
     def stop(self) -> None:
         self._server.stop()
@@ -1485,35 +1500,8 @@ def test_resolver_entity_state_requires_source_scopes_on_api_keys(auth_api: Auth
         assert "private source text" not in str(owned)
 
 
-@pytest.mark.parametrize("candidate_search", ["exact_key", "prefix"])
-def test_resolver_query_enforces_destination_scopes_and_row_filters(
-    auth_api: AuthApi, candidate_search
-):
-    api = auth_api
-    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.s.headers["Authorization"] = admin
-    api.create_table("resolver_entities")
-    api.batch_write(
-        "resolver_entities",
-        {
-            "inserts": {
-                "concept/alpha": {
-                    "entity_type": "concept",
-                    "name": "Alpha",
-                    "canonical_name": "CONFIDENTIAL_ENTITY",
-                    "tier": "private",
-                },
-                "concept/beta": {
-                    "entity_type": "concept",
-                    "name": "Beta",
-                    "canonical_name": "Public entity",
-                    "tier": "public",
-                },
-            },
-            "sync_level": "full_index",
-        },
-    )
-    graph = {
+def _resolver_graph(candidate_search):
+    return {
         "type": "graph",
         "source": {
             "artifact": "kg",
@@ -1537,25 +1525,160 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
                 "key_template": "concept/{{uslug _entity.text}}",
                 "candidate_search": candidate_search,
                 "scorer": {
-                    # Prefix search sees both rows. Match on the surface name
-                    # so a tie cannot mask the destination's canonical value.
                     "comparisons": [
                         {
-                            "name": "surface",
+                            "name": "name",
                             "left": "canonical_text",
-                            "right": "name",
+                            "right": "match_name",
                             "levels": [
                                 {"when": "exact", "weight": 8.0},
                                 {"else": True, "weight": -6.0},
                             ],
                         }
                     ],
-                    "combine": {"bias": -3},
+                    "combine": {"bias": -3.0},
                     "decision": {"match": 0.9, "review": 0.6},
                 },
             }
         ],
     }
+
+
+def test_resolver_rejects_regrant_during_extraction(auth_api: AuthApi):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from helpers import start_http_server
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Extractor(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            entered.set()
+            if not release.wait(20):
+                return self.send_error(504)
+            entity = {
+                "label": "concept",
+                "text": "Alpha",
+                "start": 0,
+                "end": 5,
+                "score": 1.0,
+            }
+            result = {"offset_unit": "utf8_bytes", "entities": [entity]}
+            if "id" in body["inputs"][0]:
+                result["id"] = body["inputs"][0]["id"]
+            data = json.dumps(
+                {
+                    "object": "extraction",
+                    "model": body["model"],
+                    "schema_version": 2,
+                    "data": [result],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    api = auth_api
+    api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("resolver_entities")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Extractor) as server:
+        thread = start_http_server(server)
+        try:
+            graph = _resolver_graph("exact_key")
+            # Register the producer before the graph so the same named
+            # enrichment is available to the interactive resolver.
+            del graph["artifact"]
+            asset = {
+                "kind": "asset",
+                "content_type": "application/json",
+                "field": "body",
+                "producer": {
+                    "type": "extractor",
+                    "config": {
+                        "model": "fixture",
+                        "provider": "antfly",
+                        "schema_version": 2,
+                        "schema": {"entities": ["concept"]},
+                        "api_url": f"http://127.0.0.1:{server.server_port}",
+                    },
+                },
+            }
+            api.create_table("resolver_notes", {"num_shards": 1})
+            api.put("/tables/resolver_notes/artifacts/kg/enrichment", asset)
+            api.post("/tables/resolver_notes/indexes/knowledge", graph)
+            api.post(
+                "/auth/v1/users/query_reader",
+                {
+                    "password": "password123",
+                    "initial_policies": [
+                        {"resource": "*", "resource_type": "table", "type": "read"}
+                    ],
+                },
+            )
+
+            def resolve():
+                return requests.post(
+                    api.url + "/tables/resolver_notes/resolvers/concepts:resolve",
+                    auth=("query_reader", "password123"),
+                    json={"text": "Alpha"},
+                    timeout=30,
+                )
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(resolve)
+                try:
+                    assert entered.wait(10), pending.result().text
+                    path = "/auth/v1/users/query_reader/row-filters/resolver_entities"
+                    api.put(path, {"term": {"tier": "public"}})
+                    api.delete(path)
+                finally:
+                    release.set()
+                stale = pending.result()
+            assert stale.status_code == 403, stale.text
+            assert "Alpha" not in stale.text
+            fresh = resolve()
+            assert fresh.status_code == 200, fresh.text
+            assert "Alpha" in fresh.text
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("candidate_search", ["exact_key", "prefix"])
+def test_resolver_query_enforces_destination_scopes_and_row_filters(
+    auth_api: AuthApi, candidate_search
+):
+    api = auth_api
+    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.s.headers["Authorization"] = admin
+    api.create_table("resolver_entities")
+    api.batch_write(
+        "resolver_entities",
+        {
+            "inserts": {
+                "concept/alpha": {
+                    "entity_type": "concept",
+                    "canonical_name": "CONFIDENTIAL_ENTITY",
+                    "match_name": "Alpha",
+                    "tier": "private",
+                },
+                "concept/beta": {
+                    "entity_type": "concept",
+                    "canonical_name": "Public entity",
+                    "match_name": "Beta",
+                    "tier": "public",
+                },
+            },
+            "sync_level": "full_index",
+        },
+    )
+    graph = _resolver_graph(candidate_search)
     api.create_table(
         "resolver_notes", {"num_shards": 1, "indexes": {"knowledge": graph}}
     )
@@ -1655,6 +1778,7 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
                     "entity_type": "concept",
                     "name": "Redirect",
                     "canonical_name": "Redirect",
+                    "match_name": "Redirect",
                     "tier": "public",
                     "merged_into": "concept/hidden",
                     "merged_into_table": "private_survivors",
@@ -2090,12 +2214,16 @@ def test_auth_create_file_owns_nested_strings(auth_api, tmp_path):
     assert any(p["resource"] == "docs" for p in me.json()["permissions"])
 
 
+ISSUER_GO = os.environ.get("ANTFLY_ISSUER_GO", "go")
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_standalone_oauth_role_and_rotation(tmp_path):
     """Exercise Go-issued JWTs against real HTTP and pgwire ingress."""
     import shutil
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if not Path(binary).is_file() or not shutil.which("go"):
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
         pytest.skip("requires standalone Antfly and Go")
     role = "role:engineering"
     jwks = tmp_path / "oauth.jwks"
@@ -2360,7 +2488,14 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
 
 def _oauth_fixture(tmp_path, issuer, **env):
     subprocess.run(
-        ["go", "test", "-run", "^TestSAMLDeviceAssertion$", "-count=1", "."],
+        [
+            ISSUER_GO,
+            "test",
+            "-run",
+            "^TestSAMLDeviceAssertion$",
+            "-count=1",
+            ".",
+        ],
         cwd=Path(__file__).resolve().parents[3] / "go/pkg/identity",
         env={
             **os.environ,
@@ -2383,7 +2518,7 @@ def test_standalone_oauth_transactions(tmp_path):
     import psycopg
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if not Path(binary).is_file() or not shutil.which("go"):
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
         pytest.skip("requires standalone Antfly and Go")
 
     role = "role:engineering"
@@ -2505,46 +2640,100 @@ def test_standalone_oauth_transactions(tmp_path):
         server.stop()
 
 
-def test_standalone_oauth_discovery(tmp_path):
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("source_mode", ["discovery", "direct"])
+@pytest.mark.parametrize(
+    "policy,group,leaf,accepted",
+    [
+        (None, "X25519MLKEM768", "rsa", True),
+        (None, "CurveP384", "rsa", False),
+        ("require_mlkem1024", "SecP384r1MLKEM1024", "rsa", True),
+        ("require_mlkem1024", "X25519MLKEM768", "rsa", False),
+        ("require_mlkem1024", "CurveP384", "rsa", False),
+        ("require_mlkem1024_mldsa87", "CurveP384", "pq", False),
+        ("require_mlkem1024_mldsa87", "X25519MLKEM768", "pq", False),
+        ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "pq", True),
+        ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "classical", False),
+    ],
+    ids=[
+        "default",
+        "classical-kex",
+        "mlkem1024",
+        "smaller-group",
+        "mlkem1024-classical",
+        "strict-classical",
+        "strict-smaller",
+        "strict",
+        "classical-cert",
+    ],
+)
+def test_standalone_oauth_discovery(
+    tmp_path, policy, group, leaf, accepted, source_mode, record_property
+):
     import shutil
-    import ssl
     from concurrent.futures import ThreadPoolExecutor
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if (
-        not Path(binary).is_file()
-        or not shutil.which("go")
-        or not shutil.which("openssl")
-    ):
-        pytest.skip("requires standalone Antfly, Go and OpenSSL")
-    cert, key = tmp_path / "ca.pem", tmp_path / "key.pem"
-    config = tmp_path / "openssl.cnf"
-    config.write_text(
-        "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nbasicConstraints=critical,CA:true\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
-    )
-    subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-keyout",
-            str(key),
-            "-out",
-            str(cert),
-            "-config",
-            str(config),
-        ],
-        check=True,
-        capture_output=True,
-    )
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
+        pytest.skip("requires standalone Antfly and Go")
+    # The loopback proxy offers one TLS group and records each negotiated GET.
+    proxy = os.environ.get("ANTFLY_ISSUER_PROXY")
+    if not proxy:
+        proxy = tmp_path / "oauth-tls-proxy"
+        source = Path(__file__).resolve().parents[1] / "fixtures/s3_tls_proxy/main.go"
+        subprocess.run(
+            [ISSUER_GO, "build", "-o", proxy, source],
+            check=True,
+            timeout=120,
+            env={**os.environ, "GOWORK": "off"},
+        )
+    if leaf == "rsa":
+        openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
+        if not shutil.which(openssl):
+            pytest.skip("requires OpenSSL for the RSA fixture")
+        cert, key = tmp_path / "ca.pem", tmp_path / "key.pem"
+        config = tmp_path / "openssl.cnf"
+        config.write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nbasicConstraints=critical,CA:true\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+        )
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+                "-config",
+                str(config),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        ca = cert
+    else:
+        identity = tmp_path / "tls"
+        subprocess.run(
+            [proxy, "--generate-test-identity", identity], check=True, timeout=30
+        )
+        ca = identity / "ca.pem"
+        prefix = "classical-" if leaf == "classical" else ""
+        cert, key = identity / f"{prefix}cert.pem", identity / f"{prefix}key.pem"
+    flags = {
+        "CurveP384": ["--classical"],
+        "X25519MLKEM768": ["--mlkem768"],
+        "SecP384r1MLKEM1024": [],
+    }
+    log = tmp_path / "oauth-tls.log"
     offline = threading.Event()
     downloads = []
 
@@ -2574,10 +2763,27 @@ def test_standalone_oauth_discovery(tmp_path):
         directory = cleanup.enter_context(
             ThreadingHTTPServer(("127.0.0.1", 0), Directory)
         )
-        issuer = f"https://localhost:{directory.server_port}"
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(cert, key)
-        directory.socket = tls.wrap_socket(directory.socket, server_side=True)
+        relay = cleanup.enter_context(
+            subprocess.Popen(
+                [
+                    proxy,
+                    "--issuer",
+                    "--upstream",
+                    f"http://127.0.0.1:{directory.server_port}",
+                    "--cert",
+                    cert,
+                    "--key",
+                    key,
+                    *flags[group],
+                ],
+                stdout=subprocess.PIPE,
+                stderr=cleanup.enter_context(log.open("w")),
+                text=True,
+            )
+        )
+        cleanup.callback(relay.terminate)
+        issuer = relay.stdout.readline().strip()
+        assert issuer.startswith("https://localhost:"), log.read_text()
         thread = threading.Thread(target=directory.serve_forever, daemon=True)
         thread.start()
         cleanup.callback(thread.join)
@@ -2590,8 +2796,13 @@ def test_standalone_oauth_discovery(tmp_path):
             oauth={
                 "issuer": issuer,
                 "audience": "antfly",
-                "discovery": True,
-                "jwks_ca_file": str(cert),
+                **(
+                    {"discovery": True}
+                    if source_mode == "discovery"
+                    else {"jwks_uri": issuer + "/jwks"}
+                ),
+                "jwks_ca_file": str(ca),
+                **({"jwks_tls_key_exchange": policy} if policy else {}),
                 "jwks_refresh_seconds": 5,
                 "jwks_max_age_seconds": 12,
                 "table_grants": [
@@ -2623,11 +2834,52 @@ def test_standalone_oauth_discovery(tmp_path):
             with ThreadPoolExecutor(max_workers=12) as pool:
                 assert list(pool.map(login, range(12))) == [200] * 12
 
+        if not accepted:
+            assert status(old) == 503
+            trace = log.read_text()
+            assert f"ClientHello for {group}" in trace
+            reason, message = (
+                (
+                    "signature",
+                    "peer doesn't support any of the certificate's signature algorithms",
+                )
+                if leaf == "classical"
+                else ("group", "no key exchanges supported by both client and server")
+            )
+            failures = [
+                line for line in trace.splitlines() if "TLS handshake error" in line
+            ]
+            assert failures and all(line.endswith(message) for line in failures)
+            assert not downloads and "issuer " not in trace
+            record_property(
+                "issuer_rejection",
+                f"{source_mode} {policy or 'require_hybrid'} {group} {leaf} {reason}",
+            )
+            return
+
+        def record_download(phase, offset):
+            sessions = [
+                line.split("issuer ", 1)[1]
+                for line in log.read_text().splitlines()
+                if "issuer " in line
+            ]
+            routes = ["discovery", "jwks"] if source_mode == "discovery" else ["jwks"]
+            assert len(sessions) == offset + len(routes)
+            for route, session in zip(routes, sessions[offset:], strict=True):
+                assert session.startswith(f"GET {route} TLS 1.3 {group} ")
+                record_property(
+                    "issuer_session",
+                    f"{source_mode} {phase} {policy or 'require_hybrid'} {leaf} {session}",
+                )
+            return len(sessions)
+
         burst(old)
+        offset = record_download("initial", 0)
         assert len(downloads) == 1
         new = _oauth_fixture(tmp_path, issuer)
         time.sleep(5.1)
         burst(new)
+        record_download("rotated", offset)
         assert len(downloads) == 2
         assert status(old) == 401
         offline.set()
@@ -2635,3 +2887,267 @@ def test_standalone_oauth_discovery(tmp_path):
         assert status(new) == 200
         time.sleep(7.1)
         assert status(new) == 503
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_standalone_ranked_grant_revocation(
+    tmp_path,
+    inference_reranker_server,
+    progressive_openai_embedder,
+    storage_engine,
+    record_property,
+):
+    """A regrant during reranking cannot release an earlier ranked page or graph."""
+    import shutil
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or (
+        storage_engine == "local" and not shutil.which(ISSUER_GO)
+    ):
+        pytest.skip("requires standalone Antfly and Go")
+    issuer = "https://id.example"
+    role = "role:engineering"
+    # The standalone runtime admits mapped identities only on local storage.
+    # Lite uses an independently revocable native bearer credential.
+    lite = storage_engine == "lite"
+    ring = None
+    if lite:
+        ring = tmp_path / "file-keyring.json"
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                {
+                    "active": "owner",
+                    "keys": [{"id": "owner", "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+    server = StandaloneAuthServer(
+        binary,
+        "127.0.0.1",
+        find_free_port(),
+        storage_engine=storage_engine,
+        file_keyring=ring,
+        oauth=None
+        if lite
+        else {
+            "issuer": issuer,
+            "audience": "antfly",
+            "jwks_file": str(tmp_path / "oauth.jwks"),
+            "mappings": [{"group": "engineering", "role": role}],
+            "table_grants": [{"role": role, "table": "docs", "operation": "read"}],
+        },
+    )
+    model = inference_reranker_server
+    try:
+        admin = AuthApi(server.api_url, server)
+        admin.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        admin.create_table("docs")
+        admin.post(
+            "/tables/docs/indexes/links",
+            {"type": "graph", "edge_types": [{"name": "cites", "field": "links"}]},
+        )
+        admin.put(
+            "/tables/docs/artifacts/dense/enrichment",
+            {
+                "kind": "embedding",
+                "field": "body",
+                "expected_dims": 3,
+                "producer": {
+                    "provider": "openai",
+                    "model": "text-embedding-3-small",
+                    "url": progressive_openai_embedder.url,
+                },
+            },
+        )
+        admin.post(
+            "/tables/docs/indexes/semantic",
+            {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+        )
+        admin.batch_write(
+            "docs",
+            {
+                "sync_level": "enrichments",
+                "inserts": {
+                    "origin": {
+                        "body": "classified comet",
+                        "region": "west",
+                        "links": ["destination"],
+                    },
+                    "destination": {"body": "protected target", "region": "east"},
+                },
+            },
+        )
+        if lite:
+            with (server.root / "db.aflite").open("rb") as stream:
+                assert b"antfly/lite-file-key/aes256-gcm/v1" in stream.read(65536)
+            admin.post(
+                "/auth/v1/users/reader",
+                {
+                    "password": "reader",
+                    "initial_policies": [
+                        {"resource_type": "table", "resource": "docs", "type": "read"}
+                    ],
+                },
+            )
+            keys = "/auth/v1/users/reader/api-keys"
+            token = admin.post(keys, {"name": "reader"})["encoded"]
+            policy = "/auth/v1/users/reader/row-filters/docs"
+        else:
+            token = _oauth_fixture(tmp_path, issuer)
+            policy = f"/auth/v1/subjects/{role}/row-filters/docs"
+        reader = AuthApi(server.api_url, server)
+        reader.s.headers["Authorization"] = "Bearer " + token
+        path = "/tables/docs/query"
+        query = {
+            "full_text_search": {"field": "body", "match": "comet"},
+            "highlight": {"fields": ["body"]},
+            "aggregations": {
+                "regions": {"type": "terms", "field": "region", "size": 10}
+            },
+            "graph_queries": {
+                "walk": {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"result_ref": "$query_results", "limit": 1},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "reranker": {
+                "provider": "antfly",
+                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                "url": model.url,
+                "field": "body",
+            },
+            "profile": True,
+            "limit": 10,
+        }
+
+        def visible():
+            page = reader.post(path, query)["responses"][0]
+            assert page["profile"]["reranker"]["documents_reranked"] == 1
+            (hit,) = page["hits"]["hits"]
+            assert hit["_id"] == "origin" and hit["_highlights"]["body"]
+            assert page["aggregations"]["regions"]["buckets"][0]["key"] == "west"
+            assert [n["key"] for n in page["graph_results"]["walk"]["nodes"]] == [
+                "destination"
+            ]
+
+        def during_model(change, credential=token, *, provider=model, payload=query):
+            changed = threading.Event()
+
+            def before_reply(inputs=None):
+                if inputs is not None and payload["semantic_search"] not in inputs:
+                    return
+                provider.before_reply = None
+                change()
+                changed.set()
+
+            provider.before_reply = before_reply
+            response = reader.request_raw(
+                "POST",
+                path,
+                json=payload,
+                headers={"Authorization": "Bearer " + credential},
+            )
+            assert changed.is_set(), response.text
+            return response
+
+        def withheld(response):
+            assert response.status_code == 403, response.text
+            for marker in (
+                "classified",
+                "origin",
+                "destination",
+                "west",
+                '"hits"',
+                '"graph_results"',
+                '"_highlights"',
+                '"aggregations"',
+                '"profile"',
+            ):
+                assert marker not in response.text
+
+        def revoke_and_regrant():
+            admin.put(policy, {"term": {"region": "north"}})
+            # Observe effective revocation on a separate connection before regrant.
+            hidden = requests.get(
+                reader.url + "/tables/docs/documents/origin",
+                headers={"Authorization": "Bearer " + token},
+                timeout=10,
+            )
+            assert hidden.status_code == 404
+            admin.delete(policy)
+
+        def unrelated():
+            admin.put(
+                "/auth/v1/subjects/role:unrelated/row-filters/docs",
+                {"term": {"region": "north"}},
+            )
+
+        visible()
+        if not lite:
+            allowed = during_model(unrelated)
+            assert allowed.status_code == 200, allowed.text
+            assert allowed.json()["responses"][0]["hits"]["hits"][0]["_id"] == "origin"
+        withheld(during_model(revoke_and_regrant))
+        record_property("ranked_revocation", "rerank-regrant")
+        visible()
+
+        # A policy change in query embedding must also prevent sending
+        # the candidate documents to a downstream model.
+        semantic = {
+            **query,
+            "indexes": ["semantic"],
+            "semantic_search": "comet revision check",
+        }
+        before = model.requests_received
+        withheld(
+            during_model(
+                revoke_and_regrant,
+                provider=progressive_openai_embedder,
+                payload=semantic,
+            )
+        )
+        assert model.requests_received == before
+        record_property("ranked_revocation", "embedding-regrant")
+        page = reader.post(path, semantic)["responses"][0]
+        assert page["profile"]["reranker"]["documents_reranked"] > 0
+        assert model.requests_received > before
+
+        if lite:
+            temporary = admin.post(keys, {"name": "revoke"})
+            retired = temporary["encoded"]
+
+            def invalidate():
+                admin.delete(f"{keys}/{temporary['key_id']}")
+        else:
+            # Park only the last few seconds of the token's life inside the model.
+            retired = (tmp_path / "expiring.jwt").read_text()
+            expiry = json.loads(base64.urlsafe_b64decode(retired.split(".")[1] + "=="))[
+                "exp"
+            ]
+            time.sleep(max(0, expiry - time.time() - 4))
+
+            def invalidate():
+                time.sleep(max(0, expiry - time.time() + 0.1))
+
+        withheld(during_model(invalidate, retired))
+        before = model.requests_received
+        retry = reader.request_raw(
+            "POST", path, json=query, headers={"Authorization": "Bearer " + retired}
+        )
+        assert retry.status_code == 401, retry.text
+        assert model.requests_received == before
+        visible()
+        record_property(
+            "ranked_revocation",
+            "encrypted-lite-key-revoked" if lite else "mapped-token-expired",
+        )
+    finally:
+        progressive_openai_embedder.before_reply = None
+        model.before_reply = None
+        server.stop()

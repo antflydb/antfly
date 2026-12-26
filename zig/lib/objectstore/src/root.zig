@@ -40,6 +40,8 @@ pub const ObjectChecksumAlgorithm = types.ObjectChecksumAlgorithm;
 pub const ObjectChecksumScope = types.ObjectChecksumScope;
 pub const ObjectChecksumType = types.ObjectChecksumType;
 pub const VersionRetention = types.VersionRetention;
+pub const UploadSource = types.UploadSource;
+pub const FileUploadSource = types.FileUploadSource;
 pub const PutOptions = types.PutOptions;
 pub const PutObjectRequest = types.PutObjectRequest;
 pub const BucketOptions = types.BucketOptions;
@@ -153,3 +155,7 @@ pub const transfer = @import("transfer.zig");
 
 /// Shared strict HTTP/provider timestamp parsing.
 pub const retention_time = @import("retention_time.zig");
+
+test {
+    _ = @import("storage_tls_test.zig");
+}

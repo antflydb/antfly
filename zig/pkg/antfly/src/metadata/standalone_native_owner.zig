@@ -16,6 +16,7 @@
 //! One physical owner for a native standalone metadata catalog. This is not
 //! a Raft placement and must never be inferred from a public table listing.
 const std = @import("std");
+const detached = @import("hybrid_proof.zig").detached;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const enrollment = @import("store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -33,6 +34,15 @@ pub const Registration = struct {
     native_generation_restore_version: u16 = 0,
     dense_native_storage_protocol_version: u16 = 0,
     relational_topology_protocol_version: u16 = 0,
+    reporter_mldsa87: ?detached.EncodedSignature = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "reporter_mldsa87") and self.reporter_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
 
     pub fn binding(self: Registration) Binding {
         return .{ .metadata_incarnation = self.identity.metadata_incarnation, .node_id = self.identity.node_id, .store_id = self.identity.store_id, .root_incarnation = self.identity.root_incarnation };
@@ -41,7 +51,7 @@ pub const Registration = struct {
     pub fn message(self: Registration) ![32]u8 {
         if (self.reporter_incarnation == 0) return error.InvalidStandaloneNativeOwner;
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/standalone-native-reporter/v2");
+        hash.update(if (self.reporter_mldsa87 != null) "antfly/standalone-native-reporter/v3" else "antfly/standalone-native-reporter/v2");
         hash.update(&try self.identity.digest());
         var profile: [16]u8 = undefined;
         std.mem.writeInt(u32, profile[0..4], self.schema_reader.semantic_ceiling, .little);
@@ -70,6 +80,26 @@ pub const Registration = struct {
         var result = self;
         result.signature = try root.sign(&try self.message());
         return result;
+    }
+
+    fn pqMessage(self: *const Registration, key_id: [32]u8) ![128]u8 {
+        return (try self.message()) ++ self.signature ++ key_id;
+    }
+
+    pub fn signHybrid(self: Registration, root: signing.State, pq: *const signing.PqIdentity) !Registration {
+        if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
+        var result = self;
+        result.reporter_mldsa87 = @splat(0);
+        result = try result.sign(root);
+        result.reporter_mldsa87 = try detached.Family.native_reporter.sign(pq, &try result.pqMessage(pq.key_id));
+        return result;
+    }
+
+    /// Admission supplies the activated verifier from the physical enrollment.
+    /// Neither its presence nor its identity is selected by the reporter.
+    pub fn verifyPq(self: *const Registration, public: ?*const signing.PqPublicKey) !void {
+        const evidence = detached.Family.native_reporter.admit(public, &self.reporter_mldsa87) catch return error.InvalidStandaloneNativeOwner;
+        if (evidence) |proof| proof.verify(&try self.pqMessage(proof.keyId())) catch return error.InvalidStandaloneNativeOwner;
     }
 
     pub fn validate(self: Registration) !void {
@@ -203,6 +233,29 @@ test "relational index publication native reporter registration binds identity a
     const root: signing.State = .{ .seed = seed, .public_key = pair.public_key.toBytes(), .root_incarnation = 7 };
     const request = try (Registration{ .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key }, .reporter_incarnation = 4, .expected_reporter_incarnation = null, .signature = undefined }).sign(root);
     try request.validate();
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(88))).public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .seed = @splat(88), .root_incarnation = 7, .key_id = signing.pqKeyId(&public) };
+    const hybrid = try request.signHybrid(root, &pq);
+    try hybrid.validate();
+    try hybrid.verifyPq(&public);
+    try request.verifyPq(null);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyPq(&public));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyPq(null));
+    const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(89))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyPq(&other));
+    var stripped = hybrid;
+    stripped.reporter_mldsa87 = null;
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, stripped.validate());
+    var replay = hybrid;
+    replay.expected_reporter_incarnation = 1;
+    replay = try replay.sign(root);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, replay.verifyPq(&public));
+    const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, hybrid, .{});
+    defer std.testing.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(Registration, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    try parsed.value.validate();
+    try parsed.value.verifyPq(&public);
     inline for (.{ "node_id", "store_id", "root_incarnation" }) |field| {
         var changed = request;
         @field(changed.identity, field) += 1;

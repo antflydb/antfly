@@ -77,6 +77,8 @@ pub const ReadFailure = enum(u8) {
         };
     }
 };
+pub const ByteaValue = @import("bytea_value.zig").Value;
+
 pub const Datum = struct {
     pub const ExtensionKind = enum(u8) { none, patterns, temporal, range, enumeration, bytea, void };
 
@@ -143,7 +145,7 @@ pub const Datum = struct {
     pub fn range(self: Datum) ?*const @import("range/value.zig").Value {
         return if (self.extension_kind == .range and self.extension != null) @ptrCast(@alignCast(self.extension.?)) else null;
     }
-    pub fn typedBytes(value: *const @import("bytea_value.zig").Value) Datum {
+    pub fn typedBytes(value: *const ByteaValue) Datum {
         return .{ .extension_kind = .bytea, .extension = value, .sql_null = false };
     }
     pub fn bytes(self: Datum) ?[]const u8 {
@@ -859,6 +861,24 @@ pub const Function = enum {
     has_schema_privilege,
     pg_get_serial_sequence,
     pg_get_expr,
+    armor,
+    dearmor,
+    pgp_sym_encrypt,
+    pgp_sym_encrypt_bytea,
+    pgp_sym_decrypt,
+    pgp_sym_decrypt_bytea,
+    digest,
+    hmac,
+    gen_random_bytes,
+    pgp_key_id,
+    encrypt,
+    decrypt,
+    encrypt_iv,
+    decrypt_iv,
+    crypt,
+    gen_salt,
+    pgp_pub_encrypt,
+    pgp_pub_encrypt_bytea,
     auth_attribute,
     cosine_similarity,
     term_coverage,
@@ -866,12 +886,38 @@ pub const Function = enum {
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
         return switch (self) {
-            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
+            .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
             else => .immutable,
         };
     }
 };
+
+const PgpSignature = struct {
+    public_key: bool = false,
+    encrypting: bool,
+    input: ast.ColumnType,
+    result: ast.ColumnType,
+};
+
+fn rawCipher(function: Function) bool {
+    return switch (function) {
+        .encrypt, .decrypt, .encrypt_iv, .decrypt_iv => true,
+        else => false,
+    };
+}
+
+fn pgpSignature(function: Function) ?PgpSignature {
+    return switch (function) {
+        .pgp_pub_encrypt => .{ .public_key = true, .encrypting = true, .input = .string, .result = .bytea },
+        .pgp_pub_encrypt_bytea => .{ .public_key = true, .encrypting = true, .input = .bytea, .result = .bytea },
+        .pgp_sym_encrypt => .{ .encrypting = true, .input = .string, .result = .bytea },
+        .pgp_sym_encrypt_bytea => .{ .encrypting = true, .input = .bytea, .result = .bytea },
+        .pgp_sym_decrypt => .{ .encrypting = false, .input = .bytea, .result = .string },
+        .pgp_sym_decrypt_bytea => .{ .encrypting = false, .input = .bytea, .result = .bytea },
+        else => null,
+    };
+}
 
 fn rangeConstructor(function: Function) ?@import("range/value.zig").Kind {
     return switch (function) {
@@ -3682,6 +3728,12 @@ pub fn castArrayDatum(alloc: Allocator, datum: Datum, target: arrays.ElementType
     var context: Evaluator = .{ .program = undefined, .alloc = alloc, .cells = &.{}, .parameters = &.{}, .limits = limits };
     return context.castArray(datum, target);
 }
+fn cryptoBytes(input: Datum) ![]const u8 {
+    if (input.bytes()) |data| return data;
+    if (input.value == .string) return input.value.string;
+    return error.SqlTypeMismatch;
+}
+
 fn literalType(value: ast.Value) Type {
     return .{ .kind = switch (value) {
         .null, .parameter => null,
@@ -3712,7 +3764,7 @@ fn functionId(name: []const u8) !Function {
     if (std.mem.eql(u8, name, "antfly\x00json_patch")) return .@"$document_patch";
     if (std.mem.startsWith(u8, name, "pg_catalog\x00")) {
         const builtin = try functionId(name[11..]);
-        if (std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
+        if (pgpSignature(builtin) != null or rawCipher(builtin) or builtin == .crypt or builtin == .gen_salt or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
         return builtin;
     }
     if (std.mem.eql(u8, name, "$regex_operator")) return .regexp_like;
@@ -4168,11 +4220,34 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         if (!regex_functions.validArity(regex, count)) return error.SqlUndefinedFunction;
         return;
     }
+    if (pgpSignature(function) != null) {
+        if (count != 2 and count != 3) return error.SqlUndefinedFunction;
+        return;
+    }
+    if (function == .gen_salt) {
+        if (count != 1 and count != 2) return error.SqlUndefinedFunction;
+        return;
+    }
+    const crypto_arity: ?usize = switch (function) {
+        .digest, .crypt => 2,
+        .hmac, .encrypt, .decrypt => 3,
+        .encrypt_iv, .decrypt_iv => 4,
+        .gen_random_bytes => 1,
+        else => null,
+    };
+    if (crypto_arity) |arity| {
+        if (count != arity) return error.SqlUndefinedFunction;
+        return;
+    }
     const valid = switch (function) {
+        .digest, .hmac, .gen_random_bytes, .encrypt, .decrypt, .encrypt_iv, .decrypt_iv, .crypt, .gen_salt => unreachable,
+        .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea => unreachable,
         .cosine_similarity, .term_coverage => count == 2,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
+        .armor => count == 1 or count == 3,
+        .dearmor, .pgp_key_id => count == 1,
         .convert_from, .convert_to => count == 2,
         .lastval => count == 0,
         .nextval, .currval => count == 1,
@@ -4309,6 +4384,30 @@ const Binder = struct {
         const entry = try self.names.getOrPut(self.index_allocator orelse self.alloc, name);
         if (entry.found_existing and entry.value_ptr.* != ordinal) return error.AmbiguousSqlColumn;
         entry.value_ptr.* = @intCast(ordinal);
+    }
+
+    // Unknown SQL literals and parameters take the type of a known HMAC
+    // operand. PostgreSQL prefers text when neither operand has a known type.
+    fn pgcryptoInput(self: *Binder, args: []const *const ast.Scalar, function: Function, depth: usize) !Type {
+        var kind: ?ast.ColumnType = if (rawCipher(function)) .bytea else null;
+        var nullable = false;
+        for (args, 0..) |arg, i| {
+            const input = try self.infer(arg, depth + 1);
+            nullable = nullable or input.nullable;
+            if (arg.* == .literal and arg.literal == .string) continue;
+            const actual = input.kind orelse continue;
+            if (function == .gen_random_bytes or (function == .gen_salt and i == 1)) {
+                if (actual != .integer or (input.element_type != null and input.element_type != .int16 and input.element_type != .int32))
+                    return error.SqlUndefinedFunction;
+            } else if (function == .crypt or function == .gen_salt or i == args.len - 1) {
+                if (actual != .string) return error.SqlUndefinedFunction;
+            } else {
+                if (actual != .string and actual != .bytea) return error.SqlUndefinedFunction;
+                if (kind != null and kind != actual) return error.SqlUndefinedFunction;
+                kind = actual;
+            }
+        }
+        return .{ .kind = if (function == .gen_random_bytes) .integer else kind orelse .string, .nullable = nullable };
     }
 
     fn infer(self: *Binder, expression: *const ast.Scalar, depth: usize) anyerror!Type {
@@ -4611,16 +4710,27 @@ const Binder = struct {
                     // dates/unknowns alone cannot choose an exact timestamp.
                     break :blk .{ .kind = .datetime, .temporal_kind = stamp orelse .timestamp_tz, .nullable = nullable };
                 }
-                if (function == .convert_from or function == .convert_to) {
+                if (rawCipher(function) or function == .crypt or function == .gen_salt or function == .digest or function == .hmac or function == .gen_random_bytes) {
+                    const input = try self.pgcryptoInput(call.args, function, depth);
+                    if (function == .crypt or function == .gen_salt) break :blk .{ .kind = .string, .element_type = .text, .nullable = input.nullable };
+                    break :blk .{ .kind = .bytea, .nullable = input.nullable };
+                }
+                const pgp = pgpSignature(function);
+                const binary_input = function == .convert_from or function == .armor or function == .pgp_key_id;
+                if (pgp != null or binary_input or function == .convert_to or function == .dearmor) {
+                    const first: ast.ColumnType = if (pgp) |sig| sig.input else if (binary_input) .bytea else .string;
+                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input) .string else .bytea;
                     var nullable = false;
                     for (call.args, 0..) |arg, i| {
                         const input = try self.infer(arg, depth + 1);
-                        const desired: ast.ColumnType = if (i == 0 and function == .convert_from) .bytea else .string;
+                        const desired: ast.ColumnType = if (i == 0) first else if (i == 1 and pgp != null and pgp.?.public_key) .bytea else if (function == .armor) .array else .string;
                         const unknown = arg.* == .literal and arg.literal == .string;
                         if (input.kind != null and input.kind != desired and !unknown) return error.SqlUndefinedFunction;
+                        if (desired == .array and input.element_type != null and input.element_type != .text)
+                            return error.SqlUndefinedFunction;
                         nullable = nullable or input.nullable;
                     }
-                    break :blk .{ .kind = if (function == .convert_from) .string else .bytea, .nullable = nullable };
+                    break :blk .{ .kind = result, .nullable = nullable };
                 }
                 if (function == .gen_random_uuid) break :blk .{ .kind = .uuid, .element_type = .uuid, .nullable = false };
                 if (function == .uuidv7) {
@@ -5443,11 +5553,36 @@ const Binder = struct {
                 }
                 break :blk .{ .call = .{ .function = function, .args = args } };
             }
+            if (rawCipher(function) or function == .crypt or function == .gen_salt or function == .digest or function == .hmac or function == .gen_random_bytes) {
+                const input = try self.pgcryptoInput(call.args, function, depth);
+                for (call.args, args, 0..) |arg, *out, i| {
+                    const desired: ast.ColumnType = if (function == .gen_salt and i == 1)
+                        .integer
+                    else if (function == .gen_random_bytes or i != call.args.len - 1)
+                        input.kind.?
+                    else
+                        .string;
+                    const element: ?arrays.ElementType = switch (desired) {
+                        .integer => .int32,
+                        .bytea => null,
+                        else => .text,
+                    };
+                    if (desired != .string and arg.* == .literal and arg.literal == .string) {
+                        const coercion = try self.alloc.create(ast.Scalar);
+                        coercion.* = .{ .cast = .{ .operand = arg, .type = desired, .element_type = element } };
+                        out.* = try self.compileArrayContext(coercion, desired, element, depth + 1);
+                    } else out.* = try self.compileArrayContext(arg, desired, element, depth + 1);
+                }
+                break :blk .{ .call = .{ .function = function, .args = args } };
+            }
             const nested_constructor = function == .@"$array" and self.arrayChildren(call.args);
             for (call.args, args, 0..) |arg, *out, i| {
                 const desired: ?ast.ColumnType = switch (function) {
-                    .convert_from => if (i == 0) .bytea else .string,
-                    .convert_to => .string,
+                    .pgp_pub_encrypt => if (i == 1) .bytea else .string,
+                    .pgp_pub_encrypt_bytea => if (i < 2) .bytea else .string,
+                    .pgp_key_id, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
+                    .armor => if (i == 0) .bytea else .array,
+                    .dearmor, .convert_to, .pgp_sym_encrypt => .string,
                     .@"$record_validate" => .json,
                     .@"$record_field" => if (i == 0) .json else if (i == 1) .string else kind.kind,
                     .@"$like_escape" => if (i == 3) .boolean else .string,
@@ -5465,7 +5600,10 @@ const Binder = struct {
                     .@"$single" => if (i == 0) kind.kind else .integer,
                     .@"$pattern_quantified" => if (i == 0) .string else if (i == 1) .json else .boolean,
                     .@"$array_pattern_quantified" => if (i == 0) .string else if (i == 1) .array else .boolean,
-                    .lower, .upper, .length, .octet_length, .trim, .ltrim, .rtrim, .replace, .starts_with, .strpos, .bit_length, .reverse, .translate, .ascii => .string,
+                    // An untyped argument defaults to text. Preserve a resolved
+                    // bytea input so length never measures its display encoding.
+                    .length, .octet_length, .bit_length => if ((try self.infer(arg, depth + 1)).kind == .bytea) .bytea else .string,
+                    .lower, .upper, .trim, .ltrim, .rtrim, .replace, .starts_with, .strpos, .reverse, .translate, .ascii => .string,
                     .concat_ws => if (i == 0) .string else null,
                     .jsonb_typeof, .jsonb_array_length, .cosine_similarity => .json,
                     .term_coverage => .string,
@@ -5537,6 +5675,14 @@ const Binder = struct {
                     const coercion = try self.alloc.create(ast.Scalar);
                     coercion.* = .{ .cast = .{ .operand = arg, .type = desired.?, .element_type = kind.element_type } };
                     out.* = try self.compileArrayContext(coercion, desired, kind.element_type, depth + 1);
+                    continue;
+                }
+                if (function == .armor and i != 0) {
+                    if (arg.* == .literal and arg.literal == .string) {
+                        const coercion = try self.alloc.create(ast.Scalar);
+                        coercion.* = .{ .cast = .{ .operand = arg, .type = .array, .element_type = .text } };
+                        out.* = try self.compileArrayContext(coercion, .array, .text, depth + 1);
+                    } else out.* = try self.compileArrayContext(arg, .array, .text, depth + 1);
                     continue;
                 }
                 if (desired == .bytea and arg.* == .literal and arg.literal == .string) {
@@ -6114,6 +6260,16 @@ const Evaluator = struct {
 
     fn compareValues(self: *Evaluator, left: Datum, right: Datum) !std.math.Order {
         if (!left.sql_null and !right.sql_null and left.value == .string and right.value == .string) return self.compareJson(left.value, right.value);
+        // As for text, charge binary comparison bytes to the input
+        // allowance. The expression step limit is smaller than two
+        // supported managed BYTEA keys.
+        if (!left.sql_null and !right.sql_null and left.bytes() != null and right.bytes() != null) {
+            try self.workOwner().charge(1);
+            const remaining = self.limits.input_bytes -| self.inputBytes().*;
+            var work: json_order.Budget = .{ .remaining = remaining };
+            defer self.inputBytes().* += remaining - work.remaining;
+            return compareDatumsWithBudget(left, right, &work);
+        }
         var work = self.workBudget();
         return compareDatumsWithBudget(left, right, &work);
     }
@@ -6149,6 +6305,15 @@ const Evaluator = struct {
                 else => return array.quantified(element, .eq, .any, work),
             }
         }
+    }
+
+    fn parseBytes(self: *Evaluator, text: []const u8) !Datum {
+        const bytes = try Bytea.parseAlloc(self.alloc, text, self.limits.output_bytes -| self.outputBytes().*);
+        errdefer self.alloc.free(bytes);
+        try self.charge(bytes.len + @sizeOf(Bytea.Value));
+        const owned = try self.alloc.create(Bytea.Value);
+        owned.* = .{ .bytes = bytes };
+        return Datum.typedBytes(owned);
     }
 
     fn charge(self: *Evaluator, bytes: usize) !void {
@@ -6250,6 +6415,10 @@ const Evaluator = struct {
                 // not PostgreSQL text-format bytes. A JSON string stays a
                 // string even when its contents happen to be valid JSON text.
                 if (instruction.type.kind == .json) break :blk Datum.json(value);
+                if (instruction.type.kind == .bytea) {
+                    if (value != .string) return error.SqlTypeMismatch;
+                    break :blk try self.parseBytes(value.string);
+                }
                 if (instruction.type.enum_view != null) break :blk try @import("describe.zig").coerceDatumTyped(self.alloc, Datum.json(value), instruction.type);
                 if (instruction.type.kind != null) if (@import("range/value.zig").kindFromType(instruction.type.kind.?)) |range_kind| {
                     if (value != .string) return error.SqlTypeMismatch;
@@ -6312,11 +6481,7 @@ const Evaluator = struct {
                 if (cast.type == .bytea) {
                     if (datum.value != .string) return error.SqlCannotCoerce;
                     try self.workOwner().charge(datum.value.string.len);
-                    const bytes = try @import("bytea_value.zig").parseAlloc(self.alloc, datum.value.string, self.limits.output_bytes -| self.bytes);
-                    try self.charge(bytes.len + @sizeOf(@import("bytea_value.zig").Value));
-                    const owned = try self.alloc.create(@import("bytea_value.zig").Value);
-                    owned.* = .{ .bytes = bytes };
-                    break :blk Datum.typedBytes(owned);
+                    break :blk try self.parseBytes(datum.value.string);
                 }
                 if (datum.enumeration()) |atom| {
                     try datum.validateTemporal();
@@ -6705,6 +6870,16 @@ const Evaluator = struct {
                     owned.* = value.value;
                     break :blk Datum.typedNumeric(owned);
                 }
+                if ((call.function == .length or call.function == .octet_length or call.function == .bit_length) and
+                    self.program.instructions[call.args[0]].type.kind == .bytea)
+                {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    if (input.sql_null) break :blk .{};
+                    const bytes = input.bytes() orelse return error.SqlTypeMismatch;
+                    const scale: usize = if (call.function == .bit_length) 8 else 1;
+                    if (bytes.len > @as(usize, std.math.maxInt(i32)) / scale) return error.SqlNumericOutOfRange;
+                    break :blk Datum.json(.{ .integer = @intCast(bytes.len * scale) });
+                }
                 if (call.function == .uuid_extract_version or call.function == .uuid_extract_timestamp) {
                     const input = try self.runDatum(call.args[0], depth + 1);
                     if (input.sql_null) break :blk .{};
@@ -6719,6 +6894,173 @@ const Evaluator = struct {
                     const owned = try self.alloc.create(temporal.Value);
                     owned.* = .{ .timestamp_tz = timestamp };
                     break :blk Datum.typedTemporal(owned);
+                }
+                if (call.function == .crypt or call.function == .gen_salt) {
+                    const codec = @import("pgcrypto_crypt.zig");
+                    const first = try self.runDatum(call.args[0], depth + 1);
+                    const second = if (call.args.len == 2) try self.runDatum(call.args[1], depth + 1) else Datum.json(.{ .integer = 0 });
+                    if (first.sql_null or second.sql_null) break :blk .{};
+                    if (first.value != .string) return error.SqlTypeMismatch;
+                    var buffer: [codec.max_length]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &buffer);
+                    const result = if (call.function == .gen_salt) salt: {
+                        if (second.value != .integer) return error.SqlTypeMismatch;
+                        break :salt try codec.generate(&buffer, first.value.string, second.value.integer, self.limits.execution_io, self.workOwner());
+                    } else hashed: {
+                        if (second.value != .string) return error.SqlTypeMismatch;
+                        break :hashed try codec.hash(&buffer, first.value.string, second.value.string, self.workOwner());
+                    };
+                    try self.charge(result.len);
+                    break :blk Datum.json(.{ .string = try self.alloc.dupe(u8, result) });
+                }
+                if (rawCipher(call.function)) {
+                    const Cipher = @import("pgcrypto_cipher.zig").Cipher;
+                    var inputs: [4]Datum = undefined;
+                    var any_null = false;
+                    for (call.args, inputs[0..call.args.len]) |arg, *input| {
+                        input.* = try self.runDatum(arg, depth + 1);
+                        any_null = any_null or input.sql_null;
+                    }
+                    if (any_null) break :blk .{};
+                    const data = inputs[0].bytes() orelse return error.SqlTypeMismatch;
+                    const key = inputs[1].bytes() orelse return error.SqlTypeMismatch;
+                    const iv = if (call.args.len == 4) inputs[2].bytes() orelse return error.SqlTypeMismatch else "";
+                    const name = inputs[call.args.len - 1].value;
+                    if (name != .string) return error.SqlTypeMismatch;
+                    const decrypt = call.function == .decrypt or call.function == .decrypt_iv;
+                    const cipher = try Cipher.parse(name.string, decrypt, self.workOwner());
+                    const capacity = try cipher.capacity(data.len);
+                    try self.charge(@sizeOf(Bytea.Value));
+                    try self.charge(capacity);
+                    const owned = try self.alloc.create(Bytea.Value);
+                    errdefer self.alloc.destroy(owned);
+                    const bytes = try self.alloc.alloc(u8, capacity);
+                    errdefer self.alloc.free(bytes);
+                    const n = try cipher.transform(bytes, data, key, iv, self.workOwner());
+                    owned.* = .{ .bytes = bytes[0..n] };
+                    break :blk Datum.typedBytes(owned);
+                }
+                if (call.function == .digest or call.function == .hmac or call.function == .gen_random_bytes) {
+                    const codec = @import("pgcrypto_hash.zig");
+                    var inputs: [3]Datum = undefined;
+                    var any_null = false;
+                    for (call.args, inputs[0..call.args.len]) |arg, *input| {
+                        input.* = try self.runDatum(arg, depth + 1);
+                        any_null = any_null or input.sql_null;
+                    }
+                    if (any_null) break :blk .{};
+                    const random = call.function == .gen_random_bytes;
+                    const algorithm: ?codec.Algorithm = if (random) null else selected: {
+                        const name = inputs[call.args.len - 1].value;
+                        if (name != .string) return error.SqlTypeMismatch;
+                        break :selected try codec.Algorithm.parse(name.string);
+                    };
+                    const size = if (algorithm) |selected| selected.outputSize() else requested: {
+                        const count = inputs[0].value;
+                        if (count != .integer) return error.SqlTypeMismatch;
+                        if (count.integer < 1 or count.integer > 1024) return error.PgcryptoRandomByteCount;
+                        break :requested @as(usize, @intCast(count.integer));
+                    };
+                    try self.charge(size + @sizeOf(Bytea.Value));
+                    const bytes = try self.alloc.alloc(u8, size);
+                    errdefer {
+                        std.crypto.secureZero(u8, bytes);
+                        self.alloc.free(bytes);
+                    }
+                    if (algorithm) |selected| {
+                        const data = try cryptoBytes(inputs[0]);
+                        const key = if (call.function == .hmac) try cryptoBytes(inputs[1]) else null;
+                        try selected.compute(bytes, data, key, self.workOwner());
+                    } else {
+                        const io = self.limits.execution_io orelse return error.SqlEntropyUnavailable;
+                        try self.workOwner().charge(size);
+                        io.randomSecure(bytes) catch |err| switch (err) {
+                            error.Canceled => return error.Canceled,
+                            else => return error.SqlEntropyUnavailable,
+                        };
+                    }
+                    const owned = try self.alloc.create(Bytea.Value);
+                    owned.* = .{ .bytes = bytes };
+                    break :blk Datum.typedBytes(owned);
+                }
+                if (call.function == .pgp_key_id) {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    if (input.sql_null) break :blk .{};
+                    const data = input.bytes() orelse return error.SqlTypeMismatch;
+                    var id: [16]u8 = undefined;
+                    const text = try @import("pgcrypto_value.zig").keyId(data, &id, self.workOwner());
+                    try self.charge(text.len);
+                    break :blk Datum.json(.{ .string = try self.alloc.dupe(u8, text) });
+                }
+                if (call.function == .armor or call.function == .dearmor) {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    if (input.sql_null) break :blk .{};
+                    const codec = @import("pgcrypto_armor.zig");
+                    const limit = self.limits.output_bytes -| self.outputBytes().*;
+                    if (call.function == .armor) {
+                        const data = input.bytes() orelse return error.SqlTypeMismatch;
+                        const headers: ?codec.Headers = if (call.args.len == 3) headers: {
+                            const keys = try self.runDatum(call.args[1], depth + 1);
+                            const values = try self.runDatum(call.args[2], depth + 1);
+                            if (keys.sql_null or values.sql_null) break :blk .{};
+                            break :headers .{ .keys = keys.array orelse return error.SqlTypeMismatch, .values = values.array orelse return error.SqlTypeMismatch };
+                        } else null;
+                        const text = try codec.encode(self.alloc, data, headers, limit, self.workOwner());
+                        errdefer {
+                            std.crypto.secureZero(u8, text);
+                            self.alloc.free(text);
+                        }
+                        try self.charge(text.len);
+                        break :blk Datum.json(.{ .string = text });
+                    }
+                    if (input.value != .string) return error.SqlTypeMismatch;
+                    const bytes = try codec.decode(self.alloc, input.value.string, limit, self.workOwner());
+                    errdefer {
+                        std.crypto.secureZero(u8, bytes);
+                        self.alloc.free(bytes);
+                    }
+                    try self.charge(bytes.len + @sizeOf(Bytea.Value));
+                    const owned = try self.alloc.create(Bytea.Value);
+                    owned.* = .{ .bytes = bytes };
+                    break :blk Datum.typedBytes(owned);
+                }
+                if (pgpSignature(call.function)) |pgp| {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    const pass = try self.runDatum(call.args[1], depth + 1);
+                    if (input.sql_null or pass.sql_null) break :blk .{};
+                    if (!pgp.public_key and pass.value != .string) return error.SqlTypeMismatch;
+                    const value = if (pgp.input == .bytea) input.bytes() orelse return error.SqlTypeMismatch else if (input.value == .string) input.value.string else return error.SqlTypeMismatch;
+                    const codec = @import("pgcrypto_value.zig");
+                    const profile = if (call.args.len == 3) selected: {
+                        const options = try self.runDatum(call.args[2], depth + 1);
+                        if (options.sql_null) break :blk .{};
+                        if (options.value != .string) return error.SqlTypeMismatch;
+                        try self.workOwner().charge(options.value.string.len);
+                        break :selected try codec.parseOptionsFor(options.value.string, if (pgp.encrypting) .encrypt else .decrypt);
+                    } else codec.Options{};
+                    const limit = self.limits.output_bytes -| self.outputBytes().*;
+                    const bytes = if (pgp.encrypting) encrypted: {
+                        const io = self.limits.execution_io orelse return error.SqlEntropyUnavailable;
+                        var entropy: [codec.entropy_size]u8 = undefined;
+                        defer std.crypto.secureZero(u8, &entropy);
+                        io.randomSecure(&entropy) catch |err| switch (err) {
+                            error.Canceled => return error.Canceled,
+                            else => return error.SqlEntropyUnavailable,
+                        };
+                        const kind: codec.Kind = if (pgp.input == .bytea) .binary else .text;
+                        if (pgp.public_key) break :encrypted try codec.encryptPublic(self.alloc, profile, kind, value, pass.bytes() orelse return error.SqlTypeMismatch, &entropy, io, limit, self.workOwner());
+                        break :encrypted try codec.encrypt(self.alloc, profile, kind, value, pass.value.string, &entropy, limit, self.workOwner());
+                    } else try codec.decryptWithOptions(self.alloc, profile, if (pgp.result == .bytea) .binary else .text, value, pass.value.string, limit, self.workOwner());
+                    errdefer {
+                        std.crypto.secureZero(u8, bytes);
+                        self.alloc.free(bytes);
+                    }
+                    try self.charge(bytes.len);
+                    if (pgp.result == .string) break :blk Datum.json(.{ .string = bytes });
+                    try self.charge(@sizeOf(Bytea.Value));
+                    const owned = try self.alloc.create(Bytea.Value);
+                    owned.* = .{ .bytes = bytes };
+                    break :blk Datum.typedBytes(owned);
                 }
                 if (call.function == .convert_from or call.function == .convert_to) {
                     const input = try self.runDatum(call.args[0], depth + 1);
@@ -11490,6 +11832,31 @@ test "SQL database cast assignment carries numeric typmods through inference and
     try std.testing.expectEqualStrings("123.46", try @import("numeric/value.zig").format(&context, rounded.numeric.?.*));
 }
 
+test "SQL bytea length overloads preserve binary, null and text semantics" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]struct { sql: []const u8, expected: ?i64 }{
+        .{ .sql = "length('\\x00ff'::bytea)", .expected = 2 },
+        .{ .sql = "octet_length('\\x'::bytea)", .expected = 0 },
+        .{ .sql = "bit_length('\\x00ff'::bytea)", .expected = 16 },
+        .{ .sql = "octet_length(NULL::bytea)", .expected = null },
+        .{ .sql = "length('é')", .expected = 1 },
+        .{ .sql = "octet_length('é')", .expected = 2 },
+    }) |case| {
+        var parsed = try @import("compiler.zig").compileScalar(a, case.sql, .{});
+        defer parsed.deinit();
+        var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+        defer bound.deinit();
+        try std.testing.expect(bound.output_type.element_type == .int32);
+        const result = try bound.evaluate(arena.allocator(), &.{}, &.{}, .{});
+        if (case.expected) |expected|
+            try std.testing.expectEqual(expected, result.value.integer)
+        else
+            try std.testing.expect(result.sql_null);
+    }
+}
+
 test "SQL bytea conversions own typed parameters and compose with JSON predicates" {
     _ = @import("bytea_value.zig");
     _ = @import("text_conversion.zig");
@@ -11877,4 +12244,133 @@ test "SQL document view deferred read failures obey CASE COALESCE and actual loa
     }
     // Allocation/cancellation/IO/authorization can never become row data.
     for ([_]anyerror{ error.OutOfMemory, error.QueryCanceled, error.Forbidden, error.StorageBusy }) |cause| try std.testing.expect(ReadFailure.fromError(cause) == null);
+}
+
+test "pgcrypto bcrypt SQL observes strict NULLs, volatility and entropy" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try std.testing.expectEqual(Volatility.@"volatile", Function.gen_salt.volatility());
+    try std.testing.expectEqual(Volatility.immutable, Function.crypt.volatility());
+    var parsed = try @import("compiler.zig").compileScalar(a, "crypt('sample',gen_salt('BF','4'))", .{});
+    defer parsed.deinit();
+    var program = try bind(a, parsed.expression, &.{}, &.{}, .{});
+    defer program.deinit();
+    try std.testing.expectError(error.SqlEntropyUnavailable, program.evaluate(arena.allocator(), &.{}, &.{}, .{}));
+    const result = try program.evaluate(arena.allocator(), &.{}, &.{}, .{ .execution_io = std.testing.io });
+    try std.testing.expectEqualStrings("$2a$04$", result.value.string[0..7]);
+    try std.testing.expectEqual(@as(usize, 60), result.value.string.len);
+    for ([_][]const u8{ "crypt(NULL,'invalid')", "gen_salt(NULL,3)", "gen_salt('bf',NULL)" }) |sql| {
+        var nullable = try @import("compiler.zig").compileScalar(a, sql, .{});
+        defer nullable.deinit();
+        var bound = try bind(a, nullable.expression, &.{}, &.{}, .{});
+        defer bound.deinit();
+        try std.testing.expect((try bound.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
+}
+
+test "pgcrypto raw cipher binds bytea arguments and evaluates without entropy" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "decrypt(encrypt($1::bytea,'key','aes'),'key','aes')",
+        "decrypt_iv(encrypt_iv($1::bytea,'key','iv','aes-cfb'),'key','iv','aes-cfb')",
+    }) |sql| {
+        var compiled = try @import("compiler.zig").compileScalar(a, sql, .{});
+        defer compiled.deinit();
+        var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        const params = [_]Json{.{ .string = "\\x00ff01" }};
+        const result = try program.evaluate(arena.allocator(), &.{}, &params, .{});
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 1 }, result.bytes().?);
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{.null}, .{})).sql_null);
+        try std.testing.expectError(error.SqlProgramLimitExceeded, program.evaluate(arena.allocator(), &.{}, &params, .{ .output_bytes = 1 }));
+    }
+}
+
+test "pgcrypto SQL functions bind typed values and require entropy only for non-null encryption" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const cases = [_]struct { sql: []const u8, expected: []const u8, binary: bool }{
+        .{ .sql = "pgp_key_id(pgp_sym_encrypt('message', 'pw'))", .expected = "SYMKEY", .binary = false },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('snow 雪', 'pw'), 'pw')", .expected = "snow 雪", .binary = false },
+        .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('mode', 'pw'), 'pw', 's2k-mode=0')", .expected = "mode", .binary = false },
+        .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw'), 'pw', 's2k-mode=1')", .expected = &.{ 0, 255, 1 }, .binary = true },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('rotated', 'pw', 'cipher-algo=aes256'), 'pw', 'cipher-algo=aes128')", .expected = "rotated", .binary = false },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('left' || chr(10) || 'right', 'pw', 'convert-crlf=1'), 'pw', 'convert-crlf=1')", .expected = "left\nright", .binary = false },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('left' || chr(10) || 'right', 'pw', 'convert-crlf=1'), 'pw')", .expected = "left\r\nright", .binary = false },
+        .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw', 'cipher-algo=aes256,s2k-digest-algo=sha256'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
+    };
+    for (cases) |case| {
+        var compiled = try @import("compiler.zig").compileScalar(a, case.sql, .{});
+        defer compiled.deinit();
+        var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        const params: []const Json = if (case.binary) &.{.{ .string = "\\x00ff01" }} else &.{};
+        try std.testing.expectError(error.SqlEntropyUnavailable, program.evaluate(arena.allocator(), &.{}, params, .{}));
+        const result = try program.evaluate(arena.allocator(), &.{}, params, .{ .execution_io = std.testing.io });
+        try std.testing.expectEqualSlices(u8, case.expected, if (case.binary) result.bytes().? else result.value.string);
+        try std.testing.expectError(error.SqlProgramLimitExceeded, program.evaluate(arena.allocator(), &.{}, params, .{ .execution_io = std.testing.io, .steps = 64 }));
+    }
+    var compiled = try @import("compiler.zig").compileScalar(a, "pgp_sym_encrypt(NULL::text, 'pw')", .{});
+    defer compiled.deinit();
+    var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+    defer program.deinit();
+    try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+}
+
+test "pgcrypto hash and random byte calls honor typed results and execution limits" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]struct { sql: []const u8, expected_hex: []const u8 }{
+        .{ .sql = "digest('abc', 'SM3')", .expected_hex = "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0" },
+        .{ .sql = "hmac('abc', 'key', 'sm3')", .expected_hex = "28e63256e7c5a087b1f073265dc53092163f7b82729735d06f28f10af9d52393" },
+        .{ .sql = "digest('abc', 'md5-sha1')", .expected_hex = "900150983cd24fb0d6963f7d28e17f72a9993e364706816aba3e25717850c26c9cd0d89d" },
+        .{ .sql = "hmac('abc', 'key', 'MD5-SHA1')", .expected_hex = "a76e5cc4bdaa99b87cc7de69e0606e7d74fd2771909f120bb3b9a4649bb99bea2b4cec32" },
+        .{ .sql = "digest('abc', 'SHA-256')", .expected_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+        .{ .sql = "hmac('abc', 'key'::bytea, 'SHA-224')", .expected_hex = "f524670b7e34f31467de0aa96593861cf65117d414fb2d86158d760e" },
+    }) |case| {
+        var parsed = try @import("compiler.zig").compileScalar(a, case.sql, .{});
+        defer parsed.deinit();
+        var program = try bind(a, parsed.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        var expected: [64]u8 = undefined;
+        const expected_bytes = try std.fmt.hexToBytes(expected[0 .. case.expected_hex.len / 2], case.expected_hex);
+        const value = try program.evaluate(allocator, &.{}, &.{}, .{});
+        try std.testing.expectEqualSlices(u8, expected_bytes, value.bytes().?);
+        try std.testing.expectError(error.SqlProgramLimitExceeded, program.evaluate(allocator, &.{}, &.{}, .{ .output_bytes = 0 }));
+    }
+    var parsed = try @import("compiler.zig").compileScalar(a, "gen_random_bytes('32')", .{});
+    defer parsed.deinit();
+    var program = try bind(a, parsed.expression, &.{}, &.{}, .{});
+    defer program.deinit();
+    try std.testing.expectEqual(Volatility.@"volatile", Function.gen_random_bytes.volatility());
+    try std.testing.expectError(error.SqlEntropyUnavailable, program.evaluate(allocator, &.{}, &.{}, .{}));
+    const first = (try program.evaluate(allocator, &.{}, &.{}, .{ .execution_io = std.testing.io })).bytes().?;
+    const second = (try program.evaluate(allocator, &.{}, &.{}, .{ .execution_io = std.testing.io })).bytes().?;
+    try std.testing.expectEqual(@as(usize, 32), first.len);
+    try std.testing.expectEqual(first.len, second.len);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+}
+
+test "SQL binary comparison charges cumulative input and expression steps separately" {
+    const value: ByteaValue = .{ .bytes = "wide" };
+    const key = Datum.typedBytes(&value);
+    var vm: Evaluator = .{
+        .program = undefined,
+        .alloc = std.testing.allocator,
+        .cells = &.{},
+        .parameters = &.{},
+        .limits = .{ .steps = 2, .input_bytes = 16 },
+    };
+    try std.testing.expectEqual(std.math.Order.eq, try vm.compareValues(key, key));
+    try std.testing.expectEqual(1, vm.remainingSteps());
+    try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
+    vm.limits.input_bytes = 128;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
 }

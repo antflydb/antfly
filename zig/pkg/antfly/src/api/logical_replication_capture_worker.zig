@@ -25,7 +25,9 @@ pub const suffix = "/publication-capture";
 pub const budget_header = "x-antfly-publication-capture-budget-ms";
 pub const max_budget_ms = 5_000;
 pub const max_request_bytes = 32 * 1024;
-pub const max_response_bytes = 32 * 1024;
+pub const max_response_bytes = 32 * 1024 +
+    @sizeOf(@import("../metadata/detached_proof.zig").EncodedSignature) +
+    ",\"logical_collection_mldsa87\":\"\"".len;
 
 pub fn ownerGroup(request: Capture.Request) !u64 {
     return switch (request) {

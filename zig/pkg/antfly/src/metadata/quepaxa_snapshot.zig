@@ -18,6 +18,27 @@
 //! Authenticated, prefix-checked metadata projection checkpoints.
 const std = @import("std");
 const A = std.mem.Allocator;
+const protected = @import("../raft/storage/snapshot_payload_encryption.zig");
+
+pub fn requiredPrefix(cfg: anytype) !?[]const u8 {
+    var owner: [128]u8 = undefined;
+    return if (try protection(&owner, cfg) != null) &protected.protected_prefix else null;
+}
+
+/// A sealed generation is copied verbatim by any voter in this incarnation.
+/// Its envelope is scoped to the catalog, and the inner authenticated cut
+/// independently binds the committed prefix used to admit a transfer.
+pub fn protection(owner: []u8, cfg: anytype) !?protected.Config {
+    const wal = @import("../storage/wal_runtime.zig");
+    const path = try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING") orelse
+        try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING") orelse return null;
+    const incarnation = cfg.incarnation orelse return error.InvalidReplicaEnrollment;
+    return .{
+        .owner = try std.fmt.bufPrint(owner, "quepaxa/catalog/{x}/{x}", .{ cfg.group, &incarnation }),
+        .keyring_path = path,
+    };
+}
+
 const checkpoint = @import("replication_checkpoint");
 
 // The native snapshot is followed by its authenticated cut. Appending this
@@ -73,20 +94,48 @@ pub const Snapshot = struct {
 
     pub const FileImage = struct {
         io: std.Io,
-        mapping: std.Io.File.MemoryMap,
+        mapping: ?std.Io.File.MemoryMap = null,
+        owned: ?struct { a: A, bytes: []u8 } = null,
         snapshot: Snapshot,
 
         pub fn encoded(self: FileImage) []const u8 {
-            return self.mapping.memory;
+            return if (self.owned) |buffer| buffer.bytes else self.mapping.?.memory;
         }
 
         pub fn deinit(self: *FileImage) void {
-            const file = self.mapping.file;
-            self.mapping.destroy(self.io);
-            file.close(self.io);
+            if (self.owned) |buffer| {
+                std.crypto.secureZero(u8, buffer.bytes);
+                buffer.a.free(buffer.bytes);
+            } else {
+                const file = self.mapping.?.file;
+                self.mapping.?.destroy(self.io);
+                file.close(self.io);
+            }
             self.* = undefined;
         }
     };
+
+    pub fn openGeneration(a: A, io: std.Io, dir: std.Io.Dir, name: []const u8, group: u64, index: u64, epoch: u64, key: [32]u8, limit: u64, policy: ?protected.Config) !FileImage {
+        const config = policy orelse return openFile(io, dir, name, group, key, limit);
+        const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+        defer file.close(io);
+        if (try file.length(io) > limit) return error.SnapshotTooLarge;
+        var opened = try protected.Open.init(a, file, io, index, epoch, config);
+        defer opened.deinit();
+        const receipt = opened.h.receipt;
+        if (receipt.manifest_len != 0 or receipt.payload_len <= footer_size or receipt.payload_len > limit)
+            return error.InvalidMetadataSnapshot;
+        const bytes = try a.alloc(u8, std.math.cast(usize, receipt.payload_len) orelse return error.SnapshotTooLarge);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            a.free(bytes);
+        }
+        const app = try opened.body(a, bytes, @as(@import("antfly_local_sources").api_operation.RequestContext, .{}));
+        defer a.free(app);
+        const snapshot = try open(bytes, group, key);
+        if (snapshot.index != index) return error.InvalidMetadataSnapshot;
+        return .{ .io = io, .owned = .{ .a = a, .bytes = bytes }, .snapshot = snapshot };
+    }
 
     /// The generation owns the immutable checkpoint file. Borrow the bytes
     /// for authentication and application without a second heap image.
@@ -116,24 +165,55 @@ pub const Pinned = struct {
         self.source.deinit();
     }
 
+    pub fn writeGeneration(self: Pinned, a: A, io: std.Io, file: std.Io.File, epoch: u64, key: [32]u8, limit: u64, policy: ?protected.Config) !void {
+        const config = policy orelse return self.writeFile(a, io, file, key, limit);
+        if (limit <= Snapshot.footer_size) return error.SnapshotTooLarge;
+        // Pinning makes this a repeatable read. Measure without buffering the
+        // encoded checkpoint, then stream straight into authenticated blocks.
+        var discard = std.Io.Writer.Discarding.init(&.{});
+        const payload_len = try self.source.writeTo(a, &discard.writer, limit - Snapshot.footer_size);
+        const Source = struct {
+            pin: Pinned,
+            alloc: A,
+            signing_key: [32]u8,
+            payload_len: u64,
+
+            pub fn len(source: @This()) u64 {
+                return source.payload_len + Snapshot.footer_size;
+            }
+
+            pub fn writeTo(source: @This(), writer: *std.Io.Writer) !void {
+                const written = try source.pin.writeEncoded(source.alloc, writer, source.signing_key, source.len());
+                if (written != source.len()) return error.InvalidMetadataSnapshot;
+            }
+        };
+        _ = try protected.writeFile(a, io, file, config, self.index, epoch, Source{ .pin = self, .alloc = a, .signing_key = key, .payload_len = payload_len }, "");
+        if (try file.length(io) > limit) return error.SnapshotTooLarge;
+    }
+
     /// The caller owns a fresh generation file and syncs it before selecting
     /// the generation. Authenticate bytes as they are written to disk.
     pub fn writeFile(self: Pinned, a: A, io: std.Io, file: std.Io.File, key: [32]u8, limit: u64) !void {
+        var file_writer = file.writerStreaming(io, &.{});
+        const len = self.writeEncoded(a, &file_writer.interface, key, limit) catch |err| return file_writer.err orelse err;
+        if (try file.length(io) != len) return error.InvalidMetadataSnapshot;
+    }
+
+    fn writeEncoded(self: Pinned, a: A, writer: *std.Io.Writer, key: [32]u8, limit: u64) !u64 {
         if (limit <= Snapshot.footer_size) return error.SnapshotTooLarge;
         var footer: [Snapshot.footer_size]u8 = undefined;
         Snapshot.footerHeader(&footer, self.group, self.index, self.prefix);
-        var file_writer = file.writerStreaming(io, &.{});
         var buffer: [64 * 1024]u8 = undefined;
-        var out = std.Io.Writer.Hashed(Snapshot.Hmac).initHasher(&file_writer.interface, Snapshot.startTag(key, footer[0..56]), &buffer);
-        const payload_len = self.source.writeTo(a, &out.writer, limit - Snapshot.footer_size) catch |err|
-            return file_writer.err orelse err;
+        defer std.crypto.secureZero(u8, &buffer);
+        var out = std.Io.Writer.Hashed(Snapshot.Hmac).initHasher(writer, Snapshot.startTag(key, footer[0..56]), &buffer);
+        const payload_len = try self.source.writeTo(a, &out.writer, limit - Snapshot.footer_size);
         if (payload_len == 0) return error.InvalidMetadataSnapshot;
         const len = try std.math.add(u64, payload_len, Snapshot.footer_size);
         if (len > limit) return error.SnapshotTooLarge;
-        out.writer.flush() catch |err| return file_writer.err orelse err;
+        try out.writer.flush();
         footer[56..88].* = out.hasher.finalResult();
-        file_writer.interface.writeAll(&footer) catch |err| return file_writer.err orelse err;
-        if (try file.length(io) != len) return error.InvalidMetadataSnapshot;
+        try writer.writeAll(&footer);
+        return len;
     }
 };
 
@@ -237,6 +317,32 @@ test "file checkpoint preserves metadata snapshot encoding and authenticates the
         try std.testing.expectEqual(pin.prefix, image.snapshot.prefix);
         try std.testing.expectEqualSlices(u8, &bytes, image.snapshot.payload);
     }
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "keyring", a);
+    defer a.free(path);
+    const policy: protected.Config = .{ .owner = "quepaxa/catalog/5/test", .keyring_path = path };
+    const limit = 256 * 1024;
+    {
+        const file = try tmp.dir.createFile(io, "sealed", .{ .read = true, .exclusive = true });
+        defer file.close(io);
+        try pin.writeGeneration(a, io, file, 3, key, limit, policy);
+        const raw = try a.alloc(u8, @intCast(try file.length(io)));
+        defer a.free(raw);
+        try std.testing.expectEqual(raw.len, try file.readPositionalAll(io, raw, 0));
+        try std.testing.expect(std.mem.indexOf(u8, raw, bytes[0..128]) == null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, Snapshot.magic) == null);
+    }
+    {
+        var image = try Snapshot.openGeneration(a, io, tmp.dir, "sealed", pin.group, pin.index, 3, key, limit, policy);
+        defer image.deinit();
+        try std.testing.expectEqualSlices(u8, expected, image.encoded());
+        try std.testing.expectEqualSlices(u8, &bytes, image.snapshot.payload);
+    }
+    try std.testing.expectError(error.InvalidSnapshotPayloadHeader, Snapshot.openGeneration(a, io, tmp.dir, "checkpoint", pin.group, pin.index, 3, key, limit, policy));
+    try std.testing.expectError(error.SnapshotPayloadIdentityMismatch, Snapshot.openGeneration(a, io, tmp.dir, "sealed", pin.group, pin.index, 4, key, limit, policy));
+    try std.testing.expectError(error.CorruptInput, Snapshot.openGeneration(a, io, tmp.dir, "sealed", pin.group, pin.index, 3, key, limit, .{ .owner = "quepaxa/catalog/5/other", .keyring_path = path }));
     try std.testing.expectError(error.SnapshotTooLarge, Snapshot.openFile(io, tmp.dir, "checkpoint", pin.group, key, expected.len - 1));
     try std.testing.expectError(error.InvalidMetadataSnapshot, Snapshot.openFile(io, tmp.dir, "checkpoint", pin.group + 1, key, expected.len));
     {

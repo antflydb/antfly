@@ -4399,8 +4399,8 @@ const ScopedReplay = struct {
                 }
                 return err;
             };
-            for (self.retry_events.items) |event| std.log.info("extraction reprocess deferred doc_key={s} artifact={s} accepted_sequence={d} retry_at_ms={d} stage={s} error={s}", .{
-                event.document.slice(),                                        event.artifact.slice(), event.sequence, event.observation.retry_at_ms, @tagName(event.observation.stage orelse .enrichment),
+            for (self.retry_events.items) |event| std.log.info("extraction reprocess deferred doc_key_bytes={d} artifact={s} accepted_sequence={d} retry_at_ms={d} stage={s} error={s}", .{
+                event.document.slice().len,                                    event.artifact.slice(), event.sequence, event.observation.retry_at_ms, @tagName(event.observation.stage orelse .enrichment),
                 if (event.observation.error_code) |code| code.slice() else "",
             });
             clearReprocessRetryEvents(runtime.alloc, &self.retry_events);
@@ -4661,7 +4661,7 @@ fn workerLoopRetryScopeIfAllowed(runtime: *EnrichmentRuntime, err: anyerror) ?Wo
     // bad source can stop every sibling index before the next pass parks that
     // source in the repair ledger. Errors without that one-shot authorization
     // are pipeline failures and retain the generation-wide no-progress cap.
-    const request_owned = runtime.retry_error_has_request_identity and
+    const request_owned = !requiresPipelineRetry(err) and runtime.retry_error_has_request_identity and
         runtime.active_failure_fingerprint != 0;
     runtime.retry_error_has_request_identity = false;
     if (request_owned) {
@@ -4787,10 +4787,93 @@ fn isEnrichmentProgressPending(err: anyerror) bool {
     return err == error.EnrichmentSourceChanged or err == error.IntentConflict or err == error.ArtifactPublicationPending or isGraphRecoveryPending(err);
 }
 
+// A voter can lose its work lease between dependency registration and
+// publication. Keep the replay cursor pinned and apply the bounded pipeline
+// budget even if an earlier request left a retry authorization behind.
+fn requiresPipelineRetry(err: anyerror) bool {
+    return err == error.ArtifactCatalogDrift or err == error.ContextDependencyNotOwner or err == error.NotLeader;
+}
+
 fn isEnrichmentControlError(err: anyerror) bool {
+    // A producer can observe the new local plan before its ordered catalog
+    // activates. Let handleWorkerLoopError verify that transition. Parking
+    // drift as a document failure would poison every downstream producer.
+    if (requiresPipelineRetry(err)) return true;
     return err == error.EnrichmentRetryAborted or err == error.Cancelled or err == error.Canceled or
         err == error.EnrichmentWaitCanceled or err == error.EnrichmentWaitTimeout or
         err == error.EnrichmentRetryInProgress or err == error.UncancellableInferenceProvider or isEnrichmentProgressPending(err);
+}
+
+test "enrichment voter handoff cannot park a document or bypass the pipeline retry cap" {
+    for ([_]anyerror{ error.ContextDependencyNotOwner, error.NotLeader }) |err| {
+        var runtime = EnrichmentRuntime{
+            .alloc = std.testing.allocator,
+            .io_impl = null,
+            .store = undefined,
+            .owns_store = false,
+            .change_journal = undefined,
+            .replay_source = undefined,
+            .index_manager = undefined,
+            .write_ctx = undefined,
+            .write_fn = undefined,
+            .notify_ctx = undefined,
+            .notify_fn = undefined,
+            .config = .{ .worker_retry_max_attempts = 2 },
+            .ownership = undefined,
+        };
+        var scope = FailureScope{};
+        scope.enter(101);
+        runtime.active_failure_fingerprint = 101;
+        runtime.retry_error_has_request_identity = true;
+        try std.testing.expectEqual(EnrichmentErrorDisposition.retryable_request, enrichmentErrorDisposition(err));
+        try std.testing.expectEqual(err, FailureScope.assetPublicationFailure(&scope, err));
+        try std.testing.expect(!scope.publication_failed);
+        try std.testing.expect(try scope.shouldYield(&runtime, err));
+        try std.testing.expectEqual(WorkerRetryScope.pipeline, workerLoopRetryScopeIfAllowed(&runtime, err).?);
+        try std.testing.expect(!runtime.retry_error_has_request_identity);
+        runtime.consecutive_retry_count = 1;
+        try std.testing.expect(!workerLoopRetryBudgetAllowsYield(&runtime, err));
+    }
+    try std.testing.expect(!isEnrichmentControlError(error.StoredDestinationAuthorizationRevoked));
+}
+
+test "enrichment catalog drift never spends a document retry or parks its consumers" {
+    var runtime = EnrichmentRuntime{
+        .alloc = std.testing.allocator,
+        .io_impl = null,
+        .store = undefined,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = undefined,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{ .worker_retry_max_attempts = 2 },
+        .ownership = undefined,
+    };
+    const drift = error.ArtifactCatalogDrift;
+    runtime.active_failure_fingerprint = 101;
+    runtime.retry_failure_fingerprint = 101;
+    runtime.retry_failure_count = 1;
+    var scope = FailureScope{};
+    scope.enter(101);
+    try std.testing.expect(!try scope.shouldYield(&runtime, error.EmbedRateLimited));
+    try std.testing.expect(try scope.shouldYield(&runtime, drift));
+    try std.testing.expect(shouldYieldRequestErrorFor(&runtime, 101, drift));
+    try std.testing.expect(shouldYieldRequestError(&runtime, drift));
+
+    // Only confirmed catalog convergence is a publication wait. An
+    // unexplained mismatch still hits the bounded pipeline supervisor,
+    // even when a preceding provider left a request authorization behind.
+    runtime.retry_error_has_request_identity = true;
+    try std.testing.expect(!isEnrichmentProgressPending(drift));
+    try std.testing.expectEqual(WorkerRetryScope.pipeline, workerLoopRetryScopeIfAllowed(&runtime, drift).?);
+    try std.testing.expect(!runtime.retry_error_has_request_identity);
+    runtime.consecutive_retry_count = 1;
+    try std.testing.expect(!workerLoopRetryBudgetAllowsYield(&runtime, drift));
+    try std.testing.expect(workerLoopRetryBudgetAllowsYield(&runtime, error.ArtifactPublicationPending));
 }
 
 test "commit requirements prepared sources defer background publication without terminal failure" {
@@ -9615,6 +9698,8 @@ const UnsupportedEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_embeddings: ?*const fn (*anyopaque, LocalEmbeddings) anyerror!void = null,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -10174,6 +10259,8 @@ const PlatformEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_embeddings: ?*const fn (*anyopaque, LocalEmbeddings) anyerror!void = null,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -11996,7 +12083,24 @@ test "post-provider caller deadline records a metric without changing admission"
 
 const FailedReplay = struct { generation: u64, through: u64 };
 
-fn handleWorkerLoopError(runtime: *EnrichmentRuntime, io: Io, err: anyerror, failed: ?FailedReplay) void {
+// Ordered reconciliation changes physical indexes before the declaration
+// commits. Check only on drift and only at the worker boundary. A mismatch
+// never permits an output, advances the cursor or changes apply validation.
+fn awaitingProducerCatalog(runtime: *EnrichmentRuntime) !bool {
+    if (runtime.artifact_publication_dispatcher == null) return false;
+    var read = try runtime.store.beginRead();
+    defer read.abort();
+    const active = (try ordered_publication.authority(&read)) orelse return false;
+    var plan = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    return @import("../artifact_inventory.zig").producerCatalogPending(runtime.alloc, &read, active, plan.plan());
+}
+
+fn handleWorkerLoopError(runtime: *EnrichmentRuntime, io: Io, cause: anyerror, failed: ?FailedReplay) void {
+    const err: anyerror = if (cause == error.ArtifactCatalogDrift and (awaitingProducerCatalog(runtime) catch false))
+        error.ArtifactPublicationPending
+    else
+        cause;
     if (err == error.EnrichmentRetryAborted and runtimeShuttingDown(runtime)) return;
     if (enrichmentErrorDisposition(err) == .retryable_request) {
         if (workerLoopRetryScopeIfAllowed(runtime, err)) |scope| {
@@ -12336,7 +12440,7 @@ fn recordIsolatedRequestErrorGuarded(runtime: *EnrichmentRuntime, window: ?*Gene
     proof: ?MediaFailureProof = null,
     unpublished_children: []const []const u8 = &.{},
 }) !void {
-    std.log.warn("enrichment request failed index={s} artifact={s} doc_key={s} doc_key_bytes={d}: {s}", .{ request.index_name, requestEmbeddingName(request), request.doc_key[0..@min(request.doc_key.len, 256)], request.doc_key.len, error_name });
+    std.log.warn("enrichment request failed index={s} artifact={s} doc_key_bytes={d}: {s}", .{ request.index_name, requestEmbeddingName(request), request.doc_key.len, error_name });
     const owned_indexes = if (runtime.coverage_apply_mutex != null)
         try affectedIndexesForOutputsAlloc(runtime, request, details.unpublished_children)
     else
@@ -20643,7 +20747,7 @@ fn processAsset(
         // leaves untouched: bind the publication to the rendered context so
         // a different context is a distinct, publishable input.
         if (context_publish) |publish| {
-            token.execution_identity = contextExecutionIdentity(&publish.resolution.rendered.fingerprint);
+            token.execution_identity = context_dependency_store.contextExecutionIdentity(&publish.resolution.rendered.fingerprint);
             token.execution_bound = true;
         }
         const settled = settled: {
@@ -20855,21 +20959,9 @@ const ContextDependencyFence = struct {
     artifact: []const u8,
     publish: *const ContextPublish,
     new_version: bool,
+    output_digest: ?[32]u8 = null,
     producer_recipe: ?[32]u8 = null,
 };
-
-/// Register-before-read capture. Returns null when the request already
-/// recorded an explicit failure (budget overflow, missing required input).
-/// Ordered publication identity of a context-source dependent built from
-/// context with this rendered fingerprint.
-fn contextExecutionIdentity(fingerprint: *const enrichment_context_sources.Digest) [32]u8 {
-    var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly-context-sources-execution-v1\x00");
-    hash.update(fingerprint);
-    var out: [32]u8 = undefined;
-    hash.final(&out);
-    return out;
-}
 
 // A pinned route owns the parsed declaration on the normal path. An
 // ordered, legacy or ad hoc request can supply its own declaration.
@@ -20883,6 +20975,7 @@ fn contextPlan(arena: *std.heap.ArenaAllocator, scratch: Allocator, pinned: ?*co
     };
 }
 
+/// Register before reading and return null if a failure is already recorded.
 fn captureContextSources(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -20911,6 +21004,9 @@ fn captureContextSources(
     defer alloc.free(tuples);
     var capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
     const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+    const limits: context_resolution.Limits = .{
+        .capture_document_rows = reader.capture_document_rows and runtime.index_manager.context_committer == null,
+    };
     // Traversal discovers subscriptions only while reading (graph nodes and
     // members, top-N boundaries). Register what was discovered, then re-read
     // and require an identical result: any change between the first read
@@ -20918,7 +21014,7 @@ fn captureContextSources(
     // change finds the registration and advances the fenced generation.
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
             error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding, error.ContextGraphUnavailable, error.ContextSearchUnavailable => {
                 recordContextFailure(runtime, request, artifact_name, capture, tuples, config_digest, @errorName(err)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
                 recordIsolatedRequestErrorNamed(runtime, window, request, @errorName(err), scope.attemptNumber(runtime)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
@@ -20936,7 +21032,7 @@ fn captureContextSources(
             const merged = try enrichment_context_sources.unionTuplesAlloc(alloc, tuples, resolution.tuples);
             defer alloc.free(merged);
             capture = registerContextDependencies(runtime, request.doc_key, artifact_name, merged, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
-            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
                 error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding => continue,
                 else => return err,
             };
@@ -21030,19 +21126,21 @@ fn recordContextFailure(
 /// Publish captured dependencies inside the caller's guarded batch. A
 /// superseded generation means an input changed after the context read; the
 /// invalidation already re-queued the document, so this output must not land.
-fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence) !void {
+fn planContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence, plan: *context_dependency_store.Plan) !void {
     var txn_reader = context_dependency_store.TxnReader(@TypeOf(batch.*)){ .txn = batch };
-    var plan = context_dependency_store.Plan.init(runtime.alloc);
-    defer plan.deinit();
     const resolution = &dependency.publish.resolution;
     var recipe_hex: [64]u8 = undefined;
     const recipe = if (dependency.producer_recipe) |r| std.fmt.bufPrint(&recipe_hex, "{x}", .{&r}) catch unreachable else "";
-    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), &plan, doc_key, dependency.artifact, .{
+    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), plan, doc_key, dependency.artifact, .{
         .capture = dependency.publish.capture,
         .tuples = resolution.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
+        .inherited_source_table_ids = resolution.inherited_source_table_ids,
+        .inherited_rows = resolution.inherited_rows,
         .producer_recipe = recipe,
+        .output_digest = dependency.output_digest,
+        .record_publication_audience = dependency.output_digest != null,
         .published_at_ms = @intCast(@divTrunc(runtime.clock.nowRealtimeNs(), std.time.ns_per_ms)),
         .inputs = resolution.inputs,
         .queries = resolution.queries,
@@ -21054,7 +21152,6 @@ fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: 
         error.DependencyGenerationSuperseded => return error.EnrichmentSourceChanged,
         else => return err,
     };
-    try context_dependency_store.applyPlanToTxn(batch, &plan);
 }
 
 /// Publish dependency state for an output reused as is (the rendered
@@ -21104,6 +21201,9 @@ fn recordContextPublishIntent(runtime: *EnrichmentRuntime, doc_key: []const u8, 
         .tuples = resolution.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
+        .inherited_source_table_ids = resolution.inherited_source_table_ids,
+        .inherited_rows = resolution.inherited_rows,
+        .record_publication_audience = resolution.inherited_source_table_ids.len != 0 or context_dependency_store.hasRowDigests(resolution.inputs),
         .published_at_ms = @intCast(now_ms),
         .inputs = resolution.inputs,
         .queries = resolution.queries,
@@ -23150,12 +23250,33 @@ fn applyAssetProducerBatchOutput(
     // producing them again.
     const recorded = try submittedOutputKey(item);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .catalog_generation = publication.generation(), .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .upstream_proof = item.upstream_proof, .prior_receipt = item.prior_receipt, .inventory = item.inventory, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    const published = publishLocalAsset(runtime, writes.items, validated, publication.projection.text_indexes, .{
+        .catalog_generation = publication.generation(),
+        .doc_key = item.request.doc_key,
+        .digest = sourceRecordDigest(item.raw_doc),
+        .artifact_key = item.artifact_key,
+        .artifact_fence = item.artifact_fence,
+        .upstream_name = item.request.upstream_artifact_name,
+        .upstream_digest = item.upstream_digest,
+        .upstream_proof = item.upstream_proof,
+        .prior_receipt = item.prior_receipt,
+        .inventory = item.inventory,
+        .producer_name = requestArtifactName(item.request),
+        .producer_recipe = producer_recipe,
+        .dependency = if (item.context_publish) |publish| .{
+            .artifact = requestArtifactName(item.request),
+            .publish = publish,
+            .new_version = true,
+            .producer_recipe = producer_recipe,
+            .output_digest = local.outputDigest(&receipt),
+        } else null,
+    }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
 
-    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
-
-    try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, publication.projection.text_indexes);
+    if (!published) {
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
+        try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, publication.projection.text_indexes);
+    }
     try materializeGraphAssetForRuntime(runtime, item.request, validated, item.raw_doc, window, scope);
     recordArtifactBytes(runtime, .asset, validated.len);
     try publication.queue(runtime, window, item.request, .produced);
@@ -23934,8 +24055,8 @@ fn processDocumentExtractionAsset(
     // change triggered zero of these, the same way skip_by_hash_count
     // confirms the skip path did fire, without adding a new stats field to
     // the table status aggregation pipeline for a one-off verification.
-    std.log.info("document extraction fetching source: doc_key={s} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d} catalog_epoch={d}", .{
-        request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence, if (ordered) |token| token.epoch else 0,
+    std.log.info("document extraction fetching source: doc_key_bytes={d} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d} catalog_epoch={d}", .{
+        request.doc_key.len, artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence, if (ordered) |token| token.epoch else 0,
     });
     var resource_tracker = RuntimeDocumentExtractionResourceTracker.init(runtime);
     defer resource_tracker.deinit();
@@ -24680,8 +24801,8 @@ fn processDocumentExtractionAsset(
     };
     publication_result catch |err| {
         if (reprocess.sequence != 0)
-            std.log.warn("extraction reprocess publication interrupted doc_key={s} artifact={s} accepted_sequence={d} replay_sequence={d} error={s}", .{
-                request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, reprocess.sequence, request.sequence, @errorName(err),
+            std.log.warn("extraction reprocess publication interrupted doc_key_bytes={d} artifact={s} accepted_sequence={d} replay_sequence={d} error={s}", .{
+                request.doc_key.len, artifact_name, reprocess.sequence, request.sequence, @errorName(err),
             });
         return err;
     };
@@ -40677,7 +40798,14 @@ fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.G
             return error.ArtifactPublicationPending;
     }
     if (runtime.artifact_publication_dispatcher) |dispatcher| {
-        const work = try dispatcher.acquireWork();
+        const work = dispatcher.acquireWork() catch |err| {
+            // A follower may already have applied the owner's publication.
+            // It still has to bind the provider revision before checking
+            // acceptance. Missing or stale receipts must not start inference.
+            if (err != error.ArtifactPublicationPending or captured == null) return err;
+            captured.?.observation_only = true;
+            return captured;
+        };
         if (captured) |*token| {
             token.work_token = work;
         } else if (work != null) {
@@ -40698,7 +40826,10 @@ fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_inp
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
-        if (!try token.accepted(&read)) return false;
+        if (!try token.accepted(&read)) {
+            if (token.observation_only) return error.ArtifactPublicationPending;
+            return false;
+        }
     }
     if (try runtime.publication_flights.reconcile(runtime, baseVectorFlightOwner(token)))
         return error.ArtifactPublicationPending;
@@ -40810,7 +40941,23 @@ fn embeddingSourceStillCurrent(alloc: Allocator, txn: anytype, write: GuardedEmb
     return true;
 }
 
-fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
+pub const LocalEmbeddings = struct {
+    runtime: *EnrichmentRuntime,
+    writes: []const GuardedEmbeddingWrite,
+    accepted: []bool,
+    fence: ?GeneratedWriteFence,
+
+    pub fn prepare(self: @This(), txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
+        try self.validateLease(txn);
+        try stageGuardedEmbeddingsTxn(self.runtime, txn, plan, self.writes, self.accepted);
+    }
+
+    pub fn validateLease(self: @This(), txn: anytype) !void {
+        try validateRuntimeStoreWriteFenceTxn(self.runtime, txn, self.fence);
+    }
+};
+
+fn stageGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
     // Check against the write snapshot, before preparation or counter updates.
     // Process counters with each put so duplicate keys do not inflate counts.
     @memset(accepted, false);
@@ -40843,6 +40990,10 @@ fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *c
         }
         accepted[i] = true;
     }
+}
+
+fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
+    try stageGuardedEmbeddingsTxn(runtime, txn, plan, writes, accepted);
     try txn.commit();
     for (writes, accepted) |write, committed| {
         if (committed) recordArtifactBytes(runtime, write.kind, write.value.len);
@@ -40870,6 +41021,18 @@ fn storeGuardedEmbeddings(runtime: *EnrichmentRuntime, writes: []const GuardedEm
         return;
     }
     for (writes) |write| if (write.ordered_input != null) return error.ArtifactCatalogDrift;
+    if (runtime.generated_publication == null) if (runtime.publish_embeddings) |publish| {
+        try publish(runtime.write_ctx, .{
+            .runtime = runtime,
+            .writes = writes,
+            .accepted = accepted,
+            .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+        });
+        for (writes, accepted) |write, committed| {
+            if (committed) recordArtifactBytes(runtime, write.kind, write.value.len);
+        }
+        return;
+    };
     var plan = try runtime.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
     if (runtime.generated_publication != null) {
@@ -42304,6 +42467,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         has_generation: bool,
         previous: inventory.Manifest,
         source_digest: ?[32]u8,
+        upstream_digest: ?[32]u8,
         persist: bool,
         retain_payload: bool,
         accepted: bool,
@@ -42337,17 +42501,25 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         head_key[internal_keys.findComponentTerminator(head_key, 1).? + 2] = internal_keys.producer_generation_head_kind;
         const head_raw = read.get(head_key) catch |err| if (err == error.NotFound) null else return err;
         try token.observePrecondition(head_key, head_raw, try ordered_publication.artifactRevision(&read, token.namespace, head_key));
+        var upstream_digest: ?[32]u8 = null;
         if (request.upstream_artifact_name.len != 0) {
             const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", request.upstream_artifact_name);
             defer runtime.alloc.free(upstream_key);
             const assets = @import("../artifact_asset_publication.zig");
             const definition = plan.plan().seed_catalog.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.EnrichmentSourceChanged;
-            const upstream = if (@import("../catalog/enrichment_catalog.zig").externallyMaintained(definition.*))
+            const external = @import("../catalog/enrichment_catalog.zig").externallyMaintained(definition.*);
+            const upstream = if (external)
                 try assets.readExternalUpstream(runtime.alloc, &token, &read, upstream_key)
             else
                 try assets.readUpstream(runtime.alloc, &token, &read, upstream_key);
             defer if (upstream) |bytes| runtime.alloc.free(bytes);
-            if (token.source.exists and upstream == null) return error.ArtifactPublicationPending;
+            // A generated asset can publish a proven absence. readUpstream
+            // requires its current proof and inherits the causal inputs.
+            // External seeds have no such receipt. An absent seed still waits.
+            if (token.source.exists) {
+                if (external and upstream == null) return error.ArtifactPublicationPending;
+                if (upstream) |bytes| upstream_digest = sourceRecordDigest(bytes);
+            }
         }
         const accepted = try token.accepted(runtime.alloc, &read);
         // Resolve consumers from the same immutable catalog as the token,
@@ -42363,7 +42535,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
             if (consumer.consumes(requestArtifactName(request), include_default)) break true;
         } else false;
         const persist = try shouldStoreChunkArtifacts(runtime.alloc, request, has_text);
-        break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
+        break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .upstream_digest = upstream_digest, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
     };
     defer captured.token.deinit();
     if (captured.accepted) {
@@ -42378,7 +42550,8 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
     // Provider calls hold no storage snapshot or apply lock. Reusing a cached
     // chunk result still requires the exact logical primary sampled above.
     const source = try getOrCreateRequestChunksWithProbe(runtime, request, cache, null, prepared_sources);
-    if (!std.meta.eql(source.source_record_digest, captured.source_digest)) return error.EnrichmentSourceChanged;
+    if (!std.meta.eql(source.source_record_digest, captured.source_digest) or
+        !std.meta.eql(source.upstream_digest, captured.upstream_digest)) return error.EnrichmentSourceChanged;
     // The primary input position fences seed-only changes. Also record the
     // seed as a causal input when it supplied a nonlocal render, so reads can
     // distinguish a generated replacement without executing the template.
@@ -51247,6 +51420,68 @@ fn storePutBatchCheckedWithRetry(runtime: *EnrichmentRuntime, writes: []const KV
     }
 }
 
+/// Borrowed only for the duration of the live owner's commit. The primary
+/// and its standby must see the exact same producer output and source image.
+pub const LocalContextAsset = struct {
+    text_documents: []const derived_types.DerivedDocument,
+    runtime: *EnrichmentRuntime,
+    source: LocalSourceFence,
+    writes: []const KVPair,
+    fence: ?GeneratedWriteFence,
+
+    pub fn prepare(self: @This(), txn: anytype, plan: *context_dependency_store.Plan) !void {
+        const runtime = self.runtime;
+        try self.validateLease(txn);
+        try validateLocalSourceFence(runtime, txn, self.source);
+        for (self.writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(txn, write.key);
+        const dependency = self.source.dependency.?;
+        try planContextPublishTxn(runtime, txn, self.source.doc_key, dependency, plan);
+        // Registration precedes provider execution and normally suppresses
+        // unchanged subscriptions. The standby never ran that registration.
+        for (dependency.publish.resolution.tuples) |tuple| {
+            const key = try context_dependency_store.subscriptionKeyAlloc(runtime.alloc, tuple.spec, tuple.tuple, dependency.artifact, self.source.doc_key);
+            defer runtime.alloc.free(key);
+            try plan.put(key, tuple.residual);
+        }
+    }
+
+    pub fn validateLease(self: @This(), txn: anytype) !void {
+        try validateRuntimeStoreWriteFenceTxn(self.runtime, txn, self.fence);
+    }
+};
+
+fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, validated: []const u8, text_indexes: []const []const u8, source: LocalSourceFence) !bool {
+    if (source.dependency) |dependency| if (runtime.publish_context_asset) |commit| {
+        const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+        const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+        if (!try ready(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        if (dependency.publish.resolution.inherited_rows.len != 0) {
+            const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        }
+        // Journal the text document with the accepted bytes. A later local
+        // replay window is invisible to the standby, and regeneration may
+        // be unavailable after promotion. Only the key enters the journal.
+        const targets = try runtime.alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+        defer runtime.alloc.free(targets);
+        for (targets, text_indexes) |*target, name| target.* = .{ .kind = .full_text, .index_name = name };
+        try commit(runtime.write_ctx, .{
+            .text_documents = if (targets.len == 0) &.{} else &.{.{
+                .key = source.artifact_key,
+                .cleaned_value = validated,
+                .targets = targets,
+            }},
+            .runtime = runtime,
+            .writes = writes,
+            .source = source,
+            .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+        });
+        return true;
+    };
+    try storePutBatchGuarded(runtime, writes, &.{}, source);
+    return false;
+}
+
 fn storePutBatchChecked(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, check: StoreBatchCheck) !void {
     const dependency_locked = check == .local and check.local.dependency != null;
     if (dependency_locked) runtime.index_manager.lockContextDependencies();
@@ -51267,7 +51502,12 @@ fn storePutBatchChecked(runtime: *EnrichmentRuntime, writes: []const KVPair, del
         .extraction => |guard| try guard.validate(runtime, &batch),
         .local => |guard| {
             try validateLocalSourceFence(runtime, &batch, guard.*);
-            if (guard.dependency) |dependency| try applyContextPublishTxn(runtime, &batch, guard.doc_key, dependency);
+            if (guard.dependency) |dependency| {
+                var plan = context_dependency_store.Plan.init(runtime.alloc);
+                defer plan.deinit();
+                try planContextPublishTxn(runtime, &batch, guard.doc_key, dependency, &plan);
+                try context_dependency_store.applyPlanToTxn(&batch, &plan);
+            }
         },
     }
     for (writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, write.key);
@@ -53586,6 +53826,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         provider_calls: usize = 0,
         generation: u8 = 1,
         work_generation: u8 = 1,
+        follower: bool = false,
         handoff_on_embed: bool = false,
         stale_submissions: usize = 0,
         pressure_on_dispatch: ?struct { runtime: *EnrichmentRuntime, manager: *resource_manager_mod.ResourceManager } = null,
@@ -53602,6 +53843,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         }
         fn acquire(ptr: *anyopaque, token: *publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.follower) return @import("kernel_error_identity").statusFromError(error.NotLeader);
             token.* = @splat(self.work_generation);
             return .ok;
         }
@@ -53750,6 +53992,10 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         try expect.expectEqual(@as(usize, 0), harness.publications);
     }
     if (fenced) {
+        harness.follower = true;
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        try expect.expectEqual(@as(usize, 0), harness.provider_calls);
+        harness.follower = false;
         harness.handoff_on_embed = true;
         try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
         try expect.expectEqual(@as(usize, 1), harness.provider_calls);
@@ -53784,6 +54030,16 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
     }
     try Step.run(runtime, dense, request, &cache, &sources, &window);
     try expect.expectEqual(@as(usize, 1), harness.provider_calls);
+    if (fenced) {
+        harness.follower = true;
+        defer harness.follower = false;
+        try Step.run(runtime, dense, request, &cache, &sources, &window);
+        harness.generation += 1;
+        defer harness.generation -= 1;
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        try expect.expectEqual(@as(usize, 1), harness.provider_calls);
+        try expect.expectEqual(@as(usize, 1), harness.publications);
+    }
     // Updating operational policy must preserve the exact authority and the
     // accepted causal proof, not just a high-level config hash.
     var policy_cfg = (try db.getEnrichment(alloc, .embedding, "model")).?;
@@ -53955,6 +54211,14 @@ test "ordered artifact inventory dense parts hash preserves legacy bytes without
 }
 
 test "ordered artifact inventory chunks of an external asset publish from its seeded bytes" {
+    try testOrderedAssetChunks(false);
+}
+
+test "ordered artifact inventory chunks require current evidence before accepting an absent generated asset" {
+    try testOrderedAssetChunks(true);
+}
+
+fn testOrderedAssetChunks(generated: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const inventory = @import("../artifact_chunk_manifest.zig");
     const alloc = std.testing.allocator;
@@ -53986,12 +54250,12 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     var db = try db_mod.DB.open(alloc, path, options);
     defer db.close();
     try db.setSchemaJson(alloc, "{}");
-    // Maintained outside Antfly: only seeds write it, and no producer
-    // publishes a receipt for its consumers to bind to.
-    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain" });
+    // An authored asset has no producer receipt. The generated case
+    // depends on a field that is deliberately absent from the live row.
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain", .field = if (generated) "missing" else "" });
     try db.addEnrichment(.{ .name = "notes_chunks", .kind = .chunk, .source_artifact_name = "notes", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"notes_chunks\"}]}" });
-    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 1 });
+    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = if (generated) "{}" else "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 1 });
     var catalog = try db.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
     catalog.binding.effect_protocol = 15;
@@ -54013,12 +54277,42 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     defer freeWorkerChunkCache(runtime.alloc, &cache);
     var window: GeneratedReplayWindow = .{ .alloc = runtime.alloc };
     defer window.deinit();
-    // Each round publishes through the ordered log; the consumer observes
-    // the external asset without a producer proof.
     var index: u64 = 4;
+    if (generated) {
+        // The initial inventory census may run without a parent, but it
+        // cannot publish a chunk outcome or discharge the parent's debt.
+        try std.testing.expectError(error.ArtifactPublicationPending, processChunkText(runtime, request, &cache, &window, null));
+        try std.testing.expectEqual(@as(usize, 1), harness.calls);
+        {
+            var census = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+            defer census.deinit();
+            try std.testing.expect(census.command.mode == .census);
+            try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = census.command }, .{ .term = 1, .index = index });
+            index += 1;
+        }
+        try std.testing.expectError(error.ArtifactPublicationPending, processChunkText(runtime, request, &cache, &window, null));
+        try std.testing.expectEqual(@as(usize, 1), harness.calls);
+        var parent = for (plan.plan().generated_templates) |candidate| {
+            if (candidate.kind == .asset and std.mem.eql(u8, candidate.artifact_name, "notes")) break candidate;
+        } else return error.TestUnexpectedResult;
+        parent.doc_key = request.doc_key;
+        var batch: PreparedAssetBatch = .{};
+        defer batch.deinit(runtime.alloc);
+        var prepared_sources = PreparedDocumentSourceCache.init(runtime);
+        defer prepared_sources.deinit();
+        var scope: FailureScope = .{};
+        try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, parent, &batch, &prepared_sources, &window, &scope));
+        var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+        defer decoded.deinit();
+        try std.testing.expect(decoded.command.mutations[0].value == null);
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = decoded.command }, .{ .term = 1, .index = index });
+        index += 1;
+    }
     var published = false;
     for (0..4) |_| {
+        const before = harness.calls;
         processChunkText(runtime, request, &cache, &window, null) catch |err| {
+            try std.testing.expect(harness.calls > before);
             if (err != error.ArtifactPublicationPending) return err;
             var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
             defer decoded.deinit();
@@ -54034,7 +54328,11 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     defer alloc.free(manifest_key);
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
-    try std.testing.expectEqual(@as(u64, 2), (try inventory.Manifest.decode(try read.get(manifest_key))).count);
+    try std.testing.expectEqual(@as(u64, if (generated) 0 else 2), (try inventory.Manifest.decode(try read.get(manifest_key))).count);
+    if (generated) {
+        var accepted = try @import("../artifact_chunk_publication.zig").readAcceptedRoot(alloc, &read, "doc", "notes_chunks");
+        defer accepted.deinit();
+    }
 }
 
 test "ordered artifact inventory chunk vectors carry unchanged text across unrelated row changes" {
@@ -54351,6 +54649,16 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return @splat(self.generation);
         }
+        fn acquire(_: *anyopaque, token: *ordered_publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
+            token.* = @splat(17);
+            return .ok;
+        }
+        fn enqueueOwned(ptr: *anyopaque, namespace: *const ordered_publication.Namespace, bytes: [*]const u8, len: usize, token: *const ordered_publication.WorkToken, receipt: *ordered_publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
+            if (!std.mem.allEqual(u8, token, 17)) return @import("kernel_error_identity").statusFromError(error.NotLeader);
+            enqueue(ptr, namespace.*, bytes[0..len]) catch |err| return @import("kernel_error_identity").statusFromError(err);
+            receipt.* = .{};
+            return .ok;
+        }
         fn enqueue(ptr: *anyopaque, _: ordered_publication.Namespace, bytes: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const copy = try self.alloc.dupe(u8, bytes);
@@ -54447,7 +54755,12 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
         .table_storage = .{ .dense_embeddings = if (vector_store) .vector_store else .primary_lsm },
         .start_index_workers = false,
         .start_optional_runtimes = false,
-        .artifact_publication_dispatcher = .{ .ptr = &harness, .enqueue = Harness.enqueue },
+        // The batched case must carry ownership through both chunk creation
+        // and deferred vector submission. No unowned fallback is available.
+        .artifact_publication_dispatcher = if (batching == .items)
+            .{ .ptr = &harness, .acquire_work_status = Harness.acquire, .enqueue_owned_status = Harness.enqueueOwned }
+        else
+            .{ .ptr = &harness, .enqueue = Harness.enqueue },
     });
     defer db.close();
     try db.setSchemaJson(alloc, if (batching == .relational_retry)
@@ -56060,6 +56373,14 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     defer queued.deinit();
                     try std.testing.expectEqualDeep(try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 }), queued.command);
                 }
+                const command_page = try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 });
+                var receiver = blk: {
+                    var snapshot = try db.core.store.beginReadTxn();
+                    defer snapshot.abort();
+                    break :blk try stream_progress.prepareCommand(alloc, &snapshot, db.root_incarnation, command_page, plan.plan());
+                };
+                defer receiver.deinit();
+                try std.testing.expectEqual(receiver.record.closed, receiver.coverage != null);
                 var competing: ?stream_progress.Prepared = null;
                 defer if (competing) |*value| value.deinit();
                 if (pass == 0 and committed_pages == 0) {
@@ -56073,32 +56394,21 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                 {
                     var writer = try db.core.store.beginWriteTxn();
                     defer writer.abort();
-                    try std.testing.expectError(error.DurableRootIncarnationUnavailable, stream_progress.stage(&writer, 0, &prepared));
-                    const page_command = try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 });
-                    var checked_page = try stream_progress.prepareCommand(alloc, &writer, db.root_incarnation, page_command, plan.plan());
-                    defer checked_page.deinit();
-                    try std.testing.expectEqual(if (prepared.record.closed) @as(?bool, pass == 0) else null, checked_page.coverage);
-                    try stream_progress.stageCommand(&writer, db.root_incarnation, &checked_page, page_command);
-                    try stream_progress.stageCommand(&writer, db.root_incarnation, &checked_page, page_command);
-                    if (checked_page.coverage) |produced| {
-                        const epoch = @import("../artifact_coverage_epoch.zig");
-                        const outcome = if (produced) "produced" else "skipped";
-                        const counter = try epoch.counter(alloc, epoch.forCommand(page_command), page_command.producer_name, page_command.producer_generation, outcome);
-                        defer alloc.free(counter);
-                        try std.testing.expectEqual(@as(u64, 1), try internal_keys.decodeDerivedCoverageOutcomeCount(try writer.get(counter)));
-
+                    try std.testing.expectError(error.DurableRootIncarnationUnavailable, stream_progress.stage(&writer, 0, &receiver));
+                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &receiver));
+                    if (receiver.coverage != null) {
                         // A closed legacy record authenticated its members but
                         // omitted the live-output bit. It cannot retire work
                         // before the receiver independently rescans the prefix.
-                        var legacy = checked_page.record.progress;
+                        var legacy = receiver.record.progress;
                         legacy.produced = false;
-                        const raw = try alloc.dupe(u8, checked_page.encoded);
+                        const raw = try alloc.dupe(u8, receiver.encoded);
                         defer alloc.free(raw);
                         @memcpy(raw[0..4], "AVP2");
                         @memcpy(raw[36..68], &try @import("../artifact_stream_census.zig").boundDigest(vector_request, plan.plan(), legacy));
                         raw[68] = 1;
                         std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
-                        try writer.put(&checked_page.selected, raw);
+                        try writer.put(&receiver.selected, raw);
                         try std.testing.expectError(error.ArtifactPublicationPending, stream_progress.prepareClosure(alloc, &writer, db.root_incarnation, vector_request, plan.plan()));
                         var rescanned = (try stream_progress.prepare(alloc, &writer, db.root_incarnation, vector_request, plan.plan(), .{ .visits = 1 }, null)) orelse return error.TestMissingCensusRescan;
                         defer rescanned.deinit();
@@ -56111,8 +56421,8 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     var writer = try db.core.store.beginWriteTxn();
                     errdefer writer.abort();
                     const pending = (try @import("../artifact_producer_obligations.zig").load(&writer)).?.pending_documents;
-                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &prepared));
-                    try std.testing.expect(!try stream_progress.stage(&writer, db.root_incarnation, &prepared));
+                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &receiver));
+                    try std.testing.expect(!try stream_progress.stage(&writer, db.root_incarnation, &receiver));
                     if (competing) |*value| try std.testing.expectError(error.EnrichmentSourceChanged, stream_progress.stage(&writer, db.root_incarnation, value));
                     try std.testing.expectEqual(pending, (try @import("../artifact_producer_obligations.zig").load(&writer)).?.pending_documents);
                     try writer.commit();
@@ -56124,6 +56434,18 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     const stored = (try stream_progress.load(&snapshot, db.root_incarnation, vector_request, plan.plan())).?;
                     try std.testing.expectEqualDeep(prepared.record.claim, stored.claim);
                     try std.testing.expectEqual(stored.progress.enumerated, stored.closed);
+                    if (stored.closed) {
+                        try std.testing.expectEqual(pass == 0, stored.progress.produced);
+                        const epoch = @import("../artifact_coverage_epoch.zig");
+                        const marker = try epoch.marker(alloc, stored.progress.observation.authority, "sparse", command_page.producer_generation, "doc");
+                        defer alloc.free(marker);
+                        try std.testing.expectEqualStrings(if (pass == 0) "produced" else "skipped", try snapshot.get(marker));
+                        for ([_][]const u8{ "produced", "skipped", "terminal_failed" }, 0..) |name, ordinal| {
+                            const counter = try epoch.counter(alloc, stored.progress.observation.authority, "sparse", command_page.producer_generation, name);
+                            defer alloc.free(counter);
+                            try std.testing.expectEqual(@as(u64, @intFromBool(ordinal == pass)), try internal_keys.decodeDerivedCoverageOutcomeCount(try snapshot.get(counter)));
+                        }
+                    }
                     if (!stored.progress.enumerated) try std.testing.expectError(error.ArtifactPublicationPending, stream_progress.prepareClosure(alloc, &snapshot, db.root_incarnation, vector_request, plan.plan()));
                     // Lost-reply duplicate reuses only the receiver's verified
                     // record, not the requester's private scan checkpoint.

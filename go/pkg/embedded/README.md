@@ -25,7 +25,7 @@ From a source checkout:
 
 ```sh
 cd zig
-zig build capi
+zig build capi -Dstrip=true
 export PKG_CONFIG_PATH="$PWD/zig-out/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 cd ../go/pkg/embedded
 go test -tags libantfly ./...
@@ -235,12 +235,37 @@ Use `BeginTransaction`, `WriteTransaction`, `ResolveTransaction`,
 local transaction/OCC path exposed by the Antfly C ABI.
 
 `OpenOptions.Storage` selects a `.aflite` file (`StorageLite`, the default)
-or a normal Antfly directory (`StorageDirectory`); every method works on
-either. `CreateWithOptions` only creates `.aflite` files; open a missing
+or a normal Antfly directory (`StorageDirectory`). Protected named tables
+require a directory. `CreateWithOptions` only creates `.aflite` files; open a missing
 directory path to create one.
 
-Use `Backup` or `BackupToFile` to write a portable `.afb` archive of the entire
-database. Use `Restore` or `RestoreFile` to create a new database from one
+A portable `.afb` contains plaintext even from encrypted storage. Keep the
+input slice unchanged until `ImportBackup` or `Restore` returns. For a
+streaming encrypted copy, use `BackupEncryptedFile` with an independent
+archive keyring and `ImportEncryptedFile` on an empty keyed destination.
+To recover a specific generation, call
+`ImportEncryptedFilePinned(path, keyring, "", sourceSHA256)`. Supply the 64
+hex digits from the trusted `antfly backup verify` receipt. The digest covers
+the full encrypted archive and changes after rewrap or rekey. This binding
+requires a native library exporting `antfly_db_import_encrypted_file_pinned`.
+
+For a recovery drill, give the destination its own `OpenOptions.FileKeyring`.
+Close the restored file and reopen it read-only in a fresh process with only
+the destination keyring available. Check a known record with `LookupJSON`
+and require `CheckJSON` to report `valid: true`. Keep the archive key for as
+long as you retain that backup, even after this check succeeds.
+
+From the repository root, run
+`python3 scripts/recovery/embedded_go.py zig/zig-out` against an installed
+native build. The script installs a local candidate through an isolated Go
+module proxy, runs the recovery and access-control tests, and reports the
+module ZIP and native library SHA-256 digests.
+
+`Backup` returns the whole archive in memory. `BackupToFile` streams it
+to a private file and atomically replaces the destination. Use
+``BackupToFileJSON(path, []byte(`{"tables":["orders"]}`))`` to select the default
+table and `orders`. These file methods require a library exporting
+`antfly_db_backup_file`. Use `Restore` or `RestoreFile` to create a new database from one
 without publishing a partial target on failure; `RestoreOptions.Storage`
 selects a `.aflite` file (the default) or a directory, and a backup of either
 kind restores into either kind. `ImportBackup` imports into an empty open
@@ -251,6 +276,58 @@ Use `CopyStableSnapshot` or `CopyStableSnapshotFile` when you want a physical
 From the repository’s `zig` directory, `zig build libantfly` builds the Lite CLI
 and `libantfly`. Run `zig build lite-test` for the Lite checks, including the
 Go binding tests against the built library.
+
+## Protected documents and relational columns
+
+Open a directory with `OpenWithOptions` and install its trusted authority
+once per root handle. Use the matching C library and header. The authority
+JSON identifies the database, issuer, file and field keyring paths, current
+authorization revision and catalog epoch. Supply the signing secret separately
+from trusted process configuration. Keep it outside request data and logs.
+The authority controls named tables. Configure `DirectoryKeyring` separately
+for root and ordinary table encryption.
+
+```go
+if err := db.ConfigureProtectedTables(authorityJSON, signingSecret); err != nil {
+    return err
+}
+reports := db.ProtectedTable("reports")
+result, err := reports.SelectDecryptedJSON(readProof,
+    "SELECT notes FROM reports WHERE visits >= $1", []byte("[4]"))
+if err != nil { return err }
+defer clear(result)
+```
+
+The trusted issuer uses the enrollment from `PolicyJSON` to bind a short-lived
+proof to a principal, table, roles, revision and optional projection. See the
+[issuer fixture](protected_document_cgo_test.go) and
+[SQL grant tests](protected_sql_cgo_test.go). Publish revocations with
+`SetProtectedTableRevisions` on each serving handle before accepting another
+statement. Persist current revisions outside the handle and supply them on
+reopen. Table references retain the root DB and name only.
+
+- `Get` and `GetVersioned` redact protected document fields unless explicitly
+  asked to decrypt. Pass the returned version to `Patch` for conditional
+  updates. `Batch` applies up to 1,024 distinct document mutations atomically.
+- `PutColumns` takes public JSON and a map containing every enrolled private
+  bytea column. `GetColumns` returns only the authorized private values.
+  An empty bytea remains present in the map. Clear each sensitive slice after use.
+- `SelectJSON` only selects public columns. `SelectDecryptedJSON` checks grants
+  on private projections and predicates. Bytea results use PostgreSQL hex text.
+  Pass parameters as a JSON array. Keep decrypted results out of ordinary logs.
+
+Operators can stage a detached plaintext copy with `StagePlaintextJSON`,
+list pending copies with `PendingProtectedMigrationsJSON` and resume publication
+with `MigratePlaintextJSON` using the same schema and trusted source digest.
+Use `KeyDependenciesJSON` for the active generation. For each retained
+file listed by `FileInventoryJSON`, call `RetiredKeyDependenciesJSON` with
+its version suffix (`""` for the original file). This authenticates both
+historical envelopes and reports the keys needed to recover that generation.
+`RewrapKeyJSON` changes a wrapping key. For data-key replacement, repeat
+`RekeyFieldJSON` with stable operation and source file IDs until complete.
+Verify retained files before cleanup. Reclaim an idle predecessor only after
+recovery and retention checks, using its raw 32-byte envelope digest. Local
+reclamation cannot establish whether external backups still depend on a key.
 
 ## SQL and multiple tables
 

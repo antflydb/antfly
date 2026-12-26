@@ -28,6 +28,12 @@ const recovery = @import("recovery.zig");
 const operation = local.api_operation;
 const contract = local.storage_db_relational_schema_owner_contract;
 
+// Capture before Prepared.init computes the plan digest. A command may
+// outlive the SQL request, so the plan owns a copy of its admission fence.
+fn commandFence(context: operation.RequestContext) @FieldType(plans.Plan, "schema_command_fence") {
+    return if (context.sql_command_fence) |fence| fence.* else null;
+}
+
 pub const Owned = struct {
     arena: std.heap.ArenaAllocator,
     prepared: plans.Prepared,
@@ -146,21 +152,7 @@ pub fn build(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context: ope
         signed.* = value.signed;
         intent.* = .{ .range = try manager.cloneRange(a, range), .binding = value.signed.value.binding, .physical_root_incarnation = value.signed.value.physical_root_incarnation };
     }
-    const plan: plans.Plan = .{ .metadata_group_id = cut.metadata_group_id, .metadata_incarnation = cut.metadata_incarnation, .id = id, .table_guard = guard, .before = before, .after = after, .selection = selection, .owners = intents };
-    var prepared = try plans.Prepared.init(alloc, plan);
-    errdefer prepared.deinit();
-    // Preparation signatures intentionally normalize only the provisional plan
-    // digest. All physical/input/fence facts stay signed; finalizing the cohort
-    // therefore needs neither a second owner RPC nor a second compilation.
-    for (intents, prepared.owners, preparations) |*intent, owner, signed| {
-        intent.binding = owner.binding;
-        try signed.verifyFor(owner.binding, owner.physical_root_incarnation);
-    }
-    try context.ensureActive();
-    const command = try ledger.encodeBegin(alloc, .{ .plan = plan, .preparations = preparations, .inputs = inputs.items });
-    errdefer alloc.free(command);
-    const lookup: ledger.Lookup = .fromHead(prepared.head);
-    return .{ .arena = arena, .prepared = prepared, .command = command, .lookup = lookup, .recovery_token = try recovery.Token.encode(lookup) };
+    return finalizePlan(alloc, arena, context, .{ .metadata_group_id = cut.metadata_group_id, .metadata_incarnation = cut.metadata_incarnation, .id = id, .table_guard = guard, .before = before, .after = after, .selection = selection, .owners = intents }, .{ .intents = intents, .preparations = preparations, .inputs = inputs.items });
 }
 
 /// Prepare one additive enum epoch over the complete catalog-owned dependency
@@ -231,23 +223,31 @@ pub fn buildType(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context:
         if (pair_bytes > plans.max_bytes) return error.TransactionTooLarge;
     }
     const captured = try prepareCatalogOwners(owners, alloc, a, context, activation, pairs, selection, id, provisional, transition);
-    const intents = captured.intents;
-    const preparations = captured.preparations;
-    const plan: plans.Plan = .{ .version = 3, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = intents, .type_change = .{ .request = intent_request, .before = before_type, .after = after_type } };
+    return finalizePlan(alloc, arena, context, .{ .version = 3, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = captured.intents, .type_change = .{ .request = intent_request, .before = before_type, .after = after_type } }, captured);
+}
+
+const CatalogOwners = struct { intents: []plans.OwnerIntent, preparations: []attest.SignedPreparation, inputs: []const []const u8 };
+
+fn finalizePlan(alloc: std.mem.Allocator, arena: std.heap.ArenaAllocator, context: operation.RequestContext, proposed: plans.Plan, captured: CatalogOwners) !Owned {
+    try context.ensureActive();
+    var plan = proposed;
+    plan.schema_command_fence = commandFence(context);
+    plan.owners = captured.intents;
     var prepared = try plans.Prepared.init(alloc, plan);
     errdefer prepared.deinit();
-    for (intents, prepared.owners, preparations) |*intent, owner, signed| {
+    // Preparations normalize only the provisional digest. The final owner
+    // bindings commit to the fenced plan without a second round of RPCs.
+    for (captured.intents, prepared.owners, captured.preparations) |*intent, owner, signed| {
         intent.binding = owner.binding;
         try signed.verifyFor(owner.binding, owner.physical_root_incarnation);
     }
     try context.ensureActive();
-    const command = try ledger.encodeBegin(alloc, .{ .plan = plan, .preparations = preparations, .inputs = captured.inputs });
+    const command = try ledger.encodeBegin(alloc, .{ .plan = plan, .preparations = captured.preparations, .inputs = captured.inputs });
     errdefer alloc.free(command);
     const lookup: ledger.Lookup = .fromHead(prepared.head);
     return .{ .arena = arena, .prepared = prepared, .command = command, .lookup = lookup, .recovery_token = try recovery.Token.encode(lookup) };
 }
 
-const CatalogOwners = struct { intents: []plans.OwnerIntent, preparations: []attest.SignedPreparation, inputs: []const []const u8 };
 fn prepareCatalogOwners(owners: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator, context: operation.RequestContext, activation: @import("../../metadata/schema_validation/publication.zig").OwnerCut, pairs: []const plans.TablePair, selection: contract.InputSelection, id: [16]u8, provisional: [32]u8, transition: u64) !CatalogOwners {
     const intents = try a.alloc(plans.OwnerIntent, activation.ranges.len);
     const preparations = try a.alloc(attest.SignedPreparation, activation.ranges.len);
@@ -331,18 +331,7 @@ pub fn buildSequenceRetirement(owners: anytype, alloc: std.mem.Allocator, io: st
         if (pair_bytes > plans.max_bytes) return error.TransactionTooLarge;
     }
     const captured = try prepareCatalogOwners(owners, alloc, a, context, activation, pairs, selection, id, contract.hash(&id), std.mem.readInt(u64, id[8..16], .little));
-    const plan: plans.Plan = .{ .version = 4, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = captured.intents, .sequence_change = change };
-    var prepared = try plans.Prepared.init(alloc, plan);
-    errdefer prepared.deinit();
-    for (captured.intents, prepared.owners, captured.preparations) |*intent, owner, signed| {
-        intent.binding = owner.binding;
-        try signed.verifyFor(owner.binding, owner.physical_root_incarnation);
-    }
-    try context.ensureActive();
-    const command = try ledger.encodeBegin(alloc, .{ .plan = plan, .preparations = captured.preparations, .inputs = captured.inputs });
-    errdefer alloc.free(command);
-    const lookup: ledger.Lookup = .fromHead(prepared.head);
-    return .{ .arena = arena, .prepared = prepared, .command = command, .lookup = lookup, .recovery_token = try recovery.Token.encode(lookup) };
+    return finalizePlan(alloc, arena, context, .{ .version = 4, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = captured.intents, .sequence_change = change }, captured);
 }
 
 /// Prepare the complete surviving-schema cohort after the accepted root's
@@ -385,18 +374,7 @@ pub fn buildTableRetirement(owners: anytype, alloc: std.mem.Allocator, io: std.I
     for (pairs) |pair| if (pair.before.sql_persistence != null) try native_tables.append(a, pair.before.table_id);
     const activation: @import("../../metadata/schema_validation/publication.zig").OwnerCut = .{ .metadata_group_id = manifest.metadata_group_id, .metadata_incarnation = manifest.metadata_incarnation, .ranges = ranges, .authority = authority_kind, .native_tables = native_tables.items };
     const captured = try prepareCatalogOwners(owners, alloc, a, context, activation, pairs, selection, id, contract.hash(&id), std.mem.readInt(u64, id[8..16], .little));
-    const plan: plans.Plan = .{ .version = 5, .metadata_group_id = manifest.metadata_group_id, .metadata_incarnation = manifest.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = captured.intents, .retirement_root = root };
-    var prepared = try plans.Prepared.init(alloc, plan);
-    errdefer prepared.deinit();
-    for (captured.intents, prepared.owners, captured.preparations) |*intent, owner, signed| {
-        intent.binding = owner.binding;
-        try signed.verifyFor(owner.binding, owner.physical_root_incarnation);
-    }
-    try context.ensureActive();
-    const command = try ledger.encodeBegin(alloc, .{ .plan = plan, .preparations = captured.preparations, .inputs = captured.inputs });
-    errdefer alloc.free(command);
-    const lookup: ledger.Lookup = .fromHead(prepared.head);
-    return .{ .arena = arena, .prepared = prepared, .command = command, .lookup = lookup, .recovery_token = try recovery.Token.encode(lookup) };
+    return finalizePlan(alloc, arena, context, .{ .version = 5, .metadata_group_id = manifest.metadata_group_id, .metadata_incarnation = manifest.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = captured.intents, .retirement_root = root }, captured);
 }
 
 pub fn buildPartition(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context: operation.RequestContext, activation: @import("../../metadata/schema_validation/publication.zig").OwnerCut, before: []const manager.TableRecord, input_selection: local.schema_table_partitions.Transition, input_guards: plans.PartitionGuards) !Owned {
@@ -429,18 +407,7 @@ pub fn buildPartition(owners: anytype, alloc: std.mem.Allocator, io: std.Io, con
         if (std.mem.readInt(u64, id[0..8], .little) != 0 and std.mem.readInt(u64, id[8..16], .little) != 0) break;
     }
     const captured = try prepareCatalogOwners(owners, alloc, a, context, activation, pairs, selection, id, contract.hash(&id), std.mem.readInt(u64, id[8..16], .little));
-    const plan: plans.Plan = .{ .version = 6, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = captured.intents, .partition_guards = change.guards };
-    var prepared = try plans.Prepared.init(alloc, plan);
-    errdefer prepared.deinit();
-    for (captured.intents, prepared.owners, captured.preparations) |*intent, owner, signed| {
-        intent.binding = owner.binding;
-        try signed.verifyFor(owner.binding, owner.physical_root_incarnation);
-    }
-    try context.ensureActive();
-    const command = try ledger.encodeBegin(alloc, .{ .plan = plan, .preparations = captured.preparations, .inputs = captured.inputs });
-    errdefer alloc.free(command);
-    const lookup: ledger.Lookup = .fromHead(prepared.head);
-    return .{ .arena = arena, .prepared = prepared, .command = command, .lookup = lookup, .recovery_token = try recovery.Token.encode(lookup) };
+    return finalizePlan(alloc, arena, context, .{ .version = 6, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .before = pairs[0].before, .after = pairs[0].after, .additional_tables = pairs[1..], .selection = selection, .owners = captured.intents, .partition_guards = change.guards }, captured);
 }
 
 pub fn buildInitialPartition(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context: operation.RequestContext, activation: @import("../../metadata/schema_validation/publication.zig").OwnerCut, initial: @import("../../metadata/fk_generation_publication.zig").InitialPublication) !Owned {
@@ -468,15 +435,15 @@ pub fn buildInitialPartition(owners: anytype, alloc: std.mem.Allocator, io: std.
         if (!std.mem.eql(u8, &id, &initial.plan.id) and std.mem.readInt(u64, id[0..8], .little) != 0 and std.mem.readInt(u64, id[8..16], .little) != 0) break;
     }
     const captured = try prepareCatalogOwners(owners, alloc, a, context, activation, &pairs, selection, id, contract.hash(&id), std.mem.readInt(u64, id[8..16], .little));
-    const plan: plans.Plan = .{ .version = 7, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .table_guard = owned.parent_guard, .before = owned.parent_before, .after = owned.parent_after, .selection = selection, .owners = captured.intents, .initial_partition = try initial.partitionReference() };
-    var prepared = try plans.Prepared.init(alloc, plan);
-    errdefer prepared.deinit();
-    for (captured.intents, prepared.owners, captured.preparations) |*intent, owner, signed| {
-        intent.binding = owner.binding;
-        try signed.verifyFor(owner.binding, owner.physical_root_incarnation);
-    }
-    const command = try ledger.encodeBegin(alloc, .{ .plan = plan, .preparations = captured.preparations, .inputs = captured.inputs });
-    errdefer alloc.free(command);
-    const lookup: ledger.Lookup = .fromHead(prepared.head);
-    return .{ .arena = arena, .prepared = prepared, .command = command, .lookup = lookup, .recovery_token = try recovery.Token.encode(lookup) };
+    return finalizePlan(alloc, arena, context, .{ .version = 7, .metadata_group_id = activation.metadata_group_id, .metadata_incarnation = activation.metadata_incarnation, .id = id, .table_guard = owned.parent_guard, .before = owned.parent_before, .after = owned.parent_after, .selection = selection, .owners = captured.intents, .initial_partition = try initial.partitionReference() }, captured);
+}
+
+test "schema validation command fence retains the originating executor across request reuse" {
+    const Fence = @import("../../system_catalog/command_fence.zig").Fence;
+    var fence: Fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .principal = @splat(5), .database = 1, .standalone = false };
+    const captured = commandFence(.{ .sql_command_fence = &fence });
+    try std.testing.expectEqualDeep(fence, captured.?);
+    fence.command.executor = @splat(6);
+    try std.testing.expect(!std.meta.eql(fence, captured.?));
+    try std.testing.expect(commandFence(.{}) == null);
 }

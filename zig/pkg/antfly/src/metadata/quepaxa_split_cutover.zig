@@ -22,7 +22,10 @@ const group_ids = @import("antfly_local_sources").common_group_ids;
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const protocol = @import("topology_protocol.zig");
 
-pub const max_bytes = 16 * 1024;
+const ConsensusProof = @import("detached_proof.zig").ConsensusProof;
+// The largest publication contains two three-signature quorums.
+pub const max_observation_bytes = 20 * 1024;
+pub const max_bytes = 2 * 3 * max_observation_bytes + 8 * 1024;
 
 pub const Scope = struct {
     metadata_group: u64,
@@ -31,8 +34,7 @@ pub const Scope = struct {
     reservation: placement.SplitReservation,
     destination_group: u64,
     sequence: u64,
-    // Omit the epoch for original placements to retain the first wire shape
-    // and the signature domain used by already published cutovers.
+    // Absence denotes the original placement, which signs epoch one.
     source_epoch: ?u64 = null,
 
     pub fn jsonStringify(self: Scope, writer: anytype) !void {
@@ -43,12 +45,8 @@ pub const Scope = struct {
         return if (role == .source) self.source_epoch orelse 1 else 1;
     }
 
-    pub fn decoderVersion(self: Scope, voters: usize) u16 {
-        if (voters == 5) return protocol.quepaxa_five_voter_split_version;
-        return if (self.source_epoch == null)
-            protocol.quepaxa_split_cutover_version
-        else
-            protocol.quepaxa_split_successor_cutover_version;
+    pub fn decoderVersion(_: Scope, _: usize) u16 {
+        return protocol.consensus_proof_version;
     }
 
     pub fn validate(self: Scope) !void {
@@ -79,10 +77,12 @@ pub const Publication = struct {
 };
 
 pub const suffix = "/quepaxa/split-cutover-receipt";
-pub const readiness_suffix = "/quepaxa/split-cutover-readiness";
+pub const readiness_suffix = "/quepaxa/split-cutover-readiness-mldsa87";
 pub const max_request_bytes = 2048;
 
 pub const Readiness = struct {
+    root_incarnation: u128,
+    pq_key_id: [32]u8,
     metadata_group: u64,
     metadata_incarnation: [32]u8,
     table_id: u64,
@@ -121,23 +121,23 @@ pub const Port = struct {
 
 pub const Receipt = struct {
     node_id: u64,
-    signature: [64]u8,
+    proof: ConsensusProof,
 
     /// Source voters attest to the finalized boundary and destination ack.
     /// Destination voters attest to completed import and replay at that sequence.
-    pub fn sign(scope: Scope, role: Role, cut: Cut, member: placement.Genesis.Member, root: signing.State) !Receipt {
+    pub fn sign(scope: Scope, role: Role, cut: Cut, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity) !Receipt {
         if (root.root_incarnation != member.root_incarnation or
             !std.mem.eql(u8, &root.public_key, &member.root_public_key))
             return error.WrongReplicaRoot;
         return .{
             .node_id = member.node_id,
-            .signature = try root.sign(&try message(scope, role, cut, member)),
+            .proof = try ConsensusProof.sign(.quepaxa_split_cutover, root, pq, try message(scope, role, cut, member)),
         };
     }
 
-    pub fn verify(self: Receipt, scope: Scope, role: Role, cut: Cut, member: placement.Genesis.Member) !void {
+    pub fn verify(self: *const Receipt, scope: Scope, role: Role, cut: Cut, member: placement.Genesis.Member) !void {
         if (self.node_id != member.node_id) return error.InvalidQuePaxaSplitCutover;
-        try signing.verify(member.root_public_key, &try message(scope, role, cut, member), self.signature);
+        try self.proof.verify(.quepaxa_split_cutover, member.root_public_key, try message(scope, role, cut, member));
     }
 };
 
@@ -152,9 +152,9 @@ pub const Quorum = struct {
     fn validate(self: Quorum) !void {
         try self.cut.validate();
         if (self.receipts.len != 2 and self.receipts.len != 3) return error.InvalidQuePaxaSplitCutover;
-        for (self.receipts, 0..) |receipt, i| {
+        for (self.receipts, 0..) |*receipt, i| {
             if (receipt.node_id == 0) return error.InvalidQuePaxaSplitCutover;
-            for (self.receipts[0..i]) |previous| {
+            for (self.receipts[0..i]) |*previous| {
                 if (receipt.node_id == previous.node_id) return error.InvalidQuePaxaSplitCutover;
             }
         }
@@ -182,27 +182,18 @@ pub const Command = struct {
     }
 };
 
-pub fn requiredDecoder(a: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!u16 {
-    const decoded = Command.decode(a, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return protocol.quepaxa_five_voter_split_version,
-    };
-    defer decoded.deinit();
-    return decoded.value.scope.decoderVersion(decoded.value.voterCount());
+pub fn requiredDecoder(_: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!u16 {
+    return protocol.consensus_proof_version;
 }
 
 fn message(scope: Scope, role: Role, cut: Cut, member: placement.Genesis.Member) ![32]u8 {
     try scope.validate();
     try cut.validate();
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    if (scope.source_epoch) |epoch| {
-        hash.update("antfly-quepaxa-split-cutover-v2");
-        var encoded: [8]u8 = undefined;
-        std.mem.writeInt(u64, &encoded, epoch, .big);
-        hash.update(&encoded);
-    } else {
-        hash.update("antfly-quepaxa-split-cutover-v1");
-    }
+    hash.update("antfly-quepaxa-split-cutover-v3");
+    var epoch: [8]u8 = undefined;
+    std.mem.writeInt(u64, &epoch, scope.epochFor(.source), .big);
+    hash.update(&epoch);
     hash.update(&.{@backingInt(role)});
     hash.update(&scope.metadata_incarnation);
     hash.update(&cut.digest);

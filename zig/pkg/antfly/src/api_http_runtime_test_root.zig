@@ -62,7 +62,7 @@ test {
     _ = @import("api/sql/testing/ordinary_catalog_test.zig");
     _ = @import("api/sql/execution/execution.zig");
     _ = @import("api/kernel_owner_source.zig");
-    _ = @import("api/sql/execution/execution.zig");
+    _ = @import("api/sql/execution/managed_relation.zig");
     _ = @import("api/lake_row_payloads.zig");
     _ = @import("api/lake_expiring_objects.zig");
     _ = @import("api/sql/transport/pgwire.zig");

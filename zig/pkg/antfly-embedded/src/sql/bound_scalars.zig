@@ -65,7 +65,7 @@ pub const Bound = struct {
         @memset(out, .{});
         for (self.required) |ordinal| {
             const cell = try row.cell(self.columns[ordinal].name);
-            out[ordinal] = try @import("describe.zig").coerceDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
+            out[ordinal] = try @import("describe.zig").coerceStorageDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
         }
         return out;
     }
@@ -78,7 +78,7 @@ pub const Bound = struct {
         @memset(out, .{});
         for (self.required) |ordinal| {
             const cell = try page.cell(alloc, index, self.columns[ordinal].name);
-            out[ordinal] = try @import("describe.zig").coerceDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
+            out[ordinal] = try @import("describe.zig").coerceStorageDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
         }
         return out;
     }
@@ -161,7 +161,7 @@ pub fn needsResidual(table: ?catalog.Table, predicate: ?*const ast.Predicate) bo
     return switch (node.*) {
         .comparison => |comparison| typedComparisonColumn(table, comparison.field) or (comparison.value == .parameter and numberColumn(table, comparison.field)) or (std.mem.eql(u8, comparison.field, "_id") and comparison.op != .eq) or
             (comparison.value == .string and std.mem.eql(u8, std.mem.trim(u8, comparison.value.string, " \t\r\n"), "null")),
-        .is_null => |condition| jsonColumn(table, condition.field),
+        .is_null => |condition| needsNullResidual(table, condition.field),
         .conjunction => |pair| needsResidual(table, pair.left) or needsResidual(table, pair.right),
         .disjunction, .negation, .scalar => true,
     };
@@ -170,7 +170,7 @@ pub fn needsResidual(table: ?catalog.Table, predicate: ?*const ast.Predicate) bo
 fn typedComparisonColumn(table: ?catalog.Table, name: []const u8) bool {
     const definition = table orelse return false;
     const column = definition.column(name) catch return false;
-    return column.read_type_guard or definition.isDocumentVersion(name) or column.type == .json or column.type == .array or column.element_type == .numeric or @import("range/value.zig").kindFromType(column.type) != null;
+    return (definition.managed_relational != null and column.type == .bytea) or column.read_type_guard or definition.isDocumentVersion(name) or column.type == .json or column.type == .array or column.element_type == .numeric or @import("range/value.zig").kindFromType(column.type) != null;
 }
 
 // Floating native columns may receive an explicitly typed NUMERIC parameter.
@@ -182,10 +182,10 @@ fn numberColumn(table: ?catalog.Table, name: []const u8) bool {
     return column.type == .number;
 }
 
-fn jsonColumn(table: ?catalog.Table, name: []const u8) bool {
+fn needsNullResidual(table: ?catalog.Table, name: []const u8) bool {
     const definition = table orelse return false;
     const column = definition.column(name) catch return false;
-    return column.read_type_guard or column.type == .json;
+    return (definition.managed_relational != null and column.type == .bytea) or column.read_type_guard or column.type == .json;
 }
 
 test "SQL bound scalar cells preserve typed array descriptors and reject JSON substitutes" {
@@ -383,7 +383,7 @@ fn bindDescriptors(alloc: Allocator, table: ?catalog.Table, statement: ast.State
 }
 
 fn needsAssignmentProgram(column: catalog.Column, literal: ast.Value, expression: ?*const ast.Scalar, typed_parameters: bool) bool {
-    return expression != null or (typed_parameters and literal == .parameter) or
+    return expression != null or (literal == .parameter and (typed_parameters or column.type == .bytea)) or
         (column.type == .array and literal == .string) or
         (column.type == .number and column.element_type == .numeric);
 }
@@ -680,6 +680,28 @@ test "SQL NUMERIC target context preserves integral expression errors before ass
 
 test "SQL array assignments prepare unknown literals and precise parameters once with no row scratch" {
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, arrayAssignmentBindingScenario, .{});
+}
+
+test "SQL BYTEA update retains the typed payload from the parameter frame" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const table: catalog.Table = .{ .id = 1, .physical_name = "items", .schema_version = 1, .columns = &.{
+        .{ .name = "payload", .path = "payload", .type = .bytea, .nullable = false },
+    } };
+    var compiled = try @import("compiler.zig").compile(a, "UPDATE items SET payload=$1 WHERE _id='row'", .{});
+    defer compiled.deinit();
+    const invocation = try @import("parameter_binding.zig").Invocation.initLeaky(scratch, 1);
+    defer if (invocation.frame) |*frame| frame.deinit();
+    var parameters = [_]?ast.ColumnType{.bytea};
+    const bound = try bindWithInvocation(scratch, table, compiled.statement, &parameters, null, &.{}, invocation);
+    const bytes: scalar.ByteaValue = .{ .bytes = "\x00\xff\x80" };
+    try invocation.prepareNativeOrJson(a, &.{.null}, &.{scalar.Datum.typedBytes(&bytes)}, .{});
+    const program = bound.assignments[0] orelse return error.TestUnexpectedResult;
+    const result = try program.evaluate(scratch, &.{}, &.{}, .{});
+    try std.testing.expect(!result.sql_null);
+    try std.testing.expectEqualStrings(bytes.bytes, result.bytes().?);
 }
 
 test "SQL undeclared repeated array assignment parameters retain one consistent target identity" {

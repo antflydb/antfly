@@ -19,6 +19,11 @@ const httpx = @import("httpx");
 const inference = @import("antfly_inference_types");
 const inference_work = @import("antfly_inference_work");
 const aws = @import("antfly_credentials").aws;
+const sigv4 = @import("antfly_credentials").sigv4;
+const formatAmzDateAlloc = sigv4.formatAmzDateAlloc;
+const formatScopeDateAlloc = sigv4.formatScopeDateAlloc;
+const sha256HexAlloc = sigv4.sha256HexAlloc;
+const canonicalUriPathAlloc = sigv4.canonicalUriPathAlloc;
 const provider_defaults = @import("antfly_inference_provider_defaults");
 const template_mod = @import("antfly_template_content");
 const converse = @import("bedrock_converse.zig");
@@ -739,66 +744,10 @@ fn signRequestHeadersAlloc(alloc: std.mem.Allocator, creds: Credentials, region:
     try headers.append(alloc, .{ try alloc.dupe(u8, "x-amz-content-sha256"), try alloc.dupe(u8, payload_hash) });
     try headers.append(alloc, .{ try alloc.dupe(u8, "x-amz-date"), amz_date });
     if (creds.session_token) |token| try headers.append(alloc, .{ try alloc.dupe(u8, "x-amz-security-token"), try alloc.dupe(u8, token) });
-    const auth = try authorizationValueAlloc(alloc, creds, region, method, path, headers.items, payload_hash, amz_date, scope_date);
+    const auth = try sigv4.authorizationValueAlloc(alloc, creds, region, "bedrock", method, path, headers.items, payload_hash, amz_date, scope_date);
     errdefer alloc.free(auth);
     try headers.append(alloc, .{ try alloc.dupe(u8, "authorization"), auth });
     return try headers.toOwnedSlice(alloc);
-}
-
-fn authorizationValueAlloc(alloc: std.mem.Allocator, creds: Credentials, region: []const u8, method: []const u8, path: []const u8, headers: []const HeaderPair, payload_hash: []const u8, amz_date: []const u8, scope_date: []const u8) ![]u8 {
-    var canonical_headers = try canonicalHeadersAlloc(alloc, headers);
-    defer canonical_headers.deinit(alloc);
-    const canonical_path = try canonicalUriPathAlloc(alloc, path);
-    defer alloc.free(canonical_path);
-    const canonical_request = try std.fmt.allocPrint(alloc, "{s}\n{s}\n\n{s}\n{s}\n{s}", .{ method, canonical_path, canonical_headers.header_block, canonical_headers.signed_headers, payload_hash });
-    defer alloc.free(canonical_request);
-    const canonical_hash = try sha256HexAlloc(alloc, canonical_request);
-    defer alloc.free(canonical_hash);
-    const scope = try std.fmt.allocPrint(alloc, "{s}/{s}/bedrock/aws4_request", .{ scope_date, region });
-    defer alloc.free(scope);
-    const string_to_sign = try std.fmt.allocPrint(alloc, "AWS4-HMAC-SHA256\n{s}\n{s}\n{s}", .{ amz_date, scope, canonical_hash });
-    defer alloc.free(string_to_sign);
-    const key = try signingKeyAlloc(alloc, creds.secret_access_key, scope_date, region);
-    defer alloc.free(key);
-    const signature = try hmacSha256HexAlloc(alloc, key, string_to_sign);
-    defer alloc.free(signature);
-    return try std.fmt.allocPrint(alloc, "AWS4-HMAC-SHA256 Credential={s}/{s}, SignedHeaders={s}, Signature={s}", .{ creds.access_key_id, scope, canonical_headers.signed_headers, signature });
-}
-
-fn canonicalUriPathAlloc(alloc: std.mem.Allocator, encoded_path: []const u8) ![]u8 {
-    return try percentEncodePathSegmentAlloc(alloc, encoded_path);
-}
-
-const CanonicalHeaders = struct {
-    header_block: []u8,
-    signed_headers: []u8,
-    pub fn deinit(self: *CanonicalHeaders, alloc: std.mem.Allocator) void {
-        alloc.free(self.header_block);
-        alloc.free(self.signed_headers);
-        self.* = undefined;
-    }
-};
-
-fn canonicalHeadersAlloc(alloc: std.mem.Allocator, headers: []const HeaderPair) !CanonicalHeaders {
-    const sorted = try alloc.dupe(HeaderPair, headers);
-    defer alloc.free(sorted);
-    std.mem.sort(HeaderPair, sorted, {}, struct {
-        fn lessThan(_: void, a: HeaderPair, b: HeaderPair) bool {
-            return std.mem.lessThan(u8, a[0], b[0]);
-        }
-    }.lessThan);
-    var block = std.ArrayListUnmanaged(u8).empty;
-    errdefer block.deinit(alloc);
-    var names = std.ArrayListUnmanaged(u8).empty;
-    errdefer names.deinit(alloc);
-    for (sorted, 0..) |pair, i| {
-        const line = try std.fmt.allocPrint(alloc, "{s}:{s}\n", .{ pair[0], std.mem.trim(u8, pair[1], " \t\r\n") });
-        defer alloc.free(line);
-        try block.appendSlice(alloc, line);
-        if (i > 0) try names.append(alloc, ';');
-        try names.appendSlice(alloc, pair[0]);
-    }
-    return .{ .header_block = try block.toOwnedSlice(alloc), .signed_headers = try names.toOwnedSlice(alloc) };
 }
 
 fn endpointHostAlloc(alloc: std.mem.Allocator, endpoint: []const u8) ![]u8 {
@@ -913,67 +862,6 @@ test "bedrock signing clock uses Unix wall time" {
 
 test "bedrock signing dates use calendar month numbers" {
     try testBedrockSigningDatesUseCalendarMonthNumbers();
-}
-
-fn formatAmzDateAlloc(alloc: std.mem.Allocator, unix_seconds: u64) ![]u8 {
-    const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = unix_seconds };
-    const year_day = epoch_seconds.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    const day_seconds = epoch_seconds.getDaySeconds();
-    return try std.fmt.allocPrint(alloc, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", .{
-        year_day.year,
-        @backingInt(month_day.month),
-        month_day.day_index + 1,
-        day_seconds.getHoursIntoDay(),
-        day_seconds.getMinutesIntoHour(),
-        day_seconds.getSecondsIntoMinute(),
-    });
-}
-
-fn formatScopeDateAlloc(alloc: std.mem.Allocator, unix_seconds: u64) ![]u8 {
-    const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = unix_seconds };
-    const year_day = epoch_seconds.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    return try std.fmt.allocPrint(alloc, "{d:0>4}{d:0>2}{d:0>2}", .{ year_day.year, @backingInt(month_day.month), month_day.day_index + 1 });
-}
-
-fn signingKeyAlloc(alloc: std.mem.Allocator, secret: []const u8, scope_date: []const u8, region: []const u8) ![]u8 {
-    const k_secret = try std.fmt.allocPrint(alloc, "AWS4{s}", .{secret});
-    defer alloc.free(k_secret);
-    const k_date = try hmacSha256Alloc(alloc, k_secret, scope_date);
-    defer alloc.free(k_date);
-    const k_region = try hmacSha256Alloc(alloc, k_date, region);
-    defer alloc.free(k_region);
-    const k_service = try hmacSha256Alloc(alloc, k_region, "bedrock");
-    defer alloc.free(k_service);
-    return try hmacSha256Alloc(alloc, k_service, "aws4_request");
-}
-
-fn hmacSha256Alloc(alloc: std.mem.Allocator, key: []const u8, data: []const u8) ![]u8 {
-    var mac: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
-    std.crypto.auth.hmac.sha2.HmacSha256.create(mac[0..], data, key);
-    return try alloc.dupe(u8, mac[0..]);
-}
-
-fn hmacSha256HexAlloc(alloc: std.mem.Allocator, key: []const u8, data: []const u8) ![]u8 {
-    var mac: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
-    std.crypto.auth.hmac.sha2.HmacSha256.create(mac[0..], data, key);
-    return try bytesToHexAlloc(alloc, mac[0..]);
-}
-
-fn sha256HexAlloc(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
-    return try bytesToHexAlloc(alloc, digest[0..]);
-}
-
-fn bytesToHexAlloc(alloc: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    const out = try alloc.alloc(u8, bytes.len * 2);
-    for (bytes, 0..) |byte, idx| {
-        out[idx * 2] = std.fmt.digitToChar(byte >> 4, .lower);
-        out[idx * 2 + 1] = std.fmt.digitToChar(byte & 0x0f, .lower);
-    }
-    return out;
 }
 
 fn freeHeaderPairs(alloc: std.mem.Allocator, headers: []const HeaderPair) void {
@@ -1134,7 +1022,7 @@ pub fn testBedrockSignerUsesBedrockServiceScope() !void {
         .{ "x-amz-date", "20260102T030405Z" },
         .{ "x-amz-content-sha256", "hash" },
     };
-    const auth = try authorizationValueAlloc(alloc, creds, "us-east-1", "POST", "/model/amazon.titan-embed-image-v1/invoke", &headers, "hash", "20260102T030405Z", "20260102");
+    const auth = try sigv4.authorizationValueAlloc(alloc, creds, "us-east-1", "bedrock", "POST", "/model/amazon.titan-embed-image-v1/invoke", &headers, "hash", "20260102T030405Z", "20260102");
     defer alloc.free(auth);
     try std.testing.expect(std.mem.indexOf(u8, auth, "/bedrock/aws4_request") != null);
 }
@@ -1147,14 +1035,14 @@ pub fn testBedrockSignerSignsGetRequests() !void {
         .{ "x-amz-date", "20260102T030405Z" },
         .{ "x-amz-content-sha256", "hash" },
     };
-    const get_auth = try authorizationValueAlloc(alloc, creds, "us-east-1", "GET", "/foundation-models", &headers, "hash", "20260102T030405Z", "20260102");
+    const get_auth = try sigv4.authorizationValueAlloc(alloc, creds, "us-east-1", "bedrock", "GET", "/foundation-models", &headers, "hash", "20260102T030405Z", "20260102");
     defer alloc.free(get_auth);
     try std.testing.expect(std.mem.indexOf(u8, get_auth, "/bedrock/aws4_request") != null);
     try std.testing.expect(std.mem.indexOf(u8, get_auth, "SignedHeaders=host;x-amz-content-sha256;x-amz-date") != null);
 
     // The method participates in the canonical request, so GET and POST
     // signatures over otherwise identical inputs must differ.
-    const post_auth = try authorizationValueAlloc(alloc, creds, "us-east-1", "POST", "/foundation-models", &headers, "hash", "20260102T030405Z", "20260102");
+    const post_auth = try sigv4.authorizationValueAlloc(alloc, creds, "us-east-1", "bedrock", "POST", "/foundation-models", &headers, "hash", "20260102T030405Z", "20260102");
     defer alloc.free(post_auth);
     try std.testing.expect(!std.mem.eql(u8, get_auth, post_auth));
 

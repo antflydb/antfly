@@ -855,3 +855,22 @@ capacity and local storage failures, while failed remote dispatch stays unknown.
 Completion v12 scopes shared-store producer state, capacity, retirement, and recovery by immutable issuing node identity. Shared stores require a nonzero routed node identity. Each issuer uses a dedicated durable-store facade; rebinding a live facade fails closed. Node-local stores retain their existing on-disk namespace.
 
 Shared runtime session stores declare transaction coordination through `Store.write_serialization`: a backend-owned gate shared by every namespace view, or write transactions that retain intrinsic serialization until commit or abort. Document and erased-store adapters forward the same contract. A configured `Store.write_gate` already serializes callbacks. Completion v12 refuses uncoordinated shared providers, including private target-owner RPCs. Session records, completion consumers, recovery, leases, connections, and prepared-resource writes use the same transaction boundary. Ordinary runtime stores retain their existing concurrent write behavior.
+
+## SELinux approval signing
+
+For the Linux abstract Unix socket, set `ANTFLY_PGWIRE_SELINUX_SOCKET`
+to the socket name and `ANTFLY_PGWIRE_SELINUX_MLDSA87_SEED_FILE` to an
+absolute path to a private regular file containing exactly 32 random bytes.
+Use a dedicated seed with no group or other permissions. Startup rejects
+the old `ANTFLY_PGWIRE_SELINUX_SEED_FILE` setting, symlinks, an all-zero seed
+and files of the wrong size. The signing key stays with the listener.
+Metadata receives the verifier and policy snapshot.
+
+Upgrade participating metadata readers to decoder 359 before enrollment.
+Standalone startup enrolls the first authority. For key or policy changes,
+set `ANTFLY_PGWIRE_SELINUX_ROTATE_EPOCH` to the current epoch and restart
+with the replacement. To withdraw the signer, remove the socket and seed
+settings and set `ANTFLY_PGWIRE_SELINUX_WITHDRAW_EPOCH` to the current
+epoch. Rotation and withdrawal are mutually exclusive. Retain the updated
+metadata snapshot for recovery. Qualify the socket on an enforcing Linux
+host with the [SQL SELinux test](../../../../../docs/design/sql/parity-inventory.md).

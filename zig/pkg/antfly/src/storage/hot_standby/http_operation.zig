@@ -31,6 +31,7 @@ pub const Request = struct {
     method: Method,
     target: []const u8,
     authorization: ?[]const u8 = null,
+    artifact_journal_format: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     body: []const u8 = "",
 };

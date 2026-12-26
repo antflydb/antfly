@@ -54,6 +54,9 @@ pub const Request = struct {
     cypher_projection_json: []const u8 = "",
     cypher_presence_fields: []const []const u8 = &.{},
     include_primary_digest: bool = false,
+    /// Report the stored mutation version, separately from the ordinal row's
+    /// write timestamp used to evaluate TTL.
+    prefer_stored_relational_version: bool = false,
     /// Stateful internal readers already retain a cursor; public stateless
     /// pages opt in to owned external continuation tokens.
     include_cursor: bool = false,
@@ -63,6 +66,8 @@ pub const Request = struct {
     /// Bounded planner hint for equality prefixes, range suffixes and proven partial indexes.
     /// Callers requiring primary-key order must leave this disabled.
     auto_index: bool = false,
+    /// A null list leaves the ordinary index planner unrestricted.
+    allowed_indexes: ?[]const []const u8 = null,
     after: ?[]const u8 = null,
     lower: ?Bound = null,
     upper: ?Bound = null,
@@ -74,6 +79,13 @@ pub const Request = struct {
     fields: []const []const u8 = &.{},
     /// Conjunction of typed comparisons; SQL UNKNOWN does not match WHERE.
     conditions: []const Condition = &.{},
+
+    pub fn allowsIndex(self: Request, name: []const u8) bool {
+        const allowed = self.allowed_indexes orelse return true;
+        return for (allowed) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) break true;
+        } else false;
+    }
 };
 
 /// Read-side work only, never authenticated schema-publication authority.

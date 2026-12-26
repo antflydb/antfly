@@ -254,6 +254,37 @@ fn encode(alloc: Allocator, catalog: Catalog) ![]u8 {
     return bytes;
 }
 
+/// Embedded SQL binds constraint catalogs to the current canonical schema
+/// encoding. A released image can instead bind the exact older ASCH bytes.
+/// Only normalize a verified binding in an unpublished, validated image.
+/// Definition fingerprints, generation IDs and activation remain unchanged.
+pub fn normalizeEmbeddedSchema(alloc: Allocator, store: anytype, table_id: u64) !void {
+    const schema = @import("../../../schema.zig");
+    const raw = store.get(alloc, key) catch |err| {
+        if (err == error.NotFound) return;
+        return err;
+    };
+    defer alloc.free(raw);
+    const frame = try store.get(alloc, schema.schema_key);
+    defer alloc.free(frame);
+    const stored = try schema.deserializeSchema(alloc, frame);
+    defer schema.freeSchema(alloc, stored);
+    if (stored.decoded_format_version == schema.storage_format_version) return;
+    var catalog = try decode(alloc, raw);
+    defer catalog.deinit();
+    if (catalog.schema_version != stored.version or
+        !std.mem.eql(u8, &catalog.incarnation, &try incarnationFromTableId(table_id))) return error.InvalidBackupRequest;
+    const canonical = try schema.serializeSchema(alloc, stored);
+    defer alloc.free(canonical);
+    const expected = digest(canonical);
+    if (std.mem.eql(u8, &catalog.schema_digest, &expected)) return;
+    if (!std.mem.eql(u8, &catalog.schema_digest, &digest(frame))) return error.InvalidBackupRequest;
+    catalog.schema_digest = expected;
+    const updated = try encode(alloc, catalog);
+    defer alloc.free(updated);
+    try store.putBatch(&.{.{ .key = key, .value = updated }}, &.{});
+}
+
 pub const Update = struct {
     catalog: Catalog,
     expected: ?[]const u8,
