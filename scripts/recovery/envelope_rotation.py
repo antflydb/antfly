@@ -80,6 +80,18 @@ def keyring_ids(ring, fingerprints, *, retained=False):
 def audit_envelope(key, row, owner, receipt, reference):
     if (
         key["format"] != "directory_key"
+        or row.get("ref") != key["ref"]
+        or row.get("expected_sha256", key["sha256"]) != key["sha256"]
+        or (
+            "status" in row
+            and row["status"]
+            not in (
+                "verified",
+                "verified_other_key",
+                "requires_key",
+                "uses_retiring_archive_cipher",
+            )
+        )
         or key["owner"] != owner
         or key["sha256"] != receipt["sha256"]
         or row["object_id"] != receipt["store_id"]

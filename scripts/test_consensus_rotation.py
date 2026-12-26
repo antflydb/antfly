@@ -390,3 +390,102 @@ def test_consensus_scope_identity_and_placement(node, application, epoch, confli
         "other": disk("b", 4, 99, 7),
     }
     assert conflicting_scopes(scopes) == conflicts
+
+
+def test_detached_consensus_retry_does_not_inherit_a_partial_audit(rotation):
+    _, plan, _, members, _, keys, stores, fingerprints = rotation
+    # An earlier voter already passed. The last store on this voter fails
+    # verification, and its independent evidence is supplied on retry.
+    keys.add(Path("/other/directory.key"))
+    stores.add("dd" * 16)
+    fingerprints[_digest("prior")] = {"id": "previous"}
+    prior = deepcopy((keys, stores, fingerprints))
+    path = Path(plan["root"]) / next(reversed(plan["stores"])) / "directory.key"
+    row = members.pop(path)
+    with pytest.raises(ValueError, match="missing consensus rotation audit"):
+        validate(*rotation)
+    assert (keys, stores, fingerprints) == prior
+    members[path] = row
+    assert len(validate(*rotation).successors) == len(plan["stores"])
+    assert (
+        keys >= prior[0]
+        and stores >= prior[1]
+        and fingerprints.items() >= prior[2].items()
+    )
+
+
+def _successor_package(package):
+    result = deepcopy(package)
+    result["quepaxa_generation"].update(
+        id=None, selector_sha256=None, cut_index=None, cut_hash=None
+    )
+    return result
+
+
+def test_successor_cannot_pin_both_initial_and_selected_wals(
+    voter, tmp_path, monkeypatch
+):
+    from recovery.consensus_rotation import _targets
+
+    name, _ = stopped.compacted_plan(voter, tmp_path, monkeypatch)
+    plan = voter.plan
+    plan["shards"][1]["epoch"] = 2
+    selected = name.replace("node-4/", "node-4-quepaxa-epoch-2/")
+    original = "group-13/node-4-quepaxa-epoch-2/wal"
+    package = plan["compactions"][name]
+    for path, pin in ((original, _successor_package(package)), (selected, package)):
+        assert path in _targets(dict(plan, compactions={path: pin}))
+    pins = {original: _successor_package(package), selected: package}
+    for order in (pins, dict(reversed(pins.items()))):
+        with pytest.raises(ValueError, match="compacted WAL"):
+            _targets(dict(plan, compactions=order))
+
+
+def test_one_stopped_voter_cannot_replay_two_transfer_scopes(
+    voter, tmp_path, monkeypatch
+):
+    from recovery.consensus_rotation import _targets
+
+    name, _ = stopped.compacted_plan(voter, tmp_path, monkeypatch)
+    plan = voter.plan
+    original = "group-12/node-4-quepaxa-epoch-2/wal"
+    package = _successor_package(plan["compactions"][name])
+    package["quepaxa_generation"]["group"] = 12
+    transfer = package["quepaxa_transfer"]
+    for item in transfer["transfer_dependencies"].values():
+        item["member"] = item["member"].replace("group-13/", "group-12/")
+    plan["compactions"][original] = package
+    assert original in _targets(plan)
+    prior = transfer["transfer_scope"]
+    changed = "bc" * 16
+    package["quepaxa_generation"]["transfer_scope"] = changed
+    transfer["transfer_scope"] = changed
+    for item in transfer["transfer_dependencies"].values():
+        item["member"] = item["member"].replace(prior, changed)
+    assert original in _targets(dict(plan, compactions={original: package}))
+    with pytest.raises(ValueError, match="transfer scope"):
+        _targets(plan)
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"status": "unverified"},
+        {"status": "unknown"},
+        {"expected_sha256": _digest("different-envelope")},
+        {"ref": "other-voter"},
+        {"quepaxa_history": {"node": 4}},
+        {"quepaxa_transfer": {"index": 17}},
+        {"quepaxa_package_sha256": _digest("unknown")},
+    ],
+)
+def test_active_rotation_receipt_cannot_claim_other_or_unplanned_evidence(
+    rotation, claim
+):
+    _, _, _, _, receipts, *_ = rotation
+    receipts["ref/group-12/node-4-quepaxa-epoch-2/wal"].update(claim)
+    with pytest.raises(
+        ValueError,
+        match="consensus rotation audit|unplanned compaction|audited envelope",
+    ):
+        validate(*rotation)

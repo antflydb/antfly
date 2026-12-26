@@ -15,6 +15,7 @@
 
 """Replay detached QuePaxa data WAL and projection rotation evidence."""
 
+from collections import ChainMap
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -24,6 +25,10 @@ from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, key
 from .key_dependency import EnvelopeDependency, quepaxa_generation
 from .quepaxa import Shard, data_directories
 from .retained_inventory import match_history_pin
+
+COMPACTION_FIELDS = frozenset(
+    {"quepaxa_generation", "quepaxa_package_sha256", "quepaxa_transfer"}
+)
 
 
 @dataclass(frozen=True)
@@ -65,27 +70,38 @@ def _targets(plan):
         packages = plan["compactions"]
         if not isinstance(packages, dict) or not packages:
             raise ValueError("invalid compaction roster")
+        # The stopped collector resolves a single physical WAL for each
+        # logical voter and uses one mounted snapshot scope for this disk.
+        selected = {}
+        scope = None
         for name, audit in packages.items():
-            if not isinstance(audit, dict) or audit.keys() != {
-                "quepaxa_generation",
-                "quepaxa_package_sha256",
-                "quepaxa_transfer",
-            }:
+            if not isinstance(audit, dict) or audit.keys() != COMPACTION_FIELDS:
                 raise ValueError("invalid compaction evidence")
             pin = quepaxa_generation(audit)
+            if scope is not None and pin["transfer_scope"] != scope:
+                raise ValueError("inconsistent consensus transfer scope")
+            scope = pin["transfer_scope"]
             if not isinstance(name, str) or name != str(Path(name)):
                 raise ValueError("invalid compacted WAL path")
             original = (
                 name if pin["id"] is None else str(Path(name).parent.parent / "wal")
             )
             target = targets.pop(original, None)
-            if target is None or target.role != "wal" or name in targets:
+            if (
+                target is None
+                or target.role != "wal"
+                or name in targets
+                or name in selected
+            ):
                 raise ValueError("unexpected compacted WAL")
             match_history_pin(
                 dict(audit, owner=target.owner, path=str(Path(name) / "directory.key")),
                 audit,
             )
-            targets[name] = target._replace(path=name)
+            # Reinsert even a bare successor WAL only after all original
+            # paths were consumed, so package order cannot mask duplicates.
+            selected[name] = target._replace(path=name)
+        targets.update(selected)
     return targets
 
 
@@ -144,12 +160,18 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
     if json.dumps(final, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("consensus completion differs from plan")
 
+    # Stage each voter's contributions locally. A failed audit must leave
+    # earlier voters intact and permit the same voter to be retried.
+    new_fingerprints = {}
+    rings_seen = ChainMap(new_fingerprints, fingerprints)
+    new_keys = set()
+    new_stores = set()
     key_pairs = {}
     for role, rings in plan["rings"].items():
         if not isinstance(rings, list) or len(rings) != 2:
             raise ValueError("invalid consensus keyring pair")
         for ring in rings:
-            keyring_ids(ring, fingerprints)
+            keyring_ids(ring, rings_seen)
         key_pairs[role] = tuple(ring["id"] for ring in rings)
     if len({key for pair in key_pairs.values() for key in pair}) != 4:
         raise ValueError("repeated consensus rotation key")
@@ -174,6 +196,8 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
         if key is None or key["ref"] not in receipts:
             raise ValueError("missing consensus rotation audit")
         row = receipts[key["ref"]]
+        if "quepaxa_history" in key or "quepaxa_history" in row:
+            raise ValueError("invalid active consensus rotation audit")
         audit_envelope(key, row, target.owner, after, new)
         package = plan.get("compactions", {}).get(name)
         if package is not None:
@@ -183,7 +207,9 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
                 package, sort_keys=True
             ):
                 raise ValueError("compaction evidence changed after rotation")
-        elif "quepaxa_generation" in key or "quepaxa_generation" in row:
+        elif not COMPACTION_FIELDS.isdisjoint(key) or not COMPACTION_FIELDS.isdisjoint(
+            row
+        ):
             raise ValueError("unplanned compaction")
         marker = plan["wal_protection"][name]
         if (
@@ -193,11 +219,20 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
             != marker
         ):
             raise ValueError("consensus WAL protection differs from plan")
-        if row["object_id"] in stores or path in keys or key["ref"] in successors:
+        if (
+            row["object_id"] in stores
+            or row["object_id"] in new_stores
+            or path in keys
+            or path in new_keys
+            or key["ref"] in successors
+        ):
             raise ValueError("duplicate consensus rotation store")
-        stores.add(row["object_id"])
-        keys.add(path)
+        new_stores.add(row["object_id"])
+        new_keys.add(path)
         successors[key["ref"]] = new
+    fingerprints.update(new_fingerprints)
+    keys.update(new_keys)
+    stores.update(new_stores)
     return RotatedConsensus(
         frozenset(old for old, _ in key_pairs.values()),
         successors,
