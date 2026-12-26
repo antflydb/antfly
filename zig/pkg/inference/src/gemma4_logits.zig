@@ -17,11 +17,14 @@
 //! prefill path, for KL divergence against a higher-precision reference and
 //! between prefill arithmetic choices. The token ids come from a file of
 //! little-endian i32 (`kl_divergence.py tokens` writes llama.cpp's, read back
-//! from its base-logits file, so the chunks and the BOS that
-//! `llama-perplexity` puts at each chunk's start are its own). Chunk `c` is
+//! from its base-logits file, so the chunks are its own). Chunk `c` is
 //! ids `[c * context, (c + 1) * context)`; each chunk is one paged prefill on
 //! a reset runtime, and position `i` of the chunk writes the softcapped
 //! logits after token `i`, which predict token `i + 1`.
+//!
+//! `--bos ID` puts ID in place of each chunk's first token for the prefill,
+//! as `llama-perplexity` does when the vocabulary adds BOS (its saved ids,
+//! and this dump's, keep the text's token there).
 //!
 //! `--first-row R` (default context/2, llama.cpp's `--kl-divergence` set)
 //! writes rows `R .. context - 2` of each chunk; `--first-row 0` writes all
@@ -96,6 +99,7 @@ pub fn main(init: std.process.Init) !void {
     var first_chunk: u32 = 0;
     var first_row: ?u32 = null;
     var grouped_flash = false;
+    var bos: ?i32 = null;
     while (args.next()) |option| {
         if (std.mem.eql(u8, option, "--grouped-flash")) {
             grouped_flash = true;
@@ -110,6 +114,8 @@ pub fn main(init: std.process.Init) !void {
             first_chunk = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, option, "--first-row")) {
             first_row = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, option, "--bos")) {
+            bos = try std.fmt.parseInt(i32, value, 10);
         } else return error.InvalidArguments;
     }
     if (context < 2 or requested == 0) return error.InvalidArguments;
@@ -138,6 +144,7 @@ pub fn main(init: std.process.Init) !void {
     const config = session_factory.getGptConfig(model.session) orelse return error.MissingDecoderConfig;
     const vocab: u32 = @intCast(config.vocab_size);
     for (ids) |id| if (id < 0 or id >= vocab) return error.InvalidToken;
+    if (bos) |id| if (id < 0 or id >= vocab) return error.InvalidToken;
 
     if (comptime !build_options.enable_metal) return error.NoGpuBackend;
     const metal_runtime = @import("backends/metal_runtime.zig");
@@ -186,6 +193,9 @@ pub fn main(init: std.process.Init) !void {
     for (0..chunks) |chunk| {
         try runtime.reset();
         for (query, ids[chunk * context ..][0..context]) |*q, id| q.* = id;
+        // llama-perplexity evaluates each chunk with BOS in place of its first
+        // token and saves the text's token there; the dump keeps the saved ids.
+        if (bos) |id| query[0] = id;
         var output = try runtime.prefill(allocator, .{
             .input_ids = query,
             .seq_len = context,
@@ -203,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage() !void {
-    std.debug.print("usage: antfly-inference-gemma4-logits MODEL_DIR TOKENS.i32 OUTPUT|- [--context 512] [--chunks 40] [--first-chunk 0] [--first-row context/2] [--grouped-flash]\n", .{});
+    std.debug.print("usage: antfly-inference-gemma4-logits MODEL_DIR TOKENS.i32 OUTPUT|- [--context 512] [--chunks 40] [--first-chunk 0] [--first-row context/2] [--bos ID] [--grouped-flash]\n", .{});
     return error.InvalidArguments;
 }
 
