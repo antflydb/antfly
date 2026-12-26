@@ -3332,6 +3332,23 @@ cold quorum, and the scheduled trials also replayed exact receipts.
 Live voter snapshot repair passed with the same candidate binary.
 [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-compaction-remount-2026-12-15-macos-arm64.jsonl)
 
+Use `--root-loss-voter-replacement` with `--quepaxa-data` to lose a retained
+voter after the predecessor seals. Pass `--store-root-cli` if the Antfly CLI
+is separate from the data binary. The fixture checks the original reporter’s
+signed boot, stops the voter, then enrolls a fresh root with
+`internal store-root proof --replaces-root`. The replacement cannot use the
+old root’s seat. The surviving voters activate the sealed roster and repair
+it in the next epoch. A cold quorum must return the original receipt and
+commit another write.
+
+On arm64 macOS, the old registration interval left the witness advertising
+capability 3 for 56 seconds after sealing, even though metadata advertised
+registration version 376. With the earlier probe for an activated proof
+version, three stripped Debug runs observed the signed boot after 1.675,
+1.478, and 2.749 seconds. All three recovered the original receipt and
+committed a new write on a cold successor quorum. These intervals start at
+the fixture’s first boot check after sealing and exclude earlier setup.
+
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.
 The fixture checks the retired voter's work authority and the sealed archive,

@@ -39269,7 +39269,8 @@ pub const DataServer = struct {
             if (record.reporter_incarnation != reporter_incarnation or record.native_generation_restore_version == 0) break :stale true;
             // A new leader can support more than the mixed membership has
             // activated. Bound probes while waiting for that membership to upgrade.
-            if (self.backgroundMonotonicMs() -| self.store_root_last_probe_at_ms.load(.acquire) < 60_000) break :stale false;
+            const elapsed = self.backgroundMonotonicMs() -| self.store_root_last_probe_at_ms.load(.acquire);
+            if (!registrationProbeDue(elapsed, record.native_generation_restore_version, snapshot.status.store_registration_protocol_version)) break :stale false;
             const supported = registrationCapabilities(snapshot.status, std.math.maxInt(u16));
             break :stale record.native_generation_restore_version < supported.native_restore or
                 record.artifact_sources_protocol_version < supported.artifact_sources or
@@ -53255,6 +53256,14 @@ fn runtimeStatusReadyForStoreRegistration(ready_version: u16) bool {
     );
 }
 
+// A newly activated registration floor is an explicit signal to re-probe
+// before a signed boot. Rate-limit cached observations as for urgent root
+// probes. Registration itself rechecks the current membership linearly.
+fn registrationProbeDue(elapsed_ms: u64, advertised: u16, floor: u16) bool {
+    if (elapsed_ms >= 60_000) return true;
+    return elapsed_ms >= 5_000 and floor != 0 and advertised < storeCapabilitiesForMetadata(floor).native_restore;
+}
+
 /// Registration and subsequent reports cross the same strict store decoder.
 fn registrationCapabilities(status: antfly.metadata_api.MetadataStatus, activated: u16) RegistrationCapabilities {
     var caps = storeCapabilitiesForMetadata(@min(activated, status.table_topology_protocol_version));
@@ -62511,6 +62520,17 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 501), destination.doc_identity_shard_id);
             try std.testing.expectEqual(@as(u64, 601), destination.doc_identity_range_id);
             try std.testing.expect(findRangeByGroupId(provisioning, 40) == null);
+        }
+
+        test "data store registration probes a newly activated boot proof floor promptly" {
+            const manager = antfly.metadata.table_manager;
+            const floor = @import("../metadata/topology_protocol.zig").sql_binding_pq_version;
+            const prior = manager.native_generation_restore_finalization_version;
+            try std.testing.expect(!registrationProbeDue(4_999, prior, floor));
+            try std.testing.expect(registrationProbeDue(5_000, prior, floor));
+            try std.testing.expect(!registrationProbeDue(5_000, manager.native_sql_binding_pq_version, floor));
+            try std.testing.expect(!registrationProbeDue(59_999, prior, 0));
+            try std.testing.expect(registrationProbeDue(60_000, prior, 0));
         }
 
         test "data store registration rejects same-process physical root replacement" {

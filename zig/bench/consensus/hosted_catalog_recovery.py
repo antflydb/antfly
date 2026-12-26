@@ -2152,6 +2152,7 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
         for call in (
             "store_root_enroll",
             "store_root_enrollment_status",
+            "sql_relation_boot_read",
             "sql_sequence_snapshot",
             "sql_type_snapshot",
             "sql_sequence_counter_mutate",
@@ -2213,8 +2214,11 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
     return json.loads(body) if status == 200 else body
 
 
-def enroll_store_roots(cluster, cli, metadata_incarnation, roots, readers):
+def enroll_store_roots(
+    cluster, cli, metadata_incarnation, roots, readers, *, replaces=None
+):
     """Enroll each physical root and its ML-DSA-87 verifier atomically."""
+    enrolled_roots = {}
     for node, root in roots.items():
         proof = json.loads(
             subprocess.check_output(
@@ -2231,7 +2235,8 @@ def enroll_store_roots(cluster, cli, metadata_incarnation, roots, readers):
                     str(node),
                     "--store-id",
                     str(node),
-                ],
+                ]
+                + (["--replaces-root", str(replaces[node])] if replaces else []),
                 timeout=20,
             )
         )
@@ -2239,16 +2244,21 @@ def enroll_store_roots(cluster, cli, metadata_incarnation, roots, readers):
         identity["root_incarnation"] = int(identity["root_incarnation"])
         identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
         proof["signature"] = list(bytes.fromhex(proof["signature"]))
+        if replaces:
+            proof["replaces_root"] = int(proof["replaces_root"])
+            assert proof["replaces_root"] == replaces[node]
         pin = bytes.fromhex(identity["pq_key_id"])
         assert len(pin) == 32 and proof["mldsa87"]
         identity["pq_key_id"] = list(pin)
         enrolled = catalog_call(cluster, readers[0], {"store_root_enroll": proof})
         assert enrolled == identity, node
+        enrolled_roots[node] = identity
         for voter in readers:
             observed = catalog_call(
                 cluster, voter, {"store_root_enrollment_status": identity}
             )
             assert observed == identity, (node, voter)
+    return enrolled_roots
 
 
 def start_catalog_voter(
@@ -2641,32 +2651,14 @@ def assert_native_owner_recovery(
     incarnation = json.loads(body)["status"]["metadata_incarnation"]
 
     def enroll_store_root(node, *, replaces=None):
-        proof = json.loads(
-            subprocess.check_output(
-                [
-                    str(cli),
-                    "internal",
-                    "store-root",
-                    "proof",
-                    "--replica-root-dir",
-                    str(cluster.root / f"data-{node}" / "data" / "replicas"),
-                    "--metadata-incarnation",
-                    incarnation,
-                    "--node-id",
-                    str(node),
-                    "--store-id",
-                    str(node),
-                ]
-                + (["--replaces-root", str(replaces)] if replaces is not None else [])
-            )
-        )
-        identity = proof["identity"]
-        identity["root_incarnation"] = int(identity["root_incarnation"])
-        identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
-        if replaces is not None:
-            proof["replaces_root"] = int(proof["replaces_root"])
-        proof["signature"] = list(bytes.fromhex(proof["signature"]))
-        return catalog_call(cluster, catalog_voter(), {"store_root_enroll": proof})
+        return enroll_store_roots(
+            cluster,
+            cli,
+            incarnation,
+            {node: cluster.root / f"data-{node}" / "data" / "replicas"},
+            (catalog_voter(),),
+            replaces={node: replaces} if replaces is not None else None,
+        )[node]
 
     for node in apis:
         enroll_store_root(node)
@@ -9473,17 +9465,54 @@ def assert_initial_placement(
         elif not automatic_replacement:
             stage = {"stage": {"donor_node": donor, "cut": ready["cut"]}}
             if voter_replacement == "root-loss":
+                # An enrolled root can be replaced only after its first
+                # signed boot has bound it to the current reporter.
+                started = time.monotonic()
+                deadline = started + 45
+                while True:
+                    observation = catalog_call(
+                        cluster,
+                        node,
+                        {"sql_relation_boot_read": {"node": witness}},
+                        retryable=True,
+                    )
+                    if (
+                        observation
+                        and observation.get("registration_current")
+                        and observation.get("record")
+                    ):
+                        assert (
+                            observation["record"]["identity"]["root_incarnation"]
+                            == stores[witness]["replica_root_incarnation"]
+                        )
+                        break
+                    assert time.monotonic() < deadline, (witness, observation)
+                    time.sleep(0.2)
+                print(
+                    f"Verified signed boot before root loss after {time.monotonic() - started:.3f}s",
+                    flush=True,
+                )
                 processes[witness].kill()
                 processes[witness].wait(timeout=15)
                 old_store = stores[witness]
+                # Replacement requires an administrative proof signed by the
+                # new physical root. Keep the original disk untouched.
+                successor_root = enroll_store_roots(
+                    cluster,
+                    store_root_cli
+                    or verify_encrypted_replacement
+                    or Path(binary).with_name("antfly"),
+                    incarnation,
+                    {witness: cluster.root / f"replacement-{witness}"},
+                    (node,),
+                    replaces={witness: old_store["replica_root_incarnation"]},
+                )[witness]
                 changed_store = old_store | {
                     "reporter_incarnation": old_store["reporter_incarnation"]
                     ^ (1 << 63)
                     or 1,
-                    "replica_root_incarnation": old_store["replica_root_incarnation"]
-                    ^ (1 << 127)
-                    or 1,
-                    "replica_root_public_key": list(secrets.token_bytes(32)),
+                    "replica_root_incarnation": successor_root["root_incarnation"],
+                    "replica_root_public_key": successor_root["public_key"],
                     "status_generation": 1,
                     "group_statuses": [],
                     "runtime_statuses": [],
@@ -13713,7 +13742,12 @@ def exercise_placed(
             extension_store = cluster.root / "extension-store"
             stage_catalog_extension(extension_store)
             cluster.credentials["ANTFLY_EXTENSION_PACKAGE_STORE"] = str(extension_store)
-        if sql_session or sql_fk_partition or sql_drop in FORCED_DATABASE_RETIREMENT:
+        if (
+            sql_session
+            or sql_fk
+            or sql_fk_partition
+            or sql_drop in FORCED_DATABASE_RETIREMENT
+        ):
             cluster.credentials.update(
                 ANTFLY_SQL_PREPARATION_SECRET=secrets.token_hex(32),
                 ANTFLY_SQL_PREPARATION_ISSUER="placed-catalog-qualification-sql",

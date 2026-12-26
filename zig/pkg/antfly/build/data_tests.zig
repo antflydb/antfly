@@ -106,6 +106,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime storage ownership fingerprint excludes transient placement progress",
         "owned local group status refresh releases merged status lifecycle strings",
         "data runtime retries storage ownership invalidation before publishing fingerprint",
+        "data store registration probes a newly activated boot proof floor promptly",
         "data store registration rejects same-process physical root replacement",
         "unconfirmed hidden initial placement cannot retire admitted ordinary replica",
         "cold omitted initial child quarantines only its own root",
