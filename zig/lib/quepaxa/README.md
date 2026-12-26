@@ -1621,6 +1621,37 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 25 restore and rolling restart checks
+
+The [distributed restore suite](../../e2e/antfly/test_backup_restore.py)
+exposed an intermittent Raft scan failure after a cold restore. The first
+release build passed 16 of 17 cases. A gateway had started a successful
+NDJSON response before a later shard returned
+`StorageReadTemporarilyUnavailable`. The client saw a truncated stream.
+
+At `7a4515b0ef`, the [public document handler](../../pkg/antfly/src/api/httpx_handler.zig)
+defers HTTP status for a limited scan while its response fits in 32 KiB.
+A temporary refusal during that window returns 503 without partial rows.
+Unbounded scans and pages beyond the byte limit still stream. A failure
+after publication interrupts the stream. Clients must verify completion
+before treating the response as a complete page.
+
+The stripped ReleaseFast binary on macOS arm64 had SHA-256
+`04a3b7d4c3a032f0a513e57c46761981c96afcc5463bd9c79779560451285367`.
+With `ANTFLY_E2E_QUEPAXA=1`, all 17 cases passed, including native and
+portable recovery after coordinator and owner loss, damaged backup
+rejection and a five-voter QuePaxa overwrite. Six further public API
+restore scans passed per engine. The same six repetitions per engine
+passed on stripped Debug. The client still treats an interrupted stream
+as a failure.
+
+All four [rolling restart checks](../../e2e/antfly/test_replication_recovery.py)
+passed from the stripped ReleaseFast build at `91a74a7ee1` to this binary.
+Each engine restarted metadata and data voters with live writes, then
+repeated with an index backlog. These were development revisions within
+the first QuePaxa release series. The [matched performance trials](../../bench/consensus/README.md#mixed-workloads-after-checkpoint-changes)
+used the preceding server build, before the scan change.
+
 On December 24 the stripped Debug build with the bounded Raft checkpoint
 change passed the [history pressure workload](../../e2e/antfly/test_changefeed_cluster.py)
 on both engines. Each run wrote 29 documents of 9 MiB, verified rejection
