@@ -551,3 +551,39 @@ behavior.
   saved checkpoint. The broader offline run with the existing local CLI
   passed 5,283 tests and 147 subtests across 21 suites. The architecture
   suite passed 179 tests and 857 subtests.
+- At `f1a5776bac` the stopped index checks compare individual graph,
+  text, sparse and vector files to the reported owner and identity.
+  The local inventory suites passed 249 tests with the embedded library
+  and stripped Debug CLI `94f12ef863d7`. Synthetic repair shadows cover
+  retained files and a nested frozen vector fixture has a separate key.
+  The encrypted APFS graph backfill and cold restart drills passed on
+  Raft and QuePaxa with the per-file assertions before the shared sparse
+  verifier was extracted.
+- Before the replica repair fix, both backends
+  missed the 45-second publication deadline. With
+  `ANTFLY_VECTOR_FIXTURE_SEED=683` both still reported zero searchable
+  vectors and 67 pending after 180 seconds. In a separate Raft run,
+  the second stopped inspection rejected a sparse directory without
+  `wal.protection`. The contents of that directory were not captured.
+  No timeout or enrollment check was relaxed.
+- At `18ef6a5b95` an encrypted replica can rebuild directly supplied dense
+  vectors after catalog admission. The replica still needs matching
+  configuration, no source replay and a current ownership fence. Generated
+  vectors still require ordered publication. A diagnostic build traced
+  repeated deferrals to the dense follower guard introduced in `d27f72234f`.
+  With the diagnostics removed, stripped macOS Debug CLI `3e04fca62a1f`
+  passed seed 683 backfill on both Raft and QuePaxa and the QuePaxa
+  resident case on encrypted APFS. The backfill cases include two dense
+  indexes with opposite winners, sparse postings, key rotation, stopped
+  inventory, deletion, overwrite and cold restarts. Raft resident passed
+  separately on `94f12ef863d7`.
+- At `eebb0ac329` the storage manifest registers the SQL topology contract
+  and PDF transcript tests and imports each OCR module once. The storage
+  shard audit and filtered `antfly-storage-db-test` passed on macOS arm64
+  with stripped Debug and one build job. The 65 build steps included
+  both the ownership-fenced authored vector test and the ordered inventory
+  test that rejects substituting local counters for producer evidence.
+- The same fixed CLI passed four further encrypted APFS backfill drills,
+  one per backend for seeds 684 and 685. The sparse marker failure did
+  not recur across the six successful backfill runs. The original
+  directory was ephemeral, so these runs do not establish its cause.
