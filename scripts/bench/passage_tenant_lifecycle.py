@@ -115,9 +115,13 @@ def validate(reply, group, rows, owner):
         profile.get(k, 0)
         for k in ("ordinal_lookups", "ordinal_window_lookups", "ordinal_cache_hits")
     )
+    lookups, windows, hits = metrics
+    # The hit counter also includes compact pages. Require an unambiguous
+    # window-only proof on every request that contributes a hit.
     if (
         any(type(m) is not int for m in metrics)
-        or not 0 <= metrics[2] <= metrics[1] <= metrics[0]
+        or not 0 <= hits <= windows <= lookups
+        or (hits and windows != lookups)
     ):
         raise ValueError("invalid tenant ordinal counters")
     route = profile["search_route"]
