@@ -229,6 +229,9 @@ pub const Config = struct {
     recurrent_device_only_state: bool = false,
     // Internal Metal-only vision admission contract; never loaded from model JSON.
     qwen35_metal_resident_vision: bool = false,
+    /// When nonzero, a page encodes at most this many merged vision tokens
+    /// (a LightOnOCR-3 page larger than its budget allows at full size).
+    qwen35_vision_page_token_cap: u32 = 0,
     qwen35_full_attention_interval: u32 = 0,
     qwen35_linear_conv_kernel_dim: u32 = 0,
     qwen35_linear_key_head_dim: u32 = 0,

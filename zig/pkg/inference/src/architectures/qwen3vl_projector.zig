@@ -216,7 +216,9 @@ pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u
         !std.math.approxEqAbs(f32, prep.rescale_factor, 1.0 / 255.0, 1e-9) or
         !std.mem.eql(f32, &prep.image_mean, &.{ 0.5, 0.5, 0.5 }) or
         !std.mem.eql(f32, &prep.image_std, &.{ 0.5, 0.5, 0.5 })) return error.UnsupportedQwen2VlPreprocessorConfig;
-    const max_tokens = @min(try qwen2vl_types.maxImageTokenCount(prep), pageMergedTokenCap(backend));
+    var cap = pageMergedTokenCap(backend);
+    if (config.qwen35_vision_page_token_cap != 0) cap = @min(cap, config.qwen35_vision_page_token_cap);
+    const max_tokens = @min(try qwen2vl_types.maxImageTokenCount(prep), cap);
     const factor = @as(usize, prep.patch_size) * prep.merge_size;
     const min_tokens = @max(@as(usize, 4), @as(usize, prep.min_pixels) / (factor * factor));
     return .{ .min_merged_tokens = min_tokens, .max_merged_tokens = max_tokens, .hard_max_merged_tokens = max_tokens };
@@ -4592,6 +4594,10 @@ test "LightOnOCR3 Metal pages encode up to the checkpoint's 16,384 merged tokens
     try metal.validate();
     try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, cfg, .cuda)).max_merged_tokens);
     try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, cfg, .generic)).max_merged_tokens);
+    // A page larger than its budget admits falls back to the earlier cap.
+    var capped_cfg = cfg;
+    capped_cfg.qwen35_vision_page_token_cap = @intCast(backend_page_merged_tokens_default);
+    try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, capped_cfg, .metal)).max_merged_tokens);
     var over = metal;
     over.hard_max_merged_tokens = 16_385;
     over.max_merged_tokens = 16_385;

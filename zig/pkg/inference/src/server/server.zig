@@ -10822,14 +10822,22 @@ pub const Node = struct {
             prompt: []const u8,
             max_tokens: i32,
             control: InferenceExecutionControl,
+            page_token_cap: u32 = 0,
             result: ?GenerativeImageReadResult = null,
             failure: ?anyerror = null,
             fn run(raw: *anyopaque) callconv(.c) void {
                 const scope: *@This() = @ptrCast(@alignCast(raw));
                 var excluded_epoch: ?u64 = null;
                 while (true) {
-                    scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control, &excluded_epoch) catch |err| {
+                    scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control, &excluded_epoch, scope.page_token_cap) catch |err| {
                         if (err == error.ReaderEpochNeedsRetirement) continue;
+                        // Full size is the default only where the budget
+                        // admits it; otherwise the page is resized to the
+                        // backend's earlier cap, as before.
+                        if (err == error.LightOnPageExceedsBudgetAtFullSize and scope.page_token_cap == 0) {
+                            scope.page_token_cap = @intCast(qwen3vl_projector.backend_page_merged_tokens_default);
+                            continue;
+                        }
                         scope.failure = err;
                         return;
                     };
@@ -10856,14 +10864,15 @@ pub const Node = struct {
         denial: ?runtime.tier.memory.AdmissionAmounts.LimitExceeded,
     };
 
-    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !GenerativeImageReadResult {
-        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch);
+    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32) !GenerativeImageReadResult {
+        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch, page_token_cap);
     }
 
-    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !(if (preflight) ReadAdmissionFloor else GenerativeImageReadResult) {
+    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32) !(if (preflight) ReadAdmissionFloor else GenerativeImageReadResult) {
         try control.check();
         const a = std.heap.smp_allocator;
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
+        cfg.qwen35_vision_page_token_cap = page_token_cap;
         cfg.compact_qwen35_kv = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_COMPACT_KV");
         const backend: runtime.kv.pool.BackendKind = if (model.session.backend() == .cuda) .cuda else .metal;
         cfg.recurrent_device_only_state = cfg.hasQwen35VisionArchitectureContract() and
@@ -11011,6 +11020,9 @@ pub const Node = struct {
             return .{ .prompt_tokens = estimate.token_count, .required_scratch_bytes = floor.scratch_bytes, .domain_scratch_limit_bytes = floor.domain_scratch_limit_bytes, .shared_scratch_limit_bytes = floor.shared_scratch_limit_bytes, .denial = floor.denial };
         }
         factory.validateSolo(if (factory.kv_descriptor != null) 0 else null) catch |err| {
+            if (err == error.ResourceLimitExceeded and page_token_cap == 0 and
+                (try inspected_image.estimate(cfg, if (backend == .cuda) .cuda else .metal)).visual_tokens > qwen3vl_projector.backend_page_merged_tokens_default)
+                return error.LightOnPageExceedsBudgetAtFullSize;
             if (err == error.ResourceLimitExceeded) if (control.admission_failure) |failure| if (failure.snapshot()) |denial| {
                 var detail: [512]u8 = undefined;
                 std.log.warn("{s}", .{try lightOnSoloBudgetDenialMessage(&detail, denial)});
@@ -31166,7 +31178,7 @@ pub const Node = struct {
         const prompt = resolveGenerativeReadPrompt(&model.manifest, body.prompt) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
         validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .text_bytes_per_item = prompt.len, .encoded_media_bytes = image.len, .decoded_pixels = pixels, .output_tokens_per_item = body.max_tokens, .media_parts_per_item = 1, .has_image = true }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
         var excluded_epoch: ?u64 = null;
-        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch) catch |err| switch (err) {
+        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch, 0) catch |err| switch (err) {
             error.MemoryBudgetExceeded, error.ResourceLimitExceeded => return ctx.status(422).json(.{
                 .@"error" = "PLACEMENT_PLAN_LIMIT",
                 .message = "A planning or reserved-workspace limit was reached before a full-page estimate was available",
