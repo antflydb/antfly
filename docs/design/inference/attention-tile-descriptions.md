@@ -199,6 +199,9 @@ Phase 2 steps on glowworm, after the other CUDA attention work finishes:
 - Nothing is registered with tile codegen yet, so no production kernel
   changed. A description becomes a production export only together with
   its launcher switch and the deletion of the original.
-- The Metal sample kernels compile. A GPU numerical check of them is
-  reported with the phase 1 results. The Metal encoder attention families
+- The Metal sample kernels compile, but they have not run on a GPU. A
+  harness that generates inputs with the F64 and CPU-lowering outputs and
+  dispatches the rendered kernels exists, but it did not run, because the
+  laptop GPU lock was held by another session for the whole window. The
+  Metal encoder attention families
   (`ANTFLY_MSL_*` in `metal_kernels.m`) are a separate migration.
