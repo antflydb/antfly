@@ -267,8 +267,11 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             role_artifact.link_function_sections = true;
             role_artifact.link_data_sections = true;
         }
-        // The AArch64 Debug API is also too large for one ELF text section.
-        if (unit == .api_kernel and shared_library.isStrippedArm64LinuxDebug(target.result, optimize, strip))
+        // The stripped AArch64 Debug API exceeds the branch range of a
+        // single ELF text section on both glibc and musl. The linker can
+        // insert range-extension thunks between function sections.
+        if (unit == .api_kernel and strip and optimize == .debug and
+            target.result.cpu.arch == .aarch64 and target.result.os.tag == .linux)
             role_artifact.link_function_sections = true;
         if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
             runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-api-bitcode", runtime_memory.api_bitcode_max_rss);
