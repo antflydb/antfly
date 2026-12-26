@@ -1457,6 +1457,47 @@ def _wait_for_relational_index_publication(
     return True
 
 
+def _assert_catalog_tablespace(cluster, session, table, expected, deadline):
+    # Public table reads expose shards but omit the tablespace binding.
+    # Resolve both identities at one linearizable metadata cut. A same-name
+    # replacement must never prove an ambiguous create.
+    for origin in cluster.metadata_admin_urls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            response = session.post(
+                origin + "/internal/v1/system-catalog",
+                json={"snapshot": {}},
+                headers={
+                    **internal_service_headers(),
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                },
+                timeout=min(5, remaining),
+            )
+        except (requests.Timeout, requests.ConnectionError):
+            continue
+        if response.status_code in (409, 503, 504):
+            continue
+        resources = _check_response(response)["resources"]
+        (record,) = [
+            r
+            for r in resources
+            if r["kind"] == "table" and int(r["id"]) == int(table["table_id"])
+        ]
+        (space,) = [
+            r
+            for r in resources
+            if r["kind"] == "tablespace" and r["id"] == record["tablespace_id"]
+        ]
+        assert record["name"] == table["name"]
+        assert space["name"] == expected, "observed table placement mismatch"
+        return
+    raise AssertionError("no catalog voter confirmed the table placement")
+
+
 def _create_cluster_table_when_admitted(
     cluster,
     session: requests.Session,
@@ -1475,6 +1516,10 @@ def _create_cluster_table_when_admitted(
     table_url = f"{cluster.data_api_urls[0]}{namespace_path}/tables/{table_name}"
 
     def remember_table(table: dict) -> dict:
+        if "tablespace_name" in definition:
+            _assert_catalog_tablespace(
+                cluster, session, table, definition["tablespace_name"], deadline
+            )
         if attempts > 1:
             print(f"backup table create admitted after {attempts} attempts")
         if not namespace_path and hasattr(cluster, "table_ids"):
@@ -1565,10 +1610,6 @@ def _create_cluster_table_when_admitted(
                 requested = {**requested, "full_text_index_v0": {"type": "full_text"}}
             assert canonical_indexes(observed) == canonical_indexes(requested), (
                 "observed table indexes mismatch"
-            )
-        if "tablespace_name" in definition:
-            assert table.get("tablespace_name") == definition["tablespace_name"], (
-                "observed table placement mismatch"
             )
         assert (table.get("description") or "") == definition.get("description", ""), (
             "observed table description mismatch"
