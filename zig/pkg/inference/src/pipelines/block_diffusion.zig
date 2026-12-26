@@ -431,7 +431,10 @@ pub const TextRequest = struct {
     }
 
     pub fn encodePrompt(self: *TextRequest) !void {
+        model.tracePhase("begin", "prompt_prefill");
+        defer model.tracePhase("end", "prompt_prefill");
         try self.weights.encodePrompt(self.cb, self.prompt, self.cache, self.sink.control, self.vision);
+        if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
     }
 
     fn clearDeviceSignal(self: *TextRequest) void {

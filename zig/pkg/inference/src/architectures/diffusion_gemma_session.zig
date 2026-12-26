@@ -342,6 +342,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             controlled.control = &control;
             var cb = self.device.computeBackend();
             cb.execution_control = control;
+            diffusion.model.tracePhase("begin", "media_projection");
             var images = if (prepared.images.items.len > 0) try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic) else null;
             defer if (images) |*rows| rows.deinit();
             if (images) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, prepared.rows.items)) return error.ImagePlaceholderCountMismatch;
@@ -350,6 +351,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 .explicit_scratch_limit = prepared.explicit_scratch_limit,
             }, a, self.projector, bytes) else null;
             defer if (clip) |*v| v.deinit();
+            if (backend_kind == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try cb.synchronize();
+            diffusion.model.tracePhase("end", "media_projection");
             const video_ids = if (clip) |v| ids: {
                 const expanded = try multimodal.expandDiffusionVideoPrompt(a, rendered, v.timestamps_us, v.images.tokens_per_image);
                 defer a.free(expanded);
