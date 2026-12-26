@@ -43,6 +43,14 @@ var explorerJS string
 //go:embed review.js
 var reviewJS string
 
+// Both private entry points use the same transcript allowlist as the API.
+// The public web handler serves only explorerJS.
+func writeReviewerScripts(w io.Writer) {
+	names, _ := json.Marshal(reviewGenerations)
+	fmt.Fprintf(w, "globalThis.grepsteinReviewGenerations=%s;\n", names)
+	fmt.Fprint(w, explorerJS, "\n", reviewJS)
+}
+
 //go:embed favicon.svg
 var faviconSVG string
 
@@ -147,7 +155,7 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 	mux.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		fmt.Fprint(w, explorerJS, "\n", reviewJS)
+		writeReviewerScripts(w)
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {

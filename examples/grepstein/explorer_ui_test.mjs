@@ -64,7 +64,7 @@ function fixture(search, globals = {}) {
   ids.get("#query").value = "records";
   const calls = [];
   const document = { querySelector: s => ids.get(s), createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag) };
-  const context = vm.createContext({ ...globals, document, URLSearchParams, AbortSignal, AbortController, fetch: async (url, options) => {
+  const context = vm.createContext({ grepsteinReviewGenerations:["v2","v3","v3_preserved"], ...globals, document, URLSearchParams, AbortSignal, AbortController, fetch: async (url, options) => {
     if (url === "/api/collections" || url === "https://platform.grepstein.io/v1/collections") return reply(collections);
     calls.push({ url, options }); return search(url, options);
   } });
@@ -222,7 +222,7 @@ test("review controls bind a decision to its source and never send a reviewer id
       comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
       differences:{v2:{changes:[{location:"Table 1 row 2 column 3",before:"<script>",after:null}],truncated:true}},
-      comparison:{v1:"Original text",v2:"Second reading"}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
+      comparison:{v1:"Original text",v2:"Second reading"}, verification:{generation:"5",reason:"footer_only",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
@@ -244,6 +244,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Original text"));
   assert.ok(reviewButton("Second reading"));
+  assert.match(text(f.viewer), /Keep photo descriptions separate/);
   assert.ok(descendants(f.viewer).some(el => el.textContent?.includes('Table 1 row 2 column 3   "<script>" → (absent)') && el.textContent.includes("Partial comparison")));
   const field = descendants(f.viewer).find(el => el.tagName === "textarea" && el.value === "Footer");
   const verify = reviewButton("I verified the entire transcript");
@@ -268,7 +269,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   f.context.confirm = () => true;
   await reviewButton("Publish corrected transcript").onclick();
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"correct",transcript:field.value,version:"fixture:1",row_version:"47",
-    previous:"previous",verification:{generation:"5",change:"secondary_literal_regression"}});
+    previous:"previous",verification:{generation:"5",reason:"footer_only",change:"secondary_literal_regression"}});
   displaced = true;
   token.value = "secret";
   await reviewButton("Review full v3_preserved transcript").onclick();
@@ -322,6 +323,10 @@ test("review queues still open a page in place and abort on close", async () => 
   assert.equal(card.children[0].textContent, "Needs review · Unverified");
   const panel = card.children[1];
   assert.equal(panel.children[0].textContent, "View page 3");
+  assert.ok(!panel.open);
+  const direct = new Element("article");
+  vm.runInContext("pageReview", f.context)(direct, {status:"needs_review", reasons:[], page:3, reviewsEnabled:true, open:true}, "/original?id=a&collection=pdf", 0, "Direct", "a".repeat(64) + ":1");
+  assert.equal(direct.children[1].open, true);
   panel.open = true;
   panel.ontoggle();
   await flush();
@@ -690,4 +695,89 @@ test("coverage warnings survive empty results and identify retained PDF text", a
   hits = [hit("Photo", [{page_number: 1, extraction_status: "failed_ocr", method:"pdf_text"}])];
   await f.submit();
   assert.ok(descendants(f.ids.get("#results")).some(x => x.textContent.includes("Some text could not be transcribed")));
+});
+
+test("review form asks for an original page before requesting a document", async () => {
+  const root = new Element(), calls = [];
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+    grepsteinGenerations: ["v1","v3_preserved"], grepsteinReviewGenerations:["v3_preserved"], URLSearchParams,
+    fetch: async url => { calls.push(url); return reply({id:"doc:1", page:1, collection:"pdf"}); },
+    pageReview: (parent, info) => { parent.directReview = info; }
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  const open = named(root, "Open review page");
+  const id = named(root, "Document ID ").children[0];
+  const page = named(root, "Original page ").children[0];
+  let focused;
+  id.focus = () => { focused = id; };
+  page.focus = () => { focused = page; };
+  const pipeline = named(root,"Generation ").children[0];
+  pipeline.value = "v3_preserved";
+  pipeline.onchange();
+  await open.onclick();
+  assert.equal(focused, id);
+  id.value = "doc:1";
+  for (const invalid of ["", "0", "01", "-1", "1.2", "1e2", "9007199254740992"]) {
+    page.value = invalid;
+    await open.onclick();
+    assert.equal(focused, page);
+    assert.match(text(root), /original PDF page number/);
+  }
+  assert.equal(calls.length, 0);
+  page.value = "1";
+  await open.onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0],"https://admin.test").searchParams.get("page"), "1");
+  assert.ok(descendants(root).some(el => el.directReview?.open && el.directReview.page === 1));
+});
+
+test("v1 offers comparison and explains how to review without changing the selected generation", async () => {
+  const root = new Element(), calls = [];
+  const id = "collection:example.pdf:p0000001";
+  let finish;
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+    grepsteinGenerations:["v1","v2","v3_preserved"], grepsteinReviewGenerations:["v2","v3_preserved"], URLSearchParams,
+    fetch: async url => {
+      const args = new URL(url, "https://admin.test").searchParams;
+      calls.push(args);
+      if (args.get("action") === "discover") {
+        await new Promise(resolve => { finish = resolve; });
+        return reply({counts:{needs_review:1},records:1,items:[{id,page:5,status:"needs_review"}]});
+      }
+      return reply({id, page:5, collection:"pdf"});
+    },
+    pageReview: () => {}
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  const pipeline = named(root,"Generation ").children[0], open = named(root,"Open review page");
+  const doc = named(root,"Document ID ").children[0], page = named(root,"Original page ").children[0];
+  const select = name => { pipeline.value = name; pipeline.onchange(); };
+  let focused = false;
+  pipeline.focus = () => { focused = true; };
+  doc.value = id;
+  page.value = "1";
+  select("v1");
+  assert.equal(open.disabled,true);
+  assert.match(text(root),/v1 is available for comparison.*v2, v3_preserved/);
+  await open.onclick();
+  assert.equal(focused,true);
+  assert.equal(calls.length,0);
+  await named(root,"Compare document").onclick();
+  assert.equal(calls[0].get("pipeline"),"v1");
+  assert.equal(open.disabled,true);
+  select("v3_preserved");
+  assert.equal(open.disabled,false);
+  const pending = named(root,"Find flagged pages").onclick();
+  select("v1");
+  finish();
+  await pending;
+  assert.equal(open.disabled,true);
+  named(root,"Select for comparison").onclick();
+  assert.equal(pipeline.value,"v3_preserved");
+  assert.equal(page.value,"5");
+  assert.equal(open.disabled,false);
+  await open.onclick();
+  assert.deepEqual(["pipeline","id","page"].map(k=>calls[2].get(k)),["v3_preserved",id,"5"]);
 });

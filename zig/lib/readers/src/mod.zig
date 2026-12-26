@@ -61,8 +61,23 @@ fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, ca
     return readClassifiedHttpError(alloc, status, capability_stale, body, document_failure.capacityReason(alloc, status, body, retry_after_ms));
 }
 
+test "read image geometry does not retry a rejected crop on mixed versions" {
+    const a = std.testing.allocator;
+    const old = "{\"error\":\"INFERENCE_FAILED\",\"message\":\"InvalidImageDimensions\"}";
+    try std.testing.expectEqual(error.InvalidImageDimensions, readAntflyHttpError(a, null, 500, false, old));
+    try std.testing.expect(!document_failure.fromResponse(a, 500, old).retryable);
+    try std.testing.expectEqual(error.ImageAspectRatioExceeded, readAntflyHttpError(a, null, 400, false, "{\"error\":\"ImageAspectRatioExceeded\",\"retryable\":false}"));
+    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, old));
+    for ([_][]const u8{
+        "{\"error\":\"INFERENCE_FAILED\",\"message\":\"InvalidImageDimensions\",\"retryable\":true}",
+        "{\"error\":\"INFERENCE_FAILED\",\"message\":\"InvalidImageDimensions\",\"message\":\"Timeout\"}",
+        "{\"error\":\"INFERENCE_FAILED\",\"message\":\"Timeout\"}",
+    }) |body| try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 500, false, body));
+}
+
 fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8, capacity: ?document_failure.CapacityReason) anyerror {
     if (capacity != null) return error.InferenceCapacityUnavailable;
+    if (document_failure.legacyImageGeometryError(alloc, status, body)) |err| return err;
     if ((status >= 400 and status < 500 and !capability_stale and status != 429) or status == 507) {
         if (document_failure.recognized(alloc, body)) |failure| {
             if (failure.cause) |cause| {

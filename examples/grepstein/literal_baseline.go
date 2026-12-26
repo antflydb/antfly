@@ -18,9 +18,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/evidence"
 )
@@ -41,7 +43,22 @@ type literalBaseline struct {
 	failures     int
 }
 
-func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (*literalBaseline, error) {
+// Only diagnostic scans supply this sink. Newly failed pages stay fatal
+// for qualification, partial publication and review decisions.
+type failureReport struct {
+	pages []int
+	add   func(page int, reason string)
+}
+
+func (r *failureReport) includes(page int) bool {
+	if r == nil || r.add == nil {
+		return false
+	}
+	_, found := slices.BinarySearch(r.pages, page)
+	return found
+}
+
+func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (*literalBaseline, error) {
 	ref := &literalBaseline{endpoint: tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + name + "?detail=raw"}
 	raw, err := corpusRequestWithContext(manifestCtx, client, "GET", ref.endpoint, nil)
 	if err != nil {
@@ -61,8 +78,10 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 	if err != nil {
 		return nil, fmt.Errorf("%s: compare %s: %w", record.ID, name, err)
 	}
-	if len(diff.NewlyFailed) > 0 {
-		return nil, fmt.Errorf("%s: new OCR failure on page %d", record.ID, diff.NewlyFailed[0])
+	for _, page := range diff.NewlyFailed {
+		if !report.includes(page) {
+			return nil, fmt.Errorf("%s: new OCR failure on page %d", record.ID, page)
+		}
 	}
 	old, err := ref.snapshot.baseline()
 	if err != nil {
@@ -92,11 +111,21 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 	return ref, nil
 }
 
+func comparisonReason(err error) string {
+	if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+		return "literal_comparison_unsupported"
+	}
+	return "literal_regression"
+}
+
 func (ref *literalBaseline) compare(n int, text string) error {
 	if n < 1 || n > len(ref.pages) {
 		return fmt.Errorf("%s: unbound PDF page %d", ref.snapshot.ID, n)
 	}
 	if err := evidence.PreserveLiteral(ref.pages[n-1], text); err != nil {
+		if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+			return fmt.Errorf("%s: page %d cannot be compared with %s generation %d: %w", ref.snapshot.ID, n, ref.snapshot.Name, ref.snapshot.Generation, err)
+		}
 		return fmt.Errorf("%s: page %d regressed against %s generation %d: %w", ref.snapshot.ID, n, ref.snapshot.Name, ref.snapshot.Generation, err)
 	}
 	return nil
@@ -123,23 +152,26 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 // The staged migration compares against both generations, even when the
 // alias points at only one. A proof includes BOTH manifest and page hashes.
 // No text or model output from a sibling is ever copied into the candidate.
-type comparisonSet struct{ primary, secondary *literalBaseline }
+type comparisonSet struct {
+	report             *failureReport
+	primary, secondary *literalBaseline
+}
 
-func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (comparisonSet, error) {
-	var set comparisonSet
+func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (comparisonSet, error) {
+	set := comparisonSet{report: report}
 	var err error
 	if record.unitsArtifact == correctedUnits {
 		if name != "" && name != corpusUnits && name != secondaryUnits {
 			return set, fmt.Errorf("expected v1 or v2 before v3_preserved")
 		}
 		name = corpusUnits
-		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate)
+		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate, report)
 		if err != nil {
 			return set, err
 		}
 	}
 	if name != "" {
-		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate)
+		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate, report)
 	}
 	return set, err
 }
@@ -163,7 +195,7 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 		return "", "", s.primary.compare(n, text)
 	}
 	var hashes [4]string
-	var changed bool
+	var changed, unsupported bool
 	for i, ref := range []*literalBaseline{s.primary, s.secondary} {
 		if n < 1 || n > len(ref.pages) {
 			return "", "", fmt.Errorf("unbound baseline page %d", n)
@@ -173,6 +205,10 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 		// identifier, a new negation or text added to a redaction.
 		changed = changed || !sameFrozenLiteral(ref.pages[n-1], text)
 		if err := ref.compare(n, text); err != nil {
+			if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+				unsupported = true
+				continue
+			}
 			if i == 0 {
 				reason = "literal_regression"
 			} else if reason != "" {
@@ -182,8 +218,14 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 			}
 		}
 	}
-	if changed && reason == "" {
-		reason = "literal_disagreement"
+	// Keep a proven loss on either side. If neither comparison proves
+	// loss, still require explicit inspection for unsupported structures.
+	if reason == "" {
+		if unsupported {
+			reason = "literal_comparison_unsupported"
+		} else if changed {
+			reason = "literal_disagreement"
+		}
 	}
 	raw, _ := json.Marshal(hashes)
 	return reason, reviewHash(raw), nil

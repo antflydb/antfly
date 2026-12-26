@@ -168,7 +168,8 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	m.HandleFunc("GET /{$}", serveAdminPage)
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
-		fmt.Fprint(w, "globalThis.grepsteinAdmin=true;\n", explorerJS, "\n", reviewJS)
+		fmt.Fprint(w, "globalThis.grepsteinAdmin=true;\n")
+		writeReviewerScripts(w)
 	})
 	m.HandleFunc("GET /admin.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
@@ -218,11 +219,20 @@ func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	result, err := o.execute(r.Context(), cmd, r.Method == "POST")
 	adminLog.Info("Grepstein operation", "actor", actor, "action", cmd.Action, "pipeline", cmd.Pipeline, "job", cmd.Job, "document_hash", reviewHash([]byte(cmd.ID)), "accepted", err == nil, "elapsed_ms", time.Since(start).Milliseconds())
 	if err != nil {
+		var reviewErr reviewInputError
+		if errors.As(err, &reviewErr) {
+			http.Error(w, reviewErr.Error(), http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, errOperation) {
 			http.Error(w, "Unsupported operation, scope or missing configuration", 400)
 			return
 		}
 		var upstream *corpusHTTPError
+		if cmd.Action == "review-page" && errors.As(err, &upstream) && upstream.StatusCode == http.StatusNotFound {
+			http.Error(w, "Document not found. Check the full Document ID from the review queue.", http.StatusNotFound)
+			return
+		}
 		if cmd.Action == "retry" && errors.As(err, &upstream) && upstream.StatusCode == 400 {
 			http.Error(w, "Selective retry rejected. Check the producer and Antfly exact_key support. No full retry attempted.", 400)
 			return
@@ -245,11 +255,19 @@ func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sendJSON(w, result)
 }
 
+// Only fixed, actionable messages from the review form may reach the client.
+type reviewInputError string
+
+func (e reviewInputError) Error() string { return string(e) }
+
 var errOperation = errors.New("invalid operation")
 var publicationActions = []string{"attach", "validate", "promote", "restore"}
 
 func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, error) {
 	c := o.collection
+	if !write && cmd.Action == "review-page" && !reviewPipeline(cmd.Pipeline) {
+		return nil, reviewInputError("Select the generation from your review queue. Transcript review is available for " + strings.Join(reviewGenerations, ", ") + ".")
+	}
 	if cmd.Pipeline != "" && !slices.Contains(pdfGenerations, cmd.Pipeline) {
 		return nil, errOperation
 	}
@@ -361,8 +379,11 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 			// Open the exact sealed page from the private qualification queue
 			// without scanning unrelated records or running inference.
 			page, err := strconv.Atoi(cmd.Page)
-			if err != nil || page < 1 || strconv.Itoa(page) != cmd.Page || !validDocumentID(cmd.ID) || !reviewPipeline(cmd.Pipeline) {
-				return nil, errOperation
+			if !validDocumentID(cmd.ID) || strings.TrimSpace(cmd.ID) == "" {
+				return nil, reviewInputError("Enter the full Document ID from the review queue.")
+			}
+			if err != nil || page < 1 || strconv.Itoa(page) != cmd.Page {
+				return nil, reviewInputError("Enter the original PDF page number, starting at 1.")
 			}
 			raw, err := get("/documents/" + url.PathEscape(cmd.ID) + "?fields=version,metadata,mime_type")
 			if err != nil {
@@ -373,7 +394,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 				return nil, errOperation
 			}
 			if _, ok := source.window(page); !ok {
-				return nil, errOperation
+				return nil, reviewInputError("Check the Document ID and use an original page number within its PDF window.")
 			}
 			return map[string]any{"collection": c.ID, "id": cmd.ID, "page": page, "version": source.Version}, nil
 		case "discover":
@@ -712,7 +733,8 @@ func inventoryUnits(body map[string]any, corrected bool, query func(map[string]a
 			method, _ := prov["method"].(string)
 			status, _ := object(prov["quality"])["status"].(string)
 			outcome, _ := object(prov["ocr_recovery"])["outcome"].(string)
-			return needsAlternate(method, status, outcome)
+			trigger, _ := prov["ocr_trigger_reasons"].(string)
+			return needsAlternate(method, status, outcome) || needsScanProof(method, status, trigger)
 		}) {
 			withGrounding = true
 			continue
@@ -751,6 +773,7 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 		delete(src, "text")
 		return nil
 	}
+	receipt, _ := prov["ocr_output_quality"].(string)
 	crop := reviewCrop(prov)
 	delete(prov, "ocr_output_quality")
 	// Only copy the bounded, marked crop. Discard unsolicited projections.
@@ -762,17 +785,32 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 		delete(prov, "grounded_page_json")
 		return nil
 	}
-	checkInventoryReading(src)
+	defer checkInventoryReading(src)
 	quality := object(prov["quality"])
-	if native != nil && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" &&
-		prov["ocr_attempted"] == false && prov["ocr_used"] == false && (prov["extraction_status"] == nil || prov["extraction_status"] == "skipped_covered") &&
-		object(prov["tasks"])["ocr"] == "not_applicable" {
+	if (native != nil || prov["ocr_trigger_reasons"] == "unverified_text_layer") && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" {
 		raw, err := json.Marshal(native)
 		var layer nativeLayer
 		if err != nil || json.Unmarshal(raw, &layer) != nil {
 			return errors.New("invalid native layer diagnostics")
 		}
-		if layer.unverified() {
+		if layer.unverified() || prov["ocr_trigger_reasons"] == "unverified_text_layer" {
+			tasks := object(prov["tasks"])
+			if layer.unverified() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
+				prov["extraction_status"] == "completed_embedded_preferred" && prov["ocr_trigger_reasons"] == "unverified_text_layer" {
+				text, _ := src["text"].(string)
+				var evidence struct {
+					alternateEvidence
+					PDF  string `json:"source_sha256"`
+					Page int    `json:"page_number"`
+				}
+				// Keep the large grounding out of the metadata round trip.
+				evidence.Grounding, _ = prov["grounded_page_json"].(string)
+				delete(prov, "grounded_page_json")
+				raw, err := json.Marshal(prov)
+				if err == nil && json.Unmarshal(raw, &evidence) == nil && evidence.scanConfirmed(receipt, evidence.Page, evidence.PDF, text) {
+					return nil
+				}
+			}
 			quality["status"] = "needs_review"
 			quality["reasons"] = []string{"unverified_text_layer"}
 		}
@@ -875,7 +913,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		first, _ := object(src["metadata"])["page_start"].(float64)
 		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.method", "provenance.ocr_attempted", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
 		if p.units == correctedUnits {
-			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics")
+			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons", "provenance.source_sha256")
 		}
 		units, e := inventoryUnits(children, p.units == correctedUnits, query)
 		if publicationFailed(e) {

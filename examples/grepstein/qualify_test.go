@@ -529,7 +529,11 @@ func TestLegacyOCRPlaceholderIsNotLiteralEvidence(t *testing.T) {
 	if reference.compare(1, "Label 3312\nABCD00000012") != nil || reference.compare(1, "ABCD00000012") == nil {
 		t.Fatal("surrounding labels remain mandatory")
 	}
-	for _, s := range []string{"label ![image](image_2.png)", "![image](image_x.png)", "![words](path)", "<img src=\"caption\">"} {
+	const row = "![image](image_1.png)\t ![image](image_22.png)"
+	if got := legacyLiteral("header\n " + row + "\r\nIMG_3312.JPG"); got != "header\n\nIMG_3312.JPG" {
+		t.Fatalf("grouped placeholders changed surrounding labels: %q", got)
+	}
+	for _, s := range []string{row + " 9", "ref " + row, "<td>" + row + "</td>", row + " ![image](image_.png)", row + "![image](image_3.png)", "label ![image](image_2.png)", "![image](image_x.png)", "![words](path)", "<img src=\"caption\">"} {
 		if legacyLiteral(s) != s || candidateEvidence("id", 1, s) == nil {
 			t.Fatal("ambiguous image markup", s)
 		}
@@ -551,5 +555,206 @@ func TestPublicationReadabilityDoesNotAttestToAlternate(t *testing.T) {
 	defer srv.Close()
 	if _, err := qualifyProducerUnits(t.Context(), srv.Client(), srv.URL, "pdf", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUnsupportedComparisonStillRequiresReview(t *testing.T) {
+	for _, tc := range []struct{ left, right, candidate, reason string }{
+		{"<invoice", "<invoice", "<invoice", "literal_comparison_unsupported"},
+		{"A", "A", "<invoice", "literal_comparison_unsupported"},
+		{"<invoice", "A B", "A", "secondary_literal_regression"},
+		{"A B", "<invoice", "A", "literal_regression"},
+		{"A B", "A C", "A", "both_literal_regression"},
+		{"", "A", "A", "literal_disagreement"},
+	} {
+		s := comparisonSet{primary: &literalBaseline{pages: []string{tc.left}}, secondary: &literalBaseline{pages: []string{tc.right}}}
+		got, proof, err := s.assess(1, tc.candidate)
+		if err != nil || got != tc.reason || !reviewDigest.MatchString(proof) {
+			t.Fatalf("comparison %+v: %q, %v", tc, got, err)
+		}
+	}
+}
+
+func TestLegacyPartialOCRProjectsOnlySyntheticMarkers(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=1"
+	for _, method := range []string{"ocr_text", "pdf_text"} {
+		const original = "Line one\n![image](image_1.png)\nLine two"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":%q,"page_number":1,"ocr_attempted":true,"ocr_used":%t,"extraction_status":"completed","tasks":{"ocr":"partial"}}}}]}}]}`, original, source, digest, method, method == "ocr_text")
+		}))
+		var got string
+		_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", source, 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, nil, 1, true, nil, &ocrInventory{PDFDigest: digest}, nil, func(n int, text string) error { got = text; return nil })
+		srv.Close()
+		want := original
+		if method == "ocr_text" {
+			want = "Line one\n\nLine two"
+		}
+		if err != nil || got != want {
+			t.Fatalf("%s: got %q, err %v", method, got, err)
+		}
+	}
+}
+
+func scanPageForTest() map[string]any {
+	const text = "The original owner's copy is unchanged and includes every word."
+	pdf := strings.Repeat("a", 64)
+	reader := "org/reader@" + strings.Repeat("b", 40)
+	frame := fmt.Sprintf(`{"version":1,"reader":%q,"width":800,"height":1000,"candidates":[],"missing":[],"ambiguous_table":[]}`, reader)
+	receipt := fmt.Sprintf(`{"embedded_text_proof":{"version":1,"pdf_sha256":%q,"page":1,"reader":%q,"text_sha256":%q,"reading_sha256":%q,"grounding_sha256":%q}}`, pdf, reader, reviewHash([]byte(text)), reviewHash([]byte(strings.ReplaceAll(text, "'", "’"))), reviewHash([]byte(frame)))
+	return map[string]any{"text": text, "provenance": map[string]any{
+		"source_url": "gs://originals/objects/sha256/" + pdf + ".pdf?generation=1", "page_number": float64(1), "method": "pdf_text", "source_sha256": pdf,
+		"ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_embedded_preferred", "ocr_output_quality": receipt, "ocr_trigger_reasons": "unverified_text_layer",
+		"ocr_rendered_width": 800, "ocr_rendered_height": 1000, "grounded_page_json": frame,
+		"tasks": map[string]any{"native_text": "completed", "ocr": "completed"}, "quality": map[string]any{"version": float64(1), "status": "accepted"},
+		"native_text_diagnostics": map[string]any{"policy": "page", "semantic_coverage": "partial", "has_nontext_visual": true, "invisible_runs": 1, "source_run_count": 2, "glyph_mappings": map[string]int{"fallback": 99}},
+	}}
+}
+
+func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
+	for _, tc := range []string{"match", "hybrid", "clean OCR", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed"} {
+		t.Run(tc, func(t *testing.T) {
+			row := scanPageForTest()
+			p := row["provenance"].(map[string]any)
+			receipt := p["ocr_output_quality"].(string)
+			frame := p["grounded_page_json"].(string)
+			switch tc {
+			case "hybrid", "clean OCR":
+				p["method"], p["ocr_used"], p["extraction_status"] = "ocr_text", true, "completed"
+				p["ocr_trigger_reasons"] = "garbled"
+				delete(p, "ocr_output_quality")
+				if tc == "hybrid" {
+					p["extraction_warning"] = "ocr_selected_low_quality;ocr_numeric_table_hybrid; region_calls=1"
+				}
+			case "old":
+				delete(p, "ocr_output_quality")
+			case "stale":
+				row["text"] = "stale"
+			case "other source":
+				p["ocr_output_quality"] = strings.Replace(receipt, strings.Repeat("a", 64), strings.Repeat("c", 64), 1)
+			case "other page":
+				p["ocr_output_quality"] = strings.Replace(receipt, `"page":1`, `"page":2`, 1)
+			case "mutable":
+				p["ocr_output_quality"] = strings.Replace(receipt, "@"+strings.Repeat("b", 40), "", 1)
+			case "crop":
+				p["ocr_trigger_reasons"] = "too_short,ink_region:0:0:100:100"
+			case "conflict":
+				p["ocr_output_quality"] = `{"comparison_disagreement":true,` + receipt[1:]
+			case "missing":
+				p["grounded_page_json"] = strings.Replace(frame, `"missing":[]`, `"missing":[[1,2,3,4]]`, 1)
+			case "wrong reader":
+				p["grounded_page_json"] = strings.Replace(frame, "org/reader", "org/other", 1)
+			case "warning":
+				p["extraction_warning"] = "pdf_render_quality:degraded"
+			case "incomplete":
+				p["tasks"].(map[string]any)["ocr"] = "partial"
+			case "no diagnostics":
+				delete(p, "native_text_diagnostics")
+			case "altered frame":
+				p["grounded_page_json"] = frame + " "
+			case "changed task":
+				p["ocr_used"] = true
+			case "malformed":
+				p["ocr_output_quality"] = "{"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if !strings.Contains(string(body), "provenance.ocr_trigger_reasons") {
+					t.Error("no corroboration trigger requested")
+				}
+				filtered := map[string]any{}
+				for k, v := range p {
+					if strings.Contains(string(body), "provenance."+k) {
+						filtered[k] = v
+					}
+				}
+				raw, _ := json.Marshal(map[string]any{"text": row["text"], "provenance": filtered})
+				fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":%s}]}}]}`, raw)
+			}))
+			defer srv.Close()
+			_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", p["source_url"].(string), 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits, nil, 1, true, nil, nil, nil, nil)
+			if (err == nil) != (tc == "match" || tc == "clean OCR") {
+				t.Fatalf("unexpected qualification: %v", err)
+			}
+		})
+	}
+}
+
+func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing.T) {
+	t.Setenv("ANTFLY_API_KEY", "reader")
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "")
+	digest := strings.Repeat("a", 64)
+	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
+	record := corpusRecord{ID: "pdf", Document: map[string]any{"url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0}}}
+	profile, _ := processingProfile("pdf")
+	for _, problem := range []string{"", "retryable", "changed", "bad_page", "unexpected_failure"} {
+		t.Run(problem, func(t *testing.T) {
+			loads := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/documents/pdf":
+					json.NewEncoder(w).Encode(record.Document)
+				case strings.Contains(r.URL.Path, "/artifacts/"):
+					_, name, _ := strings.Cut(r.URL.Path, "/artifacts/")
+					m := map[string]any{"source_url": source, "source_fingerprint": "f", "generation": 3, "unit_count": 2, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": digest, "ocr_attempted_count": 2, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+					if name == correctedUnits {
+						loads++
+						m["ocr_failed_count"], m["incomplete_unit_count"], m["ocr_failed_page_numbers"] = 1, 1, []int{1}
+						if problem == "retryable" {
+							m["retryable_incomplete_unit_count"] = 1
+						}
+						if problem == "changed" && loads > 1 {
+							m["generation"] = 4
+						}
+						if problem == "bad_page" {
+							m["ocr_failed_page_numbers"] = []int{3}
+						}
+					}
+					raw, _ := json.Marshal(m)
+					m["document_id"], m["artifact_name"], m["manifest_json"], m["merge_status"] = "pdf", name, string(raw), "converged"
+					json.NewEncoder(w).Encode(m)
+				case r.URL.Path == "/query":
+					payload, _ := io.ReadAll(r.Body)
+					candidate := strings.Contains(string(payload), correctedUnits)
+					var hits []any
+					for page := 1; page <= 2; page++ {
+						text := "One two three four"
+						method, state, task, used := "ocr_text", "completed", "completed", true
+						if candidate && page == 1 {
+							method, state, task, used = "pdf_text", "failed_ocr", "failed", false
+						}
+						if candidate && page == 2 {
+							text = "One two"
+							if problem == "unexpected_failure" {
+								state = "failed_ocr"
+							}
+						}
+						p := map[string]any{"method": method, "source_url": source, "source_sha256": digest, "page_number": page, "ocr_attempted": true, "ocr_used": used, "extraction_status": state, "tasks": map[string]any{"ocr": task}, "quality": map[string]any{"status": "accepted"}}
+						hits = append(hits, map[string]any{"_id": fmt.Sprint(page), "_source": map[string]any{"text": text, "provenance": p}})
+					}
+					json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			var issues []literalIssue
+			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, nil, false, corpusUnits, &issues)
+			if problem != "" {
+				if err == nil {
+					t.Fatalf("invalid window passed %+v", issues)
+				}
+				return
+			}
+			if err != nil || q.Compared != 2 || q.SecondaryCompared != 2 || q.Complete || q.IncompleteUnits != 1 || len(issues) != 2 || issues[0] != (literalIssue{ID: "pdf", Page: 26, Generation: 3, Reason: "failed_ocr"}) || issues[1] != (literalIssue{ID: "pdf", Page: 27, Generation: 3, Reason: "both_literal_regression"}) {
+				t.Fatalf("queue=%+v counts=%+v error=%v", issues, q, err)
+			}
+			for _, available := range []bool{false, true} {
+				if _, err := inspectRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, nil, available, corpusUnits); err == nil {
+					t.Fatalf("new failure eligible for publication, available=%t", available)
+				}
+			}
+		})
 	}
 }

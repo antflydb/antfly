@@ -133,7 +133,12 @@ function qualityText(info, full) {
 function pageReview(card, info, url, offset, transcript, version) {
   card.append(element("strong", qualityText(info, true)));
   const panel = pagePanel(info, url, offset, transcript, version);
-  if (panel) card.append(panel);
+  if (panel) {
+    card.append(panel);
+    // Direct admin lookups already selected one page. Keep search and
+    // multi-page queues lazy so they never load a PDF per result.
+    if (info.open) panel.open = true;
+  }
 }
 // The passage, its source page, and whatever else is known about that page.
 // Nothing here runs until someone asks for the page.

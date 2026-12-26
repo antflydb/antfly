@@ -169,7 +169,44 @@ test "content aware OCR publishes only bound corrections and clears displaced sp
     try std.testing.expect(doc.pageQuality(saved).status != .needs_review);
     saved.native_text_diagnostics.?.invisible_runs = 105;
     saved.native_text_diagnostics.?.glyph_mappings.?.direct = 1;
+    try std.testing.expectEqualStrings("unverified_text_layer", doc.pageQuality(saved).reasons[0]);
+    saved.native_text_diagnostics.?.glyph_mappings.?.direct = 800;
     try std.testing.expect(doc.pageQuality(saved).status != .needs_review);
     saved.text = @constCast("different");
     try std.testing.expectError(invalid, e.apply(a, saved));
+}
+
+test "content aware OCR retained hidden layer requires review even after reading a scan" {
+    var page = doc.Unit{
+        .unit_id = &.{},
+        .unit_type = @constCast("page"),
+        .page_number = 1,
+        .method = @constCast("pdf_text"),
+        .text = @constCast("---....,.,\nAB12345678"),
+        .native_text_quality = .{},
+        .native_text_diagnostics = .{ .source_run_count = 2, .invisible_runs = 1, .has_nontext_visual = true, .semantic_coverage = .partial, .glyph_mappings = .{ .fallback = 22 } },
+        .extraction_status = @constCast("skipped_covered"),
+    };
+    try std.testing.expectEqualStrings("unverified_text_layer", doc.pageQuality(page).reasons[0]);
+    try std.testing.expect(doc.pageTasks(page).?.ocr == .not_applicable);
+    page.ocr_attempted = true;
+    page.extraction_status = @constCast("completed_embedded_preferred");
+    page.ocr_output_quality = @constCast("{}");
+    const quality = doc.pageQuality(page);
+    try std.testing.expectEqualStrings("unverified_text_layer", quality.reasons[0]);
+    try std.testing.expect(quality.reviewReason(page, 2) == null);
+    try std.testing.expect(doc.pageTasks(page).?.ocr == .partial);
+
+    page.text = @constCast("AB12345678");
+    try std.testing.expectEqualStrings("footer_only", doc.pageQuality(page).reasons[0]);
+    page.text = @constCast("Legible evidence on the scan");
+    page.method = @constCast("ocr_text");
+    page.ocr_used = true;
+    page.extraction_status = @constCast("completed");
+    try std.testing.expect(doc.pageQuality(page).status == .accepted);
+    try std.testing.expect(doc.pageTasks(page).?.ocr == .completed);
+    page.ocr_used = false;
+    page.method = @constCast("pdf_text");
+    page.extraction_status = @constCast("failed_ocr");
+    try std.testing.expect(doc.pageQuality(page).status == .failed);
 }

@@ -297,7 +297,7 @@ func TestWebAssets(t *testing.T) {
 	}
 	for _, path := range []string{"/", "/explorer.js"} {
 		w := callSurface(h, "GET", path, "")
-		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "Graph evidence</option>", "Extracted relationships"} {
+		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "grepsteinReviewGenerations", "Graph evidence</option>", "Extracted relationships"} {
 			if strings.Contains(w.Body.String(), private) {
 				t.Fatal(path, private)
 			}
@@ -620,6 +620,36 @@ func TestDiscoveryIncludesPreviouslyAcceptedInvisibleText(t *testing.T) {
 	b, _ := json.Marshal(result)
 	if err != nil || !strings.Contains(string(b), `"needs_review":1`) || !strings.Contains(string(b), "unverified_text_layer") || strings.Contains(string(b), "glyph_mappings") {
 		t.Fatal(err, string(b))
+	}
+}
+
+func TestInventoryRetainedNativeLayer(t *testing.T) {
+	for _, test := range []struct {
+		method               string
+		runs, hidden, direct int
+		want                 string
+	}{
+		{"pdf_text", 2, 1, 0, "needs_review"},
+		{"pdf_text", 363, 362, 5, "needs_review"},
+		{"pdf_text", 3, 1, 0, "accepted"},
+		{"pdf_text", 3, 2, 50, "accepted"},
+		{"ocr_text", 2, 1, 0, "accepted"},
+	} {
+		quality := map[string]any{"version": float64(1), "status": "accepted"}
+		prov := map[string]any{
+			"quality": quality, "method": test.method, "ocr_attempted": true, "ocr_used": test.method == "ocr_text",
+			"tasks": map[string]any{"ocr": "completed"}, "extraction_status": "completed_embedded_preferred",
+			"native_text_diagnostics": map[string]any{
+				"policy": "page", "semantic_coverage": "partial", "has_nontext_visual": true,
+				"invisible_runs": test.hidden, "source_run_count": test.runs,
+				"glyph_mappings": map[string]any{"direct": test.direct, "fallback": 23},
+			},
+		}
+		src := map[string]any{"provenance": prov, "text": "private scan"}
+		if err := projectInventoryUnit(src, true); err != nil || quality["status"] != test.want ||
+			prov["native_text_diagnostics"] != nil || src["text"] != nil {
+			t.Fatalf("%+v: projection %v, %v", test, src, err)
+		}
 	}
 }
 
@@ -1002,6 +1032,35 @@ func TestOpenQualifiedReviewPage(t *testing.T) {
 	}
 }
 
+func TestReviewerScriptsShareVerificationScope(t *testing.T) {
+	var scripts bytes.Buffer
+	writeReviewerScripts(&scripts)
+	if !strings.HasPrefix(scripts.String(), `globalThis.grepsteinReviewGenerations=["v2","v3","v3_preserved"];`) {
+		t.Fatal("wrong transcript review scope")
+	}
+}
+
+func TestReviewPageReportsMissingInputPrivately(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"pipeline=v3_preserved&id=private.doc&page=", "original PDF page number"},
+		{"pipeline=v3_preserved&id=&page=1", "full Document ID"},
+		{"pipeline=v1&id=private.doc&page=1", "v2, v3, v3_preserved"},
+		{"pipeline=unknown&id=private.doc&page=1", "v2, v3, v3_preserved"},
+	} {
+		req := httptest.NewRequest("GET", "/api/operations?action=review-page&"+tc.query, nil)
+		for _, signed := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			if signed {
+				req = req.WithContext(context.WithValue(req.Context(), iapIdentity{}, "reviewer@antfly.io"))
+			}
+			adminOps{}.ServeHTTP(rec, req)
+			if !signed && rec.Code != 403 || signed && (rec.Code != 400 || !strings.Contains(rec.Body.String(), tc.want) || strings.Contains(rec.Body.String(), "private.doc")) {
+				t.Fatal(rec.Code, rec.Body)
+			}
+		}
+	}
+}
+
 func TestDiscoveryRechecksRetainedAlternatePrivately(t *testing.T) {
 	for _, tc := range []struct {
 		suggestion string
@@ -1147,5 +1206,31 @@ func TestDiscoveryRejectsRepeatedContinuation(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("counted the same page repeatedly")
+	}
+}
+
+func TestDiscoveryChecksScanProofAndRetiresPrivateFields(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		calls := 0
+		rows, err := inventoryUnits(map[string]any{"fields": []string{"provenance.method"}}, true, func(body map[string]any) ([]map[string]any, error) {
+			calls++
+			row := scanPageForTest()
+			if changed {
+				row["text"] = "different text"
+			}
+			if calls == 1 {
+				delete(row, "text")
+				delete(object(row["provenance"]), "grounded_page_json")
+			}
+			return []map[string]any{{"_source": row}}, nil
+		})
+		if err != nil || len(rows) != 1 || calls != 2 {
+			t.Fatalf("inventory: %d %v", calls, err)
+		}
+		src := object(rows[0]["_source"])
+		p := object(src["provenance"])
+		if (object(p["quality"])["status"] == "accepted") == changed || p["ocr_output_quality"] != nil || p["grounded_page_json"] != nil || src["text"] != nil {
+			t.Fatal("incorrect or unfiltered scan evidence")
+		}
 	}
 }

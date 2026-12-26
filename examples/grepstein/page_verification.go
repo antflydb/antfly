@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -87,8 +88,10 @@ func canVerifyLiteral(attempted bool, status, task, quality, text string) bool {
 
 // Keep verification and qualification scoped to explicitly approved
 // generations, including the parallel restage of an existing v3 pilot.
+var reviewGenerations = []string{"v2", "v3", "v3_preserved"}
+
 func reviewPipeline(name string) bool {
-	return name == "v2" || name == "v3" || name == "v3_preserved"
+	return slices.Contains(reviewGenerations, name)
 }
 
 func verificationKey(scope, source, artifact string) string {
@@ -195,7 +198,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	}
 	var refs comparisonSet
 	if artifact == correctedUnits {
-		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw)
+		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, nil)
 		if err != nil {
 			return nil, "", err
 		}

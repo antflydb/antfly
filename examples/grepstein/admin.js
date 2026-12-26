@@ -29,6 +29,7 @@
     return el;
   };
   const generations = globalThis.grepsteinGenerations || ["v1", "v2"];
+  const reviewGenerations = generations.filter(name => globalThis.grepsteinReviewGenerations?.includes(name));
   const pipeline = label("Generation", generations);
   const id = label("Document ID");
   const selection = globalThis.grepsteinExactKey ? label("Retry", ["incomplete","needs_review"]) : null;
@@ -51,6 +52,23 @@
       if (busy) return;
       const key = action+pipeline.value;
       const cmd = {action, pipeline:pipeline.value, ...(action==="retry" ? {id:id.value,selection:selection.value} : action==="compare" ? {id:id.value} : {}), from:cursor[key]||"", ...extra()};
+      if (action === "review-page") {
+        if (!reviewGenerations.includes(cmd.pipeline)) {
+          updateReviewAvailability();
+          pipeline.focus();
+          return;
+        }
+        if (!cmd.id.trim()) {
+          result.textContent = "Enter the full Document ID from the review queue.";
+          id.focus();
+          return;
+        }
+        if (!/^[1-9][0-9]*$/.test(cmd.page) || !Number.isSafeInteger(Number(cmd.page))) {
+          result.textContent = "Enter the original PDF page number, starting at 1. Use the page shown in the review queue.";
+          page.focus();
+          return;
+        }
+      }
       if (write && !confirm("Confirm " + text + "? This can incur charges or change serving results.\n"+JSON.stringify(cmd,null,2))) return;
       busy = true;
       b.disabled = true;
@@ -72,7 +90,7 @@
         if (action==="review-page") {
           const original = "/original?"+new URLSearchParams({id:data.id,collection:data.collection});
           node(result,"p",data.id + " · " + cmd.pipeline + " · page " + data.page);
-          pageReview(result,{pipeline:cmd.pipeline,page:data.page,status:"needs_review",reasons:[],reviewsEnabled:true},
+          pageReview(result,{pipeline:cmd.pipeline,open:true,page:data.page,status:"needs_review",reasons:[],reviewsEnabled:true},
             original,0,"Load the full transcript and check the original.",data.version);
         } else if (action==="discover") {
           const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed","partial_inventory"].includes(key)?n:n+count,0);
@@ -95,7 +113,12 @@
             node(card,"strong",entry.id);
             if (entry.tasks) node(card,"p",Object.entries(entry.tasks).filter(([,status])=>status).map(([name,status])=>name.replaceAll("_"," ")+" · "+status).join(" / "));
             const open = node(card,"button","Select for comparison");
-            open.onclick=()=>{id.value=entry.id;pipeline.value=cmd.pipeline;};
+            open.onclick=()=>{
+              id.value=entry.id;
+              pipeline.value=cmd.pipeline;
+              page.value=entry.page ? String(entry.page) : "";
+              updateReviewAvailability();
+            };
             if (!entry.page) { node(card,"p",entry.status==="partial_inventory"?"Only the first 100 pages were checked. Run full qualification before promotion.":entry.status==="publication_failed"?"Publication failed. Check repair issues before retrying.":"No units available"); continue; }
             if (entry.reader_model) node(card,"p","Retained reader · "+entry.reader_model);
             if (entry.recovery) {
@@ -142,7 +165,11 @@
           node(details,"pre",JSON.stringify(data,null,2));
         }
       } catch (err) {result.textContent=err.message;}
-      finally {busy=false;b.disabled=false;}
+      finally {
+        busy=false;
+        b.disabled=false;
+        updateReviewAvailability();
+      }
     };
     return b;
   }
@@ -154,9 +181,28 @@
   const page = input(corpus,"Original page");
   page.type = "number";
   page.min = "1";
-  button(corpus,"Open review page","review-page",false,()=>({id:id.value,page:page.value}));
+  page.step = "1";
+  page.placeholder = "Page number";
+  id.size = 34;
+  id.spellcheck = false;
+  const openReview = button(corpus,"Open review page","review-page",false,()=>({id:id.value,page:page.value}));
+  const reviewHint = node(corpus,"p");
+  reviewHint.id = "review-scope";
+  reviewHint.setAttribute("aria-live","polite");
+  pipeline.setAttribute("aria-describedby",reviewHint.id);
+  openReview.setAttribute("aria-describedby",reviewHint.id);
+  function updateReviewAvailability() {
+    const supported = reviewGenerations.includes(pipeline.value);
+    openReview.disabled = busy || !supported;
+    reviewHint.textContent = supported ? "" : reviewGenerations.length ?
+      pipeline.value + " is available for comparison. To review a transcript, select the generation from your queue (" + reviewGenerations.join(", ") + ")." :
+      "Transcript review is unavailable. Reload the dashboard to check available generations.";
+    reviewHint.hidden = supported;
+  }
+  pipeline.onchange = updateReviewAvailability;
+  updateReviewAvailability();
   if (selection) button(corpus,"Retry selected document","retry",true);
-  else node(corpus,"p","Single-document retry is disabled until the server supports exact document selection.");
+  else node(corpus,"p","Single-document retry is disabled on this deployment. You can still open and review pages.");
   button(corpus,"Import progress","imports");
   const backfill=group("Bounded backfill");
   node(backfill,"p","Incomplete documents only. Each advance scans up to 20 documents per shard.");
