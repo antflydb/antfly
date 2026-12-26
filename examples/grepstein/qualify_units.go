@@ -150,7 +150,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) && export == nil {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
-			if review != nil || checkAlternate {
+			if review != nil || unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
@@ -397,6 +397,14 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 					// An attempted read can still publish the original PDF text.
 					// Recheck earlier receipts even when the OCR task completed.
+					if reason == "" && expectedPDF != "" && p.Method == "ocr_text" && p.Native.unverified() {
+						for token := range strings.SplitSeq(p.Warning, ";") {
+							switch strings.TrimSpace(token) {
+							case "ocr_numeric_table_hybrid", "ocr_numeric_rows_unverified":
+								reason = "unverified_text_layer"
+							}
+						}
+					}
 					if reason == "" && expectedPDF != "" && p.Method == "pdf_text" && (p.Native.unverified() || p.Trigger == "unverified_text_layer") &&
 						!(p.Native.unverified() && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
 							p.Tasks.OCR == "completed" && p.Tasks.Native == "completed" && p.Status == "completed_embedded_preferred" &&

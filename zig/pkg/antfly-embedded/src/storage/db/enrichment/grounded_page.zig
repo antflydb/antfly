@@ -109,24 +109,52 @@ fn mentionsMissingText(description: []const u8, literal: []const u8, budget: *us
             const end = std.mem.indexOf(u8, rest, quotes[1]) orelse break;
             const phrase = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
             rest = rest[end + quotes[1].len ..];
-            if (!document.hasMeaningfulOcrContent(phrase)) continue;
-            if (budget.* == 0 or phrase.len > 512 or phrase.len > literal.len) return true;
-            budget.* -= 1;
-            var cursor: usize = 0;
-            while (std.ascii.findIgnoreCasePos(literal, cursor, phrase)) |at| {
-                const after = at + phrase.len;
-                if ((at == 0 or !std.ascii.isAlphanumeric(literal[at - 1])) and (after == literal.len or !std.ascii.isAlphanumeric(literal[after]))) break;
-                cursor = after;
-                if (cursor > literal.len - phrase.len) return true;
-            } else return true;
+            if (phraseMissing(phrase, literal, budget)) return true;
         }
     }
+    // Readers sometimes describe an unquoted label, e.g. "letter K".
+    // Restrict hints to explicit cues and compact printed identifiers.
+    // Never infer letters from ordinary prose or copy them to the index.
+    var tokens = std.mem.tokenizeAny(u8, description, " \t\r\n,:;()");
+    var previous: []const u8 = "";
+    while (tokens.next()) |raw| {
+        const token = std.mem.trimEnd(u8, raw, ".!?");
+        defer previous = token;
+        if (token.len == 0 or token.len > 32) continue;
+        if (!(std.ascii.eqlIgnoreCase(previous, "letter") or std.ascii.eqlIgnoreCase(previous, "letters") or
+            std.ascii.eqlIgnoreCase(previous, "number") or std.ascii.eqlIgnoreCase(previous, "labeled") or
+            std.ascii.eqlIgnoreCase(previous, "labelled") or std.ascii.eqlIgnoreCase(previous, "marked"))) continue;
+        if (!std.ascii.isAlphanumeric(token[0]) or !std.ascii.isAlphanumeric(token[token.len - 1])) continue;
+        for (token) |c| {
+            if (!std.ascii.isUpper(c) and !std.ascii.isDigit(c) and c != '-' and c != '_' and c != '.') break;
+        } else if (phraseMissing(token, literal, budget)) return true;
+    }
     return false;
+}
+
+fn phraseMissing(phrase: []const u8, literal: []const u8, budget: *usize) bool {
+    if (!document.hasMeaningfulOcrContent(phrase)) return false;
+    if (budget.* == 0 or phrase.len > 512 or phrase.len > literal.len) return true;
+    budget.* -= 1;
+    var cursor: usize = 0;
+    while (std.ascii.findIgnoreCasePos(literal, cursor, phrase)) |at| {
+        const after = at + phrase.len;
+        if ((at == 0 or !std.ascii.isAlphanumeric(literal[at - 1])) and (after == literal.len or !std.ascii.isAlphanumeric(literal[after]))) return false;
+        cursor = after;
+        if (cursor > literal.len - phrase.len) break;
+    }
+    return true;
 }
 
 test "content aware OCR caption hints require distinct uncorroborated words" {
     var budget: usize = 64;
     try std.testing.expect(!mentionsMissingText("A door", "", &budget));
+    try std.testing.expect(mentionsMissingText("large black letter K with emblem", "BLACK", &budget));
+    try std.testing.expect(!mentionsMissingText("large letter K", "K\nREF123", &budget));
+    try std.testing.expect(!mentionsMissingText("labeled boxes, number plate", "", &budget));
+    try std.testing.expect(mentionsMissingText("Door number 9.", "REF999", &budget));
+    try std.testing.expect(mentionsMissingText("Unit labeled EF-3", "EF-4", &budget));
+    try std.testing.expect(!mentionsMissingText("rectangle labeled IMG_1540.JPG", "IMG_1540.JPG", &budget));
     try std.testing.expect(!mentionsMissingText("The sign says \"Open\"", "OPEN now", &budget));
     try std.testing.expect(mentionsMissingText("The sign says “Open”", "unopened", &budget));
     try std.testing.expect(mentionsMissingText("The door says \"EXIT\"", "", &budget));
@@ -279,6 +307,10 @@ fn coverage(unit: document.Unit, det: Detection, meaningful: *const [1024]SpanKi
 }
 
 pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
+    return reconcileWithHints(a, unit, &.{});
+}
+
+pub fn reconcileWithHints(a: std.mem.Allocator, unit: *document.Unit, hints: []const PixelBox) !void {
     const raw = unit.grounded_page_json orelse return;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -311,6 +343,15 @@ pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
             try uncertain.appendSlice(scratch, group.items);
         }
         try boxes.appendSlice(scratch, ambiguous.items);
+    }
+    // Never invent detector evidence for malformed visual blocks. Persist
+    // only valid full-image boxes in the existing bounded recovery plan.
+    if (hints.len > @import("visual_descriptions.zig").max_visual_regions) return error.InvalidVisualDescription;
+    for (hints) |hint| {
+        const box = @import("ocr_routing.zig").translate(.{ 0, 0, page.width, page.height }, hint) orelse return error.InvalidVisualDescription;
+        for (boxes.items) |prior| {
+            if (covered(box, prior)) break;
+        } else try boxes.append(scratch, box);
     }
     page.ambiguous_table = uncertain.items;
     page.missing = boxes.items;

@@ -98,6 +98,13 @@ A content-aware reader using `grounding` can produce literal text and generated 
 
 If a joint response has valid literal blocks and a clearly delimited image with an inverted or empty box, discard the entire invalid image block. Record `rejected_visual`, flag the page for review and mark captioning partial or failed according to the surviving descriptions. Evaluate literal coverage independently. Ambiguous boundaries, invalid literal boxes and malformed visual-only responses still fail.
 
+If a visual block has a valid box but a rejected body (including table
+markup misclassified as a caption), retain the box as a recovery hint
+after detector evidence. Discard the body from both projections. Require
+independent literal content in the response, keep the visual rejection
+visible and persist the bounded crop plan for retries. A hint alone can
+never supply a transcript or establish coverage.
+
 ### Graph profiling and reference tools
 
 Run the optional inference test with `ANTFLY_PROFILE_DB_MODEL` pointing to the detector graph, `ANTFLY_PROFILE_DB_INPUT` to a contiguous 1×3×512×384 float32 tensor and `ANTFLY_PROFILE_DB_REF` to the corresponding 512×384 float32 reference. Run from zig with `zig build inference-test -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dtest-filter="native detector"`. Check repeated outputs, maximum absolute error and threshold crossings. Use `ANTFLY_GRAPH_OP_PROFILE=1` separately for attribution. Compare warmed graph execution at identical input resolution, thread budgets and load. Report preprocessing and end-to-end time separately.
@@ -117,6 +124,12 @@ A future optional multimodal classifier could prioritize ambiguous pages using a
 A single grounded response can describe multiple photographs. Keep distinct boxes even if two descriptions are identical. Coalesce exact duplicate box and description pairs. Retain at most 64 visual regions and the previous aggregate budget of 16 KiB plus seven newline bytes. Each description still has a 2,048-byte limit. Reject over-budget output atomically so a truncated prefix cannot appear complete. Printed captions and labels stay in the literal projection. An all-text response can abstain from captioning. Neither the recovery budget nor the number of user-selected windows limits how many pictures can appear in one window.
 
 ### Coverage and reuse
+
+Use a description only to locate potential text. Explicit cues such as
+“letter K” or “labeled EF-3” can identify unquoted short codes. Compare
+whole tokens with the literal reading under the same work budget as
+quotations. Ask for a source crop if the code is missing. Discarded visual
+content or outstanding coverage gaps preclude a verified scan.
 
 A successful description can contain quotations that never appear in the transcript. In a pinned mixed-page test, an independent OCR pass found two visible lines quoted only in a discarded image description. Keep the description out of the literal index. When a detector finds an uncovered region, allow the bounded recovery reader to submit a review candidate even if the primary transcript was empty or the output contained a generated figure. Keep the original description, the source box, and the transcript. Check for a conflicting identifier before routing. Only a review can establish the missing words as evidence. A previously accepted page that loses searchable words must block rollout until it is reconciled.
 
@@ -481,12 +494,22 @@ Compare the independent literal blocks before stamp repair, numeric
 merging, recovery or comparison with a frozen witness. Captions cannot
 support a literal match. Require complete, warning-free output from
 the pinned reader, acceptable text quality on both sides, and confidence
-of at least 0.70 if reported. Conflicting or composite attribution cannot
+of 0.70 through 1.00 for every reported score on the result, document
+or individual regions. Conflicting or composite attribution cannot
 corroborate the page. Plain lines must match in order, including digits,
 case and punctuation. Allow blank lines, outer spaces, CRLF and straight
 versus curly quotes. Require exact bytes for tabs, double spaces, pipes,
 backticks or angle-bracket markup. Frozen comparisons keep their own
 rules.
+
+When a normal OCR fallback misses numbers in a suspect hidden layer,
+keep the reader transcript and its coordinates. Omit the uncorroborated
+rows and mark the page for review with `ocr_numeric_rows_unverified`.
+Earlier `ocr_numeric_table_hybrid` pages using such layers need the same
+check. Migration can retain an already searchable hybrid as disputed
+only when its numeric merge is the sole reason OCR is partial and the
+usual publication and source guards pass. Visible native numeric rows
+retain the existing preservation policy.
 
 Store a versioned `ocr_output_quality.embedded_text_proof` in the unit
 fingerprint. Bind it to the PDF digest, page number, pinned reader and

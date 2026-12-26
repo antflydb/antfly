@@ -1798,7 +1798,25 @@ pub const PageTasks = struct {
 // A scan can contain a complete, searchable OCR layer whose characters
 // never appear on the page. Fallback glyph mapping is useful evidence for
 // review, but it cannot independently corroborate the underlying raster.
+fn numericWarning(unit: Unit, expected: []const u8) bool {
+    var parts = std.mem.tokenizeScalar(u8, unit.extraction_warning orelse return false, ';');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, std.mem.trim(u8, part, &std.ascii.whitespace), expected)) return true;
+    }
+    return false;
+}
+
+fn hasLegacyNumericRows(unit: Unit) bool {
+    return numericWarning(unit, "ocr_numeric_table_hybrid");
+}
+
 fn unverifiedTextLayer(unit: Unit) bool {
+    // Previously published hybrids and suppressed merges both depend on
+    // unverified numeric evidence, even when the OCR output itself is fluent.
+    if (unit.ocr_used and std.mem.eql(u8, unit.method, "ocr_text")) {
+        return @import("pdf_corroboration.zig").suspect(unit.native_text_diagnostics orelse return false) and
+            (hasLegacyNumericRows(unit) or numericWarning(unit, "ocr_numeric_rows_unverified"));
+    }
     if (unit.ocr_used or !std.mem.eql(u8, unit.method, "pdf_text")) return false;
     // Running the reader does not corroborate a native candidate selected
     // instead of its output. Leave failed, blank and pending states alone.
@@ -1841,7 +1859,7 @@ test "PDF evidence tasks preserve independent literal and generated coverage" {
     try std.testing.expect(pageTasks(unit).?.captioning == .not_applicable);
 }
 
-fn hasRejectedVisual(u: Unit) bool {
+pub fn hasRejectedVisual(u: Unit) bool {
     return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"rejected_visual\":true") != null;
 }
 
@@ -1854,7 +1872,21 @@ fn disputedLiteral(u: Unit) bool {
 }
 
 fn incompleteTranscript(u: Unit) bool {
-    if (u.ocr_attempted and unverifiedTextLayer(u)) return true;
+    return (u.ocr_attempted and unverifiedTextLayer(u)) or incompleteReading(u);
+}
+
+// During migration an old, published hybrid can be preserved as disputed
+// only when the unverified numeric merge is the sole cause of partial OCR.
+// Failed or incomplete readings remain ineligible, even on hybrid pages.
+pub fn disputedNumericHybrid(u: Unit) bool {
+    if (!u.ocr_attempted or !hasLegacyNumericRows(u) or !unverifiedTextLayer(u) or
+        !std.mem.eql(u8, u.extraction_status orelse "", "completed") or incompleteReading(u)) return false;
+    const quality = pageQuality(u);
+    return quality.status == .needs_review and quality.reasons.len == 1 and
+        std.mem.eql(u8, quality.reasons[0], "unverified_text_layer");
+}
+
+fn incompleteReading(u: Unit) bool {
     if (std.mem.eql(u8, u.method, "reviewed_transcript") or disputedLiteral(u) or (u.ocr_attempted and comparisonDisagreement(u))) return true;
     if (u.grounded_page_json != null and u.ocr_attempted) {
         if (pageQuality(u).retryReason(u)) |reason| switch (reason) {
