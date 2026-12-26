@@ -7038,7 +7038,7 @@ transformers in bfloat16 (its fastest MPS setting).
 | GLiNER2.5 | 4,096 words a text, where a word is the splitter's (a punctuation mark is one) and a text without final punctuation gains a period; and 16,384 subword tokens | `max_text_words` and `max_sequence_tokens` in `gliner_boundary_processor.zig` | 413 `EXTRACTION_LIMIT_EXCEEDED` at tokenizing; with `long_document: {mode: "window"}` the text is windowed (1,024-word windows by default, up to 4,096 by option) |
 | labels | 128 an entity task (512 over a schema) | `extraction_schema.Limits.max_labels` | 129: 400 `INVALID_EXTRACTION_REQUEST` |
 | texts a request | 8 x 384 words and 9 x 16 served; 8 x 4,096 refused | the request's resource plan against the extraction budget | 400 `MODEL_RESOURCE_LIMIT` |
-| LightOnOCR-3, page | 4,096 vision rows (merged tokens); a larger page is resized down to it, not refused | the projector's safety cap in `loadPreprocessorLimits`, below the checkpoint's own `max_pixels` (the reference encodes the two larger pages at 8,160 and 16,384 rows) | not an error; see the 16 Mpx row |
+| LightOnOCR-3, page | 4,096 vision rows (merged tokens); a larger page is resized down to it, not refused | the projector's safety cap in `loadPreprocessorLimits`, below the checkpoint's own `max_pixels` (the reference encodes the two larger pages at 8,160 and 16,384 rows). On Metal since 2026-12-26: the checkpoint's 16,384 (see that section) | not an error; see the 16 Mpx row |
 | image size | 32 Mi decoded pixels | `DecodeLimits.inference_default` | 6,000 x 6,000: 413 `IMAGE_TOO_LARGE`. A 4,800 x 6,400 page (30.7 Mpx) answered 413 `IMAGE_BATCH_TOO_LARGE` on the read route; fixed, see below |
 | output | 8,192 tokens | `readers_api.max_output_tokens` | `max_tokens` 8,193: 400; a page that needs more answers 400 `OUTPUT_TRUNCATED`, where the reference returns the cut text |
 
@@ -7275,7 +7275,209 @@ ours leaves the float32 reference's greedy path on variant 0, with both
 logit margins there, to tell a near-tie from an error. The 4B model finished the dense
 page (7,188 tokens). The 8,160-row dense page needs more than 8,192
 tokens in every runtime: the reference returns the cut text, ours
-answers `OUTPUT_TRUNCATED`.
+answers `OUTPUT_TRUNCATED`. The repetition was found and fixed on 2026-12-26 (see
+LightOnOCR-3: the planned decode step's rotary layout): it was not a
+near-tie.
+
+## LightOnOCR-3: the planned decode step's rotary layout, full-size pages and the throughput profile, 2026-12-26
+
+The 0.8B model's repetition on dense pages was not drift and not a
+sampling setting. It came from the planned decode step that Qwen 3.5
+takes on Metal by default (`plannedStepServes`): every full-attention
+layer rotated the step's query and key with `ComputeBackend.rope`, which
+pairs a partial rotation across a head's halves (channel j with
+j + 128, Gemma 4's proportional layout). Qwen 3.5 rotates a head's first
+64 channels as one rotate-half block (j with j + 32), and the prompt's
+keys were rotated that way by `partialMrope`. A decoded token's query
+therefore met the page's keys at the wrong angles in all six
+full-attention layers, on every step. Reading the image got weaker, and at
+some steps the model copied an earlier line instead. CUDA decodes Qwen 3.5
+eagerly and was not affected.
+
+### How it was found
+
+Reference: transformers 5.27.1 in float32 on MPS, fed our generated ids
+after the prompt (one forward, the logits at each generated position);
+ours: the same build as the 2026-12-25 rows (1bfb90354f), ids from
+`ANTFLY_GEN_STAGE_DEBUG=1`. The sampling settings match: the checkpoint's
+`generation_config.json` has no repetition penalty, no n-gram block and
+no temperature, and both runtimes decode greedily to 8,192 tokens with
+the same 4,110 prompt ids.
+
+| Page | Our tokens | Steps where the reference picks another token | Reference margin over our token |
+|------|-----------|------------------------------------------------|---------------------------------|
+| dense 4,096 rows, variant 0 | 8,192 (cut) | 6 (first at 1,121) | 0.04 to 16.6 logits; at step 1,583 our token is the reference's 283rd |
+| dense, variant 1 | 6,942 | 15 (first at 617) | 0.5 to 11.6 |
+| longer text, variant 0 | 6,831 | 7 (first at 1,056) | 0.06 to 11.2 |
+
+The reference's own margin at agreeing steps is 10 to 11 logits
+(median), so these were not near-ties. At each one ours took a phrase
+from earlier in the page ("Sofia Chen, a spokesperson for Cobalt
+Airlines" where the page says "Sofia Holm, a spokesperson for Aurora
+Biotech"); the reference read the page, which matches the truth. After
+the last of them the reference, given our text, continues our loop: the
+loop itself is what greedy decoding does once the text has gone wrong.
+
+Then, on the dense page's first 1,700 tokens:
+
+- Every switch of the LightOn decode, prefill and vision kernels gave
+  the same ids (about 35 switches, including the conservative reader profile,
+  the split decode attention, the vision attention kernel and the frame
+  options). Half-precision vision attention, a half-precision KV cache,
+  shifted or permuted M-RoPE positions in the reference changed none of
+  its choices at those steps.
+- Our merged vision features against the reference's: median relative
+  error 7.7e-4, worst token 11%, the same profile as the reference with
+  its vision attention rounded to half precision (median 7.8e-4, worst
+  8%), which reads the page correctly.
+- The CPU backend matched the reference on all 1,100 tokens of a dense
+  1,024-row page where Metal had a 5.5-logit error; Metal with the eager
+  decode (`ANTFLY_GPT_PLAIN_KV_QWEN35=0`) matched it on all 1,700 tokens
+  of the dense page.
+- Each layer's output at one step, planned against eager against the
+  reference: layers 0 to 2 (recurrent) identical, layer 3 (the first
+  full-attention layer) 12% off on the planned step and 0.03% on the
+  eager one, and 7% to 20% off at every step tried (lengths 4,500, 5,230,
+  5,231), growing with each full-attention layer.
+- Layer 3's attention inputs at that step: values identical, queries and
+  keys 58% and 70% off, on channels 0 to 63 and 128 to 159 of each head
+  only.
+
+### Fix
+
+`applyUniformBatchRopeForLayer` (and the mixed-batch path) rotates the
+64-channel prefix of each head as a head of its own when the layer is
+Qwen 3.5's partial rotary, with the rows shaped so the rope entry takes
+a token's heads together; other models keep `ComputeBackend.rope`
+(3739b842e4). It also covers Qwen 3.5 text-only prompts, which took the
+same rope. After it the step's queries, keys and attention output are
+within 1e-4 of the reference's, and the dense page's 1,700 tokens agree
+with the reference at every step (Debug, wolfspider). CUDA's 1,700 tokens
+agreed with it before the fix too (Debug, GB10; its decode is eager). A test checks the rotation against `partialMrope` at text
+positions, rows of several heads, and per-item offsets.
+
+### Full-size pages
+
+Pages above 4,096 merged tokens were resized to 4,096 because the vision
+attention, its packed bank and the projections were qualified to 16,384
+patches. On Metal a page now encodes at the checkpoint's maximum, 16,384
+merged tokens (65,536 patches; dd503a281c): the packed half-precision
+attention streams over keys at that length (its row bound is 65,536), and
+above 16,384 patches the tower's projections and MLP run in 16,384-row
+chunks. The first run failed with `PreparedVisionUnavailable`: the
+resident vision projections decline above 16,384 rows, and the resident
+mode refuses the host fallback. Chunking the projections fixed it.
+Admission charges the chunked page at 12 times the hidden rows plus one
+MLP chunk, the merge and the two attention banks: 4.05 GiB of scratch
+for the 0.8B (the whole-page MLP would charge 5.3 GiB before the banks
+and merge). CUDA keeps 4,096 (cuDNN's vision attention stops at 16,384
+patches) and resizes as before. Tests check the cap per backend, the fallback
+cap and the chunked budget.
+
+### Against the reference
+
+stinkbug (M4 Max, 36 GB), ReleaseFast (dd503a281c), warm server over
+HTTP, alone on the host's lock; the reference is PyTorch 2.16.0 MPS in
+bfloat16 (its fastest setting) in the same session (05:12 to 06:10; the reference rows for 4,096 rows and the long text are the 2026-12-25 ones). Median of
+n after w warm-ups as in the 2026-12-25 rows; milliseconds. Tokens are
+completion tokens (the reference counts its end token). Before is the
+2026-12-25 table.
+
+| Page | Before | Now | PyTorch MPS | Now MiB (peak) | PyTorch MiB (peak) | Prompt tokens now / ref | Tokens now / ref | CER against the truth, now |
+|------|--------|-----|-------------|----------------|--------------------|--------------------------|------------------|----------------------------|
+| 4,096 rows | 19,713 | 20,082 | 24,832 (2026-12-25) | 2,335 (3,484) | 4,486 | 4,110 / 4,110 | 2,643 / 2,644 | 0 |
+| 8,160 rows | 24,774 (resized to 4,032) | 30,697 | 37,203 | 2,407 (4,705) | 5,592 (5,598) | 8,174 / 8,174 | 3,427 / 3,428 | 0 |
+| 16,384 rows | 27,512 (resized to 4,096; 1.01% from the reference) | 53,161 | 58,848 | 2,568 (6,548) | 7,266 (8,170) | 16,398 / 16,398 | 3,801 / 3,802 | 0 |
+| long text | 40,586 | 41,659 | 52,787 (2026-12-25) | 2,626 (6,548) | 4,398 | 4,110 / 4,110 | 5,619 / 5,620 | 0 |
+| longer text | 47,954 (repeated lines, 11.54%) | 46,595 | 59,084 | 2,631 (6,548) | 7,412 (8,170) | 4,110 / 4,110 | 6,253 / 6,254 | 0 |
+| dense page | 400 `OUTPUT_TRUNCATED` | 53,296 | 64,582 | 2,634 (6,548) | 7,412 (8,170) | 4,110 / 4,110 | 7,165 / 6,568 (float32 reference 7,166) | 0.56% (the float32 reference: 0.56%) |
+
+Ours is ahead of the reference on every row: 17% to 21% up to 8,160
+rows and on the text pages, 10% on the 16 Mpx page, which now takes twice
+as long as when it was resized. Peak memory is below the
+reference's on every row (the server's peak is cumulative; 6,548 MiB is the
+16 Mpx page, against 8,170). The 4,096-row and long text rows are 1.9% and
+2.6% slower than on 2026-12-25 (inferred: the planned step now runs four
+more small operations per query and key in each full-attention layer; not
+measured separately).
+
+Accuracy over 40 pages (the four variants of ten pages, `max_tokens`
+8,192), character error rate against each page's known text:
+
+| Pages | Before | Now |
+|-------|--------|-----|
+| 256 to 4,096 rows, 16 pages | 0 | 0 |
+| long text, 4 | 0 to 0.05% | 0 to 0.10% |
+| longer text, 4 | 11.54% on variant 0 (repeated lines) | 0 to 0.15% |
+| dense 1,024 to 3,060 rows, 12 | 0 to 0.86%, and 9.81% on one (repeated lines) | 0 to 0.10%, and 4.01% on one (the bfloat16 reference: 3.97% on the same page) |
+| dense 4,096 rows, 4 | 2 refused at 8,192 tokens, 0.57% and 3.86% | all finish, 0 to 0.56%; 0 to 0.01% from the float32 reference |
+
+All 40 finish. The token counts on the six timed pages equal the
+reference's less its end token.
+
+The 16 Mpx page, last binary (e98a1d0bef), median of one after one
+warm-up:
+
+| Model, budget | Ours | PyTorch MPS (2026-12-25) | Ours MiB (peak) | PyTorch MiB | Prompt tokens | CER |
+|---------------|------|--------------------------|-----------------|-------------|---------------|-----|
+| 0.8B, default budget | 53,145 (n=2) | 58,848 (this session) | 2,560 (6,204) | 7,266 (8,170) | 16,398 | 0 |
+| 4B, default budget (resized, see below) | 109,295 | 196,838 | 9,608 (11,264) | 18,432 | 4,110 | 0 |
+| 4B, `--scratch-budget-mb 10240` | 187,532 | 196,838 | 10,240 (17,408) | 18,432 | 16,398 | 0 |
+
+The 4B page at full size asks 9.65 GB of scratch, above the default
+6.75 GiB cap (the vision tower's 5.9 GB plus the unchunked prefill of
+16,398 rows). The first build refused it with 400 `MODEL_RESOURCE_LIMIT`
+where the earlier cap had served it resized; a page whose full size
+exceeds the budget is now resized to 4,096 merged tokens as before
+(e98a1d0bef), and an operator who raises the scratch budget gets the full
+page. The 0.8B page fits the default budget.
+
+### The throughput profile
+
+`ANTFLY_LIGHTONOCR3_THROUGHPUT=1` (with the device recurrent state and
+resident vision budget) failed every page of 4,096 rows or more with 500
+`InvalidPackedQueryShape`: a packed step holds at most 4,096 query rows
+(`packedQueryRowCount`), the 0.8B Metal profile prefilled a page's whole
+prompt in one step, and a full page's prompt is 4,110 rows. It now
+prefills in 1,024-row chunks, as the 4B profile does in 512 (e15801d715;
+a test checks that a chunk with a decode row for each other page fits
+one step).
+
+On the same 40 pages as above (wolfspider, last binary) its text is
+identical to the default profile's on all 40, character for character,
+with the same 136,692 tokens: it is qualified against the reference to
+the same figures. The default profile's text was also identical on
+stinkbug and wolfspider. Read one page at a time, the 40 pages took
+976.8 s on the throughput profile and 988.3 s on the default one (same
+host; its batching is not measured here). The 2026-12-24 differences on 8 of 44 pages are
+consistent with the planned step's error, which only the default
+profile's decode took (inferred; that run's text was not kept).
+
+### What is not done
+
+- CUDA still resizes pages above 4,096 merged tokens (cuDNN's vision
+  attention stops at 16,384 patches); CUDA at full size is not built or
+  measured. The CUDA decode was checked only for the rotary fix: it
+  decodes Qwen 3.5 eagerly and agreed with the reference on all 1,700
+  tokens of the dense page (Debug, GB10).
+- The 4B reads a 16 Mpx page at full size only with a raised scratch
+  budget; its prefill of 16,398 rows is not chunked on the default
+  reader route, and the vision tower's admission (12 hidden-row tensors
+  plus a chunk) is a bound, not a measured peak.
+- The planned step's prefix rotation adds four small operations per
+  query and key in each full-attention layer; the page rows are 1.9% to
+  2.6% slower than before the fix (inferred cause). A rope entry with the
+  prefix layout would remove them.
+- A 16,384-row page's decode attends over more than 16,384 rows, past the
+  split decode kernel's range, and its 16,398-row prefill passes the
+  4,096- and 16,384-row limits of the fast prefill projections and
+  recurrence; neither was profiled.
+- The batched planned forward (`plainKvBatchAttention`) still uses the
+  head-half rotation and no M-RoPE delta; Qwen 3.5 does not take it today
+  (`plainKvServes` is false for it).
+- The 8,160-row dense page still needs more than 8,192 output tokens in
+  every runtime; ours answers `OUTPUT_TRUNCATED` where the reference
+  returns the cut text.
 
 ## References for Decider, Inkling 2 and DiffusionGemma, 2026-12-25
 
@@ -9902,17 +10104,11 @@ matches none of the filters).
     timing, and batch 8 of anything longer than 30 s.
 - **EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on
   Metal** (see that section):
-  - LightOnOCR-3 0.8B runs into a repetition loop on two of four dense
-    4,096-row pages and answers `OUTPUT_TRUNCATED` at 8,192 tokens where
-    the reference finishes at about 7,200 in bfloat16 and float32, and
-    repeats lines on the longer text page (11.54% from the reference).
-    The cause is in the decoder and was not found; next is the first
-    divergent token against the float32 reference with both margins.
-  - Pages above 4,096 vision rows are resized to 4,096 (the projector's
-    safety cap), where the checkpoint and the reference encode up to
-    16,398; the 0.8B loses 1.01% of a 16 Mpx page's characters to it.
-    Raising the cap needs the vision tower's attention and scratch at
-    16,384 rows measured first.
+  - Fixed on 2026-12-26 (see LightOnOCR-3: the planned decode step's
+    rotary layout): the 0.8B's repetition on dense and long pages (the
+    Qwen 3.5 planned decode step rotated queries and keys in the wrong
+    layout), and pages above 4,096 vision rows on Metal (now encoded at
+    the checkpoint's 16,384). CUDA still resizes them to 4,096.
   - The generate route asks 13.9 GB of scratch for one dense 4,096-row
     LightOnOCR-3 page and refuses it under a 7,200 MiB scratch budget,
     above the default 6.75 GiB cap; the read route serves the same page.
