@@ -29,6 +29,7 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .ordinal_cache_hits = profile.ordinal_cache_hits,
         .ordinal_window_lookups = profile.ordinal_window_lookups,
         .ordinal_partial_hits = profile.ordinal_partial_hits,
+        .ordinal_range_lookups = profile.ordinal_range_lookups,
         .constraint_keys_ns = profile.constraint_keys_ns,
         .constraint_intersect_ns = profile.constraint_intersect_ns,
         .hbc_search_ns = profile.hbc_search_ns,
@@ -235,6 +236,9 @@ fn mapDenseDebugPair(pair: db_query_search.DenseSearchProfile.DebugPair) query_a
 
 test "public HBC timings preserve nested index and rerank measurements" {
     const profile = fromStorage(.{
+        .ordinal_lookups = 17,
+        .ordinal_cache_hits = 4,
+        .ordinal_range_lookups = 10,
         .hbc_search_ns = 100,
         .hbc_index_search_ns = 95,
         .hbc_setup_ns = 25,
@@ -244,6 +248,7 @@ test "public HBC timings preserve nested index and rerank measurements" {
     });
     const expectEqual = @import("std").testing.expectEqual;
     try expectEqual(100, profile.hbc_search_ns);
+    try expectEqual(10, profile.ordinal_range_lookups);
     try expectEqual(95, profile.hbc_index_search_ns);
     try expectEqual(25, profile.hbc_setup_ns);
     try expectEqual(10, profile.hbc_root_load_ns);

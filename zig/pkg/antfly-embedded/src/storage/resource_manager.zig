@@ -1675,6 +1675,8 @@ pub const ResourceManager = struct {
     ordinal_scope: bool = false,
     ordinal_first_fill: bool = false,
     ordinal_expand: bool = false,
+    ordinal_interleaved: bool = false,
+    ordinal_window_prefix: bool = false,
     ordinal_two_way: bool = false,
     ordinal_mib: u64 = 32,
     dense_query_snapshot_native_only: bool = false,
@@ -1772,6 +1774,8 @@ pub const ResourceManager = struct {
             .ordinal_scope = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_SCOPE"),
             .ordinal_first_fill = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL"),
             .ordinal_expand = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_EXPAND"),
+            .ordinal_interleaved = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED"),
+            .ordinal_window_prefix = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX"),
             .ordinal_two_way = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY"),
             .ordinal_mib = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") orelse 32,
             .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
@@ -6937,6 +6941,8 @@ test "ordinal map budget keeps snapshot windows within the existing cache and re
     defer manager.deinit(std.testing.allocator);
     const windows = dense_perf.enabledOverride("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS") orelse (builtin.os.tag == .linux);
     try std.testing.expectEqual(windows, manager.dense_snapshot_ordinal_windows);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED") orelse false, manager.ordinal_interleaved);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX") orelse false, manager.ordinal_window_prefix);
     if (@import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") == null) {
         try std.testing.expectEqual(32, manager.ordinal_mib);
     }

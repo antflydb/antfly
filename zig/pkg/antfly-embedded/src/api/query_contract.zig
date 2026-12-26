@@ -500,6 +500,8 @@ pub const QueryResponseMeta = struct {
         ordinal_cache_hits: u64 = 0,
         ordinal_window_lookups: u64 = 0,
         ordinal_partial_hits: u64 = 0,
+        // Requested positions resolved by cursor, excluding gaps and cache hits.
+        ordinal_range_lookups: u64 = 0,
         constraint_keys_ns: u64 = 0,
         constraint_intersect_ns: u64 = 0,
         hbc_search_ns: u64 = 0,
