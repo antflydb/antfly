@@ -218,11 +218,20 @@ func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	result, err := o.execute(r.Context(), cmd, r.Method == "POST")
 	adminLog.Info("Grepstein operation", "actor", actor, "action", cmd.Action, "pipeline", cmd.Pipeline, "job", cmd.Job, "document_hash", reviewHash([]byte(cmd.ID)), "accepted", err == nil, "elapsed_ms", time.Since(start).Milliseconds())
 	if err != nil {
+		var reviewErr reviewInputError
+		if errors.As(err, &reviewErr) {
+			http.Error(w, reviewErr.Error(), http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, errOperation) {
 			http.Error(w, "Unsupported operation, scope or missing configuration", 400)
 			return
 		}
 		var upstream *corpusHTTPError
+		if cmd.Action == "review-page" && errors.As(err, &upstream) && upstream.StatusCode == http.StatusNotFound {
+			http.Error(w, "Document not found. Check the full Document ID from the review queue.", http.StatusNotFound)
+			return
+		}
 		if cmd.Action == "retry" && errors.As(err, &upstream) && upstream.StatusCode == 400 {
 			http.Error(w, "Selective retry rejected. Check the producer and Antfly exact_key support. No full retry attempted.", 400)
 			return
@@ -244,6 +253,11 @@ func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sendJSON(w, result)
 }
+
+// Only fixed, actionable messages from the review form may reach the client.
+type reviewInputError string
+
+func (e reviewInputError) Error() string { return string(e) }
 
 var errOperation = errors.New("invalid operation")
 var publicationActions = []string{"attach", "validate", "promote", "restore"}
@@ -361,8 +375,14 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 			// Open the exact sealed page from the private qualification queue
 			// without scanning unrelated records or running inference.
 			page, err := strconv.Atoi(cmd.Page)
-			if err != nil || page < 1 || strconv.Itoa(page) != cmd.Page || !validDocumentID(cmd.ID) || !reviewPipeline(cmd.Pipeline) {
-				return nil, errOperation
+			if !reviewPipeline(cmd.Pipeline) {
+				return nil, reviewInputError("Select a generation that supports transcript review.")
+			}
+			if !validDocumentID(cmd.ID) || strings.TrimSpace(cmd.ID) == "" {
+				return nil, reviewInputError("Enter the full Document ID from the review queue.")
+			}
+			if err != nil || page < 1 || strconv.Itoa(page) != cmd.Page {
+				return nil, reviewInputError("Enter the original PDF page number, starting at 1.")
 			}
 			raw, err := get("/documents/" + url.PathEscape(cmd.ID) + "?fields=version,metadata,mime_type")
 			if err != nil {
@@ -373,7 +393,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 				return nil, errOperation
 			}
 			if _, ok := source.window(page); !ok {
-				return nil, errOperation
+				return nil, reviewInputError("Check the Document ID and use an original page number within its PDF window.")
 			}
 			return map[string]any{"collection": c.ID, "id": cmd.ID, "page": page, "version": source.Version}, nil
 		case "discover":
@@ -764,9 +784,7 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 	}
 	checkInventoryReading(src)
 	quality := object(prov["quality"])
-	if native != nil && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" &&
-		prov["ocr_attempted"] == false && prov["ocr_used"] == false && (prov["extraction_status"] == nil || prov["extraction_status"] == "skipped_covered") &&
-		object(prov["tasks"])["ocr"] == "not_applicable" {
+	if native != nil && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" {
 		raw, err := json.Marshal(native)
 		var layer nativeLayer
 		if err != nil || json.Unmarshal(raw, &layer) != nil {

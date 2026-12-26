@@ -322,6 +322,10 @@ test("review queues still open a page in place and abort on close", async () => 
   assert.equal(card.children[0].textContent, "Needs review · Unverified");
   const panel = card.children[1];
   assert.equal(panel.children[0].textContent, "View page 3");
+  assert.ok(!panel.open);
+  const direct = new Element("article");
+  vm.runInContext("pageReview", f.context)(direct, {status:"needs_review", reasons:[], page:3, reviewsEnabled:true, open:true}, "/original?id=a&collection=pdf", 0, "Direct", "a".repeat(64) + ":1");
+  assert.equal(direct.children[1].open, true);
   panel.open = true;
   panel.ontoggle();
   await flush();
@@ -690,4 +694,37 @@ test("coverage warnings survive empty results and identify retained PDF text", a
   hits = [hit("Photo", [{page_number: 1, extraction_status: "failed_ocr", method:"pdf_text"}])];
   await f.submit();
   assert.ok(descendants(f.ids.get("#results")).some(x => x.textContent.includes("Some text could not be transcribed")));
+});
+
+test("review form asks for an original page before requesting a document", async () => {
+  const root = new Element(), calls = [];
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+    grepsteinGenerations: ["v3_preserved"], URLSearchParams,
+    fetch: async url => { calls.push(url); return reply({id:"doc:1", page:1, collection:"pdf"}); },
+    pageReview: (parent, info) => { parent.directReview = info; }
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  const open = named(root, "Open review page");
+  const id = named(root, "Document ID ").children[0];
+  const page = named(root, "Original page ").children[0];
+  let focused;
+  id.focus = () => { focused = id; };
+  page.focus = () => { focused = page; };
+  named(root,"Generation ").children[0].value = "v3_preserved";
+  await open.onclick();
+  assert.equal(focused, id);
+  id.value = "doc:1";
+  for (const invalid of ["", "0", "01", "-1", "1.2", "1e2", "9007199254740992"]) {
+    page.value = invalid;
+    await open.onclick();
+    assert.equal(focused, page);
+    assert.match(text(root), /original PDF page number/);
+  }
+  assert.equal(calls.length, 0);
+  page.value = "1";
+  await open.onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0],"https://admin.test").searchParams.get("page"), "1");
+  assert.ok(descendants(root).some(el => el.directReview?.open && el.directReview.page === 1));
 });

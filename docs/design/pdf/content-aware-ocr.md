@@ -462,8 +462,13 @@ outstanding extraction failures first.
 A completed embedded text extraction can still contain errors in a scan's
 invisible text layer. The `unverified_text_layer` review reason identifies
 page-policy extractions with partial semantic coverage, non-text visuals,
-a majority of invisible runs and only fallback glyph mappings. This signal
-does not schedule another reader call. Check the visible page before
+at least one invisible run, at least half of all runs invisible and more
+fallback than directly mapped glyphs. One visible stamp can account for
+half the runs or add a few direct mappings without validating the scan.
+When the reader runs but the system keeps the native text
+(`completed_embedded_preferred`), the OCR task is partial. A generated
+description supplies no literal proof. A native-only page keeps its OCR
+task `not_applicable`. This signal does not schedule another reader call. Check the visible page before
 verifying a transcript. A complete native literal page uses the same repair
 transaction and digest guards as a page with an OCR attempt. This includes
 a native page marked `skipped_covered` when the router kept its text and

@@ -51,6 +51,18 @@
       if (busy) return;
       const key = action+pipeline.value;
       const cmd = {action, pipeline:pipeline.value, ...(action==="retry" ? {id:id.value,selection:selection.value} : action==="compare" ? {id:id.value} : {}), from:cursor[key]||"", ...extra()};
+      if (action === "review-page") {
+        if (!cmd.id.trim()) {
+          result.textContent = "Enter the full Document ID from the review queue.";
+          id.focus();
+          return;
+        }
+        if (!/^[1-9][0-9]*$/.test(cmd.page) || !Number.isSafeInteger(Number(cmd.page))) {
+          result.textContent = "Enter the original PDF page number, starting at 1. Use the page shown in the review queue.";
+          page.focus();
+          return;
+        }
+      }
       if (write && !confirm("Confirm " + text + "? This can incur charges or change serving results.\n"+JSON.stringify(cmd,null,2))) return;
       busy = true;
       b.disabled = true;
@@ -72,7 +84,7 @@
         if (action==="review-page") {
           const original = "/original?"+new URLSearchParams({id:data.id,collection:data.collection});
           node(result,"p",data.id + " · " + cmd.pipeline + " · page " + data.page);
-          pageReview(result,{pipeline:cmd.pipeline,page:data.page,status:"needs_review",reasons:[],reviewsEnabled:true},
+          pageReview(result,{pipeline:cmd.pipeline,open:true,page:data.page,status:"needs_review",reasons:[],reviewsEnabled:true},
             original,0,"Load the full transcript and check the original.",data.version);
         } else if (action==="discover") {
           const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed","partial_inventory"].includes(key)?n:n+count,0);
@@ -154,9 +166,12 @@
   const page = input(corpus,"Original page");
   page.type = "number";
   page.min = "1";
+  page.step = "1";
+  page.placeholder = "Page number";
+  id.size = 34;
   button(corpus,"Open review page","review-page",false,()=>({id:id.value,page:page.value}));
   if (selection) button(corpus,"Retry selected document","retry",true);
-  else node(corpus,"p","Single-document retry is disabled until the server supports exact document selection.");
+  else node(corpus,"p","Single-document retry is disabled on this deployment. You can still open and review pages.");
   button(corpus,"Import progress","imports");
   const backfill=group("Bounded backfill");
   node(backfill,"p","Incomplete documents only. Each advance scans up to 20 documents per shard.");

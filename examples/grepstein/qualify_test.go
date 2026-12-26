@@ -553,3 +553,42 @@ func TestPublicationReadabilityDoesNotAttestToAlternate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUnsupportedComparisonStillRequiresReview(t *testing.T) {
+	for _, tc := range []struct{ left, right, candidate, reason string }{
+		{"<invoice", "<invoice", "<invoice", "literal_comparison_unsupported"},
+		{"A", "A", "<invoice", "literal_comparison_unsupported"},
+		{"<invoice", "A B", "A", "secondary_literal_regression"},
+		{"A B", "<invoice", "A", "literal_regression"},
+		{"A B", "A C", "A", "both_literal_regression"},
+		{"", "A", "A", "literal_disagreement"},
+	} {
+		s := comparisonSet{primary: &literalBaseline{pages: []string{tc.left}}, secondary: &literalBaseline{pages: []string{tc.right}}}
+		got, proof, err := s.assess(1, tc.candidate)
+		if err != nil || got != tc.reason || !reviewDigest.MatchString(proof) {
+			t.Fatalf("comparison %+v: %q, %v", tc, got, err)
+		}
+	}
+}
+
+func TestLegacyPartialOCRProjectsOnlySyntheticMarkers(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=1"
+	for _, method := range []string{"ocr_text", "pdf_text"} {
+		const original = "Line one\n![image](image_1.png)\nLine two"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":%q,"page_number":1,"ocr_attempted":true,"ocr_used":%t,"extraction_status":"completed","tasks":{"ocr":"partial"}}}}]}}]}`, original, source, digest, method, method == "ocr_text")
+		}))
+		var got string
+		_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", source, 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, nil, 1, true, nil, &ocrInventory{PDFDigest: digest}, nil, func(n int, text string) error { got = text; return nil })
+		srv.Close()
+		want := original
+		if method == "ocr_text" {
+			want = "Line one\n\nLine two"
+		}
+		if err != nil || got != want {
+			t.Fatalf("%s: got %q, err %v", method, got, err)
+		}
+	}
+}
