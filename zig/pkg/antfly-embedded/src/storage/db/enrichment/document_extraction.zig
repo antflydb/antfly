@@ -1524,7 +1524,7 @@ pub const PageQuality = struct {
     fn matchedPanel(self: @This(), u: Unit) bool {
         return self.retryReason(u) == .footer_only and !u.ocr_used and u.extraction_warning == null and u.grounded_page_json != null and
             std.mem.startsWith(u8, u.ocr_trigger_reasons orelse "", @import("ocr_routing.zig").panel_prefix) and
-            std.mem.endsWith(u8, u.ocr_output_quality orelse "", ",\"panel_footer_match\":true}");
+            hasStampReceipt(u, "panel_footer_match");
     }
 
     pub fn plainReviewReason(self: @This(), u: Unit) bool {
@@ -1569,6 +1569,45 @@ pub const PageQuality = struct {
     }
 };
 
+// A migration can append literal comparisons to the quality object.
+// Only accept a top-level flag, independent of JSON field order.
+fn hasStampReceipt(u: Unit, comptime key: []const u8) bool {
+    const raw = u.ocr_output_quality orelse return false;
+    if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"" ++ key ++ "\"") == null) return false;
+    var storage: [2048]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&storage);
+    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
+    return @field(flags, key);
+}
+
+// Hidden marks can mask an otherwise isolated footer. Preserve the
+// native reading while deciding whether to request a review suggestion.
+pub fn sparseHiddenStamp(u: Unit) ?[]const u8 {
+    if (u.text.len > 128 or u.tables_json != null or u.page_number == null or u.ocr_used or
+        (@hasField(Unit, "page_review") and u.page_review != null) or
+        !std.mem.eql(u8, u.ocr_trigger_reasons orelse "", "too_short") or
+        !@import("pdf_corroboration.zig").eligible(u.native_text_diagnostics orelse return null)) return null;
+    const t = std.mem.trim(u8, u.text, &std.ascii.whitespace);
+    const stamp = @import("pdf_evidence.zig").nativeStamp(t) orelse return null;
+    if (!std.mem.endsWith(u8, t, stamp)) return null;
+    const prefix = std.mem.trim(u8, t[0 .. t.len - stamp.len], &std.ascii.whitespace);
+    if (prefix.len == 0 or prefix.len > 48) return null;
+    const view = std.unicode.Utf8View.init(prefix) catch return null;
+    var it = view.iterator();
+    var digits: usize = 0;
+    var mark = false;
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        ' ', '\r', '\n' => {},
+        '.', ',', '•', '~', '\'', '"', '-', '_' => mark = true,
+        '0'...'9' => {
+            digits += 1;
+            if (digits > 3) return null;
+        },
+        else => return null,
+    };
+    return if (mark and (digits == 0 or std.mem.indexOf(u8, prefix, "•") != null)) stamp else null;
+}
+
 pub fn footerIdentifier(text: []const u8) bool {
     const s = std.mem.trim(u8, text, &std.ascii.whitespace);
     if (s.len < 8 or s.len > 32) return false;
@@ -1602,9 +1641,24 @@ pub fn competingFooter(stamp: []const u8, candidate: []const u8) bool {
         std.mem.eql(u8, std.mem.trimStart(u8, a, std.ascii.uppercase), std.mem.trimStart(u8, b, std.ascii.uppercase));
 }
 
+// A conflicting stamp may be wrapped in emphasis or a table cell
+// alongside a correct one. Scan for conflicts independently of the
+// stricter evidence required to establish a positive match.
+pub fn footerEvidence(stamp: []const u8, text: []const u8) enum { absent, echo, conflict } {
+    var found = false;
+    var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n:|,;[]().!?<>\"'{}*_\x60/");
+    while (tokens.next()) |token| {
+        if (std.mem.eql(u8, stamp, token)) {
+            found = true;
+        } else if (competingFooter(stamp, token)) return .conflict;
+    }
+    return if (found) .echo else .absent;
+}
+
 pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
     if (!footerIdentifier(old) and !uncertainIdentifier(old)) return false;
     if (old.len > 4096 or new.len > 65536) return true;
+    if (footerIdentifier(old) and footerEvidence(std.mem.trim(u8, old, &std.ascii.whitespace), new) == .conflict) return true;
     const separators = " \t\r\n:|,;[]().!?<>\"'{}";
     var ids = std.mem.tokenizeAny(u8, old, separators);
     while (ids.next()) |id| {
@@ -1962,6 +2016,8 @@ fn literalQuality(u: Unit, status: []const u8) PageQuality {
     if (hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
+    if (u.grounded_page_json != null and std.mem.eql(u8, u.method, "pdf_text") and std.mem.eql(u8, status, "completed_embedded_preferred") and
+        hasStampReceipt(u, "sparse_footer_match") and sparseHiddenStamp(u) != null) return .{ .status = .needs_review, .reasons = &.{"garbled_text"} };
     if (uncertainIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"identifier_unverified"} };
     if (std.ascii.findIgnoreCase(u.text, "[redacted]") != null) return .{ .status = .needs_review, .reasons = &.{"redaction_marker"} };
     if (std.mem.count(u8, u.text, "|") >= 2 and std.mem.indexOfScalar(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), '\n') == null) return .{ .status = .needs_review, .reasons = &.{"table_fragment"} };

@@ -210,8 +210,24 @@ fragment above a single identifier, the fragment cannot corroborate band
 stitching. In auto mode, use the configured alternate for one plain
 full-page suggestion at the original render policy. Require the intact
 identifier and additional text. Keep the failure and native text unchanged.
-Never treat this suggestion as a qualified transcription. Numeric fragments,
-multiple lines, known tables and forced OCR keep the normal band policy.
+Never treat this suggestion as a qualified transcription. Ordinary numeric
+fragments, multiple lines, known tables and forced OCR keep the normal band
+policy.
+
+A hidden layer can contain only punctuation or bullets and up to three
+digits above a visible identifier. On a short page with suspect fallback
+glyphs, a grounded literal consisting solely of that exact identifier
+records `sparse_footer_match`. Preserve the native characters, flag
+`garbled_text` and use the same bounded plain review as for a footer.
+When the primary instead truncates or returns `DocumentUnresolved`, use
+one alternate suggestion in place of band stitching. Require the matching
+identifier plus additional literal evidence on both paths. A description
+cannot prove the transcription is complete. A review suggestion never
+changes the searchable text or resolves the failure. If the primary failed
+before producing grounding, store the suggestion as a full-frame candidate
+bound to the alternate reader and the original render dimensions. Leave
+primary regions and captions empty. Review clients must verify the recovery
+receipt, reader and geometry before showing it.
 
 If a contact sheet with at least four numbered photo filenames truncates
 and the band planner finds no safe split, a configured detector can still

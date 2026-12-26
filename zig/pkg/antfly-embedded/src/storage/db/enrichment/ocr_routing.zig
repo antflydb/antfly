@@ -199,6 +199,9 @@ pub fn panelFooter(bytes: []const u8, w: u32, h: u32, stride: usize, expected: [
     // Reject non-uniform interiors, colored pixels and transparency. An
     // optional white top margin must end within four rows. All omitted
     // rows after that must have a solid core, including the top of the crop.
+    // The same PDF edge covers more pixels at higher render DPI.
+    // Inspect at most half a percent per side, capped at six pixels.
+    const edge: usize = @min(6, w / 200);
     var started = false;
     for (0..top + 1) |r| {
         if (r % 32 == 0) try owner.check();
@@ -207,7 +210,7 @@ pub fn panelFooter(bytes: []const u8, w: u32, h: u32, stride: usize, expected: [
         started = true;
         var left: u8 = 255;
         var right: u8 = 255;
-        for (0..4) |i| {
+        for (0..edge) |i| {
             const l = row[i * 4 ..][0..4];
             const rr = row[(w - 1 - i) * 4 ..][0..4];
             if (l[3] != 255 or l[0] != l[1] or l[1] != l[2] or l[0] > left or
@@ -215,7 +218,7 @@ pub fn panelFooter(bytes: []const u8, w: u32, h: u32, stride: usize, expected: [
             left = l[0];
             right = rr[0];
         }
-        var core = row[16 .. row.len - 16];
+        var core = row[4 * edge .. row.len - 4 * edge];
         while (core.len >= black.len) : (core = core[black.len..]) if (!std.mem.eql(u8, core[0..black.len], black)) return null;
         if (!std.mem.eql(u8, core, black[0..core.len])) return null;
     }
@@ -248,4 +251,30 @@ test "content aware OCR keeps the full footer and declines ambiguous panels" {
         }
     };
     try std.testing.expectError(error.Cancelled, panelFooter(pixels, 512, 512, stride, stamp, Cancel{}));
+}
+
+test "content aware OCR scales the antialiased panel border and rejects stray edge marks" {
+    const w = 1198;
+    const h = 1024;
+    const stride = w * 4;
+    const pixels = try std.testing.allocator.alloc(u8, h * stride);
+    defer std.testing.allocator.free(pixels);
+    @memset(pixels, 255);
+    for (0..990) |y| {
+        const row = pixels[y * stride ..][0..stride];
+        for (0..w - 5) |x| @memset(row[x * 4 ..][0..3], 0);
+        @memset(row[(w - 5) * 4 ..][0..3], 24);
+        @memset(row[(w - 4) * 4 ..][0..3], 198);
+    }
+    for (999..1018) |y| for (1020..1180) |x| {
+        @memset(pixels[y * stride + x * 4 ..][0..3], 16);
+    };
+    const stamp = [4]f64{ 1018, 998, 1181, 1020 };
+    try std.testing.expectEqual(Box{ 0, h - 300, w, h }, (try panelFooter(pixels, w, h, stride, stamp, TestOwner{})).?);
+    const row = pixels[111 * stride ..][0..stride];
+    @memset(row[(w - 6) * 4 ..][0..3], 1);
+    try std.testing.expect(try panelFooter(pixels, w, h, stride, stamp, TestOwner{}) == null);
+    @memset(row[(w - 6) * 4 ..][0..3], 0);
+    @memset(row[(w - 4) * 4 ..][0..3], 12);
+    try std.testing.expect(try panelFooter(pixels, w, h, stride, stamp, TestOwner{}) == null);
 }
