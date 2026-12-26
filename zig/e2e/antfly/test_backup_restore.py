@@ -782,7 +782,7 @@ def _session_directory(replica, identity):
     )
 
 
-def _raft_apply_directories(replica, groups, identity):
+def _data_apply_directories(replica, groups, identity):
     scope = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
     yield replica / "data-apply-store", f"{scope}/root"
     for group in groups:
@@ -799,7 +799,7 @@ def _raft_wal_directories(replica, node, groups, identity):
 def _raft_directory_inventory(replica, node, groups, identity):
     """Enumerate the complete set of per-role directory keys for a Raft replica."""
     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
-    yield "DATA", _raft_apply_directories(replica, groups, identity)
+    yield "DATA", _data_apply_directories(replica, groups, identity)
     yield "WAL", _raft_wal_directories(replica, node, groups, identity)
     yield (
         "PRIMARY",
@@ -3472,8 +3472,9 @@ class ThreeByThreeBackupCluster:
                 log = self.data_log_files[index]
                 url, path = self.data_api_urls[index], "/status"
             env = self.process_env
-            if not metadata and index + 4 in self.voter_consensus_keyrings:
-                env = {**env, **self.voter_consensus_keyrings[index + 4]}
+            voter = index + (1 if metadata else 4)
+            if voter in self.voter_consensus_keyrings:
+                env = {**env, **self.voter_consensus_keyrings[voter]}
             if not metadata and index + 4 in self.voter_primary_keyrings:
                 setting = f"ANTFLY_{self.data_backend.upper()}_PRIMARY_KEYRING"
                 env = {**env, setting: str(self.voter_primary_keyrings[index + 4])}
@@ -5881,7 +5882,7 @@ def _assert_table_protection(
             # Include inactive groups, snapshots and staging files.
             _assert_markers_absent(replica, markers)
         if projection_ring:
-            for path, owner in _raft_apply_directories(replica, groups, identity):
+            for path, owner in _data_apply_directories(replica, groups, identity):
                 verify_store(path, owner, projection_ring)
                 _assert_markers_absent(path, markers)
         for group in groups:
@@ -14886,8 +14887,16 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     cluster, session, table, inserts=documents
                 )
 
+            def query_probe(url, *, json):
+                # Cold quorum admission can outlast one probe. Only read-only
+                # queries may be repeated by the enclosing readiness poll.
+                try:
+                    return session.post(url, json=json, timeout=3)
+                except requests.Timeout:
+                    return None
+
             def search_retained(api_url):
-                response = session.post(
+                response = query_probe(
                     f"{api_url}/tables/{table}/query",
                     json={
                         "full_text_search": {
@@ -14895,9 +14904,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         },
                         "limit": 5,
                     },
-                    timeout=3,
                 )
-                if response.status_code in (404, 409, 503):
+                if response is None or response.status_code in (404, 409, 503):
                     return False
                 results = _check_response(response)["responses"]
                 return any(
@@ -14915,7 +14923,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             def read_retained(api_url):
                 if storage_mode == "document":
                     return _lookup_doc_from_url(session, api_url, table, "retained")
-                response = session.post(
+                response = query_probe(
                     f"{api_url}/tables/{table}/rows/query",
                     json={
                         "schema_version": schema_version,
@@ -14925,9 +14933,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         "lower": {"values": [marker]},
                         "upper": {"values": [marker]},
                     },
-                    timeout=3,
                 )
-                if response.status_code in (404, 409, 503):
+                if response is None or response.status_code in (404, 409, 503):
                     return None
                 assert response.status_code == 200, response.text
                 rows = [json.loads(line) for line in response.text.splitlines()]
@@ -15010,6 +15017,12 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             )
             assert rewrapped.returncode == 0, rewrapped.stderr.decode(errors="replace")
             assert_recovery_rejected(cluster.process_env)
+            # Only voter one was rewrapped. A later restore can stop either
+            # of the other catalog voters and must reopen its original disk.
+            for node in (2, 3):
+                cluster.voter_consensus_keyrings[node] = {
+                    metadata_keyring: str(metadata_ring)
+                }
             cluster.process_env[metadata_keyring] = str(next_metadata_ring)
             cluster.restart_crashed_node(metadata=True, index=0)
 
@@ -15713,6 +15726,40 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         "primary_recovery_profile": "historical",
                     },
                 )
+                # The live data roster must prove the WAL and both apply
+                # stores alongside the table, change journal and session.
+                wal_ring = Path(cluster.process_env[journal_keyring])
+                for node, members in live_stores.items():
+                    root = cluster.root / f"data-{node}-replicas"
+                    identity = (root / "root_identity.checkpoint").read_bytes()
+                    wal = root / QuePaxaShard.wal_path(restored_group, node, 1)
+                    app = _quepaxa_application(wal, restored_group)
+                    shard = QuePaxaShard(restored_group, app, 1)
+                    assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                    for path, binding, profile, keys, key_id in (
+                        (
+                            wal,
+                            shard.wal_owner(
+                                node, cluster.catalog_incarnation.encode().hex()
+                            ),
+                            "wal",
+                            wal_ring,
+                            "journal",
+                        ),
+                        *(
+                            (path, binding, "data", data_ring, "projection")
+                            for path, binding in _data_apply_directories(
+                                root, [restored_group], identity
+                            )
+                        ),
+                    ):
+                        receipt = verify_key(path, binding, keys, key_id)
+                        ref = f"voter-{node}-{path.name}"
+                        members[ref] = (path, binding)
+                        retirement_roots.append(path)
+                        record_directory_key(
+                            ref, path, binding, profile, receipt["sha256"]
+                        )
                 profiles = tmp_path / "directory-recovery-profiles.json"
                 profiles.write_text(
                     json.dumps(
@@ -15720,6 +15767,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                             "transport": {"keyring": str(replacement)},
                             "historical": {"keyring": str(primary_ring)},
                             "successor": {"keyring": str(next_primary_ring)},
+                            "wal": {"keyring": str(wal_ring)},
+                            "data": {"keyring": str(data_ring)},
                         }
                     )
                 )
@@ -15948,7 +15997,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     full_report,
                     retirement_roots,
                     live_stores,
-                    next_primary_ring,
+                    profiles,
                     restored_group,
                     table=table,
                     topology=restored_topology,
@@ -16801,7 +16850,7 @@ def _check_voter_retirement(
     report,
     roots,
     stores,
-    ring,
+    profiles,
     group,
     *,
     table,
@@ -16817,6 +16866,12 @@ def _check_voter_retirement(
     # Independently re-open each live envelope with only the replacement key.
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
     digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    roles = json.loads(profiles.read_bytes())
+    keyrings = {
+        row["ref"]: Path(roles[row["recovery_profile"]]["keyring"])
+        for row in copies
+        if row["format"] == "directory_key"
+    }
     roster, recovered = [], []
     utc = "%Y-%m-%dT%H:%M:%SZ"
     for voter in cluster.data_node_ids:
@@ -16826,29 +16881,28 @@ def _check_voter_retirement(
             "rollout": str(group),
             "scope_id": "tables",
         }
-        roster.append(
-            dict(
-                **member,
-                stores={
-                    f"voter-{voter}-{name}": "table-next"
-                    for name in (
-                        "table-db",
-                        "change_journal",
-                        "api-transaction-sessions",
-                    )
-                },
-            )
-        )
         opened = {}
+        assert len(stores[voter]) == 6
         for ref, (path, owner) in stores[voter].items():
+            keys = keyrings[ref]
             receipt = _verify_directory_key(
-                cluster.cli_binary, path, owner, ring, "table-next"
+                cluster.cli_binary,
+                path,
+                owner,
+                keys,
+                json.loads(keys.read_text())["active"],
             )
             opened[ref] = {
                 "store_id": receipt["store_id"],
                 "envelope_sha256": receipt["sha256"],
                 "wrapping_key_id": receipt["wrapping_key_id"],
             }
+        roster.append(
+            dict(
+                **member,
+                stores={ref: item["wrapping_key_id"] for ref, item in opened.items()},
+            )
+        )
         recovered.append(
             dict(
                 **member,
@@ -16954,7 +17008,7 @@ def _check_voter_retirement(
                 "verified_write_count": 1,
             }
         assert fleet["voter_recovery"]["status"] == "verified", fleet
-        assert fleet["voter_recovery"]["store_count"] == 9
+        assert fleet["voter_recovery"]["store_count"] == 18
         assert fleet["voter_recovery"]["retained_directory_count"] == len(
             settings["voter_recovery"]["retained_directories"]["tables"]
         )
@@ -17027,7 +17081,7 @@ def _check_voter_retirement(
         recovery,
         plan,
         {
-            node: {ref: (*store, ring) for ref, store in members.items()}
+            node: {ref: (*store, keyrings[ref]) for ref, store in members.items()}
             for node, members in stores.items()
         },
         approved_keys=[
@@ -21347,7 +21401,7 @@ def _cross_backend_table_recovery(
                     for role, directories in (
                         (
                             "DATA",
-                            _raft_apply_directories(replica, topology[1], identity),
+                            _data_apply_directories(replica, topology[1], identity),
                         ),
                         (
                             "WAL",
