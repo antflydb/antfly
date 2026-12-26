@@ -8402,7 +8402,14 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// Resolve the current public descriptor and authenticate the original
     /// restore receipt on the existing owner.
     pub fn verifyPublishedRestoreOwner(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope) !void {
-        var lease = try self.acquireWithControls(group, table, .{ .allow_deferred_catalog = true });
+        // Verify the receipt against the stored image before this voter
+        // serves reads. Reconciling the live schema here can require a read
+        // barrier from the very group that is still opening.
+        var lease = try self.acquireWithControls(group, table, .{
+            .allow_deferred_catalog = true,
+            .durable_catalog = true,
+            .historical_raft_apply = true,
+        });
         defer lease.deinit();
         const target = scope.target_namespace;
         if (!lease.entry.identity.eql(.{ .table_id = target.table_id, .shard_id = target.shard_id, .range_id = target.range_id }))

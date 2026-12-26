@@ -2441,6 +2441,31 @@ def test_fk_cascade_recovers_claims_references_and_rows(
             assert peer.execute("SELECT 1").fetchone() == (1,)
 
 
+def _generated_column(op, value):
+    return [
+        {
+            "column": "g",
+            "expression": {
+                "op": op,
+                "args": [
+                    {"op": "column", "column": "x"},
+                    {"op": "literal", "type": "integer", "value": value},
+                ],
+            },
+        }
+    ]
+
+
+def _rewrite_source_schema():
+    source = _schema()
+    shape = source["document_schemas"]["row"]["schema"]
+    shape["properties"].update({"x": {"type": "integer"}, "g": {"type": "integer"}})
+    shape["required"].extend(["x", "g"])
+
+    source["generated_columns"] = _generated_column("add", 1)
+    return source
+
+
 @backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
@@ -2466,26 +2491,7 @@ def test_schema_rewrite_recovers_dependency_cohort(
         return None if leader_id is None else leader_id - 1
 
     parent, child = (f"rewrite_{kind}_{time.time_ns()}" for kind in ("p", "c"))
-    source = _schema()
-    shape = source["document_schemas"]["row"]["schema"]
-    shape["properties"].update({"x": {"type": "integer"}, "g": {"type": "integer"}})
-    shape["required"].extend(["x", "g"])
-
-    def generated(op, value):
-        return [
-            {
-                "column": "g",
-                "expression": {
-                    "op": op,
-                    "args": [
-                        {"op": "column", "column": "x"},
-                        {"op": "literal", "type": "integer", "value": value},
-                    ],
-                },
-            }
-        ]
-
-    source["generated_columns"] = generated("add", 1)
+    source = _rewrite_source_schema()
     with requests.Session() as session:
         session.headers.update({"Connection": "close"})
         for table, schema in ((parent, source), (child, _schema(parent))):
@@ -2540,7 +2546,7 @@ def test_schema_rewrite_recovers_dependency_cohort(
                 response = session.patch(
                     f"{cluster.metadata_public_urls[coordinator]}/tables/{parent}/schema",
                     params={"rewrite": "true"},
-                    json={"generated_columns": generated("multiply", 3)},
+                    json={"generated_columns": _generated_column("multiply", 3)},
                     headers={"Idempotency-Key": f"rewrite-{parent}"},
                     timeout=30,
                 )
@@ -2797,6 +2803,16 @@ def test_truncate_child_retires_external_parent_references(
         assert sql(delete, allowed="23503")["code"] == "23503"
 
 
+def _replace_and_reopen_relation(cluster, stack, groups):
+    drain = backups._QuePaxaDrain(cluster, groups)
+    base, _, _ = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
+    # Reopen the catalog that authorized the replacement, then force
+    # the new voter to participate in every data quorum.
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False, voters=(1,))
+    return base, drain
+
+
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
@@ -2914,12 +2930,7 @@ def test_quepaxa_drain_relocates_published_relation(
             observations(),
             cluster.debug_logs(),
         )
-        drain = backups._QuePaxaDrain(cluster, after[1])
-        base, _, _ = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
-        # Reopen the catalog that authorized the replacement, then force
-        # the new voter to participate in every data quorum.
-        cluster.restart_cold_majority(metadata=True)
-        cluster.restart_cold_majority(metadata=False, voters=(1,))
+        base, drain = _replace_and_reopen_relation(cluster, stack, after[1])
         select = f"SELECT id FROM {table} ORDER BY id"
         assert sql(select)["rows"] == expected, drain.diagnostics()
         if operation == "refresh":
@@ -2932,3 +2943,84 @@ def test_quepaxa_drain_relocates_published_relation(
         else:
             sql(f"INSERT INTO {table} VALUES (3)")
             assert sql(select)["rows"] == expected + [["3"]], drain.diagnostics()
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        backups._quepaxa_backend(
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            enroll_store_roots=True,
+        )
+    ],
+    indirect=True,
+)
+def test_quepaxa_drain_relocates_rewritten_relation(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "drained_rewrite"
+    with requests.Session() as session, ExitStack() as stack:
+        backups._create_cluster_table_when_admitted(
+            cluster,
+            session,
+            table,
+            {"num_shards": 1, "schema": _rewrite_source_schema()},
+        )
+        before = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=30,
+        )
+        assert before, cluster.debug_logs()
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], table
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {"original": {"id": 1, "x": 7}}
+        )
+        key = f"rewrite-{table}"
+        owner = cluster.wait_for_metadata_work_owner(timeout_s=30)
+        response = session.patch(
+            f"{cluster.metadata_public_urls[owner]}/tables/{table}/schema",
+            params={"rewrite": "true"},
+            json={"generated_columns": _generated_column("multiply", 3)},
+            headers={"Idempotency-Key": key},
+            timeout=30,
+        )
+        assert response.status_code == 202, (response.text, cluster.debug_logs())
+        wait_for_ddl_restore(
+            cluster,
+            session,
+            key,
+            {"restore_job_id": response.json()["job_id"], "idempotency_key": key},
+        )
+
+        def published():
+            if (
+                not cluster.refresh_table_identity(table, session)
+                or cluster.table_ids[table] == before[0]
+            ):
+                return None
+            return cluster.fully_replicated_topology(table, shard_count=1)
+
+        after = wait_until(published, timeout_s=30)
+        assert after and after[1].isdisjoint(before[1]), (
+            before,
+            after,
+            cluster.debug_logs(),
+        )
+        base, drain = _replace_and_reopen_relation(cluster, stack, after[1])
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={"later": {"id": 2, "x": 8}},
+            api_url=base,
+            offline_metadata=0,
+            offline_data=(0, 2),
+        )
+        for doc, expected in (("original", 21), ("later", 24)):
+            result = session.get(f"{base}/tables/{table}/documents/{doc}", timeout=10)
+            assert result.ok and result.json()["g"] == expected, (
+                result.text,
+                drain.diagnostics(),
+            )

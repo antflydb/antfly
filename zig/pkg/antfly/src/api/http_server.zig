@@ -24344,7 +24344,9 @@ pub const ApiHttpServer = struct {
                 bound_policies.default_clock_micros = instant.micros;
             }
         }
-        var plan = try admission.buildGuarded(alloc, plan_id, cohort, snapshot.ranges, before.name, proposed, &observer, bound_policies, context.expectedMetadataIncarnation(), guard);
+        // Bind the physical plan to the observed catalog even for unbound
+        // REST callers. Keep the caller's original retry fingerprint above.
+        var plan = try admission.buildGuarded(alloc, plan_id, cohort, snapshot.ranges, before.name, proposed, &observer, bound_policies, snapshot.status.metadata_incarnation, guard);
         try admission.bindSequenceHandoffs(self, alloc, context, &plan);
         start.rewrite_plan_json = try std.json.Stringify.valueAlloc(alloc, plan, .{});
         try ensureTableOperationActive(context);
