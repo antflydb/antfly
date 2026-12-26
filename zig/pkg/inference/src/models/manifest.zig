@@ -2984,11 +2984,12 @@ fn isGgufProjectorFileName(name: []const u8) bool {
     if (!std.mem.endsWith(u8, name, ".gguf")) return false;
     const ext = ".gguf";
     const stem = name[0 .. name.len - ext.len];
-    return std.mem.eql(u8, stem, "mmproj") or
-        std.mem.startsWith(u8, stem, "mmproj-") or
-        std.mem.startsWith(u8, stem, "mmproj_") or
-        std.mem.endsWith(u8, stem, "-mmproj") or
-        std.mem.endsWith(u8, stem, "_mmproj");
+    // `mmproj` as any delimited token of the stem: `mmproj-model-f16`,
+    // `gemma-4-mmproj`, and names such as `diffusion-mmproj-bf16-verified`,
+    // which otherwise compete with the decoder for the model's GGUF.
+    var tokens = std.mem.tokenizeAny(u8, stem, "-_.");
+    while (tokens.next()) |token| if (std.mem.eql(u8, token, "mmproj")) return true;
+    return false;
 }
 
 fn isGlinerHeadGgufFileName(name: []const u8) bool {
@@ -7823,6 +7824,29 @@ fn expectCanonicalPath(
     const expected_canonical = try Dir.cwd().realPathFileAlloc(std.testing.io, expected_path, allocator);
     defer allocator.free(expected_canonical);
     try std.testing.expectEqualStrings(expected_canonical, actual_path);
+}
+
+test "manifest gguf discovery treats a delimited mmproj token as the projector" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // DiffusionGemma's store directory: the projector sorts before the
+    // decoder and once resolved as the model's GGUF (architecture `clip`).
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "goal-diffusion-mmproj-bf16-verified.gguf", .data = "projector" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "text-bf16.gguf", .data = "decoder" });
+
+    const model_dir = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer allocator.free(model_dir);
+
+    var discovered = try discoverGgufPaths(allocator, model_dir);
+    defer discovered.deinit(allocator);
+    try std.testing.expect(std.mem.endsWith(u8, discovered.decoder.?, "text-bf16.gguf"));
+    try std.testing.expect(std.mem.endsWith(u8, discovered.projector.?, "goal-diffusion-mmproj-bf16-verified.gguf"));
+    try std.testing.expect(!isGgufProjectorFileName("mmprojector.gguf"));
+    try std.testing.expect(!isGgufProjectorFileName("text-mmproj2.gguf"));
+    try std.testing.expect(isGgufProjectorFileName("gemma-4-E4B-it-mmproj-BF16.gguf"));
 }
 
 test "manifest gguf discovery separates decoder and projector files" {

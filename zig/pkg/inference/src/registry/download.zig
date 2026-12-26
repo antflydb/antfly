@@ -520,11 +520,12 @@ fn isGgufProjectorFile(path: []const u8) bool {
     const base = basename(path);
     const ext = ".gguf";
     const stem = base[0 .. base.len - ext.len];
-    return std.mem.eql(u8, stem, "mmproj") or
-        std.mem.startsWith(u8, stem, "mmproj-") or
-        std.mem.startsWith(u8, stem, "mmproj_") or
-        std.mem.endsWith(u8, stem, "-mmproj") or
-        std.mem.endsWith(u8, stem, "_mmproj");
+    // `mmproj` as any delimited token of the stem: `mmproj-model-f16`,
+    // `gemma-4-mmproj`, and names such as `diffusion-mmproj-bf16-verified`,
+    // which otherwise compete with the decoder for the model's GGUF.
+    var tokens = std.mem.tokenizeAny(u8, stem, "-_.");
+    while (tokens.next()) |token| if (std.mem.eql(u8, token, "mmproj")) return true;
+    return false;
 }
 
 fn isGgufQuantBoundary(ch: u8) bool {
