@@ -6,20 +6,9 @@
 //! ## What Works Today
 //!
 //! - **Client TLS 1.2/1.3**: Full handshake, certificate verification, SNI.
-//! - **HTTP/2 over TLS**: Zig cannot negotiate or report ALPN. Callers must
-//!   explicitly opt into non-negotiated H2 for an endpoint known to require it;
-//!   ordinary HTTPS requests must remain on HTTP/1.1.
-//!
-//! ## Stdlib Limitations (Zig 0.16)
-//!
-//! - **No server TLS**: `std.crypto.tls` provides `Client` but no `Server`.
-//!   Deploy the httpx server behind a TLS-terminating reverse proxy (nginx,
-//!   Caddy, etc.) that forwards plaintext h2c or HTTP/1.1 to the server.
-//! - **No ALPN read-back**: `std.crypto.tls.Client` does not expose the
-//!   negotiated ALPN protocol. The `alpn_protocols` field and
-//!   `negotiated_protocol` session field are scaffolded for forward
-//!   compatibility — when the stdlib adds ALPN support, wire it into
-//!   `TlsSession.handshake()` at the marked scaffold site.
+//! - HTTP/1.1 ALPN with optional server selection. HTTP/2 connections
+//!   use explicit prior knowledge and do not advertise HTTP/1.1.
+//! - Server TLS is provided by a terminating reverse proxy.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -99,7 +88,6 @@ pub const VerifyMode = enum {
 /// - `min_version` / `max_version`: stdlib negotiates TLS 1.2/1.3 automatically.
 /// - `ca_path`: CA directory scanning is not implemented.
 /// - `cert_file` / `key_file`: mutual TLS (client certificates) is not supported.
-/// - `alpn_protocols`: ALPN is not exposed by `std.crypto.tls.Client`.
 /// - `cipher_suites`: cipher selection is not configurable.
 pub const TlsConfig = struct {
     allocator: Allocator,
@@ -119,7 +107,7 @@ pub const TlsConfig = struct {
     cert_file: ?[]const u8 = null,
     /// Unimplemented: mutual TLS is not supported.
     key_file: ?[]const u8 = null,
-    /// Unimplemented: ALPN is not exposed by `std.crypto.tls.Client`.
+    /// Only http/1.1 is supported. An empty list suppresses the extension.
     alpn_protocols: []const []const u8 = &.{"http/1.1"},
     /// Unimplemented: cipher selection is not configurable.
     cipher_suites: ?[]const u8 = null,
@@ -181,9 +169,7 @@ pub const TlsSession = struct {
     ca_bundle_lock: std.Io.RwLock = .init,
     client: ?TlsClient = null,
 
-    /// Protocol negotiated via ALPN (e.g. "h2", "http/1.1").
-    /// Currently always null because `std.crypto.tls.Client` does not expose
-    /// the negotiated protocol.
+    /// Null when the peer omitted ALPN.
     negotiated_protocol: ?[]const u8 = null,
 
     const Self = @This();
@@ -280,10 +266,14 @@ pub const TlsSession = struct {
 
         const now = Io.Timestamp.now(self.io, .real);
 
+        const offer_http11 = for (self.config.alpn_protocols) |protocol| {
+            if (std.mem.eql(u8, protocol, "http/1.1")) break true;
+        } else false;
         const client = if (@hasField(TlsClient.Options, "realtime_now"))
             try TlsClient.init(&self.net_in.?.reader_iface, &self.net_out.?.writer_iface, .{
                 .host = if (verify_host) .{ .explicit = sni_host } else .{ .no_verification = {} },
                 .ca = if (verify) self.caBundleOption() else .{ .no_verification = {} },
+                .offer_http11 = offer_http11,
                 .key_exchange_policy = self.config.key_exchange_policy,
                 .ssl_key_log = null,
                 // Many HTTP servers close TLS transports without sending close_notify.
@@ -298,6 +288,7 @@ pub const TlsSession = struct {
             try TlsClient.init(&self.net_in.?.reader_iface, &self.net_out.?.writer_iface, .{
                 .host = if (verify_host) .{ .explicit = sni_host } else .{ .no_verification = {} },
                 .ca = if (verify) self.caBundleOption() else .{ .no_verification = {} },
+                .offer_http11 = offer_http11,
                 .key_exchange_policy = self.config.key_exchange_policy,
                 .ssl_key_log = null,
                 // Many HTTP servers close TLS transports without sending close_notify.
@@ -317,11 +308,7 @@ pub const TlsSession = struct {
             if (self.config.handshake_observer) |observer| observer.record(observer.context, hostname, info);
         }
 
-        // Scaffold: read negotiated ALPN protocol from the TLS client.
-        // Zig 0.16 `std.crypto.tls.Client` does not expose this field.
-        // When the stdlib adds ALPN support, wire it in here:
-        //   self.negotiated_protocol = client.alpn_protocol;
-        // Until then, callers cannot infer that a TLS peer selected h2.
+        self.negotiated_protocol = if (client.negotiated_http11) "http/1.1" else null;
     }
 
     fn caBundleOption(self: *Self) @FieldType(TlsClient.Options, "ca") {

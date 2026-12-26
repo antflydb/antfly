@@ -222,13 +222,14 @@ def results(path, names, *, volume=False):
             for scenario in (*local.RELAY_ALLOWED, *local.RELAY_DENIED):
                 outcome = "124 --" if scenario in local.RELAY_ALLOWED else "0 SC"
                 for channel in ("api", "pgwire"):
+                    alpn = "postgresql" if channel == "pgwire" else "http/1.1"
                     ET.SubElement(
                         props,
                         "property",
                         name=f"relay_session.{scenario}.{channel}",
                         value=f"relay {channel}~ {channel} TLSv1.3 SecP384r1MLKEM1024 "
                         f"TLSv1.3 SecP384r1MLKEM1024 {outcome} "
-                        "TLS_AES_256_GCM_SHA384 TLS_AES_256_GCM_SHA384",
+                        f"TLS_AES_256_GCM_SHA384 TLS_AES_256_GCM_SHA384 {alpn} {alpn}",
                     )
         if name == local.CUTOVER_CASE:
             properties = ET.SubElement(case, "properties")
@@ -264,6 +265,8 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
         "back-group",
         "back-tls",
         "back-cipher",
+        "front-alpn",
+        "back-alpn",
         "no-response",
         "disconnect",
         "data-on-denial",
@@ -296,6 +299,8 @@ def test_relay_requires_paired_sessions(tmp_path, channel, change):
             "back-group": (6, "X25519MLKEM768"),
             "back-tls": (5, "-"),
             "back-cipher": (10, "TLS_AES_128_GCM_SHA256"),
+            "front-alpn": (11, "-"),
+            "back-alpn": (12, "http/1.1" if channel == "pgwire" else "postgresql"),
             "no-response": (7, "0"),
             "disconnect": (8, "CC"),
             "data-on-denial": (7, "124"),
@@ -760,6 +765,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     protocol="TLSv1.3",
                     group="SecP384r1MLKEM1024",
                     cipher="TLS_AES_256_GCM_SHA384",
+                    alpn_protocol="postgresql" if channel == "pgwire" else "http/1.1",
                 )
             )
             assert valid["response_bytes"] == 124

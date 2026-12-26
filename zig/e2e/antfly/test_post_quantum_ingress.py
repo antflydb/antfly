@@ -1813,7 +1813,7 @@ def _require_relay_sessions(log, start, *, accepted):
         channels = {}
         for line in rows:
             fields = line.split()
-            if len(fields) != 11 or fields[0] != "relay":
+            if len(fields) != 13 or fields[0] != "relay":
                 continue
             (
                 _,
@@ -1827,6 +1827,8 @@ def _require_relay_sessions(log, start, *, accepted):
                 termination,
                 cipher,
                 upstream_cipher,
+                alpn,
+                upstream_alpn,
             ) = fields
             if (
                 channel not in ("api", "pgwire")
@@ -1838,6 +1840,8 @@ def _require_relay_sessions(log, start, *, accepted):
                 group.upper() == "SECP384R1MLKEM1024"
                 and cipher == "TLS_AES_256_GCM_SHA384"
             ), line
+            expected_alpn = "postgresql" if channel == "pgwire" else "http/1.1"
+            assert alpn == expected_alpn, line
             if accepted:
                 if int(sent) == 0:
                     continue
@@ -1845,6 +1849,7 @@ def _require_relay_sessions(log, start, *, accepted):
                     upstream_tls == tls
                     and upstream_group.upper() == group.upper()
                     and upstream_cipher == cipher
+                    and upstream_alpn == expected_alpn
                 ), line
             else:
                 # A client disconnect or an empty application response is

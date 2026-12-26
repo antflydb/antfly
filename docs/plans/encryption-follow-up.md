@@ -1484,3 +1484,28 @@ subtests. The expanded v0.3.10 HTTP upgrade drill passed in 7.67 seconds
 with candidate `6d7a4a1181e9`, including row visibility before and after
 a grant change, cold restart and API-key withdrawal. This HTTP result
 predates the atomic writer. The fault tests exercised the changed writer.
+
+### Unconfirmed restrictions, restart receipts and relay negotiation
+
+A row-filter write whose outcome cannot be read back fences affected
+authorization, policy removal and portable seed export. An exact retry
+reconciles durable state before attempting another write. The stripped
+Debug user-manager and storage suites passed 82 tests and Casbin passed
+seven. The query authorization checks passed 63 tests and 31 subtests.
+The HTTP 503 mapping still needs a rebuilt CLI for integration coverage.
+
+Rolling recovery checks reconcile ordered restart history with handoff
+receipts. Transport plans can pin server SPKI and application protocol
+on each TLS leg independently. The local relay drill checks both ALPN
+selections on a successful session and only claims frontend negotiation
+when upstream authentication fails. The combined local transport,
+transport and rolling recovery Python suites passed 1,229 tests.
+
+Candidate `6d7a4a1181e9` failed the stricter relay check because its HTTP
+client omitted ALPN. The updated HTTPX client offers HTTP/1.1 on ordinary
+HTTPS requests and preserves explicit HTTP/2 prior knowledge. The HTTPX
+suite passed 681 tests with 10 skips. Focused ClientHello framing and
+response selection tests passed. A loopback OpenSSL session with a
+CA-signed ML-DSA-87 leaf, SecP384r1MLKEM1024 and AES-256-GCM confirmed
+selection and omission with the updated client. Full CLI relay and
+hosted qualification remain open.

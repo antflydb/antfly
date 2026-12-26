@@ -704,7 +704,7 @@ def relay_measurements(case, name):
         ):
             raise ValueError(f"unexpected or duplicate relay session: {key}")
         fields = prop.get("value", "").split()
-        if len(fields) != 11 or fields[:3] != ["relay", channel + "~", channel]:
+        if len(fields) != 13 or fields[:3] != ["relay", channel + "~", channel]:
             raise ValueError(f"invalid relay session: {key}")
         (
             tls,
@@ -715,19 +715,28 @@ def relay_measurements(case, name):
             termination,
             cipher,
             upstream_cipher,
+            alpn,
+            upstream_alpn,
         ) = fields[3:]
+        expected_alpn = "postgresql" if channel == "pgwire" else "http/1.1"
         if (
             tls != "TLSv1.3"
+            or alpn != expected_alpn
             or group.upper() != "SECP384R1MLKEM1024"
             or cipher != "TLS_AES_256_GCM_SHA384"
         ):
             raise ValueError(f"invalid relay frontend: {key}")
-        observation = {"frontend": dict(protocol=tls, group=group, cipher=cipher)}
+        observation = {
+            "frontend": dict(
+                protocol=tls, group=group, cipher=cipher, alpn_protocol=alpn
+            )
+        }
         if profile in RELAY_ALLOWED:
             if (
                 upstream_tls != tls
                 or upstream_group.upper() != group.upper()
                 or upstream_cipher != cipher
+                or upstream_alpn != expected_alpn
                 or not sent.isascii()
                 or not sent.isdecimal()
                 or len(sent) > 20
@@ -735,7 +744,10 @@ def relay_measurements(case, name):
             ):
                 raise ValueError(f"invalid relay upstream: {key}")
             observation["upstream"] = dict(
-                protocol=upstream_tls, group=upstream_group, cipher=upstream_cipher
+                protocol=upstream_tls,
+                group=upstream_group,
+                cipher=upstream_cipher,
+                alpn_protocol=upstream_alpn,
             )
         else:
             # Failed certificate checks can still log a cipher. Never report

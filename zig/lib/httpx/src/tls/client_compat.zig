@@ -69,6 +69,7 @@ alert: ?tls.Alert = null,
 read_err: ?ReadError = null,
 tls_version: tls.ProtocolVersion,
 negotiated_group: ?tls.NamedGroup = null,
+negotiated_http11: bool = false,
 read_seq: u64,
 write_seq: u64,
 /// When this is true, the stream may still not be at the end because there
@@ -214,6 +215,7 @@ pub const Options = struct {
     /// Populated when `error.TlsAlert` is returned from `init`.
     alert: ?*tls.Alert = null,
 
+    offer_http11: bool = false,
     key_exchange_policy: KeyExchangePolicy = .hybrid_on_tls,
 
     pub const entropy_len = 304;
@@ -350,6 +352,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     var server_requested_client_certificate = false;
     var handshake_cipher: tls.HandshakeCipher = undefined;
     var main_cert_pub_key: CertificatePublicKey = undefined;
+    var negotiated_http11 = false;
     var tls13_negotiated_group: ?tls.NamedGroup = null;
     var tls12_negotiated_group: ?tls.NamedGroup = null;
     const now_sec = options.realtime_now.toSeconds();
@@ -492,6 +495,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 const ext_size = all_extd.decode(u16);
                                 var extd = try all_extd.sub(ext_size);
                                 switch (et) {
+                                    alpn_extension => try selectHttp11(options.offer_http11, &negotiated_http11, extd.buf),
                                     .supported_versions => {
                                         if (supported_version) |_| return error.TlsIllegalParameter;
                                         try extd.ensure(2);
@@ -513,6 +517,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         }
 
                         tls_version = @fromBackingInt(@intCast(supported_version orelse legacy_version));
+                        if (tls_version == .tls_1_3 and negotiated_http11) return error.TlsIllegalParameter;
                         if (!options.key_exchange_policy.allows(tls_version, tls13_negotiated_group)) return error.TlsKeyExchangePolicyMismatch;
                         switch (tls_version) {
                             .tls_1_3 => if (!mem.eql(u8, legacy_session_id_echo, &legacy_session_id)) return error.TlsIllegalParameter,
@@ -606,13 +611,14 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         try hsd.ensure(2);
                         const total_ext_size = hsd.decode(u16);
                         var all_extd = try hsd.sub(total_ext_size);
+                        if (!hsd.eof()) return error.TlsIllegalParameter;
                         while (!all_extd.eof()) {
                             try all_extd.ensure(4);
                             const et = all_extd.decode(tls.ExtensionType);
                             const ext_size = all_extd.decode(u16);
                             const extd = try all_extd.sub(ext_size);
-                            _ = extd;
                             switch (et) {
+                                alpn_extension => try selectHttp11(options.offer_http11, &negotiated_http11, extd.buf),
                                 .server_name => {},
                                 else => {},
                             }
@@ -1077,6 +1083,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 },
                             },
                             .tls_version = tls_version,
+                            .negotiated_http11 = negotiated_http11,
                             .negotiated_group = if (tls_version == .tls_1_3) tls13_negotiated_group else tls12_negotiated_group,
                             .read_seq = switch (tls_version) {
                                 .tls_1_3 => 0,
@@ -1499,6 +1506,26 @@ fn big(x: anytype) @TypeOf(x) {
     };
 }
 
+// RFC 7301 ProtocolNameList with exactly one supported protocol.
+const alpn_extension: tls.ExtensionType = @fromBackingInt(16);
+const http11_list = "\x00\x09\x08http/1.1";
+const http11_extension = tls.extension(alpn_extension, http11_list.*);
+
+fn selectHttp11(offered: bool, selected: *bool, payload: []const u8) error{TlsIllegalParameter}!void {
+    if (!offered or selected.* or !std.mem.eql(u8, payload, http11_list)) return error.TlsIllegalParameter;
+    selected.* = true;
+}
+
+test "HTTP ALPN requires one exact offered selection" {
+    var selected = false;
+    try std.testing.expectError(error.TlsIllegalParameter, selectHttp11(false, &selected, http11_list));
+    for ([_][]const u8{ "", "\x00\x03\x02h2", http11_list[1..], http11_list ++ "x" }) |payload|
+        try std.testing.expectError(error.TlsIllegalParameter, selectHttp11(true, &selected, payload));
+    try selectHttp11(true, &selected, http11_list);
+    try std.testing.expect(selected);
+    try std.testing.expectError(error.TlsIllegalParameter, selectHttp11(true, &selected, http11_list));
+}
+
 fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyShare, options: Options, host_len: u16) []const u8 {
     const client_hello_rand = options.entropy[0..32].*;
     const legacy_session_id = options.entropy[32..64].*;
@@ -1546,10 +1573,9 @@ fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *c
         .explicit => server_name_extension.len + host_len,
     };
 
-    const extensions_header =
-        int(u16, @intCast(extensions_payload.len + server_name_extension_len)) ++
-        extensions_payload ++
-        server_name_extension;
+    const alpn = if (options.offer_http11) &http11_extension else &[_]u8{};
+    const suffix_len = alpn.len + server_name_extension_len;
+    const extensions_header = int(u16, @intCast(extensions_payload.len + suffix_len)) ++ extensions_payload;
 
     const client_hello =
         int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
@@ -1560,21 +1586,51 @@ fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *c
         extensions_header;
 
     const out_handshake = .{@backingInt(tls.HandshakeType.client_hello)} ++
-        int(u24, @intCast(client_hello.len - server_name_extension.len + server_name_extension_len)) ++
+        int(u24, @intCast(client_hello.len + suffix_len)) ++
         client_hello;
 
     const cleartext_header_buf = .{@backingInt(tls.ContentType.handshake)} ++
         int(u16, @backingInt(tls.ProtocolVersion.tls_1_0)) ++
-        int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len)) ++
+        int(u16, @intCast(out_handshake.len + suffix_len)) ++
         out_handshake;
-    const cleartext_header = switch (options.host) {
-        .no_verification => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
-        .explicit => &cleartext_header_buf,
-    };
+    comptime std.debug.assert(cleartext_header_buf.len + http11_extension.len + server_name_extension.len <= 4096);
+    var pos: usize = cleartext_header_buf.len;
+    @memcpy(buf[0..pos], &cleartext_header_buf);
+    @memcpy(buf[pos..][0..alpn.len], alpn);
+    pos += alpn.len;
+    if (options.host == .explicit) {
+        // The hostname follows in the caller's separate write and transcript update.
+        @memcpy(buf[pos..][0..server_name_extension.len], &server_name_extension);
+        pos += server_name_extension.len;
+    }
+    return buf[0..pos];
+}
 
-    comptime std.debug.assert(cleartext_header_buf.len <= 4096);
-    @memcpy(buf[0..cleartext_header.len], cleartext_header);
-    return buf[0..cleartext_header.len];
+test "HTTP ALPN preserves ClientHello framing with and without SNI" {
+    const entropy: [Options.entropy_len]u8 = @splat(42);
+    const share = try KeyShare.init(entropy[64..]);
+    var buf: [4096]u8 = undefined;
+    for ([_][]const u8{ "", "localhost" }) |host| {
+        for ([_]bool{ false, true }) |offer| {
+            const hello = clientHello(.require_mlkem1024_mldsa87, &buf, &share, .{
+                .entropy = &entropy,
+                .realtime_now = .now(std.testing.io, .real),
+                .read_buffer = &.{},
+                .write_buffer = &.{},
+                .host = if (host.len == 0) .no_verification else .{ .explicit = host },
+                .ca = .no_verification,
+                .offer_http11 = offer,
+            }, @intCast(host.len));
+            const len = hello.len + host.len;
+            try std.testing.expectEqual(len - 5, std.mem.readInt(u16, hello[3..5], .big));
+            try std.testing.expectEqual(len - 9, std.mem.readInt(u24, hello[6..9], .big));
+            // Version, random, length-prefixed session ID, suites and compression.
+            const ext = 9 + 2 + 32 + 33 + cipher_suites.len + 2;
+            try std.testing.expectEqual(len - ext - 2, std.mem.readInt(u16, hello[ext..][0..2], .big));
+            const trailer = if (host.len != 0) @as(usize, 9) else 0;
+            try std.testing.expectEqual(offer, std.mem.endsWith(u8, hello[0 .. hello.len - trailer], "\x00\x10\x00\x0b\x00\x09\x08http/1.1"));
+        }
+    }
 }
 
 const KeyShare = struct {
