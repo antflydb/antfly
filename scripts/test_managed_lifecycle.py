@@ -3848,3 +3848,111 @@ def test_fleet_rechecks_confirmed_receipt_content_on_resume(
     assert (state / "fleet.json").read_bytes() == control
     current.write_bytes(original)
     assert call("--dry-run")["cursor"] == 1
+
+
+@pytest.mark.parametrize("change", ["plan", "store", "secret", "cancel", "next_page"])
+@pytest.mark.parametrize("offline", [False, True])
+def test_approved_pin_only_admits_its_original_step(
+    tmp_path, monkeypatch, change, offline
+):
+    from recovery import lifecycle
+
+    db = Mock()
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    path = tmp_path / "checkpoint"
+    plan = rotation()
+    kwargs = dict(operator_secret=secrets.token_bytes(32), store={"id": "one"})
+    preview = advance(None, plan, path, dry_run=True, **kwargs)
+    pin = lifecycle.pin_for_open(plan, path, expected_progress=preview, **kwargs)
+
+    def run():
+        if offline:
+            return lifecycle.advance_offline(
+                tmp_path,
+                {},
+                {},
+                plan,
+                path,
+                check_current=lambda: None,
+                checkpoint_pin=pin,
+                **kwargs,
+            )
+        return advance(db, plan, path, checkpoint_pin=pin, **kwargs)
+
+    if change == "next_page":
+        # A successful publisher updates the live pin for close checks.
+        # That must not transfer approval to the next page.
+        db.protected_table.return_value.rekey_field.side_effect = [
+            dict(
+                rows_copied=rows,
+                cancelled=False,
+                complete=False,
+                file_id=plan["expected_file_id"],
+            )
+            for rows in (2, 4)
+        ]
+        assert run()["rows"] == 2
+    elif change == "plan":
+        plan["table"] = "other"
+    elif change == "store":
+        kwargs["store"]["id"] = "two"
+    elif change == "secret":
+        kwargs["operator_secret"] = secrets.token_bytes(32)
+    elif change == "cancel":
+        kwargs["cancel"] = True
+
+    before = path.read_bytes() if path.exists() else None
+    af.reset_mock()
+    db.reset_mock()
+    with pytest.raises(ValueError, match="lifecycle admission changed"):
+        run()
+    af.open.assert_not_called()
+    assert not db.mock_calls
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+@pytest.mark.parametrize("verify_phase", [None, "verified"])
+def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase):
+    from recovery import lifecycle
+
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="cc" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    store = {"id": "one"}
+    state = dict(
+        lifecycle._initial(plan, "retire", store),
+        phase="verified",
+        active_dependencies_sha256="aa" * 32,
+    )
+    receipt = lifecycle._checkpoint_bytes(state, secret)
+    path.write_bytes(receipt)
+    path.chmod(0o600)
+    pin = lifecycle.pin_for_open(
+        plan,
+        path,
+        operator_secret=secret,
+        store=store,
+        phase=verify_phase,
+        expected_progress=state,
+    )
+    db = Mock()
+    with pytest.raises(ValueError, match="lifecycle admission changed"):
+        advance(
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            store=store,
+            checkpoint_pin=pin,
+            reclaim=True,
+        )
+    assert not db.mock_calls
+    assert path.read_bytes() == receipt
