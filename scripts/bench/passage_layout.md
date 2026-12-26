@@ -7,9 +7,12 @@ run ANN scoring.
 
 ## Reusing filtered ordinal mappings
 
-The experimental `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1` mode needs
-snapshot ordinal ranges enabled. It shares already resolved vector IDs across
-different authorized selections of the same pinned primary snapshot and index.
+Linux enables snapshot ordinal windows by default. Set
+`ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=0` to restore the original
+compact-page policy, or set it to 1 to opt in on other systems. Disabling
+snapshot ordinal ranges bypasses both policies. The cache shares resolved
+vector IDs across authorized selections of the same pinned primary snapshot
+and index.
 Each aligned window holds up to 1,920 IDs and 240 bytes of validity bits in
 the existing 16 KiB slot. Sparse selections spanning more than eight ordinals
 per requested ID or more than 2,048 windows use compact selection pages.
@@ -22,6 +25,17 @@ From `zig/`, run the two focused checks and the independent CPU experiment.
 zig build antfly-cold-split-test -- --test-filter 'dense bulk-ingest populates primary ordinal'
 zig build antfly-cold-storage-test -- --test-filter 'projection page'
 zig test bench/ordinal_membership.zig -O ReleaseFast
+```
+
+To check Linux defaults from another host, build the focused test executable
+with `zig build install-cold-split-tests -Dtarget=aarch64-linux-musl`.
+Run the following on the target in a writable directory. The first run
+checks the platform default with no overrides. The second checks the opt-out.
+
+```sh
+./cold-split-tests --test-filter 'ordinal map budget keeps'
+ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=0 ./cold-split-tests --test-filter 'ordinal map budget keeps'
+./cold-split-tests --test-filter 'dense bulk-ingest populates primary ordinal'
 ```
 
 The CPU experiment uses synthetic 64-bit vector identities, an exclusion
@@ -40,10 +54,33 @@ dividing. Both count requested positions, including duplicates. A zero
 denominator means the probes provide no cache evidence. Record post-load
 behavior separately because reopening changes memory residency.
 
+For storage comparisons keep the scoring method fixed too. A snapshot can
+run either HBC or exhaustive scoring. The profile's `search_route` describes
+the snapshot path in that case. Check `exact_candidate_count` and
+`route_reason` to identify scoring changes. Report any ordering differences
+and compare both methods to exhaustive results separately.
+
+Two local fixed-index trials used 262,144 generated 768-dimensional
+four-bit cosine vectors with scattered predicates, a four-CPU Linux
+container and a 3 GiB memory limit. Both selections exceeded the exact
+work budget. Each trial ran a forward and reverse sweep with the same
+query set, discarding the first pass per startup from warm timings.
+
+| Eligibility | Original warm p95 (ms) | Windows warm p95 (ms) |
+| --- | ---: | ---: |
+| One in two | 180.0 / 197.3 | 23.7 / 24.3 |
+| One in eleven | 71.1 / 74.4 | 45.0 / 48.2 |
+
+Both comparisons preserved all ordered results. These observations
+measure warm filtering on generated data. The default keeps the existing
+cache ceiling and snapshot proof. First-pass latency after a full
+replacement build needs separate measurement.
+
 ### Ordinal reuse diagnostics
 
-These experiments require `ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1`
-and snapshot range reads. They leave the original defaults unchanged.
+These experiments require snapshot ordinal windows and snapshot range reads.
+The default policy keeps the 32 MiB ceiling, full snapshot identity, admission
+on reuse and a minimum density of one in eight for aligned windows.
 
 | Extra setting | Treatment |
 | --- | --- |

@@ -1662,7 +1662,7 @@ pub const ResourceManager = struct {
     hybrid_query_snapshot: bool = false,
     dense_scoped_query_snapshot: bool = true,
     dense_snapshot_ordinal_ranges: bool = true,
-    dense_snapshot_ordinal_windows: bool = false,
+    dense_snapshot_ordinal_windows: bool = builtin.os.tag == .linux,
     ordinal_partial: bool = false,
     ordinal_scope: bool = false,
     ordinal_first_fill: bool = false,
@@ -1759,7 +1759,7 @@ pub const ResourceManager = struct {
             .dense_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT"),
             .dense_append_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_APPEND_SNAPSHOT"),
             .dense_snapshot_ordinal_ranges = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES", true),
-            .dense_snapshot_ordinal_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS"),
+            .dense_snapshot_ordinal_windows = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS", builtin.os.tag == .linux),
             .ordinal_partial = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_PARTIAL"),
             .ordinal_scope = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_SCOPE"),
             .ordinal_first_fill = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL"),
@@ -6898,6 +6898,18 @@ test "adaptive HBC benefit retains miss cost through all-hit samples" {
     });
     const after = manager.hbc_cache_benefit[@backingInt(HbcCacheClass.vector)].score;
     try std.testing.expect(after >= before);
+}
+
+test "ordinal map budget keeps snapshot windows within the existing cache and respects overrides" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const windows = dense_perf.enabledOverride("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS") orelse (builtin.os.tag == .linux);
+    try std.testing.expectEqual(windows, manager.dense_snapshot_ordinal_windows);
+    if (@import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") == null) {
+        try std.testing.expectEqual(32, manager.ordinal_mib);
+    }
+    manager.dense_snapshot_ordinal_ranges = false;
+    try std.testing.expect(manager.snapshotOrdinalCache() == null);
 }
 
 test "post-ingest trimming and snapshot ranges default on with independent overrides" {
