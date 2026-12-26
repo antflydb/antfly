@@ -45,6 +45,13 @@ pub const AxialRotaryTables = struct {
     coefficients: [2]CT,
     patches: usize,
     dim: usize,
+    /// The coefficients broadcast over batch and heads, built by the first
+    /// rotation and reused by every query and key rotation of the tower:
+    /// each layer otherwise rebuilt the same two planes twice.
+    /// `ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE=0` rebuilds them per call.
+    repeated: [2]?CT = .{ null, null },
+    repeated_batch: usize = 0,
+    repeated_heads: usize = 0,
 
     pub fn init(cb: *const ops.ComputeBackend, a: std.mem.Allocator, grid_x: usize, grid_y: usize, dim: usize, theta: f32) !AxialRotaryTables {
         if (grid_x == 0 or grid_y == 0 or dim == 0 or dim % 4 != 0) return error.InvalidShape;
@@ -91,11 +98,41 @@ pub const AxialRotaryTables = struct {
         return .{ .coefficients = coefficients, .patches = patches, .dim = dim };
     }
 
-    pub fn deinit(self: AxialRotaryTables, cb: *const ops.ComputeBackend) void {
+    pub fn deinit(self: *AxialRotaryTables, cb: *const ops.ComputeBackend) void {
+        self.releaseRepeated(cb);
         for (self.coefficients) |coeff| cb.free(coeff);
     }
 
-    pub fn rotate(self: AxialRotaryTables, cb: *const ops.ComputeBackend, normed: CT, batch: usize, heads: usize) !CT {
+    fn releaseRepeated(self: *AxialRotaryTables, cb: *const ops.ComputeBackend) void {
+        for (&self.repeated) |*plane| if (plane.*) |value| {
+            cb.free(value);
+            plane.* = null;
+        };
+    }
+
+    /// The broadcast coefficient plane `index` for `batch` x `heads`, owned by
+    /// the caller when `owned` is set.
+    fn repeatedPlane(self: *AxialRotaryTables, cb: *const ops.ComputeBackend, index: usize, batch: usize, heads: usize, owned: *bool) !CT {
+        const shape = [_]i64{ @intCast(batch), @intCast(self.patches), @intCast(heads), @intCast(self.dim) };
+        const coeff_shape = [_]i64{ @intCast(self.patches), @intCast(self.dim) };
+        const reuse = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE", true);
+        if (!reuse) {
+            owned.* = true;
+            return cb.primBroadcastInDim(self.coefficients[index], &shape, &.{ 1, 3 }, &coeff_shape);
+        }
+        owned.* = false;
+        if (self.repeated_batch != batch or self.repeated_heads != heads) {
+            self.releaseRepeated(cb);
+            self.repeated_batch = batch;
+            self.repeated_heads = heads;
+        }
+        if (self.repeated[index]) |plane| return plane;
+        const plane = try cb.primBroadcastInDim(self.coefficients[index], &shape, &.{ 1, 3 }, &coeff_shape);
+        self.repeated[index] = plane;
+        return plane;
+    }
+
+    pub fn rotate(self: *AxialRotaryTables, cb: *const ops.ComputeBackend, normed: CT, batch: usize, heads: usize) !CT {
         const dim = self.dim;
         const quarter = dim / 4;
         const rows = try std.math.mul(usize, batch, self.patches);
@@ -109,13 +146,13 @@ pub const AxialRotaryTables = struct {
         const swapped = try cb.concat(hi, lo, rows * heads * 2, quarter, quarter);
         defer cb.free(swapped);
         const shape = [_]i64{ @intCast(batch), @intCast(self.patches), @intCast(heads), @intCast(dim) };
-        const coeff_shape = [_]i64{ @intCast(self.patches), @intCast(dim) };
         var parts: [2]CT = undefined;
         var initialized: usize = 0;
         defer for (parts[0..initialized]) |part| cb.free(part);
-        for (self.coefficients, [_]CT{ normed, swapped }) |coeff, values| {
-            const repeated = try cb.primBroadcastInDim(coeff, &shape, &.{ 1, 3 }, &coeff_shape);
-            defer cb.free(repeated);
+        for ([_]CT{ normed, swapped }, 0..) |values, index| {
+            var owned = false;
+            const repeated = try self.repeatedPlane(cb, index, batch, heads, &owned);
+            defer if (owned) cb.free(repeated);
             const x = try cb.primReshape(values, &shape);
             defer cb.free(x);
             parts[initialized] = try publish(cb, try cb.multiply(x, repeated));

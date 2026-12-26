@@ -3176,7 +3176,7 @@ fn projectCommittedMedia(cb: *const ops.ComputeBackend, projector: []const u8) !
     for (data) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
-test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights" {
+test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights and reused rotary planes" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
@@ -3277,7 +3277,11 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         _ = unsetenv(name.ptr);
     }
 
+    // The baseline is the tower before this change: per-request F32 weights
+    // and broadcast rotary planes rebuilt at every rotation.
     const baseline = baseline: {
+        _ = setenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE", "0", 1);
+        defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE");
         const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
         defer store.close();
         try std.testing.expect(store.diffusion_source);

@@ -5260,15 +5260,15 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
         hidden = tower;
     } else {
         if (source_sequence != null) return error.SourceStorageUnavailable;
-        const rotary: ?AxialRotaryTables = if (store.diffusionSource() or store.metalDiffusionSource())
+        var rotary: ?AxialRotaryTables = if (store.diffusionSource() or store.metalDiffusionSource())
             try AxialRotaryTables.init(cb, allocator, geometry.grid_x, geometry.grid_y, cfg.vision_hidden / cfg.head_count, cfg.rope_theta)
         else
             null;
-        defer if (rotary) |tables| tables.deinit(cb);
+        defer if (rotary) |*tables| tables.deinit(cb);
         for (0..cfg.block_count) |layer| {
             try cb.checkExecutionControl();
             if ((can_group or chained) and !frame.owns) frame = if (pipeline or chained) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, rotary);
+            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, if (rotary) |*tables| tables else null);
             cb.free(hidden);
             hidden = next;
             if (frame.owns and ((layer + 1) % group == 0 or layer + 1 == cfg.block_count)) {
@@ -8523,7 +8523,7 @@ fn encoderBlockBatch(
     geometry: Geometry,
     layer: usize,
     batch: usize,
-    rotary: ?AxialRotaryTables,
+    rotary: ?*AxialRotaryTables,
 ) !CT {
     const total = batch * geometry.grid_x * geometry.grid_y;
     var buf: [128]u8 = undefined;
@@ -8587,7 +8587,7 @@ fn selfAttentionBatch(
     buf: *[128]u8,
     batch: usize,
     profile: *VisionProfile,
-    rotary: ?AxialRotaryTables,
+    rotary: ?*AxialRotaryTables,
 ) !CT {
     const sequence = geometry.grid_x * geometry.grid_y;
     const total = batch * sequence;
