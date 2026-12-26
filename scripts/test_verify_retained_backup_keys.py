@@ -6246,6 +6246,69 @@ def test_native_staging_reuses_bounded_buffer_across_resume(tmp_path, monkeypatc
     assert not (root / "refs").exists()
 
 
+def test_native_staging_resumes_large_unbudgeted_transfer(tmp_path, monkeypatch):
+    import errno
+    from contextlib import contextmanager
+
+    from recovery import staging
+    from recovery.authority import pin_file
+
+    # Exercise the real transfer size and an unaligned interruption. Avoid
+    # materializing the source or the staged copy in the test process.
+    source = tmp_path / "source"
+    size = 16 * staging.TRANSFER_BYTES + 19
+    stop = 9 * staging.TRANSFER_BYTES + 7
+    with source.open("wb") as stream:
+        stream.seek(stop - 2)
+        stream.write(b"boundary")
+        stream.seek(size - 1)
+        stream.write(b"!")
+    pins = pin_file(source)
+    root = tmp_path / "stage"
+    original = staging.open_pinned
+    starts = []
+
+    @contextmanager
+    def tracked(pins):
+        with original(pins) as (reader, info):
+            read = reader.readinto
+            scratch = None
+
+            def bounded(buffer):
+                nonlocal scratch
+                if scratch is None:
+                    starts.append(reader.tell())
+                    scratch = buffer.obj
+                assert buffer.obj is scratch
+                assert len(scratch) == staging.TRANSFER_BYTES
+                if len(starts) == 1:
+                    remaining = stop - reader.tell()
+                    if not remaining:
+                        raise OSError(errno.ETIMEDOUT, "interrupted download")
+                    buffer = buffer[:remaining]
+                return read(buffer)
+
+            reader.readinto = bounded
+            yield reader, info
+
+    monkeypatch.setattr(staging, "open_pinned", tracked)
+    first = staging.NativeStage(root, "plan", False, None)
+    with pytest.raises(TimeoutError), first.locked():
+        first.blob("archive", pins, size)
+    assert (root / "archive").stat().st_size == stop
+    assert not (root / "refs").exists()
+    resumed = staging.NativeStage(root, "plan", True, None)
+    with resumed.locked():
+        assert resumed.blob("archive", pins, size)
+        assert resumed.copied == size - stop
+    assert starts == [0, stop]
+    with source.open("rb") as before, (root / "archive").open("rb") as after:
+        assert (
+            hashlib.file_digest(before, "sha256").digest()
+            == hashlib.file_digest(after, "sha256").digest()
+        )
+
+
 def test_native_generation_digest_merges_sorted_controls_and_blobs():
     from recovery.native import generation_digest
 
