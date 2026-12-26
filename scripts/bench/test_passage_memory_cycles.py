@@ -132,6 +132,31 @@ class MemoryCycles(unittest.TestCase):
         with self.assertRaises(ValueError):
             cycle_progress([line], 1, 0)
 
+    def test_merge_read_cases_override_the_parent_switch(self):
+        key = "ANTFLY_EXPERIMENT_LSM_MERGE_READS"
+        args = ["cycles", "bench", "--cycles", "2", "--cases", "collect", "merge_reads"]
+        output = "\n".join("memory_cycle " + json.dumps(s) for s in receipt())
+        with (
+            patch.dict("os.environ", {key: "1"}),
+            patch("sys.argv", args),
+            patch(
+                "shutil.disk_usage",
+                return_value=SimpleNamespace(total=1 << 36, free=1 << 35),
+            ),
+            patch("builtins.print"),
+            patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=output),
+            ) as run,
+        ):
+            main()
+        envs = [call.kwargs["env"] for call in run.call_args_list]
+        self.assertEqual([env[key] for env in envs], ["0", "1"])
+        self.assertEqual(
+            {k: v for k, v in envs[0].items() if k != key},
+            {k: v for k, v in envs[1].items() if k != key},
+        )
+
     def test_transition_uses_same_queries_and_measures_after_idle_reads(self):
         def row(phase, order="a"):
             return "memory_transition " + json.dumps(

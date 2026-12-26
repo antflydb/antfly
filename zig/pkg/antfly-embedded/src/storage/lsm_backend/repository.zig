@@ -2030,7 +2030,11 @@ pub const StreamingRunFileWriter = struct {
         }
 
         self.writer = try storage.beginAtomicWrite(allocator, self.path);
-        self.writer.setCacheIntent(cache_intent);
+        // The synthetic lifecycle benchmark can isolate the cost of dropping
+        // completed SST pages. Keep sequential writeback and durability intact.
+        const retain = @import("builtin").is_test and cache_intent == .cold_sequential and
+            @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_RETAIN_SST_PAGES");
+        self.writer.setCacheIntent(if (retain) .cached_sequential else cache_intent);
         self.writer_active = true;
         errdefer {
             self.writer.abort();

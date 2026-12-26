@@ -6648,6 +6648,33 @@ pub fn makePersistedRunsFromSelectedRuns(comptime BackendType: type, backend: *B
 // newest-first inputs; concatenate each group's disjoint files lazily.
 const persisted_merge_fan_in = 64;
 
+/// A forward merge consumes every block, unlike GC and point reads. Reserve
+/// up to 1 MiB per merge across all inputs without evicting serving data.
+/// If the optional reservation or allocation fails, use ordinary reads.
+const MergeReadBudget = struct {
+    memory: []u8 = &.{},
+    credit: ?resource_manager_mod.Reservation = null,
+    stride: usize = 0,
+
+    fn acquire(backend: anytype, count: usize) MergeReadBudget {
+        if (comptime !@hasField(@TypeOf(backend.options), "resource_manager")) return .{};
+        if (count == 0 or !@import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_LSM_MERGE_READS")) return .{};
+        const manager = backend.options.resource_manager orelse return .{};
+        const stride = @min(128 * 1024, 1024 * 1024 / count);
+        var credit = manager.reserveWithoutReclaim(.lsm_table_builder_working_set, stride * count) catch return .{};
+        const memory = backend.allocator.alloc(u8, stride * count) catch {
+            credit.release();
+            return .{};
+        };
+        return .{ .memory = memory, .stride = stride, .credit = credit };
+    }
+
+    fn deinit(self: *MergeReadBudget, allocator: std.mem.Allocator) void {
+        allocator.free(self.memory);
+        if (self.credit) |*credit| credit.release();
+    }
+};
+
 fn persistedMergeIoEstimate(input_bytes: u64, inputs: usize) u64 {
     var streams = inputs;
     var bytes = input_bytes +| input_bytes;
@@ -6770,6 +6797,8 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
     try checkPersistedMergeActive(backend, yield_for_foreground_queries);
     const expected_entries = countRunPtrEntries(window_runs);
 
+    var read_budget = MergeReadBudget.acquire(backend, window_runs.len);
+    defer read_budget.deinit(allocator);
     var cursors = try allocator.alloc(PersistedRunCursor, window_runs.len);
     var initialized_cursors: usize = 0;
     defer {
@@ -6786,6 +6815,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
             break :cursor cursor;
         };
         initialized_cursors += 1;
+        cursors[i].read_window.buffer = read_budget.memory[i * read_budget.stride ..][0..read_budget.stride];
         if (@TypeOf(input) != PersistedMergeGroup) {
             if (cursors[i].index.entry_count != inputRun(input).entry_count) return error.InvalidTableFile;
         }
@@ -7366,6 +7396,7 @@ pub fn reconcileTombstonesStep(backend: anytype) anyerror!bool {
 }
 
 const PersistedRunCursor = struct {
+    read_window: @import("merge_read_window.zig") = .{},
     allocator: std.mem.Allocator,
     reader: @import("storage_io.zig").ColdSequentialReader,
     index: lsm_table_file.SequentialTableIndex,
@@ -7441,6 +7472,8 @@ const PersistedRunCursor = struct {
             next.series = self.series;
             next.series_next = self.series_next + 1;
             next.series_storage = self.series_storage;
+            // Reuse the scratch, never the cached offsets from another run.
+            next.read_window.buffer = self.read_window.buffer;
             self.deinit();
             self.* = next;
         }
@@ -7494,12 +7527,13 @@ const PersistedRunCursor = struct {
             self.allocator.free(bytes);
             self.loaded_bytes = null;
         }
-        const payload = try self.reader.readRangeAlloc(
+        const borrowed = try self.read_window.read(&self.reader, self.index.entry_data_start, self.index.blocks, self.block_index);
+        const payload = borrowed orelse try self.reader.readRangeAlloc(
             self.allocator,
             @as(u64, @intCast(self.index.entry_data_start)) + window.physicalRelativeOffset(),
             window.physicalLen(),
         );
-        defer self.allocator.free(payload);
+        defer if (borrowed == null) self.allocator.free(payload);
         self.loaded_bytes = try lsm_table_file.decodeBlockPayloadAlloc(
             self.allocator,
             window.compression,
@@ -8625,6 +8659,65 @@ const PersistedBoundsTestBackend = struct {
         .max_run_file_bytes = 4 * 1024 * 1024,
     },
 };
+
+test "persisted merge verifies prefetched compressed blocks individually" {
+    const a = std.testing.allocator;
+    var memory = @import("storage_io.zig").MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const value = try a.alloc(u8, lsm_table_file.default_block_size);
+    defer a.free(value);
+    @memset(value, 'v');
+    const encoded = try lsm_table_file.encodeAlloc(a, &.{
+        .{ .key = "a", .value = value },
+        .{ .key = "b", .value = value },
+    });
+    defer a.free(encoded);
+    const path = "/runs/merge-window.tbl";
+    try storage.writeFileAbsolute(path, encoded);
+    var cursor = try PersistedRunCursor.init(a, storage, path);
+    defer cursor.deinit();
+    var buffer: [128 * 1024]u8 = undefined;
+    cursor.read_window.buffer = &buffer;
+    try std.testing.expectEqual(2, cursor.index.blocks.len);
+    const one = cursor.index.blocks[0].window;
+    const two = cursor.index.blocks[1].window;
+    try std.testing.expect(one.compression != .none);
+    const first = (try cursor.currentEntry()).?;
+    try std.testing.expectEqualSlices(u8, value, first.value);
+    try std.testing.expectEqual(one.physicalLen() + two.physicalLen(), cursor.read_window.loaded);
+    // Corrupt only the read-ahead bytes. The next block must still go
+    // through its own checksum before decoding or exposing a key.
+    buffer[one.physicalLen()] ^= 1;
+    try cursor.advance();
+    try std.testing.expectError(error.TableBlockChecksumMismatch, cursor.currentEntry());
+}
+
+test "persisted merge read budget respects aggregate limits and releases on allocation failure" {
+    if (!@import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_LSM_MERGE_READS")) return;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    const slice = resource_manager_mod.Slice.lsm_table_builder_working_set;
+    budgets[@backingInt(slice)] = .{ .hard_limit_bytes = 1024 * 1024 };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    var backend: PersistedBoundsTestBackend = .{ .allocator = std.testing.allocator, .storage = null };
+    backend.options.resource_manager = &manager;
+    {
+        var full = MergeReadBudget.acquire(&backend, persisted_merge_fan_in);
+        defer full.deinit(backend.allocator);
+        try std.testing.expectEqual(1024 * 1024, full.memory.len);
+        try std.testing.expectEqual(full.memory.len, manager.sliceStats(slice).used_bytes);
+        var declined = MergeReadBudget.acquire(&backend, 1);
+        defer declined.deinit(backend.allocator);
+        try std.testing.expectEqual(0, declined.memory.len);
+    }
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    backend.allocator = fail.allocator();
+    var declined = MergeReadBudget.acquire(&backend, 1);
+    defer declined.deinit(backend.allocator);
+    try std.testing.expectEqual(0, declined.memory.len);
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+}
 
 test "persisted merge bounds output reservation by entry limit" {
     const a = std.testing.allocator;
