@@ -50307,6 +50307,7 @@ test "dense bulk-ingest populates primary ordinal pages for identical pinned sou
     var resources = resource_manager_mod.ResourceManager.init(.{});
     defer resources.deinit(alloc);
     resources.dense_snapshot_ordinal_ranges = true;
+    resources.dense_snapshot_ordinal_windows = false;
     resources.storage_io.enabled = true;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -50395,6 +50396,68 @@ test "dense bulk-ingest populates primary ordinal pages for identical pinned sou
     }
     try std.testing.expect(Reader.Pages.reclaim(pages, std.math.maxInt(u64)) > 0);
     try std.testing.expectEqual(0, pages.resident.load(.monotonic));
+}
+
+test "dense bulk-ingest populates primary ordinal pages for scattered filters without filling the gaps" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_ranges = true;
+    resources.ordinal_expand = false;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = IndexManager.snapshot_ordinal_batch;
+    // About 9% eligibility. Use point lookups, a compact selection page,
+    // and a short tail which must still consult the pinned transaction.
+    var ordinals: [n + 3]u32 = undefined;
+    var ids: [ordinals.len]u64 = undefined;
+    var writes: [ordinals.len]docstore_mod.KVPair = undefined;
+    for (&ordinals, &writes, 0..) |*ordinal, *write, pos| {
+        ordinal.* = @intCast(pos * 11 + 1);
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, pos + 100, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal.*), .value = value };
+    }
+    try store.putBatchWithReplay(null, &writes, &.{}, null);
+    try store.sync(true);
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
+    defer reader.close();
+    var reference: [ordinals.len]u64 = undefined;
+    try reader.readAll(&ordinals, &reference, false, &resources, std.testing.io);
+    for ([_]bool{ false, true }) |enabled| {
+        resources.dense_snapshot_ordinal_windows = enabled;
+        for (0..3) |pass| {
+            @memset(&ids, 0);
+            try reader.readAll(&ordinals, &ids, true, &resources, std.testing.io);
+            try std.testing.expectEqualSlices(u64, &reference, &ids);
+            try std.testing.expectEqual(@as(u64, if (enabled and pass == 2) n else 0), reader.cache_hits);
+            try std.testing.expectEqual(0, reader.window_lookups);
+        }
+    }
+    // Keep the placement sample fixed. The missing key inside the page
+    // must invalidate the selection even though its neighbours still hit.
+    ordinals[11] += 1;
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.readAll(&ordinals, &ids, true, &resources, std.testing.io));
+    ordinals[11] -= 1;
+    try store.delete(writes[11].key);
+    var fresh = try store.beginReadTxn();
+    defer fresh.abort();
+    var current = Reader{ .alloc = alloc, .txn = &fresh, .index_name = "vec" };
+    defer current.close();
+    try std.testing.expectError(error.DenseSnapshotNeedsPrimary, current.readAll(&ordinals, &ids, true, &resources, std.testing.io));
+    try reader.readAll(&ordinals, &ids, true, &resources, std.testing.io);
+    try std.testing.expectEqualSlices(u64, &reference, &ids);
 }
 
 test "dense bulk-ingest populates primary ordinal windows through unrelated writes only with scoped proof" {
