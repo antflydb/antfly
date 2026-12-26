@@ -10186,12 +10186,18 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
         try storage.appendFileAbsolute(a, active, "AFV", false);
     }
     try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, cut, &other, true, null));
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
     {
         var snap = try Store.openReaders(a, storage, cut, &parent, true, null);
         defer snap.deinit();
+        snap.attachServingMemory(&manager);
+        try std.testing.expect(snap.replayBytes() >= std.mem.sliceAsBytes(values).len);
+        try std.testing.expectEqual(snap.replayBytes(), manager.serving_wal.snapshot().replay);
         try std.testing.expectEqual(@as(u64, 1), snap.store.covered_source_sequence);
         try std.testing.expectEqualSlices(f32, values, (try snap.get(marker, 1, 1)).vector.vectorView().?);
     }
+    try std.testing.expectEqual(@as(u64, 0), manager.serving_wal.snapshot().replay);
     {
         var live = try Store.openReaders(a, storage, root, &parent, false, null);
         defer live.deinit();
