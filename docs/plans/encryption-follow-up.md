@@ -119,3 +119,31 @@ behavior.
   macOS arm64. Coverage includes a conflict with a previously observed
   prefix after the pre-stop sample advanced, and continuation across
   approved placement handoffs.
+- At `07c786d2cd`, with the same binary and encrypted APFS volumes, the
+  local Raft mixed drill passed in 412 seconds. On the second host the
+  simultaneous QuePaxa restart passed initial loading and reached the
+  post-rejoin row checks. The stale read timed out after 120 seconds
+  with 12 HTTP 503 responses and 12 read timeouts. Apply advanced but
+  reported repeated writer admission failures. Simultaneous restart
+  remains unqualified.
+
+### Shared recovery checks for kind
+
+- At `fe1123e9b4`, all 2,942 tests passed on macOS arm64 with the same
+  CLI and the local embedded library. This adds the kind recovery,
+  receipt and volume suites to the four recovery suites above. It
+  includes interruption and resume with native controls, survivor
+  progress on every shard, returning voter catch-up and rejection of
+  regressing checkpoints during post-restore write verification.
+- The live three-shard volume drill and independent `recovery.kind`
+  replay passed at `fe1123e9b4` on Kubernetes v1.37.0 in a disposable
+  three-node kind cluster with the standard local-path StorageClass.
+  Zig 0.17.0 built all 79 Linux arm64 steps with the stripped Debug
+  settings above and baseline CPU. The drill ran from 07:11:56 to
+  07:49:42 UTC on 2026-12-26. It rotated 42 data and six catalog
+  envelopes, cold-reopened the voters, replaced all six PVCs, verified
+  48 restored envelopes and accepted one new write per shard after
+  restore (27 writes overall). This covers synthetic local recovery.
+  Hosted storage and provider identity qualification remain open.
+  - Binary SHA-256 `131079afbee7357e0b47e782363f52a1a85b73bbb0fa3560e85ed243ff35d5bd`
+  - Report SHA-256 `3db4342f5a3bcc6d7fe3b09e2ff13a966859462026203da3ee338ff4aac69d23`
