@@ -6630,6 +6630,176 @@ both forms, and four analyzer tests, among them "the folded ninth
 speaker of a recorded mix is heard and eight speakers are not" (no
 report existed before).
 
+### Eight concurrent requests, the 180 s drift and the diarizer's host work, 2026-12-26
+
+Four gaps the sections above left open. M4 Max 36 GB, ReleaseFast with
+`-Dstrip=true`, warm servers, medians in ms; "base" is 5d7a12d0be,
+"after" the four changes below; base, after and PyTorch MPS (as above)
+in one session (load average about 1.3; the EmbeddingGemma 2 base row
+is from an earlier session the same night, with its own reference
+row). The timed "after" binary also raised the host decode thread's
+quality of service; that had no measurable effect and was removed
+before the commit.
+
+**Eight concurrent Parakeet requests.** The section above put the
+encoder's pace (one forward every 71 ms) on its host encoding. A
+command-buffer trace (`ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`) of a
+29.5 s request says otherwise: the host has encoded and committed the
+whole forward 28 ms in, and the device is busy for 69 of the 81 ms the
+forward spans. Of the idle 12, 7 to 8 ms are at the start: the frame
+after the front end waits in the kernel (its `kernelStartTime` to
+`kernelEndTime`) for 8 ms before the device starts it, while the system
+zero-fills the private scratch the forward allocates. Under eight
+concurrent requests each forward pays it again, about 5 ms of a 73 ms
+forward, with 1 to 2 ms of smaller gaps around it. Verified by
+retaining the scratch (`ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB`, base
+binary, one session): eight requests 692.4 → 651.8 ms, four 406.5 →
+367.7.
+
+Changed:
+
+- While any caller transcribes, the Parakeet model's Metal runtime keeps
+  the private scratch its frames release and hands it to the next
+  forward (`MetalCompute.beginFrameScratchScope`, held from the first
+  caller's start to the last one's end). An idle model holds none of it.
+  `ANTFLY_PARAKEET_FRAME_SCRATCH_MB` (default 1024, 0 off) bounds it;
+  `ANTFLY_PARAKEET_FRAME_SCRATCH_RESIDENT=1` keeps it until the model
+  unloads (the opt-in row of the table below).
+- The host prediction network keeps each emitted token's first LSTM
+  layer input projection (`weight_ih_l0 * embedding[token]`, 2,560
+  floats) per host decoder, up to 512 tokens, and a later step of the
+  same token reads it instead of the embedding and a 2,560 x 640
+  product (`PredictorInputMemo`; `ANTFLY_PARAKEET_PREDICTOR_MEMO=0`
+  computes every step). The row is that product's own result, so the
+  tokens are the same bits; a test decodes one window with and without
+  it. Predictor time per 10 s recording 14.0 → 10.9 ms (CLI, five
+  runs), per 180 s 260 → 204 to 228.
+
+Retained scratch against memory, wip binary (memo and retention for
+every request; the shipped form releases it between bursts), one
+session:
+
+| `ANTFLY_PARAKEET_FRAME_SCRATCH_MB` | 8 at once | 4 at once | 180 s | Footprint after the single rows | Peak |
+|------|------|------|------|------|------|
+| 0 | 683.4 | 382.2 | 520.1 | 2,777 MB | 3,034 MB |
+| 256 | 680.8 | 380.3 | 510.8 | 3,031 | 3,235 |
+| 512 | 657.8 | 368.8 | 503.7 | 3,263 | 3,494 |
+| 1024 | 629.7 | 342.1 | 482.6 | 3,787 | 3,846 |
+
+The memo alone does not pass eight requests (683 against PyTorch's
+650 in that session); the retained scratch does, and needs about a gigabyte to. That
+is why it is held only while requests overlap: idle, the model is back
+at its base footprint. A burst of eight peaks at 3,271 MB
+against PyTorch's 6,476 for its batch of eight (base 3,089).
+
+Parakeet in the final session, transcripts identical to base on every
+timed request and every concurrent transcript the single request's
+(the reference's batches give the same text):
+
+| Request | Base | After | PyTorch MPS |
+|---------|------|-------|-------------|
+| 10 s | 61.1 | 56.8 | 69.4 |
+| 60 s | 231.3 | 219.3 | 340.3 |
+| 180 s | 546.2 | 517.2 | 1,152.9 |
+| 29.5 s alone | 146.5 | 137.8 | 174.6 (batch of one) |
+| 29.5 s, four at once | 392.0 | 363.3 | 388.9 (batch of four) |
+| 29.5 s, eight at once | 695.8 | 644.4 | 657.8 (batch of eight) |
+
+Footprint after the single rows 2,783 → 2,818 MB (peak 3,031 →
+3,271: the 60 s and 180 s requests keep their own windows' scratch);
+after the concurrent rows 2,884 → 2,946 MB.
+
+**The 180 s drift.** Verified cause: host CPU load. The 180 s request
+is six windows whose host decode overlaps the next window's encoder;
+with the host free the encoder sets the pace (encoder 421 ms, decode
+310 to 345 ms of a 455 ms request). Beside busy default-class threads
+(`while :; do :; done`), eight requests a row (the base column is from
+an earlier session the same night):
+
+| Busy threads | Base, 180 s | After, 180 s |
+|--------------|-------------|--------------|
+| 0 | 519.1 | 515.5 |
+| 4 | 519.4 | 509.1 |
+| 8 | 527.2 | 529.5 |
+| 12 | 965.4 | 934.8 |
+
+At twelve busy threads on this 14-core host the decode took 600 to
+990 ms and set the pace (the encoder stayed at 420 to 480): the 745 to
+780 ms sessions were sessions with other jobs on the host (inferred
+from the mechanism; those sessions were not reproduced). Not fixed: the
+timed binary also ran the decode thread at user-initiated quality of
+service, which made no difference at twelve threads (935 against 965,
+decode still 765 to 870 ms), and was removed. The memo cuts the decode's
+work by about a tenth.
+
+**The 10 s margin.** 56.8 against PyTorch's 69.4, 18% ahead (base 61.1,
+12%). Of the 4.3 ms, the memo is about 2 (CLI decode 21.5 → 19.4 ms,
+predictor 14.0 → 10.9). The Parakeet request's own model resolution
+(the warm-runtime manifest path) was not changed.
+
+**The diarizer between short requests.** Measured, not changed: with
+idle time before every request both runtimes leave the fast clock
+state, and PyTorch loses more:
+
+| Idle before each 10 s request | Base | After | PyTorch MPS |
+|-------------------------------|------|-------|-------------|
+| none | 10.05 | 8.65 | 9.94 |
+| 30 ms | 28.11 | 22.72 | 33.44 |
+| 100 ms | 27.87 | 23.01 | 33.49 |
+
+Twenty warm-up and twenty timed requests per row, fresh audio for every
+request. No host-side work between requests keeps the device in its
+fast state; the change below shortens the host share in both states.
+
+Host work on a 10 s request (`ANTFLY_REQUEST_STAGE_TRACE=1`, 33 to 40
+requests averaged, base → after): output resolution 1.09 → 0.09
+ms, of which reading the diarizer directory's manifest was 0.84; the
+durable checkpoint at close 0.60 → 0.02. Changed:
+
+- A complete analysis's last checkpoint is written to disk by a
+  background task after the request answers (`Node.deferSpeakerCheckpoint`;
+  memory publication is unchanged and immediate). A partial analysis is
+  still written before the request answers, since that copy bounds the
+  work a crash loses. Shutdown waits for the writes.
+  `ANTFLY_SPEAKER_CHECKPOINT_SYNC_CLOSE=1` writes in the request.
+- The resolved diarizer's manifest facts (revision, speaker slots) are
+  kept while its directory is unchanged: the key is the canonical path,
+  the publication and a digest of every entry's name, kind, size, inode,
+  modification and change times (a few tens of microseconds to read). A
+  directory with a subdirectory is resolved in full every time.
+  `ANTFLY_DISABLE_DIARIZER_MEMO=1` resolves every request in full.
+
+| Recording | Base | After | PyTorch MPS |
+|-----------|------|-------|-------------|
+| 10 s | 10.0 | 8.6 | 10.1 |
+| 60 s | 62.8 | 60.9 | 65.8 |
+| 180 s | 183.1 | 181.0 | 194.2 |
+
+Spans identical to base on every timed request. The 10 s request's
+speaker step (`speaker_advance`) is 7.5 ms either way; the 1.4 ms gained
+is the host work above.
+
+**Tests.** Debug, `-Dstrip=true`, on the second M4 Max with the Parakeet
+and diarizer model directories set. On the final tree: `zig build test
+-Dstrip=true -- --test-filter arakeet --test-filter "speaker checkpoint
+runs without ASR" --test-filter "diarizer resolution"`, 35 of 35
+passed (the `finetune-tests` step exits 1 with no matching test). On the
+tree before the quality-of-service code came out, with the filters
+`speaker`, `arakeet`, `diariz`, `transcription`, `log-mel`, `png`,
+`preprocessing`, `image kernel cancellation` and `decode png` as well:
+255 of 262 passed and 7 skipped, and 368 of 420 with 52 skipped in the
+second binary, exit 0. `zig build lib-image-png-test -Dstrip=true`
+(from `zig/`): passed. New: "decode rgb gives the rgba decode without
+alpha for every PNG fixture", "decode rgb unfilters every filter type
+across inflate calls as the rgba decode does" (and the trailing-block
+test runs `decodeRgb` too), "parakeet predictor memo decodes the tokens
+of the full prediction network", "diarizer resolution reuses the
+manifest facts of an unchanged directory", and the concurrent-callers
+test now checks the scratch is returned when the last caller ends. The
+speaker checkpoint test waits for the deferred writes before it counts
+disk reads; without the wait it fails ("expected 1, found 2": the
+background write's look for an earlier file lands after the count).
+
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
 One M4 Max (36 GB, stinkbug), ReleaseFast. Ours is the warm server over
@@ -6733,6 +6903,34 @@ for the 2,048 x 2,048 image; both are 260 image tokens, so the 132 ms
 between them is the decode and resize of the larger PNG (inferred by
 subtraction; PIL plus the processor spend 81 ms on the same step in the
 reference). Not changed this round.
+
+**The 31 Mpx image, 2026-12-26.** Measured: the PNG decode alone.
+`png.decodeRgba` on that file (5,600 x 5,600 RGB, 1.6 MB, 4,283 of its
+5,600 rows Up-filtered) took 61.5 ms and the RGBA-to-RGB copy that
+`pipelines/image.decode` made after it 11.6 ms, on one host thread
+(standalone timing of the library, five runs): the inflate itself is
+about 15 ms, the rest the zlib checksum over 94 MB, unfiltering into
+an RGBA image and copying that to RGB. Changed: `png.decodeRgb` unfilters
+a non-interlaced 8-bit RGB or RGBA image straight into the RGB output,
+row by row as the stream inflates, and from 8 MiB of scanlines a
+second thread unfilters while the first inflates and takes the
+checksum of each part it inflated. No RGBA image is made. Other layouts
+decode as before and drop alpha. The same file decodes in 27.7 ms
+(73.1 before) and the 2,048 x 2,048 one in 5.5 (10.9), byte-identical;
+a test compares every PNG fixture and random scanlines of every filter
+type across inflate calls against the RGBA decode. The Qwen PNG
+admission test's floor moves from 16 to 15 bytes a pixel: the decode's
+real peak is now raw scanlines, RGB and two RGBA rows.
+
+| Image | Base | After | PyTorch MPS |
+|-------|------|-------|-------------|
+| 896 x 896 | 159.7 | 159.0 | 181.8, 182.8 |
+| 5,600 x 5,600 | 308.2 | 252.1 | 269.0, 271.4 |
+
+The base and after columns are a few hours apart on the same host, each
+with its own reference run (the two reference values). Embeddings are
+identical to base on both rows; the 31 Mpx request's peak is 2,054 MB
+(2,086 before).
 
 ### GLiNER2.5
 
@@ -8772,23 +8970,26 @@ generation holds and asked again after it changes.
 
 - **Parakeet and the Nemotron 3 diarizer on Metal** (see Parakeet and
   the Nemotron 3 diarizer at depth on Metal):
-  - Eight concurrent 30 s Parakeet requests take 707 ms against a
-    PyTorch batch of eight in 664 (four: 381 against 387, ahead). The
-    encoder forward paces them (one every 71 ms) and its main command
-    buffer is bound by host encoding (55 ms for 37.6 ms of kernels).
-    A forward batched across equal-length windows, or a lower host cost
-    per planned call, is what would pass eight.
+  - Eight concurrent 30 s Parakeet requests: 644 ms against PyTorch's
+    batch of eight in 658 (2% ahead; four: 363 against 389), with the encoder
+    scratch kept while requests overlap (a burst peaks at 3.3 GB against
+    3.1 before; PyTorch 6.5). Keeping it for the model's lifetime
+    (`ANTFLY_PARAKEET_FRAME_SCRATCH_RESIDENT=1`) gives 630 for about
+    1 GB more resident memory. The encoder forward is device-bound (69
+    of 81 ms busy); a wider lead needs a cheaper forward (batched
+    equal-length windows, or its F32 projections).
+  - Parakeet under host CPU load: beside twelve busy threads on the
+    14-core host the host TDT decode sets a 180 s request's pace (935
+    against 516 ms); user-initiated quality of service for the decode
+    thread did not help.
   - Parakeet holds float32 weights and peaks 40 to 80% over
     whisper.cpp's float16 (2.6 to 4.0 GB against 1.4 to 2.9).
     `quantize --format f16` answers `UnsupportedQuantizationFormat`
     for this checkpoint, so a float16 export was not measured.
-  - The diarizer at 10 s is ahead of PyTorch in the fast device state
-    (9.6 against 10.3 to 10.4) and was behind in the slow one (14.9
-    against 10.7 to 11.1, not reproduced on 2026-12-25). The step
-    forward is 6.2 ms of device time hot; the slow state stretches it to
-    10.6. Not done: keeping the device in its fast state between short
-    requests, and the 0.8 ms output resolution and 0.5 ms close-time
-    checkpoint on the request path.
+  - The diarizer at 10 s: 8.6 ms against PyTorch's 10.1 hot and
+    22.7 to 23.0 against 33.4 to 33.5 with 30 to 100 ms idle before each
+    request: both runtimes leave the fast clock state, ours by less. The
+    slow state itself is not avoided.
   - The chunk route decodes a compressed recording at about four times
     the read route's cost (an hour of FLAC diarized in 5.8 s against
     4.0 s for the reference on PCM; an hour of AAC 14.2 s). Keeping
@@ -8832,8 +9033,9 @@ generation holds and asked again after it changes.
   - The generate route asks 13.9 GB of scratch for one dense 4,096-row
     LightOnOCR-3 page and refuses it under a 7,200 MiB scratch budget,
     above the default 6.75 GiB cap; the read route serves the same page.
-  - EmbeddingGemma 2's 31 Mpx image is 14% behind PyTorch (309 against
-    272 ms), the larger PNG's decode and resize (inferred).
+  - EmbeddingGemma 2's 31 Mpx image: 252 ms against PyTorch's 271 (7%
+    ahead). The decode is still about 28 ms of host time before the
+    tower starts; inflate is serial.
   - A page that needs more than 8,192 output tokens answers
     `OUTPUT_TRUNCATED` with no text; the reference returns the cut text.
 - **Whisper on Metal** (see Whisper sizes against whisper.cpp and
