@@ -4916,6 +4916,12 @@ pub const ProvisionedTableReadSource = struct {
     ) !bool {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
+        // A gateway may host only a subset of the requested ranges. Route
+        // each range before acquiring its local read barrier, as scan does.
+        if (self.distributed_router != null) {
+            var hosted = self.routedHostedSource();
+            return HostedProvisionedTableReadSource.scanStream(&hosted, alloc, table_name, from_key, to_key, opts, consistency, sink);
+        }
         if (try ordered_rows.isIndexScan(alloc, opts)) {
             var result = (try scan(ptr, alloc, table_name, from_key, to_key, opts, consistency)) orelse return false;
             defer result.deinit(alloc);

@@ -18469,6 +18469,11 @@ def _three_by_three_cluster_backup_restore(
         interval_s=0.5,
     ), cluster.debug_logs()
 
+    if spread:
+        # This gateway cannot satisfy a complete scan from its own mounts.
+        # Check routing before restore as well as after cold recovery.
+        assert_strong_scan(session, data_api_url, table_name, source_docs)
+
     verify_checkpoint_cut = cold_restart_after_backup or overwrite
     checkpoint_hits = {
         "alpha": ["0:backup"],
