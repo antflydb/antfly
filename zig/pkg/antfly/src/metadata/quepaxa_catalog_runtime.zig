@@ -229,7 +229,7 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerTableDefinitionMutations(&self.http_server);
             try self.admin.registerTableTopologyMutations(&self.http_server);
             if (credentials.restore) |restore| try restore.register(restore.ptr, &self.http_server);
-            self.peer_listener = try PeerListener.startBounded(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
+            self.peer_listener = try PeerListener.startBounded(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes, routes.catalog_handler_stack_size);
             errdefer self.peer_listener.deinitWithTimeout(0) catch {};
             self.admin_listener = httpx.ListenerTask.init(&self.http_server);
             try self.admin_listener.start();

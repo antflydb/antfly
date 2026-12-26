@@ -61,9 +61,10 @@ fn validateForwardedCreateTableBodySize(body_len: usize) !void {
         return error.CreateTableRequestTooLarge;
 }
 
-/// Linux Debug registration can nest a retained catalog apply inside an
-/// HTTP request. Both consensus backends need the same worker stack.
-pub const catalog_handler_stack_size: usize = if (@import("builtin").os.tag == .linux and @import("builtin").mode == .debug)
+/// Registration and partition recovery can nest retained catalog apply and
+/// schema projection inside a request. Debug frames exceed 16 MiB on both
+/// Linux and macOS. Use the same budget for peer, admin and worker threads.
+pub const catalog_handler_stack_size: usize = if (@import("builtin").mode == .debug)
     32 * 1024 * 1024
 else
     std.Thread.SpawnConfig.default_stack_size;

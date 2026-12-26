@@ -3768,6 +3768,10 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     defer transport.deinit();
     {
         const peer = &servers[0].?.peer_listener;
+        // Both routes may project the same partition recovery command inline.
+        const admin_stack = servers[0].?.http_server.config.handler_thread_stack_size;
+        try std.testing.expectEqual(admin_stack, peer.server.config.handler_thread_stack_size);
+        if (@import("builtin").mode == .debug) try std.testing.expect(admin_stack >= 32 * 1024 * 1024);
         try std.testing.expectEqual(@as(u32, 32), peer.stats().max_connections);
         var socket = try @import("httpx").Socket.connect(peer.server.boundAddress().?, io);
         defer socket.close();
