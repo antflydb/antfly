@@ -23,6 +23,7 @@
 # exists.
 #
 #   install_extras.sh headers|fla|decider|inkling|all       # CUDA host
+#   install_extras.sh whispercpp-cuda|whisper-models|gliner2 # CUDA host, cuda_sweep
 #   install_extras.sh llama-metal|inkling                   # Mac
 #
 # llama-metal  llama.cpp v1.2.0 (commit 7b923e60af99, the CUDA host's
@@ -38,6 +39,19 @@
 #          benchmark of ../glide/bench_decider_llama.cpp. Read the snapshot's
 #          source/ before running it: decider_reference.sh imports it.
 # inkling  The NVFP4 GGUF of Inkling 2 Mini for llama.cpp (17.6 GB).
+# whispercpp-cuda  whisper.cpp v1.9.6 (the Macs' release) with CUDA for the
+#          host's compute capability into ~/ref/whisper.cpp-build:
+#          whisper-server and whisper-cli. CUDA_HOME picks the toolkit
+#          (default /usr/local/cuda-13.2), CUDA_ARCH the architecture
+#          (default 121, the GB10).
+# whisper-models  The float16 ggml files of tiny, small, large-v3-turbo and
+#          large-v3 for whisper.cpp, each in its own directory under
+#          ~/ref/models/whisper-ggml, and the Hugging Face checkpoints of the
+#          same sizes in the model store (only the missing ones).
+# gliner2  The publisher's gliner2 2.1.0 package and peft, the GLiNER2.5
+#          reference, into ~/ref/gliner2-pkg without dependencies (the vLLM
+#          venv already has torch and transformers). Reference scripts add it
+#          to sys.path because they run with -I.
 #
 # Downloads use an anonymous client. WORK (default ./decider-reference)
 # receives bench-llama.
@@ -92,8 +106,39 @@ llama_metal() {
   }
   echo "export LLAMA_BIN=$R/llama.cpp-build/bin"
 }
+whispercpp_cuda() {
+  s=$R/whisper.cpp
+  [ -d "$s/.git" ] || git clone --branch v1.9.6 --depth 1 https://github.com/ggml-org/whisper.cpp "$s"
+  echo "whisper.cpp $(git -C "$s" rev-parse HEAD)"
+  cuda=${CUDA_HOME:-/usr/local/cuda-13.2}
+  [ -x "$R/whisper.cpp-build/bin/whisper-server" ] || {
+    cmake -S "$s" -B "$R/whisper.cpp-build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
+      -DCMAKE_CUDA_COMPILER="$cuda/bin/nvcc" -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH:-121}" \
+      -DWHISPER_BUILD_TESTS=OFF -DWHISPER_SDL2=OFF &&
+    cmake --build "$R/whisper.cpp-build" --target whisper-server whisper-cli -j 8
+  }
+  echo "export WHISPERCPP_BIN=$R/whisper.cpp-build/bin"
+}
+whisper_models() {
+  for size in tiny small large-v3-turbo large-v3; do
+    d=$R/models/whisper-ggml/$size
+    mkdir -p "$d"
+    [ -f "$d/ggml-$size.bin" ] || "$HF" download ggerganov/whisper.cpp "ggml-$size.bin" --local-dir "$d"
+    c=$store/openai/whisper-$size
+    if [ ! -d "$c" ] && ! compgen -G "$c--antfly-*" >/dev/null; then
+      "$HF" download "openai/whisper-$size" --local-dir "$c" \
+        --include '*.json' '*.txt' model.safetensors
+    fi
+  done
+}
+gliner2() {
+  [ -d "$R/gliner2-pkg/gliner2" ] || uv pip install --python "$PY" --target "$R/gliner2-pkg" --no-deps gliner2==2.1.0 peft==0.17.1
+  echo "export GLINER2_PATH=$R/gliner2-pkg"
+}
 case ${1:?step} in
-  headers|fla|decider|inkling) "$1";;
+  headers|fla|decider|inkling|gliner2) "$1";;
+  whispercpp-cuda) whispercpp_cuda;;
+  whisper-models) whisper_models;;
   llama-metal) llama_metal;;
   all) headers; fla; decider; inkling;;
   *) echo "unknown step $1" >&2; exit 2;;
