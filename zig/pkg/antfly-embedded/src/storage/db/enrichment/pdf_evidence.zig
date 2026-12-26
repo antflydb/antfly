@@ -126,15 +126,30 @@ pub fn hasFigure(text: []const u8) bool {
     return nextMarker(text) != null;
 }
 
-/// Only an entire synthetic attachment line from legacy plain OCR can
-/// be excluded during migration. Never discard a description, inline link,
-/// arbitrary file name or literal from the native PDF layer.
+/// Plain readers can group several attachment placeholders on one line.
+/// An inline link, prose or table cell makes the entire line literal.
 fn attachmentLine(line: []const u8) bool {
     const prefix = "![image](image_";
     const suffix = ".png)";
-    if (line.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, line, prefix) or !std.mem.endsWith(u8, line, suffix)) return false;
-    for (line[prefix.len .. line.len - suffix.len]) |ch| if (!std.ascii.isDigit(ch)) return false;
-    return true;
+    var entries = std.mem.tokenizeAny(u8, line, " \t\r");
+    var found = false;
+    while (entries.next()) |entry| {
+        if (entry.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, entry, prefix) or !std.mem.endsWith(u8, entry, suffix)) return false;
+        for (entry[prefix.len .. entry.len - suffix.len]) |ch| if (!std.ascii.isDigit(ch)) return false;
+        found = true;
+    }
+    return found;
+}
+
+test "content aware OCR projects only complete legacy attachment rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const row = "![image](image_1.png)\t ![image](image_22.png)";
+    const projected = try legacyLiteral(arena.allocator(), @constCast("header\n " ++ row ++ "\r\nIMG_3312.JPG"));
+    try std.testing.expectEqualStrings("header\n\nIMG_3312.JPG", projected);
+    for ([_][]const u8{ " ", row ++ " 9", "ref " ++ row, "<td>" ++ row ++ "</td>", row ++ " ![image](image_.png)", row ++ "![image](image_3.png)" }) |literal| {
+        try std.testing.expect(!attachmentLine(literal));
+    }
 }
 
 /// Preserve every other byte, including line breaks at the join. Only
@@ -145,7 +160,7 @@ pub fn legacyLiteral(a: Allocator, text: []u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     var start: usize = 0;
     while (lines.next()) |line| {
-        if (!attachmentLine(std.mem.trim(u8, line, " \t\r"))) continue;
+        if (!attachmentLine(line)) continue;
         const offset = @intFromPtr(line.ptr) - @intFromPtr(text.ptr);
         try out.appendSlice(a, text[start..offset]);
         start = offset + line.len;
@@ -235,7 +250,7 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
 // A reader can place a stamp in its own table cell or emphasize it in
 // Markdown. Require matching wrappers and a complete token. Attributes,
 // adjacent prose and partial identifiers remain ambiguous.
-fn matchesStampToken(token: []const u8, id: []const u8) bool {
+pub fn matchesStampToken(token: []const u8, id: []const u8) bool {
     if (std.mem.eql(u8, token, id)) return true;
     inline for (.{ "th", "td" }) |cell| {
         const open = "<" ++ cell ++ ">";

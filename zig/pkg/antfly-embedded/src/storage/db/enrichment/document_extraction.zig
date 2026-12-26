@@ -1519,7 +1519,16 @@ pub const PageQuality = struct {
         return std.meta.stringToEnum(@import("../types.zig").ReviewReason, self.reasons[0]);
     }
 
+    // Matching the only visible stamp on a solid panel can avoid an
+    // automatic second read. The page is still partial and needs review.
+    fn matchedPanel(self: @This(), u: Unit) bool {
+        return self.retryReason(u) == .footer_only and !u.ocr_used and u.extraction_warning == null and u.grounded_page_json != null and
+            std.mem.startsWith(u8, u.ocr_trigger_reasons orelse "", @import("ocr_routing.zig").panel_prefix) and
+            hasStampReceipt(u, "panel_footer_match");
+    }
+
     pub fn plainReviewReason(self: @This(), u: Unit) bool {
+        if (self.matchedPanel(u)) return false;
         return switch (self.retryReason(u) orelse return false) {
             .footer_only, .garbled_text, .table_fragment => true,
             else => false,
@@ -1529,7 +1538,8 @@ pub const PageQuality = struct {
     pub fn reviewReason(self: @This(), u: Unit, version: u8) ?@import("../types.zig").ReviewReason {
         const reason = self.retryReason(u) orelse return null;
         if (version == 1) return reason;
-        if (std.mem.eql(u8, u.method, "ocr_retained")) return null;
+        if (self.matchedPanel(u)) return null;
+        if (@import("pdf_corroboration.zig").requested(u) or std.mem.eql(u8, u.method, "ocr_retained")) return null;
         // Legacy photo candidates still need one local projection against
         // the verified native stamp. Quarantined prose alone cannot trigger
         // a fresh reader guess, even when the original had no grounding.
@@ -1559,6 +1569,59 @@ pub const PageQuality = struct {
     }
 };
 
+// A migration can append literal comparisons to the quality object.
+// Only accept a top-level flag, independent of JSON field order.
+fn hasStampReceipt(u: Unit, comptime key: []const u8) bool {
+    const raw = u.ocr_output_quality orelse return false;
+    if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"" ++ key ++ "\"") == null) return false;
+    var storage: [2048]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&storage);
+    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
+    return @field(flags, key);
+}
+
+// A short native fragment cannot corroborate an entire image. Exclude
+// structured and numeric data, image markup and explicit redactions.
+pub fn shortStampFragment(prefix: []const u8) bool {
+    return prefix.len != 0 and prefix.len <= 48 and std.mem.indexOfAny(u8, prefix, "\r\n\t|<>0123456789") == null and
+        std.ascii.findIgnoreCase(prefix, "[redacted]") == null and !@import("pdf_evidence.zig").hasImageMarkup(prefix);
+}
+
+fn hasGroundedDescription(u: Unit) bool {
+    return std.mem.indexOf(u8, u.grounded_page_json orelse "", "\"generated\":[{") != null;
+}
+
+// Hidden marks can mask an otherwise isolated footer. Preserve the
+// native reading while deciding whether to request a review suggestion.
+pub fn sparseHiddenStamp(u: Unit) ?[]const u8 {
+    if (u.text.len > 128 or u.tables_json != null or u.page_number == null or u.ocr_used or
+        (@hasField(Unit, "page_review") and u.page_review != null) or
+        !std.mem.eql(u8, u.ocr_trigger_reasons orelse "", "too_short") or
+        !@import("pdf_corroboration.zig").eligible(u.native_text_diagnostics orelse return null)) return null;
+    const t = std.mem.trim(u8, u.text, &std.ascii.whitespace);
+    const stamp = @import("pdf_evidence.zig").nativeStamp(t) orelse return null;
+    if (!std.mem.endsWith(u8, t, stamp)) return null;
+    const prefix = std.mem.trim(u8, t[0 .. t.len - stamp.len], &std.ascii.whitespace);
+    if (prefix.len == 0 or prefix.len > 48) return null;
+    // A caption with just the stamp as literal evidence cannot verify
+    // even a plausible word from the hidden layer. Keep that word intact.
+    if (hasGroundedDescription(u) and shortStampFragment(prefix)) return stamp;
+    const view = std.unicode.Utf8View.init(prefix) catch return null;
+    var it = view.iterator();
+    var digits: usize = 0;
+    var mark = false;
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        ' ', '\r', '\n' => {},
+        '.', ',', '•', '~', '\'', '"', '-', '_' => mark = true,
+        '0'...'9' => {
+            digits += 1;
+            if (digits > 3) return null;
+        },
+        else => return null,
+    };
+    return if (mark and (digits == 0 or std.mem.indexOf(u8, prefix, "•") != null)) stamp else null;
+}
+
 pub fn footerIdentifier(text: []const u8) bool {
     const s = std.mem.trim(u8, text, &std.ascii.whitespace);
     if (s.len < 8 or s.len > 32) return false;
@@ -1579,9 +1642,37 @@ pub fn uncertainIdentifier(text: []const u8) bool {
     for ([_][]const u8{ "serial no", "serial number", "s/n:", "s/n ", "wwn:", "model:", "part no", "p/n:" }) |label| if (std.ascii.findIgnoreCase(text, label) != null) return true;
     return false;
 }
+// A crop need not include a footer. If it does, a substitution or
+// transposition at the start of its prefix must not evade comparison.
+// Preserve the existing same-series guard and also check the full numeric
+// suffix. A distinct code with a different suffix may be a real label.
+pub fn competingFooter(stamp: []const u8, candidate: []const u8) bool {
+    if (!footerIdentifier(stamp) or !footerIdentifier(candidate)) return false;
+    const a = std.mem.trim(u8, stamp, &std.ascii.whitespace);
+    const b = std.mem.trim(u8, candidate, &std.ascii.whitespace);
+    if (std.mem.eql(u8, a, b)) return false;
+    return std.mem.eql(u8, a[0..2], b[0..2]) or
+        std.mem.eql(u8, std.mem.trimStart(u8, a, std.ascii.uppercase), std.mem.trimStart(u8, b, std.ascii.uppercase));
+}
+
+// A conflicting stamp may be wrapped in emphasis or a table cell
+// alongside a correct one. Scan for conflicts independently of the
+// stricter evidence required to establish a positive match.
+pub fn footerEvidence(stamp: []const u8, text: []const u8) enum { absent, echo, conflict } {
+    var found = false;
+    var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n:|,;[]().!?<>\"'{}*_\x60/");
+    while (tokens.next()) |token| {
+        if (std.mem.eql(u8, stamp, token)) {
+            found = true;
+        } else if (competingFooter(stamp, token)) return .conflict;
+    }
+    return if (found) .echo else .absent;
+}
+
 pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
     if (!footerIdentifier(old) and !uncertainIdentifier(old)) return false;
     if (old.len > 4096 or new.len > 65536) return true;
+    if (footerIdentifier(old) and footerEvidence(std.mem.trim(u8, old, &std.ascii.whitespace), new) == .conflict) return true;
     const separators = " \t\r\n:|,;[]().!?<>\"'{}";
     var ids = std.mem.tokenizeAny(u8, old, separators);
     while (ids.next()) |id| {
@@ -1594,7 +1685,7 @@ pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
         var found = false;
         var candidates = std.mem.tokenizeAny(u8, new, separators);
         while (candidates.next()) |value| {
-            if (std.mem.eql(u8, id, value)) found = true else if (footerIdentifier(id) and footerIdentifier(value) and std.mem.eql(u8, id[0..2], value[0..2])) return true;
+            if (std.mem.eql(u8, id, value)) found = true else if (competingFooter(id, value)) return true;
         }
         if (!found) return true;
     }
@@ -1743,12 +1834,34 @@ pub const PageTasks = struct {
 // A scan can contain a complete, searchable OCR layer whose characters
 // never appear on the page. Fallback glyph mapping is useful evidence for
 // review, but it cannot independently corroborate the underlying raster.
+fn numericWarning(unit: Unit, expected: []const u8) bool {
+    var parts = std.mem.tokenizeScalar(u8, unit.extraction_warning orelse return false, ';');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, std.mem.trim(u8, part, &std.ascii.whitespace), expected)) return true;
+    }
+    return false;
+}
+
+fn hasLegacyNumericRows(unit: Unit) bool {
+    return numericWarning(unit, "ocr_numeric_table_hybrid");
+}
+
 fn unverifiedTextLayer(unit: Unit) bool {
-    if (unit.ocr_attempted or unit.ocr_used or unit.extraction_status != null or !std.mem.eql(u8, unit.method, "pdf_text")) return false;
-    const diag = unit.native_text_diagnostics orelse return false;
-    const glyphs = diag.glyph_mappings orelse return false;
-    return diag.policy == .page and diag.has_nontext_visual and diag.semantic_coverage == .partial and
-        diag.invisible_runs > diag.source_run_count / 2 and glyphs.direct == 0 and glyphs.fallback > 0;
+    // Previously published hybrids and suppressed merges both depend on
+    // unverified numeric evidence, even when the OCR output itself is fluent.
+    if (unit.ocr_used and std.mem.eql(u8, unit.method, "ocr_text")) {
+        return @import("pdf_corroboration.zig").suspect(unit.native_text_diagnostics orelse return false) and
+            (hasLegacyNumericRows(unit) or numericWarning(unit, "ocr_numeric_rows_unverified"));
+    }
+    if (unit.ocr_used or !std.mem.eql(u8, unit.method, "pdf_text")) return false;
+    // Running the reader does not corroborate a native candidate selected
+    // instead of its output. Leave failed, blank and pending states alone.
+    const status = unit.extraction_status orelse "";
+    if (unit.ocr_attempted) {
+        if (!std.mem.eql(u8, status, "completed_embedded_preferred")) return false;
+    } else if (status.len != 0 and !std.mem.eql(u8, status, "skipped_covered")) return false;
+    const proof = @import("pdf_corroboration.zig");
+    return proof.suspect(unit.native_text_diagnostics orelse return false) and !proof.confirmed(unit);
 }
 
 pub fn pageTasks(unit: Unit) ?PageTasks {
@@ -1761,11 +1874,11 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     }
     const native: PageTasks.Status = if (unit.native_text_diagnostics) |d| (if (d.extraction_complete and !d.actual_text_incomplete) .completed else .partial) else .unknown;
     const literal = std.mem.eql(u8, unit.method, "pdf_text") and hasMeaningfulOcrContent(unit.text);
-    const described = std.mem.indexOf(u8, unit.grounded_page_json orelse "", "\"generated\":[{") != null;
+    const described = hasGroundedDescription(unit);
     const captions: ?PageTasks.Status = if (hasRejectedVisual(unit))
         (if (described) .partial else .failed)
     else if (described) .completed else null;
-    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unverifiedTextLayer(unit) or (!unit.ocr_attempted and (comparisonDisagreement(unit) or std.mem.eql(u8, unit.method, "reviewed_transcript")))) .not_applicable else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
+    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (!unit.ocr_attempted and (unverifiedTextLayer(unit) or comparisonDisagreement(unit) or std.mem.eql(u8, unit.method, "reviewed_transcript"))) .not_applicable else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
 }
 
 test "PDF evidence tasks preserve independent literal and generated coverage" {
@@ -1782,7 +1895,7 @@ test "PDF evidence tasks preserve independent literal and generated coverage" {
     try std.testing.expect(pageTasks(unit).?.captioning == .not_applicable);
 }
 
-fn hasRejectedVisual(u: Unit) bool {
+pub fn hasRejectedVisual(u: Unit) bool {
     return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"rejected_visual\":true") != null;
 }
 
@@ -1795,6 +1908,21 @@ fn disputedLiteral(u: Unit) bool {
 }
 
 fn incompleteTranscript(u: Unit) bool {
+    return (u.ocr_attempted and unverifiedTextLayer(u)) or incompleteReading(u);
+}
+
+// During migration an old, published hybrid can be preserved as disputed
+// only when the unverified numeric merge is the sole cause of partial OCR.
+// Failed or incomplete readings remain ineligible, even on hybrid pages.
+pub fn disputedNumericHybrid(u: Unit) bool {
+    if (!u.ocr_attempted or !hasLegacyNumericRows(u) or !unverifiedTextLayer(u) or
+        !std.mem.eql(u8, u.extraction_status orelse "", "completed") or incompleteReading(u)) return false;
+    const quality = pageQuality(u);
+    return quality.status == .needs_review and quality.reasons.len == 1 and
+        std.mem.eql(u8, quality.reasons[0], "unverified_text_layer");
+}
+
+fn incompleteReading(u: Unit) bool {
     if (std.mem.eql(u8, u.method, "reviewed_transcript") or disputedLiteral(u) or (u.ocr_attempted and comparisonDisagreement(u))) return true;
     if (u.grounded_page_json != null and u.ocr_attempted) {
         if (pageQuality(u).retryReason(u)) |reason| switch (reason) {
@@ -1902,6 +2030,8 @@ fn literalQuality(u: Unit, status: []const u8) PageQuality {
     if (hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
+    if (u.grounded_page_json != null and std.mem.eql(u8, u.method, "pdf_text") and std.mem.eql(u8, status, "completed_embedded_preferred") and
+        hasStampReceipt(u, "sparse_footer_match") and sparseHiddenStamp(u) != null) return .{ .status = .needs_review, .reasons = &.{"garbled_text"} };
     if (uncertainIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"identifier_unverified"} };
     if (std.ascii.findIgnoreCase(u.text, "[redacted]") != null) return .{ .status = .needs_review, .reasons = &.{"redaction_marker"} };
     if (std.mem.count(u8, u.text, "|") >= 2 and std.mem.indexOfScalar(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), '\n') == null) return .{ .status = .needs_review, .reasons = &.{"table_fragment"} };
@@ -1910,6 +2040,8 @@ fn literalQuality(u: Unit, status: []const u8) PageQuality {
     if (quality.garbled or quality.replacement_corrupted or quality.font_corrupted) return .{ .status = .needs_review, .reasons = &.{"garbled_text"} };
     if (quality.non_whitespace_chars == 0) return .{ .status = .unknown, .reasons = &.{"no_text"} };
     if (std.mem.eql(u8, u.method, "ocr_text_regions") or std.mem.eql(u8, u.method, "ocr_quality_recovery")) return .{ .status = .recovered };
+    // Preserve more specific review and retry reasons above.
+    if (unverifiedTextLayer(u)) return .{ .status = .needs_review, .reasons = &.{"unverified_text_layer"} };
     if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "completed_embedded_preferred")) return .{ .status = .accepted };
     return .{};
 }
@@ -2158,6 +2290,9 @@ const CaptionSelection = struct {
 };
 
 pub const NativeTextConfig = struct {
+    // Derived from the existing pinned, content-aware grounding recipe.
+    // Both collection and materialization must make the same decision.
+    corroborate_scans: bool = false,
     captions: CaptionSelection = .{},
     policy: NativeTextPolicy = .page,
     quality: TextQualityConfig = .{},
@@ -2975,10 +3110,10 @@ const PendingOcrMetadata = struct {
     trigger_reasons: ?[]u8 = null,
     embedded_quality: ?[]u8 = null,
 
-    fn initAlloc(alloc: Allocator, quality: TextQuality, forced: bool) !PendingOcrMetadata {
+    fn initAlloc(alloc: Allocator, quality: TextQuality, forced: bool, corroborate: bool) !PendingOcrMetadata {
         var metadata = PendingOcrMetadata{};
         errdefer metadata.deinit(alloc);
-        metadata.trigger_reasons = try ocrTriggerReasonsAlloc(alloc, quality, forced);
+        metadata.trigger_reasons = if (corroborate) try alloc.dupe(u8, @import("pdf_corroboration.zig").trigger) else try ocrTriggerReasonsAlloc(alloc, quality, forced);
         metadata.embedded_quality = try ocrQualityJsonAlloc(alloc, quality);
         return metadata;
     }
@@ -3291,6 +3426,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
     }
     if (config.content_aware and reader != null and std.mem.eql(u8, config.ocr_prompt, "grounding")) config.ocr_quality.grounded_reader = config.ocr_model;
+    config.native_text.corroborate_scans = config.pinned_ocr_reader and config.ocr_quality.grounded_reader.len != 0;
     if (ocr.contains("preserve_from") or ocr.contains("compare_with")) {
         if (!config.pinned_ocr_reader or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
         if (ocr.get("preserve_from")) |reference| config.preserve_from = try literalProducerName(alloc, reference);
@@ -4330,6 +4466,12 @@ const NativeTextAssessment = struct {
     quality: TextQuality,
     needs_ocr: bool,
 
+    // Additional reads only apply to otherwise successful native text.
+    // Short or damaged pages keep their existing fallback and recovery policy.
+    fn corroborate(self: @This(), config: NativeTextConfig, diagnostics: NativeTextDiagnostics) bool {
+        return !self.needs_ocr and config.corroborate_scans and @import("pdf_corroboration.zig").eligible(diagnostics);
+    }
+
     fn init(text: []const u8, config: NativeTextConfig, mode: OcrMode) NativeTextAssessment {
         const quality = assessTextQuality(text, config.quality);
         return .{ .quality = quality, .needs_ocr = mode == .always or quality.needsFallback() };
@@ -4469,14 +4611,15 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
         const quality = native_quality;
         const native_tables = try nativeEmptyGridTables(alloc, &parsed, page_num, ocr_mode, quality, native_diagnostics, text_regions);
         errdefer if (native_tables) |tables| alloc.free(tables);
-        const scanned_page = assessment.needs_ocr and native_tables == null;
+        const corroborate = assessment.corroborate(native_text, native_diagnostics);
+        const scanned_page = (assessment.needs_ocr or corroborate) and native_tables == null;
         var method: ?[]u8 = try alloc.dupe(u8, if (scanned_page) "pdf_ocr_pending" else "pdf_text");
         errdefer if (method) |value| alloc.free(value);
         var extraction_status: ?[]u8 = if (scanned_page) try alloc.dupe(u8, "pending_ocr") else null;
         errdefer if (extraction_status) |value| alloc.free(value);
         var page_label: ?[]u8 = try std.fmt.allocPrint(alloc, "{d}", .{page_num});
         errdefer if (page_label) |value| alloc.free(value);
-        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr) else PendingOcrMetadata{};
+        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr, corroborate) else PendingOcrMetadata{};
         defer ocr_metadata.deinit(alloc);
         units[initialized] = .{
             .unit_id = unit_id.?,
@@ -4674,7 +4817,8 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         const quality = native_quality;
         var native_tables = try nativeEmptyGridTables(alloc, parsed, page_num, ocr_mode, quality, page.native_text_diagnostics, text_regions);
         errdefer if (native_tables) |tables| alloc.free(tables);
-        const scanned_page = assessment.needs_ocr and native_tables == null;
+        const corroborate = assessment.corroborate(native_text, page.native_text_diagnostics);
+        const scanned_page = (assessment.needs_ocr or corroborate) and native_tables == null;
         var unit_id: ?[]u8 = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{page_num});
         errdefer if (unit_id) |value| alloc.free(value);
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
@@ -4685,7 +4829,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         errdefer if (extraction_status) |value| alloc.free(value);
         var page_label: ?[]u8 = try std.fmt.allocPrint(alloc, "{d}", .{page_num});
         errdefer if (page_label) |value| alloc.free(value);
-        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr) else PendingOcrMetadata{};
+        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr, corroborate) else PendingOcrMetadata{};
         defer ocr_metadata.deinit(alloc);
         var unit = Unit{
             .unit_id = unit_id.?,
@@ -7368,7 +7512,7 @@ test "OCR pending metadata construction is allocation-failure safe" {
                 .garbled = true,
                 .font_corrupted = true,
                 .replacement_corrupted = true,
-            }, true);
+            }, true, false);
             defer metadata.deinit(alloc);
             try std.testing.expect(std.mem.indexOf(u8, metadata.trigger_reasons.?, "always") != null);
             try std.testing.expect(std.mem.indexOf(u8, metadata.embedded_quality.?, "too_short") != null);
@@ -8649,5 +8793,29 @@ test "content aware OCR review policy is pinned bounded and distinct from the pr
     try std.testing.expect(cfg.recovery_render.?.dpi == 240 and cfg.recovery_render.?.pixels == 6000000 and cfg.ocr_render_dpi == 150 and cfg.ocr_max_rendered_pixels == 2000000);
     inline for (.{ "\"corrections_field\":\"a.b\"", "\"recovery_render\":{\"max_pixels\":40000001}", "\"recovery_render\":{\"max_dimension\":8193}" }) |bad| {
         try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ bad ++ "}}"));
+    }
+}
+
+test "content aware OCR routes only eligible hidden scans through pinned grounding" {
+    const a = std.testing.allocator;
+    const text = "This large embedded layer previously looked complete without reading the visible page.";
+    var d = NativeTextDiagnostics{ .source_run_count = 2, .emitted_run_count = 2, .invisible_runs = 1, .has_nontext_visual = true, .semantic_coverage = .partial, .glyph_mappings = .{ .fallback = 60, .direct = 12 } };
+    const model = "org/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    inline for (.{ model, "org/mutable" }) |name| {
+        var config = try parseConfig(a, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ name ++ "\"},\"content_aware\":true,\"prompt\":\"grounding\"}}");
+        defer config.deinit(a);
+        const cfg = config.native_text;
+        const assessment = NativeTextAssessment.init(text, cfg, .auto);
+        try std.testing.expect(!assessment.needs_ocr);
+        try std.testing.expectEqual(config.pinned_ocr_reader, assessment.corroborate(cfg, d));
+        try std.testing.expect(!assessment.corroborate(.{}, d));
+        try std.testing.expect(!NativeTextAssessment.init("short", cfg, .auto).corroborate(cfg, d));
+        try std.testing.expect(!NativeTextAssessment.init(text, cfg, .always).corroborate(cfg, d));
+        d.has_unrendered_annotations = true;
+        try std.testing.expect(!assessment.corroborate(cfg, d));
+        d.has_unrendered_annotations = false;
+        d.invisible_runs = 0;
+        try std.testing.expect(!assessment.corroborate(cfg, d));
+        d.invisible_runs = 1;
     }
 }

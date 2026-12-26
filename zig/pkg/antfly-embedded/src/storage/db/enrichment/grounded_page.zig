@@ -98,6 +98,29 @@ pub fn coversNative(unit: document.Unit, page: Page) bool {
     return true;
 }
 
+// A single quote inside a word is an apostrophe. Match pairs in one
+// pass so a contraction cannot start a hint or truncate a quoted label.
+fn missingSingleQuoted(description: []const u8, literal: []const u8, budget: *usize, open: []const u8, close: []const u8) bool {
+    const boundary = " \t\r\n.,;:!?()[]{}-/";
+    var start: ?usize = null;
+    var pos: usize = 0;
+    while (pos < description.len) {
+        const mark = if (start == null) open else close;
+        const at = std.mem.indexOfPos(u8, description, pos, mark) orelse break;
+        pos = at + mark.len;
+        if (start) |first| {
+            if (pos < description.len and std.mem.indexOfScalar(u8, boundary, description[pos]) == null) continue;
+            if (phraseMissing(description[first..at], literal, budget)) return true;
+            start = null;
+        } else if (pos < description.len and !std.ascii.isWhitespace(description[pos]) and
+            (at == 0 or std.mem.indexOfScalar(u8, boundary, description[at - 1]) != null))
+        {
+            start = pos;
+        }
+    }
+    return false;
+}
+
 // A caption may mention lettering that the literal pass missed. Treat such
 // quotations as a reason to inspect the source, never as transcription.
 // Bound the work across the page, including adversarial repeated prefixes.
@@ -109,24 +132,61 @@ fn mentionsMissingText(description: []const u8, literal: []const u8, budget: *us
             const end = std.mem.indexOf(u8, rest, quotes[1]) orelse break;
             const phrase = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
             rest = rest[end + quotes[1].len ..];
-            if (!document.hasMeaningfulOcrContent(phrase)) continue;
-            if (budget.* == 0 or phrase.len > 512 or phrase.len > literal.len) return true;
-            budget.* -= 1;
-            var cursor: usize = 0;
-            while (std.ascii.findIgnoreCasePos(literal, cursor, phrase)) |at| {
-                const after = at + phrase.len;
-                if ((at == 0 or !std.ascii.isAlphanumeric(literal[at - 1])) and (after == literal.len or !std.ascii.isAlphanumeric(literal[after]))) break;
-                cursor = after;
-                if (cursor > literal.len - phrase.len) return true;
-            } else return true;
+            if (phraseMissing(phrase, literal, budget)) return true;
         }
+    }
+    if (missingSingleQuoted(description, literal, budget, "'", "'") or
+        missingSingleQuoted(description, literal, budget, "‘", "’")) return true;
+    // Readers sometimes describe an unquoted label, e.g. "letter K".
+    // Restrict hints to explicit cues and compact printed identifiers.
+    // Never infer letters from ordinary prose or copy them to the index.
+    var tokens = std.mem.tokenizeAny(u8, description, " \t\r\n,:;()");
+    var previous: []const u8 = "";
+    while (tokens.next()) |raw| {
+        const token = std.mem.trimEnd(u8, raw, ".!?");
+        defer previous = token;
+        if (token.len == 0 or token.len > 32) continue;
+        if (!(std.ascii.eqlIgnoreCase(previous, "letter") or std.ascii.eqlIgnoreCase(previous, "letters") or
+            std.ascii.eqlIgnoreCase(previous, "number") or std.ascii.eqlIgnoreCase(previous, "labeled") or
+            std.ascii.eqlIgnoreCase(previous, "labelled") or std.ascii.eqlIgnoreCase(previous, "marked"))) continue;
+        if (!std.ascii.isAlphanumeric(token[0]) or !std.ascii.isAlphanumeric(token[token.len - 1])) continue;
+        for (token) |c| {
+            if (!std.ascii.isUpper(c) and !std.ascii.isDigit(c) and c != '-' and c != '_' and c != '.') break;
+        } else if (phraseMissing(token, literal, budget)) return true;
     }
     return false;
 }
 
+fn phraseMissing(phrase: []const u8, literal: []const u8, budget: *usize) bool {
+    if (!document.hasMeaningfulOcrContent(phrase)) return false;
+    if (budget.* == 0 or phrase.len > 512 or phrase.len > literal.len) return true;
+    budget.* -= 1;
+    var cursor: usize = 0;
+    while (std.ascii.findIgnoreCasePos(literal, cursor, phrase)) |at| {
+        const after = at + phrase.len;
+        if ((at == 0 or !std.ascii.isAlphanumeric(literal[at - 1])) and (after == literal.len or !std.ascii.isAlphanumeric(literal[after]))) return false;
+        cursor = after;
+        if (cursor > literal.len - phrase.len) break;
+    }
+    return true;
+}
+
 test "content aware OCR caption hints require distinct uncorroborated words" {
     var budget: usize = 64;
+    try std.testing.expect(mentionsMissingText("A form with 'SERIAL 123' and a cassette", "REF123", &budget));
+    try std.testing.expect(mentionsMissingText("A device marked ‘ACME-17’", "ACME-16", &budget));
+    try std.testing.expect(mentionsMissingText("The box's label reads 'O'Brien'.", "O", &budget));
+    try std.testing.expect(!mentionsMissingText("The box's label reads 'O'Brien'.", "O'Brien", &budget));
+    try std.testing.expect(!mentionsMissingText("It's someone's label on the drivers' door", "", &budget));
+    try std.testing.expect(!mentionsMissingText("The box’s label reads ‘O’Brien’.", "O’Brien", &budget));
+    try std.testing.expect(!mentionsMissingText("An unmatched 'quote", "", &budget));
     try std.testing.expect(!mentionsMissingText("A door", "", &budget));
+    try std.testing.expect(mentionsMissingText("large black letter K with emblem", "BLACK", &budget));
+    try std.testing.expect(!mentionsMissingText("large letter K", "K\nREF123", &budget));
+    try std.testing.expect(!mentionsMissingText("labeled boxes, number plate", "", &budget));
+    try std.testing.expect(mentionsMissingText("Door number 9.", "REF999", &budget));
+    try std.testing.expect(mentionsMissingText("Unit labeled EF-3", "EF-4", &budget));
+    try std.testing.expect(!mentionsMissingText("rectangle labeled IMG_1540.JPG", "IMG_1540.JPG", &budget));
     try std.testing.expect(!mentionsMissingText("The sign says \"Open\"", "OPEN now", &budget));
     try std.testing.expect(mentionsMissingText("The sign says “Open”", "unopened", &budget));
     try std.testing.expect(mentionsMissingText("The door says \"EXIT\"", "", &budget));
@@ -279,6 +339,10 @@ fn coverage(unit: document.Unit, det: Detection, meaningful: *const [1024]SpanKi
 }
 
 pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
+    return reconcileWithHints(a, unit, &.{});
+}
+
+pub fn reconcileWithHints(a: std.mem.Allocator, unit: *document.Unit, hints: []const PixelBox) !void {
     const raw = unit.grounded_page_json orelse return;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -311,6 +375,15 @@ pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
             try uncertain.appendSlice(scratch, group.items);
         }
         try boxes.appendSlice(scratch, ambiguous.items);
+    }
+    // Never invent detector evidence for malformed visual blocks. Persist
+    // only valid full-image boxes in the existing bounded recovery plan.
+    if (hints.len > @import("visual_descriptions.zig").max_visual_regions) return error.InvalidVisualDescription;
+    for (hints) |hint| {
+        const box = @import("ocr_routing.zig").translate(.{ 0, 0, page.width, page.height }, hint) orelse return error.InvalidVisualDescription;
+        for (boxes.items) |prior| {
+            if (covered(box, prior)) break;
+        } else try boxes.append(scratch, box);
     }
     page.ambiguous_table = uncertain.items;
     page.missing = boxes.items;
@@ -435,6 +508,89 @@ fn planBoxes(boxes: []const PixelBox, w: u32, h: u32, limit: u8) ?recovery.Plan 
         }
     }
     return if (result.count > 0) result else null;
+}
+
+// A broad review crop may include the already transcribed stamp because
+// caption boxes and context padding overlap the margin. Keep the original
+// evidence and plan intact. Only separate a single review view, at an
+// empty seam above ink matching the complete retained identifier.
+pub fn separateFooter(unit: document.Unit, page: @import("antfly_pdf").RenderedPageRaster, box: recovery.Box, owner: anytype) !recovery.Box {
+    const w = page.width;
+    const h = page.height;
+    if (w < 128 or h < 128 or w > 8192 or h > 8192 or page.stride < w * 4 or page.bytes.len / page.stride < h or
+        box.left >= box.right or box.top >= box.bottom or box.right > w or box.bottom > h or
+        box.right - box.left < w * 3 / 4 or box.bottom - box.top < h * 3 / 4 or box.bottom < h - h / 16 or
+        unit.text_regions.len != 1 or !document.footerIdentifier(unit.text)) return box;
+    const region = unit.text_regions[0];
+    const span = region.span;
+    if (span[0] >= span[1] or span[1] > unit.text.len or
+        !std.mem.eql(u8, unit.text[span[0]..span[1]], std.mem.trim(u8, unit.text, &std.ascii.whitespace))) return box;
+    const bounds = unit.page_bbox orelse return box;
+    var ink = recovery.Box{ .left = w, .right = 0, .top = h, .bottom = 0 };
+    var y = h;
+    while (y > h - h / 16) {
+        y -= 1;
+        if ((h - y) % 16 == 1) try owner.check();
+        const row = page.bytes[y * page.stride ..][0 .. w * 4];
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const p = row[x * 4 ..][0..4];
+            if (p[3] == 0 or (p[0] == 255 and p[1] == 255 and p[2] == 255)) continue;
+            ink.left = @min(ink.left, x);
+            ink.right = @max(ink.right, x + 1);
+            ink.bottom = @max(ink.bottom, y + 1);
+            ink.top = y;
+        }
+        if (ink.bottom == 0 or ink.top - y < 2) continue;
+        if (ink.top >= box.bottom or ink.right <= box.left or ink.left >= box.right or ink.right - ink.left > w / 3) return box;
+        const stamp = page.bboxToPagePoints(.{
+            .min_x = bounds[0],
+            .min_y = bounds[1],
+            .max_x = bounds[2],
+            .max_y = bounds[3],
+        }, unit.page_rotation, ink.rasterBbox()) orelse return box;
+        if (!covered(stamp, region.bbox)) return box;
+        var result = box;
+        result.bottom = ink.top - 1;
+        return result;
+    }
+    return box;
+}
+
+test "content aware OCR separates only an isolated bound footer in a review crop" {
+    const Owner = struct {
+        cancelled: bool = false,
+        pub fn check(self: @This()) !void {
+            if (self.cancelled) return error.Cancelled;
+        }
+    };
+    const stride = 512 * 4 + 8;
+    const pixels = try std.testing.allocator.alloc(u8, stride * 512);
+    defer std.testing.allocator.free(pixels);
+    @memset(pixels, 255);
+    const page = @import("antfly_pdf").RenderedPageRaster{ .width = 512, .height = 512, .effective_dpi = 144, .requested_dpi = 144, .stride = stride, .bytes = pixels, .pixel_format = .rgba8 };
+    var spans = [_]document.TextRegion{.{ .bbox = .{ 185, -15, 235, -10 }, .span = .{ 0, 8 } }};
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .text = @constCast("AB123456\n"), .method = @constCast("pdf_text"), .page_bbox = .{ -15, -20, 241, 236 }, .text_regions = &spans };
+    const box = recovery.Box{ .left = 10, .right = 510, .top = 3, .bottom = 500 };
+    for (492..502) |y| @memset(pixels[y * stride + 400 * 4 ..][0 .. 100 * 4], 60);
+    @memset(pixels[489 * stride ..][0 .. 512 * 4], 42);
+    var want = box;
+    want.bottom = 491;
+    try std.testing.expectEqual(want, try separateFooter(unit, page, box, Owner{}));
+    try std.testing.expectError(error.Cancelled, separateFooter(unit, page, box, Owner{ .cancelled = true }));
+    unit.page_rotation = 90;
+    try std.testing.expectEqual(box, try separateFooter(unit, page, box, Owner{}));
+    spans[0].bbox = .{ 231, 180, 236, 230 };
+    try std.testing.expectEqual(want, try separateFooter(unit, page, box, Owner{}));
+    spans[0].span[1] = 7;
+    try std.testing.expectEqual(box, try separateFooter(unit, page, box, Owner{}));
+    spans[0].span[1] = 8;
+    // An extra mark makes the last band ambiguous.
+    pixels[498 * stride + 100 * 4] = 254;
+    try std.testing.expectEqual(box, try separateFooter(unit, page, box, Owner{}));
+    pixels[498 * stride + 100 * 4] = 255;
+    pixels[490 * stride] = 254;
+    try std.testing.expectEqual(box, try separateFooter(unit, page, box, Owner{}));
 }
 
 // A truncated contact sheet has no grounded reader output to reconcile.

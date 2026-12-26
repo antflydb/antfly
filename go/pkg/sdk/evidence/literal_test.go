@@ -16,6 +16,7 @@
 package evidence
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -53,5 +54,16 @@ func TestPreserveLiteral(t *testing.T) {
 		if err := PreserveLiteral(tc.old, tc.next); (err == nil) != tc.ok {
 			t.Errorf("before %q: %v", tc.old, err)
 		}
+	}
+}
+
+func TestUnsupportedLiteralIsNotEvidenceOfLoss(t *testing.T) {
+	for _, inputs := range [][2]string{{"<invoice", "<invoice"}, {"123", "<table>"}, {strings.Repeat("x", maxBytes+1), "123"}} {
+		if !errors.Is(PreserveLiteral(inputs[0], inputs[1]), ErrUnsupportedLiteral) {
+			t.Fatal("missing unsupported comparison error")
+		}
+	}
+	if err := PreserveLiteral("123 456", "123"); err == nil || errors.Is(err, ErrUnsupportedLiteral) {
+		t.Fatalf("expected literal loss, got %v", err)
 	}
 }

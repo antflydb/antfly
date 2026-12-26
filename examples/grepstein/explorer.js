@@ -247,6 +247,9 @@ function reviewControls(side, original, page, version, pipeline) {
       if (receipt.reason === "unverified_text_layer") {
         help.textContent = "This scan contains an invisible text layer. Compare dates, addresses and identifiers with the visible page. Keep all redactions intact.";
       }
+      if (receipt.change === "literal_comparison_unsupported") {
+        help.textContent += " Automatic comparison could not interpret this page. Read both transcripts in full, even if the text looks identical.";
+      }
       if (data.comparison) {
         const evidence = data.comparison.review_evidence;
         const displaced = data.comparison.retained_literal;
@@ -334,7 +337,7 @@ function reviewControls(side, original, page, version, pipeline) {
         if (id !== loadID) return;
         if (changed()) throw Error("Publish or discard your edits before verifying the indexed transcript.");
         if (data.correction_displaced && !confirm("Verify the current transcript without the previous correction? Check every changed line against the original first.")) return;
-        if (!data.verified && receipt.change && !confirm("The transcript differs from a frozen reading. Have you compared both readings against the original and verified all differences, including omitted words and cells?")) return;
+        if (!data.verified && receipt.change && !confirm("Have you checked both frozen readings and the current transcript against the entire original, including possible omissions and table cells?")) return;
         const {pending, repair} = await request(suffix, {...(data.correction_displaced ? {acknowledge_displaced:true} : {}), ...(!data.verified && receipt.change ? {acknowledge_difference:true} : {}), action:data.verified ? "revoke" : "verify",
           version, row_version:data.row_version, previous:head.event, verification:receipt});
         if (id !== loadID) return;

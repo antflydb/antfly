@@ -301,6 +301,8 @@ test "ruled reader context preserves each band and never includes neighboring te
 /// the footer. A flat image or isolated grid rules cannot meet that test.
 pub const Photo = struct { box: Box, sideways: bool };
 
+const detail_tile = 48;
+
 /// Prefer a short printed heading inside a dark frame over texture elsewhere
 /// in a photograph. Sample an uninterrupted light margin, dark surround and
 /// several rows of separated strokes below it. Bound candidate work even on
@@ -347,7 +349,16 @@ fn framedHeading(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype
                 }
                 if (strokes >= 3) marked += 1;
             }
-            if (marked >= 3 and marked * 2 < depth) return .{ .left = left - pad, .right = x + pad, .top = y - pad, .bottom = y + depth };
+            if (marked >= 3 and marked * 2 < depth) {
+                // The stroke probe only finds the top of a heading. A shallow
+                // probe can clip the baseline and be shorter than one vision
+                // patch group. Include at least one full detail tile of real
+                // context, shifting up at the footer boundary. Use this box
+                // for both the actual read and its review coordinates.
+                const height = @max(detail_tile, pad + depth);
+                const bottom = @min(h * 9 / 10, y - pad + height);
+                return .{ .left = left - pad, .right = x + pad, .top = bottom - height, .bottom = bottom };
+            }
         }
     }
     return null;
@@ -383,7 +394,7 @@ pub fn detailForReview(rgba: []const u8, w: u32, h: u32, stride: usize, owner: a
     if (try framedHeading(rgba, w, h, stride, owner)) |box| return .{ .box = box, .sideways = false };
     // A rolling 3x3 tile score bounds scratch independently of page height.
     // Prefer clusters of short, dark strokes to long edges or one busy tile.
-    const edge = 48;
+    const edge = detail_tile;
     // Accumulate both orientations from the same tile. A horizontal-only
     // search tends to prefer background texture over sideways labels.
     const Score = [2]u16;
@@ -461,6 +472,18 @@ test "PDF evidence photo detail requires texture and clustered strokes" {
     };
     const title = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?.box;
     try std.testing.expect(title.left <= 260 and title.right >= 460 and title.top < 290 and title.bottom >= 296 and title.bottom < 320);
+    // A 123 px heading used to produce a 139 x 23 crop. The bottom
+    // boundary must shift the context, never crop the actual strokes.
+    for ([_]usize{ 32, 440 }) |start| {
+        @memset(pixels, 16);
+        for (start..start + 20) |r| for (180..303) |c| {
+            pixels[(r * 512 + c) * 4 + 1] = if (r >= start + 3 and r < start + 7 and c % 8 == 0) 40 else 184;
+        };
+        const box = (try framedHeading(pixels, 512, 512, 2048, Owner{})).?;
+        try std.testing.expectEqual(@as(u32, 139), box.right - box.left);
+        try std.testing.expectEqual(@as(u32, detail_tile), box.bottom - box.top);
+        try std.testing.expect(box.top <= start and box.bottom >= start + 15 and box.bottom <= 512 * 9 / 10);
+    }
 }
 
 pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {

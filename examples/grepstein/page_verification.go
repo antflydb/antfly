@@ -197,7 +197,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	}
 	var refs comparisonSet
 	if artifact == correctedUnits {
-		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw)
+		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, nil)
 		if err != nil {
 			return nil, "", err
 		}

@@ -42,6 +42,10 @@ type projection struct {
 	cells []cell
 }
 
+// ErrUnsupportedLiteral means a page could not be compared safely. Callers
+// must still hold it for inspection, even if both inputs are byte-identical.
+var ErrUnsupportedLiteral = errors.New("unsupported literal comparison")
+
 // PreserveLiteral checks ordered evidence, including repeated words, signs,
 // punctuation in numbers, table boundaries and individual cell positions.
 // New material is allowed. A retained stamp alone cannot qualify a page.
@@ -49,11 +53,11 @@ type projection struct {
 func PreserveLiteral(before, after string) error {
 	old, err := project(before)
 	if err != nil {
-		return fmt.Errorf("baseline: %w", err)
+		return fmt.Errorf("%w: baseline: %w", ErrUnsupportedLiteral, err)
 	}
 	next, err := project(after)
 	if err != nil {
-		return fmt.Errorf("candidate: %w", err)
+		return fmt.Errorf("%w: candidate: %w", ErrUnsupportedLiteral, err)
 	}
 	// Pipe-delimited rows lack structured cell coordinates. Do not let
 	// inserted fields shift an otherwise matching token sequence.
