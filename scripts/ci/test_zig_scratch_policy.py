@@ -3449,6 +3449,98 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertLess(checked, copied)
         self.assertIn("copies.appendAssumeCapacity(copy);", materialize[copied:])
 
+    def test_managed_pgp_encryption_is_final_output_only(self):
+        source = (
+            ROOT / "antfly/src/api/sql/execution/managed_relation.zig"
+        ).read_text()
+        scalar = (ROOT / "antfly-embedded/src/sql/scalar.zig").read_text()
+        # A new packet writer needs an explicit decision about replay and
+        # disclosure. Compare the SQL signatures with the managed allowlist.
+        writers = {
+            "pgp_sym_encrypt",
+            "pgp_sym_encrypt_bytea",
+            "pgp_pub_encrypt",
+            "pgp_pub_encrypt_bytea",
+        }
+        signatures = function_flow(scalar, "pgpSignature")
+        self.assertEqual(
+            {
+                name
+                for name, fields in re.findall(r"\.(\w+)=>\.\{([^{}]+)\}", signatures)
+                if ".encrypting=true" in fields
+            },
+            writers,
+        )
+        cipher = function_flow(source, "outputCipher")
+        [allowlist] = re.findall(r"inlinefor\(\.\{([^{}]+)\}\)", cipher)
+        self.assertCountEqual(re.findall(r"\.(\w+)", allowlist), writers)
+        self.assertIn(
+            "if(std.mem.eql(u8,expr.call.name,@tagName(function)))returnfunction;",
+            cipher,
+        )
+        row_map = source[
+            source.index("const row_functions =") : source.index("fn rowFunction(")
+        ]
+        self.assertTrue(writers.isdisjoint(t.value for t in tokens(row_map)))
+        self.assertCountEqual(
+            list(operations(source, {"visitOutput"})),
+            [("directOutput", "visitOutput"), ("bind", "visitOutput")],
+        )
+        self.assertIn(
+            "for(call.args)|arg|tryvisit(inputs,arg,false,31);",
+            function_flow(source, "visitOutput"),
+        )
+        for reader in ("directRead", "configureJoinedRead"):
+            self.assertIn(
+                "if(!directOutput(&select,column,expr,&aggregate))returnfalse;",
+                function_flow(source, reader),
+            )
+        output = function_flow(source, "directOutput")
+        guards = output[
+            output.index("if(ScalarInputs.outputCipher(expr)!=null)") : output.index(
+                "ScalarInputs.visitOutput(null,expr)"
+            )
+        ]
+        self.assertIn(
+            "if(select.distinct!=nullorselect.count_allorselect.group_by.len!=0orselect.having!=null)returnfalse;",
+            guards,
+        )
+        self.assertIn(
+            "aggregate.*=hasAggregate(select.columns);if(aggregate.*.?)returnfalse;",
+            guards,
+        )
+        self.assertIn(
+            "if(order.position!=nullorstd.mem.eql(u8,order.field,column.aliasorelseexpr.call.name))returnfalse;",
+            guards,
+        )
+
+    def test_managed_output_grants_cover_only_selected_private_inputs(self):
+        source = (
+            ROOT / "antfly/src/api/sql/execution/managed_relation.zig"
+        ).read_text()
+        bind = function_flow(source, "bind")
+        # Recipient keys and options may come from different tables. Check
+        # the same table-specific selection that feeds the backend request.
+        start = bind.index(
+            ".source=root.managed_join,.target=target,.names=protected_names,.selected=&selected"
+        )
+        output = bind.index("tryScalarInputs.visitOutput(inputs,expr);", start)
+        grant = bind.index("varrequired_decryptions=selected.iterator(.{});", output)
+        visible = bind.index("if(!writingand!selected.isSet(ordinal))continue;", grant)
+        self.assertIn(
+            "while(required_decryptions.next())|ordinal|{"
+            "if(root.context.forbid_managed_field_decryption)returnerror.Forbidden;"
+            "constdecryptor=if(separate_roles)|roles|roles[ordinal]elsedefinition.decryptororelsereturnerror.Forbidden;"
+            "for(authority.roles)|role|{if(std.mem.eql(u8,&role.instance,&decryptor))break;}elsereturnerror.Forbidden;",
+            bind[grant:visible],
+        )
+        projections = bind.index("varselected_iter=selected.iterator(.{});", visible)
+        published = bind.index(".managed_private_projections=projections,", projections)
+        self.assertIn(
+            "projections[projection_index]=trya.dupe(u8,protected_names[ordinal]);",
+            bind[projections:published],
+        )
+
     def test_managed_reads_revalidate_before_release(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
         for name in ("readResolvedManagedDocumentPoint", "readManagedSqlPoint"):

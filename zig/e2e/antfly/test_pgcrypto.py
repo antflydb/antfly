@@ -1156,6 +1156,19 @@ def _large_recipient_keys(width):
     def integer(name):
         return int(fields[name].replace(":", ""), 16)
 
+    assert int(fields["publicExponent"].split()[0]) == 65537
+    assert integer("modulus").bit_length() == width
+    return _recipient_packets(
+        integer("modulus"),
+        integer("privateExponent"),
+        integer("prime1"),
+        integer("prime2"),
+    )
+
+
+def _recipient_packets(modulus, exponent, p, q):
+    """Frame a disposable RSA test key with public exponent 65537."""
+
     def mpi(n):
         bits = n.bit_length()
         return bits.to_bytes(2, "big") + n.to_bytes((bits + 7) // 8, "big")
@@ -1163,13 +1176,10 @@ def _large_recipient_keys(width):
     def packet(tag, body):
         return bytes([0x81 | (tag << 2)]) + len(body).to_bytes(2, "big") + body
 
-    assert int(fields["publicExponent"].split()[0]) == 65537
-    assert integer("modulus").bit_length() == width
-    params = mpi(integer("modulus")) + mpi(65537)
+    params = mpi(modulus) + mpi(65537)
     primary = bytes([4, 0, 0, 0, 1, 3]) + params
     subkey = bytes([4, 0, 0, 0, 2, 1]) + params
-    p, q = integer("prime1"), integer("prime2")
-    secret = mpi(integer("privateExponent")) + mpi(p) + mpi(q) + mpi(pow(p, -1, q))
+    secret = mpi(exponent) + mpi(p) + mpi(q) + mpi(pow(p, -1, q))
     suffix = b"\x00" + secret + (sum(secret) % 65536).to_bytes(2, "big")
     public = packet(6, primary) + packet(14, subkey)
     private = packet(5, primary + suffix) + packet(7, subkey + suffix)

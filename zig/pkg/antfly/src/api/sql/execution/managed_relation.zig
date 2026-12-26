@@ -199,8 +199,9 @@ const ScalarInputs = struct {
     // boundary. Its operands still use the closed, replayable row grammar.
     fn outputCipher(expr: *const local.sql_ast.Scalar) ?local.sql_scalar.Function {
         if (expr.* != .call) return null;
-        if (std.mem.eql(u8, expr.call.name, "pgp_sym_encrypt")) return .pgp_sym_encrypt;
-        if (std.mem.eql(u8, expr.call.name, "pgp_sym_encrypt_bytea")) return .pgp_sym_encrypt_bytea;
+        inline for (.{ .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea }) |function| {
+            if (std.mem.eql(u8, expr.call.name, @tagName(function))) return function;
+        }
         return null;
     }
 
@@ -2049,7 +2050,7 @@ test "managed pgcrypto encryption binds every operand only in final projections"
         try ScalarInputs.visit(inputs, &typed, false, 32);
         try std.testing.expectError(error.Forbidden, ScalarInputs.visit(inputs, &hidden, false, 32));
     }
-    for ([_][]const u8{ "pgp_sym_encrypt", "pgp_sym_encrypt_bytea" }) |name| {
+    for ([_][]const u8{ "pgp_sym_encrypt", "pgp_sym_encrypt_bytea", "pgp_pub_encrypt", "pgp_pub_encrypt_bytea" }) |name| {
         for (1..5) |arity| {
             selected = .empty;
             const expr: Scalar = .{ .call = .{ .name = name, .args = args[0..arity] } };
@@ -2190,4 +2191,42 @@ test "managed row functions exclude volatile calls and recognize SQL aliases" {
         try std.testing.expect(function.volatility() != .@"volatile");
     try std.testing.expectEqual(local.sql_scalar.Function.ceil, ScalarInputs.rowFunction("ceiling").?);
     try std.testing.expectEqual(local.sql_scalar.Function.strpos, ScalarInputs.rowFunction("position").?);
+}
+
+test "managed pgcrypto compiled recipient expressions bind only their table inputs" {
+    const a = std.testing.allocator;
+    const sql =
+        "SELECT pgp_pub_encrypt_bytea(r.payload, CASE WHEN l.selector = $1 THEN $2::bytea END, " ++
+        "convert_from(l.options, 'UTF8')) AS packet " ++
+        "FROM records r LEFT JOIN labels l ON r._id = l._id ORDER BY r.visits";
+    var compiled = try local.sql_compiler.compile(a, sql, .{});
+    defer compiled.deinit();
+    // Admission only populates projection and join metadata.
+    var adapter: Adapter = undefined;
+    try std.testing.expect(configureJoinedRead(&adapter, compiled.statement));
+    const expr = adapter.managed_plaintext_projections[0].expression.?;
+    const names = [_][]const u8{ "payload", "selector", "options", "unused" };
+    for ([_][]const u8{ "records", "labels" }, 0..) |table, i| {
+        var selected: PrivateColumns = .empty;
+        try ScalarInputs.visitOutput(.{
+            .source = adapter.managed_join,
+            .target = .{ .table = table },
+            .names = &names,
+            .selected = &selected,
+        }, expr);
+        try std.testing.expectEqual(i == 0, selected.isSet(0));
+        try std.testing.expectEqual(i == 1, selected.isSet(1));
+        try std.testing.expectEqual(i == 1, selected.isSet(2));
+        try std.testing.expect(!selected.isSet(3));
+    }
+    for ([_][]const u8{
+        "SELECT pgp_pub_encrypt_bytea(payload, $1) AS packet FROM records ORDER BY packet",
+        "SELECT DISTINCT pgp_pub_encrypt_bytea(payload, $1) FROM records",
+        "SELECT pgp_key_id(pgp_pub_encrypt_bytea(payload, $1)) FROM records",
+        "SELECT visits FROM records WHERE pgp_pub_encrypt_bytea(payload, $1) IS NOT NULL",
+    }) |replayed| {
+        var denied = try local.sql_compiler.compile(a, replayed, .{});
+        defer denied.deinit();
+        try std.testing.expect(!directRead(denied.statement));
+    }
 }

@@ -1329,6 +1329,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_command_producer_run.step.dependOn(&sql_command_producer_audit.step);
     b.step("antfly-sql-command-producer-test", "Qualify durable SQL source permits, exact control delivery and native cold retirement")
         .dependOn(&sql_command_producer_run.step);
+    const managed_relation_tests = b.addTest(.{
+        .root_module = api_http_runtime_test_mod,
+        .filters = &.{"api.sql.execution.managed_relation."},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const managed_relation_run = addCuratedTestRunArtifact(b, managed_relation_tests, managed_relation_tests.filters);
+    managed_relation_run.addArg("--require-no-skips");
+    b.step("antfly-sql-managed-relation-test", "Verify managed SQL projection grants, pgcrypto operands and protected row materialization")
+        .dependOn(&managed_relation_run.step);
     const sql_read_admission_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = api_http_runtime_test_mod, .filters = &.{"SQL statement read admission"} });
     const sql_view_authority_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,

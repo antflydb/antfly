@@ -6688,7 +6688,21 @@ def test_managed_update_ticket_recovery(statement, params, tag):
     )
 
 
-def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
+def test_clustered_managed_relational_range_reads(
+    managed_enrollment_cluster, monkeypatch
+):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from test_pgcrypto import _postgres_reference, _recipient_packets
+
+    key = rsa.generate_private_key(
+        public_exponent=65537, key_size=3072
+    ).private_numbers()
+    recipient, secret, _ = _recipient_packets(key.public_numbers.n, key.d, key.p, key.q)
+    # The base cluster test needs no PostgreSQL installation. An explicit
+    # oracle also checks the decrypted bytes on either side of failover.
+    oracle = (
+        _postgres_reference(monkeypatch) if os.environ.get("ANTFLY_PG_BIN") else None
+    )
     psycopg = pytest.importorskip("psycopg")
     load_rows = int(os.environ.get("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "0"))
     wide_join = os.environ.get("ANTFLY_MANAGED_WIDE_JOIN") == "1"
@@ -7279,6 +7293,31 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
                 (pgp_text,),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def export_native(public_key=recipient):
+            # Only recipient selection reads a managed value. The payload
+            # is public, but the presence of a packet reveals the match.
+            return reads.execute(
+                "SELECT pgp_pub_encrypt_bytea(n.notes, CASE WHEN r.notes = %s THEN %s::bytea END) "
+                "FROM range_native n JOIN range_records r ON n.id = r._id ORDER BY n.score",
+                (rows[0][2], public_key),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def export_join():
+            # Both relations supply private inputs, including the recipient
+            # selector. An absent or rejected recipient must yield SQL NULL.
+            return reads.execute(
+                "SELECT pgp_pub_encrypt(convert_from(CASE WHEN r.visits = 3 THEN l.notes END, 'UTF8'), %s::bytea), "
+                "pgp_pub_encrypt_bytea(r.notes, CASE WHEN l.notes = %s THEN %s::bytea END, "
+                "'cipher-algo=aes256') "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (recipient, label_marker, recipient),
                 binary=True,
                 prepare=True,
             ).fetchall()
@@ -7974,6 +8013,29 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 binary=True,
                 prepare=True,
             ).fetchone() == (pgp_text, rows[0][2])
+            native_packets = read_mixed(export_native)
+            assert native_packets[0][0] and native_packets[1:] == [(None,)]
+            exported = read_mixed(export_join)
+            assert exported[1:] == [(None, None), (None, None)]
+            again = read_mixed(export_join)
+            for packet, fresh in zip(exported[0], again[0], strict=True):
+                assert packet and fresh and packet != fresh
+                assert reads.execute(
+                    "SELECT pgp_key_id(%s) = pgp_key_id(%s)",
+                    (packet, recipient),
+                    prepare=True,
+                ).fetchone() == (True,)
+            if oracle:
+                with oracle() as reference:
+                    reference.execute("CREATE EXTENSION pgcrypto")
+                    assert reference.execute(
+                        "SELECT pgp_pub_decrypt_bytea(%s,%s)",
+                        (native_packets[0][0], secret),
+                    ).fetchone() == (b"public-code",)
+                    assert reference.execute(
+                        "SELECT pgp_pub_decrypt(%s,%s), pgp_pub_decrypt_bytea(%s,%s)",
+                        (exported[0][0], secret, exported[0][1], secret),
+                    ).fetchone() == (label_marker.decode(), rows[0][2])
             configured = read_mixed(encrypt_options)
             assert configured[1:] == [(None,), (None,)]
             assert open_packet(configured[0][0]) == rows[0][2]
@@ -8236,6 +8298,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_armor,
             protected_pgp,
             encrypt_join,
+            export_join,
             encrypt_options,
             protected_text,
             protected_escape,
@@ -8369,6 +8432,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_armor,
             protected_pgp,
             encrypt_join,
+            export_join,
             encrypt_options,
             protected_text,
             protected_escape,
@@ -9180,7 +9244,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         # disclose whether the supplied application password was correct.
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             packet_only(wrong_password)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            export_native(b"invalid recipient")
         for query in (
+            export_native,
             payload_only,
             packet_only,
             encrypt_packet,
@@ -9190,6 +9257,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_armor,
             protected_pgp,
             encrypt_join,
+            export_join,
             encrypt_options,
             protected_text,
             protected_escape,
