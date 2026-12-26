@@ -575,48 +575,81 @@ fn captureFailurePriority(turn: *const CaptureQueue.Turn, err: anyerror) u8 {
     };
 }
 
-/// Each task owns one participant and releases its fence before returning.
-/// For physical intervals, defer every proof until all tasks have joined.
-/// Logical windows may certify their retained prefix independently.
+/// Each lane claims one participant at a time. A slow owner can occupy its
+/// own lane but cannot stop the others from capturing later ranges. Release
+/// each fence before claiming more work. Physical interval validation and
+/// reader ownership transfer still happen only after the join.
 fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, participants: []const Participant(Pin), readers: []Reader(Pin), pinned: *usize, opts: Options, pool: *ParallelCapture) !void {
-    const Slot = struct {
+    try opts.check();
+    std.debug.assert(pinned.* == 0 and participants.len == readers.len);
+    const width = @min(pool.width, participants.len);
+    if (width == 0) return;
+    const Work = struct {
+        parts: []const Participant(Pin),
+        destinations: []Reader(Pin),
+        ready: []bool,
+        next: std.atomic.Value(usize),
+
+        fn claim(self: *@This()) ?usize {
+            const i = self.next.fetchAdd(1, .monotonic);
+            return if (i < self.parts.len) i else null;
+        }
+    };
+    const Lane = struct {
         turn: CaptureQueue.Turn = .{},
         failure: ?anyerror = null,
-        ready: bool = false,
         finished: u64 = 0,
-        submitted: u64 = 0,
+        longest_ns: u64 = 0,
+        longest_group: u64 = 0,
         queue_ns: u64 = 0,
         cpu_ns: ?u64 = null,
         lock_ns: u64 = 0,
+        backoff_ns: u64 = 0,
 
-        fn run(slot: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator, profile: bool) void {
+        fn run(lane: *@This(), work: *Work, first: usize, config: Options, a: std.mem.Allocator, submitted: ?u64) void {
             var local = config;
-            local.capture_turn = &slot.turn;
-            const start = if (profile) time.monotonicNs() else 0;
-            const trace = @import("antfly_local_sources").api_query_contract.operation_trace;
-            const cpu = if (profile) time.threadCpuNs() else null;
-            const locks = if (profile) trace.lockWaitTotal() else 0;
-            if (profile) {
-                slot.turn.phase_start = start;
-                slot.queue_ns = start -| slot.submitted;
-            }
-            defer if (profile) {
-                slot.turn.stopPhase();
-                slot.finished = time.monotonicNs();
-                slot.lock_ns = trace.lockWaitTotal() -% locks;
-                if (cpu) |before| {
-                    if (time.threadCpuNs()) |after| slot.cpu_ns = after -| before;
+            local.capture_turn = &lane.turn;
+            var index = first;
+            var queued = submitted;
+            while (true) {
+                const part = work.parts[index];
+                const profile = queued != null;
+                const start = if (profile) time.monotonicNs() else 0;
+                const trace = @import("antfly_local_sources").api_query_contract.operation_trace;
+                const cpu = if (profile) time.threadCpuNs() else null;
+                const locks = if (profile) trace.lockWaitTotal() else 0;
+                const backoff = lane.turn.capture_wait_ns;
+                if (profile) lane.turn.phase_start = start;
+                lane.turn.enter(.admit, part.group_id);
+                lane.capture(part, &work.destinations[index], local, a) catch |err| {
+                    lane.failure = err;
+                    // Already assigned work must join, including the other
+                    // initial lanes. No unclaimed range needs a new lease.
+                    work.next.store(work.parts.len, .monotonic);
+                };
+                if (profile) {
+                    lane.turn.stopPhase();
+                    lane.finished = time.monotonicNs();
+                    const elapsed = lane.finished -| queued.?;
+                    if (elapsed >= lane.longest_ns) {
+                        lane.longest_ns = elapsed;
+                        lane.longest_group = part.group_id;
+                        lane.queue_ns = start -| queued.?;
+                        lane.lock_ns = trace.lockWaitTotal() -% locks;
+                        lane.cpu_ns = if (cpu) |before| if (time.threadCpuNs()) |after| after -| before else null else null;
+                        lane.backoff_ns = lane.turn.capture_wait_ns -| backoff;
+                    }
+                    queued = lane.finished;
                 }
-            };
-            slot.turn.enter(.admit, part.group_id);
-            slot.capture(part, dest, local, a) catch |err| {
-                slot.failure = err;
-            };
+                if (lane.failure != null) return;
+                work.ready[index] = true;
+                index = work.claim() orelse return;
+            }
         }
-        fn capture(slot: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator) !void {
+
+        fn capture(_: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator) !void {
             try config.check();
             dest.* = try captureWindow(Pin, a, part, config, config.required_lineage == null, !replacing or !part.recapturable);
-            slot.ready = true;
         }
     };
     const profile = if (opts.capture_turn) |turn| turn.phase_start != null else false;
@@ -624,70 +657,65 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
     defer if (profile) {
         opts.capture_turn.?.phase_start = time.monotonicNs();
     };
-    var start: usize = 0;
-    while (start < participants.len) : (start += pool.width) {
-        try opts.check();
-        const end = @min(start + pool.width, participants.len);
-        var batch: [4]Slot = @splat(.{});
-        const slots = batch[0 .. end - start];
-        var group: std.Io.Group = .init;
-        const wave_start = if (profile) time.monotonicNs() else 0;
-        for (slots, participants[start..end], readers[start..end]) |*slot, part, *dest| {
-            if (profile) slot.submitted = time.monotonicNs();
-            group.async(pool.io, Slot.run, .{ slot, part, dest, opts, pool.memory.allocator(), profile });
+    const a = pool.memory.allocator();
+    var inline_ready: [64]bool = undefined;
+    const ready = if (participants.len <= inline_ready.len) inline_ready[0..participants.len] else try a.alloc(bool, participants.len);
+    defer if (participants.len > inline_ready.len) a.free(ready);
+    @memset(ready, false);
+    var work = Work{ .parts = participants, .destinations = readers, .ready = ready, .next = .init(width) };
+    var lanes: [4]Lane = @splat(.{});
+    var group: std.Io.Group = .init;
+    const submitted = if (profile) time.monotonicNs() else null;
+    for (lanes[0..width], 0..) |*lane, i| {
+        group.async(pool.io, Lane.run, .{ lane, &work, i, opts, a, submitted });
+    }
+    var failure: ?anyerror = null;
+    group.await(pool.io) catch |err| {
+        failure = err;
+    };
+    // Compact successful pins only on failure, in route order. A canceled
+    // lane may leave holes even when another lane reached the last range.
+    for (ready, 0..) |ok, i| {
+        if (!ok) continue;
+        if (pinned.* != i) readers[pinned.*] = readers[i];
+        pinned.* += 1;
+    }
+    var priority: u8 = if (failure == null) 0 else std.math.maxInt(u8);
+    var last = &lanes[0];
+    for (lanes[0..width]) |*lane| {
+        if (lane.finished > last.finished) last = lane;
+        if (opts.capture_turn) |turn| {
+            turn.window_retries +|= lane.turn.window_retries;
+            for (&turn.capture_failures, lane.turn.capture_failures) |*sum, n| sum.* +|= n;
         }
-        // Even a cancelled join must drain and account for every successful
-        // sibling. Compact those pins into the outer unwind prefix on error.
-        var failure: ?anyerror = null;
-        group.await(pool.io) catch |err| {
-            failure = err;
-        };
-        // A failed join takes precedence regardless of sibling order.
-        var priority: u8 = if (failure == null) 0 else std.math.maxInt(u8);
-        var last_finished: usize = 0;
-        for (slots, start..) |*slot, i| {
-            if (slot.finished > slots[last_finished].finished) last_finished = i - start;
-            if (opts.capture_turn) |turn| {
-                turn.window_retries +|= slot.turn.window_retries;
-                for (&turn.capture_failures, slot.turn.capture_failures) |*sum, n| sum.* +|= n;
-            }
-            if (slot.ready) {
-                if (pinned.* != i) readers[pinned.*] = readers[i];
-                pinned.* += 1;
-            } else {
-                // A busy sibling must not hide a permanent denial.
-                const cause = slot.failure orelse error.Cancelled;
-                const next = captureFailurePriority(&slot.turn, cause);
-                if (priority >= next) continue;
-                priority = next;
-                failure = cause;
-                if (opts.capture_turn) |turn| turn.enter(slot.turn.phase, slot.turn.group);
-            }
+        if (lane.failure) |cause| {
+            const next = captureFailurePriority(&lane.turn, cause);
+            if (priority >= next) continue;
+            priority = next;
+            failure = cause;
+            if (opts.capture_turn) |turn| turn.enter(lane.turn.phase, lane.turn.group);
         }
-        // Follow the worker that actually completed the wave, including
-        // a late start. Dispatch and join overhead remain residual time.
-        if (profile) {
-            const turn = opts.capture_turn.?;
-            const last = &slots[last_finished].turn;
-            const elapsed = slots[last_finished].finished -| wave_start;
-            if (elapsed > turn.slowest_wave_ns) {
-                turn.slowest_wave_shard = participants[start + last_finished].group_id;
-                turn.slowest_wave_ns = elapsed;
-                // All four measures describe the same worker, even if
-                // another sibling waited longer to start.
-                turn.slowest_wave_queue_ns = slots[last_finished].queue_ns;
-                turn.slowest_wave_cpu_ns = slots[last_finished].cpu_ns;
-                turn.slowest_wave_lock_ns = slots[last_finished].lock_ns;
-                turn.slowest_wave_backoff_ns = last.capture_wait_ns;
-            }
-            for (&turn.phase_ns, last.phase_ns) |*ns, value| ns.* +|= value;
-            turn.capture_wait_ns +|= last.capture_wait_ns;
-            turn.alignment_wait_ns +|= last.alignment_wait_ns;
+    }
+    if (profile) {
+        // Sum phases only on the last lane. Attribute its longest capture
+        // to one shard, including only that shard's waits and CPU.
+        const turn = opts.capture_turn.?;
+        if (last.longest_ns > turn.slowest_wave_ns) {
+            turn.slowest_wave_shard = last.longest_group;
+            turn.slowest_wave_ns = last.longest_ns;
+            turn.slowest_wave_queue_ns = last.queue_ns;
+            turn.slowest_wave_cpu_ns = last.cpu_ns;
+            turn.slowest_wave_lock_ns = last.lock_ns;
+            turn.slowest_wave_backoff_ns = last.backoff_ns;
         }
-        if (failure) |err| return err;
-        for (readers[start..end]) |*entry| {
-            if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
-        }
+        for (&turn.phase_ns, last.turn.phase_ns) |*ns, value| ns.* +|= value;
+        turn.capture_wait_ns +|= last.turn.capture_wait_ns;
+        turn.alignment_wait_ns +|= last.turn.alignment_wait_ns;
+    }
+    if (failure) |err| return err;
+    if (pinned.* != participants.len) return error.Cancelled;
+    for (readers) |*entry| {
+        if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
     }
 }
 
@@ -3325,5 +3353,80 @@ test "retained read client search cohort drains timeline siblings on failed admi
         } else try std.testing.expectError(if (trial == 0) error.ReadUnavailable else error.IndexRebuilding, attempt);
         try std.testing.expectEqual(1, second.validated);
         try std.testing.expectEqual(0, first.pinned + second.pinned + first.held + second.held);
+    }
+}
+
+test "retained read client search cohort advances past a blocked owner and unwinds holes" {
+    const Probe = struct {
+        owner: Fixture.Owner,
+        reached: *std.atomic.Value(bool),
+        io: std.Io,
+        outcome: enum { deliver, reject, cancel },
+
+        fn admit(ptr: *anyopaque) !void {
+            const owner = Fixture.Owner.get(ptr);
+            const self: *@This() = @fieldParentPtr("owner", owner);
+            if (owner.id == 2) {
+                // A barrier after the first pair would stop owner 65 from
+                // ever starting. Exercise both successful and failed joins.
+                const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + 5 * std.time.ns_per_s;
+                while (!self.reached.load(.acquire)) {
+                    if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) return error.Timeout;
+                    try self.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+                }
+                switch (self.outcome) {
+                    .deliver => {},
+                    .reject => return error.NotLeader,
+                    .cancel => return error.Cancelled,
+                }
+            }
+            try Fixture.Owner.admit(ptr);
+        }
+
+        fn pin(ptr: *anyopaque, a: std.mem.Allocator, fence: Fence) !Reader(Fixture.Pin) {
+            const owner = Fixture.Owner.get(ptr);
+            const self: *@This() = @fieldParentPtr("owner", owner);
+            const reader = try Fixture.Owner.pin(ptr, a, fence);
+            if (owner.id == 65) self.reached.store(true, .release);
+            return reader;
+        }
+    };
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .async_limit = .limited(4) });
+    defer threaded.deinit();
+    const pool = try ParallelCapture.create(a, threaded.io(), 2);
+    defer pool.destroy();
+    for ([_]@FieldType(Probe, "outcome"){ .deliver, .reject, .cancel }) |outcome| {
+        const rejected = outcome != .deliver;
+        var reached = std.atomic.Value(bool).init(false);
+        var states: [65]Fixture = @splat(.{ .independent = true, .width = 1 });
+        var probes: [65]Probe = undefined;
+        var parts: [65]Participant(Fixture.Pin) = undefined;
+        var readers: [65]Reader(Fixture.Pin) = undefined;
+        for (&parts, &probes, &states, 1..) |*part, *probe, *state, id| {
+            const window = visibility_clock.Window.init(@splat(1), @splat(@intCast(id)), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(8) }, 5, 6);
+            state.windows = .{ window, window };
+            probe.* = .{ .owner = .{ .state = state, .id = id }, .io = threaded.io(), .reached = &reached, .outcome = outcome };
+            part.* = probe.owner.participant("", null);
+            part.admit = Probe.admit;
+            part.pin = Probe.pin;
+        }
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        var pinned: usize = 0;
+        {
+            defer releaseReaders(Fixture.Pin, readers[0..pinned]);
+            const result = captureIndependentWindows(Fixture.Pin, false, &parts, &readers, &pinned, opts, pool);
+            switch (outcome) {
+                .deliver => try result,
+                .reject => try std.testing.expectError(error.NotLeader, result),
+                .cancel => try std.testing.expectError(error.Cancelled, result),
+            }
+            try std.testing.expectEqual(@as(usize, if (rejected) 64 else 65), pinned);
+            for (readers[0..pinned], 1..) |entry, id| {
+                try std.testing.expectEqual(id + @as(usize, @intFromBool(rejected and id >= 2)), entry.proof.group_id);
+            }
+        }
+        for (&states) |*state| try std.testing.expectEqual(0, state.held + state.pinned);
     }
 }
