@@ -117,6 +117,36 @@ def request(cluster, node, method, path, body=None, *, signed=True, headers=None
         time.sleep(0.1)
 
 
+def recovery_snapshot(cluster, node, deadline):
+    """Read the authoritative catalog within the recovery poll's existing budget."""
+    path = "/internal/v1/catalog/linearizable-snapshot"
+    uri = cluster.cluster[str(node)]["orchestration_url"] + path
+    headers = {
+        "Content-Type": "application/json",
+        "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
+    }
+    for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, ("catalog snapshot deadline", node)
+        status, body, response = json_response(
+            uri, "POST", {}, headers=headers, timeout=min(8, remaining)
+        )
+        if status == 200:
+            return json.loads(body)
+        # The same authority hint on a mutation can mean unknown outcome.
+        # Restrict this retry to this read-only endpoint.
+        delay = response.get("Retry-After", "")
+        assert (
+            status == 503
+            and response.get("X-Antfly-Metadata-Not-Leader") == "true"
+            and delay.isdecimal()
+            and attempt < 2
+            and time.monotonic() + int(delay) < deadline
+        ), (node, status, body[:300])
+        print(f"Retrying catalog snapshot on voter {node} after {delay}s", flush=True)
+        time.sleep(int(delay))
+
+
 def json_request(uri, method, body=None, *, headers=None, timeout=8):
     status, payload, _ = json_response(
         uri, method, body, headers=headers, timeout=timeout
@@ -5719,11 +5749,8 @@ def assert_initial_placement(
         deadline = started + 60 + snapshot_repair_mib * (3 if rebuilding_index else 1)
         last_read = None
         while time.monotonic() < deadline:
-            status, body = request(cluster, node, "POST", admin_route, {})
-            assert status == 200, (status, body)
-            restarted = {
-                store["store_id"]: store for store in json.loads(body)["stores"]
-            }
+            snapshot = recovery_snapshot(cluster, node, deadline)
+            restarted = {store["store_id"]: store for store in snapshot["stores"]}
             if all(
                 voter in restarted
                 and restarted[voter]["reporter_incarnation"]
@@ -7173,7 +7200,7 @@ def assert_initial_placement(
             )
 
     @contextmanager
-    def unavailable_voter(voter, group, missing, expected):
+    def unavailable_voter(voter, group, missing, expected, *, replacement=None):
         # Only move files while the voter is offline. Keep the admission
         # marker and projection in place so restart must recover, never seed.
         assert processes[voter].poll() is not None
@@ -7184,6 +7211,10 @@ def assert_initial_placement(
                 assert not saved.exists()
                 path.rename(saved)
                 parked.append((path, saved))
+            if replacement is not None:
+                (path,) = missing
+                with path.open("xb") as f:
+                    f.write(replacement)
             offset = logs[voter].stat().st_size
             start_data(voter)
             message = (
@@ -7199,13 +7230,17 @@ def assert_initial_placement(
                 )
                 time.sleep(0.1)
             yield
+            assert processes[voter].poll() is None, logs[voter].read_text()[-2500:]
         finally:
             if processes[voter].poll() is None:
                 processes[voter].kill()
             processes[voter].wait(timeout=15)
             for path, saved in reversed(parked):
-                assert not path.exists(), path
-                saved.rename(path)
+                if replacement is None:
+                    assert not path.exists(), path
+                else:
+                    assert path.read_bytes() == replacement, path
+                saved.replace(path)
 
     def assert_mounted_compaction(stores, group, read_path, *, mode):
         competing = mode == "concurrent-compaction"
@@ -7431,14 +7466,37 @@ def assert_initial_placement(
             (selector,) = selectors(local)
             selection = selector.read_bytes()
             selected = selector.parent / f"quepaxa-wal-{selection[4:20].hex()}"
-            cursor = selected_checkpoint_dir(selector.parent) / "quepaxa-applied.v1"
-            for path, expected_error in (
-                (selected / "wal", "MissingReplicaLog"),
-                (selected / "quepaxa-compaction-snapshot.v1", "MissingReplicaLog"),
-                (cursor, "ApplicationSnapshotRecoveryRequired"),
+            checkpoint = selected_checkpoint_dir(selector.parent)
+            cursor = checkpoint / "quepaxa-applied.v1"
+            results = checkpoint / "quepaxa-results.v2"
+            archive = checkpoint / "quepaxa-results-prefix.v1"
+            snapshot = selected / "quepaxa-compaction-snapshot.v1"
+            # Checksum failures must never select an earlier generation.
+            # Preserve every original file for the subsequent cold quorum.
+            damaged = selection[:-1] + bytes([selection[-1] ^ 1])
+            for path, expected_error, replacement in (
+                (selected / "wal", "MissingReplicaLog", None),
+                (snapshot, "MissingReplicaLog", None),
+                (cursor, "ApplicationSnapshotRecoveryRequired", None),
+                (results, "ApplicationSnapshotRecoveryRequired", None),
+                (archive, "ApplicationSnapshotRecoveryRequired", None),
+                (selector, "InvalidVoterWalGeneration", damaged),
+                (cursor, "InvalidApplicationCheckpoint", b"truncated"),
+                (archive, "InvalidApplicationResult", b"truncated"),
+                (
+                    results,
+                    "InvalidApplicationResultsLength",
+                    results.read_bytes() + bytes(129),
+                ),
+                (snapshot, "InvalidApplicationSnapshot", b"truncated"),
             ):
-                with unavailable_voter(local, group, (path,), expected_error):
-                    assert selector.read_bytes() == selection
+                with unavailable_voter(
+                    local, group, (path,), expected_error, replacement=replacement
+                ):
+                    assert selector.read_bytes() == (
+                        damaged if path == selector else selection
+                    )
+                    assert not (selector.parent / "wal").exists()
                 assert selector.read_bytes() == selection
 
         expected = 2 + len(scheduled_retries)
@@ -9985,7 +10043,7 @@ def assert_initial_placement(
                 body,
             )
 
-        def applied_index(voter):
+        def applied_index(voter, deadline):
             if quepaxa_data:
                 replica = (
                     cluster.root
@@ -9998,14 +10056,11 @@ def assert_initial_placement(
                 return quepaxa_applied_index(
                     selected_checkpoint_dir(replica) / "quepaxa-applied.v1"
                 )
-            status, body = request(cluster, node, "POST", admin_route, {})
-            if status == 503:
-                return 0
-            assert status == 200, (status, body)
+            snapshot = recovery_snapshot(cluster, node, deadline)
             return next(
                 (
                     int(report["raft_applied_index"])
-                    for store in json.loads(body)["stores"]
+                    for store in snapshot["stores"]
                     if store["store_id"] == voter
                     for report in store.get("group_statuses", [])
                     if report["group_id"] == group
@@ -10016,7 +10071,7 @@ def assert_initial_placement(
         def await_applied(voter, minimum):
             deadline = time.monotonic() + 35
             while True:
-                observed = applied_index(voter)
+                observed = applied_index(voter, deadline)
                 if observed >= minimum:
                     return observed
                 assert time.monotonic() < deadline, (voter, observed, minimum)
@@ -10034,9 +10089,7 @@ def assert_initial_placement(
             assert status == 201, (status, body)
             deadline = time.monotonic() + 30
             while True:
-                status, body = request(cluster, node, "POST", admin_route, {})
-                assert status == 200, (status, body)
-                snapshot = json.loads(body)
+                snapshot = recovery_snapshot(cluster, node, deadline)
                 table = next(t for t in snapshot["tables"] if t["name"] == companion)
                 sibling = next(
                     (
@@ -10065,7 +10118,7 @@ def assert_initial_placement(
                 f"/db/v1/tables/{companion}/batch",
             )
 
-        initial_cut = applied_index(writer)
+        initial_cut = applied_index(writer, time.monotonic() + 10)
         write_batch(
             {
                 "inserts": {
@@ -10099,27 +10152,32 @@ def assert_initial_placement(
         write_batch({"deletes": ["removed"]})
         # The writer must report every new operation applied before going down.
         acknowledged_cut = await_applied(writer, baseline + len(rows) + 2)
-        assert applied_index(lagging) < acknowledged_cut
+        assert applied_index(lagging, time.monotonic() + 10) < acknowledged_cut
 
         if voter_rejoin == "missing-log":
             replica_root = cluster.root / f"data-{lagging}" / "data" / "replicas"
             replica = replica_root / f"group-{group}" / f"node-{lagging}"
             assert (replica_root / f"quepaxa-data-admitted-{group}").is_file()
-            assert (selected_checkpoint_dir(replica) / "quepaxa-applied.v1").is_file()
+            cursor = selected_checkpoint_dir(replica) / "quepaxa-applied.v1"
+            original = cursor.read_bytes()
+            damaged = original[:-1] + bytes([original[-1] ^ 1])
             journal = replica / "wal"
-            with unavailable_voter(lagging, group, (journal,), "MissingReplicaLog"):
-                restarted = await_data_restarts(
-                    stores, (lagging,), read_path("anchor", companion), 42
-                )
-            with unavailable_voter(
-                lagging,
-                group,
-                (journal, replica / "quepaxa-serving.v1"),
-                "InvalidReplicaEnrollment",
+            for paths, expected_error, replacement in (
+                ((journal,), "MissingReplicaLog", None),
+                (
+                    (journal, replica / "quepaxa-serving.v1"),
+                    "InvalidReplicaEnrollment",
+                    None,
+                ),
+                ((cursor,), "InvalidApplicationCheckpoint", damaged),
             ):
-                stores = await_data_restarts(
-                    restarted, (lagging,), read_path("anchor", companion), 42
-                )
+                with unavailable_voter(
+                    lagging, group, paths, expected_error, replacement=replacement
+                ):
+                    stores = await_data_restarts(
+                        stores, (lagging,), read_path("anchor", companion), 42
+                    )
+            assert cursor.read_bytes() == original
             with unavailable_voter(lagging, group, (replica,), "MissingReplicaLog"):
                 processes[writer].kill()
                 processes[writer].wait(timeout=15)

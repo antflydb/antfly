@@ -33,6 +33,8 @@ from hosted_catalog_recovery import (
     placement_intents_complete,
     read_cold_receipt,
     read_mixed_document,
+    recovery_snapshot,
+    request,
     write_failure_evidence,
 )
 from hosted_failover_comparison import (
@@ -44,6 +46,61 @@ from hosted_failover_comparison import (
     trial_metrics,
     verify,
 )
+
+
+class RecoverySnapshotTests(unittest.TestCase):
+    unavailable = (
+        503,
+        b"metadata authority unavailable",
+        {
+            "X-Antfly-Metadata-Not-Leader": "true",
+            "Retry-After": "1",
+        },
+    )
+
+    def setUp(self):
+        self.cluster = Mock(cluster={"1": {"orchestration_url": "http://node"}})
+        for name in ("service_token", "json_response", "time.sleep", "time.monotonic"):
+            mock = patch("hosted_catalog_recovery." + name)
+            setattr(self, name.split(".")[-1], mock.start())
+            self.addCleanup(mock.stop)
+        self.monotonic.return_value = 10
+
+    def test_authority_read_retries_with_remaining_time(self):
+        self.monotonic.side_effect = [10, 10, 11]
+        self.json_response.side_effect = [self.unavailable, (200, b'{"tables":[]}', {})]
+        self.assertEqual(recovery_snapshot(self.cluster, 1, 13), {"tables": []})
+        self.sleep.assert_called_once_with(1)
+        for call, timeout in zip(
+            self.json_response.call_args_list, [3, 2], strict=True
+        ):
+            self.assertEqual(
+                call.args,
+                ("http://node/internal/v1/catalog/linearizable-snapshot", "POST", {}),
+            )
+            self.assertEqual(call.kwargs["timeout"], timeout)
+
+    def test_no_retry_without_hint_or_time_for_another_read(self):
+        for reply in ((503, b"busy", {}), self.unavailable):
+            self.json_response.return_value = reply
+            with self.assertRaises(AssertionError):
+                recovery_snapshot(self.cluster, 1, 11)
+        self.assertEqual(self.json_response.call_count, 2)
+        self.sleep.assert_not_called()
+
+    def test_persistent_refusal_is_bounded(self):
+        self.json_response.return_value = self.unavailable
+        with self.assertRaises(AssertionError):
+            recovery_snapshot(self.cluster, 1, 60)
+        self.assertEqual(self.json_response.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
+
+    def test_authority_hint_cannot_retry_an_ambiguous_table_create(self):
+        self.json_response.return_value = self.unavailable
+        result = request(self.cluster, 1, "POST", "/internal/v1/tables/companion", {})
+        self.assertEqual(result, self.unavailable[:2])
+        self.json_response.assert_called_once()
+        self.sleep.assert_not_called()
 
 
 class ComparisonTests(unittest.TestCase):

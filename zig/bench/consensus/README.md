@@ -653,14 +653,29 @@ row, the updated value and the deletion through its API.
 
 Use `--voter-log-loss --quepaxa-data` in place of
 `--voter-rejoin --quepaxa-data` to take the lagging voter's journal offline,
-then repeat with its local serving marker also missing. The durable admission
-marker remains in place. The voter must leave the missing files absent and
-serve a strong read on a separate shard. Finally, the fixture takes the entire
-shard directory offline and checks that the missing log cannot supply a vote.
+then repeat with its local serving marker also missing. A third restart
+flips one bit in the application cursor checksum. The durable admission
+marker remains in place. During each fault the voter must preserve the
+affected files in their observed state and serve a strong read on a separate
+shard. Finally, the fixture takes the entire shard directory offline and
+checks that the missing log cannot supply a vote.
 With just one healthy voter left for that shard, a strong read must fail.
 A separate shard on the same servers must still serve strong reads and
 acknowledge a write. The fixture returns the original shard directory and
 verifies catch-up.
+
+A truncated application cursor previously caused the entire data process to
+exit during startup. With the December 25 macOS arm64 stripped Debug build
+(SHA-256 `d67d1cdb82d6a40e21701816e4d4cbc3d0fe62e68977f0d3072cd328755a9d15`),
+the damaged voter stayed unmounted. Both engines passed rejoin and QuePaxa
+passed three log-loss runs. Two compaction runs recovered 174 and 122
+acknowledged writes after ten restart faults each.
+
+One earlier run stopped before fault injection when the placement poll
+received HTTP 503. The recovery fixture now makes at most three attempts
+to read the linearizable snapshot within the poll deadline, honoring the
+server's authority and retry headers. The seven repeated runs needed no
+such retries. The original authority refusal remains unexplained.
 
 On December 25, the macOS arm64 stripped Debug server (SHA-256
 `16acba2ab07319f1411887143cb7c28d49fa67115fad7c02684694fd31d267ea`)
@@ -3159,9 +3174,12 @@ Use `--mounted-compaction` with the same binaries to exercise
 distinct documents with 8 KiB of generated payload each, stops a peer, and
 checks that the local voter defers cutover. Eight clients issue identified
 increments and strong reads against that voter while the peer comes back
-and compaction publishes. The harness takes the selected journal,
-snapshot and application cursor offline in separate restarts. Each restart
-must leave the shard unavailable and preserve the selected generation.
+and compaction publishes. The harness then restarts the voter with one
+fault at a time. It removes the selected WAL, snapshot, application cursor,
+result journal and receipt archive in separate runs. It also corrupts the
+selector checksum, truncates the cursor, archive and snapshot, and appends
+more than one frame to the result journal. Each restart must leave the shard
+unavailable, preserve the on-disk evidence and avoid creating a fallback WAL.
 After restoring the files and cold-starting a data majority, the harness
 retries every client increment and checks both voters' counters and the
 original seeded documents.

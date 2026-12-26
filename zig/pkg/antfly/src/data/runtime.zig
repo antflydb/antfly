@@ -33340,9 +33340,24 @@ pub const DataServer = struct {
                         std.log.warn("QuePaxa replica open deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;
                 },
-                error.MissingReplicaLog, error.InvalidReplicaEnrollment, error.InvalidVoterWalGeneration, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
-                    // A missing or incomplete local WAL cannot vote. Leave
-                    // the route unavailable and retry on reconciliation.
+                error.MissingReplicaLog,
+                error.InvalidReplicaEnrollment,
+                error.InvalidVoterWalGeneration,
+                error.ApplicationSnapshotRecoveryRequired,
+                error.InvalidApplicationCheckpoint,
+                error.InvalidApplicationSnapshot,
+                error.InvalidApplicationResult,
+                error.InvalidApplicationResultsLength,
+                error.IncompleteHandoff,
+                error.HandoffUnavailable,
+                error.ApplyBudgetExhausted,
+                error.Timeout,
+                error.DeadlineExceeded,
+                error.UnknownPeer,
+                => {
+                    // Keep this voter unmounted until its WAL, projection and
+                    // receipts verify together. A damaged local checkpoint
+                    // must not prevent reconciliation of unrelated shards.
                     if (host.reportMissingLog(id.*))
                         std.log.warn("QuePaxa shard unavailable group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;
