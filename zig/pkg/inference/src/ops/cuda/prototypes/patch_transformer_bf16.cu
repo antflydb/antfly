@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <mma.h>
 #include <stdint.h>
 #include "../kernels/row_program.cuh"
 
@@ -78,58 +79,131 @@ extern "C" __global__ void antfly_apply_patch_rotary_bf16(__nv_bfloat16* q, __nv
     }
 }
 
-// 64 queries of one head per 128-thread block, two threads per query (one
-// half of the 64 dimensions each). Blocks stage 32 keys of K and V as F32,
-// dimension d of a key at slot 2 * (d % 32) + d / 32, so a query's two
-// halves read neighbouring words. Online softmax as in the per-key form:
-// the running sums rescale only when a key raises the peak.
-extern "C" __global__ void antfly_bidirectional_attention_d64_bf16(
+// 64 queries of one head per 128-thread block, 16 per warp. Keys and values
+// arrive 32 at a time as F32 in shared memory. Each warp forms its 16x32
+// scores and adds its 16x64 share of probabilities times values on TF32
+// tensor cores (BF16 queries, keys and values are exact in TF32;
+// probabilities enter as a TF32 high part and remainder) with F32
+// accumulation. The online softmax gives each score row to a lane pair
+// (16 keys a lane). The output rows live in shared memory, where each block
+// rescales them before adding its values.
+extern "C" __global__ void __launch_bounds__(128) antfly_bidirectional_attention_d64_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, unsigned rows
 ) {
-    __shared__ float keys[32 * dim], values[32 * dim];
-    const unsigned head = blockIdx.y, half_dim = threadIdx.x & 1u, query = blockIdx.x * 64 + (threadIdx.x >> 1);
-    const size_t at = (size_t)min(query, rows - 1) * width + head * dim + half_dim * 32;
-    float qs[32], acc[32];
-#pragma unroll
-    for (unsigned d = 0; d < 32; ++d) {
-        qs[d] = f(q[at + d]);
-        acc[d] = 0;
+    using namespace nvcuda;
+    constexpr unsigned Rows = 64, Keys = 32;
+    __shared__ __align__(32) float keys[Keys * dim];
+    __shared__ __align__(32) float values[Keys * dim];
+    __shared__ __align__(32) float scores[Rows * Keys];
+    __shared__ __align__(32) float output[Rows * dim];
+    __shared__ float peaks[Rows], totals[Rows];
+    const unsigned head = blockIdx.y, first = blockIdx.x * Rows, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    // Stage the block's queries, prescaled by 1/8 (exact), through `output`.
+    for (unsigned i = threadIdx.x; i < Rows * dim; i += blockDim.x) {
+        const unsigned row = first + i / dim;
+        output[i] = row < rows ? f(q[(size_t)row * width + head * dim + i % dim]) * 0.125f : 0.0f;
     }
-    float max_score = -INFINITY, sum = 0;
-    for (unsigned start = 0; start < rows; start += 32) {
+    if (threadIdx.x < Rows) {
+        peaks[threadIdx.x] = -INFINITY;
+        totals[threadIdx.x] = 0;
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> query[dim / 8];
+    float* const own = output + warp * 16 * dim;
+    float* const own_scores = scores + warp * 16 * Keys;
+#pragma unroll
+    for (unsigned d = 0; d < dim / 8; ++d) {
+        wmma::load_matrix_sync(query[d], own + d * 8, dim);
+#pragma unroll
+        for (int e = 0; e < query[d].num_elements; ++e) query[d].x[e] = wmma::__float_to_tf32(query[d].x[e]);
+    }
+    __syncwarp();
+    for (unsigned i = lane; i < 16 * dim; i += 32) own[i] = 0;
+    // This lane's half of one score row.
+    const unsigned pair_row = lane / 2, half = lane % 2, row = warp * 16 + pair_row;
+    for (unsigned start = 0; start < rows; start += Keys) {
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < 32 * dim; i += blockDim.x) {
-            const unsigned key = start + i / dim, d = i % dim, slot = (i / dim) * dim + 2 * (d % 32) + d / 32;
-            const size_t from = (size_t)key * width + head * dim + d;
-            keys[slot] = key < rows ? f(k[from]) : 0.0f;
-            values[slot] = key < rows ? f(v[from]) : 0.0f;
+        for (unsigned i = threadIdx.x; i < Keys * dim; i += blockDim.x) {
+            const unsigned key = start + i / dim;
+            const size_t from = (size_t)key * width + head * dim + i % dim;
+            keys[i] = key < rows ? f(k[from]) : 0.0f;
+            values[i] = key < rows ? f(v[from]) : 0.0f;
         }
         __syncthreads();
-        const unsigned count = min(32u, rows - start);
-        for (unsigned j = 0; j < count; ++j) {
-            const float* key_row = keys + j * dim + half_dim;
-            const float* value_row = values + j * dim + half_dim;
-            float partial = 0;
 #pragma unroll
-            for (unsigned d = 0; d < 32; ++d) partial = __fmaf_rn(qs[d], key_row[2 * d], partial);
-            const float score = (partial + __shfl_xor_sync(0xffffffffu, partial, 1)) * 0.125f;
-            const float next_max = fmaxf(score, max_score), after = __expf(score - next_max);
-            if (score > max_score) {
-                const float before = __expf(max_score - next_max);
+        for (unsigned n = 0; n < Keys; n += 16) {
+            wmma::fragment<wmma::accumulator, 16, 16, 8, float> score;
+            wmma::fill_fragment(score, 0.0f);
 #pragma unroll
-                for (unsigned d = 0; d < 32; ++d) acc[d] = __fmaf_rn(after, value_row[2 * d], acc[d] * before);
-                sum = __fmaf_rn(sum, before, after);
-            } else {
+            for (unsigned d = 0; d < dim / 8; ++d) {
+                // Column-major keys from the row-major block are K transposed.
+                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::col_major> key;
+                wmma::load_matrix_sync(key, keys + n * dim + d * 8, dim);
 #pragma unroll
-                for (unsigned d = 0; d < 32; ++d) acc[d] = __fmaf_rn(after, value_row[2 * d], acc[d]);
-                sum += after;
+                for (int e = 0; e < key.num_elements; ++e) key.x[e] = wmma::__float_to_tf32(key.x[e]);
+                wmma::mma_sync(score, query[d], key, score);
             }
-            max_score = next_max;
+            wmma::store_matrix_sync(own_scores + n, score, Keys, wmma::mem_row_major);
         }
-    }
-    if (query < rows) {
+        __syncwarp();
+        {
+            float* const line = own_scores + pair_row * Keys + half * 16;
+            float x[16], peak = -INFINITY;
 #pragma unroll
-        for (unsigned d = 0; d < 32; ++d) out[at + d] = b(acc[d] / sum);
+            for (unsigned j = 0; j < 16; ++j) {
+                x[j] = start + half * 16 + j < rows ? line[j] : -INFINITY;
+                peak = fmaxf(peak, x[j]);
+            }
+            const float previous = peaks[row];
+            const float m = fmaxf(previous, fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1)));
+            const float alpha = __expf(previous - m);
+            float sum = 0;
+#pragma unroll
+            for (unsigned j = 0; j < 16; ++j) {
+                const float weight = __expf(x[j] - m);
+                line[j] = weight;
+                sum += weight;
+            }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            float* const result = own + pair_row * dim + half * 32;
+#pragma unroll
+            for (unsigned c = 0; c < 32; ++c) result[c] *= alpha;
+            __syncwarp();
+            if (half == 0) {
+                totals[row] = __fmaf_rn(alpha, totals[row], sum);
+                peaks[row] = m;
+            }
+        }
+        __syncwarp();
+#pragma unroll
+        for (unsigned n = 0; n < dim; n += 16) {
+            wmma::fragment<wmma::accumulator, 16, 16, 8, float> acc;
+            wmma::load_matrix_sync(acc, own + n, dim, wmma::mem_row_major);
+#pragma unroll
+            for (unsigned r = 0; r < Keys; r += 8) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> prob, rest;
+                wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> value;
+                wmma::load_matrix_sync(prob, own_scores + r, Keys);
+                wmma::load_matrix_sync(value, values + r * dim + n, dim);
+                // Probabilities as a TF32 pair (high part, then the remainder).
+#pragma unroll
+                for (int e = 0; e < prob.num_elements; ++e) {
+                    const float high = wmma::__float_to_tf32(prob.x[e]);
+                    rest.x[e] = wmma::__float_to_tf32(prob.x[e] - high);
+                    prob.x[e] = high;
+                }
+#pragma unroll
+                for (int e = 0; e < value.num_elements; ++e) value.x[e] = wmma::__float_to_tf32(value.x[e]);
+                wmma::mma_sync(acc, prob, value, acc);
+                wmma::mma_sync(acc, rest, value, acc);
+            }
+            wmma::store_matrix_sync(own + n, acc, dim, wmma::mem_row_major);
+        }
+        __syncwarp();
+    }
+    for (unsigned i = lane; i < 16 * dim; i += 32) {
+        const unsigned out_row = first + warp * 16 + i / dim;
+        if (out_row < rows) out[(size_t)out_row * width + head * dim + i % dim] = b(own[i] / totals[warp * 16 + i / dim]);
     }
 }
 
