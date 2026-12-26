@@ -828,3 +828,52 @@ exit during cancellation. The worker exits after removing a partially
 copied generation while the coordinator still records `cancelling`.
 A new worker confirms the signed cancellation, checks the migration
 receipt against the original active file, then starts a distinct rotation.
+
+### Physical recovery evidence and rotation retries
+
+At `9a7609a790`, the three-shard volume drill passed with the backing
+volume checks active throughout. The isolated kind cluster used Kubernetes
+v1.37.0, the standard local-path class and the same Linux arm64 CLI
+`2c349093904a` as the earlier worker stop drill. From 18:13:14 to
+18:20:36 UTC on 2026-12-26 it recorded 36 worker stops, nine writes during
+voter outages, 48 restored envelopes, and one post-restore write per
+shard out of 27 writes. The six source and six replacement volumes
+had distinct Kubernetes PV UIDs and distinct normalized path digests.
+
+Independent replay accepted report SHA-256
+`b608fb7b370171da7598b53be1e2bf94f950351e0d7cce91e9e3a6683c3ddf90`
+and rejected all 72 substitutions of a source UID or path digest for a
+replacement. Regenerate volume reports without those fields. The 408
+kind recovery, volume and receipt tests passed in 14.35 seconds. These
+checks apply to the disposable local-path provisioner. The cluster
+and local image were removed.
+
+At `c946493a12`, stopped voter rotation reauthenticates an already
+installed successor and syncs its directory before continuing after a
+lost reply. At `a5c34abc2b`, standby retirement checks both sides of
+each checkpoint and archive pair before dispatch. The six rotation
+suites and retirement evidence suite passed 2,583 tests in 132.15
+seconds with Python 3.12.11 on macOS and the existing packaged CLI
+and library. Sync failure and lost reply cases use fault injection.
+
+### Managed SQL recipient exports
+
+At `e3989237bf`, managed reads admit `pgp_pub_encrypt` and
+`pgp_pub_encrypt_bytea` as final projections. Each protected payload,
+recipient selector and option still requires its own decrypt grant.
+As with symmetric packet creation, nested, grouped, DISTINCT and
+output-ordered uses remain excluded. This is the existing classical
+OpenPGP compatibility profile for application values. It provides
+no post-quantum protection and does not wrap database keys.
+
+On spiderbeetle, Zig 0.17.0 passed all 19 tests with no skips or leaks
+using `zig build antfly-sql-managed-relation-test -j1 -Dstrip=true
+-Doptimize=Debug -Dmetal=false -Dcuda=false` from `zig/`. This includes
+compiling a prepared LEFT JOIN and checking each table's private
+input mask. The focused build reported 7 GiB peak compiler RSS.
+The architecture suite passed 182 tests and 863 subtests on macOS.
+PostgreSQL 18.7 independently accepted the disposable recipient fixture
+for text and binary round trips. The previous local server returned
+UndefinedColumn on the newly added managed export. Running the updated
+server through the clustered Pgwire test with `ANTFLY_PG_BIN` set
+remains necessary to verify live grants and failover.
