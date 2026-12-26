@@ -33340,7 +33340,7 @@ pub const DataServer = struct {
                         std.log.warn("QuePaxa replica open deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
                     continue;
                 },
-                error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
+                error.MissingReplicaLog, error.InvalidReplicaEnrollment, error.InvalidVoterWalGeneration, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
                     // A missing or incomplete local WAL cannot vote. Leave
                     // the route unavailable and retry on reconciliation.
                     if (host.reportMissingLog(id.*))

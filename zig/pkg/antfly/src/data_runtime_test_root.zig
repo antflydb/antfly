@@ -1074,6 +1074,19 @@ test "QuePaxa routed rows survive a linked owner restart" {
             wrong.mode = .provision;
             try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, wrong));
             wrong = options;
+            {
+                const io = std.testing.io;
+                const voter_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
+                defer voter_dir.close(io);
+                const ready = @import("replication/replica_root.zig").ready_name;
+                try std.Io.Dir.renamePreserve(voter_dir, "wal", voter_dir, "parked-wal", io);
+                try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, options));
+                try std.Io.Dir.renamePreserve(voter_dir, ready, voter_dir, "parked-ready", io);
+                try std.testing.expectError(error.InvalidReplicaEnrollment, Replica.open(&table_host, &peer_routes, options));
+                try std.testing.expectError(error.FileNotFound, voter_dir.access(io, "wal", .{}));
+                try std.Io.Dir.renamePreserve(voter_dir, "parked-ready", voter_dir, ready, io);
+                try std.Io.Dir.renamePreserve(voter_dir, "parked-wal", voter_dir, "wal", io);
+            }
             wrong.authority.local_root.root_incarnation += 1;
             try std.testing.expectError(error.WrongReplicaRoot, Replica.open(&table_host, &peer_routes, wrong));
             wrong = options;
@@ -1654,9 +1667,14 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 try std.testing.expectEqual(@as(u64, 4), selected.snapshot.index);
                 const generation_dir = try selected.openDir(io, replica_dir);
                 defer generation_dir.close(io);
+                try std.Io.Dir.renamePreserve(generation_dir, voter_wal.wal_name, generation_dir, "wal-parked", io);
+                try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, options));
+                try std.testing.expectError(error.FileNotFound, generation_dir.access(io, voter_wal.wal_name, .{}));
+                try std.testing.expectError(error.ReadUnavailable, table_host.readSafetyBarrier().waitReadSafe(second_cfg.group, "missing-compaction-journal"));
+                try std.Io.Dir.renamePreserve(generation_dir, "wal-parked", generation_dir, voter_wal.wal_name, io);
                 const parked = "snapshot-parked";
                 try std.Io.Dir.renamePreserve(generation_dir, voter_wal.snapshot_name, generation_dir, parked, io);
-                try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));
+                try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, options));
                 try replica_dir.access(io, voter_wal.wal_name, .{});
                 try std.testing.expectError(error.ReadUnavailable, table_host.readSafetyBarrier().waitReadSafe(second_cfg.group, "missing-compaction-snapshot"));
                 try std.Io.Dir.renamePreserve(generation_dir, parked, generation_dir, voter_wal.snapshot_name, io);
@@ -2428,7 +2446,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectError(error.FileNotFound, selected.access(io, voter_wal.snapshot_name, .{}));
             // Even an unrelated WAL directory cannot override the selector.
             try replica_dir.createDir(io, "wal", .default_dir);
-            try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));
+            try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, options));
             try std.testing.expectEqual(@as(?[]const u8, null), try Archive.publishRetired(a, io, cold_root, options.root, catalog_identity, config, seal_cut, planned_digest, peer_config, options.executor, &cold_name));
         }
     }
@@ -3209,7 +3227,7 @@ const QuePaxaWorkHandoff = struct {
         const cursor = "quepaxa-applied.v1";
         const parked = "parked-cursor";
         try std.Io.Dir.renamePreserve(compacted_dir, cursor, compacted_dir, parked, io);
-        try std.testing.expectError(error.FileNotFound, Replica.open(lagging.table_host, &network.router, reopened_options));
+        try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Replica.open(lagging.table_host, &network.router, reopened_options));
         try std.testing.expectEqualDeep(compacted, (try voter_wal.Generation.read(io, replica_dir)).?);
         try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "missing copied cursor"));
         try std.Io.Dir.renamePreserve(compacted_dir, parked, compacted_dir, cursor, io);

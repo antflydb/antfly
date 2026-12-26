@@ -7172,6 +7172,41 @@ def assert_initial_placement(
                 restarted[voter]["api_url"], "first", 2, False, cold=True
             )
 
+    @contextmanager
+    def unavailable_voter(voter, group, missing, expected):
+        # Only move files while the voter is offline. Keep the admission
+        # marker and projection in place so restart must recover, never seed.
+        assert processes[voter].poll() is not None
+        parked = []
+        try:
+            for path in missing:
+                saved = cluster.root / f"parked-{voter}-{path.name}"
+                assert not saved.exists()
+                path.rename(saved)
+                parked.append((path, saved))
+            offset = logs[voter].stat().st_size
+            start_data(voter)
+            message = (
+                f"QuePaxa shard unavailable group_id={group} err={expected}".encode()
+            )
+            deadline = time.monotonic() + 30
+            while message not in logs[voter].read_bytes()[offset:]:
+                assert (
+                    processes[voter].poll() is None and time.monotonic() < deadline
+                ), (
+                    message,
+                    logs[voter].read_text()[-2500:],
+                )
+                time.sleep(0.1)
+            yield
+        finally:
+            if processes[voter].poll() is None:
+                processes[voter].kill()
+            processes[voter].wait(timeout=15)
+            for path, saved in reversed(parked):
+                assert not path.exists(), path
+                saved.rename(path)
+
     def assert_mounted_compaction(stores, group, read_path, *, mode):
         competing = mode == "concurrent-compaction"
         windowed = mode == "windowed-compaction"
@@ -7389,6 +7424,22 @@ def assert_initial_placement(
             )
             (selector,) = selectors(local)
             assert selector.read_bytes() != generation
+
+        if mode == "mounted-compaction":
+            processes[local].kill()
+            processes[local].wait(timeout=15)
+            (selector,) = selectors(local)
+            selection = selector.read_bytes()
+            selected = selector.parent / f"quepaxa-wal-{selection[4:20].hex()}"
+            cursor = selected_checkpoint_dir(selector.parent) / "quepaxa-applied.v1"
+            for path, expected_error in (
+                (selected / "wal", "MissingReplicaLog"),
+                (selected / "quepaxa-compaction-snapshot.v1", "MissingReplicaLog"),
+                (cursor, "ApplicationSnapshotRecoveryRequired"),
+            ):
+                with unavailable_voter(local, group, (path,), expected_error):
+                    assert selector.read_bytes() == selection
+                assert selector.read_bytes() == selection
 
         expected = 2 + len(scheduled_retries)
         recovered = cold_open_data_majority(
@@ -10055,40 +10106,43 @@ def assert_initial_placement(
             replica = replica_root / f"group-{group}" / f"node-{lagging}"
             assert (replica_root / f"quepaxa-data-admitted-{group}").is_file()
             assert (selected_checkpoint_dir(replica) / "quepaxa-applied.v1").is_file()
-            parked = cluster.root / f"parked-voter-{lagging}"
-            replica.rename(parked)
-            offset = logs[lagging].stat().st_size
-            start_data(lagging)
-            deadline = time.monotonic() + 30
-            while b"MissingReplicaLog" not in logs[lagging].read_bytes()[offset:]:
-                assert time.monotonic() < deadline, logs[lagging].read_text()[-2500:]
-                time.sleep(0.25)
-            assert not replica.exists(), replica
-            processes[writer].kill()
-            processes[writer].wait(timeout=15)
-            status, body = json_request(
-                stores[current]["api_url"] + read_path("anchor"), "GET", timeout=20
-            )
-            assert status == 503, (status, body)
-            deadline = time.monotonic() + 20
-            while True:
-                status, body = json_request(
-                    stores[current]["api_url"] + read_path("anchor", companion), "GET"
+            journal = replica / "wal"
+            with unavailable_voter(lagging, group, (journal,), "MissingReplicaLog"):
+                restarted = await_data_restarts(
+                    stores, (lagging,), read_path("anchor", companion), 42
                 )
-                if status == 200:
-                    assert json.loads(body)["count"] == 42, body
-                    break
-                assert status == 503 and time.monotonic() < deadline, (status, body)
-                time.sleep(0.25)
-            write_batch(
-                {"inserts": {"anchor": {"count": 43}}},
-                f"/db/v1/tables/{companion}/batch",
-                voter=current,
-            )
-            if processes[lagging].poll() is None:
-                processes[lagging].kill()
-                processes[lagging].wait(timeout=15)
-            parked.rename(replica)
+            with unavailable_voter(
+                lagging,
+                group,
+                (journal, replica / "quepaxa-serving.v1"),
+                "InvalidReplicaEnrollment",
+            ):
+                stores = await_data_restarts(
+                    restarted, (lagging,), read_path("anchor", companion), 42
+                )
+            with unavailable_voter(lagging, group, (replica,), "MissingReplicaLog"):
+                processes[writer].kill()
+                processes[writer].wait(timeout=15)
+                status, body = json_request(
+                    stores[current]["api_url"] + read_path("anchor"), "GET", timeout=20
+                )
+                assert status == 503, (status, body)
+                deadline = time.monotonic() + 20
+                while True:
+                    status, body = json_request(
+                        stores[current]["api_url"] + read_path("anchor", companion),
+                        "GET",
+                    )
+                    if status == 200:
+                        assert json.loads(body)["count"] == 42, body
+                        break
+                    assert status == 503 and time.monotonic() < deadline, (status, body)
+                    time.sleep(0.25)
+                write_batch(
+                    {"inserts": {"anchor": {"count": 43}}},
+                    f"/db/v1/tables/{companion}/batch",
+                    voter=current,
+                )
 
         rejoined = cold_open_data_majority(
             stores, (current, lagging), read_path("anchor")

@@ -652,12 +652,24 @@ It checks the lagging voter's local applied position and reads every inserted
 row, the updated value and the deletion through its API.
 
 Use `--voter-log-loss --quepaxa-data` in place of
-`--voter-rejoin --quepaxa-data` to also take the lagging voter's shard
-directory offline. The fixture keeps its durable enrollment marker and
-checks that the missing log cannot supply a vote. With just one healthy voter
-left for that shard, a strong read must fail. A separate shard on the same
-servers must still serve strong reads and acknowledge a write. The fixture
-returns the original shard directory and verifies catch-up.
+`--voter-rejoin --quepaxa-data` to take the lagging voter's journal offline,
+then repeat with its local serving marker also missing. The durable admission
+marker remains in place. The voter must leave the missing files absent and
+serve a strong read on a separate shard. Finally, the fixture takes the entire
+shard directory offline and checks that the missing log cannot supply a vote.
+With just one healthy voter left for that shard, a strong read must fail.
+A separate shard on the same servers must still serve strong reads and
+acknowledge a write. The fixture returns the original shard directory and
+verifies catch-up.
+
+On December 25, the macOS arm64 stripped Debug server (SHA-256
+`16acba2ab07319f1411887143cb7c28d49fa67115fad7c02684694fd31d267ea`)
+passed the shared rejoin scenario on both engines and all three QuePaxa
+log-loss runs. The earlier server recreated the missing journal directory
+before refusing to open the voter. The same updated build passed
+`--mounted-compaction` with 83 acknowledged writes and all three
+checkpoint outage checks. These tests simulate missing files on restart.
+They do not exercise device power loss.
 
 ### Mixed reads and writes through the public API
 
@@ -3138,9 +3150,12 @@ Use `--mounted-compaction` with the same binaries to exercise
 distinct documents with 8 KiB of generated payload each, stops a peer, and
 checks that the local voter defers cutover. Eight clients issue identified
 increments and strong reads against that voter while the peer comes back
-and compaction publishes. After a cold restart of a data majority, the
-harness retries every client increment and checks both voters' counters and
-the original seeded documents.
+and compaction publishes. The harness takes the selected journal,
+snapshot and application cursor offline in separate restarts. Each restart
+must leave the shard unavailable and preserve the selected generation.
+After restoring the files and cold-starting a data majority, the harness
+retries every client increment and checks both voters' counters and the
+original seeded documents.
 
 Use `--scheduled-mounted-compaction` to exercise automatic scheduling with
 an eight-slot threshold. The data voter defers while one peer is offline.
