@@ -1474,9 +1474,21 @@ pub fn Peer(comptime Log: type) type {
             var remaining = budget;
             var batch: ?LearnedBatch = null;
             defer if (batch) |*pending| pending.response.deinit(self.alloc);
+            // A short writer handoff need not discard the rest of an
+            // authenticated range. Bound the wait across the entire poll,
+            // including across successful entries, for scheduler fairness.
+            var retry_delay_ms: u8 = 0;
+            var retries_left: u8 = 2;
             while (remaining > 0) {
                 if (stopped) |flag| {
                     if (flag.load(.acquire)) return error.Canceled;
+                }
+                if (retry_delay_ms != 0) {
+                    // The apply mutex and cancellation protection have
+                    // both been released. Recheck the stop flag on wake.
+                    try self.io.sleep(.fromMilliseconds(retry_delay_ms), .awake);
+                    retry_delay_ms = 0;
+                    continue;
                 }
                 const slot = blk: {
                     try self.mutex.lock(self.io);
@@ -1487,7 +1499,14 @@ pub fn Peer(comptime Log: type) type {
                     const progress = self.advanceApplicationLocked(sink, target, &remaining) catch |err| {
                         // The sink has kept its durable cursor at the previous
                         // entry. Retry the same slot when owner admission opens.
-                        if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) return .unavailable;
+                        if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) {
+                            if (retries_left == 0 or batch == null or batch.?.range.count == 0 or
+                                (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending))
+                                return .unavailable;
+                            retries_left -= 1;
+                            retry_delay_ms = 2 - retries_left;
+                            continue;
+                        }
                         return err;
                     };
                     switch (progress) {

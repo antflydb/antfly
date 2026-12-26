@@ -7408,6 +7408,7 @@ def _check_vector_probes(
 
     if apis is None:
         apis = cluster.data_api_urls
+    logs = getattr(cluster, "data_log_paths", ())
     for api in apis:
         for name, vector, expected in probes:
             observations = []
@@ -7417,8 +7418,7 @@ def _check_vector_probes(
             ):
                 pytest.fail(
                     f"{api} {name} {fixture_seed=} rank, previous winner, scores "
-                    f"{observations[-8:]}\n"
-                    f"{cluster.debug_logs()}"
+                    f"{observations[-8:]}, replay={[_replay_observation(path) for path in logs]}"
                 )
 
 
@@ -7977,6 +7977,77 @@ def test_local_recovery_reads_refresh_service_identity(monkeypatch):
     assert attempts == [("a", "first"), ("a", "retry"), ("b", "next-row")]
 
 
+def _replay_observation(path, offset=0):
+    """Report replica progress without returning document keys or log payloads."""
+    counts = {}
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            if b"QuePaxa follower stopped group=" in line:
+                event = "follower_stopped"
+            elif b"err=ApplicationRecoveryRequired" in line:
+                event = "recovery_required"
+            elif b"data raft document apply deferred " in line:
+                event = "apply_deferred"
+                if match := re.search(rb" index=([0-9]{1,20}) ", line):
+                    index = int(match[1])
+                    counts.setdefault("first_deferred_index", index)
+                    counts["last_deferred_index"] = index
+            elif (
+                b"public table query read failed " in line
+                and b"EnrichmentRetryInProgress" in line
+            ):
+                event = "enrichment_pending"
+            elif b"dense replay target advance deferred " in line:
+                event = "dense_pending"
+                if match := re.search(
+                    rb" indexed=([0-9]{1,20}) expected_docs=([0-9]{1,20})\b", line
+                ):
+                    counts["last_indexed"], counts["last_expected"] = map(
+                        int, match.groups()
+                    )
+            elif b"artifact publication admission deferred " in line:
+                event = "publication_deferred"
+            elif b"artifact publication rejected " in line:
+                event = "publication_rejected"
+            else:
+                continue
+            counts[event] = counts.get(event, 0) + 1
+    return counts
+
+
+def test_replay_observation_excludes_old_attempts_and_private_data(tmp_path):
+    path = tmp_path / "node.log"
+    path.write_bytes(b"warning: QuePaxa follower stopped group=old\n")
+    offset = path.stat().st_size
+    with path.open("ab") as log:
+        for index in (21, 34):
+            log.write(
+                f"data raft document apply deferred group_id=7 index={index} table=private\n".encode()
+            )
+        log.write(
+            b"dense replay target advance deferred index=private indexed=64 expected_docs=96\n"
+        )
+        log.write(
+            b"public table query read failed table=private err=error.EnrichmentRetryInProgress\n"
+        )
+        log.write(b"artifact publication rejected mode=private\n")
+        log.write(b"warning: QuePaxa follower stopped group=4 err=private\xff\n")
+        log.write(b"warning: failed err=ApplicationRecoveryRequired\n")
+    assert _replay_observation(path, offset) == {
+        "apply_deferred": 2,
+        "first_deferred_index": 21,
+        "last_deferred_index": 34,
+        "dense_pending": 1,
+        "enrichment_pending": 1,
+        "last_indexed": 64,
+        "last_expected": 96,
+        "publication_rejected": 1,
+        "follower_stopped": 1,
+        "recovery_required": 1,
+    }
+
+
 def _assert_local_rows_at(
     cluster,
     snapshot,
@@ -7988,6 +8059,7 @@ def _assert_local_rows_at(
     consistency="stale",
     rosters=None,
     timeout_s=30,
+    replay_logs=None,
 ):
     table_id, groups = topology
     assert snapshot is not None
@@ -8009,6 +8081,8 @@ def _assert_local_rows_at(
         for index, data_url in enumerate(urls):
             if voters is not None and index not in voters:
                 continue
+            log = replay_logs[data_url] if replay_logs else None
+            start = log.stat().st_size if log else 0
             for key, expected in documents.items():
                 group = group_by_key[key]
                 if (
@@ -8054,11 +8128,11 @@ def _assert_local_rows_at(
                     observations[reason] = observations.get(reason, 0) + 1
                     return False
 
-                assert wait_until(row_matches, timeout_s=timeout_s, interval_s=0.25), (
-                    f"group {group} row {key!r} unavailable ({consistency}) at {data_url}, "
-                    f"observations={observations}\n"
-                    f"{cluster.debug_logs()}"
-                )
+                if not wait_until(row_matches, timeout_s=timeout_s, interval_s=0.25):
+                    pytest.fail(
+                        f"group {group} row unavailable ({consistency}) at {data_url}, "
+                        f"observations={observations}, replay={_replay_observation(log, start) if log else None}"
+                    )
 
 
 @pytest.mark.parametrize("three_by_three_backup_cluster", [True], indirect=True)
@@ -8959,6 +9033,11 @@ def _run_vector_replacement(
                     disks,
                     chained=chained,
                 )
+            if backend == "quepaxa":
+                for path in cluster.data_log_paths:
+                    replay = _replay_observation(path)
+                    assert not replay.get("follower_stopped"), replay
+                    assert not replay.get("recovery_required"), replay
         finally:
             cluster.stop()
         assert provider.stats() == cut
@@ -9255,6 +9334,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             [cluster.data_urls[n - 4] for n in voters],
             topology,
             expected,
+            replay_logs=dict(
+                zip(cluster.data_urls, cluster.data_log_paths, strict=True)
+            ),
             # Cold replicas replay both projection streams before local reads.
             timeout_s=120 if mixed and cluster.backend == "quepaxa" else 30,
         )
