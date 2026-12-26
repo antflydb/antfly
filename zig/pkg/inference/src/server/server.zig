@@ -4974,6 +4974,12 @@ pub const Node = struct {
     host_caches: *HostCaches,
     media_audio_plan_store: @import("../pipelines/media_audio_plan.zig").Store = .{},
     media_speaker_store: @import("../pipelines/media_speaker_state.zig").Store = .{},
+    /// Final speaker checkpoints written to disk after their request has
+    /// answered (`deferSpeakerCheckpoint`); awaited before shutdown.
+    speaker_disk_writes: std.Io.Group = .init,
+    speaker_disk_io: ?std.Io = null,
+    speaker_disk_io_lock: std.atomic.Mutex = .unlocked,
+    diarizer_memo: DiarizerMemo = .{},
     speaker_flights: @import("../pipelines/media_speaker_flights.zig").Registry = .{},
     speaker_analysis_preprocess_runs: std.atomic.Value(u64) = .init(0),
     speaker_analysis_model_runs: std.atomic.Value(u64) = .init(0),
@@ -5303,6 +5309,10 @@ pub const Node = struct {
     }
 
     pub fn deinit(self: *Node) void {
+        // Deferred speaker checkpoints use the speaker store, the media index
+        // cache and the models directory.
+        self.awaitSpeakerDiskWrites();
+        self.diarizer_memo.deinit(self.allocator);
         self.memory_readers.deinit(self.allocator);
         self.document_artifacts.deinit(self.allocator);
         self.listing_manifests.deinit(self.allocator);
@@ -5655,6 +5665,60 @@ pub const Node = struct {
         try self.readiness_refresh_group.concurrent(io, readinessRefreshLoop, .{ self, io });
         self.readiness_refresh_started = true;
         self.readiness_refresh_io = io;
+    }
+
+    /// A final speaker checkpoint on its way to disk: the request that made
+    /// it has already published it to the memory cache and answered.
+    const SpeakerDiskWrite = struct {
+        node: *Node,
+        io: std.Io,
+        identity: [32]u8,
+        snapshot: @import("../pipelines/media_speaker_state.zig").Snapshot,
+        base: ?@import("../pipelines/media_speaker_state.zig").DiskCursor,
+
+        fn run(job: *SpeakerDiskWrite) void {
+            const a = std.heap.smp_allocator;
+            defer {
+                job.snapshot.deinit(a);
+                a.destroy(job);
+            }
+            const node = job.node;
+            const store = @import("../pipelines/media_speaker_state.zig").Store;
+            const cursor = store.saveWithCursor(.{ .store = &node.media_speaker_store, .io = job.io, .models_dir = node.config.models_dir }, a, job.identity, job.snapshot, job.base) catch return;
+            node.host_caches.media_index_cache.recordSpeakerDisk(job.identity, cursor);
+        }
+    };
+
+    /// Hand a request's final speaker checkpoint (two hashes, a write and an
+    /// fsync, about 0.5 ms for a short recording) to a background task, so
+    /// the request answers without it. False when it must be written now:
+    /// `ANTFLY_SPEAKER_CHECKPOINT_SYNC_CLOSE=1`, no memory for the copy, or a
+    /// request on another `Io` than the first deferred one.
+    fn deferSpeakerCheckpoint(self: *Node, io: std.Io, identity: [32]u8, snapshot: @import("../pipelines/media_speaker_state.zig").Snapshot, base: ?@import("../pipelines/media_speaker_state.zig").DiskCursor) bool {
+        if (platform.env.getenvBool("ANTFLY_SPEAKER_CHECKPOINT_SYNC_CLOSE")) return false;
+        {
+            while (!self.speaker_disk_io_lock.tryLock()) std.atomic.spinLoopHint();
+            defer self.speaker_disk_io_lock.unlock();
+            if (self.speaker_disk_io) |first| {
+                if (first.userdata != io.userdata or first.vtable != io.vtable) return false;
+            } else self.speaker_disk_io = io;
+        }
+        const a = std.heap.smp_allocator;
+        const job = a.create(SpeakerDiskWrite) catch return false;
+        job.* = .{ .node = self, .io = io, .identity = identity, .snapshot = snapshot.copy(a) catch {
+            a.destroy(job);
+            return false;
+        }, .base = base };
+        // Runs inline when the worker pool is full.
+        self.speaker_disk_writes.async(io, SpeakerDiskWrite.run, .{job});
+        return true;
+    }
+
+    /// Wait for every deferred speaker checkpoint to reach disk. Not to be
+    /// called concurrently with itself.
+    pub fn awaitSpeakerDiskWrites(self: *Node) void {
+        const io = self.speaker_disk_io orelse return;
+        self.speaker_disk_writes.await(io) catch {};
     }
 
     pub fn detachPromptCacheResourceUsageObserver(self: *Node) void {
@@ -13686,18 +13750,119 @@ pub const Node = struct {
         revision: [64]u8,
     };
 
+    /// The manifest facts of the last diarizer directory resolved, kept
+    /// while nothing in the directory changes. Reading the directory's
+    /// manifest (catalog, configs, weight headers) took 0.84 ms of a 10 s
+    /// diarize request's 9.5; listing the directory and its files' metadata
+    /// takes a few tens of microseconds. The key is the installation path,
+    /// its publication and a digest of every entry's name, kind, size,
+    /// inode, modification and change times; a directory with
+    /// subdirectories is resolved in full every time.
+    /// `ANTFLY_DISABLE_DIARIZER_MEMO=1` resolves every request in full.
+    const DiarizerMemo = struct {
+        lock: std.atomic.Mutex = .unlocked,
+        path: ?[]u8 = null,
+        publication: @FieldType(ResolvedModel, "publication") = null,
+        fingerprint: [32]u8 = @splat(0),
+        revision: [64]u8 = @splat(0),
+        slots: u8 = 0,
+        hits: std.atomic.Value(u64) = .init(0),
+
+        fn deinit(self: *DiarizerMemo, a: std.mem.Allocator) void {
+            if (self.path) |path| a.free(path);
+            self.path = null;
+        }
+
+        fn acquire(self: *DiarizerMemo) void {
+            while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn lookup(self: *DiarizerMemo, path: []const u8, publication: @FieldType(ResolvedModel, "publication"), fingerprint: [32]u8) ?struct { revision: [64]u8, slots: u8 } {
+            self.acquire();
+            defer self.lock.unlock();
+            const kept = self.path orelse return null;
+            if (!std.mem.eql(u8, kept, path) or !std.meta.eql(self.publication, publication) or !std.mem.eql(u8, &self.fingerprint, &fingerprint)) return null;
+            _ = self.hits.fetchAdd(1, .monotonic);
+            return .{ .revision = self.revision, .slots = self.slots };
+        }
+
+        fn store(self: *DiarizerMemo, a: std.mem.Allocator, path: []const u8, publication: @FieldType(ResolvedModel, "publication"), fingerprint: [32]u8, revision: [64]u8, slots: u8) void {
+            const owned = a.dupe(u8, path) catch return;
+            self.acquire();
+            defer self.lock.unlock();
+            if (self.path) |old| a.free(old);
+            self.path = owned;
+            self.publication = publication;
+            self.fingerprint = fingerprint;
+            self.revision = revision;
+            self.slots = slots;
+        }
+
+        /// Null when the directory has a subdirectory or cannot be listed.
+        fn fingerprintOf(io: std.Io, path: []const u8) ?[32]u8 {
+            var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return null;
+            defer dir.close(io);
+            var names: [64][std.fs.max_name_bytes]u8 = undefined;
+            var lengths: [64]usize = undefined;
+            var count: usize = 0;
+            var iter = dir.iterate();
+            while (iter.next(io) catch return null) |entry| {
+                if (entry.kind == .directory or count == names.len or entry.name.len > std.fs.max_name_bytes) return null;
+                @memcpy(names[count][0..entry.name.len], entry.name);
+                lengths[count] = entry.name.len;
+                count += 1;
+            }
+            // Listing order is the file system's: hash the entries sorted.
+            var order: [64]usize = undefined;
+            for (order[0..count], 0..) |*slot, i| slot.* = i;
+            const Context = struct {
+                names: *const [64][std.fs.max_name_bytes]u8,
+                lengths: *const [64]usize,
+                fn less(context: @This(), left: usize, right: usize) bool {
+                    return std.mem.lessThan(u8, context.names[left][0..context.lengths[left]], context.names[right][0..context.lengths[right]]);
+                }
+            };
+            std.mem.sort(usize, order[0..count], Context{ .names = &names, .lengths = &lengths }, Context.less);
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            for (order[0..count]) |i| {
+                const name = names[i][0..lengths[i]];
+                const stat = dir.statFile(io, name, .{}) catch return null;
+                if (stat.kind == .directory) return null;
+                hash.update(name);
+                hash.update(&.{0});
+                var record: [5]u64 = .{ @backingInt(stat.kind), stat.size, @as(u64, @truncate(@as(u128, @intCast(stat.inode)))), @as(u64, @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds)))), @as(u64, @bitCast(@as(i64, @truncate(stat.ctime.nanoseconds)))) };
+                hash.update(std.mem.sliceAsBytes(&record));
+            }
+            return hash.finalResult();
+        }
+    };
+
     /// Resolve a diarization model by name (default Nemotron 3 Diarization)
     /// to its installation and portable revision, without loading it.
     fn resolveDiarizer(self: *Node, a: std.mem.Allocator, io: std.Io, name: ?[]const u8, control: InferenceExecutionControl) !ResolvedDiarizer {
+        const selection_started = requestStageStart();
         const selected = self.resolveRequestModelSelection(a, io, name orelse lib_chunker.diarization.default_model, "classifiers") catch |err| switch (requestModelResolutionErrorKind(err)) {
             .missing => return error.SpeakerModelUnavailable,
             else => return err,
         };
         errdefer a.free(selected.path);
+        requestStageEnd("diarizer_selection", selection_started);
+        const fingerprint = if (platform.env.getenvBool("ANTFLY_DISABLE_DIARIZER_MEMO")) null else DiarizerMemo.fingerprintOf(io, selected.path);
+        if (fingerprint) |digest| if (self.diarizer_memo.lookup(selected.path, selected.publication, digest)) |kept| {
+            requestStageEnd("diarizer_memo", selection_started);
+            return .{ .selected = selected, .revision = kept.revision, .slots = kept.slots };
+        };
+        const manifest_started = requestStageStart();
         var manifest = try self.loadBoundManifest(a, selected.path, false, selected.bind(control));
         defer manifest.deinit();
+        requestStageEnd("diarizer_manifest", manifest_started);
         if (manifest.native_arch_hint != .nemotron3_diarization) return error.UnsupportedSpeakerModel;
+        const identity_started = requestStageStart();
+        defer requestStageEnd("diarizer_identity", identity_started);
         const revision = std.fmt.bytesToHex(try self.model_manager.modelIdentityForManifestWithControl(selected.path, manifest, io, selected.bind(control)), .lower);
+        // Kept only when the directory read the same before and after.
+        if (fingerprint) |digest| if (DiarizerMemo.fingerprintOf(io, selected.path)) |after| if (std.mem.eql(u8, &digest, &after))
+            self.diarizer_memo.store(self.allocator, selected.path, selected.publication, digest, revision, manifest.diarization_slots);
         return .{ .selected = selected, .revision = revision, .slots = manifest.diarization_slots };
     }
 
@@ -58075,6 +58240,17 @@ const MediaOutputExecution = struct {
         };
         return null;
     }
+    /// `saveSpeakerCheckpoint` written by a background task. True when it
+    /// was handed over or the disk already holds the snapshot.
+    fn deferSpeakerCheckpoint(self: *MediaOutputExecution, identity: [32]u8, snapshot: speaker_checkpoint.Snapshot, previous: ?speaker_checkpoint.DiskCursor) bool {
+        var base = previous;
+        if (self.node.host_caches.media_index_cache.speakerDisk(identity)) |cursor| {
+            if (base == null or cursor.window > base.?.window) base = cursor;
+        }
+        if (base) |cursor| if (cursor.window >= snapshot.next_window) return true;
+        return self.node.deferSpeakerCheckpoint(self.io, identity, snapshot, base);
+    }
+
     fn saveSpeakerCheckpoint(self: *MediaOutputExecution, identity: [32]u8, snapshot: speaker_checkpoint.Snapshot, previous: ?speaker_checkpoint.DiskCursor) ?speaker_checkpoint.DiskCursor {
         const cache = &self.node.host_caches.media_index_cache;
         var base = previous;
@@ -58088,6 +58264,13 @@ const MediaOutputExecution = struct {
     }
 
     fn checkpointSpeakers(raw: *anyopaque, durable: bool) void {
+        checkpointSpeakersAt(raw, durable, false);
+    }
+
+    /// `closing`: the request's last checkpoint, whose disk copies of
+    /// complete analyses are written after the request answers
+    /// (`Node.deferSpeakerCheckpoint`).
+    fn checkpointSpeakersAt(raw: *anyopaque, durable: bool, closing: bool) void {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
         const provider = self.speaker_provider orelse return;
         const started = requestStageStart();
@@ -58105,6 +58288,10 @@ const MediaOutputExecution = struct {
                 state.disk_window = cursor.window;
             };
             if (durable and state.next_window > state.disk_window) {
+                // A complete analysis on disk is a cache another process
+                // may reuse, written after the request answers; a partial
+                // one bounds the work a crash loses and is written now.
+                if (closing and state.complete and self.deferSpeakerCheckpoint(state.identity, snapshot, state.disk_cursor)) continue;
                 const cursor = self.saveSpeakerCheckpoint(state.identity, snapshot, state.disk_cursor) orelse continue;
                 state.disk_cursor = cursor;
                 state.disk_window = cursor.window;
@@ -58130,7 +58317,7 @@ const MediaOutputExecution = struct {
     }
     fn closeSpeakers(raw: *anyopaque) void {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
-        checkpointSpeakers(raw, true);
+        checkpointSpeakersAt(raw, true, true);
         if (self.speaker_fork) |fork| fork.deinit();
         self.speaker_fork = null;
         self.speaker_provider = null;
@@ -59351,6 +59538,55 @@ test "model aware media source diarization emits standalone turns and splits tra
     try std.testing.expectEqual(@as(u8, 0b11), spans.items[0].speakers.?.bits);
 }
 
+test "diarizer resolution reuses the manifest facts of an unchanged directory" {
+    const source = platform.env.getenv("ANTFLY_TEST_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const models = try temp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(models);
+    const dir = try std.fs.path.join(a, &.{ models, "classifiers", "test-diarizer" });
+    defer a.free(dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    for ([_][]const u8{ "config.json", "processor_config.json", "model.safetensors" }) |name| {
+        const from = try std.fs.path.join(a, &.{ source, name });
+        defer a.free(from);
+        const to = try std.fs.path.join(a, &.{ dir, name });
+        defer a.free(to);
+        try std.Io.Dir.cwd().copyFile(from, .cwd(), to, io, .{});
+    }
+    var node = try Node.init(a, .{ .models_dir = models, .max_concurrent_requests = 1 });
+    defer node.deinit();
+    const first = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+    defer a.free(first.selected.path);
+    try std.testing.expectEqual(@as(u64, 0), node.diarizer_memo.hits.load(.monotonic));
+    const second = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+    defer a.free(second.selected.path);
+    try std.testing.expectEqual(@as(u64, 1), node.diarizer_memo.hits.load(.monotonic));
+    try std.testing.expectEqualSlices(u8, &first.revision, &second.revision);
+    try std.testing.expectEqual(first.slots, second.slots);
+    // A rewritten file is a changed directory, even with the same bytes.
+    const processor = try std.fs.path.join(a, &.{ dir, "processor_config.json" });
+    defer a.free(processor);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, processor, a, .limited(1 << 20));
+    defer a.free(bytes);
+    try std.Io.Dir.cwd().deleteFile(io, processor);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = processor, .data = bytes });
+    const rewritten = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+    defer a.free(rewritten.selected.path);
+    try std.testing.expectEqual(@as(u64, 1), node.diarizer_memo.hits.load(.monotonic));
+    // A directory with a subdirectory is resolved in full every time.
+    const nested = try std.fs.path.join(a, &.{ dir, "extra" });
+    defer a.free(nested);
+    try std.Io.Dir.cwd().createDirPath(io, nested);
+    for (0..2) |_| {
+        const again = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+        a.free(again.selected.path);
+    }
+    try std.testing.expectEqual(@as(u64, 1), node.diarizer_memo.hits.load(.monotonic));
+}
+
 test "model aware media speaker checkpoint runs without ASR and replays source scoped identities" {
     const source = platform.env.getenv("ANTFLY_TEST_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -59435,6 +59671,9 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     // One voice: every labelled chunk is the first speaker.
     for (full.labels[0..full.count]) |label| if (label) |index| try std.testing.expectEqual(@as(u8, 0), index);
     const old_budget = request.max_working_bytes;
+    // The full request's last checkpoint reaches disk after it answers;
+    // its write looks for an earlier file first.
+    node.awaitSpeakerDiskWrites();
     const baseline_disk_reads = node.media_speaker_store.full_reads.load(.monotonic);
     request.max_chunks = 1;
     var ordinal: u64 = 0;
@@ -59452,6 +59691,8 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     try std.testing.expectEqual(baseline_runs, node.speaker_analysis_model_runs.load(.monotonic));
     try std.testing.expectEqual(baseline_disk_reads, node.media_speaker_store.full_reads.load(.monotonic));
     request.max_working_bytes = old_budget;
+    // A request's final checkpoint reaches disk after it answers.
+    node.awaitSpeakerDiskWrites();
     var restarted = try Node.init(a, .{ .models_dir = private_models, .max_concurrent_requests = 1 });
     defer restarted.deinit();
     request.continuation = result.summary.identity.cursor(2, &cursor);
@@ -59469,6 +59710,7 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     if (partial_result.failure) |err| return err;
     const partial_runs = node.speaker_analysis_model_runs.load(.monotonic) - baseline_runs;
     try std.testing.expect(partial_runs > 0 and partial_runs <= baseline_runs);
+    node.awaitSpeakerDiskWrites();
     ordinal = partial_result.summary.next_ordinal;
     while (ordinal < full.count) {
         var resumed_capture = Capture{};
