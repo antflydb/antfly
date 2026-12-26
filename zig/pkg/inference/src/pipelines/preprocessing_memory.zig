@@ -405,8 +405,9 @@ test "image decode admission default Qwen limits charge the original short wide 
     try std.testing.expectEqual(@as(u32, 35840), geometry.resized_width);
     try std.testing.expectEqual(@as(u32, 28), geometry.resized_height);
     const initial = try Test.qwen.imageWorkingBytes(&.{png}, config);
-    // Raw scanlines, RGBA and two unfilter rows alone exceed this forecast.
-    try std.testing.expect(initial < width * 16);
+    // Raw scanlines, the RGB image and two RGBA unfilter rows alone exceed
+    // this forecast.
+    try std.testing.expect(initial < width * 15);
     var controller: memory.AdmissionController = .{};
     const session = Test.session(&controller, 128 * 1024 * 1024);
     var permit = try session.admitHostPreprocess(initial);
@@ -417,7 +418,7 @@ test "image decode admission default Qwen limits charge the original short wide 
         var prepared = Test.qwen.prepareImage(try scope.allocator(), png, config) catch |err| return scope.failure(err);
         defer prepared.deinit();
         try std.testing.expect(scope.owner.reserved_bytes > 0);
-        try std.testing.expect(controller.snapshot().host_scratch_bytes >= width * 16);
+        try std.testing.expect(controller.snapshot().host_scratch_bytes >= width * 15);
         try std.testing.expectEqual(geometry.resized_width, prepared.resized_width);
     }
     try std.testing.expectEqual(initial, controller.snapshot().host_scratch_bytes);

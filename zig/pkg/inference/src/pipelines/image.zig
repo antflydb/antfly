@@ -130,12 +130,15 @@ fn validateEncodedImageDimensions(image_bytes: []const u8) !void {
 }
 
 fn decodePng(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {
-    const decoded = antfly_image.png.decodeRgba(allocator, image_bytes) catch |err| switch (err) {
+    // RGB straight from the scanlines: a 31 Mpx RGB page skips a 125 MB
+    // RGBA image and its conversion.
+    const decoded = antfly_image.png.decodeRgb(allocator, image_bytes) catch |err| switch (err) {
         error.PngDecodeFailed, error.UnsupportedPngFormat => return error.ImageDecodeFailed,
         else => return err,
     };
-    errdefer allocator.free(decoded.rgba);
-    return try imageFromRgba(allocator, decoded.rgba, decoded.width, decoded.height);
+    errdefer allocator.free(decoded.rgb);
+    try validateImageDimensions(decoded.width, decoded.height);
+    return .{ .data = decoded.rgb, .width = decoded.width, .height = decoded.height, .channels = 3 };
 }
 
 fn decodeJpeg(allocator: std.mem.Allocator, image_bytes: []const u8) !Image {

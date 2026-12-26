@@ -258,7 +258,29 @@ fn chunkCrc(name: []const u8, data: []const u8) u32 {
     return crc.final();
 }
 
-pub fn decodeRgba(alloc: Allocator, png_bytes: []const u8) !DecodedImage {
+/// The chunks of a PNG stream that decoding needs, validated.
+const Parsed = struct {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace_method: u8,
+    channels: usize,
+    stride: usize,
+    filter_bpp: usize,
+    expected_raw_len: usize,
+    palette: [256][4]u8,
+    palette_entries: usize,
+    transparent_gray: ?u16,
+    transparent_rgb: ?[3]u16,
+    idat: std.ArrayList(u8),
+
+    fn deinit(self: *Parsed, alloc: Allocator) void {
+        self.idat.deinit(alloc);
+    }
+};
+
+fn parse(alloc: Allocator, png_bytes: []const u8) !Parsed {
     const signature = &.{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
     if (png_bytes.len < signature.len or !std.mem.eql(u8, png_bytes[0..signature.len], signature)) {
         return error.PngDecodeFailed;
@@ -278,7 +300,7 @@ pub fn decodeRgba(alloc: Allocator, png_bytes: []const u8) !DecodedImage {
     var saw_ihdr = false;
     var saw_iend = false;
     var idat = std.ArrayList(u8).empty;
-    defer idat.deinit(alloc);
+    errdefer idat.deinit(alloc);
 
     var offset: usize = signature.len;
     while (offset + 12 <= png_bytes.len) {
@@ -381,6 +403,229 @@ pub fn decodeRgba(alloc: Allocator, png_bytes: []const u8) !DecodedImage {
         (@as(usize, height) * (stride + 1))
     else
         try adam7ExpectedRawLen(width, height, channels, bit_depth);
+    return .{
+        .width = width,
+        .height = height,
+        .bit_depth = bit_depth,
+        .color_type = color_type,
+        .interlace_method = interlace_method,
+        .channels = channels,
+        .stride = stride,
+        .filter_bpp = filter_bpp,
+        .expected_raw_len = expected_raw_len,
+        .palette = palette,
+        .palette_entries = palette_entries,
+        .transparent_gray = transparent_gray,
+        .transparent_rgb = transparent_rgb,
+        .idat = idat,
+    };
+}
+
+pub fn decodeRgba(alloc: Allocator, png_bytes: []const u8) !DecodedImage {
+    var parsed = try parse(alloc, png_bytes);
+    defer parsed.deinit(alloc);
+    return decodeParsedRgba(alloc, &parsed);
+}
+
+/// Tightly packed 8-bit RGB: `decodeRgba`'s first three channels.
+pub const DecodedRgb = struct {
+    rgb: []u8,
+    width: u32,
+    height: u32,
+};
+
+/// Decode to 8-bit RGB, the bytes `decodeRgba` gives with alpha dropped.
+/// A non-interlaced 8-bit RGB or RGBA image is unfiltered straight into
+/// the output, row by row as the stream inflates, with the zlib checksum
+/// taken over each row while it is in cache: no RGBA image is made and
+/// the inflated stream is read once. Other layouts go through
+/// `decodeRgba`.
+pub fn decodeRgb(alloc: Allocator, png_bytes: []const u8) !DecodedRgb {
+    var parsed = try parse(alloc, png_bytes);
+    defer parsed.deinit(alloc);
+    if (parsed.interlace_method == 0 and parsed.bit_depth == 8 and (parsed.color_type == 2 or parsed.color_type == 6))
+        return decodeParsedRgb8(alloc, &parsed);
+    const decoded = try decodeParsedRgba(alloc, &parsed);
+    defer alloc.free(decoded.rgba);
+    const pixels = @as(usize, decoded.width) * decoded.height;
+    const rgb = try alloc.alloc(u8, pixels * 3);
+    for (0..pixels) |i| @memcpy(rgb[i * 3 ..][0..3], decoded.rgba[i * 4 ..][0..3]);
+    return .{ .rgb = rgb, .width = decoded.width, .height = decoded.height };
+}
+
+/// Unfilters inflated scanlines into RGB and takes their zlib checksum, a
+/// row at a time, as far as the inflated prefix reaches.
+const Rgb8Rows = struct {
+    raw: []const u8,
+    rgb: []u8,
+    width: usize,
+    height: usize,
+    channels: usize,
+    stride: usize,
+    filter_bpp: usize,
+    /// RGBA rows unfilter into these and drop their alpha into `rgb`; RGB
+    /// rows unfilter in place in `rgb`, the previous output row above.
+    prev: []u8,
+    curr: []u8,
+    row: usize = 0,
+    /// Off when the inflating thread checksums what it inflates.
+    checksum_rows: bool = true,
+    adler: Adler32 = Adler32.init(),
+    /// Inflated bytes so far, published by the inflating thread.
+    available: std.atomic.Value(usize) = .init(0),
+    /// Set when inflate has ended, successfully or not.
+    finished: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+
+    fn rowLen(self: *const Rgb8Rows) usize {
+        return self.stride + 1;
+    }
+
+    fn advance(self: *Rgb8Rows, inflated: usize) !void {
+        const row_len = self.rowLen();
+        const complete = @min(inflated / row_len, self.height);
+        while (self.row < complete) : (self.row += 1) {
+            const line = self.raw[self.row * row_len ..][0..row_len];
+            if (self.checksum_rows) self.adler.update(line);
+            if (self.channels == 3) {
+                const out = self.rgb[self.row * self.stride ..][0..self.stride];
+                const above: []const u8 = if (self.row == 0) self.prev else self.rgb[(self.row - 1) * self.stride ..][0..self.stride];
+                try unfilterRow(out, line[1..], above, line[0], self.filter_bpp);
+            } else {
+                try unfilterRow(self.curr, line[1..], self.prev, line[0], self.filter_bpp);
+                dropAlpha(self.rgb[self.row * self.width * 3 ..][0 .. self.width * 3], self.curr, self.width);
+                std.mem.swap([]u8, &self.prev, &self.curr);
+            }
+        }
+    }
+
+    /// The row worker: follows `available` until inflate finishes.
+    fn follow(self: *Rgb8Rows) void {
+        while (true) {
+            const finished = self.finished.load(.acquire);
+            const inflated = self.available.load(.acquire);
+            if (inflated / self.rowLen() > self.row) {
+                self.advance(inflated) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                continue;
+            }
+            if (finished or self.row == self.height) return;
+            std.Thread.yield() catch std.atomic.spinLoopHint();
+        }
+    }
+};
+
+/// Scanlines at least this large unfilter on a second thread while the
+/// stream inflates (31 Mpx of RGB: 94 MB).
+const threaded_rgb8_raw_bytes: usize = 8 * 1024 * 1024;
+
+fn decodeParsedRgb8(alloc: Allocator, parsed: *const Parsed) !DecodedRgb {
+    const width: usize = parsed.width;
+    const height: usize = parsed.height;
+    const channels = parsed.channels;
+    const stride = parsed.stride;
+    const expected_raw_len = parsed.expected_raw_len;
+    std.debug.assert(expected_raw_len == height * (stride + 1));
+    // The inflated stream stays whole: inflate reads its back-references
+    // from the written prefix. One sentinel byte as in `decodeParsedRgba`.
+    const raw = try alloc.alloc(u8, try std.math.add(usize, expected_raw_len, 1));
+    defer alloc.free(raw);
+    const rgb = try alloc.alloc(u8, width * height * 3);
+    errdefer alloc.free(rgb);
+    const scratch = if (channels == 4) try alloc.alloc(u8, 2 * stride) else try alloc.alloc(u8, stride);
+    defer alloc.free(scratch);
+    @memset(scratch, 0);
+    var rows = Rgb8Rows{
+        .raw = raw,
+        .rgb = rgb,
+        .width = width,
+        .height = height,
+        .channels = channels,
+        .stride = stride,
+        .filter_bpp = parsed.filter_bpp,
+        .prev = scratch[0..stride],
+        .curr = if (channels == 4) scratch[stride..][0..stride] else scratch[0..stride],
+    };
+    const threads_available = comptime !@import("builtin").single_threaded and @import("builtin").os.tag != .freestanding and @import("builtin").os.tag != .wasi;
+    const worker: ?std.Thread = if (threads_available and expected_raw_len >= threaded_rgb8_raw_bytes)
+        std.Thread.spawn(.{}, Rgb8Rows.follow, .{&rows}) catch null
+    else
+        null;
+    // With a worker, the inflating thread takes the checksum of each part
+    // as it inflates it; the two threads then take about as long.
+    rows.checksum_rows = worker == null;
+    var adler = Adler32.init();
+    var checksummed: usize = 0;
+    var worker_joined = worker == null;
+    defer if (!worker_joined) {
+        rows.finished.store(true, .release);
+        worker.?.join();
+    };
+
+    var in: std.Io.Reader = .fixed(parsed.idat.items);
+    var writer: std.Io.Writer = .fixed(raw);
+    var decompress: std.compress.flate.Decompress = .init(&in, .zlib, &.{});
+    var decompressed_len: usize = 0;
+    while (true) {
+        try @import("image_work_control").check();
+        decompressed_len += decompress.reader.stream(&writer, .limited(256 * 1024)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return error.PngDecodeFailed,
+        };
+        const inflated = @min(decompressed_len, expected_raw_len);
+        if (worker != null) {
+            rows.available.store(inflated, .release);
+            adler.update(raw[checksummed..inflated]);
+            checksummed = inflated;
+        } else try rows.advance(inflated);
+    }
+    if (worker) |thread| {
+        rows.finished.store(true, .release);
+        thread.join();
+        worker_joined = true;
+        if (rows.failure) |err| return err;
+    }
+    if (decompressed_len != expected_raw_len or rows.row != height) return error.PngDecodeFailed;
+    const checksum = if (worker != null) adler.final() else rows.adler.final();
+    if (decompress.container_metadata.zlib.adler != checksum) return error.PngDecodeFailed;
+    return .{ .rgb = rgb, .width = parsed.width, .height = parsed.height };
+}
+
+fn dropAlpha(dst: []u8, rgba: []const u8, width: usize) void {
+    var x: usize = 0;
+    // Sixteen pixels at a time; the shuffle keeps bytes 0-2 of each.
+    const lanes = 16;
+    const mask = comptime blk: {
+        var m: [lanes * 3]i32 = undefined;
+        for (0..lanes) |p| {
+            for (0..3) |c| m[p * 3 + c] = @intCast(p * 4 + c);
+        }
+        break :blk m;
+    };
+    while (x + lanes <= width) : (x += lanes) {
+        const v: @Vector(lanes * 4, u8) = rgba[x * 4 ..][0 .. lanes * 4].*;
+        dst[x * 3 ..][0 .. lanes * 3].* = @shuffle(u8, v, undefined, mask);
+    }
+    while (x < width) : (x += 1) @memcpy(dst[x * 3 ..][0..3], rgba[x * 4 ..][0..3]);
+}
+
+fn decodeParsedRgba(alloc: Allocator, parsed: *const Parsed) !DecodedImage {
+    const width = parsed.width;
+    const height = parsed.height;
+    const bit_depth = parsed.bit_depth;
+    const color_type = parsed.color_type;
+    const interlace_method = parsed.interlace_method;
+    const channels = parsed.channels;
+    const stride = parsed.stride;
+    const filter_bpp = parsed.filter_bpp;
+    const expected_raw_len = parsed.expected_raw_len;
+    const palette = parsed.palette;
+    const palette_entries = parsed.palette_entries;
+    const transparent_gray = parsed.transparent_gray;
+    const transparent_rgb = parsed.transparent_rgb;
+    const idat = parsed.idat;
     // One sentinel byte lets inflate consume zero-output terminal blocks after
     // the scanlines fill the buffer. Any actual surplus output is rejected.
     const raw = try alloc.alloc(u8, try std.math.add(usize, expected_raw_len, 1));
@@ -1367,6 +1612,89 @@ test "decode rgba rejects manifest-backed bad trns png fixtures" {
     }
 }
 
+fn expectRgbMatchesRgba(alloc: Allocator, png_bytes: []const u8) !void {
+    const rgba = decodeRgba(alloc, png_bytes) catch |err| {
+        try std.testing.expectError(err, decodeRgb(alloc, png_bytes));
+        return;
+    };
+    defer alloc.free(rgba.rgba);
+    const rgb = try decodeRgb(alloc, png_bytes);
+    defer alloc.free(rgb.rgb);
+    try std.testing.expectEqual(rgba.width, rgb.width);
+    try std.testing.expectEqual(rgba.height, rgb.height);
+    const pixels = @as(usize, rgba.width) * rgba.height;
+    try std.testing.expectEqual(pixels * 3, rgb.rgb.len);
+    for (0..pixels) |i| try std.testing.expectEqualSlices(u8, rgba.rgba[i * 4 ..][0..3], rgb.rgb[i * 3 ..][0..3]);
+}
+
+test "decode rgb gives the rgba decode without alpha for every PNG fixture" {
+    const alloc = std.testing.allocator;
+    const manifest = try test_support.loadManifest(alloc, std.testing.io);
+    defer test_support.freeManifest(alloc, manifest);
+    var checked: usize = 0;
+    for (manifest.fixtures) |fixture| {
+        if (!std.mem.eql(u8, fixture.format, "png")) continue;
+        const bytes = try test_support.readFixtureAlloc(alloc, std.testing.io, fixture.path);
+        defer alloc.free(bytes);
+        try expectRgbMatchesRgba(alloc, bytes);
+        checked += 1;
+    }
+    try std.testing.expect(checked >= 10);
+}
+
+/// A PNG of random filtered scanlines (every filter type, rows across
+/// inflate calls) in zlib stored blocks.
+fn randomFilteredPng(alloc: Allocator, width: u32, height: u32, color_type: u8, seed: u64) ![]u8 {
+    const channels: usize = if (color_type == 6) 4 else 3;
+    const row_len = @as(usize, width) * channels + 1;
+    const raw = try alloc.alloc(u8, row_len * height);
+    defer alloc.free(raw);
+    var prng = std.Random.DefaultPrng.init(seed);
+    prng.random().bytes(raw);
+    for (0..height) |y| raw[y * row_len] = @intCast(y % 5);
+    var zlib: std.ArrayList(u8) = .empty;
+    defer zlib.deinit(alloc);
+    try zlib.appendSlice(alloc, &.{ 0x78, 0x01 });
+    var offset: usize = 0;
+    while (offset < raw.len) {
+        const len: u16 = @intCast(@min(raw.len - offset, 65535));
+        const final: u8 = @intFromBool(offset + len == raw.len);
+        try zlib.append(alloc, final);
+        var lens: [4]u8 = undefined;
+        std.mem.writeInt(u16, lens[0..2], len, .little);
+        std.mem.writeInt(u16, lens[2..4], ~len, .little);
+        try zlib.appendSlice(alloc, &lens);
+        try zlib.appendSlice(alloc, raw[offset..][0..len]);
+        offset += len;
+    }
+    var trailer: [4]u8 = undefined;
+    std.mem.writeInt(u32, &trailer, Adler32.hash(raw), .big);
+    try zlib.appendSlice(alloc, &trailer);
+    var ihdr: [13]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 8, color_type, 0, 0, 0 };
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
+    const png = try alloc.alloc(u8, 8 + 25 + 12 + zlib.items.len + 12);
+    @memcpy(png[0..8], &[_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' });
+    var cursor: usize = 8;
+    appendChunkToBuffer(png, &cursor, "IHDR", &ihdr);
+    appendChunkToBuffer(png, &cursor, "IDAT", zlib.items);
+    appendChunkToBuffer(png, &cursor, "IEND", "");
+    return png;
+}
+
+test "decode rgb unfilters every filter type across inflate calls as the rgba decode does" {
+    const alloc = std.testing.allocator;
+    // 300 KiB to 1.1 MiB of scanlines: rows end inside and at the edges of
+    // the 256 KiB inflate calls; widths leave a tail past the vector lanes.
+    for ([_]u32{ 1, 17, 333 }, [_]u32{ 600, 9000, 1100 }) |width, height| {
+        for ([_]u8{ 2, 6 }) |color_type| {
+            const png = try randomFilteredPng(alloc, width, height, color_type, width * 31 + color_type);
+            defer alloc.free(png);
+            try expectRgbMatchesRgba(alloc, png);
+        }
+    }
+}
+
 test "PNG inflate consumes trailing empty blocks and rejects surplus or truncated output" {
     const alloc = std.testing.allocator;
     // Python zlib: compress(scanlines), Z_SYNC_FLUSH, Z_FINISH, for an 8x8 red RGB image.
@@ -1383,8 +1711,10 @@ test "PNG inflate consumes trailing empty blocks and rejects surplus or truncate
         appendChunkToBuffer(&png, &cursor, "IEND", "");
         if (height != 8) {
             try std.testing.expectError(error.PngDecodeFailed, decodeRgba(alloc, &png));
+            try std.testing.expectError(error.PngDecodeFailed, decodeRgb(alloc, &png));
             continue;
         }
+        try expectRgbMatchesRgba(alloc, &png);
         const decoded = try decodeRgba(alloc, &png);
         defer alloc.free(decoded.rgba);
         try std.testing.expectEqual(@as(u32, 8), decoded.width);
@@ -1400,6 +1730,7 @@ test "PNG inflate consumes trailing empty blocks and rejects surplus or truncate
             appendChunkToBuffer(&png, &cursor, "IDAT", invalid);
             appendChunkToBuffer(&png, &cursor, "IEND", "");
             try std.testing.expectError(error.PngDecodeFailed, decodeRgba(alloc, png[0..cursor]));
+            try std.testing.expectError(error.PngDecodeFailed, decodeRgb(alloc, png[0..cursor]));
         }
     }
 }
