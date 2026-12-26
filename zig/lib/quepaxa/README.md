@@ -377,6 +377,14 @@ admission marker so a later lost WAL cannot trigger another predecessor import.
 
 This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and streams up to 16 GiB per handoff package. The receiver can retry with the earlier 1 GiB or 256 MiB limits before accepting the first chunk.
 
+Before draining a voter for a restored shard or a shard with a foreign key
+reservation, configure protected snapshot transfer on the data voters and
+the replacement. Supply `ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING` and a common
+`ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE`. The predecessor checks that a retained
+majority supports the generation transfer before issuing an irreversible
+seal. An unconfigured voter cannot count toward that majority. Keep the
+old voters online until the drain reports `safe_to_terminate`.
+
 Learner pre-copy and sealed successor transfer can resume from a synced
 offset after interruption. The learner keeps one partial file per local
 replica. A changed plan or checkpoint index invalidates its saved offset.

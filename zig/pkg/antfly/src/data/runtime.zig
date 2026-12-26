@@ -40492,6 +40492,8 @@ pub const DataServer = struct {
     fn controlQuePaxaSuccessor(ptr: *anyopaque, a: std.mem.Allocator, command: SuccessorControl.Command, request: antfly.public_api.operation.RequestContext) SuccessorControl.Result {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const body = self.executeQuePaxaSuccessor(a, command, request) catch |err| {
+            if (command.action == .seal and err != error.TransitionDestinationProvisioningBusy)
+                std.log.debug("QuePaxa seal deferred group={d} epoch={d} err={s}", .{ command.group, command.predecessor_epoch, @errorName(err) });
             if (command.action == .stage and err != error.TransitionDestinationProvisioningBusy)
                 std.log.debug("QuePaxa staging deferred group={d} epoch={d} donor={d} err={s}", .{ command.group, command.predecessor_epoch, command.action.stage.donor_node, @errorName(err) });
             return SuccessorControl.Result.fromError(command.group, err);

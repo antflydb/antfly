@@ -1412,6 +1412,7 @@ def _wait_for_relational_index_publication(
     columns: tuple[str, ...],
     receipt: dict,
     *,
+    cluster=None,
     qualified: bool = True,
 ) -> bool:
     token = receipt["index_publication_token"]
@@ -1421,6 +1422,8 @@ def _wait_for_relational_index_publication(
 
     def published():
         nonlocal last_status
+        if cluster is not None:
+            cluster.assert_processes_alive()
         try:
             response = session.get(
                 status_url,
@@ -1440,13 +1443,14 @@ def _wait_for_relational_index_publication(
             and not last_status["replication_pending"]
         )
 
-    assert wait_until(published, timeout_s=90), json.dumps(
-        {
+    if not wait_until(published, timeout_s=90):
+        status = {
             key: value
             for key, value in (last_status or {}).items()
             if key != "publication_token"
         }
-    )
+        logs = cluster.debug_logs() if cluster is not None else ""
+        pytest.fail(f"index publication stalled: {json.dumps(status)}\n{logs}")
     schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))["schema"]
     (definition,) = (
         entry
@@ -19020,7 +19024,9 @@ def _three_by_three_cluster_backup_restore(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(repair_placements=True)],
+    # Restored generations require protected application snapshot transfer
+    # on a retained quorum before a predecessor may seal.
+    [_quepaxa_backend(repair_placements=True, protect_quepaxa_replica=True)],
     indirect=True,
 )
 def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster):
@@ -19071,7 +19077,10 @@ def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
     "three_by_three_backup_cluster",
     [
         _quepaxa_backend(
-            repair_placements=True, automatic_split_bytes=32 * 1024, shard_limits=(3, 4)
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            automatic_split_bytes=32 * 1024,
+            shard_limits=(3, 4),
         )
     ],
     indirect=True,
@@ -19804,6 +19813,7 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             index,
             ("tenant", "id"),
             ddl.json()["ddl_receipt"],
+            cluster=cluster,
         ), (ddl.text, cluster.debug_logs())
 
 

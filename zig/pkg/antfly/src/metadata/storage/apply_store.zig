@@ -64343,6 +64343,14 @@ pub const ApplyStore = struct {
         restore_origin: ?@import("../../replication/quepaxa_table_identity.zig").RestoreOrigin = null,
     };
 
+    // Only validated scopes reconstructed from the published job reach this
+    // check. Backup restores bind an artifact descriptor. SQL population
+    // replacements must bind the current transaction image, never its base.
+    fn supportsRestoreSuccessor(scope: @FieldType(initial_placement.RestoreOwner, "scope")) bool {
+        if (scope.population != null) return scope.isCatalogCurrentPopulation();
+        return !scope.empty_generation and !std.mem.allEqual(u8, &scope.source_descriptor_digest, 0);
+    }
+
     fn successorApplicationTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, incarnation: [32]u8, genesis: initial_placement.Genesis, table: metadata.TableRecord, range: metadata.RangeRecord) !?SuccessorApplication {
         const identity = @import("../../replication/quepaxa_table_identity.zig");
         if (genesis.split_reservation) |proof| {
@@ -64353,7 +64361,7 @@ pub const ApplyStore = struct {
         }
         if (genesis.restore_reservation) |reservation| {
             const owner = (try restoreReplicaOwnerTxn(a, txn, metadata_group, genesis, reservation, range)) orelse return null;
-            if (!owner.published or !std.mem.eql(u8, owner.table_name, table.name)) return null;
+            if (!owner.published or !supportsRestoreSuccessor(owner.scope) or !std.mem.eql(u8, owner.table_name, table.name)) return null;
             const origin = try identity.RestoreOrigin.fromScope(owner.scope);
             try origin.validateFor(table.table_id, range.group_id);
             return .{
@@ -64456,13 +64464,13 @@ pub const ApplyStore = struct {
                 try relationOptional(txn, try rangeKeyForGroup(&key, metadata_group, genesis.group_id)) != null) return null;
             break :historical (try retainedRestoreTarget(a, txn, metadata_group, genesis.table_id, genesis.group_id, proof)) orelse return null;
         };
-        if (restored.job.state != .published or restored.job.plan.catalog_binding == null or
+        if (restored.job.state != .published or (restored.target.population != null and restored.job.plan.catalog_binding == null) or
             !std.meta.eql(restored.job.plan.expected_incarnation, @as(?[32]u8, incarnation)) or
             restored.target.table.sql_persistence != null) return null;
         const original = restored.target.ranges[restored.range_index];
         const scope = try restore_staging.ownerScope(a, restored.job.plan, restored.job.plan_digest, restored.target, original);
         try scope.validate();
-        if (!scope.isCatalogCurrentPopulation() or scope.target_namespace.shard_id != genesis.group_id or
+        if (!supportsRestoreSuccessor(scope) or scope.target_namespace.shard_id != genesis.group_id or
             scope.target_namespace.table_id != genesis.table_id) return null;
         if (live) |current| {
             const range = current.range;
@@ -65278,7 +65286,7 @@ pub const ApplyStore = struct {
         else
             null;
         if (successor) |current| if (restore_owner) |owner| {
-            if (!owner.published or !owner.scope.isCatalogCurrentPopulation() or
+            if (!owner.published or !supportsRestoreSuccessor(owner.scope) or
                 !std.meta.eql(current.plan.restore_origin, @as(@TypeOf(current.plan.restore_origin), try @import("../../replication/quepaxa_table_identity.zig").RestoreOrigin.fromScope(owner.scope)))) return error.InvalidInitialPlacement;
         };
         const split_owner: ?initial_placement.SplitOwner = if (genesis.value.split_reservation) |proof| owner: {
