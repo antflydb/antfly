@@ -332,7 +332,7 @@ class RestartFiles:
             for node in nodes
             if node != offline
         }
-        reports = {}
+        checkpoints = []
         observed = set()
         for uses in key_index.values():
             for use in uses:
@@ -382,22 +382,35 @@ class RestartFiles:
                 else:
                     observed.add((selected / SELECTOR_NAME, None))
                 path = selected / "quepaxa-applied.v1"
-                cursor_pins = pin_file(path)
-                if len(cursor_pins) != 1:
-                    raise ValueError("expected physical QuePaxa checkpoint")
-                observed.update(cursor_pins)
-                cursor = read_bytes(cursor_pins, limit=132)
-                if applied_checkpoint(cursor, group)[0] != app:
-                    raise ValueError("wrong QuePaxa checkpoint application")
-                if generation:
-                    require_install_claim(
-                        cursor,
-                        generation["snapshot_index"],
-                        generation.get("install_tag"),
-                    )
-                reports.setdefault(voter, {})[name] = cursor.hex()
-        if expected or not current_generations(observed):
-            raise ValueError("incomplete or changed QuePaxa checkpoint inventory")
+                checkpoints.append((path, voter, name, group, app, generation))
+        if expected:
+            raise ValueError("incomplete QuePaxa checkpoint inventory")
+        # Resolve the full roster and read all inventory reports before
+        # pinning any live cursor. A follower can publish many checkpoints
+        # during a single retained-copy audit. Keep that work outside the
+        # interval in which every cursor must stay unchanged.
+        reports = {}
+        cursors = set()
+        for path, voter, name, group, app, generation in checkpoints:
+            cursor_pins = pin_file(path)
+            if len(cursor_pins) != 1:
+                raise ValueError("expected physical QuePaxa checkpoint")
+            cursors.update(cursor_pins)
+            cursor = read_bytes(cursor_pins, limit=132)
+            if applied_checkpoint(cursor, group)[0] != app:
+                raise ValueError("wrong QuePaxa checkpoint application")
+            if generation:
+                require_install_claim(
+                    cursor,
+                    generation["snapshot_index"],
+                    generation.get("install_tag"),
+                )
+            reports.setdefault(voter, {})[name] = cursor.hex()
+        if not current_generations(observed):
+            raise ValueError("changed QuePaxa checkpoint inventory")
+        if not current_generations(cursors):
+            raise ValueError("QuePaxa application checkpoint changed during sampling")
+        observed.update(cursors)
         if sources is not None:
             sources.extend(observed)
         return reports
