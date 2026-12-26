@@ -29,6 +29,7 @@ pub const traits = @import("traits.zig");
 
 pub const PlanCompute = compute.PlanCompute;
 pub const Guides = compute.Guides;
+pub const Cache = @import("cache.zig").Cache;
 pub const Options = compute.Options;
 pub const RegionPolicy = compute.RegionPolicy;
 pub const Executor = compute.Executor;
@@ -194,50 +195,27 @@ pub const Session = struct {
 };
 
 /// Run `Forward.run(context, backend)` as the forward named `plan_key`
-/// through a plan made for this call over `backend`, guided by what earlier
-/// calls recorded in `guides`. For a backend made per request, where a
+/// through a plan from `cache` (an idle one kept from an earlier request
+/// with the same key, rebound to `backend`, or a new one), guided by what
+/// earlier requests recorded. For a backend made per request, where a
 /// long-lived `Session` cannot hold the plan. Reruns follow `Session.run`.
 /// Null when the forward needs an entry plans cannot represent: nothing of
 /// it is kept, and the caller runs it eagerly. `regions` is what the forward
 /// sees of the backend's regions: `hidden` for an architecture converted to
 /// plans, `fallback` for one that may rely on a region's fast path.
-pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
-    var options = optionsFor(&backend);
-    options.guides = guides;
-    options.regions = regions;
-    if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
-    const plan = try PlanCompute.create(allocator, backend, options);
-    defer plan.destroy();
-    var forward = plan.backend();
-    forward.execution_control = backend.execution_control;
-    var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        plan.begin(plan_key);
-        const failure: anyerror = blk: {
-            const result = Forward.run(context, &forward) catch |err| break :blk err;
-            plan.end() catch |err| {
-                Forward.discard(context, result);
-                break :blk err;
-            };
-            // A region the model relies on: its eager run keeps the fast path.
-            if (plan.usedUnsupported() != null) {
-                Forward.discard(context, result);
-                break :blk error.PlanUnsupportedOp;
-            }
-            if (stats_requested()) logStats(plan);
+pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const Finish = struct {
+        fn keep(_: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: anytype) !@TypeOf(result) {
+            _ = ctx;
+            _ = forward;
             return result;
-        };
-        plan.abandon();
-        if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
-        switch (failure) {
-            error.PlanDiverged => if (attempt != 0) return failure,
-            error.PlanUnsupportedOp => {
-                if (stats_requested()) std.log.info("plan: unsupported entry {s}; running eagerly", .{plan.unsupported orelse "?"});
-                return null;
-            },
-            else => return failure,
         }
-    }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: anytype) void {
+            _ = forward;
+            Forward.discard(ctx, result);
+        }
+    };
+    return runCached(allocator, backend, cache, plan_key, regions, Forward, context, Finish);
 }
 
 /// `runOnce` for a forward whose result is one tensor that outlives it (a
@@ -245,13 +223,33 @@ pub fn runOnce(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides
 /// as `backend`'s own tensor, detached from the plan, for the caller to free
 /// on `backend`. Null when the forward needs an entry plans cannot
 /// represent.
-pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, guides: *compute.Guides, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?ops.CT {
+pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?ops.CT {
+    const Finish = struct {
+        fn keep(plan: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) !ops.CT {
+            _ = ctx;
+            return plan.detach(result) catch |err| {
+                forward.free(result);
+                return err;
+            };
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) void {
+            _ = ctx;
+            forward.free(result);
+        }
+    };
+    return runCached(allocator, backend, cache, plan_key, regions, Forward, context, Finish);
+}
+
+fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    _ = allocator;
     var options = optionsFor(&backend);
-    options.guides = guides;
     options.regions = regions;
     if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
-    const plan = try PlanCompute.create(allocator, backend, options);
-    defer plan.destroy();
+    const plan = try cache.checkout(plan_key, backend, options);
+    // Kept for the next request only after a forward that finished through
+    // it; a failed or unsupported forward drops the plan.
+    var keep = false;
+    defer if (keep) cache.checkin(plan_key, plan) else cache.discard(plan);
     var forward = plan.backend();
     forward.execution_control = backend.execution_control;
     var attempt: usize = 0;
@@ -260,19 +258,21 @@ pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, gu
         const failure: anyerror = blk: {
             const result = Forward.run(context, &forward) catch |err| break :blk err;
             plan.end() catch |err| {
-                forward.free(result);
+                Finish.drop(context, &forward, result);
                 break :blk err;
             };
+            // A region the model relies on: its eager run keeps the fast path.
             if (plan.usedUnsupported() != null) {
-                forward.free(result);
+                Finish.drop(context, &forward, result);
                 break :blk error.PlanUnsupportedOp;
             }
-            const detached = plan.detach(result) catch |err| {
-                forward.free(result);
-                return err;
-            };
-            if (stats_requested()) logStats(plan);
-            return detached;
+            const finished = try Finish.keep(plan, context, &forward, result);
+            if (stats_requested()) {
+                logStats(plan);
+                std.log.info("plan cache: {d} hits, {d} misses, {d} evictions, {d} idle ({d} bytes), {d} guides ({d} bytes)", .{ cache.stats.hits, cache.stats.misses, cache.stats.evictions, cache.idleCount(), cache.idleBytes(), cache.guides.count(), cache.guides.bytes() });
+            }
+            keep = true;
+            return finished;
         };
         plan.abandon();
         if (plan.takeFrameDeclined() and attempt < max_frame_retries) continue;
@@ -297,6 +297,7 @@ pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
     std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
     std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
+    if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000 });
     if (plan.declined_error) |err| {
         std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
     }
@@ -1660,6 +1661,111 @@ const TestTripleRewrite = struct {
     }
 };
 
+/// A backend whose resident slot for a weight is resolved by a counted
+/// `ensureLinearSlot` and validated by a generation the test changes.
+const TestSlotMemo = struct {
+    var weight: ops.CT = undefined;
+    var bias: ops.CT = undefined;
+    var ensures: usize = 0;
+    var generation: u64 = 1;
+
+    fn getWeight(_: *anyopaque, name: []const u8) anyerror!ops.CT {
+        return if (std.mem.endsWith(u8, name, "bias")) bias else weight;
+    }
+
+    fn ensure(_: *anyopaque, _: *const ops.DecoderRuntimeEnsureLinearSlotRequest) anyerror!?usize {
+        ensures += 1;
+        return 7;
+    }
+
+    fn slotGeneration(_: *anyopaque, kind: u32, slot: usize) u64 {
+        return if (kind == 1 and slot == 7) generation else 0;
+    }
+
+    /// Resolves the slot, then declines: the linear runs as recorded.
+    fn apply(match: *const compute.Match) anyerror!?ops.CT {
+        const args = try match.args(.linear, 0);
+        _ = (try match.linearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = args[5], .out_dim = args[6] })) orelse return null;
+        return null;
+    }
+
+    const rules = [_]compute.Rewrite{.{ .name = "test-slot", .pattern = &.{.{ .op = .linear }}, .apply = apply }};
+
+    fn forward(cb: *const ops.ComputeBackend, a: std.mem.Allocator, input: []const f32) ![]f32 {
+        const x = try cb.fromFloat32Shape(input, &.{ 2, 3 });
+        defer cb.free(x);
+        const w = try cb.getWeight("dense.weight");
+        defer cb.free(w);
+        const b = try cb.getWeight("dense.bias");
+        defer cb.free(b);
+        const y = try cb.linear(x, w, b, 2, 3, 3);
+        defer cb.free(y);
+        const out = try cb.relu(y);
+        defer cb.free(out);
+        return cb.toFloat32(out, a);
+    }
+};
+
+test "plan compute remembers resolved slots across rebinds while their generation holds" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    TestSlotMemo.weight = try native.cb.fromFloat32Shape(&.{ 1, -1, 0.5, -2, 0.25, 1, 0, 1, -1 }, &.{ 3, 3 });
+    defer native.cb.free(TestSlotMemo.weight);
+    TestSlotMemo.bias = try native.cb.fromFloat32Shape(&.{ 0.1, -0.2, 0.3 }, &.{3});
+    defer native.cb.free(TestSlotMemo.bias);
+    TestSlotMemo.ensures = 0;
+    TestSlotMemo.generation = 1;
+    var vt = native.cb.vtable.*;
+    vt.getWeight = TestSlotMemo.getWeight;
+    vt.regions.decoder.ensureLinearSlot = TestSlotMemo.ensure;
+    vt.regions.decoder.preparedSlotGeneration = TestSlotMemo.slotGeneration;
+    const capable: ops.ComputeBackend = .{ .ptr = native.cb.ptr, .vtable = &vt };
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    const plan = try PlanCompute.create(a, capable, .{ .guides = &guides, .rewrites = &TestSlotMemo.rules });
+    defer plan.destroy();
+    // Requests 1 and 2 share a slot; the slot is rebound before request 3.
+    const expected_ensures = [_]usize{ 1, 1, 2, 2 };
+    for (expected_ensures, 0..) |ensures, i| {
+        if (i == 2) TestSlotMemo.generation = 2;
+        const v: f32 = @floatFromInt(i);
+        const input = [_]f32{ v, -1, 2, 3 - v, 0.25, -0.75 };
+        const x = try native.cb.fromFloat32Shape(&input, &.{ 2, 3 });
+        defer native.cb.free(x);
+        const y = try native.cb.linear(x, TestSlotMemo.weight, TestSlotMemo.bias, 2, 3, 3);
+        defer native.cb.free(y);
+        const z = try native.cb.relu(y);
+        defer native.cb.free(z);
+        const expected = try native.cb.toFloat32(z, a);
+        defer a.free(expected);
+        // A new request: the plan drops its weight handles and is bound
+        // again, as `plan.Cache` does between requests.
+        plan.unbind();
+        plan.rebind(capable);
+        const cb = plan.backend();
+        plan.begin(3);
+        const out = try TestSlotMemo.forward(&cb, a, &input);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqual(ensures, TestSlotMemo.ensures);
+    }
+    // Without a generation to check against, nothing is remembered.
+    vt.regions.decoder.preparedSlotGeneration = null;
+    const unchecked = try PlanCompute.create(a, capable, .{ .rewrites = &TestSlotMemo.rules });
+    defer unchecked.destroy();
+    for (0..2) |_| {
+        unchecked.unbind();
+        unchecked.rebind(capable);
+        const cb = unchecked.backend();
+        unchecked.begin(3);
+        a.free(try TestSlotMemo.forward(&cb, a, &.{ 1, 2, 3, 4, 5, 6 }));
+        try unchecked.end();
+    }
+    try std.testing.expectEqual(@as(usize, 4), TestSlotMemo.ensures);
+}
+
 test "plan compute rewrites a linearTriple root and fills in its extra outputs" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -1798,8 +1904,8 @@ test "plan compute shares recorded plans across plans made per call" {
     const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
     const expected = try tinyForward(&native.cb, a, &input, true);
     defer a.free(expected);
-    var guides = Guides.init(a);
-    defer guides.deinit();
+    var cache = Cache.init(a, .{});
+    defer cache.deinit();
     const Forward = struct {
         input: []const f32,
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
@@ -1810,11 +1916,194 @@ test "plan compute shares recorded plans across plans made per call" {
         }
     };
     for (0..3) |_| {
-        const out = (try runOnce(a, native.cb, &guides, 4, .fallback, Forward, Forward{ .input = &input })).?;
+        const out = (try runOnce(a, native.cb, &cache, 4, .fallback, Forward, Forward{ .input = &input })).?;
         defer a.free(out);
         try std.testing.expectEqualSlices(f32, expected, out);
-        try std.testing.expectEqual(@as(usize, 1), guides.count());
+        try std.testing.expectEqual(@as(usize, 1), cache.guides.count());
     }
+}
+
+const CachedTinyForward = struct {
+    input: []const f32,
+    pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+        return tinyForward(cb, std.testing.allocator, f.input, true);
+    }
+    pub fn discard(_: @This(), result: []f32) void {
+        std.testing.allocator.free(result);
+    }
+};
+
+test "plan compute cache keeps a plan between requests and rebinds it to each request's backend" {
+    const a = std.testing.allocator;
+    var cache = Cache.init(a, .{});
+    defer cache.deinit();
+    for (0..4) |i| {
+        // A backend per request, as the shared execution path makes them,
+        // and different input values each time: the kept plan must read
+        // this request's tensors, not the last one's.
+        var native = try TestBackend.init(a);
+        defer native.deinit(a);
+        const v: f32 = @floatFromInt(i);
+        const input = [_]f32{ v, -1, 2 * v, 3, 0.25, -0.75 + v };
+        const expected = try tinyForward(&native.cb, a, &input, true);
+        defer a.free(expected);
+        const out = (try runOnce(a, native.cb, &cache, 4, .hidden, CachedTinyForward, CachedTinyForward{ .input = &input })).?;
+        defer a.free(out);
+        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqual(@as(u64, i), cache.stats.hits);
+        try std.testing.expectEqual(@as(usize, 1), cache.idleCount());
+    }
+    try std.testing.expectEqual(@as(u64, 1), cache.stats.misses);
+    try std.testing.expectEqual(@as(usize, 1), cache.guides.count());
+}
+
+test "plan compute cache rebinds a detached result to the request's backend" {
+    const a = std.testing.allocator;
+    var cache = Cache.init(a, .{});
+    defer cache.deinit();
+    const Forward = struct {
+        input: []const f32,
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) !ops.CT {
+            const x = try cb.fromFloat32Shape(f.input, &.{ 2, 3 });
+            defer cb.free(x);
+            const weight = try cb.fromFloat32Shape(&.{ 1, -1, 0.5, -2, 0.25, 1, 0, 1, -1, 3, -0.5, 0.5 }, &.{ 4, 3 });
+            defer cb.free(weight);
+            const bias = try cb.fromFloat32Shape(&.{ 0.1, -0.2, 0.3, -0.4 }, &.{4});
+            defer cb.free(bias);
+            const hidden = try cb.linear(x, weight, bias, 2, 3, 4);
+            defer cb.free(hidden);
+            return cb.relu(hidden);
+        }
+    };
+    for (0..3) |i| {
+        var native = try TestBackend.init(a);
+        defer native.deinit(a);
+        const v: f32 = @floatFromInt(i + 1);
+        const input = [_]f32{ v, -1, 2, 3, 0.25 * v, -0.75 };
+        const eager = try Forward.run(.{ .input = &input }, &native.cb);
+        defer native.cb.free(eager);
+        const expected = try native.cb.toFloat32(eager, a);
+        defer a.free(expected);
+        const hidden = (try runDetached(a, native.cb, &cache, 9, .hidden, Forward, Forward{ .input = &input })).?;
+        defer native.cb.free(hidden);
+        const out = try native.cb.toFloat32(hidden, a);
+        defer a.free(out);
+        try std.testing.expectEqualSlices(f32, expected, out);
+    }
+    try std.testing.expectEqual(@as(u64, 2), cache.stats.hits);
+}
+
+test "plan compute cache evicts the least recently used plan beyond its count" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var cache = Cache.init(a, .{ .max_idle = 2 });
+    defer cache.deinit();
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    // Keys 1, 2, 1 (a hit), then 3 evicts 2, the least recently used.
+    for ([_]u64{ 1, 2, 1, 3, 2 }) |plan_key| {
+        const out = (try runOnce(a, native.cb, &cache, plan_key, .hidden, CachedTinyForward, CachedTinyForward{ .input = &input })).?;
+        defer a.free(out);
+        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expect(cache.idleCount() <= 2);
+    }
+    try std.testing.expectEqual(@as(u64, 1), cache.stats.hits);
+    try std.testing.expectEqual(@as(u64, 4), cache.stats.misses);
+    // 3 evicted 2; 2 coming back evicted 1.
+    try std.testing.expectEqual(@as(u64, 2), cache.stats.evictions);
+    try std.testing.expectEqual(@as(usize, 2), cache.idleCount());
+}
+
+test "plan compute cache stays within its byte limits and keeps no plan with retention off" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    {
+        // Each plan is trimmed above 1 byte and none fits in 64: nothing kept.
+        var cache = Cache.init(a, .{ .max_bytes = 64, .max_plan_bytes = 1 });
+        defer cache.deinit();
+        for (0..3) |_| {
+            const out = (try runOnce(a, native.cb, &cache, 5, .hidden, CachedTinyForward, CachedTinyForward{ .input = &input })).?;
+            defer a.free(out);
+            try std.testing.expectEqualSlices(f32, expected, out);
+        }
+        try std.testing.expectEqual(@as(usize, 0), cache.idleCount());
+        try std.testing.expectEqual(@as(u64, 3), cache.stats.trims);
+        try std.testing.expectEqual(@as(u64, 0), cache.stats.hits);
+        // The shared sequence still guides the plans made per request.
+        try std.testing.expectEqual(@as(usize, 1), cache.guides.count());
+    }
+    {
+        // Room for one trimmed plan, not two.
+        var probe = Cache.init(a, .{ .max_plan_bytes = 1 });
+        defer probe.deinit();
+        const out = (try runOnce(a, native.cb, &probe, 6, .hidden, CachedTinyForward, CachedTinyForward{ .input = &input })).?;
+        a.free(out);
+        const one = probe.idleBytes();
+        try std.testing.expect(one > 0);
+        var cache = Cache.init(a, .{ .max_bytes = one + one / 2, .max_plan_bytes = 1 });
+        defer cache.deinit();
+        for ([_]u64{ 6, 7, 8 }) |plan_key| {
+            const again = (try runOnce(a, native.cb, &cache, plan_key, .hidden, CachedTinyForward, CachedTinyForward{ .input = &input })).?;
+            a.free(again);
+            try std.testing.expect(cache.idleBytes() <= one + one / 2);
+        }
+        try std.testing.expectEqual(@as(usize, 1), cache.idleCount());
+        try std.testing.expectEqual(@as(u64, 2), cache.stats.evictions);
+    }
+    {
+        var cache = Cache.init(a, .{ .max_idle = 0 });
+        defer cache.deinit();
+        for (0..2) |_| {
+            const out = (try runOnce(a, native.cb, &cache, 5, .hidden, CachedTinyForward, CachedTinyForward{ .input = &input })).?;
+            a.free(out);
+        }
+        try std.testing.expectEqual(@as(usize, 0), cache.idleCount());
+    }
+}
+
+test "plan compute guides keep the latest sequences and a running forward keeps its own copy" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    guides.max_plans = 2;
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, false);
+    defer a.free(expected);
+    const runner = try PlanCompute.create(a, native.cb, .{ .guides = &guides });
+    defer runner.destroy();
+    const other = try PlanCompute.create(a, native.cb, .{ .guides = &guides });
+    defer other.destroy();
+    const cb = runner.backend();
+    const other_cb = other.backend();
+    // Record key 1.
+    runner.begin(1);
+    a.free(try tinyForward(&cb, a, &input, false));
+    try runner.end();
+    // Key 1 is followed again, guided; meanwhile two other keys evict it.
+    runner.begin(1);
+    for ([_]u64{ 2, 3 }) |plan_key| {
+        other.begin(plan_key);
+        a.free(try tinyForward(&other_cb, a, &input, false));
+        try other.end();
+    }
+    try std.testing.expectEqual(@as(usize, 2), guides.count());
+    try std.testing.expectEqual(@as(u64, 1), guides.evictions);
+    const out = try tinyForward(&cb, a, &input, false);
+    defer a.free(out);
+    try runner.end();
+    try std.testing.expectEqualSlices(f32, expected, out);
+    try std.testing.expectEqual(@as(u64, 1), runner.stats.guided_forwards);
+    // A guided forward stores nothing, so key 1 stays evicted.
+    try std.testing.expectEqual(@as(usize, 2), guides.count());
+    try std.testing.expectEqual(@as(u64, 1), guides.evictions);
 }
 
 test "plan compute shares IR across independent recorders without retaining input values" {
@@ -2256,8 +2545,8 @@ test "plan compute passes region attribution through under fallback" {
     const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
     const expected = try tinyForward(&native.cb, a, &input, true);
     defer a.free(expected);
-    var guides = Guides.init(a);
-    defer guides.deinit();
+    var cache = Cache.init(a, .{});
+    defer cache.deinit();
     const Forward = struct {
         input: []const f32,
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
@@ -2272,7 +2561,7 @@ test "plan compute passes region attribution through under fallback" {
         }
     };
     Attribution.pushes = 0;
-    const planned = (try runOnce(a, capable, &guides, 21, .fallback, Forward, Forward{ .input = &input })).?;
+    const planned = (try runOnce(a, capable, &cache, 21, .fallback, Forward, Forward{ .input = &input })).?;
     defer a.free(planned);
     try std.testing.expectEqualSlices(f32, expected, planned);
     // The plan answered the attribution itself; the backend's entry was not called.
@@ -2306,8 +2595,8 @@ test "plan compute runs a forward that frames its own work under fallback" {
     const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
     const expected = try tinyForward(&native.cb, a, &input, true);
     defer a.free(expected);
-    var guides = Guides.init(a);
-    defer guides.deinit();
+    var cache = Cache.init(a, .{});
+    defer cache.deinit();
     const Forward = struct {
         input: []const f32,
         pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
@@ -2324,7 +2613,7 @@ test "plan compute runs a forward that frames its own work under fallback" {
         }
     };
     Frames.calls = 0;
-    const planned = (try runOnce(a, capable, &guides, 22, .fallback, Forward, Forward{ .input = &input })).?;
+    const planned = (try runOnce(a, capable, &cache, 22, .fallback, Forward, Forward{ .input = &input })).?;
     defer a.free(planned);
     try std.testing.expectEqualSlices(f32, expected, planned);
     // The plan's segments are the frames; the backend's entries were not called.
@@ -2340,8 +2629,8 @@ test "plan compute falls back to eager when a forward relies on a region" {
     const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
     const expected = try tinyForward(&native.cb, a, &input, true);
     defer a.free(expected);
-    var guides = Guides.init(a);
-    defer guides.deinit();
+    var cache = Cache.init(a, .{});
+    defer cache.deinit();
     const Forward = struct {
         input: []const f32,
         ask_region: bool,
@@ -2367,16 +2656,16 @@ test "plan compute falls back to eager when a forward relies on a region" {
     vtable.regions.decoder.linearSlotPrepared = Slots.prepared;
     var saw = false;
     // A forward that never touches a region runs through the plan.
-    const planned = (try runOnce(a, capable, &guides, 11, .fallback, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
+    const planned = (try runOnce(a, capable, &cache, 11, .fallback, Forward, Forward{ .input = &input, .ask_region = false, .saw_region = &saw })).?;
     defer a.free(planned);
     try std.testing.expectEqualSlices(f32, expected, planned);
     // One that relies on a region the backend has comes back for eager.
-    try std.testing.expect((try runOnce(a, capable, &guides, 12, .fallback, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })) == null);
+    try std.testing.expect((try runOnce(a, capable, &cache, 12, .fallback, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })) == null);
     try std.testing.expect(saw);
     // Hidden regions (converted models): the same forward sees none and
     // runs through the plan.
     saw = false;
-    const converted = (try runOnce(a, capable, &guides, 14, .hidden, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })).?;
+    const converted = (try runOnce(a, capable, &cache, 14, .hidden, Forward, Forward{ .input = &input, .ask_region = true, .saw_region = &saw })).?;
     defer a.free(converted);
     try std.testing.expectEqualSlices(f32, expected, converted);
     try std.testing.expect(!saw);

@@ -93,9 +93,9 @@ fn ffnLayerNormRule(comptime activation_op: compute.Op, comptime kind: ops.Decod
                 const hidden: usize, const intermediate: usize = .{ first[5], first[6] };
                 if (second[5] != intermediate or second[6] != hidden or norm[4] != hidden) return null;
                 const backend = match.backend();
-                const first_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = first[2], .bias = first[3], .in_dim = hidden, .out_dim = intermediate, .prefer_dense_mirror = true })) orelse return null;
-                const second_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = second[2], .bias = second[3], .in_dim = intermediate, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
-                const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden })) orelse return null;
+                const first_slot = (try match.linearSlot(&.{ .weight = first[2], .bias = first[3], .in_dim = hidden, .out_dim = intermediate, .prefer_dense_mirror = true })) orelse return null;
+                const second_slot = (try match.linearSlot(&.{ .weight = second[2], .bias = second[3], .in_dim = intermediate, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
+                const norm_slot = (try match.layerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden, .model_lifetime = true })) orelse return null;
                 return backend.decoderRuntimeApplyFfnLayerNorm(&.{
                     .first_linear_slot = first_slot,
                     .second_linear_slot = second_slot,
@@ -121,8 +121,8 @@ fn applyLinearLayerNorm(match: *const Match) anyerror!?ops.CT {
     const in_dim: usize, const hidden: usize = .{ linear[5], linear[6] };
     if (norm[4] != hidden) return null;
     const backend = match.backend();
-    const linear_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear[2], .bias = linear[3], .in_dim = in_dim, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
-    const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden })) orelse return null;
+    const linear_slot = (try match.linearSlot(&.{ .weight = linear[2], .bias = linear[3], .in_dim = in_dim, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
+    const norm_slot = (try match.layerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden, .model_lifetime = true })) orelse return null;
     return backend.decoderRuntimeApplyLinearLayerNorm(&.{
         .linear_slot = linear_slot,
         .layer_norm_slot = norm_slot,
@@ -149,7 +149,7 @@ fn applyResidentLayerNorm(match: *const Match) anyerror!?ops.CT {
     const args = try match.args(.layerNorm, 0);
     const hidden: usize = args[4];
     const backend = match.backend();
-    const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = args[2], .bias = args[3], .hidden_size = hidden })) orelse return null;
+    const norm_slot = (try match.layerNormSlot(&.{ .weight = args[2], .bias = args[3], .hidden_size = hidden, .model_lifetime = true })) orelse return null;
     return backend.decoderRuntimeApplyLayerNorm(&.{
         .slot = norm_slot,
         .input = args[1],
@@ -173,7 +173,7 @@ fn applyResidentLinear(match: *const Match) anyerror!?ops.CT {
     const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[4], args[5], args[6] };
     if (rows < resident_linear_min_rows) return null;
     const backend = match.backend();
-    const slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const slot = (try match.linearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
     return backend.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim });
 }
 
@@ -194,12 +194,16 @@ const resident_linear_triple_rules = [_]Rewrite{.{
 
 fn applyResidentLinearTriple(match: *const Match) anyerror!?ops.CT {
     const args = try match.args(.linearTriple, 0);
-    const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[8], args[9], args[10] };
-    if (rows < resident_linear_min_rows) return null;
+    // Every row count: the eager encoder's `applyLinearQkv` takes its slots
+    // at any length, and the unmirrored fallback a short sequence would get
+    // instead prepares three request slots again on every request (6.4 ms
+    // of host time per one-text all-MiniLM-L6-v2 request on an M4 Max) and
+    // rounds differently from the eager encoder.
+    const in_dim: usize, const out_dim: usize = .{ args[9], args[10] };
     const backend = match.backend();
-    const q_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
-    const k_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[4], .bias = args[5], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
-    const v_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[6], .bias = args[7], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const q_slot = (try match.linearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const k_slot = (try match.linearSlot(&.{ .weight = args[4], .bias = args[5], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const v_slot = (try match.linearSlot(&.{ .weight = args[6], .bias = args[7], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
     const projected = (try backend.decoderRuntimeApplyLinearQkv(&.{
         .q_slot = q_slot,
         .k_slot = k_slot,

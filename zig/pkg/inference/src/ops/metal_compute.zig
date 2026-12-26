@@ -1582,6 +1582,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS"));
         return if (owns_copy) immutableModelValueIdentity(buf.lazy_entry.?) else null;
     }
+    /// The published value identity of an immutable model weight (a lazy
+    /// checkpoint entry not owned by a request), else null.
+    fn modelValueIdentity(buf: *const Buf) ?u64 {
+        if (buf.mutable_state or buf.owned) return null;
+        if (buf.session_projector_source) return buf.cache_identity;
+        const entry = buf.lazy_entry orelse return null;
+        return immutableModelValueIdentity(entry);
+    }
     pub fn parameterCacheReusable(identity: ?ParameterIdentity) bool {
         const value = identity orelse return false;
         return value.version != null and value.secondary_version != null;
@@ -9679,7 +9687,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn ensureDynamicLayerNormSlot(self: *MetalCompute, gamma: CT, beta: CT, hidden_size: usize) !?usize {
-        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0, self.host_visible_layer_norm_slots);
+        return self.ensureDynamicLayerNormSlotForPreparation(gamma, beta, hidden_size, 0, self.host_visible_layer_norm_slots, false);
     }
 
     /// Inside the scope a layer norm's request slot copies its scale and
@@ -9758,11 +9766,47 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         hidden_size: usize,
         preparation_scope: u64,
         host_visible_storage: bool,
+        model_lifetime: bool,
     ) !?usize {
         if (!self.provider_impl.hasDecoderRuntime()) return null;
         const key = dynamicLayerNormSlotKey(gamma, beta, hidden_size);
         const prior = self.livePreparedSlot("dynamic_layer_norm_slots", .layer_norm, key);
         if (prior) |entry| if ((parameterCacheReusable(key.gamma_value) and parameterCacheReusable(key.beta_value)) or (preparation_scope != 0 and entry.preparation_scope == preparation_scope)) return entry.slot;
+        const provider = self.provider_impl;
+        // A model's norm weights asked for with `model_lifetime` stay on the
+        // shared provider, keyed by their published value identities, as
+        // `ensureDynamicLinearSlotForPreparation` keeps mirrored linears.
+        const projector_key: ?MetalNativeProvider.ProjectorLayerNormKey = if (model_lifetime and preparation_scope == 0 and prior == null and
+            self.shared_provider_lease_io != null)
+            if (modelValueIdentity(toBuf(gamma))) |weight_identity|
+                if (modelValueIdentity(toBuf(beta))) |bias_identity| .{ .weight = weight_identity, .bias = bias_identity, .hidden_size = hidden_size } else null
+            else
+                null
+        else
+            null;
+        if (projector_key) |projector| {
+            if (provider.projector_layer_norm_slots.get(projector)) |entry| {
+                if (entry.declaration == provider.privateSlotDeclaration(.layer_norm, entry.slot) and
+                    !metal_runtime.preparedBindingRetired(provider, .layer_norm, entry.slot)) return entry.slot;
+                _ = provider.projector_layer_norm_slots.remove(projector);
+            }
+            try provider.projector_layer_norm_slots.ensureUnusedCapacity(std.heap.c_allocator, 1);
+            const slot = self.nextFreeDynamicLayerNormSlot() orelse return null;
+            errdefer metal_runtime.clearRawLayerNormSlot(provider, slot);
+            if (!(try self.prepareLayerNormWithF32Storage(&.{
+                .slot = slot,
+                .weight = gamma,
+                .bias = beta,
+                .hidden_size = hidden_size,
+            }, .private))) {
+                metal_runtime.clearRawLayerNormSlot(provider, slot);
+                return null;
+            }
+            const declaration = provider.privateSlotDeclaration(.layer_norm, slot);
+            if (declaration == 0) return error.InvalidPreparedMetalBinding;
+            provider.projector_layer_norm_slots.putAssumeCapacityNoClobber(projector, .{ .slot = slot, .declaration = declaration });
+            return slot;
+        }
         const slot = if (prior) |entry| entry.slot else self.nextFreeDynamicLayerNormSlot() orelse return null;
         if (prior != null) {
             try self.prepareSlotMutation();
@@ -40395,7 +40439,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn decoderRuntimeEnsureLayerNormSlotOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeEnsureLayerNormSlotRequest) anyerror!?usize {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        return self.ensureDynamicLayerNormSlotForPreparation(request.weight, request.bias, request.hidden_size, request.preparation_scope, request.host_visible_storage);
+        return self.ensureDynamicLayerNormSlotForPreparation(request.weight, request.bias, request.hidden_size, request.preparation_scope, request.host_visible_storage, request.model_lifetime);
     }
 
     pub fn decoderRuntimeApplyLayerNormOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeApplyLayerNormRequest) anyerror!?CT {
@@ -40573,6 +40617,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .require_shared_bf16 = require_shared_bf16,
             .shared_bf16_projection = if (dense_bf16_bytes) |bytes| try sharedBf16Projection(weight_buf, bytes) else null,
         }, &self.timing_stats);
+    }
+
+    fn decoderRuntimePreparedSlotGenerationOp(ctx: *anyopaque, kind: u32, slot: usize) u64 {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const binding_kind = std.enums.fromInt(@import("../backends/prepared_binding.zig").Kind, kind) orelse return 0;
+        const provider = self.provider_impl;
+        // A cleared slot is no binding, whatever generation it last had.
+        switch (binding_kind) {
+            .linear => if (slot >= provider.raw_linear_slots_prepared.len or !provider.raw_linear_slots_prepared[slot]) return 0,
+            .layer_norm => if (slot >= provider.raw_layer_norm_slots_prepared.len or !provider.raw_layer_norm_slots_prepared[slot]) return 0,
+            .rms_norm => return 0,
+        }
+        const generation = metal_runtime.antfly_metal_prepared_binding_generation(provider.raw_decode_runtime, binding_kind, slot);
+        if (generation == 0 or metal_runtime.preparedBindingRetired(provider, binding_kind, slot)) return 0;
+        return generation;
     }
 
     fn decoderRuntimeLinearSlotPreparedOp(ctx: *anyopaque, slot: usize, in_dim: usize, out_dim: usize) bool {
@@ -42768,6 +42827,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.decoder.applyRmsNorm = decoderRuntimeApplyRmsNormOp;
         vt.regions.decoder.prepareLinear = decoderRuntimePrepareLinearOp;
         vt.regions.decoder.linearSlotPrepared = decoderRuntimeLinearSlotPreparedOp;
+        vt.regions.decoder.preparedSlotGeneration = decoderRuntimePreparedSlotGenerationOp;
         vt.regions.decoder.ensureLinearSlot = decoderRuntimeEnsureLinearSlotOp;
         vt.regions.decoder.applyLinear = decoderRuntimeApplyLinearOp;
         vt.regions.decoder.applyLinearLayerNorm = decoderRuntimeApplyLinearLayerNormOp;

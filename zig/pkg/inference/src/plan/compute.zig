@@ -174,7 +174,45 @@ pub const Match = struct {
         const stored: *const Wrapper(op).Arguments = @ptrCast(@alignCast(self.nodes[index].args));
         return Wrapper(op).translate(self.plan, stored);
     }
+
+    /// The backend's resident linear slot for a weight. A plan kept between
+    /// requests (`plan.Cache`) remembers the slot each weight resolved to
+    /// and its binding generation, and takes it again without asking while
+    /// the generation is unchanged (`preparedSlotGeneration`): resolving a
+    /// slot is a provider lookup that cost about 0.18 ms each on Metal,
+    /// 36 times per BERT request. Timed under `Options.profile`
+    /// (`Stats.slot_ns`).
+    pub fn linearSlot(self: *const Match, request: *const ops.DecoderRuntimeEnsureLinearSlotRequest) !?usize {
+        const start = if (self.plan.options.profile) monotonicNs() else 0;
+        defer if (self.plan.options.profile) {
+            self.plan.stats.slot_ns += monotonicNs() -| start;
+        };
+        const memo = self.plan.slotKey(1, request.weight, request.bias, .{ request.in_dim, request.out_dim, @intFromBool(request.prefer_dense_mirror), @backingInt(request.model_slot), request.preparation_scope });
+        if (memo) |key| if (self.plan.rememberedSlot(1, key)) |slot| return slot;
+        const slot = (try self.plan.inner.decoderRuntimeEnsureLinearSlot(request)) orelse return null;
+        if (memo) |key| self.plan.rememberSlot(1, key, slot);
+        return slot;
+    }
+
+    pub fn layerNormSlot(self: *const Match, request: *const ops.DecoderRuntimeEnsureLayerNormSlotRequest) !?usize {
+        const start = if (self.plan.options.profile) monotonicNs() else 0;
+        defer if (self.plan.options.profile) {
+            self.plan.stats.slot_ns += monotonicNs() -| start;
+        };
+        const memo = self.plan.slotKey(2, request.weight, request.bias, .{ request.hidden_size, 0, 0, 0, 0 });
+        if (memo) |key| if (self.plan.rememberedSlot(2, key)) |slot| return slot;
+        const slot = (try self.plan.inner.decoderRuntimeEnsureLayerNormSlot(request)) orelse return null;
+        if (memo) |key| self.plan.rememberSlot(2, key, slot);
+        return slot;
+    }
 };
+
+/// A slot a rewrite resolved (`Match.linearSlot`), valid while the backend
+/// reports the same binding generation for it.
+const RememberedSlot = struct { slot: usize, generation: u64 };
+
+/// Slots one plan remembers; past this the plan stops remembering new ones.
+const max_remembered_slots = 1024;
 
 const CallRecord = struct {
     sig: u64,
@@ -202,28 +240,51 @@ const max_schedules = 64;
 const StaticKey = struct { last: u64, changes: u8 = 0 };
 
 /// Recorded call sequences shared by every plan over one model, so plans
-/// made per request (`plan.runOnce`) are guided by what earlier requests
-/// recorded. A replaced or forgotten sequence is retired, not freed, since
-/// a plan may still be following it; retired ones go at `deinit`.
+/// made or rebound per request (`plan.Cache`) are guided by what earlier
+/// requests recorded. A plan takes its own copy of a sequence when its
+/// forward begins, so a replaced, forgotten or evicted sequence is freed at
+/// once. At most `max_plans` sequences are kept; the least recently used
+/// goes first. Each forward key is one input shape, so a model serving many
+/// shapes keeps the latest ones, not all of them.
 pub const Guides = struct {
     allocator: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
-    plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
-    retired: std.ArrayListUnmanaged([]CallRecord) = .empty,
+    plans: std.AutoHashMapUnmanaged(u64, Recorded) = .empty,
+    /// Bumped by every lookup and store; orders `Recorded.last_use`.
+    clock: u64 = 0,
+    max_plans: usize = default_max_plans,
+    /// Sequences dropped to stay within `max_plans`.
+    evictions: u64 = 0,
     // Immutable, pointer-free schedules can be shared even while a plan
     // is running. A topology miss stays local once the cache fills.
     schedules: std.AutoHashMapUnmanaged(u64, call_ir.Schedule) = .empty,
 
-    fn lookup(self: *Guides, id: u64) ?call_ir.Schedule {
+    pub const default_max_plans = 64;
+
+    const Recorded = struct { records: []CallRecord, last_use: u64 };
+
+    /// A copy of the schedule shared under `id`, when it matches `source`.
+    fn matching(self: *Guides, id: u64, source: anytype, allocator: std.mem.Allocator) !?call_ir.Schedule {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        return self.schedules.get(id);
+        const saved = self.schedules.get(id) orelse return null;
+        if (!saved.matches(source)) return null;
+        return try saved.clone(allocator);
     }
 
+    /// Share `schedule` under `id`. One that no longer matches what plans
+    /// record there (an unguided first forward splits segments where guided
+    /// ones do not) is replaced, so later plans reuse the current topology.
     fn remember(self: *Guides, id: u64, schedule: call_ir.Schedule) !void {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        if (self.schedules.count() >= max_schedules or self.schedules.contains(id)) return;
+        if (self.schedules.getPtr(id)) |old| {
+            const copy = try schedule.clone(self.allocator);
+            old.deinit(self.allocator);
+            old.* = copy;
+            return;
+        }
+        if (self.schedules.count() >= max_schedules) return;
         try self.schedules.ensureUnusedCapacity(self.allocator, 1);
         const copy = try schedule.clone(self.allocator);
         self.schedules.putAssumeCapacity(id, copy);
@@ -235,10 +296,8 @@ pub const Guides = struct {
 
     pub fn deinit(self: *Guides) void {
         var it = self.plans.valueIterator();
-        while (it.next()) |records| self.allocator.free(records.*);
+        while (it.next()) |recorded| self.allocator.free(recorded.records);
         self.plans.deinit(self.allocator);
-        for (self.retired.items) |records| self.allocator.free(records);
-        self.retired.deinit(self.allocator);
         var compiled = self.schedules.valueIterator();
         while (compiled.next()) |schedule| schedule.deinit(self.allocator);
         self.schedules.deinit(self.allocator);
@@ -251,10 +310,29 @@ pub const Guides = struct {
         return self.plans.count();
     }
 
-    fn get(self: *Guides, key: u64) ?[]CallRecord {
+    /// Bytes of recorded sequences and shared schedules.
+    pub fn bytes(self: *Guides) usize {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        return self.plans.get(key);
+        var total: usize = 0;
+        var it = self.plans.valueIterator();
+        while (it.next()) |recorded| total += recorded.records.len * @sizeOf(CallRecord);
+        var compiled = self.schedules.valueIterator();
+        while (compiled.next()) |schedule| total += scheduleBytes(schedule.*);
+        return total;
+    }
+
+    /// Copy the sequence recorded under `key` into `out`, replacing what
+    /// it held. False when there is none.
+    fn copyInto(self: *Guides, key: u64, allocator: std.mem.Allocator, out: *std.ArrayList(CallRecord)) !bool {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        const recorded = self.plans.getPtr(key) orelse return false;
+        self.clock += 1;
+        recorded.last_use = self.clock;
+        out.clearRetainingCapacity();
+        try out.appendSlice(allocator, recorded.records);
+        return true;
     }
 
     fn put(self: *Guides, key: u64, records: []const CallRecord) !void {
@@ -262,22 +340,36 @@ pub const Guides = struct {
         errdefer self.allocator.free(copy);
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
-        try self.retired.ensureUnusedCapacity(self.allocator, 1);
+        self.clock += 1;
         const entry = try self.plans.getOrPut(self.allocator, key);
-        if (entry.found_existing) self.retired.appendAssumeCapacity(entry.value_ptr.*);
-        entry.value_ptr.* = copy;
+        if (entry.found_existing) self.allocator.free(entry.value_ptr.records);
+        entry.value_ptr.* = .{ .records = copy, .last_use = self.clock };
+        while (self.plans.count() > @max(self.max_plans, 1)) {
+            var oldest: ?u64 = null;
+            var oldest_use: u64 = std.math.maxInt(u64);
+            var it = self.plans.iterator();
+            while (it.next()) |candidate| if (candidate.value_ptr.last_use < oldest_use) {
+                oldest_use = candidate.value_ptr.last_use;
+                oldest = candidate.key_ptr.*;
+            };
+            const evicted = self.plans.fetchRemove(oldest.?).?;
+            self.allocator.free(evicted.value.records);
+            self.evictions += 1;
+        }
     }
 
     fn forget(self: *Guides, key: u64) void {
         platform.sync.lockYielding(&self.lock);
         defer self.lock.unlock();
         const old = self.plans.fetchRemove(key) orelse return;
-        self.retired.append(self.allocator, old.value) catch {
-            // Without room to retire it, keep it reachable instead.
-            self.plans.putAssumeCapacity(key, old.value);
-        };
+        self.allocator.free(old.value.records);
     }
 };
+
+fn scheduleBytes(schedule: call_ir.Schedule) usize {
+    return schedule.entries.len * @sizeOf(@typeInfo(@TypeOf(schedule.entries)).pointer.child) +
+        schedule.edges.len * @sizeOf(@typeInfo(@TypeOf(schedule.edges)).pointer.child);
+}
 
 pub const Stats = struct {
     forwards: u64 = 0,
@@ -320,6 +412,17 @@ pub const Stats = struct {
     peak_live_bytes: u64 = 0,
     arena_bytes: u64 = 0,
     total_bytes: u64 = 0,
+    /// Host time by stage with `Options.profile`, in ns: whole forwards
+    /// (`begin` to `end`), flushes, segment compilation or validation,
+    /// rewrite matching, rewrites' backend calls and frame submission.
+    forward_ns: u64 = 0,
+    flush_ns: u64 = 0,
+    prepare_ns: u64 = 0,
+    match_ns: u64 = 0,
+    rewrite_ns: u64 = 0,
+    /// Of `rewrite_ns`, resolving resident slots (`Match.linearSlot`).
+    slot_ns: u64 = 0,
+    submit_ns: u64 = 0,
 };
 
 /// What a backend adds to the generic call-by-call replay. A CUDA graph
@@ -446,6 +549,8 @@ pub const PlanCompute = struct {
     trace: std.ArrayList(CallRecord) = .empty,
     guide: ?[]const CallRecord = null,
     guide_ok: bool = false,
+    /// This plan's copy of a shared recorded sequence (`Guides.copyInto`).
+    guide_copy: std.ArrayList(CallRecord) = .empty,
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
     /// The forward's next segment, counted from `begin`.
     segment_ordinal: u32 = 0,
@@ -545,6 +650,11 @@ pub const PlanCompute = struct {
     eager_by_op: [op_count]u64 = @splat(0),
     profile_calls: [op_count]u64 = @splat(0),
     profile_ns: [op_count]u64 = @splat(0),
+    forward_start: u64 = 0,
+
+    /// Resident slots rewrites resolved, by weight names and dimensions
+    /// (`Match.linearSlot`). They name no tensor, so they outlive `unbind`.
+    remembered_slots: std.AutoHashMapUnmanaged(u64, RememberedSlot) = .empty,
 
     /// `getWeight` results by name hash. The wrapped backend shares and
     /// owns these, so a lookup is not a node and never ends a segment.
@@ -589,6 +699,7 @@ pub const PlanCompute = struct {
         self.skip_frame.deinit(allocator);
         self.static_keys.deinit(allocator);
         self.outcomes.deinit(allocator);
+        self.remembered_slots.deinit(allocator);
         var weight_it = self.weights.valueIterator();
         while (weight_it.next()) |handle| self.destroyHandle(handle.*);
         self.weights.deinit(allocator);
@@ -596,12 +707,122 @@ pub const PlanCompute = struct {
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.deinit(allocator);
         self.trace.deinit(allocator);
+        self.guide_copy.deinit(allocator);
         self.nodes.deinit(allocator);
         self.lifetimes.deinit(allocator);
         self.listing_text.deinit(allocator);
         self.arena.deinit();
         self.scratch.deinit();
         allocator.destroy(self);
+    }
+
+    /// Drop everything that names a tensor of the wrapped backend, so the
+    /// plan can outlive that backend (`plan.Cache` keeps it for the next
+    /// request). What the plan learned about its forwards stays: local
+    /// schedules, optional outcomes, frame declines and relaunch keys.
+    pub fn unbind(self: *PlanCompute) void {
+        self.abandon();
+        var weight_it = self.weights.valueIterator();
+        while (weight_it.next()) |handle| self.destroyHandle(handle.*);
+        self.weights.clearRetainingCapacity();
+        var foreign_it = self.foreign.valueIterator();
+        while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
+        self.foreign.clearRetainingCapacity();
+        self.readback = null;
+        self.token_stage = null;
+        self.token_staged = false;
+    }
+
+    /// Bind an unbound plan to the backend of a new request. `inner` must
+    /// have the vtable the plan was made over (`plan.Cache` keys by it), so
+    /// the plan's own table, which mirrors the optional entries `inner`
+    /// has, stays right. Per-request state starts over, as in a new plan.
+    pub fn rebind(self: *PlanCompute, inner: ComputeBackend) void {
+        std.debug.assert(self.key == null and self.nodes.items.len == 0);
+        std.debug.assert(self.weights.count() == 0 and self.foreign.count() == 0);
+        std.debug.assert(inner.vtable == self.inner.vtable);
+        self.inner = inner;
+        self.unsupported = null;
+        self.deferred_error = null;
+        self.stats = .{};
+        self.frame_declined = false;
+        self.declined_op = null;
+        self.declined_error = null;
+        self.relaunch_blocked = null;
+        self.pipelined = false;
+        self.opaque_by_op = @splat(0);
+        self.eager_by_op = @splat(0);
+        self.profile_calls = @splat(0);
+        self.profile_ns = @splat(0);
+    }
+
+    /// Host bytes the plan holds between forwards: its arenas' capacity,
+    /// recorded sequences and schedules, and its bookkeeping tables.
+    pub fn retainedBytes(self: *const PlanCompute) usize {
+        var total: usize = @sizeOf(PlanCompute);
+        total += self.arena.queryCapacity() + self.scratch.queryCapacity();
+        total += self.nodes.capacity * @sizeOf(*Node);
+        total += (self.trace.capacity + self.guide_copy.capacity) * @sizeOf(CallRecord);
+        var it = self.plans.valueIterator();
+        while (it.next()) |trace| total += trace.len * @sizeOf(CallRecord);
+        total += self.schedules.capacity * @sizeOf(?call_ir.Schedule);
+        for (self.schedules.items) |item| if (item) |schedule| {
+            total += scheduleBytes(schedule);
+        };
+        total += self.no_frame.capacity() * (@sizeOf(u64) + @sizeOf(u8));
+        total += self.skip_frame.capacity() * @sizeOf(u64);
+        total += self.static_keys.capacity() * (@sizeOf(u64) + @sizeOf(StaticKey));
+        total += self.outcomes.capacity() * (@sizeOf(u64) + @sizeOf(Outcome));
+        total += self.weights.capacity() * (@sizeOf(u64) + @sizeOf(*Handle));
+        total += self.remembered_slots.capacity() * (@sizeOf(u64) + @sizeOf(RememberedSlot));
+        total += self.lifetimes.events.capacity * @sizeOf(memory.Event);
+        total += self.listing_text.capacity;
+        return total;
+    }
+
+    /// Give back the arenas' capacity (`retainedBytes` above a cache's
+    /// share); the next forward grows them again.
+    pub fn trim(self: *PlanCompute) void {
+        std.debug.assert(self.nodes.items.len == 0);
+        _ = self.arena.reset(.free_all);
+        _ = self.scratch.reset(.free_all);
+        self.listing_text.clearAndFree(self.allocator);
+    }
+
+    /// The memo key of a slot over `weight` and `bias`, when both are
+    /// model weights (`getWeight` handles, named the same in every request),
+    /// and the backend reports slot generations to check a memo against.
+    fn slotKey(self: *const PlanCompute, kind: u32, weight_tensor: CT, bias: ?CT, dims: [5]usize) ?u64 {
+        if (self.inner.vtable.regions.decoder.preparedSlotGeneration == null) return null;
+        const weight_id = self.weightId(weight_tensor) orelse return null;
+        const bias_id = if (bias) |tensor| self.weightId(tensor) orelse return null else 0;
+        var hasher = std.hash.Wyhash.init(kind);
+        hasher.update(std.mem.asBytes(&weight_id));
+        hasher.update(std.mem.asBytes(&bias_id));
+        hasher.update(std.mem.sliceAsBytes(&dims));
+        return hasher.final();
+    }
+
+    /// The name identity of a wrapped-backend weight tensor this forward
+    /// looked up (`weight`).
+    fn weightId(self: *const PlanCompute, tensor: CT) ?u64 {
+        var it = self.weights.valueIterator();
+        while (it.next()) |handle| if (handle.*.inner == tensor) return handle.*.id;
+        return null;
+    }
+
+    fn rememberedSlot(self: *PlanCompute, kind: u32, key: u64) ?usize {
+        const entry = self.remembered_slots.get(key) orelse return null;
+        if (self.inner.decoderRuntimePreparedSlotGeneration(kind, entry.slot) == entry.generation) return entry.slot;
+        _ = self.remembered_slots.remove(key);
+        return null;
+    }
+
+    fn rememberSlot(self: *PlanCompute, kind: u32, key: u64, slot: usize) void {
+        const generation = self.inner.decoderRuntimePreparedSlotGeneration(kind, slot);
+        if (generation == 0) return;
+        if (self.remembered_slots.count() >= max_remembered_slots and !self.remembered_slots.contains(key)) return;
+        self.remembered_slots.put(self.allocator, key, .{ .slot = slot, .generation = generation }) catch {};
     }
 
     /// A view into a settled plan. Ownership stays with the plan handle.
@@ -768,6 +989,7 @@ pub const PlanCompute = struct {
     }
 
     pub fn begin(self: *PlanCompute, key: u64) void {
+        if (self.options.profile) self.forward_start = monotonicNs();
         self.dynamic_len = 0;
         self.host_inputs = false;
         self.step = null;
@@ -791,6 +1013,9 @@ pub const PlanCompute = struct {
 
     /// Finish a forward: run what is pending and keep its call sequence.
     pub fn end(self: *PlanCompute) !void {
+        defer if (self.options.profile) {
+            self.stats.forward_ns += monotonicNs() -| self.forward_start;
+        };
         self.flush() catch |err| {
             self.endArenas(false);
             return err;
@@ -1178,10 +1403,14 @@ pub const PlanCompute = struct {
                 break :blk old;
             };
             if (self.options.guides) |guides| if (shared_key) |id| {
-                if (guides.lookup(id)) |saved| if (saved.matches(source)) {
+                // The plan's own copy, so a later forward hits its slot and
+                // the shared one can be replaced while this plan runs.
+                if (try guides.matching(id, source, self.allocator)) |saved| {
+                    if (slot.*) |*old| old.deinit(self.allocator);
+                    slot.* = saved;
                     self.stats.ir_reuses += 1;
                     break :blk saved;
-                };
+                }
             };
             // Graph nodes can dwarf the execution scratch. Keep only the
             // compact schedule, including when compilation fails midway.
@@ -1266,9 +1495,11 @@ pub const PlanCompute = struct {
             return err;
         }
         if (self.nodes.items.len == 0) return;
+        const flush_start = if (self.options.profile) monotonicNs() else 0;
         defer {
             self.nodes.clearRetainingCapacity();
             _ = self.arena.reset(.retain_capacity);
+            if (self.options.profile) self.stats.flush_ns += monotonicNs() -| flush_start;
         }
         self.stats.segments += 1;
         const ordinal = self.segment_ordinal;
@@ -1278,10 +1509,13 @@ pub const PlanCompute = struct {
             for (self.nodes.items) |node| self.discard(node);
             return err;
         };
+        const matched_start = if (self.options.profile) monotonicNs() else 0;
+        if (self.options.profile) self.stats.prepare_ns += matched_start -| flush_start;
         if (self.options.fuse and self.options.rewrites.len != 0) self.matchRewrites(nodes) catch |err| {
             for (nodes) |node| self.discard(node);
             return err;
         };
+        if (self.options.profile) self.stats.match_ns += monotonicNs() -| matched_start;
 
         if (self.options.executor.begin_segment) |begin_segment| {
             begin_segment(self.options.executor.ctx, nodes.len) catch |err| {
@@ -1400,6 +1634,10 @@ pub const PlanCompute = struct {
         }
         if (framed) {
             const outputs: ?[]const CT = if (frame.relaunchable) self.frameOutputs(survivors) else null;
+            const submit_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.submit_ns += monotonicNs() -| submit_start;
+            };
             self.submitFrame(outputs) catch |err| {
                 // Nothing of the segment ran; rerun the forward without it.
                 if (self.declineFrame(ordinal)) {
@@ -1850,7 +2088,7 @@ pub const PlanCompute = struct {
 
     /// The recorded plan of `key` as bytes: a header, then one record per
     /// call. Null when nothing is recorded. The caller frees the slice.
-    pub fn exportPlan(self: *const PlanCompute, allocator: std.mem.Allocator, key: u64) !?[]u8 {
+    pub fn exportPlan(self: *PlanCompute, allocator: std.mem.Allocator, key: u64) !?[]u8 {
         const records = self.getPlan(key) orelse return null;
         const out = try allocator.alloc(u8, plan_header_len + records.len * plan_record_len);
         @memcpy(out[0..8], plan_magic);
@@ -1898,8 +2136,13 @@ pub const PlanCompute = struct {
 
     // ----- internals -----
 
-    fn getPlan(self: *const PlanCompute, key: u64) ?[]CallRecord {
-        if (self.options.guides) |guides| return guides.get(key);
+    fn getPlan(self: *PlanCompute, key: u64) ?[]CallRecord {
+        if (self.options.guides) |guides| {
+            // The plan's own copy: the shared one may be replaced or evicted
+            // while this forward follows it.
+            const found = guides.copyInto(key, self.allocator, &self.guide_copy) catch return null;
+            return if (found) self.guide_copy.items else null;
+        }
         return self.plans.get(key);
     }
 
@@ -2003,6 +2246,10 @@ pub const PlanCompute = struct {
             self.rewrite_chain = chain.nodes;
             defer self.rewrite_chain = &.{};
             const match = Match{ .plan = self, .nodes = chain.nodes };
+            const apply_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.rewrite_ns += monotonicNs() -| apply_start;
+            };
             break :blk chain.rule.apply(&match) catch |err| {
                 for (chain.nodes) |node| self.discard(node);
                 return err;

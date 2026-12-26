@@ -79,6 +79,25 @@ fn isBgeM3DenseConfig(config: Config) bool {
         config.position_id_mode == .roberta_padding;
 }
 
+/// Whether the eager Metal encoder (`preplanMetalEncoder`) prepares its
+/// projections as the F16 MPS mirrors the plan rewrites of a converted
+/// encoder ask for (`prefer_dense_mirror`): the default for a BERT whose
+/// mirrors fit `metalBertWeightMirrorMaxBytes`, with no mirror override in
+/// the environment. Only then is a planned forward the eager one's equal.
+pub fn metalPlannedSlotsMatchEager(config: Config) bool {
+    if (!metalEncoderFrameEnabled() or isBgeM3DenseConfig(config)) return false;
+    inline for (.{
+        "ANTFLY_METAL_DISABLE_BERT_WEIGHT_MIRRORS",
+        "ANTFLY_METAL_DISABLE_BERT_Q8_STAGING",
+        "ANTFLY_METAL_BERT_USE_Q8_MIRRORS",
+        "ANTFLY_METAL_BERT_USE_BF16_MIRRORS",
+        "ANTFLY_METAL_BERT_USE_F32_MIRRORS",
+        "ANTFLY_METAL_DISABLE_BERT_QKV",
+    }) |name| if (platform.env.getenvBool(name)) return false;
+    const mirror_bytes = bertDenseMirrorBytes(config, @sizeOf(u16)) orelse return false;
+    return mirror_bytes <= metalBertWeightMirrorMaxBytes(config);
+}
+
 fn metalBertWeightMirrorMaxBytes(config: Config) usize {
     // Exact BGE-M3 F32 projections occupy 1,152 MiB. Its session admission
     // policy accounts for that model-scoped residency, while generic BERT

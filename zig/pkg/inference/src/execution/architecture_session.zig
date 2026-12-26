@@ -2981,10 +2981,10 @@ const ArchSession = struct {
     memorilla_metal_bf16: bool = false,
     memorilla_metal_q4: bool = false,
     diagnostics: @import("diagnostics.zig").Diagnostics = .{},
-    /// Recorded plans shared by this model's planned requests, made by the
-    /// first one (`planGuides`).
-    plan_guides: ?*plan_mod.Guides = null,
-    plan_guides_lock: std.atomic.Mutex = .unlocked,
+    /// Plans kept between this model's planned requests and the call
+    /// sequences they share, made by the first one (`planCache`).
+    plan_cache: ?*plan_mod.Cache = null,
+    plan_cache_lock: std.atomic.Mutex = .unlocked,
     /// A planned forward needed an entry plans cannot represent: this
     /// model's requests run eagerly from then on.
     plans_unsupported: std.atomic.Value(bool) = .init(false),
@@ -4617,7 +4617,7 @@ fn residentEncoderForward(self: *ArchSession, cb: *const ops.ComputeBackend, all
 /// output detached back to `cb`. Null when the forward needs an entry plans
 /// cannot represent: this model's requests run eagerly from then on.
 fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, bert_inputs: BertRunInputs, inputs: []const Tensor, control: ?InferenceExecutionControl) !?ops.CT {
-    const guides = try planGuides(self);
+    const cache = try planCache(self);
     const Forward = struct {
         session: *ArchSession,
         allocator: std.mem.Allocator,
@@ -4629,7 +4629,7 @@ fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .bert_inputs = bert_inputs, .control = control };
-    if (try plan_mod.runDetached(allocator, cb.*, guides, planKey(self, inputs), planRegions(self), Forward, forward)) |hidden| return hidden;
+    if (try plan_mod.runDetached(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |hidden| return hidden;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
@@ -9654,25 +9654,51 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         return result;
     }
 
-    if (planEnabled(self)) {
+    if (planEnabledForDispatch(self)) {
         if (try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session)) |result| return result;
     }
     return archDispatch(self, &cb, allocator, inputs, control, debug_cuda_session);
 }
 
-/// Architectures whose request forwards run through a plan made per request
-/// (`plan.runOnce`): they keep no tensor of a request past it and take their
-/// fast paths through backend rewrites (`plan/rewrites.zig`), not regions or
-/// `kind()` branches. Every other architecture runs eagerly.
+/// Architectures whose resident encoder forward (`plannedResidentEncoder`)
+/// runs through a plan by default, per backend: they keep no tensor of a
+/// request past it and take their fast paths through backend rewrites
+/// (`plan/rewrites.zig`), not regions or `kind()` branches. An entry goes on
+/// only when its outputs equal the eager path's and it is not slower warm or
+/// cold on that backend (docs/design/inference/plan-execution.md, "Tier 1
+/// encoders on plans"). Their other forwards (classifier, extractor, raw
+/// hidden states) stay eager unless an environment list names them.
 /// `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` (comma separated) adds architectures
 /// for trials with their regions visible, `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES`
-/// as plan-safe (regions hidden); `ANTFLY_INFERENCE_PLAN=0` turns plans off.
-const plan_safe_architectures = [_][]const u8{};
+/// as plan-safe (regions hidden) for every forward; `ANTFLY_INFERENCE_PLAN=0`
+/// turns plans off.
+const PlanSafeArchitecture = struct { arch: []const u8, backend: BackendType };
+const plan_safe_architectures = [_]PlanSafeArchitecture{};
+
+/// On the built-in list for this backend (resident encoder forward only),
+/// and the model is one whose planned forward was measured equal to the
+/// eager one.
+fn planSafeByDefault(self: *const ArchSession) bool {
+    const name = @tagName(self.arch_config);
+    for (plan_safe_architectures) |safe| {
+        if (safe.backend != self.backend_type or !std.mem.eql(u8, safe.arch, name)) continue;
+        return switch (self.arch_config) {
+            // The rewrites take F16 mirrors; a BERT the eager encoder runs
+            // another way (BGE-M3's exact F32, an environment override,
+            // mirrors past their budget) stays eager.
+            .bert => |cfg| bert_arch.metalPlannedSlotsMatchEager(cfg),
+            else => true,
+        };
+    }
+    return false;
+}
+
+fn planSafeListed(self: *const ArchSession) bool {
+    return architectureListed("ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES", @tagName(self.arch_config));
+}
 
 fn planSafe(self: *const ArchSession) bool {
-    const name = @tagName(self.arch_config);
-    for (plan_safe_architectures) |safe| if (std.mem.eql(u8, safe, name)) return true;
-    return architectureListed("ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES", name);
+    return planSafeByDefault(self) or planSafeListed(self);
 }
 
 fn architectureListed(variable: [:0]const u8, name: []const u8) bool {
@@ -9689,21 +9715,30 @@ fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
     return if (planSafe(self)) .hidden else .fallback;
 }
 
+/// Whether the resident encoder forward runs through a plan.
 fn planEnabled(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
     if (planSafe(self)) return true;
     return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
 }
 
-/// This model's recorded plans, shared by its planned requests.
-fn planGuides(self: *ArchSession) !*plan_mod.Guides {
-    platform.sync.lockYielding(&self.plan_guides_lock);
-    defer self.plan_guides_lock.unlock();
-    if (self.plan_guides) |guides| return guides;
-    const guides = try self.allocator.create(plan_mod.Guides);
-    guides.* = .init(self.allocator);
-    self.plan_guides = guides;
-    return guides;
+/// Whether every other forward (`archRunImpl`) runs through a plan: only
+/// when an environment list names the architecture.
+fn planEnabledForDispatch(self: *ArchSession) bool {
+    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
+    if (planSafeListed(self)) return true;
+    return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
+}
+
+/// This model's plans kept between requests, shared by its planned requests.
+fn planCache(self: *ArchSession) !*plan_mod.Cache {
+    platform.sync.lockYielding(&self.plan_cache_lock);
+    defer self.plan_cache_lock.unlock();
+    if (self.plan_cache) |cache| return cache;
+    const cache = try self.allocator.create(plan_mod.Cache);
+    cache.* = .init(self.allocator, .fromEnv());
+    self.plan_cache = cache;
+    return cache;
 }
 
 /// A forward is named by the architecture, the task and its inputs' shapes.
@@ -9722,7 +9757,7 @@ fn planKey(self: *const ArchSession, inputs: []const Tensor) u64 {
 /// Null when the forward needs an entry plans cannot represent: later
 /// requests of this model run eagerly.
 fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, control: ?InferenceExecutionControl, debug_cuda_session: bool) !?[]Tensor {
-    const guides = try planGuides(self);
+    const cache = try planCache(self);
     const Forward = struct {
         session: *ArchSession,
         allocator: std.mem.Allocator,
@@ -9740,7 +9775,7 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .inputs = inputs, .control = control, .debug = debug_cuda_session };
-    if (try plan_mod.runOnce(allocator, cb.*, guides, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
+    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
@@ -11558,9 +11593,9 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
         },
         .wasm => {},
     }
-    if (self.plan_guides) |guides| {
-        guides.deinit();
-        self.allocator.destroy(guides);
+    if (self.plan_cache) |cache| {
+        cache.deinit();
+        self.allocator.destroy(cache);
     }
     self.allocator.destroy(self);
 }

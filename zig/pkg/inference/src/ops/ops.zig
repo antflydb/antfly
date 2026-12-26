@@ -3298,6 +3298,12 @@ pub const ComputeBackend = struct {
         /// resident. Backends that do not expose resident slots leave this
         /// null and callers perform ordinary preparation.
         linearSlotPrepared: ?*const fn (ctx: *anyopaque, slot: usize, in_dim: usize, out_dim: usize) bool = null,
+        /// The binding generation of a resident slot (`prepared_binding`
+        /// kind: 1 linear, 2 layer norm), 0 when the slot holds nothing
+        /// live. A slot keeps its generation until it is rebound or
+        /// retired, so a caller that remembered a slot from `ensure*Slot`
+        /// may reuse it while the generation is unchanged.
+        preparedSlotGeneration: ?*const fn (ctx: *anyopaque, kind: u32, slot: usize) u64 = null,
         /// Reuse or prepare a backend-owned graph/runtime dense linear slot
         /// without exposing backend slot allocation policy to graph executors.
         ensureLinearSlot: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeEnsureLinearSlotRequest) anyerror!?usize = null,
@@ -8084,6 +8090,11 @@ pub const ComputeBackend = struct {
             return op(self.ptr, request);
         }
         return false;
+    }
+
+    pub fn decoderRuntimePreparedSlotGeneration(self: *const ComputeBackend, binding_kind: u32, slot: usize) u64 {
+        const op = self.vtable.regions.decoder.preparedSlotGeneration orelse return 0;
+        return op(self.ptr, binding_kind, slot);
     }
 
     pub fn decoderRuntimeLinearSlotPrepared(self: *const ComputeBackend, slot: usize, in_dim: usize, out_dim: usize) bool {

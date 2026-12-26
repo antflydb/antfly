@@ -916,6 +916,9 @@ pub const DecoderRuntimeEnsureLayerNormSlotRequest = struct {
     /// host-visible device storage where memory is unified, which needs no
     /// upload pass. Backends without such storage ignore it.
     host_visible_storage: bool = false,
+    /// The weight and bias are immutable model weights: a backend may keep
+    /// the slot for later requests of the model (Metal: on its provider).
+    model_lifetime: bool = false,
 };
 
 pub const DecoderRuntimeApplyLayerNormRequest = struct {
