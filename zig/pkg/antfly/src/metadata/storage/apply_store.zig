@@ -18873,7 +18873,7 @@ test "relational integrity restore staging cancellation survives snapshots witho
         .members = &.{},
         .restore_reservation = proof,
     };
-    try std.testing.expect((try ApplyStore.successorIdentityTxn(placement_scratch.allocator(), &txn, group_id, @splat('1'), genesis, placed_table, placed_range)) == null);
+    try std.testing.expect((try ApplyStore.successorApplicationTxn(placement_scratch.allocator(), &txn, group_id, @splat('1'), genesis, placed_table, placed_range)) == null);
     try applyRestoreStagingForTest(&restored, &txn, group_id, .{ .id = plan.id, .action = .canceled, .expected_revision = 2, .receipt = .{
         .group_id = 701,
         .range_id = 701,
@@ -64348,7 +64348,12 @@ pub const ApplyStore = struct {
     // replacements must bind the current transaction image, never its base.
     fn supportsRestoreSuccessor(scope: @FieldType(initial_placement.RestoreOwner, "scope")) bool {
         if (scope.population != null) return scope.isCatalogCurrentPopulation();
-        return !scope.empty_generation and !std.mem.allEqual(u8, &scope.source_descriptor_digest, 0);
+        // TRUNCATE replaces the old range with an empty generation. Its
+        // scope binds the predecessor namespace instead of an artifact.
+        // Native reset and schema-only restore use separate loss proofs.
+        if (scope.empty_generation) return scope.native_empty_origin == null and
+            scope.source_namespace.shard_id != 0 and scope.source_namespace.range_id != 0;
+        return !std.mem.allEqual(u8, &scope.source_descriptor_digest, 0);
     }
 
     fn successorApplicationTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, incarnation: [32]u8, genesis: initial_placement.Genesis, table: metadata.TableRecord, range: metadata.RangeRecord) !?SuccessorApplication {
@@ -69356,6 +69361,32 @@ fn initialFkRootGeneration(
 fn decodePlacementIntent(alloc: std.mem.Allocator, encoded: []const u8) !raft_reconciler.PlacementIntent {
     var pos: usize = 0;
     return try readPlacementIntent(alloc, encoded, &pos);
+}
+
+test "QuePaxa restore successors distinguish TRUNCATE from native empty origins" {
+    var scope: @FieldType(initial_placement.RestoreOwner, "scope") = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(0),
+        .source_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .target_namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
+        .target_schema_digest = @splat(3),
+        .empty_generation = true,
+    };
+    try scope.validate();
+    try std.testing.expect(ApplyStore.supportsRestoreSuccessor(scope));
+
+    scope.native_empty_origin = .{ .lost_source = .{
+        .checkpoint_digest = @splat(4),
+        .source = .{ .physical_root_incarnation = 7, .table_id = 1, .shard_id = 2, .range_id = 3, .data_generation = 8 },
+    } };
+    try scope.validate();
+    try std.testing.expect(!ApplyStore.supportsRestoreSuccessor(scope));
+
+    scope.source_namespace = .{ .table_id = 0, .shard_id = 0, .range_id = 0 };
+    scope.native_empty_origin = .{ .schema_only_snapshot = .{ .manifest_digest = @splat(5), .schema_digest = @splat(3), .source_table_id = 1 } };
+    try scope.validate();
+    try std.testing.expect(!ApplyStore.supportsRestoreSuccessor(scope));
 }
 
 test "metadata raft apply store QuePaxa repair reaches the last pool on a bounded page" {

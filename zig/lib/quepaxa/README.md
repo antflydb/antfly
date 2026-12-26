@@ -329,6 +329,14 @@ The test then crashes both successors and reopens only those two disks.
 It checks the restored rows, retries the original request again, verifies
 the later update survived, and commits a new write.
 
+A published SQL `TRUNCATE` binds its empty generation to the predecessor
+table, shard and range. Voter replacement reconstructs this identity from
+the published job. Native loss recovery and schema-only snapshots have
+separate origin proofs and remain ineligible for this handoff.
+The [relational drain test](../../e2e/antfly/test_relational_integrity_recovery.py)
+writes before and after truncation, replaces a voter, then forces reads
+and a new write through a quorum that includes the replacement.
+
 A backup coordinator can run on a gateway without a local shard. It sends
 checkpoint pin and cleanup requests to the capture node recorded at admission.
 If the seal reply is lost, the coordinator retries once against the same node

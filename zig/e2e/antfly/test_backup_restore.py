@@ -19102,34 +19102,31 @@ def test_quepaxa_drain_relocates_split_restore(three_by_three_backup_cluster, di
     )
 
 
-def _exercise_quepaxa_drain_and_cold_recovery(
-    cluster: ThreeByThreeBackupCluster,
-    table: str,
-    topology: tuple[int, set[int]],
-    expected_rows: dict[str, dict],
-    *,
-    disjoint: bool = False,
-) -> None:
-    from test_scaling import (
-        _metadata_mutation_once,
-        _retry_metadata_mutation_until_admitted,
-    )
+class _QuePaxaDrain:
+    def __init__(self, cluster: ThreeByThreeBackupCluster, groups: set[int]):
+        self.cluster = cluster
+        self.groups = groups
+        self.survivors = set(cluster.data_node_ids)
+        self.logs = []
 
-    table_id, groups = topology
-    survivors = set(cluster.data_node_ids)
-    logs = []
-
-    def diagnostics():
-        return cluster.debug_logs() + "".join(
-            "\n" + _read_log_tail(path) for path in logs
+    def diagnostics(self):
+        return self.cluster.debug_logs() + "".join(
+            "\n" + _read_log_tail(path) for path in self.logs
         )
 
-    def replace_voter(stack, offset, draining):
+    def replace_voter(self, stack, offset, draining):
+        from test_scaling import (
+            _metadata_mutation_once,
+            _retry_metadata_mutation_until_admitted,
+        )
+
+        cluster, groups = self.cluster, self.groups
+        survivors = self.survivors
         replacement = cluster.data_node_ids.stop + offset
         shutdown = f"/internal/v1/nodes/{draining}/shutdown"
 
         frontend = stack.enter_context(cluster.additional_data_frontend(offset=offset))
-        logs.append(frontend[1])
+        self.logs.append(frontend[1])
         survivors.remove(draining)
         survivors.add(replacement)
         assert wait_until(
@@ -19138,7 +19135,7 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                 for store in cluster.metadata_snapshot(0, request_timeout_s=5)["stores"]
             ),
             timeout_s=30,
-        ), diagnostics()
+        ), self.diagnostics()
         cluster._enroll_store_roots((replacement,))
         _retry_metadata_mutation_until_admitted(
             lambda: _metadata_mutation_once(
@@ -19183,9 +19180,21 @@ def _exercise_quepaxa_drain_and_cold_recovery(
 
         if not wait_until(drained, timeout_s=120, interval_s=0.5):
             pytest.fail(
-                f"voter drain did not converge: {observations!r}\n{diagnostics()}"
+                f"voter drain did not converge: {observations!r}\n{self.diagnostics()}"
             )
         return frontend
+
+
+def _exercise_quepaxa_drain_and_cold_recovery(
+    cluster: ThreeByThreeBackupCluster,
+    table: str,
+    topology: tuple[int, set[int]],
+    expected_rows: dict[str, dict],
+    *,
+    disjoint: bool = False,
+) -> None:
+    table_id, groups = topology
+    drain = _QuePaxaDrain(cluster, groups)
 
     if disjoint:
         # Capture the receipt before replacing any voter. A later update
@@ -19219,13 +19228,13 @@ def _exercise_quepaxa_drain_and_cold_recovery(
         expected_rows = {**expected_rows, **later}
 
     with ExitStack() as stack:
-        base, _, first = replace_voter(stack, 0, max(cluster.data_node_ids))
+        base, _, first = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
         if disjoint:
             successors = []
             for offset, draining in enumerate(reversed(cluster.data_node_ids[:-1]), 1):
-                base, _, proc = replace_voter(stack, offset, draining)
+                base, _, proc = drain.replace_voter(stack, offset, draining)
                 successors.append(proc)
-            assert survivors.isdisjoint(cluster.data_node_ids)
+            assert drain.survivors.isdisjoint(cluster.data_node_ids)
             # Remove every original process and one successor. Only the last
             # two replacements can now answer a quorum read or accept writes.
             for proc in [*cluster.data_procs, first]:
@@ -19237,7 +19246,7 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             try:
                 assert_workload_state(client, base, table, table_id, rows=expected_rows)
             except AssertionError as error:
-                raise AssertionError(f"{error}\n{diagnostics()}") from error
+                raise AssertionError(f"{error}\n{drain.diagnostics()}") from error
             if disjoint:
                 endpoint = f"{base}/tables/{table}/batch"
                 replay = client.post(
@@ -19285,7 +19294,7 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                 },
                 timeout=30,
             )
-            assert response.ok, (response.text, diagnostics())
+            assert response.ok, (response.text, drain.diagnostics())
             assert_workload_state(
                 client,
                 base,

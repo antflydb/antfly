@@ -2795,3 +2795,70 @@ def test_truncate_child_retires_external_parent_references(
         # result cannot be retried as evidence of referential integrity.
         assert sql(f"SELECT id FROM {parent}")["rows"] == [["7"]]
         assert sql(delete, allowed="23503")["code"] == "23503"
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        backups._quepaxa_backend(
+            auth_enabled=True,
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            enroll_store_roots=True,
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.usefixtures("policy_credentials")
+def test_quepaxa_drain_relocates_truncated_relation(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "drained_truncate"
+    base = cluster.data_api_urls[0]
+    with requests.Session() as session, ExitStack() as stack:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement):
+            return execute_distributed_sql(
+                cluster,
+                session,
+                base,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+                timeout_s=60,
+            )
+
+        def topology(previous_id=None):
+            # TRUNCATE publishes a new physical owner under the same SQL name.
+            if not cluster.refresh_table_identity(table, session):
+                return None
+            if cluster.table_ids[table] == previous_id:
+                return None
+            return cluster.fully_replicated_topology(table, shard_count=1)
+
+        sql(f"CREATE TABLE {table} (id BIGINT PRIMARY KEY)")
+        assert backups._wait_for_constraints_enforced(session, base, table), (
+            cluster.debug_logs()
+        )
+        sql(f"INSERT INTO {table} VALUES (1)")
+        before = wait_until(topology, timeout_s=30)
+        assert before, (
+            cluster.last_metadata_snapshot_observations,
+            cluster.debug_logs(),
+        )
+        statement = f"TRUNCATE TABLE {table}"
+        wait_for_ddl_restore(cluster, session, statement, sql(statement)["ddl_receipt"])
+        sql(f"INSERT INTO {table} VALUES (2)")
+        after = wait_until(lambda: topology(before[0]), timeout_s=30)
+        assert after and after[1].isdisjoint(before[1]), (
+            before,
+            after,
+            cluster.last_metadata_snapshot_observations,
+            cluster.debug_logs(),
+        )
+        drain = backups._QuePaxaDrain(cluster, after[1])
+        base, _, _ = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
+        cluster.restart_cold_majority(metadata=False, voters=(1,))
+        select = f"SELECT id FROM {table} ORDER BY id"
+        assert sql(select)["rows"] == [["2"]], drain.diagnostics()
+        sql(f"INSERT INTO {table} VALUES (3)")
+        assert sql(select)["rows"] == [["2"], ["3"]], drain.diagnostics()
