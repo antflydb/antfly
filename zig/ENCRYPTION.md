@@ -53,10 +53,7 @@ separate policies.
 
 The [native client default](lib/httpx/src/tls/client_compat.zig),
 `hybrid_on_tls`, requires TLS 1.3 and a hybrid group on TLS connections.
-It accepts X25519MLKEM768 or SecP384r1MLKEM1024. Azure Blob Storage,
-Microsoft Entra ID and S3-compatible stores outside Amazon default to
-`prefer_hybrid`, which also accepts classical TLS 1.3 groups, because many of
-them offer no hybrid one. Explicit HTTP endpoints
+It accepts X25519MLKEM768 or SecP384r1MLKEM1024. Explicit HTTP endpoints
 can still use plaintext. Use HTTPS and `require_hybrid` to require TLS,
 or `require_mlkem1024_mldsa87` for the strict group and certificate profile.
 Qualify each proxy leg, SDK and provider connection independently.

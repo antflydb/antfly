@@ -147,3 +147,14 @@ behavior.
   Hosted storage and provider identity qualification remain open.
   - Binary SHA-256 `131079afbee7357e0b47e782363f52a1a85b73bbb0fa3560e85ed243ff35d5bd`
   - Report SHA-256 `3db4342f5a3bcc6d7fe3b09e2ff13a966859462026203da3ee338ff4aac69d23`
+
+### Provider transport after merging main at `83f24bc1b5`
+
+- With the hybrid default restored on top of `7be2ead643`, the stripped
+  Debug macOS arm64 object store and AWS credentials suites passed 267
+  and 27 tests respectively. The local Go 1.27.4 fixture exercised strict
+  hybrid TLS for Azure Blob, GCS and AWS web identity. The three live
+  provider round trips were skipped. The local transport and transport
+  evidence suites passed 677 tests.
+- The saved kind report replayed consistently after the merge. Its binary
+  predates the provider changes. The drill did not contact cloud services.

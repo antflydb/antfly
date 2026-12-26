@@ -100,10 +100,8 @@ CA, `require_mlkem1024_mldsa87` also requires ML-DSA-87 server
 authentication. These minimums require HTTPS and certificate verification.
 Set `ANTFLY_S3_TLS_CA_FILE` to the absolute path of a PEM CA bundle for a
 private endpoint. The explicit bundle replaces the system roots for native
-S3 clients that use it. The default for Amazon S3, `hybrid_on_tls`, requires
-hybrid TLS 1.3 for HTTPS connections. Other S3-compatible stores default to
-[`prefer_hybrid`](#classical-fallback), because several do not offer a hybrid
-group. Both permit explicitly configured HTTP endpoints.
+S3 clients that use it. The default for all S3 endpoints is
+`hybrid_on_tls`. HTTPS requires hybrid TLS 1.3. Explicit HTTP remains available.
 Use `require_hybrid` to forbid plaintext connections.
 Restart existing processes after changing the policy. Qualify both
 backup and restore with the configured endpoint and verify the negotiated
@@ -118,16 +116,12 @@ private CA rules. Configure each provider independently.
 | Google Cloud Storage JSON API | `ANTFLY_GCS_TLS_KEY_EXCHANGE` | `ANTFLY_GCS_TLS_CA_FILE` |
 | Azure Blob Storage | `ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE` | `ANTFLY_AZURE_BLOB_TLS_CA_FILE` |
 
-#### Classical fallback
+#### Provider compatibility
 
-Azure Blob Storage, Microsoft Entra ID and several S3-compatible stores do not
-offer hybrid key exchange. Azure and every S3 endpoint outside Amazon therefore
-default to `prefer_hybrid` instead of `hybrid_on_tls`: it requires TLS 1.3 and
-offers the hybrid groups first, but accepts a classical group. Data recorded on
-a classical connection could be decrypted by a future quantum computer. Set
-`hybrid_on_tls` or stronger in the provider's variable to refuse classical key
-exchange. Connections to a store without a hybrid group then fail. Amazon S3,
-GCS and the AWS and Google issuers keep `hybrid_on_tls` as their lowest default.
+Azure Blob Storage, Microsoft Entra ID and S3-compatible services use the
+same hybrid default as Amazon S3 and GCS. An HTTPS connection fails if the
+endpoint offers only classical groups. Verify service and proxy support
+before rollout. Provider minimums cannot lower the configured policy.
 
 For example, set `ANTFLY_GCS_TLS_KEY_EXCHANGE=require_hybrid` to require
 HTTPS for both the storage API and the upload endpoint. For resumable uploads,
