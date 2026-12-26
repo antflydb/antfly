@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Full-resolution ink envelope. Empty means every pixel was opaque
-//! white. A crop removes only proven white margins. Never classify a
+//! white. A standard crop removes only white margins. Never classify a
 //! photograph as empty from density, color, size or a missing OCR hit.
 const std = @import("std");
 pub const Route = enum { blank, covered, region, uncertain };
@@ -103,9 +103,11 @@ test "content aware OCR preserves every nonwhite pixel and rejects ambiguous fra
     try std.testing.expectError(error.Canceled, detect(bytes, 512, 512, stride, Cancel{}));
 }
 
+pub const ink_prefix = "too_short,ink_region:";
+pub const panel_prefix = "too_short,panel_footer:";
 pub fn cropBox(reason: ?[]const u8) ?Box {
-    const prefix = "too_short,ink_region:";
     const raw = reason orelse return null;
+    const prefix: []const u8 = if (std.mem.startsWith(u8, raw, panel_prefix)) panel_prefix else ink_prefix;
     if (!std.mem.startsWith(u8, raw, prefix)) return null;
     var fields = std.mem.splitScalar(u8, raw[prefix.len..], ':');
     var box: Box = undefined;
@@ -152,4 +154,98 @@ test "content aware OCR Grepstein layouts preserve labels, rotated signs, forms 
     @memset(rgba, 255);
     for (0..w) |row| rgba[row * stride + 1] = 250;
     try std.testing.expect(try detect(rgba, w, w, stride, owner) == .uncertain);
+}
+
+// A solid monochrome panel can drown out a small stamp. Only remove
+// complete rows, retaining the full width and at least a quarter-width
+// of context. A single different pixel in the black interior vetoes the
+// crop. At the sides allow only the monotone antialiasing of an edge.
+pub fn panelFooter(bytes: []const u8, w: u32, h: u32, stride: usize, expected: [4]f64, owner: anytype) !?Box {
+    try owner.check();
+    if (w < 512 or h < 512 or @as(u64, w) * h > 4 * 1024 * 1024 or stride < w * 4 or bytes.len / stride < h) return null;
+    const height = (w + 3) / 4;
+    if (height > h / 2) return null;
+    const top = h - height;
+    for (expected) |v| if (!std.math.isFinite(v)) return null;
+    if (expected[0] < 0 or expected[2] > @as(f64, @floatFromInt(w)) or expected[1] < @as(f64, @floatFromInt(h - h / 16)) or
+        expected[3] > @as(f64, @floatFromInt(h)) or expected[0] >= expected[2] or expected[1] >= expected[3]) return null;
+    const black = std.mem.asBytes(&@as([16][4]u8, @splat(.{ 0, 0, 0, 255 })));
+    if (!std.mem.eql(u8, bytes[(top / 2) * stride + w / 2 * 4 ..][0..4], black[0..4])) return null;
+    // Find an isolated footer, inspecting every pixel below the seam.
+    var x0 = w;
+    var x1: u32 = 0;
+    var y0 = h;
+    var y1: u32 = 0;
+    var y = h;
+    while (y > h - h / 16) {
+        y -= 1;
+        if ((h - y) % 16 == 0) try owner.check();
+        const row = bytes[y * stride ..][0 .. w * 4];
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const px = row[x * 4 ..][0..4];
+            if (px[3] != 255) return null;
+            if (std.mem.readInt(u32, px, .little) == 0xffffffff) continue;
+            x0 = @min(x, x0);
+            x1 = @max(x + 1, x1);
+            y0 = y;
+            y1 = @max(y1, y + 1);
+        }
+        if (y1 != 0 and y0 - y >= 2) break;
+    }
+    if (y1 == 0 or y0 - y < 2 or y1 - y0 < 6 or x1 - x0 < 16 or x1 - x0 > w / 3) return null;
+    if (@as(f64, @floatFromInt(x0)) + 2 < expected[0] or @as(f64, @floatFromInt(y0)) + 2 < expected[1] or
+        @as(f64, @floatFromInt(x1)) > expected[2] + 2 or @as(f64, @floatFromInt(y1)) > expected[3] + 2) return null;
+    // Reject non-uniform interiors, colored pixels and transparency. An
+    // optional white top margin must end within four rows. All omitted
+    // rows after that must have a solid core, including the top of the crop.
+    var started = false;
+    for (0..top + 1) |r| {
+        if (r % 32 == 0) try owner.check();
+        const row = bytes[r * stride ..][0 .. w * 4];
+        if (!started and r < 4 and std.mem.allEqual(u8, row, 255)) continue;
+        started = true;
+        var left: u8 = 255;
+        var right: u8 = 255;
+        for (0..4) |i| {
+            const l = row[i * 4 ..][0..4];
+            const rr = row[(w - 1 - i) * 4 ..][0..4];
+            if (l[3] != 255 or l[0] != l[1] or l[1] != l[2] or l[0] > left or
+                rr[3] != 255 or rr[0] != rr[1] or rr[1] != rr[2] or rr[0] > right) return null;
+            left = l[0];
+            right = rr[0];
+        }
+        var core = row[16 .. row.len - 16];
+        while (core.len >= black.len) : (core = core[black.len..]) if (!std.mem.eql(u8, core[0..black.len], black)) return null;
+        if (!std.mem.eql(u8, core, black[0..core.len])) return null;
+    }
+    return .{ 0, top, w, h };
+}
+
+test "content aware OCR keeps the full footer and declines ambiguous panels" {
+    const stride = 512 * 4 + 4;
+    const pixels = try std.testing.allocator.alloc(u8, 512 * stride);
+    defer std.testing.allocator.free(pixels);
+    @memset(pixels, 255);
+    for (1..497) |y| for (1..511) |x| {
+        @memset(pixels[y * stride + x * 4 ..][0..3], 0);
+    };
+    for (500..508) |y| for (400..495) |x| {
+        @memset(pixels[y * stride + x * 4 ..][0..3], 20);
+    };
+    const stamp = [4]f64{ 398, 498, 496, 510 };
+    try std.testing.expectEqual(Box{ 0, 384, 512, 512 }, (try panelFooter(pixels, 512, 512, stride, stamp, TestOwner{})).?);
+    for ([_]usize{ 67 * stride + 151 * 4, 150 * stride + 33 * 4 + 3, 280 * stride + 4, 510 * stride + 82 * 4 }) |pos| {
+        pixels[pos] ^= 1;
+        try std.testing.expect(try panelFooter(pixels, 512, 512, stride, stamp, TestOwner{}) == null);
+        pixels[pos] ^= 1;
+    }
+    try std.testing.expect(try panelFooter(pixels, 512, 512, stride, .{ 10, 498, 110, 510 }, TestOwner{}) == null);
+    try std.testing.expect(try panelFooter(pixels[0..8], 512, 512, stride, stamp, TestOwner{}) == null);
+    const Cancel = struct {
+        pub fn check(_: @This()) !void {
+            return error.Cancelled;
+        }
+    };
+    try std.testing.expectError(error.Cancelled, panelFooter(pixels, 512, 512, stride, stamp, Cancel{}));
 }

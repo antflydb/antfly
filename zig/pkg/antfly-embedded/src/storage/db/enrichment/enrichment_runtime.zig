@@ -28977,7 +28977,13 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
             std.mem.eql(u8, unit.ocr_trigger_reasons orelse "", "too_short") and (!@hasField(document_extraction_mod.Unit, "page_review") or unit.page_review == null))
         {
             const routing_start = runtime.clock.nowRealtimeNs();
-            const route = try routePdfInk(alloc, item_alloc, &units[idx], &rendered_raster, &rendered, rendered_mime, invocation_producer.invocation_context, config.detector_json.len == 0);
+            const crop_policy: PdfCropPolicy = if (config.detector_json.len != 0)
+                .none
+            else if (config.pinned_ocr_reader and config.ocr_executor == .reader and std.mem.eql(u8, document_extraction_mod.effectiveOcrPrompt(config), "grounding"))
+                .grounded
+            else
+                .margins;
+            const route = try routePdfInk(alloc, item_alloc, &units[idx], &rendered_raster, &rendered, rendered_mime, invocation_producer.invocation_context, crop_policy);
             if (runtimeReadProfileEnabled()) std.log.info("read-profile phase=ocr_route source_fingerprint={s} elapsed_ms={d:.3} page={?d} route={s} pixels={d} reader_pixels={d}", .{ source_fingerprint, profileElapsedMs(runtime, routing_start), unit.page_number, @tagName(route), @as(u64, units[idx].ocr_rendered_width.?) * units[idx].ocr_rendered_height.?, ocr_routing.readerPixels(route, ocr_routing.cropBox(units[idx].ocr_trigger_reasons), units[idx].ocr_rendered_width.?, units[idx].ocr_rendered_height.?) });
             if (route == .covered or route == .blank) continue;
             cropped_raster = route == .region and rendered_raster != null;
@@ -29263,9 +29269,27 @@ fn nativeSpansCover(unit: document_extraction_mod.Unit) bool {
     return end > 0 and std.mem.trim(u8, unit.text[end..], &std.ascii.whitespace).len == 0;
 }
 
+const PdfCropPolicy = enum { none, margins, grounded };
+
+// Require exactly one visible native run and bind the ink to its span.
+// Use the same scale as the render. Pixel and page origins differ.
+fn nativeFooterPixels(unit: document_extraction_mod.Unit, d: document_extraction_mod.NativeTextDiagnostics, w: u32, h: u32) ?[4]f64 {
+    if (d.semantic_coverage != .partial or !d.has_nontext_visual or d.policy != .page or
+        d.source_run_count != 1 or d.emitted_run_count != 1 or d.invisible_runs != 0 or d.invisible_spans != 0 or d.outside_page_runs != 0 or d.outside_page_spans != 0 or
+        d.actual_text_replacements != 0 or d.unpositioned_spans != 0 or d.unsupported_ordering_runs != 0 or d.unaligned_runs != 0 or
+        (d.glyph_mappings orelse return null).unresolved != 0 or unit.tables_json != null or unit.text_regions.len != 1 or (unit.page_rotation orelse 0) != 0 or
+        !document_extraction_mod.footerIdentifier(unit.text) or !nativeSpansCover(unit)) return null;
+    const bounds = unit.page_bbox orelse return null;
+    const scale = @as(f64, @floatFromInt(unit.ocr_effective_render_dpi orelse return null)) / 72;
+    const height: f64 = @floatFromInt(h);
+    if (scale <= 0 or @ceil((bounds[2] - bounds[0]) * scale) != @as(f64, @floatFromInt(w)) or @ceil((bounds[3] - bounds[1]) * scale) != height) return null;
+    const box = unit.text_regions[0].bbox;
+    return .{ (box[0] - bounds[0]) * scale, height - (box[3] - bounds[1]) * scale, (box[2] - bounds[0]) * scale, height - (box[1] - bounds[1]) * scale };
+}
+
 // Called inside an admitted render window. At most one additional decoded
 // PNG is live per window. Never retain detector scratch across reader calls.
-fn routePdfInk(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, raster: *?document_extraction_mod.RenderedPdfPageRaster, encoded: *?[]u8, mime: []const u8, owner: asset_producer_mod.InvocationContext, allow_crop: bool) !ocr_routing.Route {
+fn routePdfInk(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, raster: *?document_extraction_mod.RenderedPdfPageRaster, encoded: *?[]u8, mime: []const u8, owner: asset_producer_mod.InvocationContext, crop_policy: PdfCropPolicy) !ocr_routing.Route {
     const d = unit.native_text_diagnostics orelse return .uncertain;
     if (!d.extraction_complete or d.has_unrendered_annotations or d.actual_text_incomplete or d.outline_fallback or d.semantic_coverage == .unknown) return .uncertain;
     const width = unit.ocr_rendered_width.?;
@@ -29294,12 +29318,14 @@ fn routePdfInk(alloc: Allocator, work: Allocator, unit: *document_extraction_mod
         break :blk decoded.rgba;
     };
     const stride = if (raster.*) |r| r.stride else @as(usize, width) * 4;
-    const decision = try ocr_routing.detect(pixels, width, height, stride, owner);
+    const footer = if (crop_policy == .grounded) nativeFooterPixels(unit.*, d, width, height) else null;
+    const strip = if (footer) |stamp| try ocr_routing.panelFooter(pixels, width, height, stride, stamp, owner) else null;
+    const decision: ocr_routing.Decision = if (strip) |box| .{ .region = box } else try ocr_routing.detect(pixels, width, height, stride, owner);
     switch (decision) {
         .blank => return if (empty and d.source_run_count == 0) finishDetectedPage(alloc, unit, .blank) else .uncertain,
         .uncertain => return .uncertain,
         .region => |box| {
-            if (!allow_crop) return .uncertain;
+            if (crop_policy == .none) return .uncertain;
             const w = box[2] - box[0];
             const h = box[3] - box[1];
             const offset = @as(usize, box[1]) * stride + box[0] * 4;
@@ -29323,7 +29349,8 @@ fn routePdfInk(alloc: Allocator, work: Allocator, unit: *document_extraction_mod
                 work.free(original);
                 encoded.* = cropped;
             }
-            const reasons = try std.fmt.allocPrint(alloc, "too_short,ink_region:{d}:{d}:{d}:{d}", .{ box[0], box[1], box[2], box[3] });
+            const prefix: []const u8 = if (strip != null) ocr_routing.panel_prefix else ocr_routing.ink_prefix;
+            const reasons = try std.fmt.allocPrint(alloc, "{s}{d}:{d}:{d}:{d}", .{ prefix, box[0], box[1], box[2], box[3] });
             if (unit.ocr_trigger_reasons) |old| alloc.free(old);
             unit.ocr_trigger_reasons = reasons;
             return .region;
@@ -30074,8 +30101,9 @@ fn applyRuntimeGeneratedUnitTextInPlace(
         return error.EmptyGeneratedText;
     }
     defer produced_alloc.free(produced);
-    var parsed = if (kind == .ocr and output_mode == .structured_reader and scan_proof.requested(unit.*))
-        try parseStructuredReaderWithScanCheck(alloc, produced, quality_config.grounded_reader)
+    const panel = std.mem.startsWith(u8, unit.ocr_trigger_reasons orelse "", ocr_routing.panel_prefix);
+    var parsed = if (kind == .ocr and output_mode == .structured_reader and (scan_proof.requested(unit.*) or panel))
+        try parseStructuredReaderWithScanCheck(alloc, produced, quality_config.grounded_reader, !panel)
     else
         try parseRuntimeGeneratedUnitTextOutputAlloc(alloc, produced, output_mode);
     defer parsed.deinit(alloc);
@@ -30198,6 +30226,15 @@ fn applyParsedRuntimeGeneratedUnitText(
             const owned_output_quality = if (projection) |value| blk: {
                 defer alloc.free(base);
                 break :blk try value.quality(alloc, base, raw);
+            } else if (selection == .compare_quality and parsed.complete_read and parsed.warning == null and
+                std.mem.startsWith(u8, unit.ocr_trigger_reasons orelse "", ocr_routing.panel_prefix) and
+                unit.grounded_page_json != null and !document_extraction_mod.hasRejectedVisual(unit.*) and
+                std.mem.indexOf(u8, unit.grounded_page_json.?, "\"generated\":[]") != null and
+                text_choice == .embedded and document_extraction_mod.footerIdentifier(unit.text) and
+                std.mem.eql(u8, std.mem.trim(u8, unit.text, &std.ascii.whitespace), std.mem.trim(u8, parsed.text, &std.ascii.whitespace)))
+            blk: {
+                defer alloc.free(base);
+                break :blk try std.mem.concat(alloc, u8, &.{ base[0 .. base.len - 1], ",\"panel_footer_match\":true}" });
             } else if (credible and !output_quality.needsFallback() and !embedded_quality.needsFallback()) blk: {
                 errdefer alloc.free(base);
                 const confirmed = try scan_proof.record(alloc, unit.*, quality_config.grounded_reader, parsed.text, base) orelse break :blk base;
@@ -30585,13 +30622,14 @@ fn parseStructuredReaderUnitTextOutputAlloc(
     alloc: Allocator,
     produced: []const u8,
 ) !RuntimeParsedGeneratedUnitText {
-    return parseStructuredReaderWithScanCheck(alloc, produced, null);
+    return parseStructuredReaderWithScanCheck(alloc, produced, null, false);
 }
 
 fn parseStructuredReaderWithScanCheck(
     alloc: Allocator,
     produced: []const u8,
     scan_reader: ?[]const u8,
+    proof_only: bool,
 ) !RuntimeParsedGeneratedUnitText {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, produced, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -30611,8 +30649,10 @@ fn parseStructuredReaderWithScanCheck(
         // Verification never publishes reader spans. Check the independent
         // result once and retain only its confidence and literal input.
         out.complete_read = try scan_proof.completeRead(alloc, result.object, reader, text_value.string);
-        out.confidence = runtimeGeneratedTextJsonFloatField(result.object, "confidence");
-        return out;
+        if (proof_only) {
+            out.confidence = runtimeGeneratedTextJsonFloatField(result.object, "confidence");
+            return out;
+        }
     }
     out.confidence = runtimeGeneratedTextJsonFloatField(result.object, "confidence");
     out.bbox = runtimeGeneratedTextJsonBboxField(result.object, "ocr_bbox") orelse runtimeGeneratedTextJsonBboxField(result.object, "bbox") orelse runtimeGeneratedTextJsonBboxField(result.object, "coordinates");
@@ -62722,6 +62762,58 @@ test "content aware OCR splits a grounded page into independent literal and visu
     try std.testing.expectError(error.InvalidVisualDescription, visual.literal(a, &text, fixture));
 }
 
+test "content aware OCR crops solid panels only for visible bound stamps and retains review" {
+    const a = std.testing.allocator;
+    const doc = document_extraction_mod;
+    var unit = try cloneDocumentExtractionUnit(a, .{
+        .unit_id = @constCast("page:1"),
+        .unit_type = @constCast("page"),
+        .page_number = 1,
+        .method = @constCast("pdf_ocr_pending"),
+        .text = @constCast("ABCD00000012\n"),
+        .page_bbox = .{ 0, -18, 512, 494 },
+        .native_text_diagnostics = .{ .semantic_coverage = .partial, .policy = .page, .source_run_count = 1, .emitted_run_count = 1, .glyph_mappings = .{ .fallback = 12 }, .has_nontext_visual = true },
+        .ocr_attempted = true,
+        .extraction_status = @constCast("pending_ocr"),
+        .ocr_trigger_reasons = @constCast("too_short"),
+        .ocr_effective_render_dpi = 72,
+        .ocr_rendered_width = 512,
+        .ocr_rendered_height = 512,
+    });
+    defer unit.deinit(a);
+    unit.text_regions = try a.dupe(doc.TextRegion, &.{.{ .bbox = .{ 398, -16, 496, -4 }, .span = .{ 0, 12 } }});
+    var raster: ?doc.RenderedPdfPageRaster = .{ .bytes = try a.alloc(u8, 512 * 512 * 4), .width = 512, .height = 512, .stride = 512 * 4, .requested_dpi = 72, .effective_dpi = 72, .pixel_format = .rgba8 };
+    defer raster.?.deinit(a);
+    @memset(raster.?.bytes, 255);
+    for (0..497) |y| for (0..512) |x| {
+        @memset(raster.?.bytes[(y * 512 + x) * 4 ..][0..3], 0);
+    };
+    for (500..508) |y| for (400..495) |x| {
+        @memset(raster.?.bytes[(y * 512 + x) * 4 ..][0..3], 20);
+    };
+    var encoded: ?[]u8 = null;
+    for ([_]PdfCropPolicy{ .none, .margins }) |policy| try std.testing.expectEqual(ocr_routing.Route.uncertain, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, policy));
+    unit.native_text_diagnostics.?.invisible_runs = 1;
+    try std.testing.expectEqual(ocr_routing.Route.uncertain, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, .grounded));
+    unit.native_text_diagnostics.?.invisible_runs = 0;
+    try std.testing.expectEqual(ocr_routing.Route.region, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, .grounded));
+    try std.testing.expectEqual(ocr_routing.Box{ 0, 384, 512, 512 }, ocr_routing.cropBox(unit.ocr_trigger_reasons).?);
+    try std.testing.expect(raster.?.height == 128 and unit.ocr_rendered_height == 512);
+    const pin = "test/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const config = doc.Config{ .pinned_ocr_reader = true, .ocr_model = pin, .ocr_recovery_model = "alternate", .max_ocr_recovery_regions = 1, .ocr_prompt = "grounding", .content_aware = true };
+    for ([_][]const u8{ "complete", "truncated" }) |completion| {
+        var candidate = try cloneDocumentExtractionUnit(a, unit);
+        defer candidate.deinit(a);
+        const output = try std.json.Stringify.valueAlloc(a, .{.{ .text = "![footer](780,900,967,969) ABCD00000012", .completion = completion }}, .{});
+        try applyRuntimeGeneratedUnitText(a, a, &candidate, output, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = pin }, "grounding");
+        const q = doc.pageQuality(candidate);
+        try std.testing.expect(q.status == .needs_review and q.retryReason(candidate) == .footer_only);
+        const matched = std.mem.eql(u8, completion, "complete");
+        try std.testing.expectEqual(matched, recoveryRoute(config, candidate) == null);
+        try std.testing.expectEqual(matched, q.reviewReason(candidate, doc.review_selection_version) == null);
+    }
+}
+
 test "content aware OCR routes blank and isolated PDF rasters without losing page identity" {
     const a = std.testing.allocator;
     var unit = try cloneDocumentExtractionUnit(a, .{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .text = &.{}, .page_number = 1, .method = @constCast("pdf_ocr_pending"), .ocr_attempted = true, .extraction_status = @constCast("pending_ocr"), .native_text_diagnostics = .{ .has_nontext_visual = true, .semantic_coverage = .partial }, .ocr_rendered_width = 512, .ocr_rendered_height = 512, .ocr_trigger_reasons = @constCast("too_short") });
@@ -62732,13 +62824,13 @@ test "content aware OCR routes blank and isolated PDF rasters without losing pag
     var encoded: ?[]u8 = null;
     var blank = try cloneDocumentExtractionUnit(a, unit);
     defer blank.deinit(a);
-    try std.testing.expectEqual(ocr_routing.Route.blank, try routePdfInk(a, a, &blank, &raster, &encoded, "image/png", .{}, true));
+    try std.testing.expectEqual(ocr_routing.Route.blank, try routePdfInk(a, a, &blank, &raster, &encoded, "image/png", .{}, .margins));
     try std.testing.expect(!blank.ocr_attempted and blank.page_number == 1);
     try std.testing.expectEqualStrings("skipped_blank", blank.extraction_status.?);
     for (128..256) |y| for (128..256) |x| {
         raster.?.bytes[(y * 512 + x) * 4] = 0;
     };
-    try std.testing.expectEqual(ocr_routing.Route.region, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, true));
+    try std.testing.expectEqual(ocr_routing.Route.region, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, .margins));
     try std.testing.expectEqual(ocr_routing.Box{ 96, 96, 288, 288 }, ocr_routing.cropBox(unit.ocr_trigger_reasons).?);
     try std.testing.expectEqual(@as(u32, 192), raster.?.width);
     try std.testing.expectEqual(@as(u8, 0), raster.?.bytes[(32 * 192 + 32) * 4]);
@@ -62766,7 +62858,7 @@ test "content aware OCR accepts complete native spans only and preserves the exa
     unit.text_regions[0].span[1] = 5;
     var raster: ?document_extraction_mod.RenderedPdfPageRaster = null;
     var encoded: ?[]u8 = null;
-    try std.testing.expectEqual(ocr_routing.Route.covered, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, true));
+    try std.testing.expectEqual(ocr_routing.Route.covered, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, .margins));
     try std.testing.expectEqualStrings("Title", unit.text);
     try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr.? == .not_applicable);
     try std.testing.expect(document_extraction_mod.pageQuality(unit).status == .accepted);
@@ -62786,8 +62878,8 @@ test "content aware OCR crops PNG under the original wire cap and rejects ambigu
     var encoded: ?[]u8 = try antfly_image.png.encodeRgba(a, 512, 512, rgba);
     defer a.free(encoded.?);
     const n = encoded.?.len;
-    try std.testing.expectEqual(ocr_routing.Route.uncertain, try routePdfInk(a, a, &unit, &raster, &encoded, "image/webp", .{}, true));
-    try std.testing.expectEqual(ocr_routing.Route.region, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, true));
+    try std.testing.expectEqual(ocr_routing.Route.uncertain, try routePdfInk(a, a, &unit, &raster, &encoded, "image/webp", .{}, .margins));
+    try std.testing.expectEqual(ocr_routing.Route.region, try routePdfInk(a, a, &unit, &raster, &encoded, "image/png", .{}, .margins));
     try std.testing.expect(encoded.?.len <= n);
     const decoded = try antfly_image.decodeStillRgbaLimited(a, encoded.?, .inference_default);
     defer a.free(decoded.rgba);
