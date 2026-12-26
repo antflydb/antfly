@@ -691,3 +691,34 @@ its journal and sealed images. The checkpoint variant of
 `test_quepaxa_encrypted_frozen_replacement` exercised an installed
 archive and cold majority recovery with the incoming voter.
 These checks cover local table dependencies, with no cloud or operator rollout.
+
+### Frozen index controls and restored QuePaxa voters
+
+The restart verifier now checks frozen secondary index publication,
+repair shadows, LSM manifest and WAL controls, vector checkpoints,
+source controls and posting authorities against their physical table
+envelopes. The full audit verifies bulk payloads. Repeated restart
+checks use the control files and directory generations, without walking
+run or segment files. Sealed index checkpoint inventories and receipts
+now require `manifest_sha256`. Collect them again from the original
+immutable checkpoint before using previous retirement plans.
+
+On macOS arm64 with the same CLI as the preceding APFS drills,
+`test_quepaxa_encrypted_replica_survives_cold_restart` initially
+stopped before the first rolling restart. The fixture omitted QuePaxa
+WAL evidence from its live roster. It now audits six stores per voter
+across three voters, including the selected WAL, root projection and
+group projection. The verifier still rejects a missing WAL.
+The encrypted APFS document rotation case passed in 44.03 seconds
+and the relational rotation case passed in 50.27 seconds. Both drills
+exercise isolated native recovery and rolling restart while retained
+copies still block retirement of the original key. The document case
+also compares the text catalog and text WAL manifest digests with the
+sealed files and the independent audit receipts.
+
+The 14 local Python suites covering inventory, retirement, rotation
+and recovery passed 4,697 tests in 127.20 seconds. After simplifying
+the component digest check, 68 checkpoint tests passed separately.
+Both backend fixtures also passed the focused checks for missing and
+malformed manifest pins. These results use Python 3.12.11 and the
+existing local CLI and embedded library. They do not qualify cloud mounts.

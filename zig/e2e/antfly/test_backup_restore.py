@@ -104,8 +104,10 @@ with pytest.MonkeyPatch.context() as patch:
         restore_spool_inventory,
     )
     from recovery.quepaxa_history import collect_archive
+    from recovery.quepaxa_inventory import generation_fields, select_data_wals
     from recovery.quepaxa import (
         Shard as QuePaxaShard,
+        data_directories as quepaxa_data_directories,
         applied_checkpoint,
         reconcile_activation,
         reconcile_activation_chain,
@@ -15172,6 +15174,12 @@ def _audit_sealed_text_indexes(binary, work, primary, owner, ring, segments):
     assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
         (row["ref"] for row in copies), "requires_key"
     )
+    receipts = {row["ref"]: row for row in report["copies"]}
+    for row in copies:
+        if row["format"] == "directory_index_checkpoint":
+            manifest_digest = file_sha256(Path(row["path"]) / "manifest.bin").hex()
+            assert row["manifest_sha256"] == manifest_digest
+            assert receipts[row["ref"]]["manifest_sha256"] == manifest_digest
     _check_voter_fleet(inventory, [primary.parent], report, ["table-original"], 1)
     inventory.write_text(
         json.dumps(
@@ -16041,6 +16049,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     live_stores.setdefault(node, {})[f"voter-{node}-{path.name}"] = (
                         path,
                         directory_owner,
+                        next_primary_ring,
                     )
                     record_directory_key(
                         f"voter-{node}-{path.name}",
@@ -16129,10 +16138,30 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         "primary_recovery_profile": "historical",
                     },
                 )
+                consensus_profiles = {
+                    "wal": Path(cluster.process_env[journal_keyring]),
+                    "data": data_ring,
+                }
+                for node, members in live_stores.items():
+                    root = (cluster.root / f"data-{node}-replicas").resolve()
+                    for row, target_root in _restored_consensus_inventory(
+                        cluster, root, restored_group, node
+                    ):
+                        retirement_copies.append(row)
+                        retirement_roots.append(target_root)
+                        members[row["ref"]] = (
+                            Path(row["path"]).parent,
+                            row["owner"],
+                            consensus_profiles[row["recovery_profile"]],
+                        )
                 profiles = tmp_path / "directory-recovery-profiles.json"
                 profiles.write_text(
                     json.dumps(
                         {
+                            **{
+                                role: {"keyring": str(path)}
+                                for role, path in consensus_profiles.items()
+                            },
                             "transport": {"keyring": str(replacement)},
                             "historical": {"keyring": str(primary_ring)},
                             "successor": {"keyring": str(next_primary_ring)},
@@ -16202,10 +16231,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 full_report = report = audit(retirement_copies, 1)
                 receipts = {row["ref"]: row for row in report["copies"]}
                 _assert_independent_journals(retirement_copies, receipts)
+                _assert_replica_wal_controls(retirement_copies, report)
                 observed_spools = set()
                 for node, stores in live_stores.items():
                     ref = f"voter-{node}-table-db"
-                    table_dir, owner = stores[ref]
+                    table_dir, owner, _ = stores[ref]
                     for scope, spool in receipts[ref].get("restore_spools", {}).items():
                         key = (
                             table_dir.parent
@@ -16364,7 +16394,6 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     full_report,
                     retirement_roots,
                     live_stores,
-                    next_primary_ring,
                     restored_group,
                     table=table,
                     topology=restored_topology,
@@ -17210,6 +17239,40 @@ def _recover_retained_native(
         target.stop()
 
 
+def _restored_consensus_inventory(cluster, root, group, node):
+    """Include the restored WAL and both projections in the cold audit."""
+    identity = (root / "root_identity.checkpoint").read_bytes()[12:28].hex()
+    wal = root / QuePaxaShard.wal_path(group, node, 1)
+    shard = QuePaxaShard(group, _quepaxa_application(wal, group), 1)
+    targets = [
+        (target.path, target, target.role)
+        for target in quepaxa_data_directories(
+            node, cluster.catalog_incarnation.encode().hex(), identity, [shard]
+        )
+        if target.role in ("wal", "data")
+    ]
+    assert len(targets) == 3
+    scope = cluster.process_env["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"]
+    cut = directory_envelope_members(root, track_payloads=True)
+    selected = select_data_wals(root, targets, cut[2], scope)
+    for label, target, profile in targets:
+        key = root / target.path / "directory.key"
+        item = dict(
+            ref=f"voter-{node}-{label}",
+            format="directory_key",
+            path=str(key),
+            owner=target.owner,
+            recovery_profile=profile,
+            sha256=file_sha256(key).hex(),
+        )
+        if target.path in selected:
+            item.update(
+                generation_fields(target, selected[target.path], scope, cut[2], {})
+            )
+        yield item, wal.parent if profile == "wal" else key.parent
+    assert directory_envelope_members(root, track_payloads=True) == cut
+
+
 def _check_voter_retirement(
     cluster,
     inventory,
@@ -17217,7 +17280,6 @@ def _check_voter_retirement(
     report,
     roots,
     stores,
-    ring,
     group,
     *,
     table,
@@ -17242,29 +17304,31 @@ def _check_voter_retirement(
             "rollout": str(group),
             "scope_id": "tables",
         }
-        roster.append(
-            dict(
-                **member,
-                stores={
-                    f"voter-{voter}-{name}": "table-next"
-                    for name in (
-                        "table-db",
-                        "change_journal",
-                        "api-transaction-sessions",
-                    )
-                },
-            )
-        )
+        root = cluster.root / f"data-{voter}-replicas"
         opened = {}
-        for ref, (path, owner) in stores[voter].items():
+        for ref, (path, owner, keyring) in stores[voter].items():
             receipt = _verify_directory_key(
-                cluster.cli_binary, path, owner, ring, "table-next"
+                cluster.cli_binary,
+                path,
+                owner,
+                keyring,
+                json.loads(keyring.read_bytes())["active"],
             )
             opened[ref] = {
                 "store_id": receipt["store_id"],
                 "envelope_sha256": receipt["sha256"],
                 "wrapping_key_id": receipt["wrapping_key_id"],
             }
+        assert len(opened) == 6
+        roster.append(
+            dict(
+                **member,
+                data_root_id=(root / "root_identity.checkpoint")
+                .read_bytes()[12:28]
+                .hex(),
+                stores={ref: row["wrapping_key_id"] for ref, row in opened.items()},
+            )
+        )
         recovered.append(
             dict(
                 **member,
@@ -17370,7 +17434,7 @@ def _check_voter_retirement(
                 "verified_write_count": 1,
             }
         assert fleet["voter_recovery"]["status"] == "verified", fleet
-        assert fleet["voter_recovery"]["store_count"] == 9
+        assert fleet["voter_recovery"]["store_count"] == 18
         assert fleet["voter_recovery"]["retained_directory_count"] == len(
             settings["voter_recovery"]["retained_directories"]["tables"]
         )
@@ -17442,10 +17506,7 @@ def _check_voter_retirement(
         recovered,
         recovery,
         plan,
-        {
-            node: {ref: (*store, ring) for ref, store in members.items()}
-            for node, members in stores.items()
-        },
+        stores,
         approved_keys=[
             "journal",
             "metadata-next",
