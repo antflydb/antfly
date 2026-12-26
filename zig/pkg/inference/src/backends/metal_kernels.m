@@ -49292,7 +49292,14 @@ static bool antfly_metal_select_short_attention_schedule(antfly_metal_decode_run
         runtime->attention_f32_decode_1x_hd64_split_stage_pipeline != nil &&
         runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil;
     if (!schedule->split && !schedule->split_multi) return true;
-    schedule->split_count = (keys + ANTFLY_METAL_ATTENTION_SPLIT_CHUNK - 1u) / ANTFLY_METAL_ATTENTION_SPLIT_CHUNK;
+    // The wide stage's chunk is its thread count, and a cache of one chunk
+    // writes its rows directly: no partials.
+    if (runtime->attention_split_wide_f32_pipeline != nil) {
+        schedule->split_count = (keys + ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS - 1u) / ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS;
+        if (schedule->split_count == 1u) return true;
+    } else {
+        schedule->split_count = (keys + ANTFLY_METAL_ATTENTION_SPLIT_CHUNK - 1u) / ANTFLY_METAL_ATTENTION_SPLIT_CHUNK;
+    }
     return antfly_metal_size_mul(heads, schedule->split_count * ANTFLY_METAL_ATTENTION_SPLIT_WORDS * sizeof(float), &schedule->per_query_bytes) &&
         antfly_metal_size_mul(schedule->per_query_bytes, schedule->split_multi ? queries : batch, &schedule->partial_bytes);
 }
@@ -49589,6 +49596,10 @@ int antfly_metal_cross_attention_planned(antfly_metal_decode_runtime *runtime,
         queries, keys, heads, heads, dim, keys, 0, 0, total, out, oo, NULL, 0, true, workspace, workspace_bytes, true);
 }
 
+int antfly_metal_attention_split_wide_ready(antfly_metal_decode_runtime *runtime) {
+    return runtime != NULL && runtime->attention_split_wide_f32_pipeline != nil ? 1 : 0;
+}
+
 int antfly_metal_cross_attention_f16kv_ready(antfly_metal_decode_runtime *runtime) {
     return runtime != NULL && runtime->attention_f16kv_decode_1x_hd64_split_stage_pipeline != nil &&
         runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil ? 1 : 0;
@@ -49620,10 +49631,14 @@ int antfly_metal_cross_attention_rows_f16kv(antfly_metal_decode_runtime *runtime
             !antfly_metal_buffer_range_valid(v_buffer, v_offset, kv_bytes) ||
             !antfly_metal_buffer_range_valid(output_buffer, output_offset, q_bytes)) return -7;
         const size_t split_chunk = ANTFLY_METAL_ATTENTION_SPLIT_CHUNK;
-        const size_t split_count = (keys + split_chunk - 1u) / split_chunk;
+        const size_t split_count = runtime->attention_split_wide_f16kv_pipeline != nil
+            ? (keys + ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS - 1u) / ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS
+            : (keys + split_chunk - 1u) / split_chunk;
         size_t partial_bytes;
         if (!antfly_metal_size_mul(heads * split_count * ANTFLY_METAL_ATTENTION_SPLIT_WORDS * sizeof(float), queries, &partial_bytes)) return -6;
-        if (runtime->attention_split_partials_buffer == nil || runtime->attention_split_partials_capacity < partial_bytes) {
+        // The wide stage writes a single chunk's rows directly.
+        if (runtime->attention_split_wide_f16kv_pipeline != nil && split_count == 1u) partial_bytes = 0;
+        if (partial_bytes != 0 && (runtime->attention_split_partials_buffer == nil || runtime->attention_split_partials_capacity < partial_bytes)) {
             id<MTLBuffer> partials = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
             if (partials == nil) return -10;
             runtime->attention_split_partials_buffer = partials;

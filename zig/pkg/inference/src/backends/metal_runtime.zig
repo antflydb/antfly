@@ -21976,6 +21976,7 @@ pub extern fn antfly_metal_decode_runtime_apply_attention_f32(
     output: [*c]f32,
 ) c_int;
 extern fn antfly_metal_cross_attention_workspace(runtime: *RawMetalDecodeRuntime, queries: usize, keys: usize, heads: usize, dim: usize, live_prefix: bool, bytes: *usize) c_int;
+pub extern fn antfly_metal_attention_split_wide_ready(runtime: *RawMetalDecodeRuntime) c_int;
 extern fn antfly_metal_cross_attention_planned(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, output: ?*anyopaque, output_offset: usize, workspace: ?*anyopaque, workspace_bytes: usize) c_int;
 pub extern fn antfly_metal_dense_suffix_attention_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 extern fn antfly_metal_dense_attention_workspace(runtime: *RawMetalDecodeRuntime, q_rows: usize, k_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, bytes: *usize) c_int;
@@ -46738,11 +46739,15 @@ test "metal one-row attention splits its keys from 32 keys on and a block of row
     try testMarkDecodeRuntimeAsFlorence(&provider, runtime);
 
     // The workspace a dense attention asks for is its split partials: 72
-    // floats for every head and chunk of 128 keys, none when it does not split.
+    // floats for every head and chunk. The ordered stage splits one row
+    // from 32 keys into chunks of 128; the wide stage (the default) splits
+    // one row from its first key into chunks of 256 and writes a single
+    // chunk's rows directly, so it asks for none below 257 keys. A block of
+    // rows splits from 256 keys in both.
     const heads: u32 = 6;
     const one_chunk: usize = heads * 72 * @sizeOf(f32);
     const Case = struct { queries: u32, keys: u32, bytes: usize };
-    for ([_]Case{
+    const ordered = [_]Case{
         .{ .queries = 1, .keys = 31, .bytes = 0 },
         .{ .queries = 1, .keys = 32, .bytes = one_chunk },
         .{ .queries = 1, .keys = 128, .bytes = one_chunk },
@@ -46750,7 +46755,18 @@ test "metal one-row attention splits its keys from 32 keys on and a block of row
         .{ .queries = 1, .keys = 448, .bytes = 4 * one_chunk },
         .{ .queries = 4, .keys = 255, .bytes = 0 },
         .{ .queries = 4, .keys = 256, .bytes = 4 * 2 * one_chunk },
-    }) |case| {
+    };
+    const wide = [_]Case{
+        .{ .queries = 1, .keys = 1, .bytes = 0 },
+        .{ .queries = 1, .keys = 256, .bytes = 0 },
+        .{ .queries = 1, .keys = 257, .bytes = 2 * one_chunk },
+        .{ .queries = 1, .keys = 1500, .bytes = 6 * one_chunk },
+        .{ .queries = 4, .keys = 255, .bytes = 0 },
+        .{ .queries = 4, .keys = 256, .bytes = 0 },
+        .{ .queries = 4, .keys = 257, .bytes = 4 * 2 * one_chunk },
+    };
+    const cases: []const Case = if (antfly_metal_attention_split_wide_ready(runtime) != 0) &wide else &ordered;
+    for (cases) |case| {
         const bytes = try denseAttentionWorkspaceBytes(runtime, .{ .kind = .cross, .query_rows = case.queries, .key_rows = case.keys, .num_heads = heads, .head_dim = 64 });
         try std.testing.expectEqual(case.bytes, bytes);
     }

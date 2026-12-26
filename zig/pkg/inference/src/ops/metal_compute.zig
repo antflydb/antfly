@@ -58385,15 +58385,18 @@ test "Metal planned cross attention takes the split kernels with or without a ro
                 .output = .{ .node = 1, .allocation = 0, .epoch = 0, .logical = query_shape, .writable_bytes = out_bytes },
             })) orelse return error.MissingOwnedPreparedRoute;
             defer selected.deinit();
+            // The wide stage writes a single chunk's rows directly and asks
+            // for no partials (256 keys); more keys need them.
             const scratch_bytes = selected.requirements.workspace.byte_size;
+            try std.testing.expectEqual(keys > 256, scratch_bytes != 0);
             const lease = (try ops.physical_storage.Lease.create(a, cb, out_bytes)).?;
             defer lease.release();
-            const scratch_lease = (try ops.physical_storage.Lease.create(a, cb, scratch_bytes)).?;
-            defer scratch_lease.release();
+            const scratch_lease = if (scratch_bytes != 0) (try ops.physical_storage.Lease.create(a, cb, scratch_bytes)).? else null;
+            defer if (scratch_lease) |held| held.release();
             const output = (try functions.physicalTensorView.?(cb.ptr, .{ .storage = lease, .shape = &.{ @intCast(queries), width } })).?;
             defer cb.free(output);
-            const scratch = (try functions.physicalTensorView.?(cb.ptr, .{ .storage = scratch_lease, .shape = &.{@intCast(scratch_bytes / @sizeOf(f32))} })).?;
-            defer cb.free(scratch);
+            const scratch: ?CT = if (scratch_lease) |held| (try functions.physicalTensorView.?(cb.ptr, .{ .storage = held, .shape = &.{@intCast(scratch_bytes / @sizeOf(f32))} })).? else null;
+            defer if (scratch) |value| cb.free(value);
             var invocation: ops.kernel_descriptor.Invocation = .{ .descriptor = &descriptor, .inputs = &.{ q, k, v }, .output = output, .workspace = scratch, .prepared_route = &selected };
             var attention: @import("../graph/backend_contracts.zig").AttentionContext = .{ .total_sequence_len = keys, .query_sequence_len = queries, .kv_sequence_len = keys };
             // Neither form launches the shared decode schedule's kernels.
@@ -58806,7 +58809,12 @@ fn qualifyPlannedMetalCrossAttention(comptime prefix: bool) !void {
         })) orelse return error.MissingOwnedPreparedRoute;
         defer selected.deinit();
         const scratch_bytes = selected.requirements.workspace.byte_size;
-        try std.testing.expectEqual(@as(usize, rows) * @as(usize, if (prefix) 16 else 4) * 72 * @sizeOf(f32), scratch_bytes);
+        // 72 floats a chunk and query row: chunks of 256 keys with the wide
+        // stage (the default), of 128 with the ordered one; a live prefix
+        // is funded for 2048 keys.
+        const wide = metal_runtime_mod.antfly_metal_attention_split_wide_ready(context.metal_hosted.compute.provider_impl.raw_decode_runtime.?) != 0;
+        const chunks: usize = if (prefix) (if (wide) 8 else 16) else (if (wide) 2 else 4);
+        try std.testing.expectEqual(@as(usize, rows) * chunks * 72 * @sizeOf(f32), scratch_bytes);
         const lease = (try ops.physical_storage.Lease.create(a, cb, out_bytes)).?;
         defer lease.release();
         const scratch_lease = (try ops.physical_storage.Lease.create(a, cb, scratch_bytes)).?;
