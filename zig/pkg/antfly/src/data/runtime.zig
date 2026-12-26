@@ -24831,6 +24831,9 @@ pub const DataServer = struct {
                                 .bytes = wire,
                             }) catch |err| switch (err) {
                                 error.ProposalNotAccepted => return error.RaftBatchWriteOutcomeUnknown,
+                                // Refused before acceptance (apply backlog
+                                // or uncommitted limit): nothing was proposed.
+                                error.ProposalDropped => return error.PreDispatchDecisionAdmissionUnavailable,
                                 else => return err,
                             };
                             switch (result) {
@@ -24842,6 +24845,9 @@ pub const DataServer = struct {
                             }
                         } else raft.host.http_host.host.proposeAccepted(group_id, encoded) catch |err| switch (err) {
                             error.ProposalNotAccepted => return error.RaftBatchWriteOutcomeUnknown,
+                            // Refused before acceptance (apply backlog or
+                            // uncommitted limit): nothing was proposed.
+                            error.ProposalDropped => return error.PreDispatchDecisionAdmissionUnavailable,
                             else => return err,
                         };
                         target_index = receipt.accepted_index;

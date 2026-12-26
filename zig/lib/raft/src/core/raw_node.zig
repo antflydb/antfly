@@ -289,6 +289,16 @@ pub const RawNode = struct {
         };
     }
 
+    /// Bytes of committed entries the next Ready would hand to application.
+    pub fn nextCommittedBytes(self: *const RawNode) usize {
+        const limit = self.raft.cfg.max_committed_size_per_ready;
+        const entries = if (self.async_storage_writes)
+            self.raft.log.nextCommittedEntriesMaxAllow(limit, false)
+        else
+            self.raft.log.nextCommittedEntriesMax(limit);
+        return types.entriesApproxEncodedSize(entries);
+    }
+
     /// The longest prefix of `read_states` that fits the per-Ready apply
     /// budget left after `committed` and any snapshot. It may be empty when
     /// that other work already makes progress; with nothing else to apply,
@@ -415,8 +425,17 @@ pub const RawNode = struct {
             for (out.items) |*read| read.deinit(alloc);
             out.deinit(alloc);
         }
-        for (self.raft.read_states.items) |read| {
+        // Same per-Ready apply budget as ordinary delivery; the rest stays
+        // queued for the next round. At least one state is delivered.
+        var used: usize = 0;
+        var taken = std.ArrayListUnmanaged(usize).empty;
+        defer taken.deinit(alloc);
+        for (self.raft.read_states.items, 0..) |read, position| {
             if (read.index > durable_index) continue;
+            const size = 16 + read.request_ctx.len;
+            if (out.items.len != 0 and used +| size > self.max_ready_apply_bytes) break;
+            used +|= size;
+            try taken.append(alloc, position);
             const owned = try read.clone(alloc);
             out.append(alloc, owned) catch |err| {
                 var failed = owned;
@@ -426,8 +445,11 @@ pub const RawNode = struct {
         }
         const result = try out.toOwnedSlice(alloc);
         var retained: usize = 0;
-        for (self.raft.read_states.items) |read| {
-            if (read.index <= durable_index) {
+        var next_taken: usize = 0;
+        for (self.raft.read_states.items, 0..) |read, position| {
+            const was_taken = next_taken < taken.items.len and taken.items[next_taken] == position;
+            if (was_taken) next_taken += 1;
+            if (was_taken) {
                 var removed = read;
                 removed.deinit(self.raft.alloc);
             } else {

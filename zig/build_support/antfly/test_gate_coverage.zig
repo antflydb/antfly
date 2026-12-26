@@ -201,8 +201,12 @@ fn validationRun(b: *std.Build, run: Run, compile: *std.Build.Step.Compile) ?*st
 /// run) is replaced by its own validation copy, so validating a covered
 /// consumer never executes the tests another gate already runs.
 fn validationCopy(b: *std.Build, original: *std.Build.Step.Run) ?*std.Build.Step {
-    const producer = original.producer orelse return null;
-    const runner = producer.test_runner orelse return null;
+    // Only runs that execute an artifact take runner flags (audit scripts
+    // have no producer). A linked consumer's producer is a separately linked
+    // executable; its runner belongs to the test object it links.
+    if (original.producer == null) return null;
+    const test_object = testObject(original) orelse return null;
+    const runner = test_object.test_runner orelse return null;
     if (!std.mem.endsWith(u8, runner.path.getDisplayName(), "antfly-embedded/src/test_runner.zig")) return null;
     // Inventory runs already only list tests.
     for (original.argv.items) |arg| if (arg == .bytes and std.mem.eql(u8, arg.bytes, "--list-tests")) return null;

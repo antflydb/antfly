@@ -4199,6 +4199,10 @@ test "raw node coalescing keeps the strongest acknowledgement and distinct rejec
 }
 
 test "multi raft async snapshot completion keeps a newer snapshot that replaced it" {
+    for ([_]u64{ 1, 2 }) |replacement_term| try asyncSnapshotReplacement(replacement_term);
+}
+
+fn asyncSnapshotReplacement(replacement_term: u64) !void {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
     store.setHardState(.{ .current_term = 1, .voted_for = 2 });
@@ -4215,7 +4219,9 @@ test "multi raft async snapshot completion keeps a newer snapshot that replaced 
     // while that I/O is in flight and replaces the pending snapshot.
     try host.step(28, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 5, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("five") } });
     try std.testing.expect(try host.processReady(28));
-    try host.step(28, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 10, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("ten") } });
+    // Same term, or a new leader's higher term: the completion of snapshot
+    // 5's write must still release the newer snapshot.
+    try host.step(28, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = replacement_term, .snapshot = .{ .metadata = .{ .index = 10, .term = replacement_term, .conf_state = .{ .voters = &voters } }, .data = @constCast("ten") } });
     // Completing snapshot 5 must not discard snapshot 10.
     storage.release_persistence = true;
     _ = try drainGroup(&host, 28);
@@ -4329,4 +4335,94 @@ test "multi raft read states never push a Ready past the apply ceiling" {
     for (0..8) |_| _ = try host.drainReady(8);
     try std.testing.expect(host.scheduler.groupQuarantine(34) == null);
     try std.testing.expect(apply.applied_read_states >= 1);
+}
+
+test "multi raft small groups keep applying while another group's large slice waits" {
+    const OneBlocked = struct {
+        blocked_group: u64,
+        healthy_entries: usize = 0,
+        fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+            return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = retryable, .is_apply_blocked = retryable } };
+        }
+        fn retryable(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+        fn apply(ptr: *anyopaque, group: u64, _: ?core.types.Snapshot, entries: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group == self.blocked_group and entries.len != 0) return error.ApplyStoreGroupRetired;
+            if (group != self.blocked_group) self.healthy_entries += entries.len;
+        }
+    };
+    var stores = [_]core.MemoryStorage{ core.MemoryStorage.init(std.testing.allocator), core.MemoryStorage.init(std.testing.allocator) };
+    defer for (&stores) |*store| store.deinit();
+    var apply = OneBlocked{ .blocked_group = 81 };
+    // Metadata-like limits: a committed slice far larger than the host's
+    // pending apply budget.
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{ .max_pending_apply_bytes = 1024, .applied_log_retained_entries = 0 }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    for (&stores, 0..) |*store, i| {
+        var peers = [_]core.types.NodeId{1};
+        try host.addGroup(.{ .group_id = 81 + i, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 81 + i, .peers = peers[0..], .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false, .max_committed_size_per_ready = 64 * 1024 * 1024 }, .storage = store.storage() });
+        try host.group(81 + i).?.campaign();
+    }
+    for (0..4) |_| _ = try host.drainReady(8);
+    try host.propose(81, "blocked");
+    for (0..4) |_| _ = try host.drainReady(8);
+    try std.testing.expect(host.pending_apply.items.len != 0);
+    // A healthy group with a few bytes to apply is not paused just because
+    // its slice could in principle be 64 MiB.
+    const before = apply.healthy_entries;
+    for (0..8) |_| {
+        try host.propose(82, "small");
+        _ = try host.drainReady(8);
+    }
+    try std.testing.expect(apply.healthy_entries >= before + 8);
+}
+
+test "multi raft paused leader drops forwarded proposals past the apply lag" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var apply = ContendedApplyRecorder{};
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 3,
+        .max_paused_apply_lag_entries = 8,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 73, &store, false);
+    try host.group(73).?.campaign();
+    for (0..40) |_| {
+        // A follower forwards a client proposal as a raft message.
+        try host.step(73, .{ .msg_type = .propose, .from = 2, .to = 1, .entries = @constCast(&[_]core.Entry{.{ .data = @constCast("forwarded") }}) });
+        _ = try host.drainReady(8);
+        const grp = host.group(73).?;
+        try std.testing.expect(grp.raw_node.raft.log.lastIndex() -| grp.completedApplied() <= 8 + 1);
+    }
+    try std.testing.expect(host.metricsSnapshot().paused_apply_lag_drops > 0);
+}
+
+test "multi raft paused group bounds the read requests it retains" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var apply = ContendedApplyRecorder{};
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 1,
+        .max_paused_read_states = 16,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 74, &store, false);
+    try host.group(74).?.campaign();
+    try host.propose(74, "contended");
+    for (0..4) |_| _ = try host.drainReady(8);
+    try std.testing.expect(host.group(74).?.raw_node.apply_paused);
+    var refused: usize = 0;
+    for (0..64) |_| {
+        host.readIndex(74, "read") catch |err| switch (err) {
+            error.ReadUnavailable => refused += 1,
+            else => return err,
+        };
+    }
+    try std.testing.expect(refused >= 48);
+    try std.testing.expect(host.group(74).?.raw_node.raft.read_states.items.len <= 16);
 }

@@ -61,6 +61,11 @@ pub const RuntimeConfig = struct {
     /// leader resends), so a follower stuck behind writer contention cannot
     /// keep retaining committed payloads in memory.
     max_paused_apply_lag_entries: u64 = 4096,
+    max_paused_apply_lag_bytes: usize = 64 * 1024 * 1024,
+    /// Read requests a paused group may hold (count and context bytes). Past
+    /// them, readIndex refuses with ReadUnavailable instead of retaining more.
+    max_paused_read_states: usize = 1024,
+    max_paused_read_state_bytes: usize = 1024 * 1024,
     max_pending_persistence_tasks: usize = 4,
     max_pending_persistence_bytes: usize = 16 * 1024 * 1024,
     max_single_persistence_bytes: usize = 64 * 1024 * 1024,
@@ -1217,7 +1222,7 @@ pub const MultiRaft = struct {
             return .quarantined;
         }
         const grp = self.group(group_id) orelse return error.UnknownGroup;
-        if (msg.msg_type == .append_entries and msg.entries.len != 0 and self.applyLagExceeded(grp)) {
+        if ((msg.msg_type == .append_entries and msg.entries.len != 0 or msg.msg_type == .propose) and self.applyLagExceeded(grp)) {
             self.metrics.paused_apply_lag_drops +|= 1;
             return .applied;
         }
@@ -1227,7 +1232,12 @@ pub const MultiRaft = struct {
 
     fn applyLagExceeded(self: *const MultiRaft, grp: *const group_mod.Group) bool {
         if (!grp.raw_node.apply_paused) return false;
-        return grp.raw_node.raft.log.lastIndex() -| grp.completedApplied() > self.cfg.max_paused_apply_lag_entries;
+        const completed = grp.completedApplied();
+        if (grp.raw_node.raft.log.lastIndex() -| completed > self.cfg.max_paused_apply_lag_entries) return true;
+        // Bytes as well as entries: a few large entries can retain as much as
+        // many small ones. The scan stops at the ceiling.
+        const lagging = grp.raw_node.raft.log.entriesFromMax(completed + 1, self.cfg.max_paused_apply_lag_bytes +| 1);
+        return core.types.entriesApproxEncodedSize(lagging) > self.cfg.max_paused_apply_lag_bytes;
     }
 
     fn admitProposal(self: *const MultiRaft, grp: *const group_mod.Group) !void {
@@ -1363,6 +1373,13 @@ pub const MultiRaft = struct {
     pub fn readIndex(self: *MultiRaft, group_id: core.types.GroupId, request_ctx: []const u8) !void {
         try self.resumeOnActivity(group_id);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
+        if (grp.raw_node.apply_paused) {
+            const retained = grp.raw_node.raft.read_states.items;
+            if (retained.len >= self.cfg.max_paused_read_states) return error.ReadUnavailable;
+            var bytes: usize = 0;
+            for (retained) |read| bytes +|= 16 + read.request_ctx.len;
+            if (bytes +| 16 +| request_ctx.len > self.cfg.max_paused_read_state_bytes) return error.ReadUnavailable;
+        }
         try grp.readIndex(request_ctx);
     }
 
@@ -1685,10 +1702,10 @@ pub const MultiRaft = struct {
             defer core.message.freeMessages(self.alloc, heartbeats);
             try outbox.appendMessages(self.alloc, group_id, pending.incarnation, heartbeats);
             var reads_progressed = false;
-            const read_bytes = approxReadStatesSize(grp.raw_node.raft.read_states.items);
-            if (pending.kind != .ready and self.hasApplyCapacity(1, read_bytes) and
-                self.groupHasApplyCapacity(group_id))
+            if (pending.kind != .ready and !grp.raw_node.apply_paused and grp.raw_node.raft.read_states.items.len != 0 and
+                self.hasApplyCapacity(1, 0) and self.groupHasApplyCapacity(group_id))
             {
+                grp.raw_node.max_ready_apply_bytes = self.cfg.max_single_apply_ready_bytes;
                 const reads = try grp.raw_node.takeDurableReadStates(self.alloc, pending.operation.durable_index);
                 defer {
                     for (reads) |*read| read.deinit(self.alloc);
@@ -2728,6 +2745,12 @@ pub const MultiRaft = struct {
             self.pending_apply_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
     }
 
+    /// An empty queue always admits one Ready so an oversized one can make
+    /// progress, unless the operator configured no apply tasks at all.
+    fn hostAdmitsOneReady(self: *const MultiRaft) bool {
+        return self.pending_apply.items.len == 0 and self.cfg.max_pending_apply_tasks != 0;
+    }
+
     /// Whether this group may take more committed entries into the apply
     /// queue. Its outstanding tasks and bytes, applied or not, are what count:
     /// partial progress frees only what it completed. A group with nothing
@@ -2758,18 +2781,19 @@ pub const MultiRaft = struct {
     fn refreshApplyPause(self: *MultiRaft, group_id: core.types.GroupId, grp: *group_mod.Group) bool {
         const load = self.apply_group_loads.get(group_id);
         const queued_snapshot = if (load) |value| value.snapshots != 0 else false;
-        // Judge host capacity against the largest committed slice this Ready
-        // may carry, so asynchronous persistence never completes into a queue
-        // without room for it.
-        const prospective = @min(grp.raw_node.raft.cfg.max_committed_size_per_ready, self.cfg.max_single_apply_ready_bytes);
-        const host_full = !(self.hasApplyCapacity(1, prospective) or self.pending_apply.items.len == 0);
+        // Judge host capacity against the committed prefix this Ready would
+        // actually carry, so asynchronous persistence never completes into a
+        // queue without room for it, while a small group is never paused
+        // merely because another could carry a large slice.
+        const prospective = grp.raw_node.nextCommittedBytes();
+        const host_full = !(self.hasApplyCapacity(1, prospective) or self.hostAdmitsOneReady());
         // A snapshot about to come out of Raft needs a slot too: one queued
         // snapshot per group, and room in the host queue. Pausing keeps the
         // Ready free of committed entries, so the snapshot can be deferred
         // without reordering anything behind it.
         const incoming_snapshot = grp.raw_node.raft.pending_snapshot != null and !grp.raw_node.raft.snapshot_in_progress;
         const snapshot_blocked = incoming_snapshot and (queued_snapshot or self.deferred_snapshots.contains(group_id) or
-            !(self.hasApplyCapacity(1, grp.raw_node.raft.pending_snapshot.?.data.len) or self.pending_apply.items.len == 0));
+            !(self.hasApplyCapacity(1, grp.raw_node.raft.pending_snapshot.?.data.len) or self.hostAdmitsOneReady()));
         const group_full = !self.groupHasApplyCapacity(group_id) or self.deferred_snapshots.contains(group_id) or snapshot_blocked;
         grp.raw_node.apply_paused = group_full or host_full;
         // If the set cannot grow, the fair Ready pass still re-evaluates every
@@ -2786,9 +2810,11 @@ pub const MultiRaft = struct {
         const snapshot = ready.snapshot orelse return null;
         if (ready.committed_entries.len != 0 or ready.read_states.len != 0) return snapshot;
         const queued_snapshot = if (self.apply_group_loads.get(group_id)) |load| load.snapshots != 0 else false;
-        const host_room = self.hasApplyCapacity(1, snapshot.data.len) or self.pending_apply.items.len == 0;
+        const host_room = self.hasApplyCapacity(1, snapshot.data.len) or self.hostAdmitsOneReady();
         if (!grp.raw_node.apply_paused and !queued_snapshot and host_room and !self.deferred_snapshots.contains(group_id)) return snapshot;
-        var owned = try snapshot.cloneDetached(self.alloc);
+        // clone keeps the shared admission lifetime, so the deferred copy
+        // stays charged to the snapshot byte budget and is never copied.
+        var owned = try snapshot.clone(self.alloc);
         errdefer owned.deinit(self.alloc);
         const entry = try self.deferred_snapshots.getOrPut(self.alloc, group_id);
         if (entry.found_existing) entry.value_ptr.deinit(self.alloc);
@@ -2807,7 +2833,7 @@ pub const MultiRaft = struct {
         if (self.apply_group_loads.get(group_id)) |load| {
             if (load.snapshots != 0 or !self.groupHasApplyCapacity(group_id)) return;
         }
-        if (!(self.hasApplyCapacity(1, snapshot.data.len) or self.pending_apply.items.len == 0)) return;
+        if (!(self.hasApplyCapacity(1, snapshot.data.len) or self.hostAdmitsOneReady())) return;
         self.enqueueApply(group_id, snapshot.*, &.{}, &.{}, snapshot.metadata.conf_state) catch return;
         var owned = self.deferred_snapshots.fetchRemove(group_id).?.value;
         owned.deinit(self.alloc);
@@ -4204,6 +4230,43 @@ test "multi raft recovered snapshot of an empty state machine reports nothing ap
     for (0..4) |_| try runtime.flushPendingApply();
     try std.testing.expectEqual(@as(u64, 10), fixture.installed);
     try std.testing.expectEqual(@as(u64, 10), runtime.groupStatus(9).?.applied_index);
+}
+
+test "multi raft deferred snapshots stay charged to the snapshot byte budget" {
+    const Blocked = struct {
+        fn apply(_: *anyopaque, group: u64, _: ?core.types.Snapshot, _: []const core.Entry, _: []const core.ReadState) !void {
+            if (group == 41) return error.ApplyStoreGroupRetired;
+        }
+        fn blocked(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var stores: [4]core.MemoryStorage = undefined;
+    for (&stores) |*store| {
+        store.* = core.MemoryStorage.init(alloc);
+        store.setHardState(.{ .current_term = 1, .voted_for = 2 });
+        try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    }
+    defer for (&stores) |*store| store.deinit();
+    var sink: u8 = 0;
+    var runtime = MultiRaft.init(alloc, .{ .max_pending_apply_tasks = 1, .max_pending_snapshot_bytes = 10, .applied_log_retained_entries = 0 }, .{ .state_machine = .{ .ptr = &sink, .vtable = &.{ .apply_ready = Blocked.apply, .is_apply_retryable = Blocked.blocked, .is_apply_blocked = Blocked.blocked } } });
+    defer runtime.deinit();
+    for (&stores, 0..) |*store, i| try runtime.addGroup(.{ .group_id = 41 + i, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 41 + i, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
+    var voters = [_]u64{ 1, 2, 3 };
+    const receiver = runtime.snapshotReceiver();
+    // Group 41's snapshot fills the one-task host queue and blocks; 42 and
+    // 43 receive 3-byte snapshots that must wait, deferred.
+    for ([_]u64{ 41, 42, 43 }) |group| {
+        try receiver.receiveSnapshot(.{ .group_id = group, .from = 2, .term = 1, .locator = .{ .snapshot_id = "s" } }, .{ .metadata = .{ .index = 5, .term = 1, .conf_state = .{ .voters = try alloc.dupe(u64, &voters) } }, .data = try alloc.dupe(u8, "abc") });
+        for (0..4) |_| _ = try runtime.drainReady(8);
+    }
+    try std.testing.expect(runtime.deferred_snapshots.contains(42));
+    try std.testing.expect(runtime.deferred_snapshots.contains(43));
+    // Nine admitted bytes stay resident: the deferred copies still hold their
+    // admission, so a fourth snapshot cannot exceed the ten-byte budget.
+    try std.testing.expectEqual(@as(usize, 9), runtime.pending_snapshot_bytes.load(.acquire));
+    try std.testing.expectError(error.SnapshotAdmissionBackpressure, receiver.admitSnapshot(.{ .group_id = 44, .from = 2, .term = 1, .locator = .{ .snapshot_id = "s" } }, 3));
 }
 
 test "multi raft recovered snapshot admission failure leaves no live replica" {
