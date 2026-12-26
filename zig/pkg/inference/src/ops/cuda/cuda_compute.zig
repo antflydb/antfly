@@ -57488,7 +57488,7 @@ test "CUDA dense seq2seq F16 encoder attention takes the flash kernel and matche
             kr.* = @as(f32, @floatFromInt(@as(i32, @intCast(index * 5 % 13)) - 6)) / 16;
             vr.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 23)) - 11)) / 64;
         }
-        const shape2 = [_]i64{ @intCast(shape.sequence), @intCast(shape.heads * dimension) };
+        const shape2 = [_]i32{ @intCast(shape.sequence), @intCast(shape.heads * dimension) };
         const qt = try cb.fromFloat32Shape(q, &shape2);
         defer cb.free(qt);
         const kt = try cb.fromFloat32Shape(k, &shape2);
