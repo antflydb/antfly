@@ -176,6 +176,7 @@ const json_helpers = @import("../../api/json_helpers.zig");
 
 test {
     _ = durable_outbox;
+    _ = @import("memory_cycles.zig");
     _ = durable_outbox_store;
     _ = apply_receipts;
     _ = graph_edge_ttl_expiration;
@@ -8095,6 +8096,8 @@ pub const DB = struct {
     }
     const LocalGroupSourceContext = struct { db: *DB, state: *GroupSourceMaintenanceState };
     fn runGroupSourceSliceWithState(self: *DB, state: *GroupSourceMaintenanceState) !bool {
+        const maintenance_io = @import("../benchmark_device_io.zig").Maintenance.begin(.source);
+        defer if (maintenance_io) |trace| trace.finish();
         if (!state.slice_mutex.tryLock()) return false;
         defer state.slice_mutex.unlock();
         // The resident scheduler runs independently of foreground index DDL.
@@ -37790,6 +37793,8 @@ pub const DB = struct {
     pub const PostingRefreshProgress = hbc_mod.HBCIndex.PostingRefreshProgress;
 
     pub fn refreshDensePostingPayloadPageBestEffort(self: *DB) !PostingRefreshProgress {
+        const maintenance_io = @import("../benchmark_device_io.zig").Maintenance.begin(.posting_refresh);
+        defer if (maintenance_io) |trace| trace.finish();
         if (comptime storage_engine.enabled) return storage_engine.call("refreshDensePostingPayloadPageBestEffort", .{self});
         // Clean scanning needs only the catalog lifetime and per-index
         // mutation owner. It must not close query admission or queue behind
@@ -51252,6 +51257,7 @@ pub const DB = struct {
             result.profile.ordinal_cache_hits = captured.ordinal_cache_hits;
             result.profile.ordinal_window_lookups = captured.ordinal_window_lookups;
             result.profile.ordinal_partial_hits = captured.ordinal_partial_hits;
+            result.profile.ordinal_range_lookups = captured.ordinal_range_lookups;
             result.profile.db_access_wait_ns = read.admitted -| read.admission_started;
             result.profile.request_prepare_ns = started -| read.admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;

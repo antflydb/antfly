@@ -15,6 +15,58 @@
 
 const std = @import("std");
 
+/// Linux thread accounting for synchronous maintenance. Only the outermost
+/// operation on each thread emits an interval. Child workers on other threads
+/// report independently. These are charged bytes, not device request counts.
+pub const Maintenance = struct {
+    const platform = @import("antfly_platform");
+    const Kind = enum { posting_checkpoint, posting_rebase, vector_checkpoint, text_merge, lsm, source, posting_refresh };
+    const Counters = struct {
+        reads: u64,
+        writes: u64,
+        faults: u64,
+
+        fn capture() Counters {
+            const usage = std.posix.getrusage(std.os.linux.rusage.THREAD);
+            return .{
+                .reads = @as(u64, @intCast(usage.inblock)) * 512,
+                .writes = @as(u64, @intCast(usage.oublock)) * 512,
+                .faults = @intCast(usage.majflt),
+            };
+        }
+    };
+
+    threadlocal var active = false;
+    threadlocal var enabled: ?bool = null;
+    kind: Kind,
+    before: Counters,
+    start_unix_ns: u64,
+
+    pub fn begin(kind: Kind) ?Maintenance {
+        if (comptime @import("builtin").os.tag != .linux) return null;
+        if (enabled == null) enabled = platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO");
+        if (!enabled.? or active) return null;
+        active = true;
+        return .{ .kind = kind, .start_unix_ns = platform.time.realtimeNs(), .before = Counters.capture() };
+    }
+
+    pub fn finish(self: Maintenance) void {
+        if (comptime @import("builtin").os.tag != .linux) return;
+        defer active = false;
+        const now = Counters.capture();
+        const end = platform.time.realtimeNs();
+        if (std.meta.eql(self.before, now)) return;
+        std.debug.print("maintenance_io {f}\n", .{std.json.fmt(.{
+            .kind = @tagName(self.kind),
+            .start_unix_ns = self.start_unix_ns,
+            .end_unix_ns = end,
+            .thread_read_bytes = now.reads -| self.before.reads,
+            .thread_written_bytes = now.writes -| self.before.writes,
+            .major_faults = now.faults -| self.before.faults,
+        }, .{})});
+    }
+};
+
 /// Consecutive intervals on one thread. Samples are cgroup totals, so
 /// overlapping workers contribute to the same interval. Nested scopes
 /// (e.g. opening an index and reading its manifest) are not additive.
