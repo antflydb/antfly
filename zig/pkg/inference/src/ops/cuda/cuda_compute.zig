@@ -32688,6 +32688,13 @@ pub fn sdpaLaunch(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: ?[]const 
     errdefer discardUnpublishedDeviceBuffer(self, &device);
     var prefill_profile_scope = beginPrefillProfile(self, .attention, token_count);
     defer if (prefill_profile_scope) |*scope| scope.end();
+    // Opt-in: long token-major rows through vendor products (`vendor_attention.zig`).
+    if (!head_major and bias_mode == 0 and @import("vendor_attention.zig").requested()) {
+        if (try @import("vendor_attention.zig").run(self, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask, batch, seq_len, num_heads, head_dim)) {
+            self.stats.launch_attention += 1;
+            return createTensor(self, device, shape, count);
+        }
+    }
     // Mixed candidates retain F32 softmax/output accumulation and use F16
     // attention operands even when encoder matrix weights are BF16.
     if (!head_major and has_mask and bias_mode == 0 and ((self.gliner.mixed_attention and head_dim == 64) or glinerQ8F16AttentionEligible(self, batch, seq_len, num_heads, head_dim))) {

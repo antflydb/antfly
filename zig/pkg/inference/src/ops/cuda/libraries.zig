@@ -627,6 +627,11 @@ pub const Cublas = struct {
     /// Row-major strided views, including interleaved [sequence,head,dim]
     /// attention operands. The caller validates each complete buffer extent.
     pub fn strided(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, lhs: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, width: usize, columns: usize, lhs_ld: usize, rhs_ld: usize, output_ld: usize, lhs_stride: usize, rhs_stride: usize, output_stride: usize, rhs_transposed: bool) !void {
+        return self.stridedScaled(stream, output, lhs, rhs, batches, rows, width, columns, lhs_ld, rhs_ld, output_ld, lhs_stride, rhs_stride, output_stride, rhs_transposed, 1);
+    }
+
+    /// `strided` with the products scaled by `alpha`.
+    pub fn stridedScaled(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, lhs: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, width: usize, columns: usize, lhs_ld: usize, rhs_ld: usize, output_ld: usize, lhs_stride: usize, rhs_stride: usize, output_stride: usize, rhs_transposed: bool, scale: f32) !void {
         const m = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
         const k = std.math.cast(c_int, width) orelse return error.InvalidCublasShape;
         const n = std.math.cast(c_int, columns) orelse return error.InvalidCublasShape;
@@ -639,7 +644,7 @@ pub const Cublas = struct {
         const sc = std.math.cast(i64, output_stride) orelse return error.InvalidCublasShape;
         if (m <= 0 or k <= 0 or n <= 0 or count <= 0 or la < k or lb < (if (rhs_transposed) k else n) or lc < n) return error.InvalidCublasShape;
         try self.bindStream(stream);
-        const alpha: f32 = 1;
+        const alpha: f32 = scale;
         const beta: f32 = 0;
         try check(self.library.fns.sgemmStridedBatched(self.handle, if (rhs_transposed) CUBLAS_OP_T else CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, rhs, lb, sb, lhs, la, sa, &beta, output, lc, sc, count));
         self.calls +|= 1;
