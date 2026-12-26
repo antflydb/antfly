@@ -3448,20 +3448,18 @@ pub const Backend = struct {
     }
 
     fn syncTrackedWalRetentionUsageCurrentLocked(self: *Backend) void {
-        const manager = self.options.resource_manager orelse return;
-        if (!self.options.wal_enabled or self.root_dir == null) return;
+        if (self.options.resource_manager == null or !self.options.wal_enabled or self.root_dir == null) return;
         const retention = self.cachedWalRetentionLocked() catch wal_mod.RetentionStats{};
         const replay_retention = self.cachedWalReplayRetentionLocked() catch wal_mod.RetentionStats{};
-        manager.observeUsage(
-            .lsm_wal_retention,
-            &self.tracked_wal_retention_bytes,
-            retention.bytes +| replay_retention.bytes,
-        );
+        self.syncTrackedWalRetentionUsageLocked(retention.bytes +| replay_retention.bytes);
     }
 
     fn syncTrackedWalRetentionUsageLocked(self: *Backend, bytes: u64) void {
         const manager = self.options.resource_manager orelse return;
-        manager.observeUsage(.lsm_wal_retention, &self.tracked_wal_retention_bytes, bytes);
+        // File lengths drive retention pressure. In-flight buffers and
+        // replay state already have separate host-memory owners.
+        const file_backed = if (self.storage) |storage| storage.vtable.file_backed_wal else false;
+        manager.observeUsageWithHostCharge(.lsm_wal_retention, &self.tracked_wal_retention_bytes, bytes, if (file_backed) 0 else bytes);
     }
 
     fn estimateInMemoryStateBytesLocked(self: *const Backend) u64 {
@@ -3558,7 +3556,7 @@ pub const Backend = struct {
     pub fn releaseTrackedResourceUsage(self: *Backend) void {
         const manager = self.options.resource_manager orelse return;
         manager.observeUsage(.lsm_in_memory_state, &self.tracked_in_memory_state_bytes, 0);
-        manager.observeUsage(.lsm_wal_retention, &self.tracked_wal_retention_bytes, 0);
+        self.syncTrackedWalRetentionUsageLocked(0);
         manager.observeUsage(.lsm_recovery_working_set, &self.tracked_recovery_working_set_bytes, 0);
     }
 
@@ -14228,6 +14226,45 @@ fn implementationTests() type {
             try std.testing.expectEqual(lsm_table_file.PrefixExtractor.none, index.prefix_extractor);
         }
 
+        test "lsm backend native WAL retention preserves disk pressure without consuming host memory" {
+            var path_buf: [256]u8 = undefined;
+            const path = repository_mod.tmpPath(&path_buf, "wal-host-accounting");
+            defer repository_mod.cleanupTmp(path);
+
+            var budgets = resource_manager_mod.Options.defaultBudgets();
+            budgets[@backingInt(resource_manager_mod.Slice.lsm_wal_retention)] = .{ .hard_limit_bytes = 1 };
+            var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+            defer manager.deinit(std.testing.allocator);
+            var native = try storage_io.NativeStorage.init(std.testing.allocator, .threaded);
+            defer native.deinit();
+            var backend = try Backend.open(std.testing.allocator, std.mem.span(path), .{
+                .flush_threshold = 1024,
+                .storage = native.storage(),
+                .resource_manager = &manager,
+            });
+            defer backend.close();
+            {
+                var txn = try backend.beginWrite();
+                defer txn.abort();
+                try txn.put(.{ .name = "docs" }, "doc:a", "alpha");
+                try txn.commit();
+            }
+            const bytes = backend.snapshotMaintenanceStats().wal_retained_bytes;
+            try std.testing.expect(bytes > 1);
+            try std.testing.expectEqual(bytes, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            try std.testing.expect(manager.denseRepairReplayPressureIsHard());
+            const before = manager.snapshot().memory.used_bytes;
+            backend.syncTrackedWalRetentionUsageLocked(0);
+            try std.testing.expectEqual(before, manager.snapshot().memory.used_bytes);
+            try std.testing.expect(!manager.denseRepairReplayPressureIsHard());
+            backend.syncTrackedWalRetentionUsageCurrentLocked();
+            try std.testing.expectEqual(bytes, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            try std.testing.expectEqual(before, manager.snapshot().memory.used_bytes);
+            try backend.finalizeDeferredStorageWork();
+            try std.testing.expectEqual(0, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            try std.testing.expectEqual(0, manager.snapshot().memory.accounting_errors);
+        }
+
         test "lsm backend accounts retained wal bytes in the resource manager" {
             var storage = storage_io.MemoryStorage.init(std.testing.allocator);
             defer storage.deinit();
@@ -14251,6 +14288,11 @@ fn implementationTests() type {
             var maintenance = backend.snapshotMaintenanceStats();
             try std.testing.expect(maintenance.wal_retained_bytes > 0);
             try std.testing.expectEqual(maintenance.wal_retained_bytes, manager.sliceStats(.lsm_wal_retention).used_bytes);
+            const before = manager.snapshot().memory.used_bytes;
+            backend.syncTrackedWalRetentionUsageLocked(0);
+            try std.testing.expectEqual(before - maintenance.wal_retained_bytes, manager.snapshot().memory.used_bytes);
+            backend.syncTrackedWalRetentionUsageCurrentLocked();
+            try std.testing.expectEqual(before, manager.snapshot().memory.used_bytes);
 
             try backend.finalizeDeferredStorageWork();
             maintenance = backend.snapshotMaintenanceStats();
@@ -16495,6 +16537,70 @@ fn implementationTests() type {
             try std.testing.expect(backend.runs.count() > 0);
             try std.testing.expectEqualStrings(value[0..], try read.get(.{ .name = "docs" }, "doc:a"));
             try std.testing.expectEqualStrings("doc:a", (try cursor.seekAtOrAfter("doc:a")).?.key);
+        }
+
+        test "lifetime scratch ordinal prefix proof ignores unrelated entries and fences tombstones" {
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/lsm-prefix-keys", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_memtables = 8,
+            });
+            defer backend.close();
+            var docs = try backend.runtimeStore(a, .{ .name = "docs" });
+            defer docs.deinit();
+            var other = try backend.runtimeStore(a, .{ .name = "also" });
+            defer other.deinit();
+            var w = try docs.beginWrite();
+            try w.put("ord:4", "base");
+            try w.commit();
+            try backend.sync(true);
+            var pinned = try docs.beginRead();
+            defer pinned.abort();
+            var buf: [128]u8 = undefined;
+            var tmp: [128]u8 = undefined;
+            const key = pinned.snapshotPrefixCacheKey("ord:", &buf) orelse return error.MissingPrefixProof;
+            try std.testing.expect(pinned.snapshotPrefixCacheKey("", &tmp) == null);
+            try std.testing.expect(pinned.snapshotPrefixCacheKey("ord:", tmp[0 .. key.len - 1]) == null);
+            try std.testing.expect(!std.mem.eql(u8, key, pinned.snapshotCacheKey(&tmp).?));
+            try std.testing.expect(!std.mem.eql(u8, key, pinned.snapshotPrefixCacheKey("ord;", &tmp).?));
+            {
+                var elsewhere = try other.beginWrite();
+                try elsewhere.put("ord:4", "other");
+                try elsewhere.commit();
+                var local = try docs.beginWrite();
+                try local.put("ord", "before");
+                try local.put("ord;", "after");
+                try local.commit();
+                var r = try docs.beginRead();
+                defer r.abort();
+                try std.testing.expectEqualSlices(u8, key, r.snapshotPrefixCacheKey("ord:", &tmp).?);
+                var transient = try docs.beginReadWithBlockCacheAdmission(.transient);
+                defer transient.abort();
+                try std.testing.expect(transient.snapshotPrefixCacheKey("ord:", &tmp) == null);
+            }
+            var keys: [2][128]u8 = undefined;
+            var previous = key;
+            for (&keys, 0..) |*dst, j| {
+                var write = try docs.beginWrite();
+                if (j == 0) try write.put("ord:4", "updated") else try write.delete("ord:4");
+                try write.commit();
+                var r = try docs.beginRead();
+                defer r.abort();
+                const next = r.snapshotPrefixCacheKey("ord:", dst).?;
+                try std.testing.expect(!std.mem.eql(u8, key, next) and !std.mem.eql(u8, previous, next));
+                previous = next;
+                if (j == 0) try std.testing.expectEqualStrings("updated", try r.get("ord:4")) else try std.testing.expectError(error.NotFound, r.get("ord:4"));
+            }
+            try backend.sync(true);
+            var final = try docs.beginRead();
+            defer final.abort();
+            try std.testing.expect(!std.mem.eql(u8, key, final.snapshotPrefixCacheKey("ord:", &tmp).?));
+            try std.testing.expectEqualSlices(u8, key, pinned.snapshotPrefixCacheKey("ord:", &tmp).?);
+            try std.testing.expectEqualStrings("base", try pinned.get("ord:4"));
         }
 
         test "lsm backend read cache keys bind the run version, namespace and every pinned memtable" {
@@ -29397,8 +29503,7 @@ test "lsm local byte budget evicts cache ownership but charges pinned payload un
     try std.testing.expectEqual(@as(u64, charge), manager.sliceStats(.lsm_block_table_cache).used_bytes);
     // Voluntary trimming cannot recover any bytes from this lease. Normal
     // replacement can still detach it to make space for the next block.
-    manager.foreground_write_quiet_until_ns.store(1, .release);
-    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expectEqual(0, manager.trimAfterIdleForTest(1));
     try std.testing.expectEqual(1, backend.run_block_cache.items.len);
     _ = try backend.putCachedRunBlock("/spare", 3, 0, 8, try a.dupe(u8, "neighbor"));
     probe.mutex = &backend.mu;

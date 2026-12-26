@@ -94,7 +94,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 152 binds standalone context-asset publication to the host standby journal.
 // Version 153 carries the recipient storage context for Raft restore and snapshot installation.
 // Version 154 combines the source work authority and initial child retirement inspection with encrypted native progress.
-pub const abi_version: u32 = 154;
+// Version 155 adds cache occupancy, serving WAL ownership, per-slice
+// demand, pressure and allocation origins to storage memory telemetry.
+pub const abi_version: u32 = 155;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -361,6 +363,9 @@ pub const ContextMaintenanceResult = extern struct {
 };
 
 pub const ContextCacheKindStats = extern struct {
+    transient_serves: u64 = 0,
+    policy_bypasses: u64 = 0,
+    peak_used_bytes: u64 = 0,
     hits: u64 = 0,
     misses: u64 = 0,
     inserts: u64 = 0,
@@ -375,6 +380,15 @@ pub const ContextCacheKindStats = extern struct {
 pub const ContextMetricsResult = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
+    read_trim_bytes: u64 = 0,
+    serving_wal_nodes: u64 = 0,
+    serving_wal_pooled_nodes: u64 = 0,
+    serving_wal_chunks: u64 = 0,
+    serving_wal_replay: u64 = 0,
+    serving_wal_pool: u64 = 0,
+    lsm_cache_peak_used_bytes: u64 = 0,
+    lsm_cache_data_block_used_bytes: u64 = 0,
+    lsm_cache_data_block_peak_used_bytes: u64 = 0,
     lsm_cache_used_bytes: u64 = 0,
     lsm_cache_entry_count: u64 = 0,
     lsm_run_state: ContextCacheKindStats = .{},
@@ -386,6 +400,33 @@ pub const ContextMetricsResult = extern struct {
     /// Slices are indexed by the manager's slice ordinal.
     resource_memory: ContextResourceBudgetStats = .{},
     resource_slice_count: u32 = 0,
+    ordinal_forward: u64 = 0,
+    ordinal_reverse: u64 = 0,
+    ordinal_limit: u64 = 0,
+    ordinal_bypasses: u64 = 0,
+    hot_posting: u64 = 0,
+    idle_workspace: u64 = 0,
+    probe_enabled: u64 = 0,
+    probe_live: u64 = 0,
+    probe_sampled: u64 = 0,
+    scratch_current: [3]u64 = @splat(0),
+    scratch_peak: [3]u64 = @splat(0),
+    scratch_acquired: [3]u64 = @splat(0),
+    scratch_declined: [3]u64 = @splat(0),
+    scratch_spills: [3]u64 = @splat(0),
+    file_pressured: u64 = 0,
+    file_faults: u64 = 0,
+    pressure_events: [20]u64 = @splat(0),
+    admission_level: u64 = 0,
+    file_refaults: u64 = 0,
+    posting_blobs: u64 = 0,
+    posting_roots: u64 = 0,
+    posting_overlays: u64 = 0,
+    posting_superseded: u64 = 0,
+    probe_origins: [16]u64 = @splat(0),
+    origin_missed: u64 = 0,
+    probe_sizes: [3]u64 = @splat(0),
+    probe_idle_resident: u64 = 0,
     resource_slices: [context_resource_slice_capacity]ContextResourceBudgetStats = @splat(ContextResourceBudgetStats{}),
     /// Generated inside the compiled storage context, independently of SQL
     /// connection issuers and catalog descriptors. Never supplied by a caller.
@@ -413,6 +454,7 @@ pub const RelationLifetimeContextResult = extern struct {
 };
 
 pub const ContextResourceBudgetStats = extern struct {
+    requested_bytes: u64 = 0,
     used_bytes: u64 = 0,
     peak_bytes: u64 = 0,
     soft_limit_bytes: u64 = 0,
@@ -433,6 +475,7 @@ pub const ContextResourceBudgetStats = extern struct {
             .soft_limit_events = stats.soft_limit_events,
             .hard_limit_rejections = stats.hard_limit_rejections,
             .oversized_single_grants = if (@hasField(@TypeOf(stats), "oversized_single_grants")) stats.oversized_single_grants else 0,
+            .requested_bytes = if (@hasField(@TypeOf(stats), "requested_bytes")) stats.requested_bytes else 0,
             .accounting_errors = if (@hasField(@TypeOf(stats), "accounting_errors")) stats.accounting_errors else 0,
         };
     }
@@ -2571,6 +2614,7 @@ pub extern fn antfly_storage_context_destroy(context: ?*anyopaque) callconv(.c) 
 /// Internal linked-kernel edge notification. A null callback detaches
 /// the matching target synchronously before the consumer may be destroyed.
 pub extern fn antfly_storage_context_checkpoint_relay(context: ?*anyopaque, target: *anyopaque, wake: ?*const fn (*anyopaque) callconv(.c) void) callconv(.c) Status;
+pub extern fn antfly_storage_context_trim_during_queries(context: ?*anyopaque) callconv(.c) u64;
 pub extern fn antfly_storage_context_stop_physical_maintenance(context: ?*anyopaque) callconv(.c) void;
 
 /// Attaches the process inference runtime borrowed by storage-owned managed

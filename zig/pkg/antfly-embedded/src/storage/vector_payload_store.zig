@@ -325,17 +325,33 @@ pub const Store = struct {
         catalog_metadata_bytes_copied: @import("antfly_platform").atomic.Value(u64) = .init(0),
     };
 
+    // Sample only at quiescent boundaries in the isolated test process.
+    // References include one owner per published (or prepared) view.
+    pub const ViewProbe = struct {
+        pub var views = std.atomic.Value(usize).init(0);
+        pub var references = std.atomic.Value(usize).init(0);
+        pub var retired = std.atomic.Value(usize).init(0);
+    };
+
     const ReadView = struct {
+        // Keep identical layouts across the test consumer and linked owner.
+        retired: bool = false,
         refs: std.atomic.Value(usize) = .init(1),
         alloc: Allocator,
         opened: native.Opened,
 
         fn retain(self: *ReadView) *ReadView {
+            if (@import("builtin").is_test) _ = ViewProbe.references.fetchAdd(1, .monotonic);
             _ = self.refs.fetchAdd(1, .monotonic);
             return self;
         }
         fn release(self: *ReadView) void {
+            if (@import("builtin").is_test) _ = ViewProbe.references.fetchSub(1, .monotonic);
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (@import("builtin").is_test) {
+                _ = ViewProbe.views.fetchSub(1, .monotonic);
+                if (self.retired) _ = ViewProbe.retired.fetchSub(1, .monotonic);
+            }
             const alloc = self.alloc;
             self.opened.deinit();
             alloc.destroy(self);
@@ -358,6 +374,10 @@ pub const Store = struct {
         const view = try self.alloc.create(ReadView);
         errdefer self.alloc.destroy(view);
         view.* = .{ .alloc = self.alloc, .opened = try next.clone(self.alloc) };
+        if (@import("builtin").is_test) {
+            _ = ViewProbe.views.fetchAdd(1, .monotonic);
+            _ = ViewProbe.references.fetchAdd(1, .monotonic);
+        }
         view.opened.resource_manager = self.preparation_manager;
         view.opened.reference_location_cache = self.location_cache;
         return view;
@@ -367,6 +387,13 @@ pub const Store = struct {
         if (next == null) return null;
         self.lockPublication();
         const old = self.published;
+        if (@import("builtin").is_test) {
+            // Still hold the owner reference. The final release acquires it.
+            if (old) |view| {
+                view.retired = true;
+                _ = ViewProbe.retired.fetchAdd(1, .monotonic);
+            }
+        }
         self.published = next;
         self.publication_mutex.unlock();
         return old;
@@ -628,13 +655,27 @@ pub const Store = struct {
     };
 
     fn sourceAuthorityDigest(self: *Store) !payload.Digest {
-        const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "CURRENT" });
-        defer self.alloc.free(path);
-        const current = try self.opened.store.storage.readFileAlloc(self.alloc, path, 4 * 1024 * 1024);
-        defer self.alloc.free(current);
+        const store = &self.opened.store;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(current);
-        for ([_]u64{ self.opened.store.wal_generation, self.opened.store.wal_committed_bytes, self.opened.store.last_committed_batch orelse 0, self.opened.store.covered_source_sequence }) |value| {
+        if (store.directoryScope() != null) {
+            // A cold writer republishes CURRENT after syncing a recovered WAL
+            // suffix. Bind the receipt to the authenticated view at the actual
+            // committed boundary so resealing the same cut preserves it.
+            var manifest = store.manifest orelse return error.MissingVectorPayloadStore;
+            manifest.wal_committed_bytes = store.wal_committed_bytes;
+            const current = try manifest.encodeAlloc(self.alloc);
+            defer self.alloc.free(current);
+            defer std.crypto.secureZero(u8, current);
+            hash.update(current);
+        } else {
+            // Preserve the existing receipt identity for ordinary stores.
+            const path = try std.fs.path.join(self.alloc, &.{ store.root_dir, "CURRENT" });
+            defer self.alloc.free(path);
+            const current = try store.storage.readFileAlloc(self.alloc, path, 4 * 1024 * 1024);
+            defer self.alloc.free(current);
+            hash.update(current);
+        }
+        for ([_]u64{ store.wal_generation, store.wal_committed_bytes, store.last_committed_batch orelse 0, store.covered_source_sequence }) |value| {
             var bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &bytes, value, .little);
             hash.update(&bytes);
@@ -845,6 +886,9 @@ pub const Store = struct {
         indexed: bool,
         started: bool = false,
         primary_done: bool = false,
+        // The reader retains its allocator until deinit. Keep this receipt
+        // local to the attempt and at a stable address for the whole lease.
+        ann_tracker: ?resources.BudgetedAllocator.FailureTrackingAllocator = null,
         ann: ?native.Opened,
         ann_reader: usize = 0,
         ann_row: usize = 0,
@@ -2079,6 +2123,8 @@ pub const Store = struct {
     }
 
     fn prepareBatchMode(self: *Store, prepared: []const payload.Prepared, allow_checkpoint: bool) !void {
+        const saved_origin = resources.LinkedAllocationProbe.enter(.source);
+        defer saved_origin.leave();
         if (self.read_only) return error.ReadOnly;
         @import("db/write_stall_trace.zig").sourcePhase("source_capacity_check");
         const reserve = self.migration_disk_reserve.load(.acquire);
@@ -3003,9 +3049,11 @@ pub const Store = struct {
         if (self.marking != null) return self.advanceMarkingLocked(@max(1, budget_bytes));
         return self.startMarkingWithPolicyLocked(primary, background) catch |err| switch (err) {
             // Setup has released every temporary snapshot before we defer.
-            // A budget rejection is scheduling pressure; backing allocation
-            // failures and durable I/O errors still propagate to the caller.
-            error.CollectionWorkspaceUnavailable => {
+            // A fenced ANN manifest cannot prove which payloads are live.
+            // Defer the whole mark until primary replay rebuilds the index,
+            // just as we do when the mark cannot obtain its workspace.
+            // Backing allocation failures and durable I/O errors propagate.
+            error.VectorBlockPrimaryRebuildRequired, error.CollectionWorkspaceUnavailable => {
                 self.stats.collection_deferrals += 1;
                 return false;
             },
@@ -3122,11 +3170,36 @@ pub const Store = struct {
             else => return err,
         } else null;
         const indexed = if (owner_epoch_raw) |raw| raw.len == 8 and std.mem.readInt(u64, raw[0..8], .little) == epoch else false;
+        // Avoid opening the ANN WAL when the mark alone cannot fit. The
+        // second admission below accounts for the actual retained reader.
+        const workspace = if (self.budget != null) try self.markWorkspaceBytes() else 0;
+        var tracker: ?resources.BudgetedAllocator.FailureTrackingAllocator = null;
+        if (background) if (self.budget) |budget| {
+            if (budget.availableAllocationBytesThreadSafe() < workspace) {
+                // Let the budget reclaim idle buffers before deferring. Do
+                // not pin workspace while the reader acquires its own lease.
+                const preflight = budget.reserveScratch(workspace) catch return error.CollectionWorkspaceUnavailable;
+                preflight.release();
+            }
+            if (self.alloc.ptr == @as(*anyopaque, @ptrCast(budget))) tracker = .{ .owner = budget };
+        };
         var cursor = try txn.openCursor();
         errdefer cursor.close();
+        const setup_alloc = if (tracker) |*t| t.allocator() else self.alloc;
+        const marking = setup_alloc.create(Marking) catch |err| {
+            if (tracker) |t| if (t.last_failure == .admission) return error.CollectionWorkspaceUnavailable;
+            return err;
+        };
+        errdefer self.alloc.destroy(marking);
+        marking.ann_tracker = tracker;
+        const reader_alloc = if (marking.ann_tracker) |*t| t.allocator() else self.alloc;
         var ann: ?native.Opened = if (self.ann_reference_root) |root|
-            native.Store.openReaders(self.alloc, self.opened.store.storage, root, if (self.ann_owner) |*parent| parent else null, true, null) catch |err| switch (err) {
+            native.Store.openReaders(reader_alloc, self.opened.store.storage, root, if (self.ann_owner) |*parent| parent else null, true, null) catch |err| switch (err) {
                 error.FileNotFound, error.MissingVectorBlockManifest => null,
+                error.OutOfMemory => {
+                    if (marking.ann_tracker) |t| if (t.last_failure == .admission) return error.CollectionWorkspaceUnavailable;
+                    return err;
+                },
                 else => return err,
             }
         else
@@ -3139,7 +3212,7 @@ pub const Store = struct {
         // slice limit even with an empty source WAL. Retry after the ANN WAL
         // checkpoints or other leases release, without pinning this attempt.
         const mark_scratch = if (self.budget) |budget|
-            budget.reserveScratch(try self.markWorkspaceBytes()) catch return error.CollectionWorkspaceUnavailable
+            budget.reserveScratch(workspace - @sizeOf(Marking)) catch return error.CollectionWorkspaceUnavailable
         else
             null;
         defer if (mark_scratch) |reservation| reservation.release();
@@ -3161,8 +3234,8 @@ pub const Store = struct {
             null;
         errdefer if (segment_stats) |stats| self.alloc.free(stats);
         if (segment_stats) |stats| @memset(stats, .{});
-        const marking = try self.alloc.create(Marking);
         marking.* = .{
+            .ann_tracker = tracker,
             .background_hint = background,
             .source = source_snapshot,
             .segment_stats = segment_stats,
@@ -4645,6 +4718,46 @@ fn testAnnReferenceLeases(published: bool) !void {
         try std.testing.expectEqual(@as(u64, 71), bound_old.revision);
         try std.testing.expectEqualSlices(f32, &vector, try bound_old.decodeExactInto(&scratch));
     }
+}
+
+test "source vector payloads defer collection until a fenced ANN generation is rebuilt" {
+    const alloc = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var backend = @import("mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var raw = try backend.runtimeStore(alloc, .{ .name = "docs" });
+    defer raw.deinit();
+    var primary = try @import("docstore.zig").DocStore.openRuntime(alloc, &raw);
+    defer primary.close();
+    var source = try Store.open(alloc, memory.storage(), "/source-rebuild", false);
+    defer source.deinit();
+    const root = "/ann-rebuild";
+    source.ann_reference_root = try alloc.dupe(u8, root);
+    const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
+    defer alloc.free(artifact);
+    const ref = try payload.Reference.forArtifact("orphan", artifact);
+    try Store.prepare(&source, &.{.{ .reference = ref, .artifact = artifact }});
+    {
+        var ann = try native.Store.open(alloc, memory.storage(), root);
+        defer ann.deinit();
+        try ann.publishEmptyBase(1, 0, .{ .shard_count = 2, .encoding = .artifact_reference });
+    }
+    try native.Store.requirePrimaryRebuild(alloc, memory.storage(), root, null);
+    // During crash recovery the maintenance drain can run ahead of ANN repair.
+    // Neither caller may treat an unreadable projection as an empty live set.
+    try std.testing.expect(!try source.collectBackgroundStepDeferredMark(&raw, 4096));
+    try std.testing.expect(!try source.collect(&raw));
+    try std.testing.expectEqual(2, source.stats.collection_deferrals);
+    try std.testing.expect(!source.collectionPending());
+    try std.testing.expectEqual(1, source.stats.retained_payloads);
+    {
+        var repair = try native.Store.openRepairWriter(alloc, memory.storage(), root, null);
+        defer repair.deinit();
+        _ = try repair.buildBaseFromArtifacts(&primary, 2, 0, .{ .shard_count = 2, .encoding = .artifact_reference });
+    }
+    try std.testing.expect(try source.collectStep(&raw, std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, source.stats.retained_payloads);
 }
 
 test "source vector payloads collection retains lagging durable ANN versions and old query leases" {
@@ -6311,6 +6424,17 @@ test "source vector payloads mark workspace admission releases snapshots and res
         const before_live = budget.live_bytes;
         const used = manager.sliceStats(.dense_source_payload_state).used_bytes;
         const workspace = try source.markWorkspaceBytes();
+        // A second index can fill the shared slice before the background
+        // collector has even opened the ANN lease. Leave no spare credit.
+        {
+            var pin = try manager.reserve(.dense_source_payload_state, limit - used);
+            defer pin.release();
+            const deferred = source.stats.collection_deferrals;
+            try std.testing.expect(!try source.collectBackgroundStepDeferredMark(&raw, 4096));
+            try std.testing.expectEqual(deferred + 1, source.stats.collection_deferrals);
+            try std.testing.expect(source.marking == null and source.collection == null);
+            try std.testing.expectEqual(before_live, budget.live_bytes);
+        }
         var held = try manager.reserve(.dense_source_payload_state, limit - used - workspace / 2);
         defer held.release();
         const generation = source.currentGeneration();
@@ -6324,18 +6448,32 @@ test "source vector payloads mark workspace admission releases snapshots and res
             try std.testing.expectEqual(before_live, budget.live_bytes);
             const denial = budget.allocationFailureThreadSafe().?;
             try std.testing.expect(denial.cause == .admission);
-            try std.testing.expectEqual(workspace, denial.requested_bytes);
+            try std.testing.expectEqual(workspace - @sizeOf(Store.Marking), denial.requested_bytes);
         }
         try std.testing.expect(source.stats.collection_deferrals >= 3);
         held.release();
         // Backing allocation failure remains an error, even after a prior
         // admission denial; a stale receipt must not swallow real OOMs.
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        {
-            budget.backing = failing.allocator();
-            defer budget.backing = alloc;
-            try std.testing.expectError(error.OutOfMemory, source.collectStepDeferredMark(&raw, 4096));
+        for (0..2) |fail_index| {
+            for ([_]bool{ false, true }) |background| {
+                var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+                budget.backing = failing.allocator();
+                defer budget.backing = alloc;
+                try std.testing.expectError(error.OutOfMemory, if (background)
+                    source.collectBackgroundStepDeferredMark(&raw, 4096)
+                else
+                    source.collectStepDeferredMark(&raw, 4096));
+                try std.testing.expect(source.marking == null and source.collection == null);
+                try std.testing.expectEqual(before_live, budget.live_bytes);
+            }
         }
+        // The background ANN reader must outlive setup and release every
+        // allocation through the same budget when its lease is cancelled.
+        try std.testing.expect(!try source.startMarkingWithPolicyLocked(&raw, true));
+        try std.testing.expect(source.marking.?.ann_tracker != null);
+        try std.testing.expect(source.marking.?.ann != null);
+        source.cancelMarking();
+        try std.testing.expectEqual(before_live, budget.live_bytes);
         // Admission can change between the cut and copy planning. Reject the
         // new plan before allocation, release its leases, and retry cleanly.
         source.bitmap_marking = true;
@@ -8434,7 +8572,9 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
         try std.testing.expect(budget < 1024 * 1024);
         budget = 0;
         _ = try live.sealQuerySnapshot(io, sealed, &budget, .none);
+        try live.saveCheckpointReceipt(null, null);
         refs[2] = try Put.commit(a, &live, key, third);
+        try std.testing.expect(!try live.loadCheckpointReceipt());
         try live.saveCheckpointReceipt(null, null);
         try std.testing.expect(try live.loadCheckpointReceipt());
         try live.establishGarbageDeadline();
@@ -8484,6 +8624,7 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     }
     var cold = try Store.openWithPolicy(a, storage, root, false, .float32, opts);
     defer cold.deinit();
+    try std.testing.expectEqual(1, cold.stats.checkpoint_inventory_restores);
     try Put.check(a, &cold, key, refs[2], third);
     try std.testing.expect(try cold.loadCheckpointReceipt());
     var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));

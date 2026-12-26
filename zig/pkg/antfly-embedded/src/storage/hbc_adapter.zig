@@ -85,18 +85,53 @@ pub fn memoryAttributionEnabled() bool {
     return enabled;
 }
 
+// Only scratch returned to a reusable slot counts as idle. These bytes
+// remain part of the normal search workspace charge while cached.
+const SearchRetention = struct {
+    fn claim(ledger: *const resource_manager_mod.Lifetime.Ledger, size: u64) bool {
+        if (size > 2 * 1024 * 1024) return false;
+        const cap = @min(32 * 1024 * 1024, ledger.limit / 2);
+        const limit = if (ledger.underPressure()) cap / 4 else cap;
+        var used = bytes.load(.monotonic);
+        while (size <= limit -| used) {
+            used = bytes.cmpxchgWeak(used, used + size, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
+    var bytes: AtomicU64 = .init(0);
+};
+
+pub fn retainedWorkspaceBytes() u64 {
+    return SearchRetention.bytes.load(.monotonic);
+}
+
+pub fn hotPostingBytes() u64 {
+    return vectorindex_quantized_directory.hotLeafBytes();
+}
+
 // Count actual allocations once, regardless of how many readers and overlay
-// maps share them. No lock, allocation, or generation traversal at sample time.
-// These are process counters. The manager and shared cache may span indexes.
+// maps share them. These are process counters across indexes.
 const PostingLifetime = struct {
     var bytes: AtomicU64 = .init(0);
     var roots: AtomicU64 = .init(0);
     var overlays: AtomicU64 = .init(0);
+    var superseded: AtomicU64 = .init(0);
+    var track_owner: std.atomic.Value(u8) = .init(0);
 
     inline fn track() bool {
-        return builtin.is_test or memoryAttributionEnabled();
+        if (builtin.is_test or memoryAttributionEnabled()) return true;
+        const cached = track_owner.load(.monotonic);
+        if (cached != 0) return cached == 2;
+        const enabled = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_OWNER_ALLOCATIONS");
+        track_owner.store(if (enabled) 2 else 1, .monotonic);
+        return enabled;
     }
 };
+
+pub fn postingMemory() [4]u64 {
+    return .{ PostingLifetime.bytes.load(.monotonic), PostingLifetime.roots.load(.monotonic), PostingLifetime.overlays.load(.monotonic), PostingLifetime.superseded.load(.monotonic) };
+}
 
 pub fn logBenchMemory(cache: ?*Cache, manager: ?*resource_manager_mod.ResourceManager) void {
     if (!memoryAttributionEnabled()) return;
@@ -133,7 +168,26 @@ fn hotPostingLimit() usize {
     if (builtin.os.tag != .linux or !builtin.link_libc) return 0;
     const value = std.c.getenv("ANTFLY_EXPERIMENT_HOT_POSTING_MIB") orelse return 0;
     const mib = std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch return 0;
-    return if (mib <= 256) mib * 1024 * 1024 else 0;
+    // Bound the increase by the requested LSM offset. HotLeaves uses
+    // its own process-wide counter. The actual elastic LSM reduction
+    // depends on the configured limit and its minimum.
+    const released = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_LSM_RELEASE_MIB") orelse 0;
+    return postingLimitBytes(mib, released);
+}
+
+fn postingLimitBytes(mib: usize, released: u64) usize {
+    const extra: usize = @min(released, 128);
+    return if (mib <= 256 + extra) mib * 1024 * 1024 else 0;
+}
+
+test "HBC posting headroom is bounded by the experimental cache offset" {
+    const mib = 1024 * 1024;
+    try std.testing.expectEqual(256 * mib, postingLimitBytes(256, 0));
+    try std.testing.expectEqual(0, postingLimitBytes(320, 63));
+    try std.testing.expectEqual(320 * mib, postingLimitBytes(320, 64));
+    try std.testing.expectEqual(384 * mib, postingLimitBytes(384, std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, postingLimitBytes(385, std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, postingLimitBytes(std.math.maxInt(usize), 128));
 }
 
 // Resolve the policy once per activation. Delta directories use the same
@@ -5600,6 +5654,15 @@ const NativePostingRowResolver = struct {
 };
 
 const ExperimentalPostingReadGeneration = struct {
+    // Set by the publisher with the old owner reference still held.
+    // A successor overlay may keep its parent alive even after all
+    // external leases are gone. Count each such generation just once.
+    fn markSuperseded(self: *ExperimentalPostingReadGeneration) void {
+        if (!PostingLifetime.track() or self.superseded) return;
+        self.superseded = true;
+        _ = PostingLifetime.superseded.fetchAdd(1, .monotonic);
+    }
+
     /// Complete immutable identity consumed by one query. Topology, routing
     /// cache identity, scan admission, and the posting transaction must never
     /// be assembled from independently sampled mutable fields.
@@ -5615,6 +5678,7 @@ const ExperimentalPostingReadGeneration = struct {
 
     alloc: Allocator,
     refs: std.atomic.Value(u32) = .init(1),
+    superseded: bool = false,
     /// Highest source-journal sequence durably represented by this immutable
     /// generation. This comes from the posting checkpoint/WAL commit boundary,
     /// not from the projection metadata value stored inside the generation.
@@ -5795,7 +5859,7 @@ const ExperimentalPostingReadGeneration = struct {
         const rows = self.row_views.get(posting_id) orelse return null;
         // Only a repeat search hit is a hint. Maintenance scans cannot
         // populate it, and collisions merely replace a stale preference.
-        if (record) self.row_hints[posting_id % self.row_hints.len] = posting_id;
+        if (record) self.row_hints[@intCast(posting_id % self.row_hints.len)] = posting_id;
         return rows;
     }
 
@@ -5905,6 +5969,7 @@ const ExperimentalPostingReadGeneration = struct {
                 generation.alloc.destroy(state);
             }
             if (PostingLifetime.track()) {
+                if (generation.superseded) _ = PostingLifetime.superseded.fetchSub(1, .monotonic);
                 const live = if (parent == null) &PostingLifetime.roots else &PostingLifetime.overlays;
                 _ = live.fetchSub(1, .monotonic);
             }
@@ -6490,6 +6555,44 @@ const ExperimentalPostingLatestValues = std.AutoHashMapUnmanaged(u128, ?[]const 
 const ExperimentalPostingDeferredPatches = std.AutoHashMapUnmanaged(u128, void);
 const ExperimentalPostingCapturedValues = std.AutoHashMapUnmanaged(u128, ?*ExperimentalPostingValueBlob);
 
+// One short-lived payload owner per bounded group of captured writes.
+// Capture coalesces by ID, so a replacement can release its previous row
+// before the other rows leave the map. The publisher takes the surviving
+// references with the sorted mutations, independently of the next capture.
+const ExactCaptureBlock = struct {
+    var packed_rows: AtomicU64 = .init(0);
+    var packed_blocks: AtomicU64 = .init(0);
+    var active_bytes: AtomicU64 = .init(0);
+    const max_bytes = 64 * 1024;
+    const min_rows = 8;
+    references: std.atomic.Value(usize) = .init(1),
+    size: usize,
+
+    fn create(alloc: Allocator, size: usize) !*ExactCaptureBlock {
+        const buf = try alloc.alignedAlloc(u8, .of(ExactCaptureBlock), size);
+        const block: *ExactCaptureBlock = @ptrCast(buf.ptr);
+        if (comptime builtin.is_test) _ = active_bytes.fetchAdd(size, .monotonic);
+        block.* = .{ .size = size };
+        return block;
+    }
+
+    fn release(self: *ExactCaptureBlock, alloc: Allocator) void {
+        if (self.references.fetchSub(1, .acq_rel) != 1) return;
+        if (comptime builtin.is_test) _ = active_bytes.fetchSub(self.size, .monotonic);
+        const ptr: [*]align(@alignOf(ExactCaptureBlock)) u8 = @ptrCast(self);
+        alloc.free(ptr[0..self.size]);
+    }
+};
+
+pub fn captureBlockStatsForTest() [3]u64 {
+    if (!builtin.is_test) @compileError("fixture-only capture counters");
+    return .{
+        ExactCaptureBlock.packed_rows.load(.monotonic),
+        ExactCaptureBlock.packed_blocks.load(.monotonic),
+        ExactCaptureBlock.active_bytes.load(.monotonic),
+    };
+}
+
 pub const ExperimentalExactVectorMutation = struct {
     pub const Kind = enum { upsert, tombstone };
 
@@ -6502,9 +6605,15 @@ pub const ExperimentalExactVectorMutation = struct {
     /// reconstruct the centroid unless a previous version is otherwise owned.
     previous_from_base: bool = false,
 
+    block: ?*ExactCaptureBlock = null,
+
     pub fn deinit(self: *ExperimentalExactVectorMutation, alloc: Allocator) void {
-        alloc.free(self.metadata);
-        alloc.free(self.vector);
+        if (self.block) |block| {
+            block.release(alloc);
+        } else {
+            alloc.free(self.metadata);
+            alloc.free(self.vector);
+        }
         self.* = undefined;
     }
 
@@ -8700,6 +8809,8 @@ const ExperimentalPostingCheckpointBuild = struct {
     }
 
     fn run(self: *ExperimentalPostingCheckpointBuild) void {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.checkpoint);
+        defer saved_origin.leave();
         const started_ns = nowNs();
         var admitted_ns = started_ns;
         var cpu_start: ?u64 = null;
@@ -12041,6 +12152,7 @@ pub const HBCIndex = struct {
             if (reclaimed >= target_bytes or !self.scratch_mu.tryLock()) break;
             var retired: SearchScratch = undefined;
             const bytes = self.detachSearchWorkspaceLocked(&slot, &retired, target_bytes - reclaimed, max_candidates);
+            self.noteIdleScratch(false, bytes);
             self.scratch_mu.unlock();
             if (bytes == 0) break;
             retired.deinit(self.alloc);
@@ -12063,6 +12175,27 @@ pub const HBCIndex = struct {
         // Preserve one serial slot after trimming all oversized buffers.
         retired.* = self.cached_search_scratches.pop() orelse return 0;
         return retired.bytes();
+    }
+
+    /// Admit only returned scratch. Active handles stay charged to the
+    /// workspace until destruction, including handles from retired readers.
+    pub fn tryReserveIdleScratch(self: *HBCIndex, bytes: u64) bool {
+        if (self.resource_manager) |manager| {
+            const ledger = &manager.lifetimes;
+            if (ledger.enabled[@backingInt(resource_manager_mod.Lifetime.Domain.query)]) {
+                return SearchRetention.claim(ledger, bytes);
+            }
+        }
+        self.noteIdleScratch(true, bytes);
+        return true;
+    }
+
+    pub fn noteIdleScratch(_: *HBCIndex, add: bool, bytes: u64) void {
+        if (add) {
+            _ = SearchRetention.bytes.fetchAdd(bytes, .monotonic);
+        } else {
+            _ = SearchRetention.bytes.fetchSub(bytes, .monotonic);
+        }
     }
 
     pub fn searchScratchCacheLimit(self: *const HBCIndex) usize {
@@ -12286,6 +12419,18 @@ pub const HBCIndex = struct {
         if (delta >= 1024 * 1024 or (self.deferred_node_keys.count() & 1023) == 0) {
             self.observeApplyWorkspaceBytes();
         }
+    }
+
+    pub fn replayCapacity(self: *HBCIndex, maximum: usize, leaf: usize, fixed: usize, row_bytes: usize) usize {
+        const manager = self.resource_manager orelse return maximum;
+        return manager.lifetimes.replayCapacity(maximum, leaf, fixed, row_bytes);
+    }
+
+    pub fn replayRegion(self: *HBCIndex, bytes: usize) resource_manager_mod.Lifetime.Region {
+        // The caller subtracts the full window from its observation only
+        // when this exact capacity was admitted. Larger windows stay on
+        // the original, explicitly sized workspace path.
+        return .init(self.resource_manager, .construction, self.alloc, bytes);
     }
 
     pub fn addApplyWorkspaceBytes(self: *HBCIndex, bytes: u64) void {
@@ -12964,10 +13109,12 @@ pub const HBCIndex = struct {
         self.alloc.free(self.metadata_clock_states);
         if (self.hilbert) |*hilbert| hilbert.deinit();
         if (self.cached_scratch) |*scratch| {
+            self.noteIdleScratch(false, scratch.bytes());
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| scratch.bytes());
             scratch.deinit(self.alloc);
         }
         for (self.cached_search_scratches.items) |*scratch| {
+            self.noteIdleScratch(false, scratch.bytes());
             self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| scratch.bytes());
             scratch.deinit(self.alloc);
         }
@@ -13083,6 +13230,7 @@ pub const HBCIndex = struct {
             .storage_committed_bytes = generation.wal_committed_bytes.load(.acquire),
         };
         const old = self.experimental_posting_read_generation;
+        if (old) |previous| if (previous != generation) previous.markSuperseded();
         self.experimental_posting_read_generation = generation;
         self.experimental_posting_reads_enabled.store(true, .release);
         self.experimental_posting_read_generation_mu.unlock();
@@ -14078,20 +14226,72 @@ pub const HBCIndex = struct {
         }
         // Replacement batches delete then reinsert the same vector id. The
         // final upsert must win in the exact-vector WAL just as it does in HBC.
-        for (writes) |write| {
-            try self.setCapturedExactVectorMutation(write.vector_id, .upsert, write.metadata, write.vector);
-        }
+        try self.captureExactUpserts(writes);
     }
 
     fn captureExactVectorPreparedBulkBuild(self: *HBCIndex, inputs: []const PreparedBulkBuildInput) !void {
         if (!self.experimental_posting_capture_enabled or !self.experimental_exact_vector_capture_enabled) return;
-        for (inputs) |input| {
-            try self.setCapturedExactVectorMutation(
-                input.vector_id,
-                .upsert,
-                input.metadata,
-                input.vector,
-            );
+        try self.captureExactUpserts(inputs);
+    }
+
+    fn captureExactUpserts(self: *HBCIndex, inputs: anytype) !void {
+        if (inputs.len >= ExactCaptureBlock.min_rows and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE"))
+            return self.captureGroupedUpserts(inputs);
+        for (inputs) |input| try self.setCapturedExactVectorMutation(input.vector_id, .upsert, input.metadata, input.vector);
+    }
+
+    fn captureGroupedUpserts(self: *HBCIndex, inputs: anytype) !void {
+        var start: usize = 0;
+        while (start < inputs.len) {
+            var end = start;
+            var bytes: usize = @sizeOf(ExactCaptureBlock);
+            while (end < inputs.len) : (end += 1) {
+                const input = inputs[end];
+                const cost = input.metadata.len +| (input.vector.len *| @sizeOf(f32));
+                if (cost > ExactCaptureBlock.max_bytes - bytes) break;
+                bytes += cost;
+            }
+            if (end - start < ExactCaptureBlock.min_rows) {
+                // An oversized vector or a short tail still has the same
+                // independent ownership as a one-row update.
+                const input = inputs[start];
+                try self.setCapturedExactVectorMutation(input.vector_id, .upsert, input.metadata, input.vector);
+                start += 1;
+                continue;
+            }
+            const block = try ExactCaptureBlock.create(self.alloc, bytes);
+            defer block.release(self.alloc);
+            const base: [*]u8 = @ptrCast(block);
+            var front: usize = @sizeOf(ExactCaptureBlock);
+            var back: usize = bytes;
+            // Grow float payloads forward and byte strings backward. Metadata
+            // lengths never affect vector alignment. No borrowed input escapes.
+            for (inputs[start..end]) |input| {
+                const n = input.vector.len * @sizeOf(f32);
+                const floats: []f32 = std.mem.bytesAsSlice(f32, @as([]align(@alignOf(f32)) u8, @alignCast(base[front..][0..n])));
+                front += n;
+                back -= input.metadata.len;
+                const metadata = base[back..][0..input.metadata.len];
+                @memcpy(floats, input.vector);
+                @memcpy(metadata, input.metadata);
+                const result = try self.experimental_exact_vector_mutations.getOrPut(self.alloc, input.vector_id);
+                if (result.found_existing) result.value_ptr.deinit(self.alloc);
+                _ = block.references.fetchAdd(1, .monotonic);
+                result.value_ptr.* = .{
+                    .kind = .upsert,
+                    .vector_id = input.vector_id,
+                    .metadata = metadata,
+                    .vector = floats,
+                    .previous_from_base = !result.found_existing,
+                    .block = block,
+                };
+            }
+            if (comptime builtin.is_test) {
+                _ = ExactCaptureBlock.packed_rows.fetchAdd(end - start, .monotonic);
+                _ = ExactCaptureBlock.packed_blocks.fetchAdd(1, .monotonic);
+            }
+            std.debug.assert(front == back);
+            start = end;
         }
     }
 
@@ -17047,6 +17247,12 @@ pub const HBCIndex = struct {
                 };
             }
         }
+        // One reusable page extent per worker. Only decoded leaf codes and
+        // transient subgroup construction use it. StreamingWriter retains
+        // its directory, projection arrays and I/O pages on the build budget.
+        var leaf_scratch = resource_manager_mod.Lifetime.Region.init(foreground_manager, .checkpoint, alloc, 512 * 1024);
+        defer leaf_scratch.deinit();
+        const leaf_alloc = leaf_scratch.allocator();
         var scan_pages = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .scan_root = metadata.root_node };
         defer scan_pages.plan.ranges.deinit(alloc);
         const test_replica = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_FLATTEN_REPLICA");
@@ -17148,13 +17354,14 @@ pub const HBCIndex = struct {
                 defer quantized_value.deinit(alloc);
                 const quantized = quantized_value.bytes;
                 if (needs_patch and posting_rows.isManifest(quantized)) return error.Corrupted;
-                var decoded_quantized = proto.RaBitQuantizedVectorSet.decode(alloc, quantized) catch |err| switch (err) {
+                defer leaf_scratch.reset();
+                var decoded_quantized = proto.RaBitQuantizedVectorSet.decode(leaf_alloc, quantized) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.Corrupted,
                 };
-                defer decoded_quantized.deinit(alloc);
+                defer decoded_quantized.deinit(leaf_alloc);
                 try appendExperimentalLeafDirectory(
-                    alloc,
+                    leaf_alloc,
                     foreground_manager,
                     effective_projection_source,
                     &quantized_directory,
@@ -27224,6 +27431,12 @@ pub const HBCIndex = struct {
         return try vectorindex_hbc_debug.debugDumpNodes(self, alloc);
     }
 
+    /// Explicit diagnostics only. Hold the leased read generation that
+    /// supplied root and txn for the entire scan, just as for a search.
+    pub fn inspectGeometry(self: *HBCIndex, txn: anytype, root: u64, scratch: Allocator, max_nodes: usize, vectors: ?@import("antfly_vectorindex").hbc_geometry.Vectors) !@import("antfly_vectorindex").hbc_geometry.Result {
+        return @import("antfly_vectorindex").hbc_geometry.measure(self, txn, root, scratch, max_nodes, vectors);
+    }
+
     pub fn topologyRebuildWorkspaceBytes(self: *const HBCIndex, algorithm: TopologyRebuildAlgorithm) ?u64 {
         const active_count: usize = std.math.cast(usize, self.metadata.active_count) orelse return null;
         const dims: usize = @intCast(self.config.dims);
@@ -30019,10 +30232,9 @@ test "hbc idle trim skips borrowed entries while releasing cold neighbors" {
         try std.testing.expectEqual(7 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
     }
     try std.testing.expectEqual(6 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
-    manager.foreground_write_quiet_until_ns.store(1, .release);
     probe.mutex = &cache.mutex.writer_gate;
     local_probe.mutex = &idx.cache_mu.writer_gate;
-    try std.testing.expectEqual(4 * bytes, manager.trimAfterIngest());
+    try std.testing.expectEqual(4 * bytes, manager.trimAfterIdleForTest(1));
     try probe.expectUnlocked();
     try local_probe.expectUnlocked();
     try std.testing.expectEqual(bytes, cache.namespaceStats(ns).vector.used_bytes);
@@ -31834,6 +32046,8 @@ test "hbc cache reports byte usage to resource manager" {
 }
 
 test "hbc retains a bounded pool of concurrent search scratch" {
+    const initial_idle = retainedWorkspaceBytes();
+    defer std.testing.expectEqual(initial_idle, retainedWorkspaceBytes()) catch @panic("retained workspace bytes leaked");
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     var probe: @import("test_allocator.zig").FreeLockProbe = .{ .backing = allocator_state.allocator() };
@@ -31860,6 +32074,7 @@ test "hbc retains a bounded pool of concurrent search scratch" {
 
     try std.testing.expect(idx.cached_scratch != null);
     try std.testing.expectEqual(@as(usize, handles.len - 1), idx.cached_search_scratches.items.len);
+    try std.testing.expectEqual(initial_idle + allocated, retainedWorkspaceBytes());
     try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
     try std.testing.expectEqual(
         allocated,
@@ -31872,6 +32087,7 @@ test "hbc retains a bounded pool of concurrent search scratch" {
         handle.* = try idx.acquireSearchScratch();
         try std.testing.expect(handle.from_cache);
     }
+    try std.testing.expectEqual(initial_idle, retainedWorkspaceBytes());
     try std.testing.expectEqual(allocated, idx.search_workspace_bytes_accounted);
     var spill = try idx.acquireSearchScratch();
     for (&handles) |*handle| idx.releaseSearchScratch(handle);
@@ -31893,11 +32109,10 @@ test "hbc retains a bounded pool of concurrent search scratch" {
     // wait for the allocator while holding the accounting lock.
     resource_manager.post_ingest_reclaim = true;
     resource_manager.memory.budget.soft_limit_bytes = resource_manager.snapshot().memory.used_bytes - 1;
-    resource_manager.foreground_write_quiet_until_ns.store(1, .release);
     probe.mutex = &idx.scratch_accounting_mu;
-    const idle_released = resource_manager.trimAfterIngest();
-    try probe.expectUnlocked();
+    const idle_released = resource_manager.trimAfterIdleForTest(1);
     try std.testing.expectEqual(primary_bytes, idle_released);
+    try probe.expectUnlocked();
     try std.testing.expectEqual(allocated, probe.charge_at_free);
     try std.testing.expectEqual(allocated - idle_released, idx.search_workspace_bytes_accounted);
     try std.testing.expectEqual(idx.search_workspace_bytes_accounted, resource_manager.sliceStats(.dense_search_working_set).used_bytes);
@@ -34300,6 +34515,7 @@ test "checkpoint patch window posting memory tracks final ownership across reade
     const bytes = PostingLifetime.bytes.load(.monotonic);
     const roots = PostingLifetime.roots.load(.monotonic);
     const overlays = PostingLifetime.overlays.load(.monotonic);
+    const superseded = PostingLifetime.superseded.load(.monotonic);
     {
         const state = try createTestExperimentalPostingReadState(alloc, &.{base});
         const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
@@ -34313,10 +34529,14 @@ test "checkpoint patch window posting memory tracks final ownership across reade
         try std.testing.expectEqual(bytes + @sizeOf(ExperimentalPostingValueBlob) + 3, PostingLifetime.bytes.load(.monotonic));
         try std.testing.expectEqual(roots + 1, PostingLifetime.roots.load(.monotonic));
         try std.testing.expectEqual(overlays + 1, PostingLifetime.overlays.load(.monotonic));
+        root.markSuperseded();
+        root.markSuperseded();
+        try std.testing.expectEqual(superseded + 1, postingMemory()[3]);
     }
     try std.testing.expectEqual(bytes, PostingLifetime.bytes.load(.monotonic));
     try std.testing.expectEqual(roots, PostingLifetime.roots.load(.monotonic));
     try std.testing.expectEqual(overlays, PostingLifetime.overlays.load(.monotonic));
+    try std.testing.expectEqual(superseded, postingMemory()[3]);
 }
 
 test "checkpoint patch window capture only hints unshadowed immutable values" {
@@ -39827,6 +40047,58 @@ test "managed posting sidecar follows applied sequence and uncovered writes inva
     });
     defer final.close();
     try std.testing.expectError(error.MissingPostingCheckpoint, final.activateExperimentalPostingReads(3));
+}
+
+fn checkCaptureStorage(alloc: Allocator) !void {
+    // Only exercise the captured-mutation table. Its contents can outlive
+    // the capture and are released by the exact-vector WAL publisher.
+    var index: HBCIndex = undefined;
+    index.alloc = alloc;
+    index.experimental_exact_vector_mutations = .empty;
+    defer {
+        index.clearExperimentalExactVectorMutations();
+        index.experimental_exact_vector_mutations.deinit(alloc);
+    }
+    var input: [25]BatchInsertItem = undefined;
+    var vector: [1536]f32 = @splat(3);
+    var metadata = "odd".*;
+    for (&input, 0..) |*item, j| item.* = .{ .vector_id = j, .metadata = &metadata, .vector = &vector };
+    input[8].vector_id = 0;
+    input[8].metadata = "last";
+    try index.captureGroupedUpserts(input[0..]);
+    metadata[0] = 'x';
+    vector[0] = 8;
+    const table = &index.experimental_exact_vector_mutations;
+    const first = table.get(0).?;
+    try std.testing.expect(!first.previous_from_base);
+    try std.testing.expectEqualStrings("last", first.metadata);
+    try std.testing.expect(first.block != null);
+    try std.testing.expect(first.block == table.get(1).?.block);
+    try std.testing.expect(table.get(10).?.block != first.block);
+    try std.testing.expect(table.get(24).?.block == null);
+    try index.setCapturedExactVectorMutation(1, .tombstone, table.get(1).?.metadata, &.{});
+    const rows = try index.takeExperimentalExactVectorMutations();
+    defer {
+        for (rows) |*row| row.deinit(alloc);
+        alloc.free(rows);
+    }
+    try index.setCapturedExactVectorMutation(0, .upsert, "new", &vector);
+    try std.testing.expectEqual(24, rows.len);
+    for (rows, 0..) |row, j| {
+        if (j > 0) try std.testing.expect(ExperimentalExactVectorMutation.lessThan({}, rows[j - 1], row));
+        try std.testing.expectEqualStrings(if (row.vector_id == 0) "last" else "odd", row.metadata);
+        if (row.vector_id == 1) {
+            try std.testing.expectEqual(ExperimentalExactVectorMutation.Kind.tombstone, row.kind);
+            try std.testing.expectEqual(0, row.vector.len);
+        } else {
+            try std.testing.expectEqual(1536, row.vector.len);
+            try std.testing.expectEqual(3, row.vector[0]);
+        }
+    }
+}
+
+test "lifetime scratch exact capture blocks retain independent IDs across overwrite, deletion, transfer and failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkCaptureStorage, .{});
 }
 
 test "managed posting capture exports coalesced exact vector mutations" {
@@ -49421,6 +49693,122 @@ test "hbc invalid codec creation leaves the index available for retry" {
     try std.testing.expect(!index.config.use_random_ortho_trans);
 }
 
+test "HBC ordinal plane filters real four-bit postings in scorer order" {
+    const Plane = @import("antfly_vectorindex").hbc_index.TestOrdinalPlane;
+    const dims = 64;
+    const n = 4096;
+    const Column = struct {
+        // Test ordinals intentionally differ from vector IDs. Build the
+        // per-leaf column once from the frozen fixture's known identity map.
+        const Row = struct { id: u64, ordinal: u32 };
+        arena: Allocator,
+        leaves: std.AutoHashMapUnmanaged(u64, []const Row) = .empty,
+        identity: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+        allowed: std.StaticBitSet(n) = .empty,
+        complete: bool = false,
+        generation: u64 = 1,
+        checked: usize = 0,
+        empty: usize = 0,
+
+        fn select(ptr: *anyopaque, leaf: u64, members: []const u64, out: []usize) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.generation != 1) return error.IncompletePublishedSnapshot;
+            if (!self.complete and !self.leaves.contains(leaf)) {
+                const rows = try self.arena.alloc(Row, members.len);
+                for (members, rows) |id, *row| row.* = .{ .id = id, .ordinal = self.identity.get(id) orelse return error.IncompletePublishedSnapshot };
+                try self.leaves.put(self.arena, leaf, rows);
+            }
+            const rows = self.leaves.get(leaf) orelse return error.IncompletePublishedSnapshot;
+            if (rows.len != members.len) return error.IncompletePublishedSnapshot;
+            var used: usize = 0;
+            var start: usize = 0;
+            while (start < members.len) : (start += 8) {
+                const before = used;
+                const stop = @min(start + 8, members.len);
+                for (rows[start..stop], members[start..stop], start..) |row, id, pos| {
+                    if (row.id != id) return error.IncompletePublishedSnapshot;
+                    if (!self.allowed.isSet(row.ordinal)) continue;
+                    out[used] = pos;
+                    used += 1;
+                }
+                self.checked += 1;
+                if (before == used) self.empty += 1;
+            }
+            return used;
+        }
+    };
+    var state: @import("test_allocator.zig").TestAllocator = .{};
+    defer state.deinit();
+    const alloc = state.allocator();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var column = Column{ .arena = a };
+    const data = try multiBitTestVectors(a, n, dims, 73);
+    const items = try a.alloc(BatchInsertItem, n);
+    for (items, 0..) |*item, i| {
+        const id: u64 = (i * 37) % n + 1;
+        try column.identity.put(a, id, @intCast(i));
+        item.* = .{ .vector_id = id, .vector = data[i * dims ..][0..dims], .metadata = "" };
+    }
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    var index = try HBCIndex.open(alloc, path, .{ .dims = dims, .leaf_size = 64, .branching_factor = 16, .search_width = 48, .use_quantization = true, .quantization_bits = 4, .use_random_ortho_trans = true, .rerank_policy = .boundary });
+    defer index.close();
+    try index.bulkBuildWithMetadata(items);
+    const allowed = try a.alloc(u64, n);
+    const old = Plane.active;
+    defer Plane.active = old;
+    // Materialize membership once on an exhaustive pass. Subsequent
+    // filtered queries cannot consult the reverse identity map.
+    {
+        Plane.active = .{ .ctx = &column, .select = Column.select };
+        var prepared = try index.searchProfiledRequest(.{ .query = data[0..dims], .k = 20, .exclude_ids = &.{1}, .load_metadata = false, .search_effort = 1.0 });
+        defer prepared.results.deinit();
+        try std.testing.expect(column.leaves.count() > 0);
+        column.complete = true;
+        column.checked = 0;
+        column.empty = 0;
+    }
+    for ([_]usize{ 2, 11, 97 }) |stride| {
+        column.allowed = .empty;
+        var len: usize = 0;
+        for (0..n) |i| {
+            if (i % stride != 0) continue;
+            column.allowed.set(i);
+            allowed[len] = (i * 37) % n + 1;
+            len += 1;
+        }
+        for (0..8) |qi| {
+            const req = SearchRequest{ .query = data[qi * dims ..][0..dims], .k = 20, .filter_ids = allowed[0..len], .exclude_ids = &.{ 1, 38 }, .load_metadata = false, .search_effort = 0.50 };
+            Plane.active = null;
+            var reference = try index.searchProfiledRequest(req);
+            defer reference.results.deinit();
+            var bitmap_req = req;
+            bitmap_req.filter_ids = &.{};
+            Plane.active = .{ .ctx = &column, .select = Column.select };
+            var actual = try index.searchProfiledRequest(bitmap_req);
+            defer actual.results.deinit();
+            const expected = reference.results.getHits();
+            const hits = actual.results.getHits();
+            try std.testing.expect(expected.len > 0);
+            try std.testing.expectEqual(expected.len, hits.len);
+            for (expected, hits) |want, hit| {
+                try std.testing.expectEqual(want.vector_id, hit.vector_id);
+                try std.testing.expectEqual(want.distance, hit.distance);
+                try std.testing.expect(column.allowed.isSet(column.identity.get(hit.vector_id).?));
+                try std.testing.expect(hit.vector_id != 1 and hit.vector_id != 38);
+            }
+        }
+    }
+    try std.testing.expect(column.checked > column.empty and column.empty > 0);
+    var positions: [1]usize = undefined;
+    try std.testing.expectError(error.IncompletePublishedSnapshot, Column.select(&column, std.math.maxInt(u64), &.{1}, &positions));
+    column.generation += 1;
+    try std.testing.expectError(error.IncompletePublishedSnapshot, Column.select(&column, 1, &.{1}, &positions));
+}
+
 test "hbc multi-bit codes refine leaf admission and survive reopen" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -50422,6 +50810,18 @@ test "full effort filtered recall matches eligible cosine oracle across dimensio
             }
         }
     }
+}
+
+test "lifetime scratch caps idle retention across readers without revoking checked out memory" {
+    const initial = retainedWorkspaceBytes();
+    var ledger = resource_manager_mod.Lifetime.Ledger{ .limit = (initial + 8192) * 2 };
+    try std.testing.expect(!SearchRetention.claim(&ledger, 2 * 1024 * 1024 + 1));
+    try std.testing.expect(SearchRetention.claim(&ledger, 4096));
+    defer _ = SearchRetention.bytes.fetchSub(4096, .monotonic);
+    try std.testing.expect(!SearchRetention.claim(&ledger, 4097));
+    ledger.pressured.store(true, .monotonic);
+    try std.testing.expect(!SearchRetention.claim(&ledger, 1));
+    try std.testing.expectEqual(initial + 4096, retainedWorkspaceBytes());
 }
 
 test "enrolled HBC compatibility LSM replays its own encrypted log after a crash" {
