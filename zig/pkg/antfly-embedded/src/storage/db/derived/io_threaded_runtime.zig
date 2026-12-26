@@ -1528,6 +1528,12 @@ fn workerMain(worker: *Worker) void {
         const applied_sequence_advanced = caught_up_sequence > worker.applied_sequence;
         if (applied_sequence_advanced) {
             worker.applied_sequence = caught_up_sequence;
+            // Use the current target under the runtime lock. A new write
+            // during publication may have overtaken the dispatched window.
+            if (worker.kind.kind == .dense_vector) {
+                if (runtime.backlog.resource_manager) |manager|
+                    manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
+            }
         }
         if (persisted and caught_up_sequence > worker.persisted_sequence) {
             worker.persisted_sequence = caught_up_sequence;
@@ -2017,6 +2023,12 @@ fn interactiveReplay(runtime: *DerivedRuntime, worker: *Worker, window: WorkerRe
 }
 
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
+    const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(switch (worker.kind.kind) {
+        .dense_vector => .dense_replay,
+        .full_text => .text_replay,
+        else => .other,
+    });
+    defer saved_origin.leave();
     const policy = window.policy;
     const interactive = interactiveReplay(runtime, worker, window);
     const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);
