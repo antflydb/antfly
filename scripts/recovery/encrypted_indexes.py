@@ -26,6 +26,7 @@ from .authority import digest_pinned, pin_file
 from .evidence import frozen_checkpoint
 from .generations import current_generations, recovery_generation, root_generation
 from .index_controls import (
+    CONTROL_SEGMENT_KINDS,
     LEANN_FILES,
     IndexPayloads,
     SecondaryWal,
@@ -320,6 +321,53 @@ def native_vector_files(primary):
     return partition_vector_files(primary.rglob("*"), {primary}).get(primary, {})
 
 
+def verify_vector_inventory(primaries, copies):
+    """Reconcile active and retained files independently of checkpoint membership."""
+    expected = {}
+    primaries = set(primaries)
+    if not primaries:
+        raise ValueError("missing vector primary")
+    paths = (
+        path
+        for root in primaries
+        if not any(parent in primaries for parent in root.parents)
+        for path in root.rglob("*")
+    )
+    grouped = partition_vector_files(paths, primaries)
+    for primary in primaries:
+        files = grouped.get(primary, {})
+        if not any(
+            row["format"] == "directory_index_control" for row in files.values()
+        ):
+            raise ValueError(f"missing vector checkpoint: {primary}")
+        for path, identity in files.items():
+            if identity["format"] == "directory_index_wal" and not path.stat().st_size:
+                # An empty file has no encrypted frames or committed extent.
+                continue
+            expected[path] = (primary / "directory.key", identity)
+
+    for row in copies:
+        if "disposition" in row:
+            continue
+        if (
+            row.get("format")
+            not in (
+                "directory_index_control",
+                "directory_index_wal",
+                "directory_source_control",
+            )
+            and row.get("kind") not in CONTROL_SEGMENT_KINDS.values()
+        ):
+            continue
+        path = Path(row["path"])
+        entry = expected.pop(path, None)
+        if entry is None or Path(row["envelope"]) != entry[0]:
+            raise ValueError(f"unexpected vector member or envelope: {path}")
+        _require_fields(row, path, **entry[1])
+    if expected:
+        raise ValueError(f"missing vector member: {next(iter(expected))}")
+
+
 @_stable_index_scan
 def verify_dense_postings(binary, primary, owner, ring, name, *additional):
     """Authenticate all stores and require a checkpoint for each requested index."""
@@ -449,6 +497,15 @@ def verify_graph_files(binary, primary, owner, ring, name="links"):
 
 def verify_graph_inventory(primaries, copies, name="links"):
     """Reconcile stopped graph generations, including incomplete repair shadows."""
+    _verify_lsm_inventory(primaries, copies, name, "graph")
+
+
+def verify_sparse_inventory(primaries, copies, name="terms"):
+    """Reconcile live and retained sparse LSMs, including root pointers."""
+    _verify_lsm_inventory(primaries, copies, name, "sparse")
+
+
+def _verify_lsm_inventory(primaries, copies, name, family):
     primaries = set(primaries)
     owners = set(primaries)
     files = {}
@@ -459,11 +516,11 @@ def verify_graph_inventory(primaries, copies, name="links"):
             if root.name != name:
                 continue
             if not stat.S_ISDIR(root.lstat().st_mode):
-                raise ValueError(f"unexpected graph root: {root}")
+                raise ValueError(f"unexpected {family} root: {root}")
             owners.add(_index_owner(root, primaries))
             for path in root.rglob("*"):
                 if path.is_symlink():
-                    raise ValueError(f"unexpected graph link: {path}")
+                    raise ValueError(f"unexpected {family} link: {path}")
                 if not path.is_dir():
                     files[path] = recovery_generation(path)[1]
 
@@ -480,17 +537,18 @@ def verify_graph_inventory(primaries, copies, name="links"):
                 if identity["format"] == "directory_index_checkpoint"
                 else path.parent
             )
-            if root.name in ("forward", "reverse"):
+            if family == "sparse" and identity.get("lsm_scope") == "sparse":
+                directions.setdefault((owner, root), set()).add("sparse")
+            elif family == "graph" and root.name in ("forward", "reverse"):
                 directions.setdefault((owner, root.parent), set()).add(
                     identity["lsm_scope"]
                 )
 
-    complete = {
-        owner
-        for (owner, _), lanes in directions.items()
-        if lanes == {"graph_forward", "graph_reverse"}
-    }
+    required = {"sparse"} if family == "sparse" else {"graph_forward", "graph_reverse"}
+    complete = {owner for (owner, _), lanes in directions.items() if lanes == required}
     if primaries - complete:
+        if family == "sparse":
+            raise ValueError("missing sparse index on a primary")
         raise ValueError("missing paired graph directions on a primary")
     retained = {owner / "directory.key" for owner in owners - primaries}
     for row in copies:
@@ -503,10 +561,10 @@ def verify_graph_inventory(primaries, copies, name="links"):
         path = Path(row["path"])
         entry = expected.pop(path, None)
         if entry is None or Path(row["envelope"]) != entry[0] / "directory.key":
-            raise ValueError(f"unexpected graph member or envelope: {path}")
+            raise ValueError(f"unexpected {family} member or envelope: {path}")
         _require_fields(row, path, **entry[1])
     if retained or expected:
-        raise ValueError("missing retained graph envelope or member")
+        raise ValueError(f"missing retained {family} envelope or member")
 
 
 def _text_generations(primaries, name):

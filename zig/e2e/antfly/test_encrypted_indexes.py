@@ -498,3 +498,94 @@ def test_vector_audit_verifies_sealed_active_and_retained_files(
         pending = encrypted_indexes.verify_dense_postings(*probe_args, "dense")
         assert (store / "wal-3.afvw" in pending) == (fault == "tail")
         assert seen == {path.name for path in store.iterdir()}
+
+
+def test_stopped_vector_inventory_keeps_retired_segments_and_nonempty_wals(tmp_path):
+    table = tmp_path / "table-db"
+    envelope = str(table / "directory.key")
+    rows = []
+    for root in (table, table / ".repair-shadow-5-0"):
+        store = root / "indexes/dense/posting-segments"
+        store.mkdir(parents=True)
+        if root == table:
+            (store / "CURRENT").touch()
+        (store / "segment-7.afps").write_bytes(b"segment")
+        (store / "wal-1.afpw").write_bytes(b"tail")
+        (store / "wal-2.afpw").touch()
+    for path, identity in encrypted_indexes.native_vector_files(table).items():
+        if path.name != "wal-2.afpw":
+            rows.append(dict(identity, path=str(path), envelope=envelope))
+
+    def check(items):
+        encrypted_indexes.verify_vector_inventory([table], items)
+
+    check(rows)
+    for index, row in enumerate(rows):
+        with pytest.raises(ValueError, match="missing vector member"):
+            check(rows[:index] + rows[index + 1 :])
+        with pytest.raises(ValueError, match="unexpected vector member"):
+            check(rows + [row])
+        changed = rows.copy()
+        changed[index] = dict(row, envelope=str(tmp_path / "directory.key"))
+        with pytest.raises(ValueError, match="unexpected vector member"):
+            check(changed)
+        changed[index] = dict(row, index_name="other")
+        with pytest.raises(ValueError, match="index_name"):
+            check(changed)
+
+
+def test_sparse_inventory_reconciles_retained_generations(tmp_path):
+    rows = []
+    for root in (tmp_path, tmp_path / ".repair-shadow-1-0"):
+        store = root / "indexes/terms"
+        store.mkdir(parents=True)
+        marker = store / "wal.protection"
+        marker.write_bytes(bytes(64))
+        rows.append(
+            dict(
+                format="directory_manifest_artifact",
+                kind="wal_protection",
+                path=str(marker),
+                sequence=0,
+                manifest_id=0,
+                index_name="terms",
+                lsm_scope="sparse",
+                envelope=str(tmp_path / "directory.key"),
+            )
+        )
+    verify = encrypted_indexes.verify_sparse_inventory
+    verify([tmp_path], rows)
+    for i in range(len(rows)):
+        with pytest.raises(ValueError, match="missing retained sparse"):
+            verify([tmp_path], [rows[i]])
+        with pytest.raises(ValueError, match="unexpected sparse"):
+            verify([tmp_path], rows + [rows[i]])
+    rows[-1]["lsm_scope"] = "graph_forward"
+    with pytest.raises(ValueError, match="native lsm_scope"):
+        verify([tmp_path], rows)
+
+
+def test_vector_inventory_binds_nested_frozen_owner(tmp_path):
+    tmp_path = tmp_path / "table-db"
+    frozen = tmp_path / ("frozen-archive-" + "ab" * 32)
+    rows = []
+    for owner in (tmp_path, frozen):
+        store = owner / "indexes/vector-blocks"
+        store.mkdir(parents=True)
+        path = store / "CURRENT"
+        path.touch()
+        rows.append(
+            dict(
+                format="directory_index_control",
+                kind="exact_vector",
+                path=str(path),
+                envelope=str(owner / "directory.key"),
+            )
+        )
+    verify = encrypted_indexes.verify_vector_inventory
+    verify([tmp_path, frozen], rows)
+    with pytest.raises(ValueError, match="missing frozen vector primary"):
+        verify([tmp_path], rows[:1])
+    rows[1]["envelope"] = rows[0]["envelope"]
+    with pytest.raises(ValueError, match="unexpected vector member"):
+        verify([tmp_path, frozen], rows)

@@ -132,8 +132,10 @@ with pytest.MonkeyPatch.context() as patch:
         verify_index_repair,
         verify_leann_files,
         verify_leann_inventory,
+        verify_sparse_inventory,
         verify_text_inventory,
         verify_text_segments,
+        verify_vector_inventory,
     )
 
 
@@ -6465,16 +6467,14 @@ def _audit_index_inventory(
     assert {
         Path(row["path"]) for row in copies if row["format"] == "raft_snapshot"
     } == snapshots
+    tables = {key.parent for key in primaries}
     if graph:
-        assert {
-            Path(row["envelope"]) for row in copies if row.get("kind") == "text_segment"
-        } == primaries
-    if not graph:
-        assert {
-            Path(row["envelope"])
-            for row in copies
-            if row["format"] == "directory_index_control"
-        } == primaries
+        verify_text_inventory(tables, copies)
+        verify_graph_inventory(tables, copies)
+    else:
+        verify_vector_inventory(tables, copies)
+        if sparse:
+            verify_sparse_inventory(tables, copies)
     for scope in (
         ["graph_forward", "graph_reverse"] if graph else ["sparse"] if sparse else []
     ):
