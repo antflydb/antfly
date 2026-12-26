@@ -2273,6 +2273,10 @@ pub const AuthenticatedRequest = struct {
 };
 
 pub const SemanticStatusResolver = struct {
+    source_access: ?struct {
+        reads: table_reads.TableReadSource,
+        identity: AuthenticatedIdentity,
+    } = null,
     server: ?*ApiHttpServer = null,
     catalog_resolver: ?*ApiHttpServer.CatalogQueryResolver = null,
     pinned_indexes_json: ?[]const u8 = null,
@@ -2406,6 +2410,21 @@ pub const SemanticStatusResolver = struct {
     ) !query_contract.SemanticQuery {
         const self: *SemanticStatusResolver = @ptrCast(@alignCast(ptr));
         try ensureRequestActive(self.query_cancellation);
+        // Semantic planning may call a remote model. Admit the selected
+        // producer before that side effect, then check the full parsed
+        // request again after embedding in case the grants changed.
+        if (self.source_access) |access| {
+            const server = self.server orelse return error.UnsupportedQueryRequest;
+            const resolver = self.catalog_resolver orelse return error.UnsupportedQueryRequest;
+            var selector = db_mod.types.SearchRequest{
+                .include_all_fields = false,
+                .index_name = if (index_name.len == 0) null else index_name,
+                .dense = .{ .vector = &.{} },
+                .execution_deadline_ns = self.query_embedding_deadline_ns,
+                .cancellation = self.query_cancellation,
+            };
+            _ = try server.requireContextIndexQueryRead(resolver, access.reads, table_name, &selector, access.identity);
+        }
         const planned = internal_query_operations.planSemanticQueryKind(allow_sparse, .{
             .distinguish_missing_index = self.server != null,
             .indexes_json = self.pinned_indexes_json,
@@ -21496,6 +21515,7 @@ pub const ApiHttpServer = struct {
         const query_started_ns = resolver.response_started_ns orelse query_clock.nowNs();
         resolver.query_embedding_retry_not_before_ns = 0;
         semantic_resolver.catalog_resolver = resolver;
+        if (authenticated_identity) |identity| semantic_resolver.source_access = .{ .reads = source, .identity = identity };
         semantic_resolver.request_id = resolver.request_id;
         semantic_resolver.query_embedding_deadline_ns = request_deadline_ns;
         semantic_resolver.query_cancellation = cancellation;
@@ -40021,6 +40041,7 @@ pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
 }
 
 fn normalizePublicQueryParseError(err: anyerror) anyerror {
+    if (err == error.Forbidden or err == error.Unauthorized or err == error.CatalogGenerationChanged) return err;
     if (err == error.QueryIndexNotFound or
         err == error.SemanticIndexRequired or
         err == error.AmbiguousSemanticIndex or
@@ -61215,9 +61236,14 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     @constCast(&declaration.sources[0]).table_id = "srv:9";
     const stored = try declaration.canonicalJsonAlloc(a_ctx);
     fixture.tables[0].indexes_json = try std.fmt.allocPrint(a_ctx,
-        \\{{"enrichments":[{{"name":"declared","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+        \\{{"vectors":{{"type":"embeddings","sources":[{{"artifact":"declared"}}]}},"enrichments":[{{"name":"declared","kind":"asset","field":"body","context_sources_json":{f}}}]}}
     , .{std.json.fmt(stored, .{})});
     try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", &.{"_artifacts.declared"}));
+    var semantic = server.semanticStatusResolver(.internal, "");
+    semantic.catalog_resolver = &resolver;
+    semantic.source_access = .{ .reads = binding.reads.?, .identity = binding.identity.? };
+    try std.testing.expectError(error.Forbidden, SemanticStatusResolver.resolveQueryKind(true, &semantic, a_ctx, "entities", "vectors", "query", null, 10));
+    try std.testing.expect(normalizePublicQueryParseError(error.Forbidden) == error.Forbidden);
     try std.testing.expectEqual(@as(usize, 0), fixture.audience_reads);
 
     // Projected documents include current declarations. Remove the

@@ -2469,6 +2469,62 @@ def _check_model_revision(
     return fresh
 
 
+def _check_embedding_role_revocation(api, embedder, reranker, path, query, markers):
+    # Issue the key before role membership. The source policy changes while
+    # embedding, with the key, direct grants and output owner left intact.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    owner = "/auth/v1/users/vector_reader"
+    token = api.post(f"{owner}/api-keys", {"name": "embedding-role"})
+    bearer = {"Authorization": f"Bearer {token['encoded']}"}
+    role = "role:vector-source"
+    policy = f"/auth/v1/subjects/{role}/row-filters/vector_inputs"
+    api.post(f"{owner}/roles", {"role": role})
+    before = reranker.requests_received
+    calls = []
+
+    def restrict_source(inputs):
+        # Ignore enrichment work sharing the same model endpoint.
+        if query["semantic_search"] in inputs:
+            api.put(policy, {"term": {"org": "unavailable"}})
+            calls.append("restricted")
+        elif retry["semantic_search"] in inputs:
+            calls.append("unexpected retry")
+
+    def denied(payload, **credentials):
+        response = requests.post(
+            api.url + path, json=payload, timeout=30, **credentials
+        )
+        assert response.status_code == 403, response.text
+        for marker in ('"hits"', '"_highlights"', '"highlight"', *markers):
+            assert marker not in response.text
+        assert reranker.requests_received == before
+
+    retry = {**query, "semantic_search": "uncached vector role retry"}
+    embedder.before_reply = restrict_source
+    try:
+        denied(query, headers=bearer)
+        assert calls == ["restricted"]
+        public = requests.get(
+            api.url + "/tables/vector_outputs/documents/generated?fields=body",
+            headers=bearer,
+            timeout=15,
+        )
+        assert public.status_code == 200, public.text
+        assert public.json()["body"] == "public owner"
+        denied(retry, headers=bearer)
+        denied(retry, auth=("vector_reader", "vector_reader"))
+        assert calls == ["restricted"]
+    finally:
+        embedder.before_reply = None
+    api.delete(policy)
+    restored = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
+    assert restored.status_code == 200, restored.text
+    fresh = restored.json()["responses"][0]
+    assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
+    assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    api.delete(f"{owner}/api-keys/{token['key_id']}")
+
+
 def _check_rerank_key_revocation(api, server, path, query, reader, markers):
     # Revoke only the credential after the model received the candidates.
     # The owner's unchanged grants cannot authorize any part of the response.
@@ -2904,28 +2960,38 @@ def test_artifact_vector_search_requires_source_access(
     # Use distinct query text to force a provider call even with a warm
     # embedding cache. A grant revision during query embedding must cut off
     # the next model before it sees any protected candidate or parent.
+    embedding_query = {
+        **semantic,
+        "semantic_search": "protected vector revision probe",
+        "full_text_search": reranked["full_text_search"],
+        "aggregations": facets,
+        "reranker": reranked["reranker"],
+        "profile": True,
+    }
+    markers = (
+        "Protected vector input",
+        generated_marker,
+        '"generated"',
+        '"aggregations"',
+        '"buckets"',
+        '"profile"',
+    )
+    _check_embedding_role_revocation(
+        api,
+        progressive_openai_embedder,
+        inference_reranker_server,
+        query_path,
+        {**embedding_query, "semantic_search": "protected vector role probe"},
+        markers,
+    )
     fresh = _check_model_revision(
         api,
         progressive_openai_embedder,
         query_path,
-        {
-            **semantic,
-            "semantic_search": "protected vector revision probe",
-            "full_text_search": reranked["full_text_search"],
-            "aggregations": facets,
-            "reranker": reranked["reranker"],
-            "profile": True,
-        },
+        embedding_query,
         "vector_reader",
         filter_path,
-        (
-            "Protected vector input",
-            generated_marker,
-            '"generated"',
-            '"aggregations"',
-            '"buckets"',
-            '"profile"',
-        ),
+        markers,
         downstream_reranker=inference_reranker_server,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh

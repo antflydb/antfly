@@ -4666,6 +4666,23 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn(f"self.object_tables.{call}(", flow[dispatch:release])
         self.assertEqual(source.count("self.object_tables.handle"), 2)
 
+    def test_semantic_source_grants_precede_embedding_and_cover_final_plan(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index("fn resolveQueryKind(")
+        end = source.index("pub const TableVisibility", start)
+        resolve = "".join(t.value for t in tokens(source[start:end]))
+        admit = resolve.index("tryserver.requireContextIndexQueryRead(")
+        self.assertIn("if(self.source_access)|access|", resolve[:admit])
+        self.assertLess(
+            admit, resolve.index("internal_query_operations.planSemanticQueryKind(")
+        )
+        start = source.index("fn executePlainPublicTableQueryWithDelivery(")
+        end = source.index("const CatalogGraphReadContext = struct", start)
+        flow = "".join(t.value for t in tokens(source[start:end]))
+        parse = flow.index("query_api.parsePublicQueryRequestWithDeadline(")
+        self.assertLess(flow.index("semantic_resolver.source_access="), parse)
+        self.assertGreater(flow.index("tryself.requireContextIndexQueryRead("), parse)
+
     def test_artifact_release_covers_native_and_lake_delivery(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn executePlainPublicTableQueryWithDelivery(")
@@ -5085,6 +5102,8 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     ("query_authorization.zig", "derive"): 1,
                     ("ard/query.zig", "parseSearchRequest"): 2,
                     ("http_server.zig", "authorizeProjection"): 1,
+                    # Authorization selector only, never executed.
+                    ("http_server.zig", "resolveQueryKind"): 1,
                     (
                         "http_server.zig",
                         "encodeForeignPublicTableQueryResponseAlloc",
