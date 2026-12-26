@@ -37,6 +37,8 @@ pub const ChatOptions = chat.ChatOptions;
 const StepScheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
 const Embeddings = vision.Embeddings;
 const sync = @import("antfly_platform").sync;
+/// Labels device allocations for `ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN`.
+const memory_site = @import("../ops/cuda/allocation_ledger.zig");
 
 pub const max_active_requests = decoder.decode_batch_rows;
 
@@ -128,6 +130,8 @@ pub const Runtime = struct {
         self.draft = null;
         const draft_config = source.config.value.mtp_config;
         const has_draft = draft_config != null and manifest.inkling2_draft_path != null;
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
         self.model = try decoder.Decoder.load(allocator, &self.ctx, &source, .{
             .pack_attention_weights = self.fast_matvec,
             .attention_pack_mode = decoder.Decoder.servingAttentionPackMode(),
@@ -179,6 +183,8 @@ pub const Runtime = struct {
         if (self.encoder) |*encoder| return encoder;
         var source = try checkpoint.Checkpoint.openFiles(self.allocator, self.config_path, self.shard_path);
         defer source.deinit();
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
         self.encoder = try vision.Vision.load(&self.ctx, &source);
         self.resident_bytes = self.ctx.device_allocations.snapshot().physical_live;
         return &self.encoder.?;
@@ -592,6 +598,8 @@ pub const Pipeline = struct {
         var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host + lookup.hostBytes(self.context_tokens + 1), image_workspace + verification_bytes + if (plan) |p| p.extraBytes() else 0);
         defer admitted.permit.deinit();
 
+        const previous_site = memory_site.enterSite(.kv_cache);
+        defer _ = memory_site.enterSite(previous_site);
         var request: decoder.Request = undefined;
         const draft: ?*dspark.Draft = if (self.speculate) &model.draft.? else null;
         try self.initializeRequest(&request, admitted.plan, draft);
@@ -617,7 +625,9 @@ pub const Pipeline = struct {
         }
         const after = self.prompt.suffix;
         try lookup.start(self.allocator, after, @intCast(config.max_tokens));
+        _ = memory_site.enterSite(.prompt_prefill);
         try self.publishPrefill(&request, after[0 .. after.len - 1]);
+        _ = memory_site.enterSite(.generation);
         if (plan) |p| {
             {
                 var turn: StepScheduler.Waiter = .{};

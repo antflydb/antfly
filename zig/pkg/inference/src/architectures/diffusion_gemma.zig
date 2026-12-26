@@ -3273,7 +3273,7 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         }
     };
     for (source_vision_options, &saved) |name, *value| {
-        if (@import("antfly_platform").env.getenv(name.ptr)) |current| value.* = try allocator.dupeZ(u8, current);
+        if (@import("antfly_platform").env.getenv(name.ptr)) |current| value.* = try allocator.dupeSentinel(u8, current, 0);
         _ = unsetenv(name.ptr);
     }
 
