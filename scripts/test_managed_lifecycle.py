@@ -3956,3 +3956,214 @@ def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase)
         )
     assert not db.mock_calls
     assert path.read_bytes() == receipt
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires native library"
+)
+@pytest.mark.parametrize(
+    "relational", [False, True], ids=["document", "released-column"]
+)
+def test_native_lifecycle_resumes_after_lost_publication(
+    tmp_path, monkeypatch, relational
+):
+    """Crash after the engine commits but before the coordinator records it."""
+    import subprocess
+    import antfly_embedded as af
+
+    monkeypatch.syspath_prepend(
+        Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
+    )
+    from test_protected_tables import _column_schemas, _proof, released_column_export
+
+    secret = secrets.token_bytes(32)
+    options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    for role in ("file", "field", "directory"):
+        path = tmp_path / (role + ".json")
+        with os.fdopen(
+            os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+        ) as stream:
+            json.dump(
+                dict(
+                    active="old",
+                    keys=[
+                        dict(id=i, key=secrets.token_hex(32)) for i in ("old", "new")
+                    ],
+                ),
+                stream,
+            )
+        if role == "directory":
+            mount = dict(directory_owner="node", directory_keyring=str(path))
+        else:
+            options[role + "_keyring"] = str(path)
+    if relational:
+        source, digest = released_column_export(tmp_path)
+        _, roles, schema = _column_schemas()
+        count, batch = 1025, 128
+    else:
+        count, batch = 5, 2
+        roles = ["r", "w", "d"]
+        source = tmp_path / "source.aflite"
+        with af.create(source, storage=af.Storage.LITE) as writer:
+            writer.batch_json(
+                {
+                    "inserts": {
+                        str(i): {"notes": f"treatment-{i}", "visits": i}
+                        for i in range(count)
+                    }
+                }
+            )
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        schema = dict(
+            storage_mode="protected_document",
+            managed_encryption=dict(
+                field="notes", read_role="r", write_role="w", decrypt_role="d"
+            ),
+        )
+    migrate = dict(
+        operation="migrate",
+        table="reports",
+        source=str(source),
+        source_sha256=digest,
+        schema=schema,
+    )
+    root = tmp_path / "live"
+    worker = "from test_managed_lifecycle import _crash_worker; _crash_worker()"
+
+    def run(plan, stop=None, *, reclaim=False):
+        path = tmp_path / (plan["operation"] + ".checkpoint")
+        result = subprocess.run(
+            [sys.executable, "-c", worker],
+            input=json.dumps(
+                [
+                    str(root),
+                    mount,
+                    options,
+                    secret.hex(),
+                    plan,
+                    str(path),
+                    stop,
+                    reclaim,
+                ]
+            ),
+            cwd=Path(__file__).resolve().parent,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(Path(af.__file__).resolve().parents[1]),
+            },
+            timeout=90,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == (76 if stop else 0), result.stderr
+        if stop:
+            return advance(
+                None, plan, path, operator_secret=secret, dry_run=True, reclaim=reclaim
+            )
+        return json.loads(result.stdout)
+
+    assert run(migrate, "staged")["phase"] == "planned"
+    staged = run(migrate)
+    assert staged["phase"] == "staged" and staged["rows"] == count
+    assert run(migrate, "complete")["phase"] == "staged"
+    published = run(migrate)
+    assert (
+        published["phase"] == "complete" and published["file_id"] == staged["file_id"]
+    )
+    assert run(migrate) == published
+    plan = dict(
+        rotation(),
+        table="reports",
+        max_rows=batch,
+        expected_file_id=published["file_id"],
+    )
+    assert run(plan, "copying")["phase"] == "planned"
+    progress = run(plan)
+    assert progress["phase"] == "copying" and progress["rows"] == 2 * batch
+    while progress["rows"] < count - 1:
+        previous = progress["rows"]
+        progress = run(plan)
+        assert progress["phase"] == "copying" and progress["rows"] == previous + batch
+    assert run(plan, "complete")["phase"] == "copying"
+    final = run(plan)
+    assert final["phase"] == "complete" and final["rows"] == count
+    assert final["file_id"] != published["file_id"]
+    assert run(plan) == final
+
+    with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        (prior,) = db.protected_table("reports").policy()["retired_generations"][
+            "files"
+        ]
+        digest = prior["keys"]["file_envelope_sha256"]
+        if isinstance(digest, str):
+            digest = digest.encode()
+    recover = dict(
+        operation="recover",
+        table="reports",
+        version=None,
+        expected_file_id=final["file_id"],
+        envelope_sha256=bytes(digest).hex(),
+    )
+    assert run(recover, "complete")["phase"] == "planned"
+    assert run(recover)["phase"] == "complete"
+    retire = dict(recover, operation="retire")
+    assert run(retire)["phase"] == "verified"
+    assert run(retire, "complete", reclaim=True)["phase"] == "reclaiming"
+    assert run(retire, reclaim=True)["phase"] == "complete"
+    assert run(retire)["phase"] == "complete"
+
+    # Cold-reopen with only the successor file and field keys. The root
+    # directory has its own keyring and was never part of this rotation.
+    for role in ("file", "field"):
+        ring = Path(options[role + "_keyring"])
+        successor = json.loads(ring.read_text())["keys"][1]
+        assert successor["id"] == "new"
+        ring.write_text(json.dumps(dict(active="new", keys=[successor])))
+    assert run(plan) == final
+    with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for i in range(count):
+            if i % 128 == 0:
+                read = _proof(secret, policy, roles[:1], "read", relational=relational)
+                decrypt = _proof(
+                    secret, policy, [roles[0], roles[2]], "read", relational=relational
+                )
+            key = f"row-{i:05d}" if relational else str(i)
+            assert table.get(read, key) == ({"visits": i}, None)
+            if relational:
+                value = (
+                    b"binary-private-legacy-\x00\xff"
+                    + i.to_bytes(4, "little")
+                    + b"x" * 1024
+                )
+                expected = ({"visits": i}, value)
+            else:
+                expected = ({"visits": i, "notes": f"treatment-{i}"}, None)
+            assert table.get(decrypt, key, decrypt=True) == expected
+
+
+def _crash_worker():
+    import antfly_embedded as af
+    from recovery import lifecycle
+
+    root, mount, options, secret, plan, path, phase, reclaim = json.load(sys.stdin)
+    secret = bytes.fromhex(secret)
+    save = lifecycle.LockedCheckpoint.save
+
+    def publish(self, progress, **kwargs):
+        # Skip Python cleanup, database close and lock release. No progress
+        # from this process may be used to resume except durable files.
+        if progress["phase"] == phase:
+            os._exit(76)
+        return save(self, progress, **kwargs)
+
+    lifecycle.LockedCheckpoint.save = publish
+    with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        result = lifecycle.advance(
+            db, plan, path, operator_secret=secret, reclaim=reclaim
+        )
+    print(json.dumps(result))

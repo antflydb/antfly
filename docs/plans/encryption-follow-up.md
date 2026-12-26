@@ -801,3 +801,24 @@ metadata matched all 12 physical identities to the report. The new
 checks did not gate the running drill. Both drills used synthetic data
 and local-path storage. Neither establishes hosted recovery or key
 retirement eligibility. The disposable cluster and image were removed.
+
+### Lost acknowledgements during native lifecycle operations
+
+On base `a2db051b3a` with Python 3.12.11 on macOS and local embedded
+library SHA-256
+`09083e75f6447d1efc4284c07460846e828f723c2536d37c3f58bd9abde7c313`,
+all 261 managed lifecycle tests passed in 31.79 seconds. The two
+`test_native_lifecycle_resumes_after_lost_publication` cases run each
+step in a fresh process against a protected directory. They force an
+abrupt exit after each of six native results and before the coordinator
+publishes its checkpoint. These cover staging, migration publication,
+a partial rotation batch, successor publication, predecessor verification
+and predecessor removal. Retry resumes from the previous durable phase.
+
+The document case used five rows and two-row batches. The relational
+case imported 1,025 rows from the pinned v0.3.10 column export and
+rotated in batches of 128. Both removed the old file and field keys
+from the local fixture after reclamation, verified the terminal
+rotation receipt again and checked public and decrypted reads for every
+row after cold reopen. The directory keyring stayed independent. These
+cases do not authorize destruction of keys needed by other copies.
