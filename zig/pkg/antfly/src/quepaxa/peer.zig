@@ -1828,7 +1828,17 @@ pub fn Peer(comptime Log: type) type {
             if (got.message == .undecided) {
                 got.response.deinit(self.alloc);
                 const request: Wire.Message = if (limit > 1) .{ .candidate_range = self.rangeRequest(limit) } else .candidate;
-                got = (try self.firstRemoteContent(slot, request)) orelse return error.ReadSlotUnavailable;
+                got = (try self.firstRemoteContent(slot, request)) orelse {
+                    // A follower or another reader can commit this slot while
+                    // the candidate RPCs run without the replica lock. Let the
+                    // original read loop apply it under the same quorum bound
+                    // and remaining budget. A retained payload alone cannot
+                    // satisfy the read.
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (self.log.committed >= slot.index) return;
+                    return error.ReadSlotUnavailable;
+                };
             }
             if (got.message == .learned_range) {
                 repair.batch = .init(got, slot.index);

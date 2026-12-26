@@ -1078,11 +1078,18 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         inner: Http.RequestExecutor,
         key: [32]u8,
         range_error: ?u16 = null,
+        racing_follower: ?*Follower = null,
         fail_allocation: bool = false,
         limit_response: bool = false,
         online: bool = true,
         ranges: usize = 0,
         single: usize = 0,
+
+        // Only the donor branch touches the counters. The injected catch-up
+        // needs to issue a lookup while the candidate request is in flight.
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
 
         fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1091,6 +1098,13 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             switch (frame.message) {
                 .lookup_range, .candidate_range => {
                     self.ranges += 1;
+                    if (self.racing_follower) |follower| {
+                        // The independent follower learns this slot during
+                        // the read's candidate RPC. Lose that RPC's reply.
+                        self.racing_follower = null;
+                        if (!try follower.catchUp(0, frame.slot.index)) return error.ExpectedDecision;
+                        return .{ .status = 503 };
+                    }
                     if (self.fail_allocation) {
                         self.fail_allocation = false;
                         return error.OutOfMemory;
@@ -1135,11 +1149,11 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure };
+    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure, racing_follow };
     const modes: []const Mode = if (operation == .follow)
         &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure }
     else
-        &.{ .full, .limited, .oversized, .local_limit };
+        &.{ .full, .limited, .oversized, .local_limit, .invalid, .racing_follow };
     for (modes) |mode| {
         var wal = qp.testing.MemoryWal{ .allocator = a };
         defer wal.deinit();
@@ -1160,7 +1174,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .alloc = a,
             .io = std.testing.io,
             .log = &log,
-            .transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.exchange } },
+            .transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.exchange, .supports_concurrent_requests = Trace.concurrent } },
             .config = .{
                 .key = donor.config.key,
                 .endpoints = donor.config.endpoints,
@@ -1172,6 +1186,13 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         };
         var sink: Sink = .{};
+        if (mode == .racing_follow) trace.racing_follower = &follower;
+        if (operation == .strong_read and mode == .invalid) {
+            try std.testing.expectError(error.ReadSlotUnavailable, follower.readBarrier(&sink, rng.random(), 5, 0));
+            try std.testing.expectEqual(0, log.committed);
+            try std.testing.expectEqual(0, sink.index);
+            continue;
+        }
         if (mode == .invalid or mode == .allocation_pressure) {
             try std.testing.expectEqual(.unavailable, try follower.followOnce(0, &sink, 12));
             try std.testing.expectEqual(1, trace.ranges);
@@ -1196,6 +1217,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .oversized => if (operation == .follow) 3 else 2,
             .local_limit => if (operation == .follow) 6 else 4,
             .allocation_pressure => 3,
+            .racing_follow => 2,
             .invalid => unreachable,
         };
         const singles: usize = switch (mode) {
@@ -1204,6 +1226,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .oversized => 1,
             .local_limit => 5,
             .allocation_pressure => 0,
+            .racing_follow => 1,
             .invalid => unreachable,
         };
         try std.testing.expectEqual(ranges, trace.ranges);

@@ -2803,6 +2803,14 @@ This comparison measures the change to QuePaxa's repair path on one host.
 The process recovery suite exercises the same fault with a 120-second RPC
 timeout, a 30-second controller deadline, and subsequent writes and rejoin.
 
+The [HTTP cold-read test](http_replication_test.zig) also forces a follower
+to learn the missing slot while a candidate request is in flight. When that
+request fails, the reader checks the committed prefix under the replica lock.
+It continues applying within the original read budget only if the slot has
+committed. The test checks all five applied entries against the donor prefix.
+Without concurrent progress the same unavailable slot still fails the read.
+A later read without a quorum must fail even after the follower catches up.
+
 ## Three-process durable write comparison
 
 From `zig/`, run `zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe`.
