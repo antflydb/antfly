@@ -3575,8 +3575,14 @@ What changed, each with its switch:
   (`ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1`,
   `ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD=1`). The request is then
   device-bound: 97.7 ms of device time in a 101 ms span for the 5 s clip.
-  `ANTFLY_WHISPER_METAL_SHARED_DECODE_ATTENTION=1` remains opt-in and
-  measures the same (102.9 and 266.4 ms, the same output).
+  `ANTFLY_WHISPER_METAL_SHARED_DECODE_ATTENTION=1` was opt-in and
+  measured the same (102.9 and 266.4 ms, the same output). It has since been
+  removed: it was no faster than the split kernels and changed the
+  transcript of three one-second tone files. The dense F32 kernels of the
+  shared decode schedule (`antfly_decode_attention_f32_partial`/`_combine`)
+  that only it dispatched went with it, as did the
+  `shared_decode_schedule` attention bindings; the paged F16 shared decode
+  stays.
 - **Frame scratch is kept for a pass**
   (`ANTFLY_QWEN35_VISION_FRAME_SCRATCH_MB`, 0 off). A frame committed
   after an awaited frame left the device idle while the system
