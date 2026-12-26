@@ -516,6 +516,42 @@ that boundary, major and minor faults, process read bytes, first latency,
 and p50/p95/p99. These process counters include background work. Measure
 physical read operations separately on the benchmark device.
 
+### Forward merge reads
+
+The opt-in `ANTFLY_EXPERIMENT_LSM_MERGE_READS=1` experiment groups
+consecutive physical blocks of each immutable merge input. It borrows
+up to 128 KiB per stream and 1 MiB per merge from the LSM builder budget.
+Admission cannot evict serving pages. A declined allocation, a gap or a
+single oversized block falls back to the existing scalar reader. The
+cursor still verifies each block before decoding it. Point reads and
+resumable GC keep their existing admission boundaries.
+
+Run the same executable with the switch off, on, on and off. The
+`collect` and `merge_reads` cases explicitly set it in their child
+processes. Use a dedicated cgroup and the device backing the test files.
+
+```sh
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 ANTFLY_BENCH_MAINTENANCE_IO=1 \
+  python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect merge_reads merge_reads collect --cycles 1 --rows 65536 \
+  --filtered --transition-queries 128 --idle-ms 15000 --cycle-truth --check-order
+```
+
+The controlled fixture holds the initial replay boundary fixed. Run
+another comparison without `--cycle-truth` to check schedule sensitivity.
+Require matching held-out orders before comparing storage costs. Compare
+consolidation and quiet I/O together as well as separately. Some LSM work
+can continue after the explicit collection step returns. Check for work
+that spans the post-idle query pass before drawing conclusions.
+
+To check whether rereading new sorted tables explains the post-idle
+latency, rerun the control with `ANTFLY_BENCH_RETAIN_SST_PAGES=1`.
+This test-binary-only setting keeps sequential writeback but omits
+eviction of clean pages for streamed SST output. It does not pin pages.
+Keep this separate from `ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE=all`, which
+changes the vector writer. Check process and device bytes, page faults,
+write volume and latency for each phase before attributing a gain.
+
 ### Allocation controls
 
 - `primary`, `text`, `dense` and `both` isolate the incremental effects of

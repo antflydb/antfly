@@ -36,6 +36,7 @@ CASES = {
     "both": {},
     "sync": {"SYNC": "1"},
     "collect": {"SYNC": "1", "COLLECT": "1"},
+    "merge_reads": {"SYNC": "1", "COLLECT": "1"},
     "capture": {"SYNC": "1", "COLLECT": "1"},
     "capture_pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
     "pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
@@ -782,6 +783,12 @@ def main():
             **{PREFIX + k: v for k, v in config.items()},
         }
         env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
+        # Force both arms explicitly so a shell override cannot contaminate
+        # the control. Leave unrelated cases alone.
+        if name in ("collect", "merge_reads"):
+            env["ANTFLY_EXPERIMENT_LSM_MERGE_READS"] = (
+                "1" if name == "merge_reads" else "0"
+            )
         if name in ("capture", "capture_pool"):
             env["ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE"] = "1"
         root = Path(".zig-cache/tmp")
@@ -880,6 +887,7 @@ def main():
                         "IO_PRESSURE",
                         "TRANSIENT_ADMISSION",
                         "FLEX_REPLAY",
+                        "LSM_MERGE_READS",
                     )
                 }
             }
