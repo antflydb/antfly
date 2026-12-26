@@ -12423,7 +12423,7 @@ fn implementationTests() type {
                         segment_checksum = @import("antfly_hash").Crc32.hash(segment);
                         try postings.publish(a, storage, path, &key, case.id, segment, segment.len);
                     },
-                    .lsm_run => unreachable,
+                    .lsm_run, .index_repair, .directory_run => unreachable,
                 }
                 var request: backups.DirectoryIndexArtifact = .{
                     .path = path,
