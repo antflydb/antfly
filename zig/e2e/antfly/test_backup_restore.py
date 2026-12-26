@@ -7987,6 +7987,25 @@ def _replay_observation(path, offset=0):
                 event = "follower_stopped"
             elif b"err=ApplicationRecoveryRequired" in line:
                 event = "recovery_required"
+            elif b"antfly_stall_owner_open " in line and b" phase=begin " in line:
+                event = (
+                    "historical_open"
+                    if b" historical_apply=true " in line
+                    else "serving_open"
+                )
+            elif b"antfly_stall_owner_close " in line and b" phase=begin " in line:
+                event = "owner_close"
+            elif b"antfly_stall_point " in line:
+                event = "point_error"
+                for phase in ("owner_admission", "read_barrier", "kernel_lookup"):
+                    if f" phase={phase} ".encode() in line:
+                        event = phase
+                        break
+            elif b"data raft owner retry " in line:
+                event = "owner_retry"
+                for flag in ("refresh", "contended", "same_group"):
+                    if f" {flag}=true ".encode() in line:
+                        counts[flag] = counts.get(flag, 0) + 1
             elif b"data raft document apply deferred " in line:
                 event = "apply_deferred"
                 if match := re.search(rb" index=([0-9]{1,20}) ", line):
@@ -8031,6 +8050,18 @@ def test_replay_observation_excludes_old_attempts_and_private_data(tmp_path):
         log.write(
             b"public table query read failed table=private err=error.EnrichmentRetryInProgress\n"
         )
+        log.write(
+            b"antfly_stall_owner_open historical_apply=true phase=begin at_ns=1\n"
+        )
+        log.write(
+            b"antfly_stall_owner_open historical_apply=false phase=begin at_ns=2\n"
+        )
+        log.write(b"antfly_stall_owner_close phase=begin at_ns=3\n")
+        log.write(b"antfly_stall_point phase=owner_admission err=private\n")
+        log.write(b"antfly_stall_point phase=private err=private\n")
+        log.write(
+            b"data raft owner retry table=private refresh=true contended=false same_group=true owner=private\n"
+        )
         log.write(b"artifact publication rejected mode=private\n")
         log.write(b"warning: QuePaxa follower stopped group=4 err=private\xff\n")
         log.write(b"warning: failed err=ApplicationRecoveryRequired\n")
@@ -8038,6 +8069,14 @@ def test_replay_observation_excludes_old_attempts_and_private_data(tmp_path):
         "apply_deferred": 2,
         "first_deferred_index": 21,
         "last_deferred_index": 34,
+        "historical_open": 1,
+        "serving_open": 1,
+        "owner_close": 1,
+        "owner_admission": 1,
+        "point_error": 1,
+        "owner_retry": 1,
+        "refresh": 1,
+        "same_group": 1,
         "dense_pending": 1,
         "enrichment_pending": 1,
         "last_indexed": 64,
