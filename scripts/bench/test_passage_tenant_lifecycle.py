@@ -73,6 +73,10 @@ class LifecycleTests(unittest.TestCase):
         for cached, hits in ((True, 0), (False, 19)):
             with self.assertRaises(ValueError):
                 check_path("probe", 1, cached, {"hbc_snapshot": 8}, 20, 20, hits)
+        mixed = response()
+        mixed["profile"]["dense_search"]["ordinal_window_lookups"] = 2000
+        with self.assertRaisesRegex(ValueError, "counters"):
+            validate(mixed, 0, 4096, 0)
         for invalid in (True, -1, 2049, 1.25):
             result = response()
             result["profile"]["dense_search"]["ordinal_cache_hits"] = invalid
