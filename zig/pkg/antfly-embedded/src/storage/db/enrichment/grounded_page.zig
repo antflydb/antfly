@@ -98,6 +98,29 @@ pub fn coversNative(unit: document.Unit, page: Page) bool {
     return true;
 }
 
+// A single quote inside a word is an apostrophe. Match pairs in one
+// pass so a contraction cannot start a hint or truncate a quoted label.
+fn missingSingleQuoted(description: []const u8, literal: []const u8, budget: *usize, open: []const u8, close: []const u8) bool {
+    const boundary = " \t\r\n.,;:!?()[]{}-/";
+    var start: ?usize = null;
+    var pos: usize = 0;
+    while (pos < description.len) {
+        const mark = if (start == null) open else close;
+        const at = std.mem.indexOfPos(u8, description, pos, mark) orelse break;
+        pos = at + mark.len;
+        if (start) |first| {
+            if (pos < description.len and std.mem.indexOfScalar(u8, boundary, description[pos]) == null) continue;
+            if (phraseMissing(description[first..at], literal, budget)) return true;
+            start = null;
+        } else if (pos < description.len and !std.ascii.isWhitespace(description[pos]) and
+            (at == 0 or std.mem.indexOfScalar(u8, boundary, description[at - 1]) != null))
+        {
+            start = pos;
+        }
+    }
+    return false;
+}
+
 // A caption may mention lettering that the literal pass missed. Treat such
 // quotations as a reason to inspect the source, never as transcription.
 // Bound the work across the page, including adversarial repeated prefixes.
@@ -112,6 +135,8 @@ fn mentionsMissingText(description: []const u8, literal: []const u8, budget: *us
             if (phraseMissing(phrase, literal, budget)) return true;
         }
     }
+    if (missingSingleQuoted(description, literal, budget, "'", "'") or
+        missingSingleQuoted(description, literal, budget, "‘", "’")) return true;
     // Readers sometimes describe an unquoted label, e.g. "letter K".
     // Restrict hints to explicit cues and compact printed identifiers.
     // Never infer letters from ordinary prose or copy them to the index.
@@ -148,6 +173,13 @@ fn phraseMissing(phrase: []const u8, literal: []const u8, budget: *usize) bool {
 
 test "content aware OCR caption hints require distinct uncorroborated words" {
     var budget: usize = 64;
+    try std.testing.expect(mentionsMissingText("A form with 'SERIAL 123' and a cassette", "REF123", &budget));
+    try std.testing.expect(mentionsMissingText("A device marked ‘ACME-17’", "ACME-16", &budget));
+    try std.testing.expect(mentionsMissingText("The box's label reads 'O'Brien'.", "O", &budget));
+    try std.testing.expect(!mentionsMissingText("The box's label reads 'O'Brien'.", "O'Brien", &budget));
+    try std.testing.expect(!mentionsMissingText("It's someone's label on the drivers' door", "", &budget));
+    try std.testing.expect(!mentionsMissingText("The box’s label reads ‘O’Brien’.", "O’Brien", &budget));
+    try std.testing.expect(!mentionsMissingText("An unmatched 'quote", "", &budget));
     try std.testing.expect(!mentionsMissingText("A door", "", &budget));
     try std.testing.expect(mentionsMissingText("large black letter K with emblem", "BLACK", &budget));
     try std.testing.expect(!mentionsMissingText("large letter K", "K\nREF123", &budget));
