@@ -57,6 +57,24 @@ def ordinal_environment(base, name):
     return env
 
 
+MERGE_CASES = {
+    "collect": (False, False),
+    "merge_reads": (True, False),
+    "merge_scratch": (False, True),
+    "merge_both": (True, True),
+}
+
+
+def merge_environment(base, name):
+    if name not in MERGE_CASES and name not in ORDINAL_CASES:
+        return base
+    reads, scratch = MERGE_CASES.get(name, (False, False))
+    return base | {
+        "ANTFLY_EXPERIMENT_LSM_MERGE_READS": str(int(reads)),
+        "ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH": str(int(scratch)),
+    }
+
+
 CASES = {
     **{name: {"SYNC": "1", "COLLECT": "1"} for name in ORDINAL_CASES},
     "primary": {"NO_TEXT": "1", "NO_VECTOR": "1"},
@@ -64,8 +82,7 @@ CASES = {
     "dense": {"NO_TEXT": "1"},
     "both": {},
     "sync": {"SYNC": "1"},
-    "collect": {"SYNC": "1", "COLLECT": "1"},
-    "merge_reads": {"SYNC": "1", "COLLECT": "1"},
+    **{name: {"SYNC": "1", "COLLECT": "1"} for name in MERGE_CASES},
     "capture": {"SYNC": "1", "COLLECT": "1"},
     "capture_pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
     "pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
@@ -897,10 +914,7 @@ def main():
         env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
         # Force both arms explicitly so a shell override cannot contaminate
         # the control. Leave unrelated cases alone.
-        if name in ("collect", "merge_reads") or ordinal_comparison:
-            env["ANTFLY_EXPERIMENT_LSM_MERGE_READS"] = (
-                "1" if name == "merge_reads" else "0"
-            )
+        env = merge_environment(env, name)
         if name in ("capture", "capture_pool"):
             env["ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE"] = "1"
         root = Path(".zig-cache/tmp")

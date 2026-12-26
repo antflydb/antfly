@@ -6833,6 +6833,9 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
 
     var read_budget: MergeReadBudget = .{};
     defer read_budget.deinit(allocator);
+    const manager = if (@hasField(@TypeOf(backend.options), "resource_manager")) backend.options.resource_manager else null;
+    var scratch = resource_manager_mod.Lifetime.Region.forMerge(manager, allocator, window_runs.len);
+    defer scratch.deinit();
     var cursors = try allocator.alloc(PersistedRunCursor, window_runs.len);
     var initialized_cursors: usize = 0;
     defer {
@@ -6849,6 +6852,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
             break :cursor cursor;
         };
         initialized_cursors += 1;
+        cursors[i].block_scratch = scratch.mergeStream(i, window_runs.len);
         if (@TypeOf(input) != PersistedMergeGroup) {
             if (cursors[i].index.entry_count != inputRun(input).entry_count) return error.InvalidTableFile;
         }
@@ -6873,8 +6877,8 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
         // Duplicate keys can advance several input cursors at once.
         if (consumed_entries >= next_check) {
             try checkPersistedMergeActive(backend, yield_for_foreground_queries);
-            if (yield_for_foreground_queries) if (backend.options.resource_manager) |manager|
-                manager.yieldOptionalMaintenanceForForegroundQuery();
+            if (yield_for_foreground_queries) if (manager) |rm|
+                rm.yieldOptionalMaintenanceForForegroundQuery();
             next_check = consumed_entries +| 256;
         }
         const winner = (try cursors[winner_source].currentEntry()) orelse return error.InvalidTableFile;
@@ -7431,6 +7435,7 @@ pub fn reconcileTombstonesStep(backend: anytype) anyerror!bool {
 
 const PersistedRunCursor = struct {
     read_window: @import("merge_read_window.zig") = .{},
+    block_scratch: ?resource_manager_mod.Lifetime.Region = null,
     allocator: std.mem.Allocator,
     reader: @import("storage_io.zig").ColdSequentialReader,
     index: lsm_table_file.SequentialTableIndex,
@@ -7490,8 +7495,19 @@ const PersistedRunCursor = struct {
         };
     }
 
+    fn releaseBlock(self: *PersistedRunCursor) void {
+        if (self.loaded_bytes) |bytes| self.blockAllocator().free(bytes);
+        self.loaded_bytes = null;
+        self.loaded_window = null;
+        if (self.block_scratch) |*region| region.reset();
+    }
+
+    fn blockAllocator(self: *PersistedRunCursor) std.mem.Allocator {
+        return if (self.block_scratch) |*region| region.allocator() else self.allocator;
+    }
+
     pub fn deinit(self: *PersistedRunCursor) void {
-        if (self.loaded_bytes) |bytes| self.allocator.free(bytes);
+        self.releaseBlock();
         self.reader.deinit();
         self.index.deinit(self.allocator);
         self.* = undefined;
@@ -7508,8 +7524,10 @@ const PersistedRunCursor = struct {
             next.series_storage = self.series_storage;
             // Reuse the scratch, never the cached offsets from another run.
             next.read_window.buffer = self.read_window.buffer;
+            next.block_scratch = self.block_scratch;
             self.deinit();
             self.* = next;
+            if (self.block_scratch) |*region| region.reset();
         }
         _ = self.position orelse return null;
         if (self.current_entry) |entry| return entry;
@@ -7557,19 +7575,19 @@ const PersistedRunCursor = struct {
         const window = self.index.blocks[self.block_index].window;
         if (self.windowLoaded(window)) return;
 
-        if (self.loaded_bytes) |bytes| {
-            self.allocator.free(bytes);
-            self.loaded_bytes = null;
-        }
+        // A winning key can be borrowed until the heap finishes comparing
+        // duplicates. Only recycle this stream at the next block request.
+        self.releaseBlock();
+        const block_alloc = self.blockAllocator();
         const borrowed = try self.read_window.read(&self.reader, self.index.entry_data_start, self.index.blocks, self.block_index);
         const payload = borrowed orelse try self.reader.readRangeAlloc(
-            self.allocator,
+            block_alloc,
             @as(u64, @intCast(self.index.entry_data_start)) + window.physicalRelativeOffset(),
             window.physicalLen(),
         );
-        defer if (borrowed == null) self.allocator.free(payload);
+        defer if (borrowed == null) block_alloc.free(payload);
         self.loaded_bytes = try lsm_table_file.decodeBlockPayloadAlloc(
-            self.allocator,
+            block_alloc,
             window.compression,
             payload,
             window.len,
@@ -8693,6 +8711,73 @@ const PersistedBoundsTestBackend = struct {
         .max_run_file_bytes = 4 * 1024 * 1024,
     },
 };
+
+test "persisted merge scratch resets at block boundaries and leaves peer keys pinned" {
+    const a = std.testing.allocator;
+    const slice = resource_manager_mod.Slice.lsm_compaction_work;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    manager.lifetimes = .{ .limit = 8 * 1024 * 1024, .merge_scratch = true };
+    const Region = resource_manager_mod.Lifetime.Region;
+    var denied = Region.forMerge(&manager, a, 2);
+    defer denied.deinit();
+    try std.testing.expect(denied.mergeStream(0, 2) == null);
+    manager.lifetimes.test_merge_parent = a;
+    {
+        var region = Region.forMerge(&manager, a, 2);
+        defer region.deinit();
+        try std.testing.expectEqual(@as(u64, 256 * 1024), manager.sliceStats(slice).used_bytes);
+        var memory = @import("storage_io.zig").MemoryStorage.init(a);
+        defer memory.deinit();
+        const storage = memory.storage();
+        const value = try a.alloc(u8, lsm_table_file.default_block_size);
+        defer a.free(value);
+        @memset(value, 'v');
+        const encoded = try lsm_table_file.encodeAlloc(a, &.{
+            .{ .key = "a", .value = value },
+            .{ .key = "b", .value = value },
+            .{ .key = "c", .value = value },
+        });
+        defer a.free(encoded);
+        const path = "/runs/merge-scratch.tbl";
+        try storage.writeFileAbsolute(path, encoded);
+        var cursor = try PersistedRunCursor.init(a, storage, path);
+        defer cursor.deinit();
+        cursor.block_scratch = region.mergeStream(0, 2).?;
+        var peer = try PersistedRunCursor.init(a, storage, path);
+        defer peer.deinit();
+        peer.block_scratch = region.mergeStream(1, 2).?;
+        const holding = (try peer.currentEntry()).?;
+        try std.testing.expect(peer.block_scratch.?.buffer.ownsPtr(peer.loaded_bytes.?.ptr));
+        for ("abc") |c| {
+            const entry = (try cursor.currentEntry()).?;
+            try std.testing.expect(cursor.block_scratch.?.buffer.ownsPtr(cursor.loaded_bytes.?.ptr));
+            try std.testing.expectEqual(c, entry.key[0]);
+            try std.testing.expectEqualSlices(u8, value, entry.value);
+            try std.testing.expectEqualStrings("a", holding.key);
+            try cursor.advance();
+        }
+        try std.testing.expectEqual(0, manager.lifetimes.snapshot().spills[1]);
+    }
+    try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
+    try std.testing.expectEqual(0, manager.lifetimes.current.load(.monotonic));
+    // Oversized blocks spill to the original allocator and are freed there.
+    {
+        var full = Region.forMerge(&manager, a, 64);
+        defer full.deinit();
+        try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), manager.sliceStats(slice).used_bytes);
+        var small = full.mergeStream(63, 64).?;
+        const spill = try small.allocator().alloc(u8, 64 * 1024);
+        defer small.allocator().free(spill);
+        try std.testing.expect(!small.buffer.ownsPtr(spill.ptr));
+        try std.testing.expectEqual(1, manager.lifetimes.snapshot().spills[1]);
+        manager.lifetimes.pressured.store(true, .monotonic);
+        var another = Region.forMerge(&manager, a, 1);
+        defer another.deinit();
+        try std.testing.expect(another.mergeStream(0, 1) == null);
+    }
+    try std.testing.expectEqual(0, manager.lifetimes.current.load(.monotonic));
+}
 
 test "persisted merge verifies prefetched compressed blocks individually" {
     const a = std.testing.allocator;

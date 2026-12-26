@@ -1148,8 +1148,9 @@ fn finishCollection(db: anytype, rows: usize, cycle: usize) !void {
 
 // Both opens use the same treatment. Recreate the counters and cache
 // on reopen, keeping the fixture overrides independent of server defaults.
-fn initCycleManager() Manager {
+fn initCycleManager(observer: Allocator) Manager {
     var manager = Manager.init(.{});
+    if (builtin.is_test) manager.lifetimes.test_merge_parent = observer;
     if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PRESSURED")) {
         manager.lifetimes.limit = 8 * 1024 * 1024;
         manager.lifetimes.pressured.store(true, .monotonic);
@@ -1255,7 +1256,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     var initial: Sample = .{ .phase = "baseline", .cycle = 0 };
     try initial.emit(&counter);
     {
-        var manager = initCycleManager();
+        var manager = initCycleManager(a);
         defer manager.deinit(a);
         if (mapping_slots != 0) {
             const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
@@ -1377,7 +1378,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     if (transition_count != 0) {
         // Drop every DB handle and the cache and manager, preserving the
         // process allocator and kernel cache. This is an embedded reopen.
-        var manager = initCycleManager();
+        var manager = initCycleManager(a);
         defer manager.deinit(a);
         if (mapping_slots != 0) {
             const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
