@@ -1733,3 +1733,34 @@ PostgreSQL 18.7 supplied reference cases for hex, base64 and escape,
 including wrapping, padding, malformed input and strict NULL behavior.
 Running those reference comparisons against Antfly over pgwire and
 checking the protected join on a rebuilt cluster remain pending.
+
+### Detached publication checks and checkpoint reconciliation
+
+At `9119659ec1`, [native recovery](../reference/backup-preflight.md)
+can verify a locked publication from an independently recorded staging
+receipt digest after the donor repository and signature sets go offline.
+The tests remove the donor, change a reference during the second signature
+check and exercise separate historical keyrings for shared ciphertext.
+Both data and metadata coordinator cases in `test_hosted_backup_signers.py`
+passed on local macOS loopback clusters with CLI `6d7a4a1181e9` and
+OpenSSL 3.5.9. These cases replayed the receipt through the CLI with
+the donor available. The disconnected cases used filesystem fixtures.
+At `58d037c6e6`, restore admission also validates backup names and
+publication revisions for every sibling in the selected batch.
+
+At `90ad33ead0`, primary and index checkpoint audits require an
+independent encrypted manifest digest and ordered run IDs. The combined
+retained backup, retirement evidence, local recovery and key dependency
+suites passed 3,124 tests with the same prebuilt CLI. The two skipped
+managed fleet cases passed separately with library `09083e75f644`.
+At `45e4591de5`, both native checkpoint verifiers report the digest
+they compute during authentication. The filtered LSM and managed DB
+restore targets passed all 54 build steps on spiderbeetle in stripped
+Debug with one job and baseline CPU. The prebuilt CLI predates this
+report field. Its Python auditor hashes the pinned manifest separately.
+
+At `c9694fd747`, all 277 offline GCS retirement, backup recovery and
+native copy tests passed. The evidence checks reject unsupported
+customer-supplied encryption metadata and explicitly null KMS fields.
+These fixtures do not establish hosted IAM access or successful cloud
+recovery.
