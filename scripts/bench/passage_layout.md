@@ -496,6 +496,13 @@ physical read operations separately on the benchmark device.
   the two indexes over the same primary keys. In a mixed run, `--check-order`
   compares the cases with a dense index. It checks each cycle and any
   held-out queries in the effort or transition sweep.
+  Small filters can switch between exact scoring and HBC as the planner
+  learns their costs. Filtered order checks, scratch comparisons, fixed
+  reads, effort and transition sweeps, cycle truth and paired admission
+  use HBC for both self matches and held-out queries. The independent
+  ID check for a missed self match still uses exact scoring. A plain
+  `--filtered` run keeps automatic routing. Compare `indexed_routes`
+  and `resumed_routes` in the summary.
 - `sync` also checkpoints the source-vector WAL through database sync.
   `collect` requests full sync and advances deferred collection. Check
   `source_wal`, `payloads`, `obsolete` and `collections` for actual progress.
