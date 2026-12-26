@@ -7586,8 +7586,41 @@ def test_encrypted_tenant_sdk(request, monkeypatch, operation):
     _check_encrypted_tenant(request, monkeypatch, "tenant-" + operation, check)
 
 
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    ["raft-protected", _quepaxa_case("quepaxa-protected")],
+    indirect=True,
+)
+def test_protected_tenant_document_grant_withdrawal(tenant_cluster, tmp_path):
+    from recovery_files import embedded_markers
+    from test_backup_restore import _placed_raft_groups
+
+    cluster = tenant_cluster
+    marker = _check_document_grant_withdrawal(cluster)
+    groups = _placed_raft_groups(cluster)
+    for processes in (cluster.data_procs, cluster.metadata_procs):
+        stop_processes(processes, grace_s=35)
+        assert all(p.returncode in (0, -15) for p in processes)
+    verify = _tenant_replica_envelopes(
+        cluster,
+        groups,
+        list(embedded_markers(marker.encode())),
+        tmp_path,
+        expected_groups=2,
+    )
+    assert len(verify()) == 30
+
+
 def _check_document_grant_withdrawal(c):
-    endpoints = _install_document_cluster(c, 3, documents=True)
+    marker = "withdrawn-" + secrets.token_hex(16)
+    endpoints = _install_document_cluster(
+        c,
+        3,
+        documents=True,
+        label_fn=lambda tenant, number: (
+            marker if tenant == "t0" else row_label(tenant, number)
+        ),
+    )
     key = "t/" + _encode(b"t0") + "/YQ"
     path = "/tables/tenant_docs"
     cursor = {"search_after": [key], "fields": ["label"]}
@@ -7595,6 +7628,7 @@ def _check_document_grant_withdrawal(c):
         "statement": "POLL TENANT CHANGES $1 ON $2",
         "parameters": [{"after": 0}, "tenant_docs"],
     }
+    job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
 
     def read(base, route, body, expected, tenant="t0"):
         # Registration can precede routing convergence after rolling restart.
@@ -7632,32 +7666,51 @@ def _check_document_grant_withdrawal(c):
         )
         if expected == 403:
             assert "rows" not in response.json() and "responses" not in response.json()
-            assert key not in response.text
+            assert key not in response.text and marker not in response.text
         return response.json()
+
+    def document(base, who, expected):
+        lookup = base + path + "/documents/" + key.replace("/", "%2F")
+        image = requests.get(
+            lookup,
+            headers=_headers(who, "tenant_docs"),
+            allow_redirects=False,
+            timeout=15,
+        )
+        assert image.status_code == expected, (image.status_code, image.text[:300])
+        if expected == 200:
+            assert image.json()["account"] == "t0" and image.json()["label"] == marker
+        else:
+            assert (
+                "label" not in image.json()
+                and marker not in image.text
+                and key not in image.text
+            )
+
+    vector = {"vector": [1, 0], "fields": ["label"]}
+
+    def denied(base):
+        read(base, "/sql", {"statement": "SELECT label FROM tenant_docs"}, 403)
+        document(base, "t0", 403)
+        read(base, path + "/query", vector, 403)
+        read(base, path + "/query", cursor, 403)
+        read(base, "/sql", poll, 403)
+        read(base, "/sql", job, 403)
 
     for base in endpoints:
         result = read(
             base, "/sql", {"statement": "SELECT account, label FROM tenant_docs"}, 200
         )
-        assert result["rows"] == [["t0", "t0"]]
+        assert result["rows"] == [["t0", marker]]
         page = read(base, path + "/query", {"fields": ["label"]}, 200)
         hits = page["responses"][0]["hits"]
         assert hits["total"]["value"] == 1
-        assert hits["hits"][0]["_source"] == {"label": "t0"}
+        assert hits["hits"][0]["_source"] == {"label": marker}
         assert hits["hits"][0]["_sort"] == [key]
-        lookup = base + path + "/documents/" + key.replace("/", "%2F")
-        for who, expected in (("t0", 200), ("t1", 403)):
-            image = requests.get(
-                lookup,
-                headers=_headers(who, "tenant_docs"),
-                allow_redirects=False,
-                timeout=15,
-            )
-            assert image.status_code == expected, (image.status_code, image.text[:300])
-            if expected == 200:
-                assert image.json()["account"] == "t0"
-            else:
-                assert "label" not in image.json()
+        document(base, "t0", 200)
+        document(base, "t1", 403)
+        ranked = read(base, path + "/query", vector, 200)
+        assert ranked["responses"][0]["hits"]["hits"][0]["_source"] == {"label": marker}
         read(base, path + "/query", cursor, 403, "t1")
         read(base, path + "/batch", {"deletes": [key]}, 403)
         read(base, "/sql", poll, 200)
@@ -7670,7 +7723,6 @@ def _check_document_grant_withdrawal(c):
             },
             403,
         )
-        job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
         assert json.loads(read(base, "/sql", job, 200)["rows"][0][0])["events"] == []
 
     # Lose both owners and keep them down through committed withdrawal.
@@ -7687,7 +7739,7 @@ def _check_document_grant_withdrawal(c):
         "/sql",
         {"statement": "SELECT label FROM tenant_docs"},
         200,
-    )["rows"] == [["t0"]]
+    )["rows"] == [[marker]]
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
@@ -7705,20 +7757,17 @@ def _check_document_grant_withdrawal(c):
             result.status_code,
             result.text[:180],
         )
-    read(live, "/sql", job, 403)
+    denied(live)
     c.restart_crashed_node(metadata=False, index=old)
     c.restart_crashed_node(metadata=True, index=catalog)
     c.wait_for_metadata_work_owner(timeout_s=45)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     for base in endpoints:
-        read(base, path + "/query", cursor, 403)
-        read(base, "/sql", poll, 403)
-        read(base, "/sql", job, 403)
-        page = read(
-            base, path + "/query", {"vector": [1, 0], "fields": ["label"]}, 200, "t1"
-        )
+        denied(base)
+        page = read(base, path + "/query", vector, 200, "t1")
         assert page["responses"][0]["hits"]["hits"][0]["_source"] == {"label": "t1"}
     c.assert_processes_alive()
+    return marker
 
 
 @_tenant_ingress_backends("tenant_cluster", quorum_ranked_sql=True)
