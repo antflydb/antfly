@@ -877,3 +877,32 @@ for text and binary round trips. The previous local server returned
 UndefinedColumn on the newly added managed export. Running the updated
 server through the clustered Pgwire test with `ANTFLY_PG_BIN` set
 remains necessary to verify live grants and failover.
+
+### Historical proof authority and remote grant withdrawal
+
+At `5cb7772e41`, the released FK acknowledgement fixture selects the
+original enrollment decoder floor. After cold reopen its historical
+signature verifies, but its enrollment cannot supply a PQ verifier.
+After rotation and snapshot restore, a claim naming the prior verifier
+still resolves to that key. Substituting the successor ID fails for
+both historical and PQ reads. On spiderbeetle, Zig 0.17.0 passed all
+56 tests in `antfly-metadata-proof-policy-test` with Debug, `-j1`,
+`-Dstrip=true -Dmetal=false -Dcuda=false` and 8 GiB peak compiler RSS.
+
+At `daeb815ee6`, all six `document_grant_withdrawal` cases passed in
+188.84 seconds on macOS with the packaged CLI (SHA-256
+`6d7a4a1181e957002e09c477197524eb69141d74c9c44aaf0ed0d98a628148e8`).
+The tests withdraw a tenant grant while both original owners are down
+and check direct document, SQL, vector, cursor and change reads again
+after rejoin. The second tenant retains access. The protected Raft and
+QuePaxa variants each check 30 stopped replica envelopes and scan for
+the private document label.
+
+At `01f88c6b66`, the same CLI passed 12 retrieval cases in 110.43 seconds
+and three retry and fallback cases in 46.45 seconds with local providers,
+Raft, QuePaxa and encrypted APFS fixtures. Removing the bearer key or
+replacing its inherited grant during generation stops JSON and streaming
+answer delivery. An authorized streaming hit can precede the denial.
+After key withdrawal during a rate-limited call, the primary receives no
+retry and the fallback receives no prompt. The owner can still start a
+fresh request. These cases use loopback providers.
