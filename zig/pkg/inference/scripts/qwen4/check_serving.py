@@ -231,14 +231,20 @@ def check_decode_lanes(url, model):
         for _ in range(4):
             concurrent = list(workers.map(request, countries))
             assert concurrent == serial, (concurrent, serial)
-    print("Four rounds of concurrent F16 decode matched all serial responses.", flush=True)
+    print(
+        "Four rounds of concurrent F16 decode matched all serial responses.", flush=True
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8090/ai/v1/generate")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--decode-lanes", action="store_true", help="Check four distinct concurrent requests against serial decode")
+    parser.add_argument(
+        "--decode-lanes",
+        action="store_true",
+        help="Check four distinct concurrent requests against serial decode",
+    )
     parser.add_argument("comparisons", type=Path, nargs="*")
     args = parser.parse_args()
     if args.decode_lanes:
