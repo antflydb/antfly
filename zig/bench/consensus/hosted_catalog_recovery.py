@@ -1189,11 +1189,13 @@ def measure_public_voter_crash(
     ready_to_crash = Condition(lock)
     acknowledgements = []
     in_flight = 0
+    rejected_at_cut = 0
+    unknown_after_cut = 0
     cut = None
     crash_after = clients * iterations // 2
 
     def write(key, count, alternate):
-        nonlocal in_flight
+        nonlocal in_flight, rejected_at_cut, unknown_after_cut
         deadline = time.monotonic() + 35
         started = time.monotonic_ns()
         retries = 0
@@ -1205,12 +1207,13 @@ def measure_public_voter_crash(
         payload = {"inserts": {key: document}, "sync_level": "write"}
         while (remaining := deadline - time.monotonic()) > 0:
             with lock:
-                endpoint = writer if cut is None else alternate
-                dispatched = time.monotonic_ns()
+                before_cut = cut is None
+                endpoint = writer if before_cut else alternate
                 in_flight += 1
                 if cut is None and len(acknowledgements) >= crash_after:
                     ready_to_crash.notify()
             pending = True
+            rejected = False
             try:
                 try:
                     status, body, _ = json_response(
@@ -1226,19 +1229,20 @@ def measure_public_voter_crash(
                     assert (
                         result["status"] == "committed" and result["inserted"] == 1
                     ), result
-                    finished = time.monotonic_ns()
                     with lock:
+                        finished = time.monotonic_ns()
                         # Exclude this finished request before waking the
                         # fault driver, even if the client still holds the GIL.
                         in_flight -= 1
                         pending = False
                         acknowledgements.append(
-                            (dispatched, finished, finished - started)
+                            (before_cut, finished, finished - started)
                         )
                         if cut is None and len(acknowledgements) >= crash_after:
                             ready_to_crash.notify()
                     return True, retries
                 if definite_write_rejection(status, body) is not None:
+                    rejected = True
                     retries += 1
                 else:
                     with lock:
@@ -1261,6 +1265,12 @@ def measure_public_voter_crash(
                 if pending:
                     with lock:
                         in_flight -= 1
+                        # Count attempts under the same lock as the fault.
+                        # A pre-cut rejection can lead to a post-cut retry.
+                        if rejected and before_cut and cut is not None:
+                            rejected_at_cut += 1
+                        elif not rejected and not before_cut:
+                            unknown_after_cut += 1
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
         raise TimeoutError(f"write was not admitted for {key}")
 
@@ -1337,6 +1347,7 @@ def measure_public_voter_crash(
             assert writer_process.poll() is None, (
                 "initial writer exited before the fault"
             )
+            acknowledged_at_cut = len(acknowledgements)
             inflight_at_crash = in_flight
             assert inflight_at_crash > 0, "no write attempt overlapped the fault"
             cut = time.monotonic_ns()
@@ -1345,8 +1356,8 @@ def measure_public_voter_crash(
         results = [result.result() for result in futures]
         finished = time.monotonic_ns()
 
-    pre_crash = [observed for _, observed, _ in acknowledgements if observed < cut]
-    post_crash = [observed for sent, observed, _ in acknowledgements if sent >= cut]
+    pre_crash = [observed for _, observed, _ in acknowledgements[:acknowledged_at_cut]]
+    post_crash = [observed for before, observed, _ in acknowledgements if not before]
     assert pre_crash and post_crash, (len(pre_crash), len(post_crash))
     receipts = [receipt for writes, _, _, _ in results for receipt in writes]
     timings = {
@@ -1360,6 +1371,8 @@ def measure_public_voter_crash(
         ),
         "unacknowledged_missing": sum(not row.visible for row in receipts),
         "write_attempts_in_flight_at_crash": inflight_at_crash,
+        "in_flight_definite_rejections": rejected_at_cut,
+        "post_crash_dispatched_unacknowledged": unknown_after_cut,
         "pre_crash_acknowledged": len(pre_crash),
         "post_crash_dispatched_and_acknowledged": len(post_crash),
         "ms_to_first_new_write_ack": round((min(post_crash) - cut) / 1e6, 3),

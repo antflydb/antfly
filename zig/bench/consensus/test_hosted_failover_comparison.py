@@ -317,6 +317,9 @@ class ComparisonTests(unittest.TestCase):
                 "acknowledged_writes_per_s": 45,
                 "unacknowledged_visible": 3,
                 "unacknowledged_missing": 2,
+                "post_crash_dispatched_unacknowledged": 1,
+                "unacknowledged_first_seen_cold": 1,
+                "unacknowledged_absent_cold": 1,
                 "acknowledged_write_latency": {"p99_ms": 17},
                 "strong_read_latency": {"p99_ms": 8},
                 "ms_to_first_new_write_ack": 150,
@@ -606,6 +609,37 @@ class ComparisonTests(unittest.TestCase):
         receipts[2].check_recovery([True, True])
         with self.assertRaises(AssertionError):
             receipts[2].check_recovery([False, False])
+
+    def test_crash_separates_inflight_rejection_from_uncertain_retry(self):
+        killed = Event()
+        process = Mock()
+        process.poll.return_value = None
+        process.kill.side_effect = killed.set
+        endpoints = []
+
+        def send(url, method, payload=None, *, timeout):
+            endpoints.append(url.split("/")[0])
+            if len(endpoints) == 3:
+                self.assertTrue(killed.wait(5))
+                return 429, b"write capacity exhausted", {}
+            if len(endpoints) == 4:
+                return 409, b"write outcome unknown", {}
+            return 201, b'{"status":"committed","inserted":1}', {}
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send),
+            patch(
+                "hosted_catalog_recovery.read_mixed_document", return_value=(True, {})
+            ),
+        ):
+            receipts, timing = measure_public_voter_crash(
+                "writer", ["survivor"], process, 1, 4, indexed=False
+            )
+        self.assertEqual(endpoints, ["writer"] * 3 + ["survivor"] * 2)
+        self.assertFalse(receipts[2].acknowledged)
+        self.assertEqual(timing["definite_write_retries"], 1)
+        self.assertEqual(timing["in_flight_definite_rejections"], 1)
+        self.assertEqual(timing["post_crash_dispatched_unacknowledged"], 1)
 
     def test_read_index_election_retries_only_the_same_get_within_budget(self):
         failure = b"group leader unavailable"
@@ -1094,6 +1128,9 @@ class ComparisonTests(unittest.TestCase):
             "pre_crash_acknowledged": 200,
             "post_crash_dispatched_and_acknowledged": 198,
             "write_attempts_in_flight_at_crash": 2,
+            "in_flight_definite_rejections": 0,
+            "definite_write_retries": 1,
+            "post_crash_dispatched_unacknowledged": 0,
         }
         cold = {
             "phase": "public_voter_crash_cold_verification",
@@ -1102,7 +1139,23 @@ class ComparisonTests(unittest.TestCase):
             "unacknowledged_present": 1,
             "unacknowledged_absent": 1,
         }
-        verify([measured, cold], "raft", measured["phase"])
+        report = verify([measured, cold], "raft", measured["phase"])
+        self.assertEqual(report["unacknowledged_absent_cold"], 1)
+        retried = measured | {
+            "in_flight_definite_rejections": 1,
+            "post_crash_dispatched_unacknowledged": 1,
+        }
+        delayed = cold | {"unacknowledged_present": 2, "unacknowledged_absent": 0}
+        report = verify([retried, delayed], "raft", measured["phase"])
+        self.assertEqual(report["unacknowledged_first_seen_cold"], 1)
+        for change in (
+            {"post_crash_dispatched_unacknowledged": 1},
+            {"pre_crash_acknowledged": 201},
+            {"write_attempts_in_flight_at_crash": 3},
+            {"in_flight_definite_rejections": -1},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify([measured | change, cold], "raft", measured["phase"])
         large = {"crash_payload_bytes": 65536}
         verify(
             [measured | large, cold | large],

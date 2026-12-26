@@ -133,7 +133,29 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
             == expected_operations
         ):
             raise ValueError("Incomplete recovery after data voter loss")
-        return measured
+        # A dropped connection to the killed voter and a fresh request
+        # with no definite outcome on a survivor have different causes.
+        # Require the dispatch accounting to agree with the actual cut.
+        late = measured["post_crash_dispatched_unacknowledged"]
+        early = visible + missing - late
+        rejected = measured["in_flight_definite_rejections"]
+        overlap = (
+            acknowledged
+            - measured["pre_crash_acknowledged"]
+            - measured["post_crash_dispatched_and_acknowledged"]
+        )
+        if not (
+            0 <= late <= visible + missing
+            and overlap >= 0
+            and 0 <= rejected <= measured["definite_write_retries"]
+            and early + overlap + rejected
+            == measured["write_attempts_in_flight_at_crash"]
+        ):
+            raise ValueError("Inconsistent in-flight write accounting")
+        return measured | {
+            "unacknowledged_first_seen_cold": cold["unacknowledged_present"] - visible,
+            "unacknowledged_absent_cold": cold["unacknowledged_absent"],
+        }
     if profile in METADATA_FAULTS and not (
         measured["pre_crash_acknowledged_updates"] > 0
         and measured["post_crash_dispatched_and_acknowledged_updates"] > 0
@@ -285,6 +307,11 @@ def trial_metrics(profile, measured, storage):
             ms_to_first_new_write_ack=measured["ms_to_first_new_write_ack"],
             unacknowledged_visible=measured["unacknowledged_visible"],
             unacknowledged_missing=measured["unacknowledged_missing"],
+            post_crash_dispatched_unacknowledged=measured[
+                "post_crash_dispatched_unacknowledged"
+            ],
+            unacknowledged_first_seen_cold=measured["unacknowledged_first_seen_cold"],
+            unacknowledged_absent_cold=measured["unacknowledged_absent_cold"],
         )
     else:
         metrics.update(

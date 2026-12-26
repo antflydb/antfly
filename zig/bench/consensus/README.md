@@ -33,6 +33,15 @@ flight. Data and catalog operations have separate timelines. Only confirmed
 catalog receipts contribute. A stream with fewer than two confirmations has
 no measurable gap. Neither metric measures the internal quorum commit time.
 
+For public voter loss, the verifier accounts for every write attempt in
+flight at the fault. Each attempt must have a confirmed reply, an explicit
+rejection before admission, or an unknown outcome. Only explicit rejections
+permit a retry. The report counts unknown outcomes on fresh survivor
+requests separately in `post_crash_dispatched_unacknowledged`. Cold reads
+distinguish keys first found after restart (`unacknowledged_first_seen_cold`)
+from keys still absent (`unacknowledged_absent_cold`). Absence alone does
+not establish that retrying a write is safe.
+
 Each matched report also includes `catalog_totals` for profiles that issue
 catalog DDL. Use `trials_with_retries` to find the corresponding trial logs.
 The totals separate dispatch failures, pre-admission retries by reason,
@@ -585,6 +594,14 @@ metadata engine, or `--quepaxa-data` with QuePaxa metadata. Add
 `--sql-fk-partition-owner-loss` to kill the assigned QuePaxa parent voter
 after its ready receipt. The surviving voters must adopt a different
 physical root, preserve the accepted progress, and publish both partitions.
+
+On December 25, the owner-loss scenario passed three consecutive runs
+on macOS arm64 with the stripped Debug server at `a13a429495` (SHA-256
+`c344b3cadefaf3879df65f112da3d2c0d1478a06b70b20434a6c854aa1cc925b`).
+Before `7673934093`, nested catalog projection exhausted a metadata
+worker’s 16 MiB stack during recovery. The surviving voter then timed
+out without quorum. Debug catalog workers now use 32 MiB. The fixture
+checks for unexpected voter exits during publication and before restart.
 
 Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
 the backend selectors shown for `--sql-session` to check distributed
