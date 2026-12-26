@@ -158,3 +158,45 @@ behavior.
   evidence suites passed 677 tests.
 - The saved kind report replayed consistently after the merge. Its binary
   predates the provider changes. The drill did not contact cloud services.
+
+### Simultaneous restart and distributed reads
+
+- At `c8d3350967`, macOS arm64 with Zig 0.17.0 stripped Debug passed
+  seven owner admission tests, 44 QuePaxa HTTP tests and five mounted
+  table cases. The CLI built in 84/84 steps. The admission test retains
+  one read quorum across two writer deferrals and proves the original
+  one-entry budget still stops the read before snapshot capture.
+- With binary SHA-256
+  `1610d4362fb802e0867ad3e9636607c2ea3aec065a4f727ece19ee90814ab76f`,
+  the 300-row simultaneous QuePaxa mixed-index drill on encrypted APFS
+  passed in 376 seconds on spiderbeetle. The other Mac stalled during
+  fixture loading under memory pressure, before voter loss. This is one
+  complete simultaneous pass. Repeatability remains open.
+- The same build passed the encrypted restore after metadata quorum loss
+  and relational index recovery through three- and five-voter merges.
+  The six-node restore verified local rows but failed the public scan
+  twice with HTTP 503. The streaming coordinator attempted local read
+  barriers for shards hosted only on other nodes.
+- At `7d81254ce8`, the same stripped Debug configuration on spiderbeetle
+  built all 84 steps. Binary SHA-256
+  `39e03475d8e5f9238410a371a2ef666651b47adc74b6f7cdc5f722bcf0467217`
+  passed six focused cases in 261 seconds. The six-node restore now checks
+  IDs, title projections, global limits and exclusive continuation through
+  distributed reads. Each gateway in the encrypted six-voter QuePaxa
+  fixtures returned the exact authorized document or relational projection
+  before restart, after cold restart and after policy disablement. Unsupported
+  document projections under a relational policy returned HTTP 409 without
+  rows. The three-voter Raft and QuePaxa policy cases and encrypted tenant
+  grant withdrawal also passed.
+- Signed document scan pages now have a 16 MiB response budget at both
+  the internal owner and public gateway. Both defer HTTP success until
+  authorization and page collection finish. Ordinary document scans stream
+  directly. The limit covers encoded output. Process memory also includes
+  per-owner and transport buffers.
+- The same build passed four of five encrypted QuePaxa graph cases on
+  the first run. Both graph source qualifier cases and the single-shard
+  and prepopulated three-shard ranked graph cases passed. The other
+  three-shard case stopped during setup before grant assertions. Two
+  generator calls succeeded, but the origin artifact was unavailable
+  and one worker reported 59 `StorageKernelFailure` events. The isolated
+  rerun passed in 81 seconds. Publication repeatability remains open.
