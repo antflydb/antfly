@@ -1874,6 +1874,9 @@ test "immutable log observation resume releases scratch and owned roots on every
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Fixture.run, .{ log, auth, plan, ObservationResponse{ .key = key, .body = value.body } });
-    try std.testing.checkAllAllocationFailures(a, Fixture.run, .{ log, auth, end, ObservationResponse{ .key = try log.observationKey(m, auth, end), .body = null } });
+    // An arena grows in place when the neighbouring memory happens to be free,
+    // which changes the allocation count between runs. Refuse that growth.
+    var fixed = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(fixed.allocator(), Fixture.run, .{ log, auth, plan, ObservationResponse{ .key = key, .body = value.body } });
+    try std.testing.checkAllAllocationFailures(fixed.allocator(), Fixture.run, .{ log, auth, end, ObservationResponse{ .key = try log.observationKey(m, auth, end), .body = null } });
 }

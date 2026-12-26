@@ -88,6 +88,7 @@ remote `standby` administration.
 | Value | Connection policy |
 | --- | --- |
 | `hybrid_on_tls` (default) | Allows explicit HTTP. HTTPS requires TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024. |
+| `prefer_hybrid` | Allows explicit HTTP. HTTPS requires TLS 1.3, offers the hybrid groups first and accepts a classical group. |
 | `compatible` | Permits HTTP, classical TLS key exchange, and TLS 1.2. |
 | `require_hybrid` | Requires HTTPS and TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024. |
 | `require_mlkem1024` | Requires HTTPS and TLS 1.3 with SecP384r1MLKEM1024. |

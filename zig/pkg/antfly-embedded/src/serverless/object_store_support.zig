@@ -190,13 +190,22 @@ pub const OpenedObjectStore = struct {
         return try initRemoteUriWithS3AndOpenOptions(alloc, uri, file_bucket, null, options);
     }
 
-    /// Opens an existing S3 namespace without creating a missing bucket. This
-    /// is the only safe constructor for destructive cleanup: a missing bucket
-    /// must be observed as an error, not manufactured into an empty success.
-    pub fn initExistingS3RemoteUri(alloc: Allocator, uri: []const u8) !OpenedObjectStore {
-        var value = try remote_uri.bucketPathFromS3UriAlloc(alloc, uri);
-        defer value.deinit(alloc);
-        return try initExistingS3UriWithOptions(alloc, value.bucket, value.prefix, null);
+    /// Opens an existing remote namespace without creating a missing bucket.
+    /// This is the only safe constructor for destructive cleanup: a missing
+    /// bucket must be observed as an error, not manufactured into an empty
+    /// success.
+    pub fn initExistingRemoteUri(alloc: Allocator, uri: []const u8) !OpenedObjectStore {
+        var parsed = try remote_uri.parseAlloc(alloc, uri);
+        defer switch (parsed) {
+            .file => |value| alloc.free(value),
+            .s3, .gcs, .azure => |*value| value.deinit(alloc),
+        };
+        return switch (parsed) {
+            .file => error.UnsupportedRemoteUri,
+            .s3 => |value| try initExistingS3UriWithOptions(alloc, value.bucket, value.prefix, null),
+            .gcs => |value| try initGcsUriWithOptions(alloc, value.bucket, value.prefix, .{ .ensure_bucket = false }),
+            .azure => |value| try initAzureUriWithOptions(alloc, value.bucket, value.prefix, null, .{ .ensure_bucket = false }),
+        };
     }
 
     pub fn initRemoteUriWithS3Options(

@@ -6344,6 +6344,9 @@ test "TLS PQ policy enforces the selected group against OpenSSL" {
         .{ .group = "X25519MLKEM768", .policy = .hybrid_on_tls, .accepted = true },
         .{ .group = "P-256", .policy = .hybrid_on_tls, .accepted = false },
         .{ .group = "P-256", .policy = .hybrid_on_tls, .accepted = false, .tls12 = true },
+        .{ .group = "X25519MLKEM768:P-256", .policy = .prefer_hybrid, .accepted = true },
+        .{ .group = "P-256", .policy = .prefer_hybrid, .accepted = true },
+        .{ .group = "P-256", .policy = .prefer_hybrid, .accepted = false, .tls12 = true },
         .{ .group = "SecP384r1MLKEM1024", .policy = .require_mlkem1024, .accepted = true },
         .{ .group = "X25519MLKEM768", .policy = .require_hybrid, .accepted = true },
         .{ .group = "X25519MLKEM768", .policy = .require_mlkem1024, .accepted = false },
@@ -6385,7 +6388,7 @@ test "TLS PQ policy enforces the selected group against OpenSSL" {
         if (case.accepted) {
             const negotiated = event.info orelse return error.MissingHandshakeInfo;
             try std.testing.expectEqual(if (case.tls12) std.crypto.tls.ProtocolVersion.tls_1_2 else .tls_1_3, negotiated.version);
-            try std.testing.expectEqualStrings(if (std.mem.eql(u8, case.group, "P-256")) "secp256r1" else case.group, negotiated.groupName());
+            try std.testing.expectEqualStrings(if (std.mem.eql(u8, case.group, "P-256")) "secp256r1" else std.mem.sliceTo(case.group, ':'), negotiated.groupName());
         }
         if (case.policy.requiresTls()) try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("http://127.0.0.1/", .{}));
     }
