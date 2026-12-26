@@ -1414,7 +1414,7 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
             "engine": "quepaxa",
         }
 
-        def admit(index, placement, token, *, authenticate=True):
+        def admit(index, placement, token, *, authenticate=True, sync_level="write"):
             headers = internal_service_headers() if authenticate else {}
             headers["X-Antfly-Online-Merge-Remaining-Ms"] = "5000"
             return session.post(
@@ -1429,6 +1429,7 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
                     },
                     "batch_json": json.dumps(
                         {
+                            "sync_level": sync_level,
                             "_merge_checkpoint": {"kind": "online_source_v4"},
                             "_online_source": {"admit": {"scope": bound}},
                         }
@@ -1462,6 +1463,9 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
             timeout=8,
         )
         assert denied.status_code == 403, denied.text
+        # Proposal acceptance alone cannot authorize a donor mutation.
+        proposal = admit(owner_index, placement, token, sync_level="propose")
+        assert proposal.status_code == 400, proposal.text
         unplanned = admit(owner_index, placement, token)
         assert unplanned.status_code in (409, 503, 504), unplanned.text
 
