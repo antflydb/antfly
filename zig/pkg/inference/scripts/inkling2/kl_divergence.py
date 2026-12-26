@@ -14,13 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""KL divergence and perplexity between Inkling 2 logits dumps.
+"""KL divergence and perplexity between teacher-forced logits dumps.
 
 Reads files written by `antfly-inference-inkling2-logits` (`INK2LGT1`: per
 chunk, the full-vocabulary logits after each of the first context-1 tokens)
-and compares a base against a test the way llama.cpp's
-`llama-perplexity --kl-divergence` does, but with exact full-vocabulary
-log-probabilities in float64:
+or `antfly-inference-gemma4-logits` (`G4LOGIT1`: the same from a first row
+on, by default llama.cpp's second half) and compares a base against a test
+the way llama.cpp's `llama-perplexity --kl-divergence` does, but with exact
+full-vocabulary log-probabilities in float64:
 
   compare BASE TEST            KL(base || test), same top token, perplexities
   llama BASE LLAMA.kld         base against a llama.cpp base-logits file
@@ -29,6 +30,11 @@ log-probabilities in float64:
                                `llama-perplexity --kl-divergence`
   vllm BASE VLLM.npz           base against vLLM prompt_logprobs (top-k)
   vllm-llama LLAMA.kld VLLM.npz  a llama.cpp base-logits file against vLLM
+  llama-base LLAMA.kld TEST    a llama.cpp base-logits file (for example a
+                               BF16 GGUF's) as the base against a dump
+  tokens LLAMA.kld OUT.i32     llama.cpp's token ids (BOS at each chunk's
+                               start included) as little-endian i32, the
+                               input of antfly-inference-gemma4-logits
 
 Two position sets are reported: "half" (positions context/2 .. context-2 of
 each chunk, predicting the second half; llama.cpp's set, 255 a chunk at 512)
@@ -45,22 +51,29 @@ import sys
 import numpy as np
 
 MAGIC = b"INK2LGT1"
+MAGIC_G4 = b"G4LOGIT1"
 
 
 class Dump:
     def __init__(self, path):
         with open(path, "rb") as f:
-            head = f.read(24)
-        if head[:8] != MAGIC:
-            raise SystemExit(f"{path}: not an INK2LGT1 file")
+            head = f.read(28)
+        if head[:8] == MAGIC:
+            header = 24
+            self.first_row = 0
+        elif head[:8] == MAGIC_G4:
+            header = 28
+            (self.first_row,) = struct.unpack("<I", head[24:28])
+        else:
+            raise SystemExit(f"{path}: not an INK2LGT1 or G4LOGIT1 file")
         self.context, self.vocab, self.chunks, self.rows = struct.unpack(
             "<4I", head[8:24]
         )
-        if self.rows != self.context - 1:
+        if self.rows != self.context - 1 - self.first_row:
             raise SystemExit(f"{path}: bad header")
         n_tokens = self.chunks * self.context
-        self.tokens = np.fromfile(path, dtype="<i4", count=n_tokens, offset=24)
-        offset = 24 + 4 * n_tokens
+        self.tokens = np.fromfile(path, dtype="<i4", count=n_tokens, offset=header)
+        offset = header + 4 * n_tokens
         self.logits = np.memmap(
             path,
             dtype="<f4",
@@ -71,6 +84,12 @@ class Dump:
 
     def chunk_tokens(self, c):
         return self.tokens[c * self.context : (c + 1) * self.context]
+
+    def positions(self, start, end):
+        """Logits of chunk positions [start, end) as a row slice."""
+        if start < self.first_row or end > self.context - 1:
+            raise SystemExit("dump does not hold those positions")
+        return slice(start - self.first_row, end - self.first_row)
 
 
 def log_softmax(x):
@@ -144,18 +163,22 @@ def compare(base, test, label, block):
     if not np.array_equal(base.tokens[:n], test.tokens[:n]):
         raise SystemExit("dumps were made from different tokens")
     rows = new_rows()
+    first = max(base.first_row, test.first_row)
     for c in range(chunks):
         targets_all = base.chunk_tokens(c)[1:]
-        for s in range(0, base.rows, block):
-            e = min(base.rows, s + block)
+        for s in range(first, base.context - 1, block):
+            e = min(base.context - 1, s + block)
             add_rows(
                 rows,
                 np.arange(s, e),
-                log_softmax(base.logits[c, s:e]),
-                log_softmax(test.logits[c, s:e]),
+                log_softmax(base.logits[c, base.positions(s, e)]),
+                log_softmax(test.logits[c, test.positions(s, e)]),
                 targets_all[s:e],
             )
-    return report(rows, base.context, label)
+    result = report(rows, base.context, label)
+    if first > 0:
+        result["all"] = None
+    return result
 
 
 def read_llama(path):
@@ -189,7 +212,7 @@ def compare_llama(base, path, label):
     rows = new_rows()
     first = n_ctx // 2
     for c in range(chunks):
-        lp_base = log_softmax(base.logits[c, first : n_ctx - 1])
+        lp_base = log_softmax(base.logits[c, base.positions(first, n_ctx - 1)])
         lp_test = llama_logprobs(data[c], n_vocab)
         add_rows(
             rows,
@@ -204,6 +227,35 @@ def compare_llama(base, path, label):
     return result
 
 
+def compare_llama_base(path, test, label):
+    """A llama.cpp base-logits file as the base, a dump as the test."""
+    n_ctx, n_vocab, n_chunk, tokens, data = read_llama(path)
+    if n_ctx != test.context or n_vocab != test.vocab:
+        raise SystemExit("llama.cpp file differs in context or vocabulary")
+    chunks = min(n_chunk, test.chunks)
+    if not np.array_equal(tokens[: chunks * n_ctx], test.tokens[: chunks * n_ctx]):
+        raise SystemExit("the dump was made from different tokens")
+    rows = new_rows()
+    first = n_ctx // 2
+    for c in range(chunks):
+        add_rows(
+            rows,
+            np.arange(first, n_ctx - 1),
+            llama_logprobs(data[c], n_vocab),
+            log_softmax(test.logits[c, test.positions(first, n_ctx - 1)]),
+            test.chunk_tokens(c)[first + 1 :],
+        )
+    result = report(rows, n_ctx, label)
+    result["all"] = None
+    return result
+
+
+def write_tokens(path, out):
+    _, _, _, tokens, _ = read_llama(path)
+    tokens.astype("<i4").tofile(out)
+    return {"wrote": out, "tokens": int(len(tokens))}
+
+
 def write_llama(base, path):
     nv = 2 * ((base.vocab + 1) // 2) + 4
     first = base.context // 2
@@ -212,7 +264,10 @@ def write_llama(base, path):
         f.write(struct.pack("<Iii", base.context, base.vocab, base.chunks))
         f.write(base.tokens.astype("<i4").tobytes())
         for c in range(base.chunks):
-            x = np.asarray(base.logits[c, first : base.context - 1], dtype=np.float32)
+            x = np.asarray(
+                base.logits[c, base.positions(first, base.context - 1)],
+                dtype=np.float32,
+            )
             out = np.zeros((x.shape[0], nv), dtype="<u2")
             # llama.cpp's log_softmax (tools/perplexity/perplexity.cpp), in f32.
             mx = x.max(axis=1)
@@ -333,7 +388,16 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "mode", choices=["compare", "llama", "write-llama", "vllm", "vllm-llama"]
+        "mode",
+        choices=[
+            "compare",
+            "llama",
+            "write-llama",
+            "vllm",
+            "vllm-llama",
+            "llama-base",
+            "tokens",
+        ],
     )
     parser.add_argument("base")
     parser.add_argument("other")
@@ -343,6 +407,18 @@ def main():
     if args.mode == "vllm-llama":
         json.dump(
             compare_vllm_llama(args.base, args.other, args.label), sys.stdout, indent=1
+        )
+        print()
+        return
+    if args.mode == "tokens":
+        json.dump(write_tokens(args.base, args.other), sys.stdout, indent=1)
+        print()
+        return
+    if args.mode == "llama-base":
+        json.dump(
+            compare_llama_base(args.base, Dump(args.other), args.label),
+            sys.stdout,
+            indent=1,
         )
         print()
         return
