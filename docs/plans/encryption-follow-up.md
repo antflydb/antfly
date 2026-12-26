@@ -461,3 +461,40 @@ behavior.
   earlier timeouts during concurrent loading and ranking remain relevant
   to clients that query before publication. Debug repeatability, live
   cloud recovery and deployed transport qualification remain open.
+
+### Stopped graph inventory and frozen Raft replacement
+
+- The branch already included main through `83f24bc1b5`. On spiderbeetle,
+  a stripped Debug CLI at `022138ad43` passed
+  `test_raft_encrypted_frozen_checkpoint_installs_on_replacement` on
+  encrypted APFS in 164 seconds. The replacement installed the frozen
+  checkpoint and participated in the first cold quorum read. The test
+  also checked independent rewrap of a retained snapshot. Its COMMIT
+  handler observes the original transaction ID on unknown completion.
+  This pass alone does not establish that the unknown outcome occurred.
+- At `619621844c`, restart and mounted inventory account for partial
+  rewrite frames under the target table key, including retained siblings.
+  Inventory checks scope, receipt and framing. The engine authenticates
+  the payload on resume.
+- At `5513f7d291`, the replacement drill reconciles graph manifests,
+  controls and payloads against each physical generation. Both directions
+  must be present in one generation per primary. The fixture includes a
+  partial repair shadow and a frozen owner. The 21 local suites passed
+  5,233 tests and 147 subtests using the existing local CLI and library.
+  A separate, overlapping inventory and transport run passed 876 tests.
+  These checks do not attest to any deployed endpoint or cloud backup.
+- The stripped Debug `antfly-row-filter-test` and `sql-test` targets
+  passed all 64 build steps at `1de4816082` on spiderbeetle. The two
+  authorization runs passed 32 and 59 tests, including wildcard siblings
+  of named generated fields. The main SQL run passed 2,009 cases, with
+  four opt-in benchmarks skipped. Prepared primary-key bounds now resolve
+  typed arguments per invocation. The first full run exposed outdated
+  mutation admission expectations. The regression now checks source
+  facts separately from scope discovery. Local architecture checks passed
+  178 tests and 857 subtests.
+- The encrypted APFS `quepaxa-chunked` lost-volume drill passed in
+  163 seconds on spiderbeetle with the new graph inventory assertions
+  from `5513f7d291`. Both cluster drills used the CLI built at
+  `022138ad43`, before the separately tested SQL and authorization edits.
+  The chunked scenario covers graph, text and generated index recovery.
+  It does not establish repeatability of the larger mixed profile.
