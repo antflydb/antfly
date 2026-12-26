@@ -7369,9 +7369,29 @@ def _check_vector_probes(
     fixture_seed=None,
     previous_hits=None,
     timeout_s=45,
+    loaded_profiles=None,
 ):
     def matches(api, name, vector, expected, observations):
         try:
+            if loaded_profiles is not None:
+                # Missing content still needs a durable skip from the
+                # generated producer. A routed vector query waits on the
+                # same publication. Poll its coverage before ranking.
+                status = session.get(
+                    f"{api}/tables/{table}/indexes/generated", timeout=5
+                )
+                if status.status_code in (404, 409, 503):
+                    observations.append(("coverage", status.status_code))
+                    return False
+                coverage = _check_response(status)["status"].get("coverage") or {}
+                fields = ("source_total", "covered", "skipped", "produced")
+                counts = tuple(
+                    value if type(value := coverage.get(field)) is int else None
+                    for field in fields
+                )
+                if counts != (loaded_profiles,) * 3 + (0,):
+                    observations.append(("coverage", counts))
+                    return False
             response = session.post(
                 f"{api}/tables/{table}/query",
                 json={"embeddings": {name: vector}, "indexes": [name], "limit": 2},
@@ -7420,6 +7440,53 @@ def _check_vector_probes(
                     f"{api} {name} {fixture_seed=} rank, previous winner, scores "
                     f"{observations[-8:]}, replay={[_replay_observation(path) for path in logs]}"
                 )
+
+
+def test_mixed_profile_probe_waits_for_skip_coverage_then_checks_rank(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def response(payload):
+        reply = requests.Response()
+        reply.status_code = 200
+        reply._content = json.dumps(payload).encode()
+        return reply
+
+    def status(url, *, timeout):
+        assert url.endswith("/indexes/generated")
+        calls.append("status")
+        count = 31 if len(calls) == 1 else 32
+        return response(
+            {
+                "status": {
+                    "coverage": dict(
+                        source_total=32, covered=count, skipped=count, produced=0
+                    )
+                }
+            }
+        )
+
+    def rank(url, *, json, timeout):
+        assert url.endswith("/query") and json["indexes"] == ["profiles"]
+        calls.append("rank")
+        return response({"responses": [{"hits": {"hits": [{"_id": "expected"}]}}]})
+
+    def poll(fn, *, timeout_s):
+        assert timeout_s == 120
+        assert not fn() and calls == ["status"]
+        return fn()
+
+    monkeypatch.setitem(_check_vector_probes.__globals__, "wait_until", poll)
+    _check_vector_probes(
+        SimpleNamespace(data_api_urls=["api"]),
+        SimpleNamespace(get=status, post=rank),
+        "table",
+        [("profiles", [0.0], "expected")],
+        timeout_s=120,
+        loaded_profiles=32,
+    )
+    assert calls == ["status", "status", "rank"]
 
 
 def _verify_vector_files(binary, primary, owner, ring, *additional):
@@ -9359,6 +9426,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
                     [("profiles", _leann_vector(offset), page[0])],
                     apis=[writer],
                     timeout_s=120,
+                    loaded_profiles=offset + len(page)
+                    if cluster.backend == "quepaxa"
+                    else None,
                 )
         profile_probes = [
             ("profiles", _leann_vector(i), profile_keys[i])
