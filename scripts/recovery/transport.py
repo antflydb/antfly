@@ -24,6 +24,10 @@ controls. An endpoint is the expected TLS authority including its port.
 For virtual hosts, pin server_spki_sha256 (lowercase SHA-256 of the leaf's
 DER SubjectPublicKeyInfo) and alpn_protocol (the selected protocol, such as
 postgresql or h2). Supply independent observations on each applicable hop.
+To qualify one request across terminating proxies, pin the same probe_id
+on every hop on its route. Use a unique ID per request. Supply the observed
+probe_id and a distinct connection_id on each leg. Without probe_id the
+receipt qualifies individual links only.
 
 This offline check cannot authenticate unsigned telemetry, discover omitted
 paths, or establish that an untested client enforces the same policy.
@@ -61,6 +65,7 @@ _OPTIONAL_PINS = {
     "cipher_suite",
     "mutual_tls",
     "alpn_protocol",
+    "probe_id",
     *_DIGESTS,
     *_INSTANCES,
 }
@@ -163,6 +168,11 @@ def _verified_endpoints(hop, row, instances):
         ):
             raise ValueError(f"unverified alpn_protocol for {hop['id']}")
         pins["alpn_protocol"] = protocol
+    if "probe_id" in hop or "probe_id" in row:
+        probe = hop.get("probe_id")
+        if not _text(probe) or row.get("probe_id") != probe:
+            raise ValueError(f"unverified probe_id for {hop['id']}")
+        pins["probe_id"] = probe
     for field in _INSTANCES:
         if field not in hop and field not in row:
             continue
@@ -244,10 +254,21 @@ def _issuer_rotation(hop, row, observed):
 
 def _check_paths(hops, proxies):
     """Each proxy build needs an origin and destination on the same channel."""
-    if not proxies:
-        return
     incoming, outgoing = defaultdict(list), defaultdict(list)
+    origins, terminals = set(), set()
     for hop in hops:
+        probe = hop.get("probe_id")
+        if probe is not None:
+            # A single request has one origin and one terminal even if
+            # the same proxy serves several applications on this channel.
+            if hop["client"] not in proxies:
+                if probe in origins:
+                    raise ValueError("multiple origins for transport probe")
+                origins.add(probe)
+            if hop["server"] not in proxies:
+                if probe in terminals:
+                    raise ValueError("multiple terminals for transport probe")
+                terminals.add(probe)
         # During rollout the same endpoint can serve several builds. A
         # successful upstream connection from the predecessor says nothing
         # about whether the replacement negotiates the required policy.
@@ -256,13 +277,17 @@ def _check_paths(hops, proxies):
             hop["client"],
             hop.get("client_build_sha256"),
             hop.get("client_instance_id"),
+            probe,
         )
         server = (
             hop["channel"],
             hop["server"],
             hop.get("server_build_sha256"),
             hop.get("server_instance_id"),
+            probe,
         )
+        if probe is not None and (server in incoming or client in outgoing):
+            raise ValueError("branching transport probe")
         incoming[server].append(client)
         outgoing[client].append(server)
     nodes = incoming.keys() | outgoing.keys()
@@ -335,6 +360,14 @@ def verify(plan, evidence, now=None):
                 raise ValueError(f"invalid {control} observation for {name}")
         if "server_signature" in row and not _text(row["server_signature"]):
             raise ValueError(f"invalid server_signature observation for {name}")
+        # The normalized collector can also report a signature when only
+        # key exchange is pinned. Do not accept contradictory controls.
+        if (
+            row.get("classical_signature_rejected")
+            and "server_signature" in row
+            and row["server_signature"] not in ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87")
+        ):
+            raise ValueError(f"unverified non-classical signature for {name}")
         group = row.get("key_exchange")
         if group == "X25519MLKEM768" and row.get("mlkem768_rejected"):
             raise ValueError(f"negotiated and rejected ML-KEM-768 for {name}")

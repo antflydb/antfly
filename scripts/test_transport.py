@@ -708,3 +708,122 @@ def test_transport_pins_both_mounts_before_decoding_plan(
     assert main() == 1
     result = capsys.readouterr()
     assert not result.out and "changed before reading" in result.err
+
+
+@pytest.mark.parametrize(
+    "signature", ["RSA", "rsa_pss_rsae_sha256", "ECDSA", "Ed25519"]
+)
+def test_classical_signature_cannot_also_be_rejected(inputs, signature):
+    plan, evidence = inputs
+    ingress = evidence["hops"][0]
+    ingress.update(server_signature=signature, classical_signature_rejected=False)
+    verify(plan, evidence, NOW)
+    ingress["classical_signature_rejected"] = True
+    with pytest.raises(ValueError, match="signature"):
+        verify(plan, evidence, NOW)
+
+
+@pytest.fixture
+def routes(rotation):
+    plan, evidence = rotation
+    # The same proxy and protocol serve two applications on one listener.
+    # The clients and backend authorities differ, as do their TLS sessions.
+    for doc in rotation:
+        for row in list(doc["hops"]):
+            row.update(probe_id="read-docs")
+            peer = dict(row, id=row["id"] + "-other", probe_id="read-logs")
+            if row["id"] == "ingress":
+                peer.update(client="python-sdk")
+            else:
+                peer.update(server="voter9", endpoint="logs.example.org:8443")
+                del peer["issuer_rotation"]
+            if doc is evidence:
+                peer["connection_id"] += "-other"
+            doc["hops"].append(peer)
+    return plan, evidence
+
+
+def test_proxy_route_observations_bind_issuer_transition_to_one_request(routes):
+    plan, evidence = routes
+    evidence["hops"].reverse()
+    verified = verify(plan, evidence, NOW)["verified_hops"]
+    assert [row["probe_id"] for row in verified] == ["read-docs"] * 2 + [
+        "read-logs"
+    ] * 2
+    assert "issuer_rotation" in verified[1]
+    assert "issuer_rotation" not in verified[3]
+    evidence["hops"][0]["probe_id"], evidence["hops"][2]["probe_id"] = (
+        evidence["hops"][2]["probe_id"],
+        evidence["hops"][0]["probe_id"],
+    )
+    with pytest.raises(ValueError, match="probe_id"):
+        verify(plan, evidence, NOW)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("bad", [None, False, "  ", "other"])
+def test_probe_id_requires_explicit_independent_observation(routes, side, bad):
+    hop = routes[side]["hops"][0]
+    hop["probe_id"] = bad
+    with pytest.raises(ValueError, match="probe_id"):
+        verify(*routes, NOW)
+    del hop["probe_id"]
+    with pytest.raises(ValueError, match="probe_id"):
+        verify(*routes, NOW)
+
+
+@pytest.mark.parametrize("fault", ["partial", "fork", "split", "two_channels"])
+def test_proxy_probe_cannot_borrow_a_leg_from_another_route(routes, fault):
+    for doc in routes:
+        incoming, backend, other, second = doc["hops"]
+        if fault == "partial":
+            del backend["probe_id"]
+        elif fault == "fork":
+            second["probe_id"] = backend["probe_id"]
+            doc["hops"].remove(other)
+        elif fault == "split":
+            incoming["probe_id"] = "missing-leg"
+        else:
+            other["probe_id"] = second["probe_id"] = incoming["probe_id"]
+            other["channel"] = second["channel"] = "pgwire"
+    with pytest.raises(ValueError, match="proxy|probe"):
+        verify(*routes, NOW)
+
+
+def test_probe_cannot_join_two_direct_paths(inputs):
+    plan, evidence = inputs
+    plan["proxies"] = []
+    for doc in inputs:
+        doc["hops"][0]["probe_id"] = "read-docs"
+    assert "probe_id" not in verify(plan, evidence, NOW)["verified_hops"][1]
+    for doc in inputs:
+        doc["hops"][1]["probe_id"] = "read-docs"
+    with pytest.raises(ValueError, match="probe"):
+        verify(plan, evidence, NOW)
+
+
+def test_probe_rejects_branch_and_merge_between_proxies(inputs):
+    plan, evidence = inputs
+    plan["proxies"].append("sidecar")
+    for doc in inputs:
+        ingress, backend = doc["hops"]
+        ingress["probe_id"] = backend["probe_id"] = "read-docs"
+        backend["client"] = "sidecar"
+        bridge = dict(
+            ingress,
+            id="bridge",
+            client="proxy",
+            server="sidecar",
+            endpoint="sidecar.example.org:9443",
+        )
+        if doc is evidence:
+            bridge["connection_id"] = "bridge-1"
+        doc["hops"].append(bridge)
+    assert len(verify(plan, evidence, NOW)["verified_hops"]) == 3
+    for doc in inputs:
+        duplicate = dict(doc["hops"][-1], id="bridge2")
+        if doc is evidence:
+            duplicate["connection_id"] = "bridge-2"
+        doc["hops"].append(duplicate)
+    with pytest.raises(ValueError, match="branching transport probe"):
+        verify(plan, evidence, NOW)
