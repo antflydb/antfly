@@ -888,3 +888,61 @@ fn checkPortableAuthSeed(split: bool) !void {
         materializePortableSeedToPath(alloc, wrong_target, "seed-auth-8", artifact),
     );
 }
+
+test "usermgr.uncertain API key deletion denies reads and seed capture until retry" {
+    const Fault = struct {
+        fn unavailable(_: *anyopaque, _: []const u8) !bool {
+            return error.StoreUnavailable;
+        }
+        fn lostReply(ptr: *anyopaque, id: []const u8) !bool {
+            _ = try StorageUserStore.deleteApiKey(ptr, id);
+            return error.StoreUnavailable;
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |lost_reply| {
+        var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+        defer backend.close();
+        var runtime = try backend.runtimeNamespaceStore(a);
+        defer runtime.deinit();
+        var users = StorageUserStore.init(a, runtime);
+        var policies = StorageCasbinAdapter.init(a, runtime);
+        var manager = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+        defer manager.deinit();
+        var user = try manager.createUser("reader", "initial", &.{});
+        defer user.deinit(a);
+        var key = try manager.createApiKey("reader", "limited", &.{}, &.{}, null);
+        defer key.deinit(a);
+        const id = key.key.key_id;
+        var sibling = try manager.createApiKey("reader", "second", &.{}, &.{}, null);
+        defer sibling.deinit(a);
+        var broken = manager.store.vtable.*;
+        broken.delete_api_key = if (lost_reply) Fault.lostReply else Fault.unavailable;
+        manager.store.vtable = &broken;
+        try std.testing.expectError(error.StoreUnavailable, manager.deleteApiKey("reader", id));
+        try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(id, key.key_secret));
+        try std.testing.expectError(error.ApiKeyNotFound, manager.deleteApiKey("other", id));
+        try std.testing.expectError(error.StoreUnavailable, manager.deleteUser("reader"));
+        _ = try manager.currentUserInstance("reader");
+        try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(sibling.key.key_id, sibling.key_secret));
+        {
+            var lease = manager.acquireSeedCaptureLease();
+            defer lease.release();
+            try std.testing.expectError(error.ApiKeyRevocationPending, manager.exportPortableSeedWithLease(a, "generation", &lease));
+        }
+        manager.store = users.iface();
+        if (lost_reply) {
+            try manager.deleteUser("reader");
+        } else {
+            try manager.deleteApiKey("reader", id);
+            try manager.deleteApiKey("reader", sibling.key.key_id);
+        }
+        try std.testing.expectEqual(@as(usize, 0), manager.pending_key_deletes.count());
+        try std.testing.expectError(error.ApiKeyNotFound, manager.deleteApiKey("reader", id));
+        var reopened = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+        defer reopened.deinit();
+        try std.testing.expectError(error.ApiKeyNotFound, reopened.validateApiKey(id, key.key_secret));
+        try std.testing.expectError(error.ApiKeyNotFound, reopened.validateApiKey(sibling.key.key_id, sibling.key_secret));
+        if (lost_reply) try std.testing.expectError(error.UserNotFound, reopened.currentUserInstance("reader"));
+    }
+}

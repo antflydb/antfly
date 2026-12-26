@@ -522,6 +522,9 @@ pub const UserManager = struct {
     /// A bool result keeps errors inside their originating runtime archive.
     personal_grant_revoker: ?struct { ptr: *anyopaque, revoke_fn: *const fn (*anyopaque, [16]u8) bool } = null,
     api_keys: std.StringHashMapUnmanaged(ApiKeyRecord) = .{},
+    // An uncertain delete must stay out of every credential lookup while
+    // remaining retryable by the same owner. Retain only the ID and username.
+    pending_key_deletes: std.StringHashMapUnmanaged([]u8) = .{},
     mutation_mutex: std.Io.Mutex = .init,
     // Local role-graph revision for statement admission. It is deliberately
     // not a distributed revocation oracle: already admitted statements have
@@ -725,6 +728,7 @@ pub const UserManager = struct {
         lease: *const SeedCaptureLease,
     ) ![]u8 {
         if (lease.manager != self) return error.InvalidAuthSeedCaptureLease;
+        if (self.pending_key_deletes.count() != 0) return error.ApiKeyRevocationPending;
         return try self.store.exportPortableSeed(alloc, generation);
     }
 
@@ -807,6 +811,12 @@ pub const UserManager = struct {
             entry.value_ptr.deinit(self.alloc);
         }
         self.api_keys.deinit(self.alloc);
+        var pending = self.pending_key_deletes.iterator();
+        while (pending.next()) |entry| {
+            self.alloc.free(entry.key_ptr.*);
+            self.alloc.free(entry.value_ptr.*);
+        }
+        self.pending_key_deletes.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -1170,9 +1180,29 @@ pub const UserManager = struct {
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
         const instance_id = self.user_instances.get(username) orelse return error.UserNotFound;
+        // Keep the owner present until every key is durably gone. Otherwise
+        // a failed cascade can orphan credentials across username reuse.
+        var owned_key_ids = std.ArrayList([]const u8).empty;
+        defer owned_key_ids.deinit(self.alloc);
+        var pending = self.pending_key_deletes.iterator();
+        while (pending.next()) |entry| {
+            if (std.mem.eql(u8, entry.value_ptr.*, username))
+                try owned_key_ids.append(self.alloc, entry.key_ptr.*);
+        }
+        const already_pending = owned_key_ids.items.len;
+        var api_key_it = self.api_keys.iterator();
+        while (api_key_it.next()) |entry| {
+            if (std.mem.eql(u8, entry.value_ptr.key.username, username))
+                try owned_key_ids.append(self.alloc, entry.key_ptr.*);
+        }
+        const active = owned_key_ids.items[already_pending..];
+        try self.pending_key_deletes.ensureUnusedCapacity(self.alloc, @intCast(active.len));
         if (self.personal_grant_revoker) |revoker| {
             if (!revoker.revoke_fn(revoker.ptr, instance_id)) return error.PersonalGrantRevocationFailed;
         }
+        // Stop admission for every sibling before the first fallible store call.
+        for (active) |key_id| self.stageKeyDeleteAssumeCapacity(key_id);
+        for (owned_key_ids.items) |key_id| try self.deleteApiKeyUnlocked(username, key_id);
         const removed = self.users.fetchRemove(username) orelse return error.UserNotFound;
         if (self.user_instances.fetchRemove(username)) |instance| self.alloc.free(instance.key);
         defer {
@@ -1185,17 +1215,6 @@ pub const UserManager = struct {
         }
         _ = try self.store.deleteUser(username);
         self.role_revision +|= 1;
-        var owned_key_ids = std.ArrayList([]u8).empty;
-        defer {
-            for (owned_key_ids.items) |key_id| self.alloc.free(key_id);
-            owned_key_ids.deinit(self.alloc);
-        }
-        var api_key_it = self.api_keys.iterator();
-        while (api_key_it.next()) |entry| {
-            if (!std.mem.eql(u8, entry.value_ptr.key.username, username)) continue;
-            try owned_key_ids.append(self.alloc, try self.alloc.dupe(u8, entry.key_ptr.*));
-        }
-        for (owned_key_ids.items) |key_id| try self.deleteApiKeyUnlocked(username, key_id);
         _ = try self.enforcer.removeFilteredPolicy(0, &.{username});
         _ = try self.enforcer.removeFilteredGroupingPolicy(0, &.{username});
         _ = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{username});
@@ -2065,7 +2084,7 @@ pub const UserManager = struct {
             errdefer cached_key.deinit(self.alloc);
             const map_key = try self.alloc.dupe(u8, key_id);
             errdefer self.alloc.free(map_key);
-            if (self.api_keys.contains(key_id)) return error.ApiKeyExists;
+            if (self.api_keys.contains(key_id) or self.pending_key_deletes.contains(key_id)) return error.ApiKeyExists;
             try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
             const record: ApiKeyRecord = .{ .key = cached_key, .secret_hash = secret_hash, .secret_salt = salt };
             try self.store.saveApiKey(self.alloc, &record);
@@ -2565,16 +2584,28 @@ pub const UserManager = struct {
         return try self.deleteApiKeyUnlocked(username, key_id);
     }
 
+    fn stageKeyDeleteAssumeCapacity(self: *UserManager, key_id: []const u8) void {
+        const removed = self.api_keys.fetchRemove(key_id).?;
+        var owned = removed.value;
+        self.pending_key_deletes.putAssumeCapacityNoClobber(removed.key, owned.key.username);
+        owned.key.username = &.{};
+        owned.deinit(self.alloc);
+    }
+
     fn deleteApiKeyUnlocked(self: *UserManager, username: []const u8, key_id: []const u8) !void {
-        const record = self.api_keys.get(key_id) orelse return error.ApiKeyNotFound;
-        if (!std.mem.eql(u8, record.key.username, username)) return error.ApiKeyNotFound;
-        const removed = self.api_keys.fetchRemove(key_id) orelse return error.ApiKeyNotFound;
-        defer {
-            self.alloc.free(removed.key);
-            var owned = removed.value;
-            owned.deinit(self.alloc);
+        if (self.pending_key_deletes.get(key_id)) |owner| {
+            if (!std.mem.eql(u8, owner, username)) return error.ApiKeyNotFound;
+        } else {
+            const record = self.api_keys.get(key_id) orelse return error.ApiKeyNotFound;
+            if (!std.mem.eql(u8, record.key.username, username)) return error.ApiKeyNotFound;
+            try self.pending_key_deletes.ensureUnusedCapacity(self.alloc, 1);
+            self.stageKeyDeleteAssumeCapacity(key_id);
         }
+        // A lost acknowledgement may leave the key absent on retry.
         _ = try self.store.deleteApiKey(key_id);
+        const confirmed = self.pending_key_deletes.fetchRemove(key_id).?;
+        defer self.alloc.free(confirmed.key);
+        defer self.alloc.free(confirmed.value);
         try self.reachLifecycle(.{ .phase = .api_key_revoked, .username = username, .key_id = key_id });
     }
 };

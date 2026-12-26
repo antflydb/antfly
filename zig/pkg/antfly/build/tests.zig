@@ -2438,6 +2438,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_usermgr_test_step = b.step("antfly-usermgr-test", "Run standalone pkg/antfly/src/usermgr tests");
     lib_usermgr_test_step.dependOn(&run_lib_usermgr_tests.step);
 
+    b.step("antfly-usermgr-storage-test", "Run user manager storage contracts without linking the separate ABI provider")
+        .dependOn(&run_lib_usermgr_tests.step);
+
     const usermgr_abi_provider_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/usermgr_abi_test_provider.zig"),
         .target = target,

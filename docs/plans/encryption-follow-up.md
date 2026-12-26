@@ -1209,3 +1209,25 @@ suites passed 3,725 tests and 205 subtests. After removing the optional
 test mode and adding the direct manifest comparison, 976 targeted tests
 and 205 subtests passed with CLI `6d7a4a1181e9` and library `09083e75f644`.
 These checks used simulated cloud services.
+
+### Interrupted API key revocation
+
+On the branch based at `b2a04282de`, the user manager removes the
+credential from active lookup before durable deletion and retains only
+the owner and key ID for retry. A pending deletion blocks portable auth
+seed capture. Deleting a user first withdraws all that user's API keys
+from lookup and keeps the owner available for retry until the store
+confirms the deletions. A successful retry also handles an absent key
+after a lost acknowledgement.
+
+On spiderbeetle with Zig 0.17.0, stripped Debug
+`antfly-usermgr-storage-test` passed 66 embedded and seven server tests
+with no skips or leaks. The LSM storage fixture injects failure before
+deletion and after commit, checks denial, ownership and seed capture,
+then retries and reopens the manager. The separate ABI provider was not
+linked in this run. The full target exceeds the host's memory budget.
+
+The retry state is process-local. A failed response does not establish
+durable revocation. If the process exits before the store accepts the
+delete, reopening can load the old credential. Retry against the durable
+store and verify denial. Active HA still refuses unreplicated key changes.
