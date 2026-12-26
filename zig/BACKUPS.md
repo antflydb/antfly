@@ -804,8 +804,8 @@ stay together through commit, and larger vectors need more page scratch.
 
 Run the file codec checks and benchmark from `zig/` with a single
 compiler job. The benchmark writes four synthetic archives in sequence
-and uses a little over 1 GiB of temporary disk. The fixture is removed
-when the test exits.
+and uses a little over 2 GiB of temporary disk during rotation. The test
+removes the fixture on exit.
 
 ```sh
 zig build antfly-backup-stream-test -Doptimize=Debug -Dstrip=true -j1
@@ -822,6 +822,23 @@ group in reverse order across the first AES-256-GCM key change. The
 768 KiB allocator limit applies to the sparse reader. The keyring,
 comparison buffers, stack and process runtime are separate. These
 measurements exclude SQL, indexing, database publication and remote KMS.
+
+The first encrypted trial rewraps the stream key. The second rotates the
+data key and encrypts the payload again. Both read the original archive,
+write a separate destination and sync it within the rotation timer. Each
+operation uses a 320 KiB codec budget for this fixture with an empty
+companion. After timing, the benchmark checks that the original keyring
+cannot resolve the replacement ID and that the same ID with the wrong
+key fails authentication. It then reopens with the replacement keyring
+and verifies the length and SHA-256 digest of the entire plaintext.
+
+Rekeying decrypts into the unused part of the destination frame and
+advances its write position only after authentication. A companion
+manifest is authenticated, resealed in its own allocation and wiped
+before payload processing. A nonempty companion therefore adds its size
+to the allocation budget. The destination remains private until the
+source terminator and physical EOF have both been verified and output
+finalization succeeds.
 
 #### Clustered portable archive benchmark
 

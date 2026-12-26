@@ -434,3 +434,107 @@ test "encrypted backup stream reuses a cleared scan frame within a single frame 
     try std.testing.expectError(error.InvalidEncryptedBackup, indexed.readAt(&out, 0));
     try std.testing.expect(std.mem.allEqual(u8, indexed.cache, 0));
 }
+
+test "encrypted backup stream rekeys bounded short and full frames without a second plaintext buffer" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring: Keyring = .{ .alloc = a, .io = io, .path = path };
+    const frame = 256 * 1024;
+    const body = try a.alloc(u8, 2 * frame + 33);
+    defer a.free(body);
+    try io.randomSecure(body);
+    const manifest = "bound companion";
+    const limit = body.len + manifest.len;
+    var original: std.Io.Writer.Allocating = .init(a);
+    defer original.deinit();
+    {
+        var sealer = try codec.Sealer.init(a, io, ring.provider(), manifest, &original.writer);
+        defer sealer.deinit(a);
+        var at: usize = 0;
+        for ([_]usize{ 3, 17, frame, frame - 1, 14 }) |count| {
+            try sealer.interface.writeAll(body[at..][0..count]);
+            try sealer.interface.flush();
+            at += count;
+        }
+        try std.testing.expectEqual(body.len, at);
+        try sealer.finish();
+    }
+    const buffer = try a.alloc(u8, frame + 64 * 1024);
+    defer a.free(buffer);
+    const wire = original.written();
+    const Case = enum { valid, short_limit, damaged_tag, trailing, failed_write };
+    for (std.meta.tags(Case)) |case| {
+        var budget = std.heap.FixedBufferAllocator.init(buffer);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        var short: [1024]u8 = undefined;
+        var failing = std.Io.Writer.fixed(&short);
+        const writer = if (case == .failed_write) &failing else &out.writer;
+        const source = try a.alloc(u8, wire.len + 1);
+        defer a.free(source);
+        @memcpy(source[0..wire.len], wire);
+        source[wire.len] = 1;
+        if (case == .damaged_tag) source[wire.len - 1] ^= 1;
+        var input = std.Io.Reader.fixed(source[0 .. wire.len + @as(usize, @intFromBool(case == .trailing))]);
+        const result = codec.rekey(budget.allocator(), io, ring.provider(), ring.provider(), &input, writer, if (case == .short_limit) limit - 1 else limit);
+        switch (case) {
+            .short_limit => try std.testing.expectError(error.BackupExpansionLimitExceeded, result),
+            .damaged_tag, .trailing => try std.testing.expectError(error.InvalidEncryptedBackup, result),
+            .failed_write => try std.testing.expectError(error.WriteFailed, result),
+            .valid => {
+                try result;
+                var rotated = std.Io.Reader.fixed(out.written());
+                var recovered: std.Io.Writer.Allocating = .init(a);
+                defer recovered.deinit();
+                var companion = try codec.open(a, ring.provider(), &rotated, &recovered.writer, limit);
+                defer companion.deinit(a);
+                try std.testing.expectEqualStrings(manifest, companion.bytes);
+                try std.testing.expectEqualSlices(u8, body, recovered.written());
+                try std.testing.expect(out.written().len < wire.len);
+            },
+        }
+    }
+}
+
+test "encrypted backup stream rekeys a large private companion within its input and one frame" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring: Keyring = .{ .alloc = a, .io = io, .path = path };
+    const companion = try a.alloc(u8, 1024 * 1024);
+    defer a.free(companion);
+    try io.randomSecure(companion);
+    const body = "archive payload";
+    const limit = body.len + companion.len;
+    var input = std.Io.Reader.fixed(body);
+    var original: std.Io.Writer.Allocating = .init(a);
+    defer original.deinit();
+    try codec.seal(a, io, ring.provider(), companion, &input, &original.writer);
+    const workspace = try a.alloc(u8, companion.len + 320 * 1024);
+    defer a.free(workspace);
+    var budget = std.heap.FixedBufferAllocator.init(workspace);
+    var source = std.Io.Reader.fixed(original.written());
+    var destination: std.Io.Writer.Allocating = .init(a);
+    defer destination.deinit();
+    try codec.rekey(budget.allocator(), io, ring.provider(), ring.provider(), &source, &destination.writer, limit);
+    var rotated = std.Io.Reader.fixed(destination.written());
+    var restored: [body.len]u8 = undefined;
+    var output = std.Io.Writer.fixed(&restored);
+    var manifest = try codec.open(a, ring.provider(), &rotated, &output, limit);
+    defer manifest.deinit(a);
+    try std.testing.expectEqualSlices(u8, companion, manifest.bytes);
+    try std.testing.expectEqualStrings(body, output.buffered());
+}

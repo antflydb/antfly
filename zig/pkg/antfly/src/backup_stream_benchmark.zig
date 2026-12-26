@@ -26,7 +26,7 @@ fn now() i96 {
     return std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
 }
 
-fn trial(dir: std.Io.Dir, ring: *Keyring, encrypted: bool, block: []u8, scratch: []u8, workspace: []u8) !void {
+fn trial(dir: std.Io.Dir, ring: *Keyring, replacement: *Keyring, wrong: *Keyring, encrypted: bool, rekey: bool, block: []u8, scratch: []u8, workspace: []u8) !void {
     const io = std.testing.io;
     var fba = std.heap.FixedBufferAllocator.init(workspace);
     const a = fba.allocator();
@@ -79,24 +79,56 @@ fn trial(dir: std.Io.Dir, ring: *Keyring, encrypted: bool, block: []u8, scratch:
 
     // The sparse pass must fit a frame, group metadata and the local
     // envelope, without reserving a second frame for positional reads.
-    var sparse = std.heap.FixedBufferAllocator.init(workspace[0 .. 768 * 1024]);
-    const scan_start = now();
-    var indexed = try codec.IndexedFile.init(sparse.allocator(), io, file, ring.provider(), size, length);
-    defer indexed.deinit();
-    const scanned = now();
-    try std.testing.expectEqual(length, indexed.size);
-    const restored = workspace[1024 * 1024 ..][0..block_size];
-    var index: usize = std.math.divCeil(usize, length, block_size) catch unreachable;
-    while (index != 0) {
-        index -= 1;
-        const offset = index * block_size;
-        const n = try indexed.readAt(restored, offset);
-        try std.testing.expectEqual(@min(length - offset, block_size), n);
-        std.mem.writeInt(u64, block[0..8], offset, .little);
-        if (!std.mem.eql(u8, block[0..n], restored[0..n])) return error.WrongBackupContents;
+    const expected = blk: {
+        var sparse = std.heap.FixedBufferAllocator.init(workspace[0 .. 768 * 1024]);
+        const scan_start = now();
+        var indexed = try codec.IndexedFile.init(sparse.allocator(), io, file, ring.provider(), size, length);
+        defer indexed.deinit();
+        const scanned = now();
+        try std.testing.expectEqual(length, indexed.size);
+        const restored = workspace[1024 * 1024 ..][0..block_size];
+        var index: usize = std.math.divCeil(usize, length, block_size) catch unreachable;
+        while (index != 0) {
+            index -= 1;
+            const offset = index * block_size;
+            const n = try indexed.readAt(restored, offset);
+            try std.testing.expectEqual(@min(length - offset, block_size), n);
+            std.mem.writeInt(u64, block[0..8], offset, .little);
+            if (!std.mem.eql(u8, block[0..n], restored[0..n])) return error.WrongBackupContents;
+        }
+        try indexed.checkUnchanged();
+        std.debug.print("sparse groups={} allocator_end={} scan_ns={} reverse_check_ns={}\n", .{ indexed.groups.items.len, sparse.end_index, scanned - scan_start, now() - scanned });
+        break :blk indexed.sha256.?;
+    };
+
+    // Each trial starts from the original, with independent source and
+    // replacement keyrings. Count sync time but exclude recovery checks.
+    const rotated = try dir.createFile(io, "rotated", .{ .read = true });
+    defer dir.deleteFile(io, "rotated") catch {};
+    defer rotated.close(io);
+    var source = file.reader(io, scratch);
+    var target = rotated.writer(io, workspace[1024 * 1024 ..][0 .. 64 * 1024]);
+    var rotation = std.heap.FixedBufferAllocator.init(workspace[0 .. 320 * 1024]);
+    const rotate_start = now();
+    if (rekey) {
+        try codec.rekey(rotation.allocator(), io, ring.provider(), replacement.provider(), &source.interface, &target.interface, length);
+    } else {
+        try codec.rewrap(rotation.allocator(), io, ring.provider(), replacement.provider(), &source.interface, &target.interface, length);
     }
-    try indexed.checkUnchanged();
-    std.debug.print("sparse groups={} allocator_end={} scan_ns={} reverse_check_ns={}\n", .{ indexed.groups.items.len, sparse.end_index, scanned - scan_start, now() - scanned });
+    try target.interface.flush();
+    try rotated.sync(io);
+    const synced = now();
+    const rotated_size = (try rotated.stat(io)).size;
+    var check = std.heap.FixedBufferAllocator.init(workspace[0 .. 768 * 1024]);
+    try std.testing.expectError(error.Unavailable, codec.IndexedFile.init(check.allocator(), io, rotated, ring.provider(), rotated_size, length));
+    check.reset();
+    try std.testing.expectError(error.CorruptInput, codec.IndexedFile.init(check.allocator(), io, rotated, wrong.provider(), rotated_size, length));
+    check.reset();
+    var recovered = try codec.IndexedFile.init(check.allocator(), io, rotated, replacement.provider(), rotated_size, length);
+    defer recovered.deinit();
+    try std.testing.expectEqual(length, recovered.size);
+    try std.testing.expectEqualSlices(u8, &expected, &recovered.sha256.?);
+    std.debug.print("rotation={s} physical_bytes={} rotate_sync_ns={} recover_check_ns={}\n", .{ if (rekey) "rekey" else "rewrap", rotated_size, synced - rotate_start, now() - synced });
 }
 
 test "backup stream epoch benchmark" {
@@ -110,6 +142,18 @@ test "backup stream epoch benchmark" {
     const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
     defer a.free(path);
     var ring: Keyring = .{ .alloc = a, .io = io, .path = path };
+    try tmp.dir.writeFile(io, .{ .sub_path = "next", .data =
+        \\{"active":"other","keys":[{"id":"other","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"aes256-gcm"}]}
+    });
+    const next_path = try tmp.dir.realPathFileAlloc(io, "next", a);
+    defer a.free(next_path);
+    var replacement: Keyring = .{ .alloc = a, .io = io, .path = next_path };
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrong", .data =
+        \\{"active":"other","keys":[{"id":"other","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cipher":"aes256-gcm"}]}
+    });
+    const wrong_path = try tmp.dir.realPathFileAlloc(io, "wrong", a);
+    defer a.free(wrong_path);
+    var wrong: Keyring = .{ .alloc = a, .io = io, .path = wrong_path };
     const block = try a.alloc(u8, block_size);
     defer a.free(block);
     try io.randomSecure(block);
@@ -117,7 +161,7 @@ test "backup stream epoch benchmark" {
     defer a.free(scratch);
     const workspace = try a.alloc(u8, 2 * 1024 * 1024);
     defer a.free(workspace);
-    for ([_]bool{ false, true, true, false }) |encrypted| {
-        try trial(tmp.dir, &ring, encrypted, block, scratch, workspace);
+    for ([_]bool{ false, true, true, false }, 0..) |encrypted, i| {
+        try trial(tmp.dir, &ring, &replacement, &wrong, encrypted, i == 2, block, scratch, workspace);
     }
 }
