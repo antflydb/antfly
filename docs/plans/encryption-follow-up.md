@@ -587,3 +587,61 @@ behavior.
   one per backend for seeds 684 and 685. The sparse marker failure did
   not recur across the six successful backfill runs. The original
   directory was ephemeral, so these runs do not establish its cause.
+
+### Retained vector identity and voter replacement
+
+- At `45a48a36a8` detached primary replay checks native vector file
+  identities even for retained generations without a CURRENT. Eight
+  changed receipts passed the old identity check and now fail. The macOS
+  retirement and inventory run passed 3,321 tests. A subsequent overlapping
+  run of the two index suites passed 259 tests including frozen LEANN
+  graph ownership. Both runs used the existing local CLI and library.
+- On spiderbeetle, stripped Debug CLI `3e04fca62a1f` passed both
+  `test_encrypted_vector_lost_volume` mixed cases on encrypted APFS in
+  701 seconds total. Each combined 300 externally supplied LEANN profiles
+  with generated embeddings, replaced a lost voter and checked rankings,
+  provider request counts and key rotation. The tests used the per-file
+  assertions on both the outgoing and replacement inventories. This run
+  preceded the full Raft consensus comparison below.
+- At `b9eaad9975` the stopped primary export and full consensus export
+  must agree on every primary member, including its digest and physical
+  checkpoint link. The 32-profile `mixed-buffer` lost-volume cases passed
+  on Raft and QuePaxa in 344 seconds total with the same CLI. Each case
+  checked 18 live directory stores, rejected an omitted active WAL and
+  compared the final voter key index with the saved recovery checkpoint.
+  Snapshot-specific assertions run only when a transfer is present in
+  the inventory. These results do not establish snapshot creation.
+  The local rotation and rolling fixture selection passed 111 tests.
+- The same pre-merge Debug CLI also passed the 300-profile
+  `quepaxa-mixed-cold` case with both inventory checks in 369 seconds.
+  The returning voter and cold majority restarted together. This was one
+  Debug pass with coverage polling. Repeatability remains open.
+
+### Dense ordinal merge and encrypted storage checks
+
+- Merged main `889e1c57e7` (PR #2242) at `9b0693d060`. The storage
+  audit found three missing test modules. At `8219f6228a` the lifetime
+  memory, linked allocation probe and owner slab tests each have one
+  shard owner. The shard audit and vector-block store suite passed all
+  18 build steps on spiderbeetle. The two runners passed 104 and one
+  test respectively. Four benchmarks and Linux-only reserved WAL extent
+  coverage were skipped on macOS. The active checks included encrypted
+  source-vector maintenance controls, physical inventory, sealed WAL
+  recovery, mixed reference maps, sharded checkpoints and spill integrity.
+  The local architecture suite passed 179 tests and 857 subtests.
+- The stripped Debug macOS arm64 CLI built all 84 steps with Zig 0.17.0
+  and one compiler job. Its SHA-256 was
+  `9d6b3ba8a6655654b98b5f6b064ab14438fcc26f0bb5a512dae1c68768765059`.
+  The seed 683 encrypted vector backfill and restart cases passed on
+  Raft and QuePaxa in 80 seconds total.
+- On the merged CLI, the first 300-profile `quepaxa-mixed-cold` attempt
+  returned HTTP 500 from a ranking query during initial profile loading.
+  It stopped before the volume loss. The server error class was unavailable.
+  Two further attempts passed in 367 and 396 seconds with the same CLI.
+  At `ceb40b185d` the probe includes redacted replay counters on fatal
+  server errors and still fails immediately on HTTP 500. Three focused
+  diagnostic tests passed locally. The original 500 remains unexplained.
+- All five post-merge authorization checks passed in 332 seconds with the
+  same CLI. Raft and QuePaxa each ran the three-shard encrypted artifact
+  vector search case and the ranked graph revocation case. The fifth
+  check repeated ranked graph grants and revocation after standby promotion.
