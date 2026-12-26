@@ -1237,3 +1237,31 @@ document grant, a new document grant, a producer read and a retained SQL
 credential. Each loses access immediately after either storage error.
 The exact CI invocation with `-Dcpu=baseline -Dstrip=true` passed all
 73 tests on spiderbeetle, including the expanded fixture.
+
+### Fresh three-shard kind volume drill
+
+The first local attempt stopped after data voter 6 rejoined. The batch
+write returned HTTP 202. Its body was not retained, so the exact outcome
+is unknown. The collector now recognizes only a `committed_pending`
+receipt with exact counts on this response path. It never resends that
+write. It requires routed and local readback on all connected data voters
+before continuing. Seven focused tests cover successful resolution, local
+read failure, repair debt, incorrect or non-integer counts, duplicate
+fields and an unknown outcome.
+
+The retry on a new two-worker kind cluster passed from 20:34:00 to
+20:44:24 UTC on 2026-12-26. It used the Linux arm64 CLI
+`2c349093904afe18f0d32f2900a9783c55b6b8cb0d2dbf1aa4dd9289d4ee78b4`
+and the collector changes in this commit. The run rotated three data and
+three catalog voters, cold-opened each data voter separately and replaced
+six volumes from 9,557,071 bytes of sealed archives. The report records
+48 verified restored envelopes, nine writes during outages and three
+writes after replacement out of 27 total. The retry did not receive a
+pending response, so that branch has fixture coverage only.
+
+Independent replay accepted report SHA-256
+`c0c0e55eb7a422a60f66b2007e2547805c376a8bf8e518797a661ccb665959e4`
+and rejected all 45 stale checkpoint substitutions. Both clusters and
+their temporary images were removed. This qualifies the collector on
+local kind with the pinned CLI. It does not qualify the latest Zig code
+or any cloud provider.

@@ -26,7 +26,7 @@ from urllib.error import URLError
 from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
-from recovery.evidence import data_root_id
+from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import main, rotation_scripts
 from recovery.kind_receipts import (
     DataProgress,
@@ -408,6 +408,26 @@ class DataDrill(Drill):
             )
             if status in (200, 201):
                 break
+            if status == 202:
+                # The public batch API distinguishes deferred visibility from
+                # operator repair. Neither outcome permits a second POST.
+                try:
+                    receipt = json.loads(raw, object_pairs_hook=unique_fields)
+                except (ValueError, UnicodeError):
+                    raise RuntimeError("invalid kind batch receipt") from None
+                counts = dict(inserted=len(inserts), deleted=0, transformed=0)
+                if (
+                    receipt != dict(status="committed_pending", **counts)
+                    or any(type(receipt[k]) is not int for k in counts)
+                    or node not in self.forwards
+                ):
+                    raise RuntimeError("unexpected kind batch receipt")
+                print(
+                    f"Checking pending batch on voter {node}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
             if time.monotonic() > deadline or (status, raw.strip()) not in [
                 (503, b"write unavailable"),
                 (409, b"batch transaction conflicted"),
@@ -418,6 +438,8 @@ class DataDrill(Drill):
         for current in DATA:
             if current in self.forwards:
                 self.check_rows(current)
+                if status == 202:
+                    self.check_rows(current, local=True)
 
     def stores(self, node, *, capture=None):
         root = "/disk/replicas"

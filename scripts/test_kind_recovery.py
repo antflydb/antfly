@@ -2282,3 +2282,55 @@ def test_kind_independent_cold_reads_are_not_membership_changes():
     first["data_checkpoints"]["5"] = first["data_checkpoints"]["4"]
     with pytest.raises(ValueError, match="isolated"):
         qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "local_read", "repair", "count", "float", "duplicate", "unknown"]
+)
+def test_kind_pending_write_requires_complete_receipt_and_local_visibility(
+    monkeypatch, fault
+):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.docs = {}
+    drill.forwards = {4: object(), 6: object()}
+    writes = []
+    reads = []
+
+    def write(node, suffix, body, **kwargs):
+        writes.append(node)
+        receipt = dict(status="committed_pending", inserted=3, deleted=0, transformed=0)
+        if fault == "repair":
+            receipt["status"] = "committed_repair_required"
+        elif fault == "count":
+            receipt["inserted"] = 2
+        elif fault == "float":
+            receipt["inserted"] = 3.0
+        elif fault == "duplicate":
+            return 202, b'{"status":"unknown",' + json.dumps(receipt).encode()[1:]
+        elif fault == "unknown":
+            return 202, b"accepted"
+        return 202, json.dumps(receipt).encode()
+
+    def check(node, *, local=False):
+        assert len(drill.docs) == 3
+        reads.append((node, local))
+        if local and node == 6 and fault == "local_read":
+            raise RuntimeError("missing local document")
+
+    monkeypatch.setattr(drill, "call", write)
+    monkeypatch.setattr(drill, "check_rows", check)
+    if fault == "none":
+        drill.write(6)
+    elif fault == "local_read":
+        with pytest.raises(RuntimeError, match="missing local"):
+            drill.write(6)
+    else:
+        with pytest.raises(RuntimeError, match="batch receipt"):
+            drill.write(6)
+        assert not reads and not drill.docs
+    assert writes == [6]
+    if fault in ("none", "local_read"):
+        assert reads == [(4, False), (4, True), (6, False), (6, True)]
