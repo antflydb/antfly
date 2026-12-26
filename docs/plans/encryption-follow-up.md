@@ -1534,3 +1534,37 @@ Retirement checks reject conflicting retained formats, misplaced key
 claims and conflicting S3 archive identities. Both retirement suites
 passed all 2,781 tests with the existing local CLI and embedded library.
 These offline results do not establish hosted recovery readiness.
+
+### Retained index ownership, consensus receipts and inherited restrictions
+
+On Darwin arm64, CLI `6d7a4a1181e9` and library `09083e75f644` passed
+2,941 rotation and retained-copy cases with the checks at `ba3a069188`.
+A detached QuePaxa audit now selects one WAL per voter placement in one
+transfer scope. Failed audits leave earlier voter evidence intact.
+Shared rotation checks reject conflicting receipt references, digests
+and unsupported statuses. At `24301106c2`, the 268 stopped-index cases
+passed with the same binaries. Each live and retained owner must supply
+a current envelope. Its digest, owner and recovery profile must match
+the secondary files. This includes native vector, frozen, journal-only
+and LEANN fixtures.
+
+At `61c60f8559`, the 12-case verifier archive focus passed with the same
+CLI. Two cases pair original v0.3.12 child and foreign-key enrollments
+with new hybrid successors. Recovery requires the original activation
+marker and restores the missing identities and verifier bytes. A loopback
+recorder checks which submissions leave the CLI. The checkpoint framing
+is synthetic. Historical replay of a complete released production catalog
+remains open.
+
+The v0.3.10 credential upgrade drill passed with writer `158465942293`
+and reader `6d7a4a1181e9`. It transfers a direct row filter to a role,
+replaces it, restores a deleted direct restriction and rechecks the same
+bearer after cold opens. The artifact source promotion drill passed in
+71.55 seconds. An API key issued before role membership and the account
+itself observed the same source restrictions before and after promotion.
+
+The ranked graph drill on this older reader cancelled a pending rerank
+after an inherited restriction changed. It stopped before promotion at
+the subsequent post-seed key withdrawal, which returned HTTP 503 on that
+build. The worker now forwards callback errors to the test thread. This
+case and the strict two-leg ALPN relay require the rebuilt CLI.

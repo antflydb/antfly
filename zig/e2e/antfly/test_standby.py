@@ -27,9 +27,9 @@ import signal
 import struct
 import subprocess
 import tempfile
-import threading
 import time
 import zlib
+from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -2727,14 +2727,42 @@ def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkey
     node.start(standalone_setup=True)
     check_read("old", "new")
     _as(api, "admin", password)
-    api.put(policy, {"term": {"tenant": "new"}})
+    # Hand the restriction to an inherited role without an unrestricted
+    # interval. The existing bearer must observe every ownership change.
+    role = "role:fixture-region"
+    subject = f"/auth/v1/subjects/{role}"
+    inherited = f"{subject}/row-filters/docs"
+    api.put(inherited, {"term": {"tenant": "old"}})
+    api.post(f"{user}/roles", {"role": role})
+    assert api.get(f"{user}/roles") == [role]
+    api.delete(policy)
+    assert api.request_raw("GET", policy, timeout=30).status_code == 404
+    assert api.get(f"{user}/row-filters") == []
+    check_read("old", "new")
+    _as(api, "admin", password)
+    replacement = {"term": {"tenant": "new"}}
+    api.put(inherited, replacement)
     check_read("new", "old")
     node.stop()
     node.start(standalone_setup=True)
     check_read("new", "old")
+    _as(api, "admin", password)
+    assert api.get(inherited)["filter"] == replacement
+    assert [item["filter"] for item in api.get(f"{subject}/row-filters")] == [
+        replacement
+    ]
+    # Reinstall the same predicate after a delete. A stale in-memory copy
+    # must not cause a no-op that silently drops the restriction on restart.
+    api.put(policy, replacement)
+    api.delete(policy)
+    api.put(policy, replacement)
+    api.delete(inherited)
+    assert api.get(f"{subject}/row-filters") == []
+    assert api.get(policy)["filter"] == replacement
     node.stop()
 
     node.start(standalone_setup=True)
+    check_read("new", "old")
     _as(api, "admin", password)
     api.delete(f"{user}/api-keys/{key['key_id']}")
     api.s.headers["Authorization"] = bearer
@@ -2858,19 +2886,26 @@ def _revoke_during_rerank(
     assert admitted.status_code == 200, admitted.text
     result = admitted.json()["responses"][0]
     assert result["profile"]["reranker"]["documents_reranked"] > 0
-    changed = threading.Event()
+    changed = Future()
 
     def revoke():
         server.before_reply = None
-        revoke_source()
-        changed.set()
+        try:
+            revoke_source()
+        except Exception as exc:
+            # Propagate the actual mutation error across the HTTP worker
+            # boundary rather than losing it to a reranker disconnect.
+            changed.set_exception(exc)
+        else:
+            changed.set_result(None)
 
     server.before_reply = revoke
     try:
         blocked = rank()
     finally:
         server.before_reply = None
-    assert changed.is_set(), blocked.text
+    assert changed.done(), blocked.text
+    changed.result()
     before = server.requests_received
     for response, status in ((blocked, 403), (rank(), 401 if delete_key else 403)):
         assert response.status_code == status, response.text
@@ -3485,6 +3520,24 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     _revoke_during_rerank(
         api, inference_reranker_server, filtered_key, ranked_alias, restrict_walk
     )
+    # A role edit changes neither the API key nor the account's own grants.
+    # It must still cancel an admitted rerank and survive the HA seed.
+    role = "role:indirect-walker"
+    role_policy = f"/auth/v1/subjects/{role}/row-filters/inputs"
+    walker = "/auth/v1/users/indirect_walker"
+    _create_user(
+        api, "indirect_walker", [(t, "read") for t in ("inputs", "notes", "outputs")]
+    )
+    api.post(f"{walker}/roles", {"role": role})
+    inherited_key = api.post(f"{walker}/api-keys", {"name": "inherited"})
+    _revoke_during_rerank(
+        api,
+        inference_reranker_server,
+        inherited_key,
+        ranked_alias,
+        lambda: api.put(role_policy, {"term": {"org": "permitted"}}),
+    )
+    assert api.get(f"{walker}/row-filters") == []
     streamed_key = api.post(credentials, {"name": "withdraw-after-seed"})
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
@@ -3616,6 +3669,10 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         check_filtered(client)
         client.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
         check_filtered(client)
+        _as(client, "indirect_walker", "indirect_walker")
+        check_filtered(client)
+        client.s.headers["Authorization"] = f"Bearer {inherited_key['encoded']}"
+        check_filtered(client)
         bearer(client)
         _check_ranked_graph_path(client, middle=True)
         denied(client)
@@ -3672,6 +3729,11 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     assert blocked.status_code == 503, blocked.text
     assert blocked.json()["code"] == "ha_mutation_not_replicated"
     assert blocked.json()["surface"] == "auth_row_filter"
+    inherited = promoted.request_raw("DELETE", role_policy, timeout=30)
+    assert inherited.status_code == 503, inherited.text
+    assert inherited.json()["code"] == "ha_mutation_not_replicated"
+    promoted.s.headers["Authorization"] = f"Bearer {inherited_key['encoded']}"
+    check_filtered(promoted)
     promoted.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
     check_filtered(promoted)
 
@@ -3962,12 +4024,18 @@ def test_standby_promotion_preserves_artifact_source_access(
         check_reports(client, allowed=True)
         for key in documents:
             assert projection(client, key) == accepted[key], key
-        _as(client, "filtered", "filtered")
-        denied_derived(client)
-        for key in ("seeded", "current"):
-            assert "protected title" in json.dumps(projection(client, key)), key
-        for key in ("stale", "denied"):
-            assert projection(client, key) == {"body": key}
+        # Exercise direct grants, inherited grants and a key issued before
+        # role membership. They must all resolve the current source image.
+        for credential in ("filtered", "role_reader", None):
+            if credential is None:
+                client.s.headers["Authorization"] = f"Bearer {reader_key['encoded']}"
+            else:
+                _as(client, credential, credential)
+            denied_derived(client)
+            for key in ("seeded", "current"):
+                assert projection(client, key) == accepted[key], key
+            for key in ("stale", "denied"):
+                assert projection(client, key) == {"body": key}
         _as(client, "owner_only", "owner_only")
         check_reports(client, allowed=False)
         denied_derived(client)
@@ -3976,6 +4044,15 @@ def test_standby_promotion_preserves_artifact_source_access(
 
     publish(documents[:1], replicated=False)
     swap(api.s, api.url, "outputs", "brief_search", "seed-brief")
+    _create_user(api, "role_reader", [("inputs", "read"), ("outputs", "read")])
+    reader = "/auth/v1/users/role_reader"
+    reader_key = api.post(f"{reader}/api-keys", {"name": "before-membership"})
+    api.put(
+        "/auth/v1/subjects/role:source-reader/row-filters/inputs",
+        {"term": {"org": "permitted"}},
+    )
+    api.post(f"{reader}/roles", {"role": "role:source-reader"})
+    assert api.get(f"{reader}/row-filters") == []
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection
     )
