@@ -391,10 +391,7 @@ const CudaA4bLoadPipelineState = struct {
 
             const started_ns = platform.time.monotonicNs();
             const task = self.tasks[task_index];
-            const load = self.plan.sources.items[task.source_index];
-            const chunk = load.raw_bytes[task.source_offset..][0..task.len];
-            @memcpy(slot.host.bytes()[0..task.len], chunk);
-            if (self.release_mapped_pages and load.file_mapped) c_file.MmapRegion.adviseBytesDontNeed(chunk);
+            stageA4bChunk(slot.host.bytes()[0..task.len], self.plan.sources.items[task.source_index], task.source_offset, self.release_mapped_pages);
             const elapsed_ns = platform.time.monotonicNs() -| started_ns;
 
             self.lock();
@@ -412,6 +409,77 @@ const CudaA4bLoadPipelineState = struct {
         }
     }
 };
+
+/// Copy one load chunk into its staging slot. A file-mapped source then
+/// drops the chunk's page-table entries (`releaseUploadedPages`): the bytes
+/// are clean file pages, so the page cache keeps them and any later reader,
+/// including a neighbouring chunk sharing an edge page, faults them back.
+fn stageA4bChunk(dest: []u8, load: CudaA4bSourceLoad, offset: usize, release: bool) void {
+    const chunk = load.raw_bytes[offset..][0..dest.len];
+    @memcpy(dest, chunk);
+    if (release and load.file_mapped) c_file.MmapRegion.adviseBytesDontNeed(chunk);
+}
+
+fn testPagesPresent(bytes: []const u8) !usize {
+    const page = std.heap.pageSize();
+    const file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/pagemap", .{});
+    defer file.close(std.testing.io);
+    var present: usize = 0;
+    var address = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+    while (address < @intFromPtr(bytes.ptr) + bytes.len) : (address += page) {
+        var entry: [8]u8 = undefined;
+        if (try file.readPositionalAll(std.testing.io, &entry, address / page * 8) != entry.len) return error.TestUnexpectedResult;
+        if (std.mem.readInt(u64, &entry, .little) >> 63 != 0) present += 1;
+    }
+    return present;
+}
+
+test "CUDA A4B staging releases only file-mapped chunk pages and keeps their bytes" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const page = std.heap.pageSize();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = try a.alloc(u8, 16 * page);
+    defer a.free(payload);
+    for (payload, 0..) |*byte, index| byte.* = @truncate(index ^ (index >> 9));
+    {
+        const file = try tmp.dir.createFile(io, "experts.bin", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, payload);
+    }
+    const file = try tmp.dir.openFile(io, "experts.bin", .{});
+    defer file.close(io);
+    var region = try c_file.MmapRegion.initFromFile(file, payload.len);
+    defer region.deinit();
+    var sum: usize = 0;
+    for (region.data) |byte| sum +%= byte;
+    std.mem.doNotOptimizeAway(sum);
+    try std.testing.expectEqual(@as(usize, 16), try testPagesPresent(region.data));
+
+    const staged = try a.alloc(u8, 8 * page);
+    defer a.free(staged);
+    const mapped: CudaA4bSourceLoad = .{ .name = @constCast("mapped"), .raw_bytes = region.data, .mmap_offset = 0, .load_order = 0, .file_mapped = true };
+    // Without the switch the chunk stays mapped.
+    stageA4bChunk(staged, mapped, 4 * page, false);
+    try std.testing.expectEqualSlices(u8, payload[4 * page ..][0 .. 8 * page], staged);
+    try std.testing.expectEqual(@as(usize, 16), try testPagesPresent(region.data));
+    stageA4bChunk(staged, mapped, 4 * page, true);
+    try std.testing.expectEqualSlices(u8, payload[4 * page ..][0 .. 8 * page], staged);
+    try std.testing.expectEqual(@as(usize, 0), try testPagesPresent(region.data[4 * page ..][0 .. 8 * page]));
+    try std.testing.expectEqual(@as(usize, 8), try testPagesPresent(region.data));
+    // The released range reads back from the file.
+    try std.testing.expectEqualSlices(u8, payload, region.data);
+
+    // Heap sources are never advised: their bytes would be lost.
+    const heap = try a.dupe(u8, payload);
+    defer a.free(heap);
+    const owned: CudaA4bSourceLoad = .{ .name = @constCast("heap"), .raw_bytes = heap, .mmap_offset = null, .load_order = 0 };
+    stageA4bChunk(staged, owned, 0, true);
+    try std.testing.expectEqualSlices(u8, payload, heap);
+    try std.testing.expectEqualSlices(u8, payload[0 .. 8 * page], staged);
+}
 
 test "CUDA A4B pipeline drains a final ready slot after workers finish" {
     var slots = [_]CudaA4bLoadSlot{
