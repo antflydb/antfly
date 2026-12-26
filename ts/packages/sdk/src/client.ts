@@ -65,6 +65,7 @@ import type {
   DocumentArtifactManifest,
   DocumentArtifactManifestList,
   DocumentArtifactReprocessJob,
+  ArtifactModelReplacement,
   DocumentArtifactReprocessJobStartRequest,
   DocumentArtifactReprocessResponse,
   DocumentArtifactTableReprocessRequest,
@@ -3267,6 +3268,25 @@ export class AntflyClient {
           throw new Error(`Failed to reprocess table artifact range: ${apiErrorMessage(error)}`);
         }
         return data;
+      },
+
+      /** Replace an artifact model binding. A requested reprocess job starts queued. */
+      replaceModel: async (
+        tableName: string,
+        artifactName: string,
+        request: ArtifactModelReplacement
+      ): Promise<DocumentArtifactReprocessJob | undefined> => {
+        const { data, error, response } = await this.client.PATCH(
+          "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
+          {
+            params: { path: { tableName, artifactName } },
+            body: request,
+          }
+        );
+        if (!response.ok || error) {
+          throw new Error("Failed to replace artifact model: " + apiErrorMessage(error));
+        }
+        return response.status === 202 ? data : undefined;
       },
 
       /**

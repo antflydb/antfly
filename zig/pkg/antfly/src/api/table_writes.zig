@@ -948,6 +948,7 @@ fn documentArtifactReprocessRequestForCursor(
         .from_key = cursor.next_key,
         .resume_from_key = true,
         .to_key = req.to_key,
+        .model_binding = req.model_binding,
         .selection = req.selection,
         .reasons = req.reasons,
         .limit = if (cursor.limit != 0) cursor.limit else req.limit,

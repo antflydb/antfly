@@ -580,9 +580,7 @@ class TestAntflyClient:
         mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
         bounds = {"frames": {"max_distance": 0.0}}
         client = AntflyClient(base_url="http://localhost:8080")
-        client.query(
-            table="docs", semantic_search="headshot", indexes=["frames"], index_distance_bounds=bounds
-        )
+        client.query(table="docs", semantic_search="headshot", indexes=["frames"], index_distance_bounds=bounds)
         assert mock_httpx.stream.call_args.kwargs["json"] == {
             "indexes": ["frames"],
             "semantic_search": "headshot",
@@ -1149,3 +1147,15 @@ def test_transaction_models_preserve_commit_requirement_defaults(requirement):
         if requirement is not None:
             assert encoded["commit_requires"] == requirement
         assert encoded["tables"]["audit"]["commit_requires"] == "none"
+
+
+def test_replace_artifact_model_uses_one_patch_per_change() -> None:
+    client = AntflyClient(base_url="http://localhost:8080")
+    replacement = {"role": "reviewer", "provider": "openai", "model": "next"}
+    queued = {"job_id": 23, "phase": "queued", "selection": "previous_model"}
+    with patch.object(client, "_request", side_effect=[{}, queued]) as send:
+        assert client.replace_artifact_model("a/b", "advice #", replacement) == {}
+        send.assert_called_once_with("PATCH", "/db/v1/tables/a%2Fb/artifacts/advice%20%23/enrichment", json=replacement)
+        replay = {**replacement, "reprocess": {"selection": "previous_model"}}
+        assert client.replace_artifact_model("a/b", "advice #", replay) == queued
+        assert send.call_count == 2

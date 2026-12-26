@@ -782,6 +782,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_artifact_reprocess_jobs_tests = b.addTest(.{
         .root_module = api_artifact_reprocess_jobs_test_mod,
         .filters = &.{
+            "model rotation",
             "artifact reprocess job store starts and updates a job",
             "artifact reprocess job store recovers durable jobs and reseeds ids",
             "artifact reprocess job store persists monotonic next id across stale durable writes",

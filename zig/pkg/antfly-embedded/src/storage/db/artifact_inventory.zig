@@ -64,7 +64,8 @@ pub const caption_selection_protocol: u16 = 25;
 pub const content_aware_ocr_protocol: u16 = 26;
 pub const retained_literal_protocol: u16 = 27;
 pub const multi_literal_protocol: u16 = 28;
-pub const max_effect_protocol: u16 = multi_literal_protocol;
+pub const model_rotation_protocol: u16 = 29;
+pub const max_effect_protocol: u16 = model_rotation_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -139,6 +140,12 @@ pub const Catalogs = struct {
         }
         var visual_floor: u16 = 0;
         for (producers) |cfg| if (cfg.kind == .asset) {
+            // Replacement models live in the execution policy. The immutable
+            // producer alone cannot tell an older replica to use them.
+            if (cfg.execution_json.len != 0) {
+                const policy = try @import("enrichment/execution_policy.zig").parseExecutionPolicyJson(alloc, cfg.execution_json);
+                if (policy.ocr_reader_model != null or policy.ocr_recovery_model != null or policy.ocr_detector_model != null or policy.invocation_model != null) return model_rotation_protocol;
+            }
             visual_floor = @max(visual_floor, try visualProtocol(alloc, cfg.producer_json));
             if (visual_floor == max_effect_protocol) return visual_floor;
         };
@@ -647,4 +654,19 @@ test "content aware OCR requires a compatible catalog reader even for explicit f
     try std.testing.expectEqual(content_aware_ocr_protocol, try Catalogs.visualProtocol(std.testing.allocator,
         \\{"type":"document_extraction","config":{"ocr":{"content_aware":false}}}
     ));
+}
+
+test "content aware OCR rotations require capable replicas for the same producer" {
+    const a = std.testing.allocator;
+    const catalog = @import("catalog/enrichment_catalog.zig");
+    const raw = try catalog.serializeCatalog(a, &.{.{
+        .name = "literal",
+        .kind = .asset,
+        .source_field = "pdf",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"content_aware\":true}}}",
+        .execution_json = "{\"ocr_reader_model\":\"owner/next@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+    }});
+    defer a.free(raw);
+    const cut = Catalogs{ .enrichments = raw };
+    try std.testing.expectEqual(model_rotation_protocol, try cut.requiredEffectProtocol(a));
 }

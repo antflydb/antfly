@@ -14,8 +14,9 @@ from two producers have no ordering relationship. Compare immutable source
 identity, document key, page range and PDF digest across versions. A token
 budget, batch size or region cap can change without replacing a compatible
 recipe. Increasing those limits leaves successful output alone. Use an explicit
-retry for incomplete pages. Changing the model requires a new extraction pass
-even if the original pages all succeeded.
+retry for incomplete pages. Use a new producer when all pages must share
+one model revision. A compatible reader replacement can keep the existing
+publications and their provenance.
 
 Reserve space for both sets of artifacts, postings and merge work until rollback
 expires. No source copy is required. During overlap, new writes may feed both
@@ -25,6 +26,145 @@ An existing declaration returns 412. The two writes are separate. Upgrade the
 API before staging and ensure intermediaries forward the conditional header.
 After an interrupted stage, inspect both definitions and finish the missing
 registration or choose a fresh suffix. Never silently overwrite a partial stage.
+
+## Replacing a model in place
+
+Use `PATCH /tables/{tableName}/artifacts/{artifactName}/enrichment` when a
+provider retires a model and existing output remains useful. The target
+is one installed model role on an existing asset producer. It requires table
+administration rights. A request without replay might look like this.
+
+```json
+{
+  "provider": "antfly",
+  "model": "lightonai/LightOnOCR-3-0.8B:safetensors",
+  "revision": "36d8636925327c671bd8e479c517a004f7566bd9"
+}
+```
+
+`role` defaults to `reader`. Use `recovery` to replace the installed recovery
+model independently. Antfly accepts an inline registry pin or a separate
+immutable revision. For a hosted reader use its provider-native versioned
+model ID. Keep the same provider, endpoint and credentials. Moving pages to
+another provider is an explicit recipe and data access decision.
+
+The execution policy stores the active binding. The model embedded in the
+original producer continues to identify the recipe. A budget-only PUT that
+omits the producer retains the binding. A full producer PUT is a recipe
+replacement. New invocations use the active binding. Published results keep
+the original model attribution. Running calls can finish on the previous
+binding. To enforce a uniform model across a release, use the separate
+generation and alias procedure below. Embedding spaces still require their
+own index migration.
+
+### Choosing existing work
+
+`reprocess` is an instruction on the change request. It is consumed once
+and never becomes a standing trigger. The default is safe during startup,
+catalog refresh and routine replacement of a deprecated model.
+
+| Selection | Existing work |
+| --- | --- |
+| omitted or `none` | Keep published output. Create no job. |
+| `incomplete` | Use the normal missing and incomplete artifact retry, including failed PDF pages. |
+| `needs_review` | Revisit eligible flagged pages. Optional `reasons` match any listed reason. |
+| `previous_model` | Revisit outputs attributable to the outgoing role and model. Skip unknown provenance. |
+| `all` | Request a full pass, including successful machine output. |
+
+For example, attach the following fields to a replacement request to revisit
+a subset of the review queue.
+
+```json
+{
+  "role": "recovery",
+  "provider": "antfly",
+  "model": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+  "reprocess": {
+    "selection": "needs_review",
+    "reasons": ["table_fragment", "uncovered_text_regions", "low_confidence"],
+    "limit": 20
+  }
+}
+```
+
+A 200 response means no job was created, including when the requested model
+is already active. A 202 response includes the queued job. Inspect its ID,
+then POST to `/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/advance`
+for each bounded pass. The limit counts source records per advance. A job
+can cover the whole table. Use the existing status and cancel routes.
+Cancellation stops subsequent admission. It leaves the model installed.
+Check actual page results and publication receipts before promotion.
+
+Catalog replacement and job creation are separate durable operations. On
+an ambiguous response inspect the installed binding and job inventory before
+requesting additional work. Repeating a change to an already active model
+does not restart a job. Resume a known job by ID. A later change to a bound
+model invalidates the earlier job's selection at the next admission.
+
+### Model roles and ownership
+
+Use the same policy for every compatible inference role. The owner of
+stored output also owns the scan and the decision to publish a replacement.
+One PATCH changes one role. A model name alone cannot change the schema,
+prompt, credentials, endpoint, connection, or authority to publish.
+
+| Target | Role and behavior |
+| --- | --- |
+| PDF extraction | `reader`, `generator` for a generator-backed read, `recovery`, or `detector`. The other components remain pinned. |
+| Visual descriptions | `captioner` changes the installed caption model. For a hosted generator supply the provider ID and separate immutable `revision`. |
+| Direct assets | `reader`, `generator`, `extractor`, or `transcriber` selects the matching adapter. A generator-backed extractor keeps its schema. |
+| Classification | `classifier` selects the model of a decision producer or its generator. Embedding-based and ambiguous cascaded decisions need a new recipe. |
+| Stored suggestions | `reviewer` or `captioner` names an existing reader or generator. Review suggestions belong in a separate artifact. They confer no reviewer identity or approval. |
+| Media extraction | `transcriber` changes the transcription adapter. The document manifest does not prove a particular transcription model, so it cannot select `previous_model`. |
+| Query-time scoring and advice | Replace a named reranker, generator or other provider in configuration. These calls have no stored results to replay. |
+| Embedding | Build a compatible vector index generation, backfill, qualify retrieval and switch the alias. Never mix vector spaces through model replacement. |
+
+For example, the following change revisits only suggestions attributable to
+the outgoing reviewer on a separate machine-generated advice artifact.
+
+```json
+{
+  "role": "reviewer",
+  "provider": "antfly",
+  "model": "acme/reviewer",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "reprocess": {"selection": "previous_model", "limit": 25}
+}
+```
+
+Only PDF workflows have a page review queue and reason filters. On direct
+assets, `incomplete` selects missing outputs. A local direct producer retains
+the original input digest and attaches the model and output digests to it.
+An identical source can reuse the result after a replacement. Manual edits,
+old input-only receipts and unproven results cannot establish model identity.
+Ordered execution uses the publication proof and the active catalog protocol.
+The selection checks the outgoing binding before replay. A model digest
+identifies the configured dispatch, without attesting to provider internals.
+Never infer the historical model from the current configuration.
+
+### Named inference providers
+
+A deployment can replace query-time models as part of loading its next
+configuration. Key `model_replacements` by registry and name. For example,
+with the provider entries already present in the same configuration file,
+
+```json
+{
+  "model_replacements": {
+    "rerankers/search": {"model": "rank-2026"},
+    "generators/advisor": {"provider": "antfly", "model": "acme/advisor@0123456789abcdef0123456789abcdef01234567"}
+  }
+}
+```
+
+The registry resolves the model at configuration load. To roll back, remove
+the override and reload the original configuration. Supplying `provider` or
+`connection` asserts the existing value. Unknown targets, credential changes,
+embedding roles, changes to a connection embedded in the model ID,
+and replay selections other than `none` are configuration
+errors. For a stored artifact use its PATCH and job lifecycle even if it
+shares a connection with a named provider. Review any provider or data
+boundary change separately before sending content.
 
 ## Operating sequence
 

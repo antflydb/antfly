@@ -126,4 +126,6 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, .{ .enrichments = parallel_refs }, previous, 15);
     try std.testing.expectEqual(inventory.multi_literal_protocol, request.artifact_catalog.?.binding.effect_protocol);
     try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
+    try std.testing.expectEqual(protocol.batch_model_rotation_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
 }

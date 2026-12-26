@@ -11434,7 +11434,7 @@ pub const DB = struct {
         selection: execution_resources.ExtractionSelection,
         sequence_out: ?*u64,
     ) !bool {
-        const only_incomplete = selection == .incomplete or selection == .needs_review or selection == .page_digests;
+        const only_incomplete = selection == .incomplete or selection == .needs_review or selection == .page_digests or selection == .previous_model;
         var cfg = (try self.getEnrichment(alloc, .asset, artifact_name)) orelse {
             if (only_incomplete) return error.InvalidArgument;
             return self.reprocessEmbeddingArtifactIssue(alloc, .{
@@ -20508,6 +20508,63 @@ pub const DB = struct {
         try failures.append(alloc, .{ .key = key, .error_code = code });
     }
 
+    /// Select an existing publication before touching its source. A single
+    /// snapshot and one decoded page at a time bound memory and avoid a
+    /// source fetch or a generation bump for wholly unrelated documents.
+    fn matchesPriorInvocation(self: *DB, alloc: Allocator, doc: []const u8, name: []const u8, outgoing: ?*const [32]u8) !bool {
+        const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", name);
+        defer alloc.free(key);
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        const value = read.get(key) catch |err| switch (err) {
+            error.NotFound => return outgoing == null,
+            else => return err,
+        };
+        const target = outgoing orelse return false;
+        if (self.local_execution.artifact_publication_dispatcher != null) {
+            var proof = (try @import("artifact_producer_provenance.zig").readCurrentForArtifact(alloc, &read, key, value)) orelse return false;
+            defer proof.deinit();
+            return std.mem.eql(u8, &(proof.proof.execution_identity orelse return false), target);
+        }
+        const state_key = try assetStateKeyAlloc(alloc, doc, name);
+        defer alloc.free(state_key);
+        const state = read.get(state_key) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        return asset_producer_mod.ModelReceipt.matches(state, target, value);
+    }
+
+    fn hasPreviousModel(self: *DB, alloc: Allocator, doc: []const u8, name: []const u8, binding: types.ModelRotation.Binding, manifest: []const u8) !bool {
+        const published = try @import("enrichment/document_extraction_completion.zig").parseHeader(alloc, manifest);
+        defer published.deinit();
+        const header = published.value;
+        if (header.pdf_sha256 == null or header.unit_count == 0 or !std.mem.eql(u8, header.route_type orelse "", "pdf")) return false;
+        const key = try assetStateKeyAlloc(alloc, doc, name);
+        defer alloc.free(key);
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        const raw = try read.get(key);
+        const state = try std.json.parseFromSlice(struct {
+            fingerprint: []const u8,
+            children_pending: bool = false,
+            unit_descriptors: []const @import("execution_resources.zig").DocumentExtractionUnitDescriptor,
+        }, alloc, raw, .{ .ignore_unknown_fields = true });
+        defer state.deinit();
+        if (state.value.children_pending or state.value.unit_descriptors.len != header.unit_count or !std.mem.eql(u8, state.value.fingerprint, header.source_fingerprint)) return error.InvalidDocumentExtractionState;
+        for (state.value.unit_descriptors) |descriptor| {
+            var ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, descriptor.key)) orelse return error.InvalidDocumentExtractionState;
+            defer ref.deinit(alloc);
+            if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, doc) or !std.mem.eql(u8, ref.name, name)) return error.InvalidDocumentExtractionState;
+            var input = try @import("artifact_extraction_generation.zig").captureInput(alloc, &read, descriptor.key);
+            defer input.deinit();
+            var page = try @import("enrichment/document_unit_payload.zig").decodeAlloc(alloc, input.value orelse return error.InvalidDocumentExtractionState, .{ .document = doc, .producer = name, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint, .source_url = header.source_url });
+            defer page.deinit();
+            if (try enrichment_runtime_mod.matchesPreviousModel(alloc, binding, page.unit)) return true;
+        }
+        return false;
+    }
+
     pub fn reprocessDocumentArtifactRange(
         self: *DB,
         alloc: Allocator,
@@ -20543,19 +20600,28 @@ pub const DB = struct {
             (try self.getEnrichment(alloc, .embedding, artifact_name)) orelse return error.NotFound;
         defer cfg.deinit(alloc);
 
+        if (req.selection == .previous_model and req.model_binding == null) return error.InvalidArgument;
+        if (req.model_binding) |binding| {
+            if (!types.ModelRotation.verify(binding, cfg.producer_json, cfg.execution orelse return error.InvalidArgument)) return error.InvalidArgument;
+        }
         if (req.reasons.len != 0 and req.selection != .needs_review and req.selection != .preview_review) return error.InvalidArgument;
+        var direct_rotation = false;
         if (req.selection != .all) {
             if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return error.InvalidArgument;
             if (cfg.kind != .asset) return error.InvalidArgument;
             var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
             defer producer.deinit(alloc);
-            if (producer.type != .document_extraction) return error.InvalidArgument;
+            if (producer.type != .document_extraction) {
+                const binding = req.model_binding orelse return error.InvalidArgument;
+                if (binding[0] != types.ModelRotation.invocation or (req.selection != .incomplete and req.selection != .previous_model)) return error.InvalidArgument;
+                direct_rotation = true;
+            }
         }
         // Older replicas interpret an unknown selective receipt as
         // incomplete-only work. Fence the whole group before acceptance.
-        if (req.selection == .page_digests and try self.maintenanceRequiresOrderedApply()) {
+        if ((req.selection == .page_digests or req.selection == .previous_model) and try self.maintenanceRequiresOrderedApply()) {
             const inventory = @import("artifact_inventory.zig");
-            const floor = inventory.content_aware_ocr_protocol;
+            const floor = if (req.selection == .previous_model) inventory.model_rotation_protocol else inventory.content_aware_ocr_protocol;
             var desired = try self.artifactInventoryDesired(alloc, floor);
             defer desired.command.catalogs.deinit(alloc);
             if (!desired.activatable or desired.command.binding.effect_protocol < floor) {
@@ -20577,6 +20643,7 @@ pub const DB = struct {
                 .from_key = cursor.next_key,
                 .resume_from_key = true,
                 .to_key = req.to_key,
+                .model_binding = req.model_binding,
                 .selection = req.selection,
                 .reasons = req.reasons,
                 .limit = if (cursor.limit != 0) cursor.limit else req.limit,
@@ -20612,7 +20679,13 @@ pub const DB = struct {
         if (effective_req.selection == .preview_review) result.review_preview = .{};
         for (scanned.hashes[0..process_len]) |doc| {
             result.scanned += 1;
-            if (review or effective_req.selection == .page_digests) {
+            if (direct_rotation) {
+                const outgoing = if (effective_req.selection == .previous_model) effective_req.model_binding.?[1..33] else null;
+                if (!try self.matchesPriorInvocation(alloc, doc.id, artifact_name, outgoing)) {
+                    result.skipped += 1;
+                    continue;
+                }
+            } else if (review or effective_req.selection == .page_digests or effective_req.selection == .previous_model) {
                 const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
                 defer alloc.free(key);
                 const manifest = (try self.core.getStoreValue(alloc, key)) orelse {
@@ -20629,7 +20702,20 @@ pub const DB = struct {
                         continue;
                     },
                 };
-                if (effective_req.selection == .page_digests) {
+                if (effective_req.selection == .previous_model) {
+                    const matched = self.hasPreviousModel(alloc, doc.id, artifact_name, effective_req.model_binding.?, manifest) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {
+                            result.failed += 1;
+                            try appendArtifactReprocessFailure(alloc, &failures, doc.id, err);
+                            continue;
+                        },
+                    };
+                    if (!matched) {
+                        result.skipped += 1;
+                        continue;
+                    }
+                } else if (effective_req.selection == .page_digests) {
                     if (!published.canRepairDigests()) {
                         result.failed += 1;
                         try appendArtifactReprocessFailure(alloc, &failures, doc.id, error.OcrResumeRequiresFullReprocess);
@@ -20652,7 +20738,7 @@ pub const DB = struct {
                     }
                 }
             }
-            if (effective_req.selection == .incomplete) {
+            if (!direct_rotation and effective_req.selection == .incomplete) {
                 // Select against published coverage, not repair counters or
                 // merge convergence: a converged PDF can contain failed pages.
                 const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
@@ -20673,7 +20759,7 @@ pub const DB = struct {
                     }
                 }
             }
-            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else if (effective_req.selection == .page_digests) .page_digests else .all, null) catch |err| switch (err) {
+            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (direct_rotation) .all else if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else if (effective_req.selection == .page_digests) .page_digests else if (effective_req.selection == .previous_model) .{ .previous_model = effective_req.model_binding.? } else .all, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     result.failed += 1;

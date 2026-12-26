@@ -1688,6 +1688,17 @@ class AntflyClient:
             json=config,
         )
 
+    def replace_artifact_model(self, table: str, artifact: str, request: dict[str, Any]) -> dict[str, Any]:
+        """Replace an artifact model binding and return the queued job or an empty mapping.
+
+        Omit reprocess to keep existing publications. Advance a returned job explicitly.
+        """
+        return self._request(
+            "PATCH",
+            f"/db/v1/tables/{quote(table, safe='')}/artifacts/{quote(artifact, safe='')}/enrichment",
+            json=request,
+        )
+
     def delete_artifact_enrichment(self, table: str, artifact: str) -> dict[str, Any]:
         """
         Delete a table-level generated artifact enrichment.

@@ -62,6 +62,8 @@ from .apple_generator_config import AppleGeneratorConfig
 from .apple_generator_config_provider import AppleGeneratorConfigProvider
 from .apple_stt_config import AppleSTTConfig
 from .artifact_index_source import ArtifactIndexSource
+from .artifact_model_replacement import ArtifactModelReplacement
+from .artifact_model_replacement_role import ArtifactModelReplacementRole
 from .artifact_repair_kind import ArtifactRepairKind
 from .artifact_repair_reason import ArtifactRepairReason
 from .artifact_sources_capability_state import ArtifactSourcesCapabilityState
@@ -2051,6 +2053,9 @@ from .model_format import ModelFormat
 from .model_kind import ModelKind
 from .model_quantization import ModelQuantization
 from .model_ref import ModelRef
+from .model_reprocess_options import ModelReprocessOptions
+from .model_reprocess_options_reasons_item import ModelReprocessOptionsReasonsItem
+from .model_reprocess_options_selection import ModelReprocessOptionsSelection
 from .multi_batch_request import MultiBatchRequest
 from .multi_batch_request_tables import MultiBatchRequestTables
 from .multi_batch_response import MultiBatchResponse
@@ -2808,6 +2813,8 @@ __all__ = (
     "AppleGeneratorConfigProvider",
     "AppleSTTConfig",
     "ArtifactIndexSource",
+    "ArtifactModelReplacement",
+    "ArtifactModelReplacementRole",
     "ArtifactRepairKind",
     "ArtifactRepairReason",
     "ArtifactSourcesCapabilityState",
@@ -4573,6 +4580,9 @@ __all__ = (
     "ModelKind",
     "ModelQuantization",
     "ModelRef",
+    "ModelReprocessOptions",
+    "ModelReprocessOptionsReasonsItem",
+    "ModelReprocessOptionsSelection",
     "MultiBatchRequest",
     "MultiBatchRequestTables",
     "MultiBatchResponse",

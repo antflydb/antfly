@@ -216,7 +216,82 @@ pub const ProducerType = enum {
     }
 };
 
+/// Resolve only the adapter-owned model. Schemas, prompts, endpoints and
+/// credentials are immutable here. Never traverse arbitrary user objects.
+pub fn modelSpec(kind: ProducerType, cfg: std.json.Value) !std.json.Value {
+    if (cfg != .object) return error.InvalidEnrichmentExecutionConfig;
+    const inner = switch (kind) {
+        .decision => cfg.object.get("decider") orelse return error.InvalidEnrichmentExecutionConfig,
+        .generator, .reader, .transcriber, .extractor => cfg,
+        else => return error.InvalidEnrichmentExecutionConfig,
+    };
+    if (!@import("../../../common/model_replacement.zig").compatible(inner)) return error.InvalidEnrichmentExecutionConfig;
+    const generator = inner.object.get("generator") orelse .null;
+    const spec = if (generator == .null) inner else generator;
+    if (spec != .object) return error.InvalidEnrichmentExecutionConfig;
+    const model = spec.object.get("model") orelse return error.InvalidEnrichmentExecutionConfig;
+    const provider = spec.object.get("provider") orelse return error.InvalidEnrichmentExecutionConfig;
+    if (provider != .string or model != .string or model.string.len == 0) return error.InvalidEnrichmentExecutionConfig;
+    return spec;
+}
+
+pub fn invocationDigest(kind: ProducerType, cfg: std.json.Value) ?[32]u8 {
+    const spec = modelSpec(kind, cfg) catch return null;
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(spec.object.get("model").?.string, &out, .{});
+    return out;
+}
+
+// Keep the original 32-byte input digest as the cache key. The suffix
+// records a dispatch, never a seed or a cache hit. Bind attribution to the
+// output as well, so a manual correction cannot inherit an old receipt.
+pub const ModelReceipt = struct {
+    buf: [100]u8 = undefined,
+
+    pub fn encode(self: *ModelReceipt, state: []const u8, invocation: ?[32]u8, output: []const u8) []const u8 {
+        if (state.len != 32) return state;
+        const digest = invocation orelse return state;
+        @memcpy(self.buf[0..32], state);
+        @memcpy(self.buf[32..36], "AMD1");
+        @memcpy(self.buf[36..68], &digest);
+        std.crypto.hash.sha2.Sha256.hash(output, self.buf[68..100], .{});
+        return &self.buf;
+    }
+
+    pub fn sameInput(stored: []const u8, expected: []const u8) bool {
+        if (stored.len == 100 and std.mem.eql(u8, stored[32..36], "AMD1")) return std.mem.eql(u8, stored[0..32], expected);
+        return std.mem.eql(u8, stored, expected);
+    }
+
+    pub fn matches(stored: []const u8, outgoing: *const [32]u8, output: []const u8) bool {
+        if (stored.len != 100 or !std.mem.eql(u8, stored[32..36], "AMD1") or !std.mem.eql(u8, stored[36..68], outgoing)) return false;
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(output, &hash, .{});
+        return std.mem.eql(u8, stored[68..], &hash);
+    }
+};
+
+pub fn applyBinding(alloc: Allocator, producer: *ProducerConfig, execution: []const u8) !void {
+    if (execution.len == 0) return;
+    const policy = try @import("execution_policy.zig").parseExecutionPolicyJson(alloc, execution);
+    const name = policy.invocation_model orelse return;
+    const model = name.slice();
+    const cfg = try std.json.parseFromSlice(std.json.Value, alloc, producer.config_json, .{});
+    defer cfg.deinit();
+    var spec = try modelSpec(producer.type, cfg.value);
+    if (!@import("../../../common/model_replacement.zig").sameConnection(spec.object.get("model").?.string, model)) return error.InvalidEnrichmentExecutionConfig;
+    if (std.mem.eql(u8, spec.object.get("provider").?.string, "antfly")) {
+        if (!immutableAntflyModel(model)) return error.InvalidEnrichmentExecutionConfig;
+    } else if (std.mem.indexOfScalar(u8, model, '@') != null) return error.InvalidEnrichmentExecutionConfig;
+    spec.object.getPtr("model").?.* = .{ .string = model };
+    const result = try std.json.Stringify.valueAlloc(alloc, cfg.value, .{});
+    alloc.free(producer.config_json);
+    producer.config_json = result;
+    producer.invocation_digest = invocationDigest(producer.type, cfg.value);
+}
+
 pub const ProducerConfig = struct {
+    invocation_digest: ?[32]u8 = null,
     type: ProducerType = .copy,
     config_json: []const u8 = "",
 
@@ -246,6 +321,7 @@ pub fn parseProducerConfig(alloc: Allocator, raw: []const u8) !ProducerConfig {
     return .{
         .type = producer_type,
         .config_json = config_json,
+        .invocation_digest = invocationDigest(producer_type, config_value),
     };
 }
 
@@ -1622,4 +1698,27 @@ test "visual descriptions reject text-only generation callbacks before dispatch"
     const req = Request{ .producer_type = .generator, .config_json = "{}", .source_text = "", .require_complete_generation = true };
     try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produce(std.testing.allocator, req));
     try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produceBatchReported(std.testing.allocator, &.{req}));
+}
+
+test "content aware OCR model receipts bind the invoked adapter and output" {
+    const a = std.testing.allocator;
+    const recipe =
+        \\{"type":"generator","config":{"generator":{"provider":"vertex","model":"old","api_url":"https://example.test"},"output_schema":{"model":"unchanged"}}}
+    ;
+    var producer = try parseProducerConfig(a, recipe);
+    defer producer.deinit(a);
+    try applyBinding(a, &producer, "{\"invocation_model\":\"new\"}");
+    try std.testing.expectEqualStrings("{\"generator\":{\"provider\":\"vertex\",\"model\":\"new\",\"api_url\":\"https://example.test\"},\"output_schema\":{\"model\":\"unchanged\"}}", producer.config_json);
+    var receipt = ModelReceipt{};
+    const input: [32]u8 = @splat(44);
+    const state = receipt.encode(&input, producer.invocation_digest, "result");
+    try std.testing.expect(ModelReceipt.sameInput(state, &input));
+    try std.testing.expect(ModelReceipt.sameInput(&input, &input));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("new", &digest, .{});
+    try std.testing.expect(ModelReceipt.matches(state, &digest, "result"));
+    try std.testing.expect(!ModelReceipt.matches(&input, &digest, "result"));
+    try std.testing.expect(!ModelReceipt.matches(state, &digest, "replacement"));
+    try std.testing.expect(!ModelReceipt.matches(state, &input, "result"));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyBinding(a, &producer, "{\"invocation_model\":\"new@fake\"}"));
 }

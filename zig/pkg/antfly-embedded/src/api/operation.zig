@@ -152,6 +152,7 @@ pub const RequestContext = struct {
     /// Incarnation attested when a pgwire portal bound its physical targets.
     /// PUT enrichment with If-None-Match: * must not update a prior declaration.
     create_artifact_only: bool = false,
+    model_catalog_guard: ?[32]u8 = null,
     bound_catalog_incarnation: ?[16]u8 = null,
 
     /// Borrowed native admission observer; never decoded from request JSON.

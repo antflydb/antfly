@@ -1302,6 +1302,7 @@ pub const PrecomputeAssetProducerBatchItem = struct {
     artifact_key: []u8,
     state_key: []u8,
     state_value: []u8,
+    invocation_digest: ?[32]u8 = null,
 
     pub fn asRequest(self: *const @This()) asset_producer_mod.Request {
         return .{
@@ -2161,7 +2162,7 @@ pub const GeneratedEmbeddingMemo = struct {
 
 /// Range retries skip complete manifests. Index repair must republish even a
 /// complete manifest to establish a new consumer completion fence.
-pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8, page_digests };
+pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8, page_digests, previous_model: types.ModelRotation.Binding };
 
 pub const GeneratedPrecomputeMode = enum {
     none,

@@ -2386,7 +2386,16 @@ export interface paths {
         delete: operations["deleteArtifactEnrichment"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Replace a compatible artifact model
+         * @description Change the model used for subsequent invocations of an existing
+         *     asset enrichment. The provider must match the installed
+         *     connection. Preserves credentials, endpoint, recipe, accepted pages
+         *     and reviewer decisions. A changed binding can optionally create a
+         *     bounded, queued reprocess job. Advance it with the standard job API.
+         *     Repeating an already applied change creates no new work.
+         */
+        patch: operations["replaceArtifactModel"];
         trace?: never;
     };
     "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs": {
@@ -9871,6 +9880,36 @@ export interface components {
             /** @description Per-shard continuation cursors for distributed repairs. Durable background repair jobs should persist and resume these independently instead of collapsing progress into a single global cursor. */
             shard_cursors: components["schemas"]["DocumentArtifactReprocessShardCursor"][];
         };
+        ArtifactModelReplacement: {
+            /**
+             * @description Select an existing artifact invocation. Query-time rerankers use named configuration and have no stored work.
+             * @default reader
+             * @enum {string}
+             */
+            role?: "reader" | "recovery" | "detector" | "captioner" | "generator" | "extractor" | "classifier" | "reviewer" | "transcriber";
+            /** @description Existing provider for this role. */
+            provider: string;
+            /** @description Provider model ID. An Antfly registry model requires a revision or an inline @ pin. */
+            model: string;
+            /** @description Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision. */
+            revision?: string;
+            reprocess?: components["schemas"]["ModelReprocessOptions"];
+        };
+        ModelReprocessOptions: {
+            /**
+             * @description One-time work. previous_model requires attributable evidence for the outgoing model. Unknown attribution never implies a match. needs_review requires a PDF review queue.
+             * @default none
+             * @enum {string}
+             */
+            selection?: "none" | "incomplete" | "needs_review" | "previous_model" | "all";
+            /** @description Match any of these reasons. Valid only with needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
+            /**
+             * @description Maximum source records per advance.
+             * @default 100
+             */
+            limit?: number;
+        };
         /** @description Request to create a durable table artifact reprocess job. */
         DocumentArtifactReprocessJobStartRequest: {
             /** @description Select pages matching any reason. Only valid for needs_review. */
@@ -9911,7 +9950,7 @@ export interface components {
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete" | "needs_review" | "page_digests";
+            selection?: "all" | "incomplete" | "needs_review" | "page_digests" | "previous_model";
             /**
              * Format: uint64
              * @description Server-assigned durable repair job identifier.
@@ -37712,6 +37751,70 @@ export interface operations {
             405: components["responses"]["MethodNotAllowed"];
             500: components["responses"]["InternalServerError"];
             503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    replaceArtifactModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Name of the table */
+                tableName: string;
+                /** @description Stable generated artifact name. */
+                artifactName: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactModelReplacement"];
+            };
+        };
+        responses: {
+            /** @description Binding active. No job created. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Binding active and reprocessing queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentArtifactReprocessJob"];
+                };
+            };
+            /** @description Invalid model, provider, role or reprocess options. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Table or extraction artifact not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Concurrent catalog change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Catalog or job store unavailable. Check the binding before retrying. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     startDocumentArtifactReprocessJob: {

@@ -19138,7 +19138,10 @@ pub const ApiHttpServer = struct {
             return metadataAccessFailure(err);
         }) orelse return error.NotFound;
         defer metadata_table_manager.freeTable(alloc, table_before);
-        const enrichment_json = table_contract.parseArtifactEnrichmentRequest(alloc, artifact_name, body) catch |err| {
+        const enrichment_json = if (request.model_catalog_guard) |guard| blk: {
+            if (!std.meta.eql(guard, artifact_reprocess_jobs.ModelChange.guard(table_before))) return error.Conflict;
+            break :blk alloc.dupe(u8, body) catch return error.InternalFailure;
+        } else table_contract.parseArtifactEnrichmentRequest(alloc, artifact_name, body) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=request table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             return error.InvalidEnrichmentRequest;
         };
@@ -25514,6 +25517,33 @@ pub const ApiHttpServer = struct {
         return try self.repair_job_store.recordPass(self.alloc, running_state, result);
     }
 
+    pub fn handleModelReplacement(self: *ApiHttpServer, table_name: []const u8, artifact_name: []const u8, body: []const u8, request: api_operation.RequestContext) !public_table_http.OwnedResponse {
+        const Change = artifact_reprocess_jobs.ModelChange;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const change = std.json.parseFromSliceLeaky(Change, a, body, .{}) catch return publicOperationTextResponse(self.alloc, 400, "invalid model replacement");
+        if (self.table_writes == null and change.reprocess.selection != .none) return publicOperationTextResponse(self.alloc, 405, "reprocessing unavailable");
+        const before = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
+        defer metadata_table_manager.freeTable(self.alloc, before);
+        const update = (change.prepare(a, before.indexes_json, artifact_name) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.ArtifactNotFound => return publicOperationTextResponse(self.alloc, 404, "artifact not found"),
+            error.ProviderMismatch => return publicOperationTextResponse(self.alloc, 400, "provider must match the installed connection"),
+            error.InvalidSelection => return publicOperationTextResponse(self.alloc, 400, "invalid reprocess selection, limit or reasons"),
+            else => return publicOperationTextResponse(self.alloc, 400, "expected a compatible artifact role, model and revision"),
+        }) orelse return publicOperationJsonResponse(self.alloc, 200, "{}");
+        var mutation = request;
+        mutation.model_catalog_guard = Change.guard(before);
+        var result = try public_table_http.handlePutArtifactEnrichment(self.alloc, table_name, artifact_name, update.admitted, self.tableApi(mutation));
+        if (result.status != 201) return result;
+        result.deinit(self.alloc);
+        const job = update.job orelse return publicOperationJsonResponse(self.alloc, 200, "{}");
+        const encoded = self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
+        defer self.alloc.free(encoded);
+        return self.catalogJobResponse(artifact_reprocess_jobs.JobState, 202, encoded);
+    }
+
     pub fn handlePublicStartDocumentArtifactReprocessJob(self: *ApiHttpServer, table_name: []const u8, encoded_artifact_name: []const u8, body: []const u8) !public_table_http.OwnedResponse {
         if (self.table_writes == null) return try publicOperationTextResponse(self.alloc, 405, "method not allowed");
         const artifact_name = try decodeRequestPathParamAlloc(self.alloc, encoded_artifact_name);
@@ -25524,6 +25554,7 @@ pub const ApiHttpServer = struct {
         defer parsed.deinit();
 
         if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
+        if (parsed.value.selection == .previous_model or parsed.value.model_binding != null) return publicOperationTextResponse(self.alloc, 400, "previous_model requires a model replacement");
         if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
         const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
@@ -25630,6 +25661,7 @@ pub const ApiHttpServer = struct {
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
+            .model_binding = running_state.model_binding,
             .selection = running_state.selection,
             .reasons = running_state.reasons,
             .limit = running_state.limit,
@@ -26736,6 +26768,7 @@ pub const ApiHttpServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var state = try std.json.parseFromSliceLeaky(State, a, encoded, .{ .ignore_unknown_fields = true });
+        if (comptime State == artifact_reprocess_jobs.JobState) state.model_binding = null;
         if (comptime State == repair_jobs.JobState) {
             state.auto_advance = null;
             state.pending_observation = null;

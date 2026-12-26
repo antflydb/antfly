@@ -518,9 +518,11 @@ def _region_window_pdf(
     return _pdf_from_objects(objects + images)
 
 
-@pytest.mark.parametrize("hidden_layer", [False, True])
+@pytest.mark.parametrize(
+    "hidden_layer,corroborate", [(False, False), (True, False), (True, True)]
+)
 def test_pdf_transcript_edit_republishes_without_reader(
-    stateful_api, pdf_ocr_e2e_server, hidden_layer
+    stateful_api, pdf_ocr_e2e_server, hidden_layer, corroborate
 ):
     from hashlib import sha256
 
@@ -556,6 +558,10 @@ def test_pdf_transcript_edit_republishes_without_reader(
         },
     )
     pdf = _region_window_pdf(1, footer="AB12345678", hidden_layer=hidden_layer)
+    if hidden_layer and not corroborate:
+        # An out-of-bounds run makes the native scan ineligible for
+        # corroboration. Keep PDF offsets intact for both fixtures.
+        pdf = pdf.replace(b"3 Tr 10 164 Td", b"3 Tr 10 182 Td")
     data = base64.b64encode(pdf).decode()
     stateful_api.batch_write(
         table,
@@ -599,11 +605,14 @@ def test_pdf_transcript_edit_republishes_without_reader(
     old = page()
     generation = published()["generation"]
     reads = server.stats()["png_requests"]
+    attempted = not hidden_layer or corroborate
     if hidden_layer:
-        assert reads == 0, old
+        assert reads == int(corroborate), old
         assert old["provenance"]["quality"]["reasons"] == ["unverified_text_layer"], old
-        assert old["provenance"]["tasks"]["ocr"] == "not_applicable"
-        assert not old["provenance"]["ocr_attempted"]
+        assert old["provenance"]["tasks"]["ocr"] == (
+            "partial" if corroborate else "not_applicable"
+        )
+        assert old["provenance"]["ocr_attempted"] is corroborate
     else:
         assert reads and old["provenance"]["ocr_attempted"]
         assert old["provenance"]["extraction_status"] != "failed_ocr", old
@@ -675,9 +684,9 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert wait_until(lambda: page()["text"] == edit["text"], timeout_s=30)
     proof = page()["provenance"]
     assert proof["method"] == "reviewed_transcript"
-    assert proof["tasks"]["ocr"] == ("not_applicable" if hidden_layer else "partial")
-    assert proof["ocr_attempted"] is (not hidden_layer)
-    assert published()["ocr_attempted_count"] == int(not hidden_layer)
+    assert proof["tasks"]["ocr"] == ("partial" if attempted else "not_applicable")
+    assert proof["ocr_attempted"] is attempted
+    assert published()["ocr_attempted_count"] == int(attempted)
     assert proof["quality"]["human_verified"] is False
     assert json.loads(proof["ocr_output_quality"])["correction"] == {
         "generation": generation,
@@ -963,6 +972,304 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert _manifest_ready(api, table, "pdf")["generation"] == before["generation"]
     calls = server.stats()["requests"][initial_calls:]
     assert [call["model"] for call in calls] == [primary] + [alternate] * 3
+
+
+def test_generator_rotation_replays_attributed_outputs_only(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api = stateful_api
+    table = f"generator_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, "advice")
+
+    def model(revision):
+        return "acme/rotate@" + revision * 40
+
+    server = pdf_ocr_e2e_server
+    server.generator_model = model("a")
+    server.generator_text = [
+        "First suggestion",
+        "Second suggestion",
+        "Updated suggestion",
+    ]
+
+    def calls():
+        return [entry["model"] for entry in server.generator_calls]
+
+    api.put(
+        path + "/enrichment",
+        {
+            "kind": "asset",
+            "field": "body",
+            "content_type": "text/plain",
+            "producer": {
+                "type": "generator",
+                "config": {
+                    "provider": "antfly",
+                    "model": model("a"),
+                    "api_url": server.reader_api_url,
+                    "api_key": "test-key",
+                },
+            },
+        },
+    )
+
+    def rotate(revision, **options):
+        return api._request(
+            "PATCH",
+            path + "/enrichment",
+            {
+                "provider": "antfly",
+                "model": model(revision),
+                "role": "generator",
+                **options,
+            },
+        )
+
+    def wait_for(revision):
+        assert wait_until(lambda: model(revision) in calls(), timeout_s=20), calls()
+
+    def insert(key, revision):
+        api.batch_write(
+            table, inserts={key: {"body": "sample " + key}}, sync_level="full_index"
+        )
+        wait_for(revision)
+
+    insert("first", "a")
+    assert rotate("b", provider="other").status_code == 400
+    assert rotate("b", role="embedder").status_code == 400
+    assert rotate("b", reprocess={"selection": "needs_review"}).status_code == 400
+    server.generator_model = model("b")
+    switched = rotate("b")
+    assert switched.status_code == 200, switched.text
+    insert("second", "b")
+    assert calls() == [model("a"), model("b")]
+    server.generator_model = model("c")
+    switch = rotate("c", reprocess={"selection": "previous_model", "limit": 1})
+    assert switch.status_code == 202, switch.text
+    job = switch.json()
+    for _ in range(4):
+        job = api.post(path + f"/reprocess-jobs/{job['job_id']}/advance", {})
+        if job["phase"] == "succeeded":
+            break
+    assert job["phase"] == "succeeded" and job["skipped"] == job["reprocessed"] == 1, (
+        job
+    )
+    wait_for("c")
+    assert calls() == [model("a"), model("b"), model("c")]
+
+
+@pytest.mark.parametrize("contact_sheet", [True, False])
+def test_pdf_failed_grounding_keeps_plain_alternate_private(
+    stateful_api, pdf_ocr_e2e_server, contact_sheet
+):
+    api, server = stateful_api, pdf_ocr_e2e_server
+    table = f"pdf_failed_grounding_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    primary = "antflydb/Florence-2-base@" + "a" * 40
+    alternate = "antflydb/Florence-2-large@" + "b" * 40
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "auto",
+        "content_aware": True,
+        "prompt": "grounding",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": primary,
+            "api_url": server.reader_api_url,
+        },
+        "recovery_model": alternate,
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["execution"] = {"max_ocr_recovery_regions": 1}
+    api.put(
+        _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/enrichment", artifact
+    )
+    stamp = "AB12345678"
+    labels = "A001.JPG A002.JPG A003.JPG A004.JPG"
+    pdf = _region_window_pdf(1, footer=stamp, hidden_layer=contact_sheet)
+    if contact_sheet:
+        # Preserve stream lengths and xref offsets in the hidden OCR layer.
+        for old, new in [
+            (b"Message about the annual business meeting", labels.encode()),
+            (b"Please confirm the conference room reservation", b"+ + + + + + + + + +"),
+            (b"before sending invitations to the team.", b"+ + + + + + + + + +"),
+        ]:
+            pdf = pdf.replace(old, new.ljust(len(old)))
+    server.whole_page_text = (
+        "privateproposal " + (labels if contact_sheet else "sign") + " " + stamp
+    )
+    server.read_failures = [
+        (
+            200,
+            {
+                "object": "list",
+                "model": primary,
+                "data": [
+                    {
+                        "object": "read_result",
+                        "index": 0,
+                        "text": "partial"
+                        if contact_sheet
+                        else "![image](bad) untrusted",
+                        "status": "truncated" if contact_sheet else "complete",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            },
+        )
+    ]
+    api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "page.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    assert wait_until(lambda: _manifest_ready(api, table, "pdf"), timeout_s=45)
+    response = api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "order_by": [{"field": "_hierarchy.position", "desc": False}],
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                    "artifact": DOCUMENT_UNITS_ARTIFACT,
+                }
+            },
+            "limit": 1,
+        },
+    )
+    page = response["responses"][0]["hits"]["hits"][0]["_source"]
+    proof = page["provenance"]
+    assert proof["extraction_status"] == "failed_ocr", proof
+    assert stamp in page["text"] and "privateproposal" not in page["text"]
+    assert "untrusted" not in page["text"]
+    assert [(r["model"], r["prompt"]) for r in server.stats()["requests"]] == [
+        (primary, "grounding"),
+        (alternate, ""),
+    ], (proof["ocr_trigger_reasons"], proof["extraction_warning"])
+    assert proof["ocr_recovery"]["outcome"] == "review", proof["extraction_warning"]
+    frame = json.loads(proof["grounded_page_json"])
+    assert [c["text"] for c in frame["candidates"]] == [server.whole_page_text]
+
+
+def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api, server = stateful_api, pdf_ocr_e2e_server
+    table = f"pdf_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)
+    artifact = _document_units_asset_enrichment()
+    model = "antflydb/Florence-2-base"
+    server.whole_page_text = "Open weekdays from nine until five\nAB12345678"
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "auto",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": model + "@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    api.put(path + "/enrichment", artifact)
+    data = base64.b64encode(_region_window_pdf(1, footer="AB12345678")).decode()
+
+    def insert(key):
+        api.batch_write(
+            table,
+            inserts={
+                key: {
+                    "filename": key + ".pdf",
+                    "mime_type": "application/pdf",
+                    "url": "data:application/pdf;base64," + data,
+                    "version": "1",
+                }
+            },
+            sync_level="write",
+        )
+        return wait_until(lambda: _manifest_ready(api, table, key), timeout_s=60)
+
+    def change(revision, **options):
+        return api._request(
+            "PATCH",
+            path + "/enrichment",
+            {
+                "provider": "antfly",
+                "model": model,
+                "revision": revision * 40,
+                **options,
+            },
+        )
+
+    first = insert("first")
+    assert first and server.stats()["png_requests"] == 1
+    assert (
+        change(
+            "b", reprocess={"selection": "none", "reasons": ["footer_only"]}
+        ).status_code
+        == 400
+    )
+    res = change("b")
+    assert res.status_code == 200, res.text
+    assert res.json() == {}
+    second = insert("second")
+    assert (
+        second
+        and _manifest_ready(api, table, "first")["generation"] == first["generation"]
+    )
+    assert [r["model"] for r in server.stats()["requests"]] == [
+        model + "@" + letter * 40 for letter in "ab"
+    ]
+    replay = {"selection": "previous_model", "limit": 1}
+    res = change("c", reprocess=replay)
+    assert res.status_code == 202, res.text
+    job = res.json()
+    assert "model_binding" not in job
+    assert job["phase"] == "queued" and job["selection"] == "previous_model"
+    assert change("c", reprocess=replay).status_code == 200
+    for _ in range(4):
+        job = api.post(path + f"/reprocess-jobs/{job['job_id']}/advance", {})
+        if job["phase"] == "succeeded":
+            break
+    assert job["phase"] == "succeeded" and job["skipped"] == job["reprocessed"] == 1, (
+        job
+    )
+
+    def finished():
+        current = _manifest_ready(api, table, "second")
+        return current and current["generation"] > second["generation"]
+
+    assert wait_until(finished, timeout_s=60)
+    assert _manifest_ready(api, table, "first")["generation"] == first["generation"]
+    assert [r["model"] for r in server.stats()["requests"]] == [
+        model + "@" + letter * 40 for letter in "abc"
+    ]
+
+    # Advancing a queued replacement after a second rotation must fail
+    # before sending a single image to the wrong reader.
+    stale = change("d", reprocess=replay)
+    assert stale.status_code == 202, stale.text
+    assert change("e").status_code == 200
+    response = api._request(
+        "POST", path + f"/reprocess-jobs/{stale.json()['job_id']}/advance", {}
+    )
+    assert response.status_code == 400, response.text
+    assert len(server.stats()["requests"]) == 3
 
 
 def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
@@ -4082,6 +4389,36 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
         assert request["model"] == "vision-2026"
         assert "data:image/png;base64," in json.dumps(request["messages"])
         assert "CAPTION:" in json.dumps(request["messages"])
+
+        # Replace the hosted captioner independently. The revision belongs
+        # to artifact provenance, never the provider's invocation name.
+        path = _table_artifact_path(table, name)
+        server.generator_text = "CAPTION: Emerald shape"
+        change = stateful_api._request(
+            "PATCH",
+            path + "/enrichment",
+            {
+                "role": "captioner",
+                "model": "vision-next",
+                "provider": "openai",
+                "revision": "c" * 40,
+                "reprocess": {"selection": "previous_model"},
+            },
+        )
+        assert change.status_code == 202, change.text
+        job = stateful_api.post(
+            path + f"/reprocess-jobs/{change.json()['job_id']}/advance", {}
+        )
+        assert job["reprocessed"] == 1 and job["failed"] == 0, job
+
+        def updated():
+            latest = published()
+            return latest and latest["generation"] > manifest["generation"]
+
+        assert wait_until(updated, timeout_s=35), (published(), server.generator_calls)
+        assert server.generator_calls[-1]["model"] == "vision-next"
+        assert wait_until(lambda: matches("emerald"), timeout_s=20)
+        assert not matches("green")
         return
     if executor == "generator":
         assert server.generator_calls[0]["max_tokens"] == 512

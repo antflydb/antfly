@@ -715,13 +715,32 @@ pub const EnrichmentNeighborContextConfig = struct {
     }
 };
 
+/// Invocation bindings are copied into the catalog and may outlive a parsed request.
+pub const ExecutionModelName = InlineStatusText(256);
+
 pub const EnrichmentExecutionConfig = struct {
+    ocr_reader_model: ?ExecutionModelName = null,
+    ocr_recovery_model: ?ExecutionModelName = null,
+    ocr_detector_model: ?ExecutionModelName = null,
+    invocation_model: ?ExecutionModelName = null,
     max_encoded_bytes_per_attachment: ?u64 = null,
     max_ocr_recovery_regions: ?u8 = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?u32 = null,
     batch_bytes: ?u64 = null,
     max_document_pages: ?u32 = null,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        inline for (comptime std.meta.fieldNames(@This())) |field| {
+            const value = @field(self, field);
+            if (value != null or !(comptime std.mem.endsWith(u8, field, "_model"))) {
+                try jw.objectField(field);
+                try jw.write(value);
+            }
+        }
+        try jw.endObject();
+    }
 };
 
 pub fn enrichmentConfigHash(cfg: EnrichmentConfig) u64 {
@@ -1749,9 +1768,49 @@ pub const QualitySummary = struct {
         return n;
     }
 };
-pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests };
+/// Immutable selection for a single replacement. Bytes 1..33 identify
+/// outgoing evidence. The rest bind the job to the admitted recipe and
+/// both active overrides so a later change cannot silently retarget it.
+pub const ModelRotation = struct {
+    pub const Binding = [65]u8;
+    pub fn bind(recovery: bool, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8) Binding {
+        return bindRole(@intFromBool(recovery), previous, producer, reader, fallback, "", "");
+    }
+
+    pub const detector: u8 = 2;
+    pub const invocation: u8 = 3;
+
+    pub fn bindRole(role: u8, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8, detection: []const u8, direct: []const u8) Binding {
+        var result: Binding = undefined;
+        result[0] = role;
+        std.crypto.hash.sha2.Sha256.hash(previous, result[1..33], .{});
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(producer);
+        h.update("\x00");
+        h.update(reader);
+        h.update("\x00");
+        h.update(fallback);
+        if (detection.len != 0 or direct.len != 0) {
+            h.update("\x00");
+            h.update(detection);
+            h.update("\x00");
+            h.update(direct);
+        }
+        h.final(result[33..65]);
+        return result;
+    }
+
+    pub fn verify(binding: Binding, producer: []const u8, policy: anytype) bool {
+        if (binding[0] > invocation) return false;
+        const active = bindRole(0, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+        return std.mem.eql(u8, binding[33..], active[33..]);
+    }
+};
+
+pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests, previous_model };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
+    model_binding: ?ModelRotation.Binding = null,
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so
     // dropping the flag can only narrow the selection to an empty range.
     exact: bool = false,
@@ -1770,7 +1829,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
+            const emit = if (comptime std.mem.eql(u8, name, "model_binding")) self.model_binding != null else if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
@@ -3687,6 +3746,12 @@ pub fn InlineStatusText(comptime capacity: usize) type {
             const value = try std.json.innerParse([]const u8, alloc, source, options);
             if (value.len > capacity) return error.Overflow;
             return init(value);
+        }
+
+        pub fn jsonParseFromValue(_: Allocator, raw: std.json.Value, _: std.json.ParseOptions) !@This() {
+            if (raw != .string) return error.UnexpectedToken;
+            if (raw.string.len > capacity) return error.Overflow;
+            return init(raw.string);
         }
     };
 }

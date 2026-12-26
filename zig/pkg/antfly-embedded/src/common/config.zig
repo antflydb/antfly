@@ -793,6 +793,7 @@ pub const Config = struct {
             .allocate = .alloc_always,
         });
         defer raw_tree.deinit();
+        try applyModelReplacements(&raw_tree.value);
         const raw_root = switch (raw_tree.value) {
             .object => |object| object,
             else => return error.InvalidConfig,
@@ -812,6 +813,7 @@ pub const Config = struct {
             for (replacement_strings.items) |value| alloc.free(value);
             replacement_strings.deinit(alloc);
         }
+        try applyModelReplacements(&parsed_tree.value);
         try resolveSecretReferencesInValue(alloc, &parsed_tree.value, secret_store, &replacement_strings, .config_root);
         const root = switch (parsed_tree.value) {
             .object => |object| object,
@@ -2740,6 +2742,90 @@ fn resolveSecretReferencesInValue(
             }
         },
         else => {},
+    }
+}
+
+/// Named inference operations have no corpus or reprocess journal.
+/// Apply model-only changes while building the new, immutable registry,
+/// before any connection is opened. Both parsed trees own the source names.
+fn applyModelReplacements(tree: *std.json.Value) !void {
+    if (tree.* != .object) return error.InvalidConfig;
+    const replacements = tree.object.get("model_replacements") orelse return;
+    if (replacements != .object) return error.InvalidConfig;
+    var iter = replacements.object.iterator();
+    while (iter.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const slash = std.mem.indexOfScalar(u8, key, '/') orelse return error.InvalidConfig;
+        const group = key[0..slash];
+        const name = key[slash + 1 ..];
+        if (name.len == 0) return error.InvalidConfig;
+        const supported = inline for (.{ "generators", "readers", "deciders", "extractors", "predictors", "rerankers", "rewriters", "transcribers", "text_to_speech" }) |allowed| {
+            if (std.mem.eql(u8, group, allowed)) break true;
+        } else false;
+        if (!supported) return error.InvalidConfig;
+        const entries = tree.object.get(group) orelse return error.InvalidConfig;
+        if (entries != .object) return error.InvalidConfig;
+        var target = entries.object.get(name) orelse return error.InvalidConfig;
+        const models = @import("model_replacement.zig");
+        if (!models.compatible(target)) return error.InvalidConfig;
+        if (target.object.get("generator")) |inner| {
+            if (inner != .null) {
+                if (inner != .object) return error.InvalidConfig;
+                target = inner;
+            }
+        }
+        const model = target.object.getPtr("model") orelse return error.InvalidConfig;
+        const replacement = entry.value_ptr.*;
+        if (model.* != .string or model.string.len == 0 or replacement != .object) return error.InvalidConfig;
+        const next = replacement.object.get("model") orelse return error.InvalidConfig;
+        if (next != .string or !models.validName(next.string) or !models.sameConnection(model.string, next.string)) return error.InvalidConfig;
+        var keys = replacement.object.iterator();
+        while (keys.next()) |field| {
+            const k = field.key_ptr.*;
+            if (std.mem.eql(u8, k, "model")) continue;
+            if (std.mem.eql(u8, k, "reprocess")) {
+                const work = field.value_ptr.*;
+                if (work != .object or work.object.count() != 1) return error.InvalidConfig;
+                const selection = work.object.get("selection") orelse return error.InvalidConfig;
+                if (selection != .string or !std.mem.eql(u8, selection.string, "none")) return error.InvalidConfig;
+                continue;
+            }
+            if (!std.mem.eql(u8, k, "provider") and !std.mem.eql(u8, k, "connection")) return error.InvalidConfig;
+            const prior = target.object.get(k) orelse return error.InvalidConfig;
+            if (prior != .string or field.value_ptr.* != .string or !std.mem.eql(u8, prior.string, field.value_ptr.string)) return error.InvalidConfig;
+        }
+        model.* = next;
+    }
+}
+
+test "common config model replacements resolve named inference without changing the embedding space" {
+    const models = @import("model_replacement.zig");
+    try std.testing.expect(!models.sameConnection("original", "connections/other/models/next"));
+    try std.testing.expect(!models.sameConnection("connections/private/models/old", "connections/other/models/next"));
+    try std.testing.expect(models.sameConnection("connections/private/models/old", "connections/private/models/next"));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deciders":{"labels":{"decision_method":"embedding_similarity","model":"old"}},"model_replacements":{"deciders/labels":{"model":"new"}}}
+    ));
+    const alloc = std.testing.allocator;
+    const base =
+        \\{"generators":{"advisor":{"provider":"antfly","model":"old"}},
+        \\"rerankers":{"search":{"provider":"antfly","model":"old","field":"body"}},
+        \\"embedders":{"vectors":{"provider":"antfly","model":"fixed"}},
+        \\"model_replacements":
+    ;
+    const replacements =
+        \\{"generators/advisor":{"model":"new","provider":"antfly"},
+        \\"rerankers/search":{"model":"other","reprocess":{"selection":"none"}}}}
+    ;
+    var cfg = try Config.parseFromSlice(alloc, base ++ replacements);
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("other", (try cfg.registry.getRerankerConfig("search")).model);
+    try std.testing.expectEqualStrings("new", (try cfg.registry.getGeneratorConfig("advisor")).model);
+    inline for (.{ "embedders/vectors", "rerankers/unknown" }) |name| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, base ++ "{\"" ++ name ++ "\":{\"model\":\"other\"}}}"));
+    }
+    inline for (.{ "\"provider\":\"other\"", "\"api_url\":\"http://wrong\"", "\"reprocess\":{\"selection\":\"all\"}" }) |bad| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, base ++ "{\"rerankers/search\":{\"model\":\"other\"," ++ bad ++ "}}}"));
     }
 }
 
