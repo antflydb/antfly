@@ -846,21 +846,56 @@ fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     defer parsed.deinit();
     const value = parsed.value;
     if (value.version == 0 or value.version > current_version or value.member_count == 0 or
+        (value.version >= entry_catalog_revision_version and std.mem.allEqual(u8, &value.membership_fingerprint, 0)) or
         !@import("antfly_local_sources").metadata_incarnation.isValid(value.incarnation))
         return error.InvalidProofActivation;
     return value;
 }
 
-/// For enrolled signers the activation itself gates fresh installation and
-/// retirement proofs. Replaying an older cut must not disable either check.
+/// Preserve the first PQ enrollment decoder and every subsequent floor.
+/// Incremental replay may update the activation without touching the rows
+/// whose proofs depend on it, including native restores and checkpoint grants.
 /// A new voter set may re-activate the same protocol in this incarnation.
 pub fn requireRetainedProofActivation(alloc: std.mem.Allocator, before: ?[]const u8, after: ?[]const u8) !void {
     const next = if (after) |bytes| try decodeActivation(alloc, bytes) else null;
     const prior = try decodeActivation(alloc, before orelse return);
-    if (prior.version < managed_file_installation_pq_version) return;
+    if (prior.version < pq_store_root_version) return;
     const replacement = next orelse return error.InvalidProofActivation;
     if (replacement.version < prior.version or !std.meta.eql(prior.incarnation, replacement.incarnation))
         return error.InvalidProofActivation;
+}
+
+test "metadata table topology protocol preserves ML-DSA activation from the first enrollment decoder" {
+    const a = std.testing.allocator;
+    var activation: Activation = .{
+        .version = entry_catalog_revision_version - 1,
+        .incarnation = "11111111111111111111111111111111".*,
+        .member_count = 3,
+        .membership_fingerprint = @splat(0),
+    };
+    const legacy = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(legacy);
+    try requireRetainedProofActivation(a, null, legacy);
+    activation.version = entry_catalog_revision_version;
+    const missing = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(missing);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, legacy, missing));
+
+    activation.membership_fingerprint = @splat(7);
+    activation.version = pq_store_root_version - 1;
+    var previous = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(previous);
+    try requireRetainedProofActivation(a, previous, null);
+    while (activation.version < current_version) {
+        activation.version += 1;
+        const active = try std.json.Stringify.valueAlloc(a, activation, .{});
+        errdefer a.free(active);
+        try requireRetainedProofActivation(a, previous, active);
+        try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, active, previous));
+        try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, active, null));
+        a.free(previous);
+        previous = active;
+    }
 }
 
 test "metadata table topology protocol preserves ML-DSA proof requirements across replay" {

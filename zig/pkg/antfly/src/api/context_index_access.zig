@@ -432,16 +432,53 @@ pub fn producerScopeAlloc(
         configs: std.AutoHashMapUnmanaged(u64, []const db.EnrichmentConfig) = .empty,
 
         catalogs: std.AutoHashMapUnmanaged(u64, std.json.Value) = .empty,
+        ranked: std.AutoHashMapUnmanaged(struct { table: u64, kind: Ranked }, void) = .empty,
 
-        fn pushGraph(self: *@This(), table: context_host.TableInfo, graph: []const u8) !void {
+        const Ranked = enum { text, vector, request };
+
+        fn indexCatalog(self: *@This(), table: context_host.TableInfo) !std.json.Value {
             const entry = try self.catalogs.getOrPut(self.alloc, table.table_id);
-            if (!entry.found_existing) entry.value_ptr.* = try std.json.parseFromSliceLeaky(std.json.Value, self.alloc, table.indexes_json, .{});
+            if (!entry.found_existing) entry.value_ptr.* = try std.json.parseFromSliceLeaky(std.json.Value, self.alloc, if (table.indexes_json.len == 0) "{}" else table.indexes_json, .{});
             const catalog = entry.value_ptr.*;
             if (catalog != .object) return error.InvalidTableIndexMetadata;
+            return catalog;
+        }
+
+        fn pushGraph(self: *@This(), table: context_host.TableInfo, graph: []const u8) !void {
+            const catalog = try self.indexCatalog(table);
             const config = catalog.object.get(graph) orelse return error.ContextSourceTableUnavailable;
             if (indexes.inferIndexType(graph, config) != .graph) return error.ContextSourceTableUnavailable;
             var inputs: ProducerNames = .empty;
             try collectIndexProducers(self.alloc, &inputs, graph, config);
+            for (inputs.keys()) |name| try self.push(table.table_id, name);
+        }
+
+        // A retained index can still refer to a producer absent from the
+        // current enrichment declarations. A ranked request can select
+        // several physical indexes after its source bindings are resolved.
+        // Expand that table's index inputs once, even across recursive reads.
+        fn pushRanked(self: *@This(), table: context_host.TableInfo, search: ctx.SearchSpec) !void {
+            const catalog = try self.indexCatalog(table);
+            var inputs: ProducerNames = .empty;
+            // The vector shorthand names one index. An alias or a removed
+            // selector conservatively retains the vector family.
+            if (search.vector_index.len != 0 and search.request.len == 0) {
+                if (catalog.object.getEntry(search.vector_index)) |entry| {
+                    if (indexes.inferIndexType(entry.key_ptr.*, entry.value_ptr.*) == .embeddings) {
+                        try collectIndexProducers(self.alloc, &inputs, entry.key_ptr.*, entry.value_ptr.*);
+                        for (inputs.keys()) |name| try self.push(table.table_id, name);
+                        return;
+                    }
+                }
+            }
+            const kind: Ranked = if (search.request.len != 0) .request else if (search.vector_index.len != 0) .vector else .text;
+            if ((try self.ranked.getOrPut(self.alloc, .{ .table = table.table_id, .kind = kind })).found_existing) return;
+            var entries = catalog.object.iterator();
+            while (entries.next()) |entry| {
+                const index_type = indexes.inferIndexType(entry.key_ptr.*, entry.value_ptr.*) orelse continue;
+                if (kind == .text and index_type != .full_text or kind == .vector and index_type != .embeddings) continue;
+                try collectIndexProducers(self.alloc, &inputs, entry.key_ptr.*, entry.value_ptr.*);
+            }
             for (inputs.keys()) |name| try self.push(table.table_id, name);
         }
 
@@ -492,6 +529,10 @@ pub fn producerScopeAlloc(
                 if (!is_root) try upstream_source_tables.put(a, target.name, {});
                 for (source.artifact_names) |artifact| try walk.push(target_id, try a.dupe(u8, artifact));
                 if (source.kind == .search or (source.kind == .graph and source.graph.include_generated)) {
+                    if (source.kind == .graph)
+                        try walk.pushGraph(target, source.graph.graph_index)
+                    else
+                        try walk.pushRanked(target, source.search);
                     // Ranked and generated-edge contexts can read through an
                     // index. Include its table's producer audience until those
                     // requests carry an exact upstream publication set.
@@ -642,6 +683,64 @@ test "auth row filter search scopes retain historical producer names on upstream
     try std.testing.expectEqual(@as(usize, 1), producers.upstream.len);
     try std.testing.expectEqual(@as(u64, 20), producers.upstream[0].table.table_id);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "legacy-summary", "upstream-summary" }), producers.upstream[0].artifacts);
+}
+
+test "auth row filter search scopes retain remote index producers after declaration removal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const peer = context_host.TableInfo{
+        .table_id = 20,
+        .name = "peers",
+        .indexes_json =
+        \\{"dense":{"type":"embeddings","dimension":3,"sources":[{"artifact":"vectors"}]},
+        \\ "other":{"type":"embeddings","dimension":3,"embedding_name":"unrelated"},
+        \\ "terms":{"type":"full_text","artifact_name":"notes"},
+        \\ "links":{"type":"graph","sources":[{"artifact":"edges"}]}}
+        ,
+    };
+    const Case = struct { query: []const u8, expected: []const []const u8 };
+    for ([_]Case{
+        .{ .query =
+        \\{"table":"peers","vector":{"$source":"/embedding"},"vector_index":"dense","k":5}
+        , .expected = &.{"vectors"} },
+        .{ .query =
+        \\{"table":"peers","vector":{"$source":"/embedding"},"vector_index":"removed","k":5}
+        , .expected = &.{ "unrelated", "vectors" } },
+        .{ .query =
+        \\{"table":"peers","full_text_search":{"match":{"$source":"/text"}},"limit":4}
+        , .expected = &.{ "edges", "notes", "unrelated", "vectors" } },
+        .{ .query =
+        \\{"table":"peers","text":"solar","k":5}
+        , .expected = &.{"notes"} },
+        .{ .query =
+        \\{"table":"peers","graph_queries":{"g":{"index":"links","traverse":{"include_generated":true}}}}
+        , .expected = &.{"edges"} },
+        .{ .query =
+        \\{"table":"peers","graph_queries":{"g":{"index":"links","traverse":{"include_generated":false}}}}
+        , .expected = &.{} },
+    }) |case| {
+        const raw = try std.fmt.allocPrint(a, "{{\"peer\":{{\"query\":{s},\"fields\":[\"title\"]}}}}", .{case.query});
+        var declaration = try ctx.parsePublicJson(a, raw, "");
+        defer declaration.deinit();
+        @constCast(&declaration.sources[0]).table_id = "srv:20";
+        const stored = try declaration.canonicalJsonAlloc(a);
+        const owner: context_host.TableInfo = .{
+            .table_id = 10,
+            .name = "docs",
+            .indexes_json = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"summary\",\"kind\":\"asset\",\"field\":\"body\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})}),
+        };
+        const scope = try producerScopeAlloc(a, &.{ owner, peer }, owner, &.{"summary"});
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"peers"}), scope.source_tables);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"summary"}), scope.owner_artifacts);
+        if (case.expected.len == 0) {
+            try std.testing.expectEqual(0, scope.upstream.len);
+        } else {
+            try std.testing.expectEqual(1, scope.upstream.len);
+            try std.testing.expectEqual(peer.table_id, scope.upstream[0].table.table_id);
+            try std.testing.expectEqualDeep(case.expected, scope.upstream[0].artifacts);
+        }
+    }
 }
 
 test "auth row filter search scopes select retriever and nested membership sources" {

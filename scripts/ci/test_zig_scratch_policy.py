@@ -347,12 +347,16 @@ def primitive_proof_operations(source, *, signing=False):
     pairs = delimiter_pairs(ts)
 
     def namespace(index):
-        if index >= 3 and ts[index].value == ")" and ts[index - 3].value == "@import":
-            if (
+        if (
+            index >= 3
+            and ts[index].value == ")"
+            and ts[index - 3].value == "@import"
+            and (
                 ts[index - 1].value.strip('"').split("/")[-1]
                 == "root_signing_identity.zig"
-            ):
-                return "storage_db_root_signing_identity"
+            )
+        ):
+            return "storage_db_root_signing_identity"
         return ts[index].value
 
     skip = -1
@@ -522,9 +526,12 @@ def raw_proof_operations(source):
             yield "domain"
         if token.value not in methods or not i or ts[i - 1].value != ".":
             continue
-        if token.value == "verifyPq" and ts[i + 1].value == "(":
-            if argument_count(ts, pairs, i + 1) < 4:
-                continue
+        if (
+            token.value == "verifyPq"
+            and ts[i + 1].value == "("
+            and argument_count(ts, pairs, i + 1) < 4
+        ):
+            continue
         if token.value == "verifyRetainedClassical":
             yield f"{token.value}:{owner}"
         else:
@@ -1934,14 +1941,18 @@ class HybridProofPolicy(unittest.TestCase):
         for name, checks, mutation in (
             (
                 "recordQuePaxaSuccessorReadinessTxn",
-                "evidence.verify(plan.value)catchreturn;"
-                "if(!tryself.verifySuccessorEnrollmentTxn(txn,plan.value,evidence))return;",
+                (
+                    "evidence.verify(plan.value)catchreturn;"
+                    "if(!tryself.verifySuccessorEnrollmentTxn(txn,plan.value,evidence))return;"
+                ),
                 "trytxn.put(",
             ),
             (
                 "activateQuePaxaSuccessorTxn",
-                "evidence.value.verify(plan)catchreturn;"
-                "if(!tryself.verifySuccessorEnrollmentTxn(txn,plan,evidence.value))return;",
+                (
+                    "evidence.value.verify(plan)catchreturn;"
+                    "if(!tryself.verifySuccessorEnrollmentTxn(txn,plan,evidence.value))return;"
+                ),
                 remove,
             ),
             (
@@ -4044,6 +4055,35 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertLess(revision, snapshot)
         self.assertIn("tryauthorizeSnapshotRead(a,caller,name,current)", flow)
         self.assertIn("trymanager.confirmReadRevision(self.revision,", flow)
+
+    def test_upstream_index_producers_reach_recorded_audience_checks(self):
+        api = ROOT / "antfly/src/api"
+        scope = (api / "context_index_access.zig").read_text()
+        walk = function_flow(scope, "producerScopeAlloc")
+        self.assertIn("trywalk.pushGraph(target,source.graph.graph_index)", walk)
+        self.assertIn("trywalk.pushRanked(target,source.search)", walk)
+        for name in ("pushGraph", "pushRanked"):
+            with self.subTest(name=name):
+                selector = function_flow(scope, name)
+                self.assertIn("tryself.indexCatalog(table)", selector)
+                self.assertIn("trycollectIndexProducers(", selector)
+                self.assertIn("tryself.push(table.table_id,name)", selector)
+
+        # A new delivery path must account for upstream publications even
+        # when their producers have left the live enrichment declarations.
+        server = (api / "http_server.zig").read_text()
+        consumers = {
+            "requireContextIndexQueryRead": "for(producers.upstream)",
+            "requireDerivedProjectionReads": "for(producers.upstream)",
+            "addArtifactProducerAudience": "tryupstream_sets.appendSlice(a,producers.upstream)",
+        }
+        self.assertEqual(server.count(".producerScopeAlloc("), len(consumers))
+        for name, upstream in consumers.items():
+            with self.subTest(name=name):
+                flow = function_flow(server, name)
+                start = flow.index(upstream, flow.index(".producerScopeAlloc("))
+                check = flow.index("tryself.collectRecordedContextAudience(", start)
+                self.assertIn("upstream.table,upstream.artifacts,", flow[check:])
 
     def test_ranked_and_graph_inputs_share_publication_audience(self):
         source = (
@@ -6240,3 +6280,173 @@ class ScratchPolicy(unittest.TestCase):
                 ("sort", "NativeStorage"),
             ],
         )
+
+
+class ProofActivationReplayPolicy(unittest.TestCase):
+    def test_all_metadata_replay_paths_retain_the_first_enrollment_decoder(self):
+        # An activation-only effect need not repeat a verifier or marker.
+        # Preserve the same floor even when the other proof checks are idle.
+        root = ROOT / "antfly/src/metadata"
+        protocol = (root / "topology_protocol.zig").read_text()
+        guard = function_flow(protocol, "requireRetainedProofActivation")
+        self.assertIn("if(prior.version<pq_store_root_version)return;", guard)
+        store = (root / "storage/apply_store.zig").read_text()
+        effect = function_flow(store, "applyHotStandbyChunk")
+        self.assertLess(
+            effect.index(
+                "topology_protocol.requireRetainedProofActivation("
+                "self.alloc,trystagingGet(&txn,row.key),row.value)"
+            ),
+            effect.index("trytxn.put(row.key,value)"),
+        )
+        for backend in ("installSnapshotFromRaft", "installQuePaxaSnapshot"):
+            with self.subTest(backend=backend):
+                self.assertIn(
+                    "self.installMetadataSnapshot(", function_flow(store, backend)
+                )
+        install = function_flow(store, "installMetadataSnapshot")
+        self.assertLess(
+            install.index(
+                "trycheckSnapshotEnrollmentRows(alloc,group_id,existing,rows)"
+            ),
+            install.index("trytxn.put(row.key,row.value)"),
+        )
+        self.assertIn(
+            "topology_protocol.requireRetainedProofActivation("
+            "alloc,before_activation,after_activation)",
+            function_flow(store, "checkSnapshotEnrollmentRows"),
+        )
+
+
+class DatabaseFilePolicy(unittest.TestCase):
+    def test_database_root_file_access_requires_review(self):
+        # The private index guard covers subdirectories. Production index
+        # builders and transfer adapters also live directly under storage/db.
+        # Count individual calls so a new write in an existing adapter also
+        # requires review. Includes fixture helpers outside Zig test blocks.
+        root = ROOT / "antfly-embedded/src/storage/db"
+        methods = WRITERS | {
+            "openFile",
+            "openFileAbsolute",
+            "openFilePortable",
+            "createFilePortable",
+            "setLength",
+        }
+        reviewed = {
+            "backfill_state.zig": {("writeStateFile", "createFilePortable"): 1},
+            "core.zig": {
+                ("importStoreSnapshotWithIo", "openFile"): 1,
+                ("writeLogicalSnapshotManifest", "createFilePortable"): 1,
+                ("materializeWithSink", "createFilePortable"): 1,
+                ("writeFileAbsolute", "createFilePortable"): 1,
+            },
+            "db.zig": {
+                ("writeRestoreMarkerAtomicWithIo", "createFilePortable"): 1,
+                ("forRow", "NativeStorage"): 1,
+                ("openSourceVectorsObserved", "NativeStorage"): 3,
+                ("exportBackupCohortPortable", "NativeStorage"): 1,
+                ("captureQueryCutInternal", "IoStorage"): 1,
+                ("restoreSnapshotStoreTo", "openFile"): 1,
+                ("materializeRestoreSourceDecoder", "openFile"): 1,
+                ("copyFileIfPresent", "openFileAbsolute"): 1,
+                ("copyFileIfPresent", "createFilePortable"): 1,
+                ("acquirePortableImportStageLease", "createFile"): 1,
+                ("acquirePortableImportStageLease", "writePositionalAll"): 1,
+                ("scavengePortableImportStages", "openFile"): 1,
+                ("writeRawProjectionCheckpointSidecarForTest", "createFilePortable"): 1,
+                ("verifyManagedDirectoryCheckpointRecovery", "writeFile"): 4,
+                ("corruptNonEmptyFilesUnderDir", "writeFile"): 1,
+                ("testLeannNativeSnapshot", "NativeStorage"): 1,
+                ("copyFrozenPassageShard", "copyFile"): 1,
+                ("prepare", "openFile"): 1,
+                ("prepare", "mmap"): 1,
+            },
+            "generation_lifecycle.zig": {
+                ("openPathLockWithIo", "createFile"): 1,
+                ("writePublicationMarker", "createFilePortable"): 1,
+                ("writeCleanupIntent", "createFilePortable"): 1,
+                ("deleteRetiredGenerationPaths", "createFile"): 1,
+                ("syncTreePortable", "openFileAbsolute"): 1,
+                ("syncTreePortable", "openFile"): 1,
+            },
+            "managed_primary_transfer.zig": {
+                ("readControl", "openFile"): 1,
+                ("copyRuns", "openFile"): 1,
+                ("copyRuns", "createFile"): 1,
+                ("enrollPinnedPrimary", "openFile"): 1,
+                ("enrollPinnedPrimary", "createFile"): 1,
+                ("enrollPinnedPrimary", "writeFile"): 2,
+                ("verifyCheckpointWithAnchor", "openFile"): 1,
+                ("writeHistoricalRestore", "writeFile"): 2,
+            },
+            "native_audit_tree.zig": {("open", "openFile"): 1},
+            "native_backup.zig": {
+                ("copyArtifact", "openFileAbsolute"): 1,
+                ("copyArtifact", "openFile"): 1,
+                ("copyArtifact", "createFilePortable"): 1,
+                ("copyLeasedPrefixDurable", "createFilePortable"): 1,
+                ("statRegularFile", "openFileAbsolute"): 1,
+                ("statRegularFile", "openFile"): 1,
+                ("hashFile", "openFileAbsolute"): 1,
+                ("hashFile", "openFile"): 1,
+                ("readFileAlloc", "openFileAbsolute"): 1,
+                ("readFileAlloc", "openFile"): 1,
+                ("writeFileDurable", "createFilePortable"): 1,
+            },
+            "native_backup_origin.zig": {("loadInstallation", "openFile"): 1},
+            "native_backup_seal.zig": {("acquire", "createFile"): 1},
+            "native_query_cut.zig": {
+                ("readLeasePath", "createFile"): 1,
+                ("lock", "createFile"): 1,
+                ("discardInvalidCache", "createFile"): 1,
+                ("admitPass", "createFile"): 1,
+                ("less", "createFile"): 1,
+            },
+            "native_query_cut_gc.zig": {("step", "createFile"): 2},
+            "native_query_remote_storage.zig": {("linkedPageSlice", "openFile"): 1},
+            "online_merge_snapshot.zig": {("executeJson", "openFile"): 1},
+            "passage_cold_cover.zig": {("seal", "writeStreamingAll"): 1},
+            "root_audit_checkpoint_io.zig": {
+                ("read", "openFile"): 1,
+                ("write", "createFile"): 1,
+                ("open", "createFile"): 1,
+                ("open", "openFile"): 1,
+            },
+            "root_identity.zig": {
+                ("createLocked", "createFilePortable"): 2,
+                ("writePath", "createFilePortable"): 1,
+            },
+            "root_signing_identity.zig": {
+                ("createLocked", "createFilePortable"): 2,
+                ("loadPath", "openFile"): 1,
+                ("writePath", "createFilePortable"): 1,
+                ("writePath", "writePositionalAll"): 1,
+            },
+            "source_artifact_file.zig": {
+                ("logicalSize", "openFile"): 1,
+                ("initInternal", "setLength"): 1,
+                ("initInternal", "writePositionalAll"): 1,
+                ("append", "writePositionalAll"): 2,
+                ("sync", "setLength"): 1,
+            },
+            "source_artifact_transfer.zig": {
+                ("read", "openFile"): 1,
+                ("receive", "openFile"): 2,
+                ("receive", "createFile"): 1,
+                ("finish", "openFile"): 2,
+            },
+            "source_pin.zig": {
+                ("preparePublication", "createFile"): 1,
+                ("tryCleanupLock", "createFile"): 1,
+            },
+            "test_support.zig": {("corruptNonEmptyFilesUnderDir", "writeFile"): 1},
+        }
+        actual = {}
+        for path in root.glob("*.zig"):
+            calls = Counter(operations(path.read_text(), methods))
+            if calls:
+                actual[path.name] = calls
+        self.assertEqual(reviewed.keys(), actual.keys())
+        for module, calls in actual.items():
+            with self.subTest(module=module):
+                self.assertEqual(calls, reviewed[module])
