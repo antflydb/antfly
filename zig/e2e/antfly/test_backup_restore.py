@@ -2453,7 +2453,9 @@ class ThreeByThreeBackupCluster:
                 prefix="antfly-zig-metadata-backup-e2e-", dir=root_parent
             )
             setup.callback(self.tempdir.cleanup)
-            self.root = Path(self.tempdir.name)
+            # Use one physical root for the voters and the offline inventory.
+            # macOS TMPDIR commonly starts with the /var symlink.
+            self.root = Path(self.tempdir.name).resolve(strict=True)
             if backend == "quepaxa" or protect_primary:
                 roles = []
                 if protect_primary or protect_quepaxa_replica or protect_raft_transfer:
@@ -8107,7 +8109,7 @@ def test_three_by_three_automatically_merges_undersized_shards(
                 assert _check_response(response)["title"] == expected["title"]
 
 
-@_replication_backends(automatic_split_bytes=32 * 1024)
+@_replication_backends(automatic_split_bytes=32 * 1024, protect_quepaxa_replica=True)
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
