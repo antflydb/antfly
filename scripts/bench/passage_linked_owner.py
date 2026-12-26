@@ -90,7 +90,11 @@ def ordered_ids(reply, rows):
         len(ids) != 10
         or len(set(ids)) != 10
         or not all(
-            isinstance(i, str) and i.isascii() and i.isdecimal() and int(i) < rows
+            isinstance(i, str)
+            and i.isascii()
+            and i.isdecimal()
+            and i == str(int(i))
+            and int(i) < rows
             for i in ids
         )
     ):
@@ -98,15 +102,24 @@ def ordered_ids(reply, rows):
     return ids
 
 
-def scoped_reply(reply, group, rows):
+def scoped_reply(reply, group, rows, *, cached):
     ids = ordered_ids(reply, rows)
     if any(int(i) % 2 != group for i in ids):
         raise ValueError("out-of-filter ID")
     profile = reply.get("responses", [reply])[0]["profile"]["dense_search"]
     lookups = profile.get("ordinal_lookups", 0)
     hits = profile.get("ordinal_cache_hits", 0)
-    if type(lookups) is not int or type(hits) is not int or not 0 <= hits <= lookups:
+    windows = profile.get("ordinal_window_lookups", 0)
+    if (
+        any(type(n) is not int for n in (lookups, hits, windows))
+        or not 0 <= hits <= lookups
+        or not 0 <= windows <= lookups
+    ):
         raise ValueError("invalid mapping counters")
+    # Compact selections share the hit counter with aligned windows.
+    # Only credit reuse on a query whose lookups all used windows.
+    if (hits and windows != lookups) or (not cached and windows):
+        raise ValueError("unexpected ordinal window path")
     return ids, lookups, hits
 
 
@@ -438,7 +451,10 @@ def run(args, dense):
                                 filter_query={"term": {"group_id": str(group)}},
                             )
                             ids, count, reused = scoped_reply(
-                                request(table + "/query", query), group, args.rows
+                                request(table + "/query", query),
+                                group,
+                                args.rows,
+                                cached=cached,
                             )
                             results.append(ids)
                             total += count
@@ -466,6 +482,8 @@ def run(args, dense):
                         time.sleep(12)
                     timeline["recovered"] = measure()
                 checked_stop(docker, container, f"recovery {cycle}", profile=transition)
+        else:
+            checked_stop(docker, container, "ingestion")
         return timeline
     finally:
         docker("rm", "-f", "-v", container)

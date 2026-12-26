@@ -14,7 +14,10 @@
 # limitations under the License.
 
 import json
+import subprocess
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from passage_memory_cycles import (
     SCRATCH_FIELDS,
@@ -24,6 +27,7 @@ from passage_memory_cycles import (
     effort_sweep,
     exact_matches,
     history_summary,
+    main,
     paired_admission,
     pressure_counts,
     scratch_coverage,
@@ -63,8 +67,63 @@ def receipt(purge=False):
 
 
 class MemoryCycles(unittest.TestCase):
+    def test_order_check_skips_non_dense_cases_and_compares_all_dense_cases(self):
+        def response(order, held_out=None):
+            samples = receipt()
+            for sample in samples:
+                if sample["phase"] in ("indexed", "resumed"):
+                    sample["ordered_rows"] = order
+            output = "\n".join("memory_cycle " + json.dumps(s) for s in samples)
+            if held_out is not None:
+                for i in range(2):
+                    output += "\nmemory_progress " + json.dumps(
+                        {"cycle": i, "seed": i, "ack_us": 1, "searchable_us": 2}
+                    )
+                output += "\nmemory_effort " + json.dumps(
+                    {
+                        "query": 0,
+                        "levels": [30, 35, 40, 45, 50],
+                        "matches": [10] * 5,
+                        "ordered": [list(held_out)] * 5,
+                        "us": [1] * 5,
+                    }
+                )
+            return subprocess.CompletedProcess([], 0, stdout=output)
+
+        args = ["cycles", "bench", "--check-order", "--cycles", "2", "--cases"]
+        with (
+            patch("sys.argv", args + ["primary", "dense", "text", "both"]),
+            patch(
+                "shutil.disk_usage",
+                return_value=SimpleNamespace(total=1 << 36, free=1 << 35),
+            ),
+            patch("builtins.print"),
+            patch("subprocess.run") as run,
+        ):
+            run.side_effect = [
+                response(None),
+                response([0, 2]),
+                response(None),
+                response([2, 0]),
+            ]
+            with self.assertRaisesRegex(ValueError, "between cases"):
+                main()
+            self.assertEqual(run.call_count, 4)
+            run.side_effect = [
+                response([0, 2], range(10)),
+                response([0, 2], range(9, -1, -1)),
+            ]
+            with (
+                patch(
+                    "sys.argv",
+                    args + ["both", "sync", "--filtered", "--effort-queries", "1"],
+                ),
+                self.assertRaisesRegex(ValueError, "held-out query order"),
+            ):
+                main()
+
     def test_insert_only_seed_and_progress(self):
-        sample = dict(cycle=0, seed=1, ack_us=10, searchable_us=15)
+        sample = {"cycle": 0, "seed": 1, "ack_us": 10, "searchable_us": 15}
         line = "memory_progress " + json.dumps(sample)
         self.assertEqual(cycle_progress([line], 1, 1), [sample])
         for bad in ([], [line, line], [line.replace("15", "9")]):
@@ -76,16 +135,16 @@ class MemoryCycles(unittest.TestCase):
     def test_transition_uses_same_queries_and_measures_after_idle_reads(self):
         def row(phase, order="a"):
             return "memory_transition " + json.dumps(
-                dict(
-                    phase=phase,
-                    queries=32,
-                    ordered=order * 64,
-                    anon_before=70,
-                    anon_after=90,
-                    p50_us=10,
-                    p95_us=15,
-                    p99_us=18,
-                )
+                {
+                    "phase": phase,
+                    "queries": 32,
+                    "ordered": order * 64,
+                    "anon_before": 70,
+                    "anon_after": 90,
+                    "p50_us": 10,
+                    "p95_us": 15,
+                    "p99_us": 18,
+                }
             )
 
         lines = [
@@ -107,13 +166,13 @@ class MemoryCycles(unittest.TestCase):
     def test_effort_sweep_requires_complete_pairs(self):
         def sample(q, hits=9, ids=range(10)):
             return "memory_effort " + json.dumps(
-                dict(
-                    query=q,
-                    levels=[30, 35, 40, 45, 50],
-                    matches=[hits, 7, 8, 9, 10],
-                    ordered=[list(ids)] * 5,
-                    us=[q, 2, 3, 4, 5],
-                )
+                {
+                    "query": q,
+                    "levels": [30, 35, 40, 45, 50],
+                    "matches": [hits, 7, 8, 9, 10],
+                    "ordered": [list(ids)] * 5,
+                    "us": [q, 2, 3, 4, 5],
+                }
             )
 
         rows = [sample(q) for q in range(20)]
