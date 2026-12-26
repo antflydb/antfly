@@ -2082,6 +2082,7 @@ def match_voter_recovery(
     record_steps=False,
     *,
     mounted_checkpoints=None,
+    check_restart_inventory=None,
 ):
     """Join each operator observation to an independently audited live envelope."""
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
@@ -2348,6 +2349,11 @@ def match_voter_recovery(
                     generation or ""
                 ):
                     raise ValueError("inconsistent QuePaxa catalog generations")
+        # Retained images can take much longer to verify than the live
+        # consensus checkpoint interval. Pin those files first, then
+        # sample cursors, keeping both sets pinned through publication.
+        if check_restart_inventory is not None:
+            check_restart_inventory(key_index)
         result["rolling"] = check_rolling_recovery(
             recovery["rolling"],
             document["final"],
@@ -3558,6 +3564,7 @@ def reconcile(
         fleet_status(targets, reports, results, fleet_ciphers) if has_fleet else None
     )
     recovery_sources = []
+    checkpoint_sources = []
     mounted_checkpoints = None
     mounts = MountedGenerations()
     if resume_from is not None:
@@ -3607,7 +3614,7 @@ def reconcile(
                 else:
                     if "rolling" in recovery:
                         require_rolling_drills(reports, recoveries)
-                    files = None
+                    check_inventory = None
                     if recovery.get("verify_restart_files"):
 
                         def verified_report(entry):
@@ -3618,8 +3625,16 @@ def reconcile(
                         files = RestartFiles(
                             plan_path.parent, entries, verified_report=verified_report
                         )
+                        orders = {
+                            cluster: pin["order"]
+                            for cluster, pin in recovery["rolling"].items()
+                        }
+
+                        def check_inventory(index):
+                            recovery_sources.extend(files.check_fleet(orders, index))
+
                         mounted_checkpoints = MountedCheckpoints(
-                            partial(files.data_checkpoints, sources=recovery_sources),
+                            partial(files.data_checkpoints, sources=checkpoint_sources),
                             previous if resume_from is not None else None,
                         )
                     outcome = match_voter_recovery(
@@ -3631,16 +3646,8 @@ def reconcile(
                         rotation_progress,
                         resume_from is not None,
                         mounted_checkpoints=mounted_checkpoints,
+                        check_restart_inventory=check_inventory,
                     )
-                    if files:
-                        # Keep generations pinned through checkpoint fsync and
-                        # final clearance, including voters not yet restarted.
-                        index = outcome["rolling"]["voter_key_index"]
-                        orders = {
-                            cluster: pin["order"]
-                            for cluster, pin in recovery["rolling"].items()
-                        }
-                        recovery_sources.extend(files.check_fleet(orders, index))
             elif name == "snapshot_recovery":
                 if any(
                     entry["audit"] in (LOCAL, EBS, VAULTS, GCP_DISK)
@@ -3794,6 +3801,10 @@ def reconcile(
             raise ValueError("retirement evidence changed during fleet reconciliation")
         if not current_generations(plan_sources):
             raise ValueError("retirement plan changed during fleet reconciliation")
+        if checkpoint_sources and not current_generations(checkpoint_sources):
+            raise ValueError(
+                "QuePaxa checkpoint evidence changed during fleet reconciliation"
+            )
         verification_time()
 
     if rotation_progress or resume_from is not None:

@@ -9683,7 +9683,26 @@ def test_live_restart_inventory_stays_pinned_through_checkpoint(
         with pytest.raises(ValueError, match="evidence changed"):
             reconcile(**options)
     assert not checkpoint.exists()
-    verified = reconcile(**options)
+    # Resolve every retained file before opening the live checkpoint
+    # interval. Reading a large archive after this point can outlive it.
+    phases = []
+    audit = evidence.RestartFiles.check_fleet
+    check = evidence.check_rolling_recovery
+
+    def audited(*args, **kwargs):
+        result = audit(*args, **kwargs)
+        phases.append("inventory")
+        return result
+
+    def sample(*args, **kwargs):
+        phases.append("rolling")
+        return check(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence.RestartFiles, "check_fleet", audited)
+        patch.setattr(evidence, "check_rolling_recovery", sample)
+        verified = reconcile(**options)
+    assert phases == ["inventory", "rolling"]
     assert verified["status"] == evidence.PROGRESS
     assert json.loads(checkpoint.read_bytes()) == verified
 
