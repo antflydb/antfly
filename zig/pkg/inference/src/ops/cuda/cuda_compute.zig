@@ -17741,7 +17741,7 @@ pub fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?C
     const audio_parameter = std.mem.indexOf(u8, key, ":audio:") != null;
     const audio_constant = audio_parameter or std.mem.indexOf(u8, key, ":audio-relative:") != null or std.mem.indexOf(u8, key, ":audio-input:") != null;
     const projector_key = self.capability_profile == .gemma4 and
-        (self.gemma4.native_plan != null or platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY") or
+        (self.gemma4.native_plan != null or gemma4_family.projectorResidencyRequested(self) or
             (audio_constant and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH"))) and
         std.mem.startsWith(u8, key, "projector.weight.");
     if (key.len > 256 or (!embedding_key and !lighton_key and !projector_key)) return null;

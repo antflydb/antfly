@@ -40,6 +40,12 @@ const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 const prompt_rows = @import("../execution/decoder_prefill.zig");
 
+fn cudaProjectorResidency(cb: *const ComputeBackend) bool {
+    if (comptime !@import("build_options").enable_cuda) return false;
+    const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    return @import("../ops/cuda/families/gemma4/compute.zig").projectorResidencyRequested(compute);
+}
+
 fn cudaNativePlanSelected(cb: *const ComputeBackend) bool {
     if (comptime !@import("build_options").enable_cuda) return false;
     return @import("../ops/cuda/cuda_compute.zig").CudaCompute.nativePrefillPolicySelected(cb);
@@ -1328,8 +1334,7 @@ const ProjectorWeights = struct {
 
     fn cudaWeightKey(self: *const ProjectorWeights, buffer: []u8, layout: []const u8, name: []const u8) ?[]const u8 {
         const owner = self.owner orelse return null;
-        if (self.cb.kind() != .cuda or (!platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY") and
-            !cudaNativePlanSelected(self.cb))) return null;
+        if (self.cb.kind() != .cuda or (!cudaProjectorResidency(self.cb) and !cudaNativePlanSelected(self.cb))) return null;
         return std.fmt.bufPrint(buffer, "projector.weight.{d}:{s}:{s}", .{ owner.cache_identity, layout, name }) catch null;
     }
 
