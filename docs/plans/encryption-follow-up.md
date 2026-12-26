@@ -1097,3 +1097,21 @@ token and accepted a subsequent active acquisition. The storage ABI
 and QuePaxa inventory, journal and history checks passed 316 tests and
 18 subtests. Linked engine cleanup and the rebuilt cluster restart
 remain separate checks.
+
+### Offline S3 transport evidence
+
+A local Python 3.12.11 comparison with `bf6fd742fb` used a synthetic
+gzip log with 2,048 successful UploadPart events, a completion and a
+version-pinned GetObject. Each event included an 8 KiB ASCII resource
+description. The decoded JSON totaled 17,627,770 bytes. Both verifiers
+produced identical reports for all parts under `require_mlkem1024`.
+Peak allocations measured by tracemalloc fell from 55,684,586 to
+4,073,173 bytes. One additional run with tracing disabled measured CPU
+time of 22.1 ms before and 83.0 ms after. The streaming verifier hashes
+the entire selected event before discarding unneeded fields. Event IDs
+and report entries still scale with the transfer count.
+
+The offline AWS suite passed 22 tests and 205 subtests with local CLI
+`6d7a4a1181e9`. Coverage includes split values and encodings, truncated
+gzip trailers, duplicate fields, changed inputs, per-record limits,
+and conflicting event metadata. No AWS or Colony deployment was used.

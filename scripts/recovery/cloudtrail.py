@@ -16,13 +16,14 @@
 """Verify AWS CloudTrail evidence for S3 transfers and KMS operations."""
 
 import gzip
+import io
 import json
 import re
 import zlib
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 from .authority import inventory_call, open_pinned, pin_file
-from .evidence import VerificationError, unique_fields
+from .evidence import VerificationError, canonical_json_sha256, unique_fields
 from .transport import HYBRID_GROUPS
 
 
@@ -50,23 +51,111 @@ def _decode(raw):
     return document
 
 
-def _records(pins, compressed):
-    with open_pinned(pins) as (stream, _):
-        if compressed:
-            with gzip.GzipFile(fileobj=stream) as log:
-                document = _decode(log.read())
-        else:
-            document = _decode(stream.read())
-    records = document.get("Records")
-    if not isinstance(records, list):
-        raise VerificationError("invalid CloudTrail records")
-    return records
+class _LogReader:
+    """Stream the Records array, delegating individual values to the JSON decoder."""
+
+    _space = re.compile(r"[ \t\r\n]*")
+    _block = 64 * 1024
+    _max_value = 16 * 1024 * 1024
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.decoder = json.JSONDecoder(object_pairs_hook=unique_fields)
+        self.buffer = ""
+        self.offset = 0
+
+    def _peek(self):
+        while True:
+            self.offset = self._space.match(self.buffer, self.offset).end()
+            if self.offset < len(self.buffer):
+                return self.buffer[self.offset]
+            self.buffer = self.stream.read(self._block)
+            self.offset = 0
+            if not self.buffer:
+                return ""
+
+    def _take(self, token):
+        if self._peek() != token:
+            raise VerificationError("invalid CloudTrail JSON")
+        self.offset += 1
+
+    def _value(self):
+        if not self._peek():
+            raise VerificationError("incomplete CloudTrail JSON")
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.offset)
+            except json.JSONDecodeError:
+                pass
+            else:
+                # A number may end at a block boundary or have an incomplete
+                # exponent. Do not accept its prefix as the entire value.
+                if end < len(self.buffer) and self.buffer[end] in " \t\r\n,:]}":
+                    self.offset = end
+                    return value
+            # Retry geometrically for large records. Limit incomplete JSON
+            # as well as complete values, including on the gzip path.
+            pending = self.buffer[self.offset :]
+            room = self._max_value + 1 - len(pending)
+            if room <= 0:
+                raise VerificationError("CloudTrail value exceeds the read limit")
+            more = self.stream.read(min(room, max(self._block, len(pending))))
+            if not more:
+                raise VerificationError("incomplete CloudTrail JSON")
+            self.buffer = pending + more
+            self.offset = 0
+
+    def records(self):
+        self._take("{")
+        fields = set()
+        while True:
+            if self._peek() != '"':
+                raise VerificationError("invalid CloudTrail field")
+            name = self._value()
+            if name in fields:
+                raise VerificationError("duplicate CloudTrail field")
+            fields.add(name)
+            self._take(":")
+            if name == "Records":
+                self._take("[")
+                if self._peek() != "]":
+                    while True:
+                        yield _event(self._value())
+                        if self._peek() != ",":
+                            break
+                        self._take(",")
+                self._take("]")
+            else:
+                self._value()
+            if self._peek() != ",":
+                break
+            self._take(",")
+        self._take("}")
+        if "Records" not in fields or self._peek():
+            raise VerificationError("invalid CloudTrail document")
+
+
+def _records(stream):
+    # Match json.loads(bytes) encoding detection, including BOM handling.
+    encoding = json.detect_encoding(stream.peek(4)[:4])
+    text = io.TextIOWrapper(
+        stream, encoding=encoding, errors="surrogatepass", newline=""
+    )
+    try:
+        yield from _LogReader(text).records()
+    finally:
+        # open_pinned must check the descriptor again before closing it.
+        text.detach()
 
 
 def _events(logs):
     for pins, compressed in logs:
-        for event in _records(pins, compressed):
-            yield _event(event)
+        with open_pinned(pins) as (stream, _):
+            if compressed:
+                with gzip.GzipFile(fileobj=stream, mode="rb") as log:
+                    yield from _records(log)
+            else:
+                yield from _records(stream)
 
 
 @contextmanager
@@ -76,8 +165,12 @@ def cloudtrail_records(paths):
     try:
         logs = [(pin_file(path), str(path).endswith(".gz")) for path in paths]
         with inventory_call(pin for pins, _ in logs for pin in pins):
-            yield _events(logs)
-    except (OSError, ValueError, EOFError, zlib.error):
+            with closing(_events(logs)) as events:
+                yield events
+                # Even an early match requires a valid tail and gzip checksum.
+                for _ in events:
+                    pass
+    except (OSError, ValueError, EOFError, RecursionError, zlib.error):
         raise VerificationError("unreadable CloudTrail evidence") from None
 
 
@@ -102,6 +195,39 @@ def _transfer_scope(service, writer, recovery):
     if writer[0] == recovery[0]:
         raise VerificationError(f"expected separate {service} event IDs")
     return {writer[0], recovery[0]}
+
+
+def _transfer_evidence(event):
+    # Multipart uploads can have thousands of events. Retain the fields
+    # needed for admission and a commitment to the entire original event
+    # so even a difference in discarded metadata invalidates a duplicate.
+    try:
+        digest = canonical_json_sha256(event)
+    except (ValueError, TypeError, RecursionError):
+        raise VerificationError("invalid CloudTrail event") from None
+    evidence = {"sha256": digest}
+    for field in (
+        "eventSource",
+        "eventName",
+        "awsRegion",
+        "eventType",
+        "eventCategory",
+    ):
+        evidence[field] = event.get(field)
+    for section, fields in (
+        ("userIdentity", ("arn", "invokedBy")),
+        (
+            "requestParameters",
+            ("bucketName", "key", "versionId", "uploadId", "partNumber"),
+        ),
+        ("tlsDetails", ("tlsVersion", "keyExchange")),
+    ):
+        values = event.get(section) or {}
+        evidence[section] = {key: values[key] for key in fields if key in values}
+    for field in ("errorCode", "errorMessage"):
+        if field in event:
+            evidence[field] = True
+    return evidence
 
 
 def verify_s3_tls(
@@ -188,13 +314,14 @@ def verify_s3_tls(
             or event_id in additional_attempts
             or event_id in selected
         ):
+            evidence = _transfer_evidence(event)
             if event_id in unscoped_ids or (
-                event_id in selected and selected[event_id] != event
+                event_id in selected and selected[event_id] != evidence
             ):
                 raise VerificationError(
                     "conflicting CloudTrail records for an S3 event ID"
                 )
-            selected[event_id] = event
+            selected[event_id] = evidence
         elif event_id:
             unscoped_ids.add(event_id)
 

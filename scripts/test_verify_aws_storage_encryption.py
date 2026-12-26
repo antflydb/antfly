@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from recovery.aws import aws, bounded_request
+from recovery.cloudtrail import _LogReader
 from verify_aws_storage_encryption import (
     VerificationError,
     archive_ciphers,
@@ -1083,6 +1084,82 @@ class AwsEncryptionTest(unittest.TestCase):
                             list(events), [{"eventID": "write"}, {"eventID": "read"}]
                         )
 
+    def test_cloudtrail_streams_values_across_decode_boundaries(self):
+        records = [
+            {"eventID": "one", "nested": [{"field": '🎨"\\],['}]},
+            {"eventID": "two"},
+        ]
+        body = (
+            '{"metadata":-12.875e+12,"Re\\u0063ords":'
+            + json.dumps(records, ensure_ascii=False)
+            + ',"after":{"note":"ok"}} \t\n'
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for compressed in (False, True):
+                log = Path(temp) / ("events.json.gz" if compressed else "events.json")
+                for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32"):
+                    data = body.encode(encoding)
+                    log.write_bytes(gzip.compress(data) if compressed else data)
+                    for block in (1, 3, 7, 16, 19, 32):
+                        with (
+                            self.subTest(
+                                encoding=encoding, compressed=compressed, block=block
+                            ),
+                            patch.object(_LogReader, "_block", block),
+                            cloudtrail_records([log]) as events,
+                        ):
+                            self.assertEqual(list(events), records)
+
+    def test_cloudtrail_checks_tail_even_when_reader_stops_after_match(self):
+        prefix = b'{"Records":[{"eventID":"one"}'
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "events.json.gz"
+            for tail in (
+                b",]}",
+                b',{"eventID":"two","eventID":"three"}]}',
+                b'],"Re\\u0063ords":[]}',
+                b'],"meta":{"tag":1,"tag":2}}',
+                b'],"meta":1e}',
+                b"]} {}",
+                b"]}\x00",
+                b"]",
+            ):
+                log.write_bytes(gzip.compress(prefix + tail))
+                with (
+                    self.subTest(tail=tail),
+                    self.assertRaises(VerificationError),
+                    cloudtrail_records([log]) as events,
+                ):
+                    self.assertEqual(next(events), {"eventID": "one"})
+            log.write_bytes(gzip.compress(prefix + b"]}" + b" " * 200000)[:-4])
+            with (
+                self.assertRaises(VerificationError),
+                cloudtrail_records([log]) as events,
+            ):
+                self.assertEqual(next(events), {"eventID": "one"})
+
+    def test_cloudtrail_limits_one_value_independently_of_log_length(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(_LogReader, "_block", 16),
+            patch.object(_LogReader, "_max_value", 128),
+        ):
+            log = Path(temp) / "events.json.gz"
+            record = b'{"eventID":"one","data":"' + b"x" * 101 + b'"}'
+            self.assertEqual(len(record), 128)
+            log.write_bytes(
+                gzip.compress(b'{"Records":[' + b",".join([record] * 2000) + b"]}")
+            )
+            with cloudtrail_records([log]) as events:
+                self.assertEqual(sum(1 for _ in events), 2000)
+            for bad in (record.replace(b"one", b"long"), b'{"field":"' + b"x" * 10000):
+                log.write_bytes(gzip.compress(b'{"Records":[' + bad + b"]}"))
+                with (
+                    self.assertRaisesRegex(VerificationError, "read limit"),
+                    cloudtrail_records([log]) as events,
+                ):
+                    list(events)
+
     def test_cloudtrail_rejects_ambiguous_or_malformed_data_logs(self):
         with tempfile.TemporaryDirectory() as temp:
             for suffix in (".json", ".json.gz"):
@@ -1146,6 +1223,32 @@ class AwsEncryptionTest(unittest.TestCase):
                 recovery,
                 policy,
                 recovery_version=version,
+            )
+
+        # Fields outside the TLS report still participate in identity.
+        detailed = {**read, "resources": [{"type": "object", "extra": "x" * 100000}]}
+        reordered = dict(reversed(list(detailed.items())))
+        self.assertEqual(check(write, detailed, reordered), check(write, read))
+        for conflicting in (read, {**detailed, "resources": [{"type": "bucket"}]}):
+            with self.assertRaisesRegex(VerificationError, "conflicting CloudTrail"):
+                check(write, detailed, conflicting)
+
+        # Simulate a streaming provider reusing an event dictionary.
+        def reused():
+            yield write
+            yield detailed
+            detailed["resources"].clear()
+            yield detailed
+
+        with self.assertRaisesRegex(VerificationError, "conflicting CloudTrail"):
+            verify_s3_tls(
+                reused(),
+                "us-west-2",
+                "backups",
+                "drill.afe",
+                writer,
+                recovery,
+                "require_hybrid",
             )
 
         result = check(read, write, read)

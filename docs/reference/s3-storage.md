@@ -433,6 +433,19 @@ and rejects conflicting records that share a transfer event ID across
 files, regardless of input order.
 [CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
+The offline verifier streams the `Records` array and checks the end of
+each log, including the gzip checksum. A single JSON record, top-level
+field name or metadata value may contain up to 16,777,216 decoded
+characters, including JSON syntax and escapes. This limit applies to
+each value independently of total log length. The verifier rejects
+oversized values and incomplete logs. Supply complete original logs
+for the transfer, including failed attempts.
+
+The verifier retains event IDs, selected transfer fields and a SHA-256
+digest of each selected event's sorted JSON. Differences outside the
+reported TLS fields also invalidate a repeated event ID. Memory still
+grows with the number of IDs and reported attempts.
+
 ### Restoring a retained portable backup
 
 Run `s3-restore` inside the isolated recovery workload with an encrypted
