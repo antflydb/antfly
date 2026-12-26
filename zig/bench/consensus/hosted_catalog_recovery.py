@@ -2294,6 +2294,17 @@ def start_catalog_voter(
         cluster.start(voter, binary=binary)
 
 
+def require_live_catalog_voters(cluster):
+    # Cluster.stop removes intentional outages from the process map. A crash
+    # of any other voter must not be hidden by a successful read or restart.
+    for voter, process in cluster.processes.items():
+        status = process.poll()
+        if status is not None:
+            raise AssertionError(
+                f"Metadata voter {voter} unexpectedly exited with status {status}"
+            )
+
+
 def restart_catalog_majority(
     cluster,
     placement_backend="quepaxa",
@@ -2302,6 +2313,7 @@ def restart_catalog_majority(
     voters=(2, 3),
     initial_placement=True,
 ):
+    require_live_catalog_voters(cluster)
     for voter in voters:
         if voter in cluster.processes:
             cluster.stop(voter)
@@ -4161,6 +4173,7 @@ def assert_public_sql_recovery(
         def wait_for_publication():
             deadline = time.monotonic() + 60
             while True:
+                require_live_catalog_voters(cluster)
                 status, body = json_request(
                     publication,
                     "GET",
@@ -4328,6 +4341,7 @@ def assert_public_sql_recovery(
             publication_query = {"fk_initial_create_status": child_id}
             deadline = time.monotonic() + 105
             while True:
+                require_live_catalog_voters(cluster)
                 voter = catalog_readers()[0]
                 try:
                     published = catalog_call(
@@ -12276,6 +12290,7 @@ def assert_initial_placement(
                                 sql_unique_index_cli=sql_unique_index_cli,
                                 journaled_ddl=journaled_ddl,
                             )
+                            require_live_catalog_voters(cluster)
                             return intents
                         if worker_probe is not None:
                             worker_probe.run(
@@ -12500,6 +12515,7 @@ def assert_initial_placement(
                             sql_unique_index_cli=sql_unique_index_cli,
                             journaled_ddl=journaled_ddl,
                         )
+                        require_live_catalog_voters(cluster)
                         return intents
                     leader = leaders[0]
                     status, body = json_request(

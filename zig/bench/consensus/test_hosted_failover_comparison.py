@@ -34,6 +34,7 @@ from hosted_catalog_recovery import (
     read_cold_receipt,
     read_mixed_document,
     recovery_snapshot,
+    restart_catalog_majority,
     request,
     write_failure_evidence,
 )
@@ -46,6 +47,26 @@ from hosted_failover_comparison import (
     trial_metrics,
     verify,
 )
+
+
+class CatalogSurvivorTests(unittest.TestCase):
+    def test_crash_on_other_survivor_is_reported_before_cold_restart(self):
+        cluster = Mock(processes={2: Mock(), 3: Mock()})
+        cluster.processes[2].poll.return_value = None
+        cluster.processes[3].poll.return_value = -6
+        with self.assertRaisesRegex(AssertionError, "voter 3 .*status -6"):
+            restart_catalog_majority(cluster)
+        cluster.stop.assert_not_called()
+
+    @patch("hosted_catalog_recovery.await_ready")
+    @patch("hosted_catalog_recovery.start_catalog_voter")
+    def test_intentional_owner_loss_allows_restart_of_survivors(self, start, ready):
+        cluster = Mock(processes={1: Mock(), 3: Mock()})
+        for process in cluster.processes.values():
+            process.poll.return_value = None
+        restart_catalog_majority(cluster, voters=(1, 3))
+        self.assertEqual([c.args[1] for c in start.call_args_list], [1, 3])
+        ready.assert_called_once_with(cluster, (1, 3))
 
 
 class RecoverySnapshotTests(unittest.TestCase):
