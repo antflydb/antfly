@@ -250,7 +250,7 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
 // A reader can place a stamp in its own table cell or emphasize it in
 // Markdown. Require matching wrappers and a complete token. Attributes,
 // adjacent prose and partial identifiers remain ambiguous.
-fn matchesStampToken(token: []const u8, id: []const u8) bool {
+pub fn matchesStampToken(token: []const u8, id: []const u8) bool {
     if (std.mem.eql(u8, token, id)) return true;
     inline for (.{ "th", "td" }) |cell| {
         const open = "<" ++ cell ++ ">";

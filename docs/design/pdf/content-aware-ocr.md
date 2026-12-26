@@ -203,6 +203,14 @@ limits. The primary and ordinary full-page recovery retain their own
 configured limits. A description or a detector miss alone cannot establish
 complete transcription.
 
+When grounding truncates and the only native text is a short nonnumeric
+fragment above a single identifier, the fragment cannot corroborate band
+stitching. In auto mode, use the configured alternate for one plain
+full-page suggestion at the original render policy. Require the intact
+identifier and additional text. Keep the failure and native text unchanged.
+Never treat this suggestion as a qualified transcription. Numeric fragments,
+multiple lines, known tables and forced OCR keep the normal band policy.
+
 If a contact sheet with at least four numbered photo filenames truncates
 and the band planner finds no safe split, a configured detector can still
 identify labels for review. Require matching detector and render geometry.
