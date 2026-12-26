@@ -1580,3 +1580,102 @@ test "usermgr.malformed row policy blocks local open and portable restore" {
     defer ids.deinit();
     try std.testing.expectError(error.InvalidPortableAuthSeed, ids.observe(portable_seed_contract.casbin_namespace, malformed, "1"));
 }
+
+test "usermgr.unconfirmed filters fence credentials mapped roles and seed capture until exact retry" {
+    const Fault = struct {
+        fn offline(_: *anyopaque, _: Allocator) ![]casbin.Rule {
+            return error.PolicyUnavailable;
+        }
+        fn insert(ptr: *anyopaque, alloc: Allocator, rules: []const casbin.Rule) !void {
+            try StorageCasbinAdapter.addPolicies(ptr, alloc, rules);
+            return error.ReplyLost;
+        }
+        fn replace(ptr: *anyopaque, old: casbin.Rule, new: casbin.Rule) !void {
+            try StorageCasbinAdapter.replacePolicy(ptr, old, new);
+            return error.ReplyLost;
+        }
+        fn forbidden(_: *anyopaque, _: casbin.Rule, _: casbin.Rule) !void {
+            return error.UnexpectedReplay;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var users = StorageUserStore.init(a, runtime);
+    var policies = StorageCasbinAdapter.init(a, runtime);
+    var adapter = policies.iface();
+    var injected = adapter.vtable.*;
+    adapter.vtable = &injected;
+    var manager = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, adapter));
+    defer manager.deinit();
+    var account = try manager.createUser("reader", "test", &.{});
+    defer account.deinit(a);
+    var key = try manager.createApiKey("reader", "dependent", &.{}, &.{}, null);
+    defer key.deinit(a);
+    const old = "{\"tenant\":1}";
+    const next = "{\"tenant\":2}";
+    try manager.setRowFilter("reader", "docs", old);
+    try manager.addRoleToSubject("role:reader", "group:restricted");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const roots = &[_][]const u8{"role:reader"};
+    const before = try manager.acquireWatchedPolicy(arena.allocator(), "oauth:reader", roots);
+    defer before.graph.release();
+    defer before.watch.release();
+    const other = try manager.acquireWatchedPolicy(arena.allocator(), "oauth:other", &.{"role:unrelated"});
+    defer other.graph.release();
+    defer other.watch.release();
+
+    injected.load_policies = Fault.offline;
+    injected.replace_policy = Fault.replace;
+    injected.add_policies = Fault.insert;
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.setRowFilter("reader", "docs", next));
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.setSubjectRowFilter("group:restricted", "docs", next));
+    try std.testing.expect(!before.watch.current());
+    try std.testing.expect(other.watch.current());
+    try std.testing.expectError(error.Unauthorized, manager.acquireWatchedPolicy(arena.allocator(), "oauth:reader", roots));
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.getRowFilters("reader"));
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.validateApiKey(key.key.key_id, key.key_secret));
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.setRowFilter("reader", "docs", old));
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.setRowFilter("reader", "docs", next));
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.removeRowFilter("reader", "docs"));
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.deleteUser("reader"));
+    {
+        var lease = manager.acquireSeedCaptureLease();
+        defer lease.release();
+        try std.testing.expectError(error.PolicyOutcomeUnknown, manager.exportPortableSeedWithLease(a, "unconfirmed", &lease));
+    }
+
+    injected.load_policies = StorageCasbinAdapter.loadPolicies;
+    injected.replace_policy = Fault.forbidden;
+    try manager.setRowFilter("reader", "docs", next);
+    var verified = try manager.validateApiKey(key.key.key_id, key.key_secret);
+    defer verified.deinit(a);
+    try std.testing.expectEqualStrings(next, verified.row_filter[0].filter);
+    try std.testing.expectError(error.Unauthorized, manager.acquireWatchedPolicy(arena.allocator(), "oauth:reader", roots));
+    try manager.setSubjectRowFilter("group:restricted", "docs", next);
+    const admitted = try manager.acquireWatchedPolicy(arena.allocator(), "oauth:reader", roots);
+    defer admitted.graph.release();
+    defer admitted.watch.release();
+    try std.testing.expectEqualStrings(next, admitted.policy.filters[0].filter);
+    try std.testing.expect(!before.watch.current());
+    try std.testing.expect(other.watch.current());
+    // When the write never reached storage and readback failed, a later
+    // confirmed refusal restores the old grant and its mapped-role snapshot.
+    injected.load_policies = Fault.offline;
+    try std.testing.expectError(error.PolicyOutcomeUnknown, manager.setSubjectRowFilter("group:restricted", "docs", old));
+    try std.testing.expect(!admitted.watch.current());
+    try std.testing.expectError(error.Unauthorized, manager.acquireWatchedPolicy(arena.allocator(), "oauth:reader", roots));
+    injected.load_policies = StorageCasbinAdapter.loadPolicies;
+    try std.testing.expectError(error.UnexpectedReplay, manager.setSubjectRowFilter("group:restricted", "docs", old));
+    const recovered = try manager.acquireWatchedPolicy(arena.allocator(), "oauth:reader", roots);
+    defer recovered.graph.release();
+    defer recovered.watch.release();
+    try std.testing.expectEqualStrings(next, recovered.policy.filters[0].filter);
+    var lease = manager.acquireSeedCaptureLease();
+    defer lease.release();
+    const seed = try manager.exportPortableSeedWithLease(a, "confirmed", &lease);
+    defer a.free(seed);
+}

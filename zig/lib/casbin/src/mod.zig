@@ -131,6 +131,8 @@ pub const Adapter = struct {
     pub const VTable = struct {
         load_policies: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror![]Rule,
         add_policies: *const fn (ptr: *anyopaque, alloc: Allocator, rules: []const Rule) anyerror!void,
+        /// Only adapters that cannot lose an acknowledgement may opt in.
+        failure_preserves_policy: bool = false,
         replace_policy: ?*const fn (ptr: *anyopaque, previous: Rule, replacement: Rule) anyerror!void = null,
         remove_policies: *const fn (ptr: *anyopaque, rules: []const Rule) anyerror!void,
         remove_filtered_policy: *const fn (ptr: *anyopaque, ptype: []const u8, field_index: usize, field_values: []const []const u8) anyerror!usize,
@@ -160,6 +162,7 @@ pub const MemoryAdapter = struct {
     const iface_vtable: Adapter.VTable = .{
         .load_policies = loadPolicies,
         .add_policies = addPolicies,
+        .failure_preserves_policy = true,
         .replace_policy = replacePolicy,
         .remove_policies = removePolicies,
         .remove_filtered_policy = removeFilteredPolicy,
@@ -282,6 +285,9 @@ pub const Enforcer = struct {
     adapter: Adapter,
     policies: std.ArrayList(Rule) = .empty,
     auto_save: bool = false,
+    // Hold the already allocated candidate if neither the adapter reply nor
+    // its readback establishes which version is durable.
+    unconfirmed: std.ArrayList(Rule) = .empty,
 
     pub fn init(alloc: Allocator, model: Model, adapter: Adapter) !Enforcer {
         const loaded = try adapter.loadPolicies(alloc);
@@ -297,6 +303,8 @@ pub const Enforcer = struct {
         self.model.deinit();
         for (self.policies.items) |*rule| rule.deinit(self.alloc);
         self.policies.deinit(self.alloc);
+        for (self.unconfirmed.items) |*rule| rule.deinit(self.alloc);
+        self.unconfirmed.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -359,7 +367,13 @@ pub const Enforcer = struct {
         return existing;
     }
 
-    fn replacementCommitted(self: *Enforcer, prepared: Rule, key_fields: usize) !bool {
+    pub fn requireConfirmed(self: *const Enforcer, ptype: []const u8, field_index: usize, fields: []const []const u8) !void {
+        for (self.unconfirmed.items) |rule| {
+            if (ruleMatchesFilter(rule, ptype, field_index, fields)) return error.PolicyOutcomeUnknown;
+        }
+    }
+
+    fn replacementCommitted(self: *Enforcer, prior: ?*Rule, prepared: Rule, key_fields: usize) !bool {
         // A durable adapter can lose its reply after commit. Only the exact
         // singleton in a fresh adapter snapshot proves the new restriction.
         const loaded = try self.adapter.loadPolicies(self.alloc);
@@ -367,34 +381,72 @@ pub const Enforcer = struct {
             for (loaded) |*rule| rule.deinit(self.alloc);
             self.alloc.free(loaded);
         }
-        const persisted = try singleton(loaded, prepared.ptype, prepared.fieldSlice()[0..key_fields]) orelse return false;
-        return rulesEqual(persisted.*, prepared);
+        const persisted = try singleton(loaded, prepared.ptype, prepared.fieldSlice()[0..key_fields]) orelse {
+            if (prior != null) return error.PolicyConflict;
+            return false;
+        };
+        if (rulesEqual(persisted.*, prepared)) return true;
+        if (prior != null and rulesEqual(persisted.*, prior.?.*)) return false;
+        return error.PolicyConflict;
     }
 
     /// A singleton policy is identified by an exact, non-wildcard field
     /// prefix. Never publish a gap between removing and adding a restriction.
     pub fn setNamedPolicy(self: *Enforcer, ptype: []const u8, fields: []const []const u8, key_fields: usize) !bool {
         if (key_fields == 0 or key_fields >= fields.len) return error.InvalidPolicyKey;
-        const existing = try singleton(self.policies.items, ptype, fields[0..key_fields]);
+        const prefix = fields[0..key_fields];
+        for (prefix) |field| if (field.len == 0) return error.InvalidPolicyKey;
+        const existing = try singleton(self.policies.items, ptype, prefix);
+        const pending = for (self.unconfirmed.items, 0..) |rule, index| {
+            if (!ruleMatchesFilter(rule, ptype, 0, prefix)) continue;
+            if (!self.auto_save or rule.fields.len != fields.len) return error.PolicyOutcomeUnknown;
+            for (fields, rule.fields) |value, saved| {
+                if (!std.mem.eql(u8, value, saved)) return error.PolicyOutcomeUnknown;
+            }
+            break index;
+        } else null;
         if (existing) |prior| {
-            if (prior.fields.len == fields.len) {
+            if (pending == null and prior.fields.len == fields.len) {
                 for (fields[key_fields..], prior.fields[key_fields..]) |value, saved| {
                     if (!std.mem.eql(u8, value, saved)) break;
                 } else return false;
             }
         } else try self.policies.ensureUnusedCapacity(self.alloc, 1);
 
-        var prepared = try Rule.initOwned(self.alloc, ptype, fields);
-        errdefer prepared.deinit(self.alloc);
-        if (self.auto_save) {
+        if (self.auto_save and pending == null and !self.adapter.vtable.failure_preserves_policy) try self.unconfirmed.ensureUnusedCapacity(self.alloc, 1);
+        var prepared = if (pending) |index| self.unconfirmed.items[index] else try Rule.initOwned(self.alloc, ptype, fields);
+        var owned = pending == null;
+        errdefer if (owned) prepared.deinit(self.alloc);
+        const already_committed = if (pending != null)
+            self.replacementCommitted(existing, prepared, key_fields) catch return error.PolicyOutcomeUnknown
+        else
+            false;
+        if (self.auto_save and !already_committed) {
             const result = if (existing) |prior| blk: {
                 const replace = self.adapter.vtable.replace_policy orelse return error.AtomicPolicyReplacementUnsupported;
                 break :blk replace(self.adapter.ptr, prior.*, prepared);
             } else self.adapter.addPolicies(self.alloc, &.{prepared});
             result catch |err| {
-                if (!(self.replacementCommitted(prepared, key_fields) catch false)) return err;
+                if (self.adapter.vtable.failure_preserves_policy) return err;
+                const committed = self.replacementCommitted(existing, prepared, key_fields) catch {
+                    if (owned) {
+                        self.unconfirmed.appendAssumeCapacity(prepared);
+                        owned = false;
+                    }
+                    return error.PolicyOutcomeUnknown;
+                };
+                if (!committed) {
+                    // A confirmed preimage ends the uncertainty even though
+                    // the requested update still failed.
+                    if (pending) |index| {
+                        var resolved = self.unconfirmed.swapRemove(index);
+                        resolved.deinit(self.alloc);
+                    }
+                    return err;
+                }
             };
         }
+        if (pending) |index| _ = self.unconfirmed.swapRemove(index);
         if (existing) |prior| {
             prior.deinit(self.alloc);
             prior.* = prepared;
@@ -411,6 +463,7 @@ pub const Enforcer = struct {
     }
 
     pub fn removeFilteredNamedPolicy(self: *Enforcer, ptype: []const u8, field_index: usize, field_values: []const []const u8) !bool {
+        try self.requireConfirmed(ptype, field_index, field_values);
         const present = for (self.policies.items) |rule| {
             if (ruleMatchesFilter(rule, ptype, field_index, field_values)) break true;
         } else false;
@@ -465,6 +518,7 @@ pub const Enforcer = struct {
         field_index: usize,
         field_values: []const []const u8,
     ) ![]Rule {
+        try self.requireConfirmed(ptype, field_index, field_values);
         var out = std.ArrayList(Rule).empty;
         errdefer {
             for (out.items) |*rule| rule.deinit(alloc);

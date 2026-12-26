@@ -771,6 +771,7 @@ pub const UserManager = struct {
         lease: *const SeedCaptureLease,
     ) ![]u8 {
         if (lease.manager != self) return error.InvalidAuthSeedCaptureLease;
+        try self.enforcer.requireConfirmed("p2", 0, &.{});
         if (self.pending_key_deletes.count() != 0) return error.ApiKeyRevocationPending;
         if (self.pending_user_deletes.count() != 0) return error.UserDeletionPending;
         return try self.store.exportPortableSeed(alloc, generation);
@@ -1065,6 +1066,17 @@ pub const UserManager = struct {
                     try node.filters.append(a, try RowFilterEntry.initOwned(a, fields[1], fields[2]));
                 }
             }
+            // Include pending first-time restrictions even when no durable
+            // rule was visible in the pre-write graph.
+            for (manager.enforcer.unconfirmed.items) |rule| {
+                if (!std.mem.eql(u8, rule.ptype, "p2") or !roleName(rule.fields[0])) continue;
+                const entry = try graph.subjects.getOrPut(a, rule.fields[0]);
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = try a.dupe(u8, rule.fields[0]);
+                    entry.value_ptr.* = .{};
+                }
+                entry.value_ptr.invalid = true;
+            }
             return graph;
         }
 
@@ -1257,6 +1269,7 @@ pub const UserManager = struct {
         const present = self.users.contains(username);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
+        try self.enforcer.requireConfirmed("p2", 0, &.{username});
         const instance_id = self.user_instances.get(username) orelse
             self.pending_user_deletes.get(username) orelse return error.UserNotFound;
         if (present) try self.pending_user_deletes.ensureUnusedCapacity(self.alloc, 1);
@@ -1997,7 +2010,12 @@ pub const UserManager = struct {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{});
         parsed.deinit();
         if (subject.len == 0 or table.len == 0) return error.InvalidPolicyKey;
-        if (!try self.enforcer.setNamedPolicy("p2", &.{ subject, table, filter_json }, 2)) return;
+        const unresolved = self.enforcer.unconfirmed.items.len;
+        const updated = self.enforcer.setNamedPolicy("p2", &.{ subject, table, filter_json }, 2) catch |err| {
+            if (changed) |dirty| dirty.* = unresolved != self.enforcer.unconfirmed.items.len;
+            return err;
+        };
+        if (!updated) return;
         if (changed) |dirty| dirty.* = true;
         try self.reachLifecycle(.{ .phase = .row_filter_changed, .username = subject });
     }

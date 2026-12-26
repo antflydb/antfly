@@ -16664,6 +16664,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         manager.deleteUser(user_name) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -16877,6 +16878,11 @@ pub const AntflyApiHandler = struct {
         return ctx.openApiJson(try http_server_mod.authSubjectsToResponse(arena_impl.allocator(), subjects));
     }
 
+    fn rowFilterUnconfirmed(ctx: *httpx.Context) !httpx.Response {
+        _ = ctx.status(503);
+        return ctx.json(.{ .code = "row_filter_outcome_unknown" });
+    }
+
     pub fn listRowFilters(self: *AntflyApiHandler, ctx: *httpx.Context, user_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -16887,6 +16893,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         const row_filters = manager.listRowFilters(user_name) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -16916,6 +16923,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         const filter_json = manager.getRowFilter(user_name, table) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound, error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -16956,6 +16964,7 @@ pub const AntflyApiHandler = struct {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
         };
         manager.setRowFilter(user_name, table, normalized_filter) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -16984,6 +16993,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         manager.removeRowFilter(user_name, table) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound, error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -17003,7 +17013,10 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const row_filters = try manager.listSubjectRowFilters(subject);
+        const row_filters = manager.listSubjectRowFilters(subject) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
+            else => return err,
+        };
         defer http_server_mod.freeRowFilters(alloc, row_filters);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -17027,6 +17040,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         const filter_json = manager.getSubjectRowFilter(subject, table) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
@@ -17066,8 +17080,9 @@ pub const AntflyApiHandler = struct {
         http_server_mod.validateAuthRowFilterJson(alloc, normalized_filter) catch {
             return jsonErrorResponse(ctx, 400, "invalid row filter");
         };
-        manager.setSubjectRowFilter(subject, table, normalized_filter) catch {
-            return jsonErrorResponse(ctx, 400, "invalid row filter");
+        manager.setSubjectRowFilter(subject, table, normalized_filter) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
+            else => return jsonErrorResponse(ctx, 400, "invalid row filter"),
         };
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -17089,6 +17104,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("user management not configured");
         };
         manager.removeSubjectRowFilter(subject, table) catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.RowFilterNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");

@@ -3382,6 +3382,24 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         contract = (ROOT / "antfly/src/usermgr/portable_seed_contract.zig").read_text()
         self.assertIn("rowFilterFields(", function_flow(contract, "observe"))
 
+    def test_unconfirmed_row_filters_fence_reads_removal_and_seed_export(self):
+        casbin = (ROOT.parent / "lib/casbin/src/mod.zig").read_text()
+        for operation in ("getFilteredNamedPolicy", "removeFilteredNamedPolicy"):
+            self.assertIn("tryself.requireConfirmed(", function_flow(casbin, operation))
+        self.assertIn(
+            "self.replacementCommitted(", function_flow(casbin, "setNamedPolicy")
+        )
+        manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()
+        export = function_flow(manager, "exportPortableSeedWithLease")
+        self.assertIn('tryself.enforcer.requireConfirmed("p2",0,&.{})', export)
+        handler = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        self.assertEqual(
+            handler.count(
+                "error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx)"
+            ),
+            9,
+        )
+
     def test_ha_absent_key_retries_require_standby_confirmation(self):
         manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()
         delete = function_flow(
