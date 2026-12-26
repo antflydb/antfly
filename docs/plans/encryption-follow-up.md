@@ -417,3 +417,47 @@ behavior.
   pending enrichment. The untraced run last reported 256 indexed profiles
   out of 288 expected on all three voters. Neither attempt reached voter
   replacement or tested the new rolling checkpoint capture.
+
+### Relational rewrite protection and rolling checks
+
+- At `606a90658c`, rewrite tail staging inherits the target's directory
+  protection or its WAL-only scratch requirement. The row payload uses the
+  shared authenticated source artifact pages. A separate domain protects
+  the chunk directory. Both are bound to the rewrite scope, sequence and
+  frame commitment. The receipt remains disposable progress metadata.
+  Only replicated application advances the rewrite.
+- Stripped Debug on spiderbeetle passed 28 relational rewrite cases and
+  two restore-owner cases in 51/51 build steps. Tests cover partial RPC
+  pages, interrupted transfers, pressure reclamation, warm reuse, cold
+  reopen, another owner key, corruption and the chunked working-set cap.
+  The Python architecture suite passed 178 tests and 857 subtests.
+- The stripped ReleaseFast CLI from the replay and authorization changes
+  built in 82/82 steps on the same host, SHA-256
+  `965d64b2729f23645d50c161850683eb1e8ec99f517cec9e2ac04dae5d329acc`.
+  This binary predates the relational rewrite changes. The first mixed
+  cold run failed after 330 seconds on evidence drift during reconciliation.
+  With the retained-file audit moved ahead of live sampling, the next run
+  isolated changed checkpoint evidence after 329 seconds.
+- At `e237383bc5`, the verifier tracks live application cursors separately
+  from inventory, WAL selectors and other evidence. All pins remain
+  required through publication. The drill may repeat full verification
+  after an isolated cursor race within its original 30-second deadline,
+  up to four attempts total. It stops on a published decision, changed
+  inventory or exhausted retries. Five local retry cases passed, along
+  with the redaction test and the 20 offline suites (5,007 tests and
+  147 subtests).
+- With the same ReleaseFast binary, the 300-profile encrypted APFS
+  `quepaxa-mixed-cold` drill passed in 397 seconds. The drill includes
+  volume loss, voter replacement, simultaneous restart, ranking checks,
+  rolling recovery, provider counts and retained dependencies.
+- A repeat failed during initial profiling after 240 seconds. The
+  generated index must record a skip for each profile without content.
+  At `5113a9f85c`, the fixture waits for that exact coverage before the
+  ranking query, sharing the original 120-second page deadline. It still
+  checks the expected first hit and verifies the final mixed coverage on
+  every serving voter. The same ReleaseFast CLI passed two consecutive
+  full runs in 320 and 337 seconds. Seven local fixture tests passed.
+  These runs establish the result with explicit coverage polling. The
+  earlier timeouts during concurrent loading and ranking remain relevant
+  to clients that query before publication. Debug repeatability, live
+  cloud recovery and deployed transport qualification remain open.
