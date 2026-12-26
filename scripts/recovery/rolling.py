@@ -501,6 +501,51 @@ def _survivors(stage, voter):
     }
 
 
+class RestartCheckpointCapture:
+    """Collect complete samples while one QuePaxa voter is being restarted.
+
+    Only lag is retryable. Preserve monotonicity and prefix checks across
+    attempts, and never move the target once the outage sample is accepted.
+    """
+
+    def __init__(
+        self, pin, cluster, key_index, members, voter, before, *, require_write=False
+    ):
+        self.progress = _data_progress(pin, cluster, key_index)
+        if self.progress is None or not any(
+            voter in nodes for nodes in members.values()
+        ):
+            raise ValueError("expected a QuePaxa restart voter")
+        self.members = members
+        self.voter = voter
+        self.require_write = require_write
+        self.before = self.progress.sample(before, members)
+        self.cuts = None
+
+    def during(self, reports):
+        if self.cuts is not None:
+            raise ValueError("outage checkpoints already captured")
+        positions = self.progress.sample(reports, self.members, offline=self.voter)
+        self.cuts = self.progress.outage_cuts(
+            self.before,
+            positions,
+            self.voter,
+            self.members,
+            require_write=self.require_write,
+        )
+        return reports if self.cuts is not None else None
+
+    def after(self, reports):
+        if self.cuts is None:
+            raise ValueError("missing outage checkpoints")
+        positions = self.progress.sample(reports, self.members)
+        return (
+            reports
+            if self.progress.caught_up(positions, self.voter, self.cuts)
+            else None
+        )
+
+
 def _data_progress(pin, cluster, key_index):
     """Derive the complete data roster from independently audited live WALs."""
     if (

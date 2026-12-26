@@ -222,15 +222,31 @@ class DataProgress:
         before = self.sample(captures["before"], members)
         during = self.sample(captures["during"], members, offline=voter)
         after = self.sample(captures["after"], members)
+        cuts = self.outage_cuts(
+            before, during, voter, members, require_write=require_write
+        )
+        if cuts is None:
+            raise ValueError("QuePaxa survivors missed the pre-restart cut")
+        if not self.caught_up(after, voter, cuts):
+            raise ValueError("returning QuePaxa voter missed the outage cut")
+
+    @staticmethod
+    def outage_cuts(before, during, voter, members, *, require_write=False):
+        """Freeze the highest observed survivor position for each affected group."""
+        result = {}
         for group, nodes in members.items():
             if voter not in nodes:
                 continue
             prior = max(before[node, group] for node in nodes)
             cuts = [during[node, group] for node in nodes if node != voter]
             if not cuts or min(cuts) < prior + int(require_write):
-                raise ValueError("QuePaxa survivors missed the pre-restart cut")
-            if after[voter, group] < max(cuts):
-                raise ValueError("returning QuePaxa voter missed the outage cut")
+                return None
+            result[group] = max(cuts)
+        return result
+
+    @staticmethod
+    def caught_up(after, voter, cuts):
+        return all(after[voter, group] >= index for group, index in cuts.items())
 
 
 def quepaxa_position(key, value):

@@ -115,7 +115,7 @@ with pytest.MonkeyPatch.context() as patch:
         stable_catalog_sample,
         stable_voter_reports,
     )
-    from recovery.rolling import require_restart_ready
+    from recovery.rolling import RestartCheckpointCapture, require_restart_ready
     from recovery.restart_files import RestartFiles
     from recovery.encrypted_indexes import (
         GraphEdge,
@@ -18081,8 +18081,20 @@ def _roll_recovered_voters(
         )
         checkpoint_fields = {}
         if not raft:
+            capture = RestartCheckpointCapture(
+                voter_plan["rolling"][name],
+                name,
+                key_index,
+                placement["generations"],
+                str(node),
+                sample["data_checkpoints"],
+            )
             checkpoint_fields["data_checkpoints"] = dict(
-                before=sample["data_checkpoints"], during=data_sample(str(node))
+                before=sample["data_checkpoints"],
+                during=require_sample(
+                    lambda: capture.during(data_sample(str(node))),
+                    f"durable survivor catch-up during outage of {node}",
+                ),
             )
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
@@ -18093,7 +18105,9 @@ def _roll_recovered_voters(
         )
         assert after_digest == observed_membership
         if not raft:
-            checkpoint_fields["data_checkpoints"]["after"] = data_sample()
+            checkpoint_fields["data_checkpoints"]["after"] = require_sample(
+                lambda: capture.after(data_sample()), f"durable catch-up of {node}"
+            )
         if check_index is not None:
             check_index()
         verify_stores(node, receipt)

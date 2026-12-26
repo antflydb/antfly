@@ -2299,6 +2299,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A prepared apply must remain resumable after cache replacement.
         apply_projection: ?@import("owner_catalog_projection.zig").Cache.Lease = null,
         apply_handoff_until_ns: std.atomic.Value(u64) = .init(0),
+        // One short turn per historical owner. Repeated publications
+        // cannot extend it and starve a waiting current-catalog reader.
+        artifact_replay_until_ns: std.atomic.Value(u64) = .init(0),
         restore_bootstrap_json: []u8,
         initial_child_bootstrap_json: []u8,
         initial_range: ?db_types.ByteRange = null,
@@ -4599,6 +4602,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             return err;
         };
+        if (db_types.appliesArtifactPublication(req))
+            reserveArtifactReplay(lease.entry);
         lease.entry.apply_handoff_until_ns.store(0, .release);
         defer response.deinit();
     }
@@ -11952,6 +11957,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.acquireProjectedDescriptorOnce(group_id, table_name, path, raw_descriptor, &physical, admission, residency, controls);
     }
 
+    fn reserveArtifactReplay(entry: *Entry) void {
+        // Reopening the historical DB for each individual publication can
+        // leave a returning voter permanently behind the live prefix.
+        if (!entry.opened_for_historical_apply or entry.artifact_replay_until_ns.load(.acquire) != 0) return;
+        const until = platform_time.monotonicNs() +| 100 * std.time.ns_per_ms;
+        _ = entry.artifact_replay_until_ns.cmpxchgStrong(0, until, .release, .monotonic);
+    }
+
     fn applyHandoffProtectedLocked(self: *const ProvisionedKernelOwnerSource, entry: *const Entry, controls: ReadControls) bool {
         if (controls.historical_raft_apply or self.apply_control_stopping) return false;
         const handoff_until = entry.apply_handoff_until_ns.load(.acquire);
@@ -12181,6 +12194,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // Compatible acquisitions take the shared path below.
                 // Protect only the replacement of the prepared owner.
                 if (self.applyHandoffProtectedLocked(entry, controls))
+                    return error.StorageReadTemporarilyUnavailable;
+                if (!controls.historical_raft_apply and !self.apply_control_stopping and
+                    !control_binding_changed and entry.opened_for_historical_apply and
+                    entry.artifact_replay_until_ns.load(.acquire) > platform_time.monotonicNs())
                     return error.StorageReadTemporarilyUnavailable;
                 // Catalog definition changes do not necessarily publish a new
                 // physical root generation. An API lease is not the only DB
@@ -16672,6 +16689,19 @@ test "committed owner apply resumes the historical open after serving refresh" {
     try std.testing.expect(opened.entry.opened_for_historical_apply);
     try std.testing.expect(opened.entry.graph_replay_indexes_prepared);
     try std.testing.expectEqualStrings(historical.schema_json, opened.entry.schema_json);
+    // The first ordered artifact grants a bounded replay turn. A later
+    // artifact cannot renew it even if the historical owner is still warm.
+    Source.reserveArtifactReplay(opened.entry);
+    try std.testing.expect(opened.entry.artifact_replay_until_ns.load(.acquire) != 0);
+    opened.entry.apply_handoff_until_ns.store(0, .release);
+    opened.entry.artifact_replay_until_ns.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
+    try std.testing.expect(!opened.entry.catalog_drain_pending);
+    opened.entry.artifact_replay_until_ns.store(1, .release);
+    Source.reserveArtifactReplay(opened.entry);
+    try std.testing.expectEqual(1, opened.entry.artifact_replay_until_ns.load(.acquire));
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
+    try std.testing.expect(opened.entry.catalog_drain_pending);
 }
 
 test "committed owner apply yields admission conflicts and retries the exact entry once" {

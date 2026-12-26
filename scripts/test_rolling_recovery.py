@@ -2716,3 +2716,60 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
         ValueError, match="QuePaxa|restart file|restart inputs|restart selector"
     ):
         check()
+
+
+def test_restart_capture_waits_for_fixed_outage_cut_without_accepting_bad_evidence():
+    import struct
+    from blake3 import blake3
+    from recovery.quepaxa import DataProgress, Shard
+    from recovery.replica_roster import PLACEMENT_FORMAT
+    from recovery.rolling import RestartCheckpointCapture
+
+    def sample(**positions):
+        rows = {}
+        for node, index in positions.items():
+            raw = b"QPC2" + struct.pack("<QQQ", 17, 10, index) + bytes([index]) * 32
+            rows[node] = {"17": (raw + blake3(raw).digest()).hex()}
+        return rows
+
+    members = {"17": {"1": 1, "2": 1, "3": 1}}
+    pin = dict(
+        membership_format=PLACEMENT_FORMAT,
+        placement=dict(backend="quepaxa", generations=members),
+    )
+    index = {
+        "key": [
+            dict(
+                cluster="test",
+                voter=node,
+                quepaxa_data_owner=f"quepaxa-wal/{'61' * 32}/10/17/1/{node}",
+            )
+            for node in members["17"]
+        ]
+    }
+    before = sample(**{"1": 8, "2": 7, "3": 6})
+    capture = RestartCheckpointCapture(pin, "test", index, members, "1", before)
+    with pytest.raises(ValueError, match="missing outage"):
+        capture.after(before)
+    assert capture.during(sample(**{"2": 8, "3": 7})) is None
+    during = sample(**{"2": 9, "3": 10})
+    assert capture.during(during) == during
+    with pytest.raises(ValueError, match="already captured"):
+        capture.during(during)
+    pending = sample(**{"1": 9, "2": 11, "3": 12})
+    assert capture.after(pending) is None
+    with pytest.raises(ValueError, match="missed the outage cut"):
+        DataProgress({"17": Shard(17, 10)}).restart(
+            dict(before=before, during=during, after=pending), "1", members
+        )
+    with pytest.raises(ValueError, match="progress"):
+        capture.after(sample(**{"1": 8, "2": 11, "3": 12}))
+    invalid = deepcopy(pending)
+    invalid["1"]["17"] = "00" * 92
+    with pytest.raises(ValueError, match="settled"):
+        capture.after(invalid)
+    ready = sample(**{"1": 10, "2": 14, "3": 15})
+    assert capture.after(ready) == ready
+    DataProgress({"17": Shard(17, 10)}).restart(
+        dict(before=before, during=during, after=ready), "1", members
+    )
