@@ -830,3 +830,198 @@ def test_catalog_wal_requires_empty_external_snapshot_inventory(tmp_path):
         raft_snapshot_members(
             tmp_path, [dict(key, owner=raft_catalog_targets(1)[0].owner)], tmp_path
         )
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    ["none", "modified", "missing", "undeclared", "pending", "release", "late"],
+)
+def test_mounted_restore_spool_rechecks_physical_scope(
+    tmp_path, spool_row, narrow, change
+):
+    from recovery.snapshots import (
+        MountedGenerations,
+        SnapshotPaths,
+        check_mounts,
+        verify_mounted_files,
+    )
+
+    group = tmp_path / "group-5"
+    table = group / "table-db"
+    table.mkdir(parents=True)
+    primary = table / "directory.key"
+    primary.write_bytes(b"primary")
+    scope = "a" * 64
+    work = group / f"table-db.restore-source-{scope}.materializing"
+    work.mkdir()
+    key = work / "source.spool.key"
+    key.write_bytes(b"spool")
+    spool_row["restore_spools"][scope]["sha256"] = hashlib.sha256(b"spool").hexdigest()
+    if change in ("undeclared", "release"):
+        del spool_row["restore_spools"]
+    if change == "modified":
+        key.write_bytes(b"wrong")
+    elif change == "missing":
+        key.unlink()
+    elif change == "pending":
+        (work / "source.spool.key.next").write_bytes(b"other")
+    elif change == "release":
+        key.unlink()
+        (work / "restore-source.released").write_bytes(bytes.fromhex(scope))
+
+    item = dict(
+        ref="primary",
+        format="directory_key",
+        path=str(primary),
+        owner="primary",
+        sha256=hashlib.sha256(b"primary").hexdigest(),
+    )
+    paths = SnapshotPaths()
+    paths.register(tmp_path, item, spool_row)
+    inventory = SnapshotPaths()
+    inventory.include(paths)
+    policy = dict(
+        directory_envelope_roots=[str(table if narrow else group)], repository_roots=[]
+    )
+    owners = check_mounts([("local", policy, paths.paths)], {"local"})
+    generations = MountedGenerations()
+
+    def verify():
+        return verify_mounted_files(
+            owners,
+            {"local"},
+            inventory.envelopes,
+            inventory=inventory,
+            generations=generations,
+        )
+
+    if change in ("none", "late", "release"):
+        result = verify()
+        assert result["verified_payloads"] == (0 if change == "release" else 1)
+        generations.check()
+        if change == "late":
+            (group / f"table-db.restore-source-{'f' * 64}.materializing").mkdir()
+            with pytest.raises(ValueError, match="changed during verification"):
+                generations.check()
+    else:
+        with pytest.raises((ValueError, FileNotFoundError)):
+            verify()
+
+
+@pytest.mark.parametrize("different", ["omit", "key", "scope"])
+def test_shared_snapshot_compares_restore_spools(spool_row, different):
+    from copy import deepcopy
+    from recovery.snapshots import check_shared_contents
+
+    spool_row.update(status="requires_key", expected_sha256="c" * 64)
+    mirror = deepcopy(spool_row)
+    check_shared_contents([[spool_row], [mirror]])
+    if different == "omit":
+        del mirror["restore_spools"]
+    elif different == "key":
+        mirror["restore_spools"]["a" * 64]["sha256"] = "d" * 64
+    else:
+        mirror["restore_spools"]["d" * 64] = mirror["restore_spools"].pop("a" * 64)
+    with pytest.raises(ValueError, match="one snapshot"):
+        check_shared_contents([[spool_row], [mirror]])
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize(
+    "state",
+    ["active", "released", "unlisted", "missing", "wrong_scope", "both", "orphan"],
+)
+def test_mounted_decoder_enrollment_follows_source_scope(tmp_path, narrow, state):
+    from recovery.snapshots import SnapshotPaths, check_mounts, verify_mounted_files
+
+    group = tmp_path / "group-3"
+    table = group / "table-db"
+    table.mkdir(parents=True)
+    scope = bytes(range(32))
+    source = group / f"table-db.restore-source-{scope.hex()}"
+    source.mkdir()
+    paths = SnapshotPaths()
+
+    def enroll(directory, material, *, listed=True):
+        key = directory / "directory.key"
+        key.write_bytes(material)
+        if listed:
+            paths.register(
+                tmp_path,
+                dict(
+                    path=str(key),
+                    owner=directory.name,
+                    format="directory_key",
+                    sha256=hashlib.sha256(material).hexdigest(),
+                ),
+                {},
+            )
+
+    enroll(table, b"primary")
+    if state not in ("released", "missing"):
+        enroll(source, b"decoder", listed=state != "unlisted")
+    if state in ("released", "orphan", "both"):
+        (source / "restore-source.released").write_bytes(scope)
+    if state not in ("released", "orphan"):
+        (source / "restore-source.scope").write_bytes(
+            scope[::-1] if state == "wrong_scope" else scope
+        )
+
+    policy = dict(
+        directory_envelope_roots=[str(table if narrow else group)], repository_roots=[]
+    )
+    owners = check_mounts([("local", policy, paths.paths)], {"local"})
+
+    def verify():
+        return verify_mounted_files(owners, {"local"}, paths.envelopes, inventory=paths)
+
+    if state in ("active", "released"):
+        assert verify()["verified_envelopes"] == (2 if state == "active" else 1)
+    else:
+        with pytest.raises(ValueError):
+            verify()
+
+
+def test_narrow_table_parent_listing_is_not_part_of_the_mounted_volume(
+    tmp_path, monkeypatch
+):
+    from recovery import snapshots
+
+    table = tmp_path / "group-2/table-db"
+    table.mkdir(parents=True)
+    key = table / "directory.key"
+    key.write_bytes(b"primary")
+    generation = snapshots.file_generation
+    mounted = {generation(path.lstat())[:2] for path in (table, key)}
+
+    def other_device(info):
+        token = generation(info)
+        return (token[0] + 1, *token[1:]) if token[:2] in mounted else token
+
+    monkeypatch.setattr(snapshots, "file_generation", other_device)
+    receipt = snapshots.verify_mounted_files(
+        {table: "restore"}, {"restore"}, {key: hashlib.sha256(b"primary").hexdigest()}
+    )
+    assert receipt["verified_envelopes"] == 1
+
+
+def test_overlapping_snapshot_scopes_must_report_the_same_restore_spools(
+    tmp_path, spool_row
+):
+    from recovery.snapshots import SnapshotPaths
+
+    table = tmp_path / "group-2/table-db"
+    item = dict(
+        path=str(table / "directory.key"),
+        format="directory_key",
+        owner="primary",
+        sha256="a" * 64,
+    )
+    first, second = SnapshotPaths(), SnapshotPaths()
+    first.register(tmp_path, item, spool_row)
+    second.register(tmp_path, item, {})
+    merged = SnapshotPaths()
+    merged.include(first)
+    with pytest.raises(ValueError, match="conflicting mounted inventory commitments"):
+        merged.include(second)
