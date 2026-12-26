@@ -5022,12 +5022,16 @@ pub const ComputeBackend = struct {
         // upload, which runs before the segment's frame, and the lookup reads
         // them on the device: the recording cannot hold the lookup's own host
         // copy. Other backends keep the host ids, which reach a prepared table.
-        if (self.vtable.wraps and self.vtable.embeddingLookupTensor != null and ids.len == total and total <= 256 and
+        // Any length: a batch of more than 256 ids (32 short texts) kept the
+        // host copy, so every such segment declined its CUDA graph.
+        if (self.vtable.wraps and self.vtable.embeddingLookupTensor != null and ids.len == total and total != 0 and
             self.traits().frames_are_recordings)
         device: {
-            var narrow: [256]i32 = undefined;
-            for (narrow[0..total], ids) |*out, id| out.* = std.math.cast(i32, id) orelse break :device;
-            const device_ids = (try self.fromInt32Shape(narrow[0..total], &.{@intCast(total)})) orelse break :device;
+            var stack: [256]i32 = undefined;
+            const narrow = if (total <= stack.len) stack[0..total] else std.heap.c_allocator.alloc(i32, total) catch break :device;
+            defer if (total > stack.len) std.heap.c_allocator.free(narrow);
+            for (narrow, ids) |*out, id| out.* = std.math.cast(i32, id) orelse break :device;
+            const device_ids = (try self.fromInt32Shape(narrow, &.{std.math.cast(i32, total) orelse break :device})) orelse break :device;
             defer self.free(device_ids);
             if (try self.embeddingLookupTensor(weight, device_ids, total, dim)) |rows| return rows;
         }
