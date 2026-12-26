@@ -571,9 +571,15 @@ fn AdapterFor(comptime Group: type) type {
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
                 const source_payload = self.catalog_worker != null and isSourcePayloadDecoder(required_version);
+                // A restore may be the first operation to bind its source and
+                // target tables. Requiring the binding floor before proposing
+                // its activation would leave a fresh catalog unable to advance.
+                const restore_binding = self.restore_control and
+                    (required_version == topology_protocol.restore_audience_bindings_version or
+                        required_version == topology_protocol.restore_single_audience_binding_version);
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
-                if (!Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                if (!restore_binding and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
