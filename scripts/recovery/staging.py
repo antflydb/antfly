@@ -48,6 +48,7 @@ class NativeStage:
             raise ValueError("expected positive copy budget")
         self.limit = limit
         self.copied = 0
+        self._copy_started = False
         self.root = root
         self.marker = root / (".antfly-stage-v1-" + plan)
         self.verify_published = verify_published
@@ -87,8 +88,6 @@ class NativeStage:
                 raise ValueError("staging directory replaced")
             if creating:
                 self.marker.mkdir(mode=0o700)
-                sync_directory(self.root)
-                sync_directory(self.root.parent)
             self.published = (self.root / "refs").exists()
             if self.verify_published:
                 # Only an already complete publication is eligible. Any
@@ -99,6 +98,10 @@ class NativeStage:
                 self.directories[self.marker] = self.check(
                     self.marker, stat.S_ISDIR
                 ).st_ino
+                # A previous creator may have exited after mkdir but before
+                # either sync. Persist both names before allowing any copy.
+                sync_directory(self.root)
+                sync_directory(self.root.parent)
             self.refs = Path("refs" if self.published else "refs.pending")
             try:
                 yield
@@ -107,7 +110,7 @@ class NativeStage:
                 # as on process exit. Resume uses the actual on-disk length
                 # and authenticates every object before publishing refs.
                 interrupted = (
-                    self.copied > 0
+                    self._copy_started
                     and isinstance(exc, OSError)
                     and exc.errno in INTERRUPTED_IO
                 )
@@ -197,6 +200,9 @@ class NativeStage:
                         count = reader.readinto(buffer[: end - offset])
                         if not count:
                             raise ValueError("short object")
+                        # A buffered write can persist a prefix and then raise
+                        # before we can count even the first complete chunk.
+                        self._copy_started = True
                         stream.write(buffer[:count])
                         offset += count
                         self.copied += count

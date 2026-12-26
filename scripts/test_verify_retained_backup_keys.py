@@ -6214,6 +6214,104 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert not dest.exists()
 
 
+def test_native_staging_resume_requires_durable_workspace(tmp_path, monkeypatch):
+    import errno
+    import sys
+
+    from recovery import staging
+
+    root = tmp_path / "stage"
+    # Simulate a process exit between the two fsyncs during creation.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+from recovery import staging
+
+root = Path(sys.argv[1])
+sync = staging.sync_directory
+def crash(path):
+    if path == root.parent:
+        os._exit(75)
+    sync(path)
+
+staging.sync_directory = crash
+with staging.NativeStage(root, "plan", False, None).locked():
+    raise AssertionError("missed crash boundary")
+""",
+            str(root),
+        ],
+        cwd=Path(__file__).resolve().parent,
+        timeout=15,
+    )
+    assert result.returncode == 75
+    sync = staging.sync_directory
+
+    def unavailable(path):
+        if path == root.parent:
+            raise OSError(errno.EIO, "parent sync failed")
+        sync(path)
+
+    retry = staging.NativeStage(root, "plan", True, None)
+    with monkeypatch.context() as patch:
+        patch.setattr(staging, "sync_directory", unavailable)
+        with pytest.raises(OSError, match="parent sync failed"), retry.locked():
+            pytest.fail("resume allowed writes before the workspace was durable")
+    assert retry.marker.is_dir()
+    assert not (root / "refs").exists()
+
+    resumed = staging.NativeStage(root, "plan", True, None)
+    with resumed.locked():
+        resumed.metadata(resumed.refs / "daily", b"approved")
+        resumed.publish(lambda: True)
+    assert (root / "refs" / "daily").read_bytes() == b"approved"
+    assert not resumed.marker.exists()
+
+
+def test_native_staging_resumes_partial_first_write(tmp_path, monkeypatch):
+    import errno
+    from contextlib import contextmanager
+
+    from recovery import staging
+    from recovery.authority import pin_file
+
+    source = tmp_path / "source"
+    data = b"partial transfer"
+    source.write_bytes(data)
+    pins = pin_file(source)
+    root = tmp_path / "stage"
+    first = staging.NativeStage(root, "plan", False, None)
+    output = first.output
+
+    @contextmanager
+    def interrupted(relative, size):
+        with output(relative, size) as stream:
+            write = stream.write
+
+            def partial(chunk):
+                write(chunk[:3])
+                stream.flush()
+                raise OSError(errno.ENOSPC, "partial write")
+
+            stream.write = partial
+            yield stream
+
+    monkeypatch.setattr(first, "output", interrupted)
+    with pytest.raises(OSError, match="partial write"), first.locked():
+        first.blob("archive", pins, len(data))
+    assert first.marker.is_dir()
+    assert (root / "archive").read_bytes() == data[:3]
+    resumed = staging.NativeStage(root, "plan", True, len(data) - 3)
+    with resumed.locked():
+        assert resumed.blob("archive", pins, len(data))
+        assert resumed.copied == len(data) - 3
+    assert (root / "archive").read_bytes() == data
+
+
 def test_native_staging_reuses_bounded_buffer_across_resume(tmp_path, monkeypatch):
     from recovery import staging
     from recovery.authority import pin_file
