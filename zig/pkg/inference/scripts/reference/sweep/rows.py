@@ -21,8 +21,9 @@ Inputs (--inputs DIR), prepared once:
                                  maximum-input rows' inputs)
   gemma/image.png, gemma/audio.wav, gemma/video.mp4
 prepare() derives audio/clip_{5,30}s.wav (the start of the 180 s clip) and
-audio/meeting_300s.wav (the 180 s, 60 s and 60 s clips joined, 9.6 MB: /ai/v1/chunk answers
-413 to 480 s and 600 s of WAV even with --http-max-body-mb 256).
+audio/meeting_300s.wav (the 180 s, 60 s and 60 s clips joined, 9.6 MB) and
+audio/meeting_600s.wav (that twice, 19.2 MB). Their base64 bodies are over the server's
+default 10 MiB body limit, so the diarizer group starts ours with --http-max-body-mb 64.
 """
 
 import glob, itertools, json, math, os, re, wave
@@ -71,6 +72,15 @@ def prepare(inp):
             o.setsampwidth(2)
             o.setframerate(16000)
             o.writeframes(raw)
+    p600 = f"{a}/meeting_600s.wav"
+    if not os.path.exists(p600):
+        with wave.open(p) as w:
+            raw = w.readframes(w.getnframes())
+        with wave.open(p600, "wb") as o:
+            o.setnchannels(1)
+            o.setsampwidth(2)
+            o.setframerate(16000)
+            o.writeframes(raw + raw)
 
 
 def groups(inp):
@@ -160,7 +170,10 @@ def groups(inp):
             {"name": "60s", "audio": f"{D}/speech_60s.wav", "warm": 3, "n": 10},
             {"name": "180s", "audio": f"{D}/speech_180s.wav", "warm": 2, "n": 7},
             {"name": "300s", "audio": f"{A}/meeting_300s.wav", "warm": 1, "n": 5},
+            {"name": "600s", "audio": f"{A}/meeting_600s.wav", "warm": 1, "n": 3},
         ],
+        # a 300 s WAV is a 12.8 MB base64 body, over the default 10 MiB limit
+        "ours_args": ["--http-max-body-mb", "64"],
     }
     gl = json.load(open(f"{T}/gliner.json"))
     G["gliner25"] = {

@@ -634,6 +634,11 @@ def main():
         default="",
         help="only these arms (ours, main, whisper.cpp, pytorch-f16, llama, vllm, ...)",
     )
+    ap.add_argument(
+        "--cases",
+        default="",
+        help="only these case names, separated by ';' (names can hold commas: 'image 5,600')",
+    )
     ap.add_argument("--lock", default=os.path.join(HOME, "gpu-timing.lock"))
     a = ap.parse_args()
     os.makedirs(a.work, exist_ok=True)
@@ -650,6 +655,9 @@ def main():
     for name in names:
         g = groups[name]
         cases = g["cases"]
+        if a.cases:
+            cases = [c for c in cases if c["name"] in a.cases.split(";")]
+            g = dict(g, cases=cases)
         log(f"group {name}: waiting for the GPU lock")
         with open(a.lock, "w") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
