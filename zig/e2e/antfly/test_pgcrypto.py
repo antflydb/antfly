@@ -28,6 +28,70 @@ import pytest
 from recovery_files import assert_no_cleartext
 
 
+def assert_byte_codec_interoperability(antfly, reference, psycopg):
+    encode = "SELECT encode(%s::bytea, %s::text)"
+    decode = "SELECT decode(%s::text, %s::text)"
+    # Base64 wraps at 76 characters only after complete three-byte groups.
+    for fmt in ("HeX", "BASE64", "escape"):
+        for size in (0, 1, 2, 55, 56, 57, 58, 114, 256):
+            payload = bytes(range(size))
+            expected = reference.execute(encode, (payload, fmt)).fetchone()[0]
+            assert antfly.execute(encode, (payload, fmt), prepare=True).fetchone() == (
+                expected,
+            )
+            assert antfly.execute(
+                decode, (expected, fmt), prepare=True, binary=True
+            ).fetchone() == (payload,)
+
+    for value, fmt in (
+        (" 0F\t12\r\nab ", "hex"),
+        ("Y Q\t=\r=\n", "base64"),
+        ("+/8=", "base64"),
+        # PostgreSQL accepts nonzero pad bits and retains the first padding
+        # count when consuming subsequent quartets.
+        ("YWJ=", "base64"),
+        ("YQ=a", "base64"),
+        ("YQ==YWJj", "base64"),
+        (r"雪\000\377\\\1234", "ESCAPE"),
+    ):
+        args = (value, fmt)
+        assert (
+            antfly.execute(decode, args, prepare=True).fetchone()
+            == reference.execute(decode, args).fetchone()
+        )
+
+    for query in (
+        "SELECT encode(digest(decode('00ff', 'hex'), 'sha256'), 'hex')",
+        (
+            "SELECT encode(NULL::bytea, 'bad'), decode(NULL::text, 'bad'), "
+            "encode('x'::bytea, NULL::text), decode('x', NULL::text)"
+        ),
+    ):
+        assert antfly.execute(query).fetchone() == reference.execute(query).fetchone()
+
+    for query, args, state in (
+        (encode, (b"x", " hex"), "22023"),
+        (decode, ("0 F", "hex"), "22023"),
+        (decode, ("abc", "hex"), "22023"),
+        (decode, (r"\x41", "hex"), "22023"),
+        (decode, ("ab\v", "hex"), "22023"),
+        (decode, ("YQ=", "base64"), "22023"),
+        (decode, ("=AAA", "base64"), "22023"),
+        (decode, ("YQ\f==", "base64"), "22023"),
+        (decode, ("-_8=", "base64"), "22023"),
+        (decode, (r"\400", "escape"), "22P02"),
+        (decode, (r"\078", "escape"), "22P02"),
+        (decode, (r"\00", "escape"), "22P02"),
+        (decode, ("\\", "escape"), "22P02"),
+        (encode, (b"x", "base64url"), "22023"),
+        (decode, ("-_8=", "base64url"), "22023"),
+    ):
+        for conn in (reference, antfly):
+            with pytest.raises(psycopg.Error) as failure:
+                conn.execute(query, args)
+            assert failure.value.sqlstate == state
+
+
 def assert_armor_interoperability(antfly, reference, psycopg, plaintext, password):
     ciphertext = reference.execute(
         "SELECT pgp_sym_encrypt(%s, %s, 'cipher-algo=aes256')", (plaintext, password)
@@ -689,6 +753,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             reference.execute("CREATE EXTENSION pgcrypto")
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
+            assert_byte_codec_interoperability(antfly, reference, psycopg)
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
             assert_key_id_interoperability(antfly, reference, psycopg, text, password)
             assert_envelope_interoperability(antfly, reference, psycopg, text, password)

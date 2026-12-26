@@ -7283,7 +7283,8 @@ def test_clustered_managed_relational_range_reads(
             # Even when a label is used only as the HMAC key, both decrypt
             # grants must be checked on every execution of the prepared plan.
             return reads.execute(
-                "SELECT digest(r.notes, 'sha256'), hmac(r.notes, l.notes, 'sha256') "
+                "SELECT digest(r.notes, 'sha256'), hmac(r.notes, l.notes, 'sha256'), "
+                "encode(digest(decode(encode(l.notes, 'base64'), 'base64'), 'sha256'), 'hex') "
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
                 binary=True,
@@ -8033,11 +8034,13 @@ def test_clustered_managed_relational_range_reads(
                 (
                     hashlib.sha256(rows[0][2]).digest(),
                     hmac.digest(label_marker, rows[0][2], "sha256"),
+                    hashlib.sha256(label_marker).hexdigest(),
                 ),
-                (hashlib.sha256(rows[1][2]).digest(), None),
+                (hashlib.sha256(rows[1][2]).digest(), None, None),
                 (
                     hashlib.sha256(rows[-1][2]).digest(),
                     hmac.digest(rows[0][2], rows[-1][2], "sha256"),
+                    hashlib.sha256(rows[0][2]).hexdigest(),
                 ),
             ]
             assert read_mixed(protected_aes) == [

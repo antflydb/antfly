@@ -106,10 +106,12 @@ const ScalarInputs = struct {
         .{ "convert_from", .convert_from },
         .{ "convert_to", .convert_to },
         .{ "dearmor", .dearmor },
+        .{ "decode", .decode },
         .{ "decrypt", .decrypt },
         .{ "decrypt_iv", .decrypt_iv },
         .{ "difference", .difference },
         .{ "digest", .digest },
+        .{ "encode", .encode },
         .{ "encrypt", .encrypt },
         .{ "encrypt_iv", .encrypt_iv },
         .{ "floor", .floor },
@@ -659,7 +661,7 @@ fn constantAssignment(expression: *const local.sql_ast.Scalar, depth: usize) boo
         .call => |call| {
             const function = ScalarInputs.rowFunction(call.name) orelse return false;
             switch (function) {
-                .convert_to, .convert_from, .digest, .hmac, .encrypt, .encrypt_iv => {},
+                .convert_to, .convert_from, .encode, .decode, .digest, .hmac, .encrypt, .encrypt_iv => {},
                 else => return false,
             }
             if (!ScalarInputs.scalarCall(call, function)) return false;
@@ -2253,6 +2255,7 @@ test "managed pgcrypto compiled recipient expressions bind only their table inpu
 test "managed point assignments accept deterministic pgcrypto without row access" {
     const a = std.testing.allocator;
     for ([_][]const u8{
+        "UPDATE records SET payload = decode(encode($1::bytea, 'hex'), 'hex') WHERE _id = $2",
         "UPDATE records SET payload = hmac(convert_to($1::text, 'UTF8'), $2::bytea, 'sha256') WHERE _id = $3",
         "UPDATE records SET payload = digest($1::bytea, 'sha256') WHERE _id = $2",
         "UPDATE records SET payload = encrypt_iv($1::bytea, $2::bytea, $3::bytea, 'aes-cbc') WHERE _id = $4",
@@ -2263,6 +2266,7 @@ test "managed point assignments accept deterministic pgcrypto without row access
     }
     for ([_][]const u8{
         "UPDATE records SET payload = hmac($1, secret, 'sha256') WHERE _id = $2",
+        "UPDATE records SET payload = decode(encode(secret, 'hex'), 'hex') WHERE _id = $1",
         "UPDATE records SET payload = digest(convert_from(secret, 'UTF8'), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = digest(gen_random_bytes(16), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = pgp_sym_encrypt($1, $2) WHERE _id = $3",
