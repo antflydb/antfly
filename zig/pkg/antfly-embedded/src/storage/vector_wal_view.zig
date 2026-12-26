@@ -43,6 +43,7 @@ const NodePool = struct {
     parent: Allocator,
     account: *Memory,
     mutex: std.atomic.Mutex = .unlocked,
+    refill_denied: bool = false,
     pages: ?*Page = null,
     filled: usize = capacity,
     recycled: ?*Node = null,
@@ -59,6 +60,7 @@ const NodePool = struct {
                 if (pool.account == account) {
                     pool.lock();
                     pool.refs += 1;
+                    pool.refill_denied = false;
                     pool.mutex.unlock();
                     return pool;
                 }
@@ -84,10 +86,20 @@ const NodePool = struct {
         if (len != @sizeOf(Node) or alignment.toByteUnits() > @alignOf(Node)) return null;
         self.lock();
         while (self.filled == capacity and self.recycled == null) {
+            // Defer growth retries until the next builder. Readers can
+            // still return slots for this append to reuse.
+            if (self.refill_denied) {
+                self.mutex.unlock();
+                return null;
+            }
             // A parent can synchronously reclaim readers. Never call it under
             // the free-list lock. Another builder can win the refill race.
             self.mutex.unlock();
-            const page = self.parent.create(Page) catch return null;
+            const page = self.parent.create(Page) catch {
+                self.lock();
+                self.refill_denied = true;
+                continue;
+            };
             self.lock();
             if (self.filled == capacity and self.recycled == null) {
                 page.next = self.pages;
@@ -620,6 +632,61 @@ test "serving vector WAL pool frees every page on allocation failure" {
         if (!failing.has_induced_failure) return;
     }
     return error.IncompleteFailureSweep;
+}
+
+test "serving vector WAL bounds refused page requests and retries growth on the next append" {
+    const PageGate = struct {
+        blocked: bool = false,
+        denials: usize = 0,
+
+        fn take(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const gate: *@This() = @ptrCast(@alignCast(ctx));
+            if (gate.blocked and len == @sizeOf(NodePool.Page)) {
+                gate.denials += 1;
+                return null;
+            }
+            return std.testing.allocator.rawAlloc(len, alignment, ra);
+        }
+
+        fn give(_: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            std.testing.allocator.rawFree(buf, alignment, ra);
+        }
+    };
+    var gate: PageGate = .{};
+    const alloc: Allocator = .{ .ptr = &gate, .vtable = &.{
+        .alloc = PageGate.take,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = PageGate.give,
+    } };
+    var memory: Memory = .{ .pool_enabled = true };
+    defer std.testing.expectEqual(Memory.Snapshot{}, memory.snapshot()) catch unreachable;
+    var first = wal.Writer.init(alloc);
+    defer first.deinit();
+    var second = wal.Writer.initAfterCommitted(alloc, 1, 1);
+    defer second.deinit();
+    const rows = NodePool.capacity / 2 + 3;
+    for (0..rows) |i| {
+        var buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "id-{d}", .{i});
+        try first.appendUpsert(1, 1, 1, key, &.{1.0});
+        try second.appendUpsert(2, 2, 2, key, &.{2.0});
+    }
+    try first.commit(1, 1);
+    try second.commit(2, 2);
+    const pin = (try extendServing(alloc, null, first.bytes(), &memory)).?;
+    defer pin.release();
+    const hash = @import("antfly_vectorindex").vector_block.keyHash("id-0");
+    for ([_]bool{ true, false }) |blocked| {
+        gate.blocked = blocked;
+        const next = (try extendServing(alloc, pin, second.bytes(), &memory)).?;
+        defer next.release();
+        try verifyBalance(next);
+        try std.testing.expectEqual(1, Node.lookup(pin, "id-0", hash, 2).?.batch_id);
+        try std.testing.expectEqual(2, Node.lookup(next, "id-0", hash, 2).?.batch_id);
+        try std.testing.expectEqual(blocked, memory.snapshot().nodes != 0);
+        try std.testing.expectEqual(1, gate.denials);
+    }
 }
 
 test "serving vector WAL reuses released paths and a checkpoint suffix releases the old pool" {
