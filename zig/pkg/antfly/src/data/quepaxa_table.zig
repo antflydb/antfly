@@ -3131,7 +3131,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
                         readiness catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work),
+                            error.ApplicationDecoderUnavailable => {
+                                // Backup preparation retries temporary storage refusals
+                                // under the same fence. A missing voter decoder must
+                                // instead unwind the cohort before the first freeze.
+                                if (req.relational_topology) |control| {
+                                    if (control.fence.role == .backup_snapshot and control.action == .begin)
+                                        return error.ApplicationDecoderUnavailable;
+                                }
+                                return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work);
+                            },
                             else => return err,
                         };
                         const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
