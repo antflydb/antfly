@@ -2675,6 +2675,65 @@ def _recover_captured_verifiers(cluster, capture):
     return {**capture, "content_root": str(destination)}
 
 
+def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkeypatch):
+    """Upgrade real auth metadata without retaining any credential fixtures."""
+    node = ha_cluster.primary
+    current = node.binary
+    node.binary = pinned_plaintext_writer
+    node.extra_runtime_args.extend(["--auth", "true"])
+    password = os.urandom(24).hex()
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", password)
+    node.start(standalone_setup=True)
+    api = AuthApi(node.url + DB_API_ROOT, node)
+    _as(api, "admin", password)
+    api.create_table(
+        "docs", {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}}
+    )
+    row = {"body": os.urandom(24).hex()}
+    api.batch_write("docs", {"inserts": {"old": row}})
+    user = "/auth/v1/users/fixture-reader"
+    api.post(
+        user,
+        {
+            "password": os.urandom(24).hex(),
+            "initial_policies": [
+                {"resource": "docs", "resource_type": "table", "type": "read"}
+            ],
+        },
+    )
+    key = api.post(f"{user}/api-keys", {"name": "released"})
+    bearer = f"Bearer {key['encoded']}"
+
+    def check_read():
+        api.s.headers["Authorization"] = bearer
+        assert api.get("/auth/v1/me")["username"] == "fixture-reader"
+        assert api.lookup_key("docs", "old") == row
+        denied = api.request_raw(
+            "POST", "/tables/docs/batch", json={"inserts": {"new": row}}
+        )
+        assert denied.status_code == 403
+
+    check_read()
+    node.stop()
+    monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+    node.binary = current
+    for _ in range(2):
+        node.start(standalone_setup=True)
+        check_read()
+        node.stop()
+
+    node.start(standalone_setup=True)
+    _as(api, "admin", password)
+    api.delete(f"{user}/api-keys/{key['key_id']}")
+    api.s.headers["Authorization"] = bearer
+    assert api.request_raw("GET", "/auth/v1/me").status_code == 401
+    node.stop()
+    node.start(standalone_setup=True)
+    assert api.request_raw("GET", "/auth/v1/me").status_code == 401
+    _as(api, "admin", password)
+    assert api.lookup_key("docs", "old") == row
+
+
 def test_released_plaintext_standby_verifier_upgrade(
     pinned_plaintext_writer, ha_cluster, monkeypatch
 ):

@@ -594,9 +594,9 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 28, {"antfly"}),
-        ("encrypted-raft-derived-grants", 39, {"antfly"}),
-        ("encrypted-derived-grants", 24, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 30, {"antfly"}),
+        ("encrypted-raft-derived-grants", 40, {"antfly"}),
+        ("encrypted-derived-grants", 26, {"antfly"}),
         ("checkpoint-verifier-archive", 10, {"antfly"}),
         ("encrypted-replica-recovery", 52, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
@@ -942,7 +942,7 @@ def volume_evidence(case):
     "focus",
     [
         "managed-encrypted-checkpoints",
-        *local.RELEASE_FOCUSES,
+        *local.RELEASE_VOLUME_FOCUSES,
         local.PEER_DISK_FOCUS,
         local.DERIVED_FOCUS,
         local.REPLICA_FOCUS,
@@ -1291,7 +1291,10 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
         assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
-        assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
+        if focus == local.AUTH_UPGRADE_FOCUS:
+            assert "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES" not in env
+        else:
+            assert env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] == "1"
         if change == "replaced":
             old.write_bytes(b"different")
         return sorted(local.expected_cases(matrix)), {}
@@ -1310,6 +1313,9 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         return
     report = local.qualify_focused(binary, focus, released=old, released_sha256=pin)
     assert report["sha256"]["released"] == pin
+    if focus == local.AUTH_UPGRADE_FOCUS:
+        assert "volume_recovery" not in report
+        return
     assert report["volume_recovery"]["verified_cases"] == (
         1 if focus == local.STANDBY_UPGRADE_FOCUS else 4
     )

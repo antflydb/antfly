@@ -1395,3 +1395,24 @@ The stripped Debug user-manager storage suite passed all 77 tests on
 spiderbeetle with no leaks or skips. It exercised primary reopen after a
 withheld acknowledgement, two-slot selection, received versus applied
 progress, unchanged WAL on retry, and promotion.
+
+### Released credential upgrade and admission inventory
+
+The local qualification runner now accepts `--focus released-auth-upgrade`
+with `--released` and `--released-sha256`. The test creates disposable
+credentials using the pinned writer. It checks the original read grant
+and denied writes on that writer and two candidate starts without bootstrap
+credentials. The candidate deletes the key and rejects it both immediately
+and after restart. The administrator can still read the original document.
+
+On Darwin arm64 this passed with v0.3.10 writer `158465942293` and
+candidate `6d7a4a1181e9` in 7.59 seconds through the runner. This is a
+standalone upgrade baseline. The candidate predates the withdrawal changes
+at `c10b7ddb7a`. The released server returned InvalidArgument during a
+separate authenticated seed capture attempt. That restore and encrypted
+volume recovery are outside this result.
+
+The exact derived-data inventory now requires both regrant and API key
+withdrawal during lineage waits on each backend. All 567 local runner
+tests passed, including collection against the 26 volume, 40 Raft and
+30 QuePaxa cases. Collection does not establish runtime enforcement.

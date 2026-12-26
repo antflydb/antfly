@@ -89,7 +89,9 @@ ROTATION_FOCUS = "encrypted-managed-rotation"
 STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
-RELEASE_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
+AUTH_UPGRADE_FOCUS = "released-auth-upgrade"
+RELEASE_VOLUME_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
+RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS)
 PEER_FOCUS = "consensus-peer-tls"
 PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
@@ -113,7 +115,7 @@ DERIVED_BACKENDS = {
 }
 VOLUME_FOCUSES = (
     PEER_DISK_FOCUS,
-    *RELEASE_FOCUSES,
+    *RELEASE_VOLUME_FOCUSES,
     DERIVED_FOCUS,
     STANDBY_FOCUS,
     ROTATION_FOCUS,
@@ -230,6 +232,10 @@ def derived_matrix(backend):
             "graph_target_rechecks_its_own_artifact_sources",
         )
     }
+    replicated["lineage_wait_loses_admission"] = (
+        f"regrant-{backend}",
+        f"withdraw-key-{backend}",
+    )
     if backend in ("encrypted-raft", "encrypted-quepaxa"):
         replicated["generated_graph_and_ranked_index_recheck_source_grants"] += (
             f"ranked-graph-{backend}",
@@ -273,7 +279,6 @@ def derived_matrix(backend):
         )
     else:
         variants["encrypted_write_during_producer_backfill"] = (backend,)
-        variants["lineage_wait_loses_admission_across_regrant"] = (backend,)
         ranked.extend(
             (
                 "term",
@@ -313,6 +318,9 @@ FOCUSED = {
                 for kind in ("document", "relational")
             )
         },
+    },
+    AUTH_UPGRADE_FOCUS: {
+        "test_standby": {"test_released_auth_store_upgrade": (None,)},
     },
     STANDBY_UPGRADE_FOCUS: {
         "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
