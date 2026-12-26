@@ -322,6 +322,7 @@ pub const Reader = struct {
     block_count: usize,
     entry_count: usize,
     mapped_checksum_reads: bool = false,
+    compact_metadata_reads: bool = false,
     verified_indexes: []@import("antfly_platform").atomic.Value(u64),
     verified_leaf_data: []@import("antfly_platform").atomic.Value(u64),
     verified_metadata_data: []@import("antfly_platform").atomic.Value(u64),
@@ -409,10 +410,46 @@ pub const Reader = struct {
 
     const ReadWindow = struct { bytes: []const u8, ids: usize };
 
+    // Before the index checksum passes we cannot trust the presence bitmap.
+    // At most eight bytes per row precede the metadata. Even if every row
+    // has a leaf, the remaining suffix and row index must both be read.
+    fn metadataSuffix(self: Reader, desc: Descriptor) []const u8 {
+        const offset = desc.data_offset + @min(desc.count * @sizeOf(u64), desc.data_len);
+        return self.data[offset .. desc.index_offset + desc.index_len];
+    }
+
+    fn compactWindow(self: Reader, ids: []const u64, first: usize, desc: Descriptor) !?ReadWindow {
+        const page = std.heap.pageSize();
+        const start = desc.index_offset + desc.index_len - self.metadataSuffix(desc).len;
+        var block = first;
+        var current = desc;
+        var consumed: usize = 0;
+        var end = start;
+        while (current.metadata_count != 0 and !isVerified(self.verified_metadata_data, block)) {
+            const next = current.index_offset + current.index_len;
+            if (next - start > @import("mapped_checksum_read.zig").max_advice_bytes) break;
+            // Join only consecutive requested blocks whose necessary page
+            // ranges overlap or touch. Do not add a page of leaf-only data.
+            if (block != first and
+                std.mem.alignBackward(usize, @intFromPtr(self.metadataSuffix(current).ptr), page) >
+                    std.mem.alignForward(usize, @intFromPtr(self.data.ptr) + end, page)) break;
+            end = next;
+            while (consumed < ids.len and ids[consumed] <= current.last_id) consumed += 1;
+            if (consumed == ids.len or block + 1 == self.block_count) break;
+            block += 1;
+            current = try self.descriptor(block);
+            if (ids[consumed] < current.first_id or ids[consumed] > current.last_id) break;
+        }
+        if (end <= desc.index_offset + desc.index_len) return null;
+        return .{ .bytes = self.data[start..end], .ids = consumed };
+    }
+
     // Bundle checksum reads only for cold blocks in this sorted request. Limit
     // gaps to one quarter of requested block bytes and use the shared advice
     // budget. Readers can always fall back to per-block demand and validation.
     fn metadataReadWindow(self: Reader, ids: []const u64, first: usize, desc: Descriptor) !?ReadWindow {
+        if (self.compact_metadata_reads and desc.count * @sizeOf(u64) > (desc.data_len + desc.index_len) / 4)
+            return self.compactWindow(ids, first, desc);
         var block = first;
         var current = desc;
         var used: usize = 0;
@@ -581,6 +618,9 @@ pub const Reader = struct {
                 {
                     block_hint = @import("mapped_checksum_read.zig").advise(self.data[descriptor_value.data_offset..][0..extent]);
                     advised_metadata = true;
+                } else if (self.compact_metadata_reads and verify_data == .metadata and descriptor_value.metadata_count != 0) {
+                    block_hint = @import("mapped_checksum_read.zig").advise(self.metadataSuffix(descriptor_value));
+                    advised_metadata = block_hint.bytes != 0;
                 } else block_hint = @import("mapped_checksum_read.zig").advise(index);
             }
             if (Crc32.hash(index) != descriptor_value.index_checksum) return error.VectorDirectoryChecksumMismatch;
@@ -1200,6 +1240,34 @@ test "metadata read windows coalesce requested neighbors and retain independent 
     try std.testing.expect(try reader.metadataReadWindow(&.{ 1, 769 }, 0, first) == null);
     try std.testing.expect(try reader.metadataReadWindow(&.{ 1, 1 }, 0, first) == null);
     bytes[next.index_offset - 1] ^= 1;
+    try std.testing.expectError(error.VectorDirectoryChecksumMismatch, reader.validateBlockWithAdvice(1, next, .metadata, true));
+    try std.testing.expect(!isVerified(reader.verified_metadata_data, 1));
+}
+
+test "compact metadata windows cover requested suffixes without crossing sparse gaps" {
+    const a = std.testing.allocator;
+    var writer = try Writer.init(a);
+    defer writer.deinit();
+    const metadata: [14]u8 = @splat('m');
+    for (1..769) |id| try writer.appendRow(id, "leaf-001", &metadata);
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    var reader = try Reader.init(a, bytes);
+    defer reader.deinit();
+    const first = try reader.descriptor(0);
+    const next = try reader.descriptor(1);
+    const ids = [_]u64{ 1, 256, 257, 258 };
+    try std.testing.expect(try reader.metadataReadWindow(&ids, 0, first) == null);
+    reader.compact_metadata_reads = true;
+    const window = (try reader.metadataReadWindow(&ids, 0, first)).?;
+    try std.testing.expectEqual(ids.len, window.ids);
+    try std.testing.expectEqual(first.data_offset + 256 * 8, @intFromPtr(window.bytes.ptr) - @intFromPtr(bytes.ptr));
+    try std.testing.expectEqual(next.index_offset + next.index_len, first.data_offset + 256 * 8 + window.bytes.len);
+    try std.testing.expect(try reader.metadataReadWindow(&.{ 1, 513 }, 0, first) == null);
+    try std.testing.expect(try reader.metadataReadWindow(&.{ 1, 256 }, 0, first) == null);
+    // Advice cannot confer checksum coverage on the following block.
+    bytes[next.index_offset - 1] ^= 1;
+    try reader.validateBlockWithAdvice(0, first, .metadata, true);
     try std.testing.expectError(error.VectorDirectoryChecksumMismatch, reader.validateBlockWithAdvice(1, next, .metadata, true));
     try std.testing.expect(!isVerified(reader.verified_metadata_data, 1));
 }

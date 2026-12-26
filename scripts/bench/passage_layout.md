@@ -733,6 +733,44 @@ that may include concurrent work. The report keeps the observed range
 of changes within single steps. Missing samples are omitted when a
 manager lock is busy. Use uninstrumented repeats for timing decisions.
 
+### Post-idle file residency
+
+Run the diagnostic separately from latency qualification. The helper creates
+a temporary database under the current working directory, using an isolated
+Linux volume. It samples page residency 80% of the way through the idle
+period, then again as the first post-idle pass completes. The samples must
+bracket the timed query interval. They can include background activity or
+the start of the following pass. The helper reads the posting directory
+for classification only after taking both samples.
+
+```sh
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 ANTFLY_BENCH_MAINTENANCE_IO=1 \
+ANTFLY_EXPERIMENT_LSM_MERGE_READS=1 ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=1 \
+  python3 ../scripts/bench/passage_cycle_residency.py zig-out/bin/memory-cycle-bench \
+  --rows 65536 --queries 128 --idle-ms 15000
+```
+
+`file_residency` counts gained and lost pages per file type and posting
+record family. It compares only matching device, inode, size and modification
+time tuples. Pages of files appearing or disappearing between samples are
+reported separately. A page can contain multiple record families and is
+then counted once as mixed. Page gains include read-ahead. Use the device
+intervals to count physical requests.
+
+Set `ANTFLY_EXPERIMENT_COMPACT_METADATA_READS` to 0 and 1 on the same
+binary. This Linux experiment targets compact blocks where the row index
+and the metadata checksum input can each be smaller than a single page.
+It advises the guaranteed suffix of an accessed block, joining consecutive
+requested blocks only across overlapping or adjacent page ranges. It uses
+the existing shared advice budget. Unselected blocks and verified checksums
+retain their existing handling.
+
+For attribution, run each arm with `ANTFLY_BENCH_RETAIN_SST_PAGES` off and
+on. Separately, `ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY=1` primes the full
+vector directory at open (up to 32 MiB). Both are test-only controls.
+Include publication and reopen costs, ordered results, recall, and first
+and tail latencies when interpreting a faster pass.
+
 ### Allocation controls
 
 - `primary`, `text`, `dense` and `both` isolate the incremental effects of
