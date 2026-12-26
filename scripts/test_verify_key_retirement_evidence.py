@@ -12267,8 +12267,7 @@ def standby_cli(standby_files, tmp_path, monkeypatch):
         assert Path(args[0]) == binary
         assert list(args[1:3]) == ["storage", "verify-checkpoint-verifiers"]
         assert Path(args[3]) == checkpoint and Path(args[4]) == archive
-        if args[5] != digest:
-            return subprocess.CompletedProcess(args, 1, b"")
+        assert args[5] == document["copies"][0]["checkpoint_sha256"]
         return subprocess.CompletedProcess(args, 0, json.dumps(report).encode())
 
     monkeypatch.setattr(subprocess, "run", verify)
@@ -13253,7 +13252,10 @@ def test_standby_recovery_rechecks_files_before_clearance(
         )
 
 
-@pytest.mark.parametrize("change", ["binary", "checkpoint", "archive", "unapproved"])
+@pytest.mark.parametrize(
+    "change",
+    ["binary", "checkpoint", "archive", "unapproved_archive", "unapproved_checkpoint"],
+)
 def test_standby_rechecks_pending_pairs_before_dispatch(
     standby_plan, standby_cli, monkeypatch, change
 ):
@@ -13289,8 +13291,9 @@ def test_standby_rechecks_pending_pairs_before_dispatch(
         return result
 
     monkeypatch.setattr(subprocess, "run", swap)
-    if change == "unapproved":
-        sidecar.write_bytes(b"unapproved")
+    if change.startswith("unapproved_"):
+        target = second if change == "unapproved_checkpoint" else sidecar
+        target.write_bytes(b"x" * target.stat().st_size)
         _assert_standby_blocks_retirement(
             evidence.reconcile(
                 path, lambda: now, antfly=binary, dependency_manifest=True
@@ -13305,12 +13308,14 @@ def test_standby_rechecks_pending_pairs_before_dispatch(
         assert len(calls) == 1
 
 
-def test_standby_archive_is_required_through_rotation_resume(
-    rolling_plan, standby_files, standby_cli, tmp_path
+@pytest.mark.parametrize("role", ["checkpoint", "archive"])
+def test_standby_pair_is_required_through_rotation_resume(
+    rolling_plan, standby_files, standby_cli, tmp_path, role
 ):
     plan, _, document, reconcile = rolling_plan
-    inventory, pin, _, archive = standby_files
-    binary, _ = standby_cli
+    inventory, pin, seed, archive = standby_files
+    target = seed if role == "checkpoint" else archive
+    binary, report = standby_cli
     plan["standby_recovery"] = pin(binary)
     document["voters"] = document["voters"][:1]
     document["final"].clear()
@@ -13320,14 +13325,17 @@ def test_standby_archive_is_required_through_rotation_resume(
     checkpoint.write_text(json.dumps(previous))
     options = dict(rotation_progress=True, antfly=binary, resume_from=checkpoint)
     assert reconcile(**options) == previous
-    archive.write_bytes(b"replaced")
+    # Even if the verifier returns a cached success for the prior bytes,
+    # the observed file must independently match the approved digest.
+    target.write_bytes(b"x" * target.stat().st_size)
     result = reconcile(**options)
     assert result["status"] == evidence.UNVERIFIED
     assert [failure["check"] for failure in result["failures"]] == ["standby_recovery"]
-    # Even a newly pinned archive needs an independent rotation checkpoint.
-    inventory["copies"][0]["archive_sha256"] = hashlib.sha256(
-        archive.read_bytes()
-    ).hexdigest()
+    # Even a newly pinned pair needs an independent rotation checkpoint.
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    inventory["copies"][0][role + "_sha256"] = digest
+    if role == "checkpoint":
+        report.update(checkpoint_sha256=digest, output_sha256=digest)
     plan["standby_recovery"] = pin(binary)
     with pytest.raises(ValueError):
         reconcile(**options)

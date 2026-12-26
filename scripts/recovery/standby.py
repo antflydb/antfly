@@ -165,7 +165,12 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
             )
         checkpoint_pins = register(checkpoint)
         archive_pins = register(archive)
-        if digest_pinned(archive_pins) != row["archive_sha256"]:
+        # Authenticate the on-disk checkpoint independently of the CLI's
+        # reconstructed output. A repairable seed is not ready for retirement.
+        if (
+            digest_pinned(archive_pins) != row["archive_sha256"]
+            or digest_pinned(checkpoint_pins) != row["checkpoint_sha256"]
+        ):
             raise ValueError("standby recovery file differs from pin")
         pending.append((row, checkpoint_pins, archive_pins, links))
 
