@@ -36452,7 +36452,6 @@ pub const IndexManager = struct {
         var admit = enabled and primary;
         pos = 0;
         while (pos < vector_ids.len) {
-            try resource_manager_mod.StorageIo.checkCurrent();
             const end = pos + @min(vector_ids.len - pos, dense_ordinal_probe_batch);
             const slots = out[pos..end];
             const batch = vector_ids[pos..end];
@@ -36929,6 +36928,7 @@ pub const IndexManager = struct {
                     if (raw.len != 8) return error.InvalidDenseVectorMetadata;
                     break :blk std.mem.readInt(u64, raw[0..8], .little);
                 } else blk: {
+                    try resource_manager_mod.StorageIo.checkCurrent();
                     const doc_key = (try doc_identity.lookupDocIdTxn(self.alloc, &scope, ordinal)) orelse continue;
                     defer self.alloc.free(doc_key);
                     break :blk (try self.lookupDenseVectorIdForDocKeyTxn(&scope, index_name, doc_key)) orelse continue;
@@ -36986,7 +36986,10 @@ pub const IndexManager = struct {
         }
         // These reads are only for cache admission. A failed proof leaves
         // the original forward lookup available to this request.
-        if (needs_read) readDenseVectorOrdinalBatch(alloc, scope, index_name, ids, canonical) catch return;
+        if (needs_read) readDenseVectorOrdinalBatch(alloc, scope, index_name, ids, canonical) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => return,
+        };
         for (ordinals, ids, canonical) |ordinal, id, proof| {
             const bit = Cache.stripeBit(ordinal);
             if (refused.* & bit != 0 or proof != ordinal) continue;
@@ -41955,6 +41958,38 @@ test "ordinal map budget keeps mixed current and legacy probes bounded and disti
         try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
     }
 
+    // A single reverse batch can need two layouts. Stop before the
+    // decimal probe, even when there is no device queue.
+    {
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        var cancel = Cancel{ .remaining = 2 };
+        StorageIo.request = .{ .cancel = .{ .ptr = &cancel, .is_cancelled = Cancel.check } };
+        const prior = backend.snapshotReadStats().get_many_sorted_calls;
+        var decoded: [2]?u32 = @splat(null);
+        try std.testing.expectError(error.Canceled, readDenseVectorOrdinalMisses(alloc, &read, "dense", ids[0..2], &decoded));
+        try std.testing.expectEqual(1, backend.snapshotReadStats().get_many_sorted_calls - prior);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
+    // After a binary and a decimal probe, neither a cache admission
+    // proof nor the doc-key fallback should start on a canceled request.
+    for ([_]u32{ 2, count }) |ordinal| {
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        var cancel = Cancel{ .remaining = 3 };
+        StorageIo.request = .{ .cancel = .{ .ptr = &cancel, .is_cancelled = Cancel.check } };
+        entry.ordinal_vector_ids.local.limit = 4096;
+        defer entry.ordinal_vector_ids.local.limit = 0;
+        var partial = try std.ArrayListUnmanaged(u64).initCapacity(alloc, 1);
+        defer partial.deinit(alloc);
+        const prior = backend.snapshotReadStats().get_many_sorted_calls;
+        try std.testing.expectError(error.Canceled, manager.resolvePrimaryDenseVectorIds(alloc, &read, &entry, "dense", &.{ordinal}, 0, &partial));
+        try std.testing.expectEqual(2, backend.snapshotReadStats().get_many_sorted_calls - prior);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
+
     // A ranked page can also span many batches when the reverse map
     // cannot grow. Each decoded page must release its blocks independently.
     var start: usize = 0;
@@ -42122,6 +42157,9 @@ fn readDenseVectorOrdinalBatch(alloc: Allocator, txn: anytype, index_name: []con
             }
         }
         if (count == 0) return;
+        // Both a ranked page and a legacy cache proof can need two
+        // separate reads. Check once per non-empty batch in either layout.
+        try resource_manager_mod.StorageIo.checkCurrent();
         if (legacy) {
             const probes = try LegacyReverseKeys.init(scratch, index_name, count);
             for (keys[0..count], slots[0..count], 0..) |*key, slot, i| key.* = probes.encode(i, ids[slot]);
