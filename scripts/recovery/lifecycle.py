@@ -34,7 +34,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
-from .key_dependency import confirm_active_dependencies
+from .key_dependency import confirm_active_dependencies, valid_name
 from .evidence import (
     canonical_json_sha256,
     file_generation,
@@ -79,7 +79,7 @@ def _validate(plan):
         kind in _FIELDS and set(plan) == _FIELDS[kind] | {"operation", "table"},
         "invalid lifecycle plan",
     )
-    for field in ("table", "source", "file_key_id", "field_key_id"):
+    for field in ("table", "source"):
         if field in plan:
             _require(
                 isinstance(plan[field], str) and plan[field].strip(),
@@ -95,6 +95,15 @@ def _validate(plan):
         if field in plan and not (field == "version" and plan[field] is None):
             _hex(plan[field], 64 if field.endswith("_sha256") else 32)
     if kind == "rotate":
+        # Match field_rekey.advance before a fleet pins its plan or changes
+        # any earlier member. Correcting an invalid ID changes the plan hash.
+        _require(
+            plan["operation_id"] != "00" * 16
+            and plan["expected_file_id"] != "00" * 16
+            and valid_name(plan["file_key_id"])
+            and valid_name(plan["field_key_id"]),
+            "invalid rotation identity or wrapping key",
+        )
         _require(
             type(plan["max_rows"]) is int and 1 <= plan["max_rows"] <= 128,
             "invalid batch size",
@@ -291,6 +300,12 @@ def _validate_transition(previous, progress):
             type(progress.get("cursor")) is int and progress["cursor"] == expected,
             "invalid fleet checkpoint advancement",
         )
+        if previous.get("pending") and target == "cancelled":
+            # An acknowledged copy cannot become an untouched suffix on retry.
+            _require(
+                progress["cancelled_member"],
+                "missing pending fleet member cancellation",
+            )
         if previous.get("pending") and progress.get("pending"):
             _require(
                 "pending_file_id" not in previous
@@ -718,6 +733,14 @@ def _rotate(table, plan, state, secret, cancel):
     )
     _require(result["cancelled"] is cancel, "unexpected rotation cancellation")
     if cancel:
+        # The native cancellation result never publishes or copies a page.
+        # Preserve the durable intent if the response contradicts that contract.
+        _require(
+            result.get("complete") is False
+            and type(result.get("rows_copied")) is int
+            and result["rows_copied"] == 0,
+            "invalid rotation cancellation",
+        )
         cleanup = result.get("cleanup")
         _require(cleanup != "deferred", "rotation cleanup deferred")
         _require(

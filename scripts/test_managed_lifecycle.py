@@ -76,7 +76,9 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     assert path.read_bytes() == previous
     assert table.rekey_field.call_count == calls
     table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
-    table.rekey_field.return_value = dict(cancelled=True, cleanup="deferred")
+    table.rekey_field.return_value = dict(
+        cancelled=True, complete=False, rows_copied=0, cleanup="deferred"
+    )
     with pytest.raises(ValueError, match="deferred"):
         run(cancel=True)
     with pytest.raises(ValueError, match="explicit cancellation"):
@@ -93,7 +95,7 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     assert os.path.samestat(path.stat(), intent)
     table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
     table.rekey_field.return_value = dict(
-        cancelled=True, file_id=plan["expected_file_id"]
+        cancelled=True, complete=False, rows_copied=0, file_id=plan["expected_file_id"]
     )
     with pytest.raises(ValueError, match="unconfirmed rotation cleanup"):
         run(cancel=True)
@@ -138,6 +140,38 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     path.write_text(json.dumps(dict(json.loads(path.read_text()), phase="planned")))
     with pytest.raises(ValueError, match="unauthenticated"):
         run()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(complete=True),
+        dict(complete=0),
+        dict(rows_copied=False),
+        dict(rows_copied=1),
+    ],
+)
+def test_contradictory_cancellation_preserves_retry_intent(tmp_path, change):
+    db = Mock()
+    table = db.protected_table.return_value
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    plan = rotation()
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    table.file_inventory.return_value = dict(
+        file_generations=[dict(role="active", version=None, presence="file")]
+    )
+    table.policy.return_value = {}
+    result = dict(
+        cancelled=True, complete=False, rows_copied=0, file_id=plan["expected_file_id"]
+    )
+    table.rekey_field.return_value = dict(result, **change)
+    with pytest.raises(ValueError, match="invalid rotation cancellation"):
+        advance(db, plan, path, operator_secret=secret, cancel=True)
+    assert json.loads(path.read_bytes())["phase"] == "cancelling"
+    table.rekey_field.return_value = result
+    saved = advance(db, plan, path, operator_secret=secret, cancel=True)
+    assert saved["phase"] == "cancelled" and saved["cancelled_version"] is None
 
 
 @pytest.mark.parametrize("fault", ["sync", "replace", "directory"])
@@ -2255,6 +2289,37 @@ def test_fleet_approval_and_progress_bind_embedded_directory(tmp_path, monkeypat
     step.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(operation_id="00" * 16),
+        dict(expected_file_id="00" * 16),
+        dict(file_key_id="old\x00new"),
+        dict(field_key_id="é" * 513),
+    ],
+    ids=["operation", "source", "file-key", "field-key"],
+)
+def test_invalid_rotation_cannot_strand_earlier_members(tmp_path, monkeypatch, invalid):
+    import managed_fleet
+
+    call, rows, state = mock_fleet(tmp_path)
+    rows[-1]["plan"] = "last"
+    later = tmp_path / "last"
+    later.write_text(json.dumps(dict(rotation(), **invalid)))
+    step = Mock(side_effect=AssertionError("mutated an earlier member"))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    for flags in [("--dry-run",), (), ("--cancel",)]:
+        with pytest.raises(ValueError, match="invalid rotation"):
+            call(*flags)
+        assert not list(state.iterdir())
+    step.assert_not_called()
+
+    # The limit is inclusive and counts UTF-8 bytes, not code points.
+    later.write_text(json.dumps(dict(rotation(), field_key_id="é" * 512)))
+    assert call("--dry-run")["phase"] == "planned"
+    assert not list(state.iterdir())
+
+
 def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):
     import managed_fleet
 
@@ -3233,6 +3298,39 @@ def test_managed_verify_rechecks_receipt_without_progress(
     table.rekey_field.assert_not_called()
     db.migrate_plaintext_table.assert_not_called()
     table.reclaim_retired_file.assert_not_called()
+
+
+def test_fleet_cancellation_must_acknowledge_pending_copy(tmp_path):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "control"
+    initial = dict(
+        version=1, operation="fleet", plan_sha256="ab" * 32, phase="planned", cursor=0
+    )
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cursor = lifecycle.LockedCheckpoint(
+            path, directory, secret, initial, fleet=("rotate", 2)
+        )
+        cursor.save(initial)
+        pending = cursor.save(
+            dict(initial, phase="running", pending=True, pending_rows=2)
+        )
+        before = path.read_bytes()
+        cancelled = dict(
+            initial, phase="cancelled", pending=False, cancelled_member=False
+        )
+        with pytest.raises(ValueError, match="pending fleet member"):
+            cursor.save(cancelled)
+        assert path.read_bytes() == before and cursor.state == pending
+        saved = cursor.save(
+            dict(cancelled, cancelled_member=True, receipts_sha256="ac" * 32)
+        )
+        assert lifecycle.confirmed_members(saved, 2) == 1
+    finally:
+        os.close(directory)
 
 
 @pytest.mark.parametrize(
