@@ -538,13 +538,20 @@ func scanPageForTest() map[string]any {
 }
 
 func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
-	for _, tc := range []string{"match", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed"} {
+	for _, tc := range []string{"match", "hybrid", "clean OCR", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed"} {
 		t.Run(tc, func(t *testing.T) {
 			row := scanPageForTest()
 			p := row["provenance"].(map[string]any)
 			receipt := p["ocr_output_quality"].(string)
 			frame := p["grounded_page_json"].(string)
 			switch tc {
+			case "hybrid", "clean OCR":
+				p["method"], p["ocr_used"], p["extraction_status"] = "ocr_text", true, "completed"
+				p["ocr_trigger_reasons"] = "garbled"
+				delete(p, "ocr_output_quality")
+				if tc == "hybrid" {
+					p["extraction_warning"] = "ocr_selected_low_quality;ocr_numeric_table_hybrid; region_calls=1"
+				}
 			case "old":
 				delete(p, "ocr_output_quality")
 			case "stale":
@@ -592,7 +599,7 @@ func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
 			}))
 			defer srv.Close()
 			_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", p["source_url"].(string), 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits, 1, true, nil, nil, nil, nil)
-			if (err == nil) != (tc == "match") {
+			if (err == nil) != (tc == "match" || tc == "clean OCR") {
 				t.Fatalf("unexpected qualification: %v", err)
 			}
 		})

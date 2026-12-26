@@ -38,11 +38,26 @@ pub fn eligible(d: doc.NativeTextDiagnostics) bool {
         d.glyph_mappings.?.unresolved == 0;
 }
 
+// The reader adapter preserves per-document and region scores in
+// document_json. A stronger outer score must not mask a weak inner one.
+fn credible(score: f64) bool {
+    return score >= 0.70 and score <= 1;
+}
+
+const CheckedConfidence = struct {
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        if (try source.peekNextTokenType() != .number) return error.UnexpectedToken;
+        if (!credible(try std.json.innerParse(f64, a, source, options))) return error.UnexpectedToken;
+        return .{};
+    }
+};
+
 // The frame can contain many regions. Validate each as it arrives and
 // reject any evidence of substitution without materializing a second tree.
 const LeafRegions = struct {
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const Region = struct {
+            confidence: ?CheckedConfidence = null,
             validated: bool = false,
             reader_attribution: ?struct {} = null,
             reader_evidence: [0]struct {} = .{},
@@ -68,7 +83,12 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     for ([_][]const u8{ "warning", "extraction_warning" }) |name| {
         if (result.get(name)) |v| if (v != .null) return false;
     }
-    if (result.get("confidence")) |v| if (v != .null and v != .float and v != .integer) return false;
+    if (result.get("confidence")) |v| switch (v) {
+        .null => {},
+        .integer => |score| if (!credible(@floatFromInt(score))) return false,
+        .float => |score| if (!credible(score)) return false,
+        else => return false,
+    };
     const raw = result.get("document_json") orelse return true;
     if (raw == .null) return true;
     if (raw != .string or raw.string.len > 2 * 1024 * 1024) return false;
@@ -76,6 +96,7 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     const Frame = struct {
         text: []const u8,
         status: []const u8,
+        confidence: ?CheckedConfidence = null,
         warning: ?[]const u8 = null,
         extraction_warning: ?[]const u8 = null,
         reader_attribution: ?Reader = null,
@@ -176,7 +197,9 @@ fn intact(unit: doc.Unit) bool {
         !eligible(unit.native_text_diagnostics orelse return false) or
         !doc.isValidSha256Hex(unit.source_sha256 orelse return false) or
         unit.extraction_warning != null or unit.ocr_failure_stage != null or unit.ocr_recovery != null or
-        unit.grounded_page_json == null or unit.grounded_page_json.?.len > 2 * 1024 * 1024 or (unit.ocr_rendered_width orelse 0) == 0 or
+        unit.grounded_page_json == null or unit.grounded_page_json.?.len > 2 * 1024 * 1024 or
+        doc.hasRejectedVisual(unit) or doc.hasUncoveredDetection(unit) or doc.hasGroundedCandidate(unit) or
+        (unit.ocr_rendered_width orelse 0) == 0 or
         (unit.ocr_rendered_height orelse 0) == 0 or (unit.ocr_effective_render_dpi orelse 0) == 0 or
         unit.tables_json != null or (@hasField(doc.Unit, "page_review") and unit.page_review != null)) return false;
     return true;
@@ -252,4 +275,32 @@ test "content aware OCR rejects ambiguous and conflicting reader identity" {
         try std.testing.expectEqual(i == 0, try completeRead(a, envelope, model, "text"));
         try std.testing.expect(!try completeRead(a, envelope, "org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "text"));
     }
+}
+
+test "content aware OCR checks confidence inside the serialized reader document and leaf regions" {
+    const a = std.testing.allocator;
+    const model = "org/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const prefix = "{\"status\":\"complete\",\"text\":\"literal\",";
+    var envelope: std.json.ObjectMap = .empty;
+    defer envelope.deinit(a);
+    try envelope.put(a, "completion", .{ .string = "complete" });
+    try envelope.put(a, "confidence", .{ .float = 0.99 });
+    const Case = struct { suffix: []const u8, ok: bool = false };
+    for ([_]Case{
+        .{ .suffix = "\"confidence\":0.7,\"regions\":[{\"confidence\":1},{\"confidence\":null}]}", .ok = true },
+        .{ .suffix = "\"confidence\":null}", .ok = true },
+        .{ .suffix = "\"confidence\":0.69}" },
+        .{ .suffix = "\"confidence\":\"0.9\"}" },
+        .{ .suffix = "\"confidence\":1.01}" },
+        .{ .suffix = "\"regions\":[{\"confidence\":1},{\"confidence\":0.2}]}" },
+        .{ .suffix = "\"regions\":[{\"confidence\":-1}]}" },
+    }) |case| {
+        const raw = try std.mem.concat(a, u8, &.{ prefix, case.suffix });
+        defer a.free(raw);
+        try envelope.put(a, "document_json", .{ .string = raw });
+        try std.testing.expectEqual(case.ok, try completeRead(a, envelope, model, "literal"));
+    }
+    try envelope.put(a, "document_json", .null);
+    try envelope.put(a, "confidence", .{ .integer = 0 });
+    try std.testing.expect(!try completeRead(a, envelope, model, "literal"));
 }
