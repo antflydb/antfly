@@ -2715,7 +2715,7 @@ typedef struct antfly_metal_decode_runtime {
     size_t moe_routes_saved_capacities[2];
     bool moe_routes_bound;
     bool dense_gemv_initialization_attempted;
-    id<MTLComputePipelineState> dense_gemv_pipelines[9];
+    id<MTLComputePipelineState> dense_gemv_pipelines[10];
     bool decode_wide_initialization_attempted;
     id<MTLComputePipelineState> decode_wide_pipelines[4];
     bool shared_decode_initialization_attempted;
@@ -14700,7 +14700,7 @@ static NSString *antfly_metal_shader_source(void) {
            "inline float4 antfly_dense_weight4(device const float *w) { return float4(*reinterpret_cast<device const packed_float4 *>(w)); }\n"
            "inline float4 antfly_dense_weight4(device const half *w) { return float4(half4(*reinterpret_cast<device const packed_half4 *>(w))); }\n"
            "inline float4 antfly_dense_weight4(device const ushort *w) { return as_type<float4>(uint4(ushort4(*reinterpret_cast<device const packed_ushort4 *>(w))) << 16u); }\n"
-           "template<typename W, uint Rows> __attribute__((always_inline)) inline void antfly_dense_gemv(device const float *x, device const W *w, device const float *bias, device float *y, uint in_dim, uint out_dim, uint group, uint lane) {\n"
+           "template<typename W, uint Rows, bool Activation = false> __attribute__((always_inline)) inline void antfly_dense_gemv(device const float *x, device const W *w, device const float *bias, device float *y, uint in_dim, uint out_dim, uint group, uint lane, uint activation_kind = 0u) {\n"
            "    float4 acc[Rows];\n"
            "    for (uint r = 0u; r < Rows; ++r) acc[r] = float4(0.0f);\n"
            "    const uint first = group * Rows;\n"
@@ -14722,7 +14722,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint r = 0u; r < Rows; ++r) {\n"
            "        const uint row = first + r;\n"
            "        const float total = simd_sum(dot(acc[r], float4(1.0f)));\n"
-           "        if (lane == 0u && row < out_dim) y[row] = total + bias[row];\n"
+           "        if (lane == 0u && row < out_dim) y[row] = Activation ? antfly_apply_activation_scalar(total + bias[row], activation_kind) : total + bias[row];\n"
            "    }\n"
            "}\n"
            "// Split-K form for few outputs over long rows: Splits SIMD groups share\n"
@@ -14818,6 +14818,9 @@ static NSString *antfly_metal_shader_source(void) {
            "}\n"
            "kernel void antfly_apply_linear_bf16_gemv_rows4_batch4(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {\n"
            "    antfly_dense_gemv_batch<ushort, 4u, 4u>(input, weight, bias, output, p.rows, p.in_dim, p.out_dim, group.x, group.y, uint(lane));\n"
+           "}\n"
+           "kernel void antfly_apply_linear_f16_gemv_rows4_activation(device const float *input [[buffer(0)]], device const half *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], constant uint &activation_kind [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_dense_gemv<half, 4u, true>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane), activation_kind);\n"
            "}\n"
            // tile-codegen:end quant_metal.dense_gemv family
            "template<uint Columns,uint Planes,bool Separate=false> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
@@ -44051,7 +44054,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->prefill_attention_sg8_stride_count = 0;
     runtime->prefill_ordered_query_pair_pipeline = nil;
     runtime->resident_packed_norm_pipeline = nil;
-    for (size_t index = 0; index < 9u; ++index) runtime->dense_gemv_pipelines[index] = nil;
+    for (size_t index = 0; index < 10u; ++index) runtime->dense_gemv_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->decode_wide_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->quant_row_gemv_pipelines[index] = nil;
     antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
@@ -62061,7 +62064,7 @@ static bool antfly_metal_dense_gemv_split(size_t in_dim, size_t out_dim) {
 static void antfly_metal_initialize_dense_gemv(antfly_metal_decode_runtime *runtime) {
     if (runtime->dense_gemv_initialization_attempted) return;
     runtime->dense_gemv_initialization_attempted = true;
-    NSString *const names[9] = {
+    NSString *const names[10] = {
         @"antfly_apply_linear_gemv_rows4",
         @"antfly_apply_linear_f16_gemv_rows4",
         @"antfly_apply_linear_bf16_gemv_rows4",
@@ -62071,8 +62074,9 @@ static void antfly_metal_initialize_dense_gemv(antfly_metal_decode_runtime *runt
         @"antfly_apply_linear_gemv_rows4_batch4",
         @"antfly_apply_linear_f16_gemv_rows4_batch4",
         @"antfly_apply_linear_bf16_gemv_rows4_batch4",
+        @"antfly_apply_linear_f16_gemv_rows4_activation",
     };
-    for (size_t index = 0; index < 9u; ++index) {
+    for (size_t index = 0; index < 10u; ++index) {
         id<MTLComputePipelineState> pipeline = antfly_metal_make_pipeline(runtime->device, runtime->library, names[index]);
         if (pipeline != nil && pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= (index >= 3u && index < 6u ? 256u : 32u))
             runtime->dense_gemv_pipelines[index] = pipeline;
@@ -62163,6 +62167,83 @@ static int antfly_metal_encode_dense_linear_on_encoder(
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(out_dim, 1, 1), MTLSizeMake(thread_width, 1, 1));
     }
     return 0;
+}
+
+// A one-row float16 projection whose only consumer is an elementwise
+// activation: the four-output row kernel applies the activation kernel's
+// arithmetic to each biased sum in its store
+// (`antfly_apply_linear_f16_gemv_rows4_activation`), one dispatch instead of
+// two with the projection's sums. Returns 1 when the slot or frame would not
+// take the row kernel, so the caller keeps the projection and the
+// activation. ANTFLY_METAL_DISABLE_DENSE_GEMV_ACTIVATION=1 always declines.
+int antfly_metal_decode_runtime_apply_linear_activation_device(
+    antfly_metal_decode_runtime *runtime,
+    size_t slot,
+    void *input_handle,
+    size_t input_offset,
+    size_t in_dim,
+    size_t out_dim,
+    void *output_handle,
+    size_t output_offset,
+    uint32_t activation_kind
+) {
+    if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
+    static int disabled = -1;
+    if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_DENSE_GEMV_ACTIVATION")) ? 1 : 0;
+    if (disabled || runtime->lighton_vision_mpp_required) return 1;
+    if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || in_dim == 0 || out_dim < 4u) return 1;
+    if (antfly_metal_linear_slot_prepared(runtime, slot) == 0) return 1;
+    if (runtime->linear_in_dims[slot] != in_dim || runtime->linear_out_dims[slot] != out_dim) return 1;
+    if (in_dim > UINT32_MAX || out_dim > UINT32_MAX) return 1;
+    if (runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 ||
+        !antfly_metal_parallel_row_kernels(runtime) || antfly_metal_dense_gemv_split(in_dim, out_dim)) return 1;
+    antfly_metal_initialize_dense_gemv(runtime);
+    id<MTLComputePipelineState> pipeline = runtime->dense_gemv_pipelines[9];
+    if (pipeline == nil) return 1;
+    @autoreleasepool {
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        const size_t input_bytes = in_dim * sizeof(float);
+        const size_t output_bytes = out_dim * sizeof(float);
+        if (input_offset + input_bytes > input_buffer.length) return -7;
+        if (output_offset + output_bytes > output_buffer.length) return -8;
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command_buffer == nil) return -10;
+        if (!frame_owned) {
+            if (antfly_metal_decode_runtime_retain_frame_resource(runtime, input_buffer) != 0) return -10;
+            if (antfly_metal_decode_runtime_retain_frame_resource(runtime, output_buffer) != 0) return -10;
+        }
+        id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+        const BOOL planned_encoder = (encoder != nil);
+        if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder_for(command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);
+        if (encoder == nil) return -11;
+        if (antfly_metal_decode_runtime_prepare_planned_dense_linear_accesses(
+                runtime,
+                input_buffer,
+                input_offset,
+                input_bytes,
+                runtime->linear_weight_buffers[slot],
+                runtime->linear_bias_buffers[slot],
+                output_buffer,
+                output_offset,
+                output_bytes,
+                -11) != 0)
+        {
+            if (!planned_encoder) [encoder endEncoding];
+            return -11;
+        }
+        antfly_metal_apply_linear_params params = {
+            .in_dim = (uint32_t)in_dim,
+            .out_dim = (uint32_t)out_dim,
+        };
+        antfly_metal_set_compute_pipeline(encoder, (pipeline));
+        antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot], runtime->linear_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
+        [encoder setBytes:&activation_kind length:sizeof(activation_kind) atIndex:5];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 3u) / 4u, 1, 1), MTLSizeMake(32u, 1, 1));
+        if (!planned_encoder) [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
+    }
 }
 
 int antfly_metal_decode_runtime_apply_linear_argmax(

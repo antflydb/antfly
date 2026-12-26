@@ -26289,6 +26289,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.takeTensor(tensor);
     }
 
+    /// One row through a float16 dense slot with the tanh GELU in the
+    /// projection's store (the activation kernel's arithmetic). Null keeps
+    /// the projection and `gelu` apart.
+    fn linearGeluOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (rows != 1 or self.require_qwen_vision_resident) return null;
+        const input_buf = toBuf(input);
+        const bias_buf = toBuf(bias);
+        if (input_buf.quantized_storage != null or bias_buf.quantized_storage != null or bufElemCount(bias_buf) != out_dim) return null;
+        if (input_buf.metal_tensor) |*input_metal| {
+            if (!input_metal.isDevice() or !deviceTensorMatchesLinearRows(input_metal, rows, in_dim)) return null;
+        } else return null;
+        const slot = (try self.ensureDynamicLinearSlot(weight, bias, in_dim, out_dim)) orelse return null;
+        var input_mt = try self.ownedDeviceMetalTensorFromCt(input);
+        defer self.retireTemporaryWorkspaceValue(&input_mt);
+        const scope = self.beginActivePlannedComputeScopeIfPossible(.dense_linear, .ffn);
+        defer self.endActivePlannedComputeScope(scope);
+        const tensor = (try metal_runtime.tryApplyDenseRuntimeLinearActivation(self.provider_impl, slot, input_mt, in_dim, out_dim, .gelu)) orelse return null;
+        return try self.takeTensor(tensor);
+    }
+
     fn linearGeluExactOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         return self.linearEpilogue(input, weight, bias, rows, in_dim, out_dim, .gelu_exact, null);
@@ -42813,6 +42834,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.commands.waitSubmittedFrame = decoderRuntimeWaitSubmittedFrameOp;
         vt.linear = linearOp;
         vt.linearGeluExact = linearGeluExactOp;
+        vt.linearGelu = linearGeluOp;
         vt.linearResidual = linearResidualOp;
         vt.denseMlp2 = denseMlp2Op;
         vt.denseFfnLayerNorm = denseFfnLayerNormOp;

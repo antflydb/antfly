@@ -2735,7 +2735,9 @@ fn decoderBlockCached(
     var fc1_out: ?CT = null;
     defer if (fc1_out) |tensor| stepRelease(cb, profile, tensor);
     const activated = activation: {
-        if (cb.kind() == .cuda) {
+        // A Metal step's one row through a float16 slot takes the GELU in
+        // the projection's store (null keeps the two kernels).
+        if (cb.kind() == .cuda or (cb.kind() == .metal and dec_seq == 1 and profile.assigned == null)) {
             if (w.fc1.b) |bias| {
                 if (try cb.linearGelu(after_cross.normed, w.fc1.w, bias, dec_seq, d_model, ffn_dim)) |fused| {
                     profile.mark(cb, .fc1);

@@ -22622,6 +22622,18 @@ pub extern fn antfly_metal_decode_runtime_apply_linear_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+/// 1 declines (the slot or frame does not take the row kernel).
+pub extern fn antfly_metal_decode_runtime_apply_linear_activation_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    slot: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    in_dim: usize,
+    out_dim: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+    activation_kind: u32,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_linear_multi_row(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
@@ -29331,6 +29343,36 @@ inline fn applyDenseLinearInto(
     else
         dispatch(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
     return if (strict_dispatch) assignedDenseDispatch(status) else status == 0;
+}
+
+/// `activation(input W^T + b)` for one row of a float16 dense slot, the
+/// activation applied in the projection's store with the elementwise
+/// kernel's arithmetic. Null when the slot or frame keeps the projection and
+/// the activation apart.
+pub fn tryApplyDenseRuntimeLinearActivation(
+    self: anytype,
+    slot: usize,
+    input: MetalTensor,
+    in_dim: usize,
+    out_dim: usize,
+    activation: ops.DecoderRuntimeActivationKind,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (slot >= decoder_runtime_linear_slot_capacity or in_dim == 0 or out_dim == 0) return null;
+    if (!rawLinearSlotPrepared(self, slot) or self.raw_linear_slot_kinds[slot] != .dense or
+        self.raw_linear_slot_in_dims[slot] != in_dim or self.raw_linear_slot_out_dims[slot] != out_dim) return null;
+    if (!input.isDevice() or input.elemCount() != in_dim) return null;
+    const shape = [_]i32{ 1, std.math.cast(i32, out_dim) orelse return null };
+    var output = try MetalTensor.deviceAllocate(runtime, out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_apply_linear_activation_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset(), @backingInt(activation));
+    if (rc == 0) return output;
+    if (rc == 1) {
+        output.deinit();
+        return null;
+    }
+    return error.MetalKernelDispatchFailed;
 }
 
 /// The consumer a vendor-batched F32 projection folds into its store.
@@ -51310,6 +51352,54 @@ test "metal float16 projection over speech encoder widths matches the host produ
                 try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), actual[row * shape.out_dim + column], 2e-3);
             }
         }
+    }
+}
+
+test "metal float16 row projection with the GELU in its store matches the projection then the activation kernel" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const slot: usize = 0;
+    // A decoder's first feed-forward projection.
+    const in_dim: usize = 1280;
+    const out_dim: usize = 5120;
+    const weights = try allocator.alloc(f16, out_dim * in_dim);
+    defer allocator.free(weights);
+    for (weights, 0..) |*value, i| value.* = @as(f16, @floatFromInt(@as(i32, @intCast((i * 7 + i / in_dim) % 13)) - 6)) / 64.0;
+    const bias = try allocator.alloc(f32, out_dim);
+    defer allocator.free(bias);
+    for (bias, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.5;
+    const bytes = std.mem.sliceAsBytes(weights);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_f16(runtime, slot, bytes.ptr, bytes.len, bias.ptr, in_dim, out_dim));
+    const input_data = try allocator.alloc(f32, in_dim);
+    defer allocator.free(input_data);
+    for (input_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 11)) - 5)) * 0.1;
+    const input_shape = [_]i32{ 1, @intCast(in_dim) };
+    const output_shape = [_]i32{ 1, @intCast(out_dim) };
+    var input = try testDeviceTensorFromSlice(runtime, input_data, &input_shape);
+    defer input.deinit();
+    var fused = try MetalTensor.deviceAllocate(runtime, out_dim * @sizeOf(f32), .private, &output_shape);
+    defer fused.deinit();
+    // Outside frames with parallel row kernels the row kernel declines.
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_apply_linear_activation_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), in_dim, out_dim, fused.deviceHandle(), fused.deviceByteOffset(), 0));
+    antfly_metal_decode_runtime_set_parallel_row_kernels(runtime, 1);
+    defer antfly_metal_decode_runtime_set_parallel_row_kernels(runtime, 0);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_activation_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), in_dim, out_dim, fused.deviceHandle(), fused.deviceByteOffset(), 0));
+    var projected = try MetalTensor.deviceAllocate(runtime, out_dim * @sizeOf(f32), .private, &output_shape);
+    defer projected.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), in_dim, out_dim, projected.deviceHandle(), projected.deviceByteOffset()));
+    const sums = try projected.toHostSlice();
+    const actual = try fused.toHostSlice();
+    for (sums, actual) |sum, got| {
+        // The row kernel's sums, then the activation kernel's tanh GELU.
+        const x: f64 = sum;
+        const expected = 0.5 * x * (1.0 + std.math.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), got, 1e-5 * @max(1.0, @abs(@as(f32, @floatCast(expected)))));
     }
 }
 
