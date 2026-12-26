@@ -21,11 +21,13 @@ const platform = @import("antfly_platform");
 const Allocator = std.mem.Allocator;
 const lsm_table_file = @import("../lsm/table_file.zig");
 const resource_manager_mod = @import("../resource_manager.zig");
+const ReadTrimPass = resource_manager_mod.ReadTrimPass;
 const state_mod = @import("state.zig");
 
 const State = state_mod.State;
 const TableIndex = lsm_table_file.TableIndex;
 const CounterU64 = platform.atomic.Value(u64);
+const TrimFence = struct { id: ?u64 = null, cutoff: u64 = 0 };
 
 pub const DefaultCacheSizeBytes: usize = 256 * 1024 * 1024;
 pub const DefaultTableBlockSize: usize = 32 * 1024;
@@ -274,8 +276,8 @@ pub const Cache = struct {
     access_clock: CounterU64 = .init(0),
     // Protected by resource_accounting_mutex. last_access is already
     // updated under each shard lock on insertion, retain and release.
-    trim_epoch: u64 = 0,
-    trim_cutoff: u64 = 0,
+    ingest_fence: TrimFence = .{},
+    pressure_fence: TrimFence = .{},
     evict_cursor: std.atomic.Value(usize) = .init(0),
     pressure_target_bytes: std.atomic.Value(usize) = .init(0),
     evict_mutex: std.atomic.Mutex = .unlocked,
@@ -398,22 +400,26 @@ pub const Cache = struct {
         return trimEntries(context, target, null);
     }
 
-    fn trimDuringReads(context: *anyopaque, target: u64, epoch: u64) u64 {
-        return trimEntries(context, target, epoch);
+    fn trimDuringReads(context: *anyopaque, target: u64, pass: ReadTrimPass) u64 {
+        return trimEntries(context, target, pass);
     }
 
-    fn trimEntries(context: *anyopaque, target: u64, epoch: ?u64) u64 {
+    fn trimEntries(context: *anyopaque, target: u64, pass: ?ReadTrimPass) u64 {
         const self: *Cache = @ptrCast(@alignCast(context));
         if (target == 0 or !self.resource_accounting_mutex.tryLock()) return 0;
-        if (epoch) |e| {
-            if (self.trim_epoch != e) {
-                self.trim_epoch = e;
+        const cutoff: ?u64 = if (pass) |p| blk: {
+            const fence = switch (p.kind) {
+                .post_ingest => &self.ingest_fence,
+                .pressure => &self.pressure_fence,
+            };
+            if (fence.id != p.id) {
+                fence.id = p.id;
                 // Retain recently touched data and everything touched after
                 // this sample. The fence cannot advance during the pass.
-                self.trim_cutoff = self.access_clock.load(.monotonic) -| (self.entryCount() / 8);
+                fence.cutoff = self.access_clock.load(.monotonic) -| (self.entryCount() / 8);
             }
-        }
-        const cutoff = if (epoch != null) self.trim_cutoff else null;
+            break :blk fence.cutoff;
+        } else null;
         // Take at most one entry per shard in the cheapest available
         // class. The manager checks for foreground work between batches.
         var retired: [default_shard_count]*Entry = undefined;
@@ -764,7 +770,7 @@ pub const Cache = struct {
         const level = ledger.blockAdmissionLevel();
         if (level == 0) return false;
         const hash = (KeyContext{}).hash(key);
-        const shard = &self.shards[hash % self.shards.len];
+        const shard = &self.shards[@intCast(hash % self.shards.len)];
         return ledger.bypassBlock(&shard.recent, level, hash, resource_manager_mod.LinkedAllocationProbe.one_pass);
     }
 
@@ -1820,15 +1826,20 @@ test "post-ingest trim leaves live, re-touched and newly inserted blocks alone" 
     // Snapshot the cache clock. Even a failed owner turn cannot move
     // the fence past data read between this turn and the next one.
     for (cache.shards) |*part| try std.testing.expect(part.mutex.tryLock());
-    const blocked = Cache.trimDuringReads(&cache, 1024, 1);
+    const blocked = Cache.trimDuringReads(&cache, 1024, .{ .id = 1 });
     for (cache.shards) |*part| part.mutex.unlock();
     try std.testing.expectEqual(0, blocked);
     var hot = cache.retainRunTableBlock("a", 1, 1, 2, 4).?;
     hot.release();
     var fresh = try cache.putRunTableBlock("a", 1, 1, 6, 4, try alloc.dupe(u8, "late"));
     fresh.release();
+    // An interleaved pressure pass cannot advance the post-ingest cutoff.
+    for (cache.shards) |*part| try std.testing.expect(part.mutex.tryLock());
+    const pressure = Cache.trimDuringReads(&cache, 1024, .{ .kind = .pressure, .id = 2 });
+    for (cache.shards) |*part| part.mutex.unlock();
+    try std.testing.expectEqual(0, pressure);
     var freed: usize = 0;
-    for (0..8) |_| freed += @intCast(Cache.trimDuringReads(&cache, 1024, 1));
+    for (0..8) |_| freed += @intCast(Cache.trimDuringReads(&cache, 1024, .{ .id = 1 }));
     try std.testing.expect(freed > 0);
     try std.testing.expectEqual(3, cache.entryCount());
     try std.testing.expectEqualStrings("live", pinned.runTableBlock());
@@ -1836,7 +1847,7 @@ test "post-ingest trim leaves live, re-touched and newly inserted blocks alone" 
     retained.release();
     var newer = cache.retainRunTableBlock("a", 1, 1, 6, 4).?;
     newer.release();
-    try std.testing.expect(Cache.trimDuringReads(&cache, 1024, 2) > 0);
+    try std.testing.expect(Cache.trimDuringReads(&cache, 1024, .{ .id = 2 }) > 0);
 }
 
 test "shared LSM resource reclaimer drops both locks before idle frees" {

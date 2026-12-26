@@ -1750,6 +1750,9 @@ pub const BackendRuntime = struct {
 
     pub const WorkerOptions = struct {
         capacity: usize = 1,
+        /// Optional lanes can leave room for required workers that start
+        /// later. Check the headroom in the same CAS as the reservation.
+        leave_free: usize = 0,
         stack_size: usize = (Io.Threaded.InitOptions{}).stack_size,
     };
 
@@ -1788,7 +1791,7 @@ pub const BackendRuntime = struct {
         if (options.capacity == 0) return error.InvalidWorkerCapacity;
         var reserved = self.reserved_workers.load(.acquire);
         while (true) {
-            if (options.capacity > self.lane_limits.worker_capacity -| reserved) return error.WorkerCapacityExceeded;
+            if (options.capacity > self.lane_limits.worker_capacity -| reserved -| options.leave_free) return error.WorkerCapacityExceeded;
             if (self.reserved_workers.cmpxchgWeak(reserved, reserved + options.capacity, .acq_rel, .acquire)) |actual| {
                 reserved = actual;
             } else break;
