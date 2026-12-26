@@ -66039,6 +66039,14 @@ pub const DB = struct {
             const metrics = if (page) |shared| shared.metrics else try a.alloc(aggregations_mod.NumericMetric, requests.len);
             if (page == null) @memset(metrics, .{});
             defer if (page == null) a.free(metrics);
+            // Candidates have already passed the pinned query predicates.
+            // A single field retains the cheaper raw-at-path lookup.
+            const Metric = aggregations_mod.NumericMetric;
+            var plan = std.heap.ArenaAllocator.init(a);
+            defer plan.deinit();
+            const filters = try db_query_graph.PreparedPatternFilter.RowFilters.init(plan.allocator(), null, null);
+            var projected_rows = if (requests.len > 1) try Metric.Batch.init(a, plan.allocator(), requests, &filters) else null;
+            defer if (projected_rows) |*rows| rows.deinit();
             var keys: [32][]const u8 = undefined;
             var offset: usize = 0;
             while (offset < candidates.len) {
@@ -66059,8 +66067,14 @@ pub const DB = struct {
                     try db_query_search.checkSearchRequestDeadline(req);
                     const stored = row orelse return error.IndexRebuilding;
                     if (page) |shared| try shared.retain(req, keys[i], stored);
+                    if (projected_rows) |*projected| {
+                        if (try projected.project(&filters, body_alloc, keys[i], stored) != null) continue;
+                        // Preserve floating point order across array and scalar rows.
+                        Metric.drain(projected, metrics);
+                    }
                     for (metrics, requests) |*metric, request| try metric.add(body_alloc, request.field, stored);
                 }
+                if (projected_rows) |*projected| Metric.drain(projected, metrics);
                 offset += group.len;
             }
             if (page != null) return;
@@ -66491,9 +66505,6 @@ pub const DB = struct {
             // order after sorted reads. Bound borrowed Lite pages even for
             // a journal containing many small updates. Probe deletions too,
             // since stale primary bodies must invalidate the optimization.
-            var budget = TextStatement.aggregationBudget(view.db, a);
-            defer if (budget) |*owner| owner.deinit();
-            const working = if (budget) |*owner| owner.allocator() else a;
             var ids: [32][]const u8 = undefined;
             var deleted: [ids.len]bool = undefined;
             var offset: usize = 0;
@@ -66507,18 +66518,12 @@ pub const DB = struct {
                     deleted[i] = item.value_ptr.deleted;
                     change.* = .{ .key = key.*, .document = null, .allow_missing_base = item.value_ptr.inserted };
                 }
-                const ordinals = doc_identity.lookupLiveOrdinalPage(working, &view.txn, keys) catch |err| {
-                    if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return null;
-                    return err;
-                };
+                const ordinals = try doc_identity.lookupLiveOrdinalPage(a, &view.txn, keys);
                 for (ordinals, 0..) |ordinal, i| {
                     if ((ordinal != null) == deleted[i]) return null;
                 }
                 try statement.validateCurrent();
-                const docs = loadStoredSearchDocumentsManyAt(view.db, working, keys, &req, null, .{ .txn = &view.txn, .schema = view.schema }) catch |err| {
-                    if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return null;
-                    return err;
-                };
+                const docs = try loadStoredSearchDocumentsManyAt(view.db, a, keys, &req, null, .{ .txn = &view.txn, .schema = view.schema });
                 for (page, docs, ordinals) |*change, doc, ordinal| {
                     try statement.validateCurrent();
                     if ((doc != null) != (ordinal != null)) return null;
@@ -66567,7 +66572,12 @@ pub const DB = struct {
                 try statement.validateCurrent();
                 return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined, .{});
             }
-            var delta = std.heap.ArenaAllocator.init(a);
+            // The projection borrows the journal keys and loaded bodies
+            // through execute(). Charge the entire arena until its last use,
+            // including the touched-key map, without nesting reservations.
+            var budget = if (shards == null and projection.delta_after != null) TextStatement.aggregationBudget(reader.db, a) else null;
+            defer if (budget) |*owner| owner.deinit();
+            var delta = std.heap.ArenaAllocator.init(if (budget) |*owner| owner.allocator() else a);
             defer delta.deinit();
             if (shards == null) {
                 if (statement.constraints.len == 0) {
@@ -66577,7 +66587,12 @@ pub const DB = struct {
                     projection.primary_total = try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn) orelse
                         return std.json.Stringify.valueAlloc(a, decline, .{});
                 }
-                if (projection.delta_after) |after| projection.changes = try statement.temporalChanges(delta.allocator(), after);
+                if (projection.delta_after) |after| {
+                    projection.changes = statement.temporalChanges(delta.allocator(), after) catch |err| blk: {
+                        if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) break :blk null;
+                        return err;
+                    };
+                }
             }
             const result = try projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
             errdefer a.free(result);
@@ -151767,7 +151782,11 @@ fn checkStatementAggregates(comptime lite: bool) !void {
     defer scratch.deinit();
     var writes: [67]types.BatchWrite = undefined;
     for (&writes, 0..) |*write, i| {
-        write.* = .{ .key = try std.fmt.allocPrint(scratch.allocator(), "numeric-{d}", .{i}), .value = "{\"body\":\"telescope\",\"n\":[2,3]}" };
+        // Alternate projected rows with array fallback across page boundaries.
+        write.* = .{
+            .key = try std.fmt.allocPrint(scratch.allocator(), "numeric-{d}", .{i}),
+            .value = if (i % 2 == 0) "{\"body\":\"telescope\",\"n\":5}" else "{\"body\":\"telescope\",\"n\":[2,3]}",
+        };
     }
     try db.batch(.{ .writes = &writes, .sync_level = .full_index });
     var metrics = req;
@@ -151790,7 +151809,7 @@ fn checkStatementAggregates(comptime lite: bool) !void {
     try std.testing.expectEqualStrings("335", summary.statement_aggregations[0].value_json.?);
     const bounds = try std.json.parseFromSlice(std.json.Value, a, summary.statement_aggregations[1].value_json.?, .{});
     defer bounds.deinit();
-    try std.testing.expectEqual(134, bounds.value.object.get("count").?.integer);
+    try std.testing.expectEqual(100, bounds.value.object.get("count").?.integer);
     try std.testing.expectEqualStrings("null", summary.statement_aggregations[2].value_json.?);
     try std.testing.expectEqual(@as(?usize, 3), DB.test_numeric_batches);
     metrics.limit = 0;

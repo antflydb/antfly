@@ -7205,6 +7205,17 @@ pub const NumericMetric = struct {
         accumulateNumericJsonValue(field.value, &self.sum, &self.sum_squares, &self.count, &self.min_value, &self.max_value);
     }
 
+    pub const Batch = @import("query/projected_batch.zig").ScalarBatch(f64, jsonValueToF64);
+
+    pub fn drain(batch: *Batch, metrics: []NumericMetric) void {
+        for (metrics, batch.slots) |*metric, slot| {
+            for (batch.columns[slot][0..batch.used]) |value| {
+                if (value) |number| accumulateNumericJsonValue(.{ .float = number }, &metric.sum, &metric.sum_squares, &metric.count, &metric.min_value, &metric.max_value);
+            }
+        }
+        batch.used = 0;
+    }
+
     pub fn results(alloc: Allocator, requests: []const SearchAggregationRequest, metrics: []const NumericMetric) ![]SearchAggregationResult {
         const out = try alloc.alloc(SearchAggregationResult, metrics.len);
         var initialized: usize = 0;
@@ -8022,81 +8033,33 @@ pub const ExactDateHistograms = struct {
     /// visible page. The row arena and borrowed documents can be released
     /// immediately after projection, including for repeated intervals.
     pub const ProjectedBatch = struct {
-        const View = @import("query/json_view.zig").View;
-        const Selector = @import("query/json_projection_plan.zig").Selector;
-        pub const capacity = 64;
-        selector: *const Selector,
-        fields: []const []const u8,
-        slots: []const usize,
-        columns: [][capacity]?i128,
-        workspace: View.PreparationWorkspace,
-        used: usize = 0,
+        const Rows = @import("query/projected_batch.zig").ScalarBatch(i128, timestampFromValue);
+        pub const capacity = Rows.capacity;
+        rows: Rows,
 
         pub fn init(a: Allocator, fold: *ExactDateHistograms, filters: anytype) !?@This() {
-            // Bound column memory independently of the output cell budget.
-            // Dotted paths retain the ordinary stored field traversal.
-            if (fold.requests.len > 32) return null;
-            const arena = fold.arena;
-            var fields: std.StringArrayHashMapUnmanaged(void) = .empty;
-            const slots = try arena.alloc(usize, fold.requests.len);
-            for (fold.requests, slots) |h, *slot| {
-                if (std.mem.indexOfScalar(u8, h.field, '.') != null) return null;
-                slot.* = (try fields.getOrPut(arena, h.field)).index;
-            }
-            const selector = try filters.projectionWithFields(arena, fields.keys()) orelse return null;
-            return .{
-                .selector = selector,
-                .fields = fields.keys(),
-                .slots = slots,
-                .columns = try arena.alloc([capacity]?i128, fields.count()),
-                .workspace = .init(a),
-            };
+            return .{ .rows = try Rows.init(a, fold.arena, fold.requests, filters) orelse return null };
         }
 
         pub fn deinit(self: *@This()) void {
-            self.workspace.deinit();
+            self.rows.deinit();
         }
 
-        /// Null asks for the ordinary exact path for this row. Decline
-        /// before accepting a key or modifying any histogram.
         pub fn project(self: *@This(), fold: *ExactDateHistograms, filters: anytype, scratch: Allocator, id: []const u8, stored: []const u8) !?bool {
             try fold.control.check();
-            const raw = std.mem.trim(u8, stored, " \r\n\t");
-            if (raw.len == 0 or raw[0] != '{') return null;
-            var view = View.init(scratch, raw);
-            view.parse_numbers = true;
-            var scanner = std.json.Scanner.initCompleteInput(scratch, raw);
-            defer scanner.deinit();
-            view.prepareProjectionValueWithWorkspace(self.selector, .all, .object_only, .{ .defer_fanout = true }, &scanner, raw, &self.workspace) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return null,
-            };
-            if ((scanner.next() catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return null,
-            }) != .end_of_document) return null;
-            if (!try filters.matchesView(scratch, id, &view)) return false;
-            std.debug.assert(self.used < capacity);
-            for (self.fields, self.columns) |name, *column| {
-                const node = try view.field(&view.root, name) orelse {
-                    column[self.used] = null;
-                    continue;
-                };
-                column[self.used] = timestampFromValue(try view.materialize(node));
-            }
-            try fold.acceptKey(id);
-            self.used += 1;
-            return true;
+            const matched = try self.rows.project(filters, scratch, id, stored) orelse return null;
+            if (matched) try fold.acceptKey(id);
+            return matched;
         }
 
         pub fn drain(self: *@This(), fold: *ExactDateHistograms) !void {
-            for (fold.bins, self.slots) |*bin, slot| {
+            for (fold.bins, self.rows.slots) |*bin, slot| {
                 try fold.control.check();
-                for (self.columns[slot][0..self.used]) |value| {
+                for (self.rows.columns[slot][0..self.rows.used]) |value| {
                     if (value) |ns| try fold.add(bin, ns);
                 }
             }
-            self.used = 0;
+            self.rows.used = 0;
         }
     };
 
@@ -8141,7 +8104,7 @@ test "time series projected batches preserve scoped exact predicates and hourly 
     var expected = try ExactDateHistograms.init(arena.allocator(), &requests, .{});
     var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
     defer batch.deinit();
-    try std.testing.expectEqual(2, batch.columns.len);
+    try std.testing.expectEqual(2, batch.rows.columns.len);
     const rows = [_][]const u8{
         \\{"at":"2026-12-01T00:15:00Z","amount":9007199254740992}
         ,
@@ -8185,7 +8148,7 @@ test "time series projected batches decline unsupported paths and scalar roots b
     var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &scalar, &filters)).?;
     defer batch.deinit();
     try std.testing.expect(try batch.project(&scalar, &filters, arena.allocator(), "a", "0") == null);
-    try std.testing.expectEqual(0, batch.used);
+    try std.testing.expectEqual(0, batch.rows.used);
     try scalar.collect(arena.allocator(), "a", "0");
     try std.testing.expectEqual(1, (try scalar.finish())[0][0].count);
 }
@@ -17971,4 +17934,48 @@ test "time series pinned pending changes correct hourly partials without observi
         .statement_txn = &txn,
         .temporal_changes = &.{.{ .key = "unknown", .document = null }},
     })) == null);
+}
+
+test "time series projected numeric metrics preserve exact row order on partial projection fallback" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const filters = try @import("query/graph_exec.zig").PreparedPatternFilter.RowFilters.init(arena.allocator(), null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "total", .type = "sum", .field = "v" },
+        .{ .name = "peak", .type = "max", .field = "other" },
+        .{ .name = "mean", .type = "avg", .field = "v" },
+    };
+    var batch = (try NumericMetric.Batch.init(a, arena.allocator(), &requests, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expectEqual(2, batch.columns.len);
+    var expected: [requests.len]NumericMetric = @splat(.{});
+    var actual = expected;
+    const cases = [_][]const u8{
+        "{\"v\":1e20}",
+        "{\"v\":-1e20,\"other\":[1,[2,3]]}",
+        "{\"v\":1,\"other\":4}",
+        "{\"v\":2,\"v\":5}",
+        "{\"v\":1,",
+        "{\"\\u0076\":7,\"other\":null}",
+    };
+    for (0..140) |i| {
+        const row = if (i < 128) "{\"v\":3.5,\"other\":2}" else cases[(i - 128) % cases.len];
+        const temp = scratch.allocator();
+        for (&expected, requests) |*metric, request| try metric.add(temp, request.field, row);
+        const previous = batch.used;
+        if (try batch.project(&filters, temp, "id", row)) |matched| {
+            try std.testing.expect(matched);
+        } else {
+            try std.testing.expectEqual(previous, batch.used);
+            NumericMetric.drain(&batch, &actual);
+            for (&actual, requests) |*metric, request| try metric.add(temp, request.field, row);
+        }
+        _ = scratch.reset(.free_all);
+        if (batch.used == NumericMetric.Batch.capacity) NumericMetric.drain(&batch, &actual);
+    }
+    NumericMetric.drain(&batch, &actual);
+    try std.testing.expectEqualDeep(expected, actual);
 }
