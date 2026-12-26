@@ -43,6 +43,7 @@ class CatalogReply:
     mutation: dict
     success: dict
     replayed: bool = False
+    decoder_prepared: bool = False
 
 
 @pytest.fixture
@@ -71,6 +72,7 @@ def metadata_transport_fault(monkeypatch, request):
         else None
     )
     committed_reply = []
+    decoder_prepared = threading.Event()
     handoff_operation = None
     exact_outcome = threading.Event()
     fault_path = "/metadata/v1/status" if stall_all else "/metadata/v1/runtime-topology"
@@ -118,6 +120,8 @@ def metadata_transport_fault(monkeypatch, request):
                 and self.command == "POST"
                 and self.path.endswith("/schema:mutate")
             )
+            if drop_sequence and "sql_sequence_prepare" in call:
+                decoder_prepared.set()
             sequence = call.get("sql_sequence_mutate", {})
             mutation = call.get("sql_prepared_mutate", {})
             operation = mutation.get("operation", {})
@@ -182,7 +186,10 @@ def metadata_transport_fault(monkeypatch, request):
                             if success is not None:
                                 committed_reply.append(
                                     CatalogReply(
-                                        self.server.upstream, sequence, success
+                                        self.server.upstream,
+                                        sequence,
+                                        success,
+                                        decoder_prepared=decoder_prepared.is_set(),
                                     )
                                 )
                                 observed.set()
@@ -709,6 +716,9 @@ def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
         unknown = response.json()["catalog_receipt"]
         assert unknown["name"] == LOST_REPLY_SEQUENCE and unknown["state"] == "unknown"
         (original,) = sequence_reply
+        # Warmup activated this membership. Neither engine should need a
+        # separate prepare between the fresh snapshot and the lost reply.
+        assert not original.decoder_prepared
         assert not original.replayed
 
         stopped = cluster.metadata_admin_urls.index(original.upstream)

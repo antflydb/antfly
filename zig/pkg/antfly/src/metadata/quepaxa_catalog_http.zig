@@ -436,6 +436,11 @@ fn AdapterFor(comptime Group: type) type {
                 return Catalog.topologyActivationDecoder(active.version) != null and active.satisfies(self.group.topologyActivation(version));
             }
 
+            pub fn sqlSequenceDecoderActive(self: *@This(), request: operation.RequestContext) !bool {
+                try request.ensureActive();
+                return self.sequenceDecoderActive(topology_protocol.sql_sequence_catalog_version);
+            }
+
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
                 try request.ensureActive();
                 const version = if (request.sql_command_fence == null) topology_protocol.sql_sequence_catalog_version else topology_protocol.sql_command_fence_version;
@@ -1608,15 +1613,8 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_sequence_mutate,
                 .sql_sequence_counter_mutate,
                 => return retryUnapplied(&session, request, operations.callSqlSequence, .{ a, request, input }),
-                .sql_sequence_snapshot => {
-                    const bytes = try operations.callSqlSequence(&session, a, request, input);
-                    // Never activate a decoder during read-only name binding.
-                    // Missing evidence falls back to explicit preparation.
-                    if (request.sql_sequence_decoder_ready) |ready|
-                        ready.* = session.sequenceDecoderActive(topology_protocol.sql_sequence_catalog_version) catch false;
-                    return bytes;
-                },
                 .sql_column_sequence_handoffs,
+                .sql_sequence_snapshot,
                 .sql_sequence_admission_head,
                 .sql_sequence_outcome,
                 .sql_sequence_counter_outcome,

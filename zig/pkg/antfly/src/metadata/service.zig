@@ -11905,6 +11905,20 @@ pub const MetadataHttpService = struct {
         try ensureDurableDecoderActivation(self, context, metadata_topology_protocol.clock_defaults_reader_version);
     }
 
+    /// A snapshot may elide a later prepare only with a durable activation.
+    /// The cached probe alone can attest to capability before activation.
+    pub fn sqlSequenceDecoderActive(self: *MetadataHttpService, request: api_operation.RequestContext) !bool {
+        const ready = try self.ensureTableTopologyProtocolReadyMode(request, metadata_topology_protocol.sql_sequence_catalog_version, true, false);
+        const store = self.projectedStore() orelse return false;
+        const active = (try store.topologyActivation(self.metadata_group_id)) orelse return false;
+        return active.satisfies(.{
+            .version = ready.required_version,
+            .incarnation = ready.metadata_incarnation orelse return false,
+            .member_count = ready.protected_member_count,
+            .membership_fingerprint = ready.protected_membership_fingerprint,
+        });
+    }
+
     pub fn ensureSqlSequenceDecoderReadyWithContext(self: *MetadataHttpService, context: api_operation.RequestContext) !void {
         try ensureDurableDecoderActivation(self, context, metadata_topology_protocol.sql_sequence_catalog_version);
     }
