@@ -34,8 +34,11 @@ from recovery.retirement_targets import KMS_KEY, NUMBER
 from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
 
-def download(reader, path, selector, archive, size, deadline):
+def download(reader, path, selector, archive, size, deadline, check_inputs):
     with reader.media(path, selector) as response:
+        # The private scratch directory is created after the reader acquired
+        # its inventory pins. Recheck it after waiting for the media headers.
+        check_inputs()
         with archive.open("xb") as sink:
             for chunk in bounded_recovery_chunks(response, size, deadline):
                 sink.write(chunk)
@@ -53,7 +56,7 @@ def verify(args):
 
     args = recovery.args
     reader = GoogleReader(args.deadline, sources=recovery.observed)
-    meta = reader.get
+    meta = recovery.provider_request(reader.get)
 
     bucket_path = "/storage/v1/b/" + quote(args.bucket, safe="")
     bucket_fields = {"fields": "name,projectNumber,timeCreated,metageneration"}
@@ -115,6 +118,7 @@ def verify(args):
             archive,
             args.archive_size,
             args.deadline,
+            recovery.check_inputs,
         )
         return {
             "project_number": args.project_number,

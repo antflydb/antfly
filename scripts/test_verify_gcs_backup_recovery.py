@@ -207,11 +207,11 @@ def test_pinned_gcs_media_checks_returned_revision_before_streaming(
     archive = tmp_path / "archive"
     if changed:
         with pytest.raises(gcs.VerificationError, match="GCS media"):
-            gcs.download(reader, BUCKET, selector, archive, 5, deadline)
+            gcs.download(reader, BUCKET, selector, archive, 5, deadline, Mock())
         assert not archive.exists()
         assert stream.tell() == 0
     else:
-        gcs.download(reader, BUCKET, selector, archive, 5, deadline)
+        gcs.download(reader, BUCKET, selector, archive, 5, deadline, Mock())
         assert archive.read_bytes() == b"proof"
     connection.close.assert_called_once()
 
@@ -317,7 +317,7 @@ def test_gcs_download_checks_each_read_before_staging(tmp_path, monkeypatch, fau
     size = 1024 * 1024 + 1
 
     def download():
-        gcs.download(Reader(), "object", {}, archive, size, 12)
+        gcs.download(Reader(), "object", {}, archive, size, 12, Mock())
 
     if fault:
         with pytest.raises(gcs.VerificationError):
@@ -377,6 +377,32 @@ def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "unverified"
     assert report["reason"] == "recovery deadline exceeded"
+    assert not list((tmp_path / "scratch").iterdir())
+
+
+def test_gcs_rechecks_private_scratch_before_streaming(
+    tmp_path, capsys, provider, monkeypatch
+):
+    stream = io.BytesIO(provider.payload)
+
+    @contextmanager
+    def media(*args, **kwargs):
+        (work,) = (tmp_path / "scratch").iterdir()
+        work.chmod(0o750)
+        yield stream
+
+    monkeypatch.setattr(gcp, "response", media)
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "transport"),
+        keyring(tmp_path, "file"),
+    )
+    assert gcs.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert "during archive acquisition" in report["reason"]
+    assert stream.tell() == 0
     assert not list((tmp_path / "scratch").iterdir())
 
 

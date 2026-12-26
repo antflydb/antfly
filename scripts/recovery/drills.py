@@ -582,6 +582,22 @@ class ArchiveRecovery:
             )
         remaining_seconds(self.args.deadline)
 
+    def provider_request(self, request):
+        """Check current inputs between individual calls inside a provider step.
+
+        Staging pins exist only from acquisition through local verification.
+        Read the live set on every call, including the final remote recheck.
+        """
+
+        def invoke(*args, **kwargs):
+            self.check_inputs()
+            try:
+                return request(*args, **kwargs)
+            finally:
+                self.check_inputs()
+
+        return invoke
+
     def restore_download(self, prefix, download, confirm_provider):
         """Bind a private download to provider checks before and after recovery."""
         self.check_inputs()
@@ -611,6 +627,7 @@ class ArchiveRecovery:
                 for pin in self.observed
                 if pin is not work_pin and pin[0] not in disposable
             ]
+        self.observed = external
         remaining_seconds(self.args.deadline)
         if not current_generations(external):
             raise VerificationError("recovery inputs changed during scratch cleanup")

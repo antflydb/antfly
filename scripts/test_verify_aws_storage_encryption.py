@@ -299,6 +299,72 @@ class AwsEncryptionTest(unittest.TestCase):
                     self.assertEqual(confirm.call_count, 1 + late)
                     self.assertFalse(list(root.glob("antfly-s3-*")))
 
+    def test_s3_rechecks_private_scratch_between_head_and_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("archive", "file"):
+                (root / name).touch()
+            args = SimpleNamespace(
+                antfly=__file__,
+                version_id="v2",
+                object_key="retained.afe",
+                archive_size=1,
+                archive_sha256="a" * 64,
+                document_sha256="b" * 64,
+                timeout_seconds=10,
+                archive_keyring=root / "archive",
+                file_keyring=root / "file",
+                recovery_role_id="role",
+                scratch_dir=root,
+                bucket="backups",
+                bucket_owner="owner",
+                bucket_key_arn="current",
+                object_key_arn="historical",
+                region="us-west-2",
+            )
+
+            def recover(service, operation, *request):
+                if service == "sts":
+                    return {
+                        "Account": "owner",
+                        "Arn": "arn:aws:sts::owner:assumed-role/reader/test",
+                        "UserId": "role:test",
+                    }
+                self.assertEqual(operation, "head-object")
+                (work,) = root.glob("antfly-s3-*")
+                work.chmod(0o750)
+                if failed:
+                    raise OSError("HEAD failed")
+                return {
+                    "VersionId": "v2",
+                    "ContentLength": 1,
+                    "ETag": "test",
+                    "ServerSideEncryption": "aws:kms",
+                    "SSEKMSKeyId": "historical",
+                }
+
+            audit = Mock(
+                return_value={
+                    "ServerSideEncryptionConfiguration": {
+                        "Rules": [
+                            {
+                                "ApplyServerSideEncryptionByDefault": {
+                                    "SSEAlgorithm": "aws:kms",
+                                    "KMSMasterKeyID": "current",
+                                }
+                            }
+                        ]
+                    }
+                }
+            )
+            for failed in (False, True):
+                with self.subTest(failed=failed):
+                    with self.assertRaisesRegex(
+                        VerificationError, "during archive acquisition"
+                    ):
+                        verify_s3_restore(audit, recover, args, managed=False)
+                    self.assertFalse(list(root.glob("antfly-s3-*")))
+
     def test_s3_archive_cipher_evidence(self):
         legacy = {"cipher": "aes256-gcm"}
         self.assertEqual(archive_ciphers(legacy, require_envelope=False), legacy)
