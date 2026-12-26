@@ -5788,6 +5788,9 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
     "case",
     [
         "bounded_copy",
+        "interrupted_transfer",
+        "interrupted_sync",
+        "interrupted_corrupt",
         "invalid_budget",
         "resume_partial",
         "resume_corrupt",
@@ -6046,6 +6049,75 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             if copied == 4:
                 arguments.append("--resume")
         case = "published"
+    if case.startswith("interrupted_"):
+        import errno
+        from contextlib import contextmanager
+        from recovery import staging as workspace
+
+        # Fail with the catalog already copied and a partial shard on disk.
+        # The first invocation did not opt into cooperative copy budgeting.
+        catalog, shard = reports
+        completed = dest / "blobs/sha256" / catalog.name
+        partial = dest / "blobs/sha256" / shard.name
+        open_source = workspace.open_pinned
+        sync = os.fsync
+        reads = []
+
+        @contextmanager
+        def observe(pins):
+            with open_source(pins) as (reader, size):
+                source = pins[-1][0]
+                reads.append(source)
+                if source == shard and len(reads) == 2 and case != "interrupted_sync":
+                    read = reader.readinto
+
+                    def interrupt(buffer):
+                        if reader.tell():
+                            raise OSError(errno.EIO, "source temporarily unavailable")
+                        return read(buffer[:3])
+
+                    reader.readinto = interrupt
+                yield reader, size
+
+        def fail_sync(fd):
+            if partial.exists() and os.path.samestat(os.fstat(fd), partial.stat()):
+                raise OSError(errno.ENOSPC, "no space during fsync")
+            sync(fd)
+
+        monkeypatch.setattr(workspace, "open_pinned", observe)
+        with monkeypatch.context() as patch:
+            if case == "interrupted_sync":
+                patch.setattr(os, "fsync", fail_sync)
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+        assert not (dest / "refs").exists()
+        assert (dest / "refs.pending/daily").read_bytes() == original
+        assert completed.read_bytes() == catalog.read_bytes()
+        assert reads == [catalog, shard]
+        if case == "interrupted_sync":
+            assert partial.read_bytes() == shard.read_bytes()
+        else:
+            assert partial.read_bytes() == shard.read_bytes()[:3]
+        if case == "interrupted_corrupt":
+            partial.write_bytes(b"bad")
+        inodes = [p.stat().st_ino for p in (completed, partial)]
+        arguments.extend(
+            ["--resume", "--max-copy-bytes", str(shard.stat().st_size - 3)]
+        )
+        reads.clear()
+        resumed = staging.main(arguments)
+        assert [p.stat().st_ino for p in (completed, partial)] == inodes
+        assert reads == ([] if case == "interrupted_sync" else [shard])
+        if case == "interrupted_corrupt":
+            assert resumed == 2 and not capsys.readouterr().out
+            assert not (dest / "refs").exists()
+            return
+        assert resumed == 0
+        assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+        assert (dest / "refs/daily").read_bytes() == original
+        assert partial.read_bytes() == shard.read_bytes()
+        assert not list(dest.glob(".antfly-stage-*"))
+        return
     if case.startswith("resume_"):
         from recovery import staging as workspace
 

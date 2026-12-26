@@ -15,6 +15,7 @@
 
 """Private, restartable workspace for native recovery publication."""
 
+import errno
 import fcntl
 import os
 import shutil
@@ -26,6 +27,9 @@ from .authority import open_pinned
 from .evidence import file_generation
 
 TRANSFER_BYTES = 1024 * 1024
+INTERRUPTED_IO = frozenset(
+    (errno.EINTR, errno.EIO, errno.ENOSPC, errno.EDQUOT, errno.ESTALE, errno.ETIMEDOUT)
+)
 
 
 def sync_directory(path):
@@ -98,9 +102,18 @@ class NativeStage:
             self.refs = Path("refs" if self.published else "refs.pending")
             try:
                 yield
-            except Exception:
+            except Exception as exc:
+                # Preserve a private partial copy on I/O interruption just
+                # as on process exit. Resume uses the actual on-disk length
+                # and authenticates every object before publishing refs.
+                interrupted = (
+                    self.copied > 0
+                    and isinstance(exc, OSError)
+                    and exc.errno in INTERRUPTED_IO
+                )
                 if (
                     creating
+                    and not interrupted
                     and not (self.root / "refs").exists()
                     and os.path.samestat(info, self.root.lstat())
                 ):
