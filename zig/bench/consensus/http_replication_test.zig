@@ -1226,6 +1226,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         };
         var sink: Sink = .{};
+        const before_reads = wal.reads;
         if (mode == .handoff) sink.refusals = 2;
         if (mode == .persistent or mode == .uncertain) {
             sink.refusals = 4;
@@ -1259,6 +1260,9 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         }
         try std.testing.expectEqual(5, sink.index);
+        // Fresh decisions, including a retried writer handoff, already
+        // have a validated frame. Applying them needs no WAL payload read.
+        try std.testing.expectEqual(before_reads, wal.reads);
         try std.testing.expectEqual(try donor.log.prefixHash(5), try log.prefixHash(5));
         const ranges: usize = switch (mode) {
             .full, .handoff => if (operation == .follow) 2 else 1,

@@ -296,8 +296,10 @@ test "catch-up retains source identity and a lost apply ack does not repeat a mu
     try std.testing.expectError(error.UnknownVoter, log.catchUp(1, first, value, 9, command));
     try std.testing.expectError(error.PayloadDigestMismatch, log.catchUp(8, first, value, 9, "changed"));
     try std.testing.expectEqual(@as(u64, 1), wal.lastLsn());
-    try log.catchUp(8, first, value, 9, command);
-    try log.catchUp(8, try log.slot(2), value, 9, command);
+    const retained = (try log.catchUpRetained(8, first, value, 9, command)).?;
+    defer retained.deinit();
+    try std.testing.expect(try log.catchUpRetained(8, first, value, 9, command) == null);
+    try std.testing.expect(try log.catchUpRetained(8, try log.slot(2), value, 9, command) == null);
     const Sink = struct {
         cursor: u64 = 0,
         mutations: usize = 0,
@@ -315,8 +317,26 @@ test "catch-up retains source identity and a lost apply ack does not repeat a mu
         }
     };
     var sink = Sink{};
-    try std.testing.expectError(error.LostApplyAcknowledgment, log.applyOne(a, &sink));
-    try std.testing.expect(try log.applyOne(a, &sink));
+    const before = wal.reads;
+    retained.bytes[retained.bytes.len - 1] ^= 1;
+    try std.testing.expectError(error.PayloadDigestMismatch, log.applyOneRetained(a, &sink, &retained));
+    try std.testing.expectEqual(0, sink.cursor);
+    retained.bytes[retained.bytes.len - 1] ^= 1;
+    try std.testing.expectError(error.LostApplyAcknowledgment, log.applyOneRetained(a, &sink, &retained));
+    try std.testing.expectEqual(before, wal.reads);
+    // A different turn may already have applied this frame. The next
+    // slot must still load its own durable payload, even for a duplicate.
+    try std.testing.expect(try log.applyOneRetained(a, &sink, &retained));
+    try std.testing.expectEqual(before + 1, wal.reads);
+    // With the right index but a different configuration, skip the
+    // borrowed frame entirely, even if its bytes have become invalid.
+    var stale = retained;
+    stale.slot.configuration += 1;
+    stale.bytes[stale.bytes.len - 1] ^= 1;
+    var other = Sink{};
+    try std.testing.expectError(error.LostApplyAcknowledgment, log.applyOneRetained(a, &other, &stale));
+    try std.testing.expectEqual(before + 2, wal.reads);
+    try std.testing.expectEqual(1, other.mutations);
     try std.testing.expect(!try log.applyOne(a, &sink));
     try std.testing.expectEqual(@as(usize, 1), sink.mutations);
     try std.testing.expectEqual(@as(u64, 2), sink.cursor);

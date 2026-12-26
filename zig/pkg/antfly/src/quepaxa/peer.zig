@@ -1472,6 +1472,8 @@ pub fn Peer(comptime Log: type) type {
             if (budget == 0) return error.InvalidFollowBudget;
             const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
             var remaining = budget;
+            var retained: ?Log.LearnedFrame = null;
+            defer if (retained) |frame| frame.deinit();
             var batch: ?LearnedBatch = null;
             defer if (batch) |*pending| pending.response.deinit(self.alloc);
             // A short writer handoff need not discard the rest of an
@@ -1496,7 +1498,7 @@ pub fn Peer(comptime Log: type) type {
                     // Preserve the pre-seal application image while the
                     // terminal Raft return remains durable in the WAL.
                     const target = if (self.log.raftReturnCut()) |cut| cut - 1 else self.log.committed;
-                    const progress = self.advanceApplicationLocked(sink, target, &remaining) catch |err| {
+                    const progress = self.advanceApplicationLocked(sink, target, &remaining, if (retained) |*frame| frame else null) catch |err| {
                         // The sink has kept its durable cursor at the previous
                         // entry. Retry the same slot when owner admission opens.
                         if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) {
@@ -1509,6 +1511,10 @@ pub fn Peer(comptime Log: type) type {
                         }
                         return err;
                     };
+                    if (retained) |frame| {
+                        frame.deinit();
+                        retained = null;
+                    }
                     switch (progress) {
                         .advanced => continue,
                         .ready => {},
@@ -1559,7 +1565,7 @@ pub fn Peer(comptime Log: type) type {
                 const c = content.?;
                 const protection = try self.lockForMutation();
                 defer self.unlockAfterMutation(protection);
-                try self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
+                retained = try self.log.catchUpRetained(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
                 remaining -= 1;
             }
             return .more;
@@ -1804,19 +1810,20 @@ pub fn Peer(comptime Log: type) type {
 
         const ReadRepair = struct {
             rounds: usize,
+            retained: ?Log.LearnedFrame = null,
             batch: ?LearnedBatch = null,
         };
 
-        fn learnReadEntry(self: *Self, slot: Log.SlotId, voter: usize, content: Wire.Content) !void {
+        fn learnReadEntry(self: *Self, repair: *ReadRepair, slot: Log.SlotId, voter: usize, content: Wire.Content) !void {
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
-            return self.log.catchUp(self.log.config.members[voter], slot, content.value, content.request, content.bytes);
+            repair.retained = try self.log.catchUpRetained(self.log.config.members[voter], slot, content.value, content.request, content.bytes);
         }
 
         fn recoverReadSlot(self: *Self, slot: Log.SlotId, random: std.Random, limit: usize, repair: *ReadRepair) !void {
             if (repair.batch) |*pending| {
                 if (try pending.take(slot.index)) |content|
-                    return self.learnReadEntry(slot, pending.voter, content);
+                    return self.learnReadEntry(repair, slot, pending.voter, content);
                 pending.response.deinit(self.alloc);
                 repair.batch = null;
             }
@@ -1828,10 +1835,10 @@ pub fn Peer(comptime Log: type) type {
             }
             if (got.message == .learned_range) {
                 repair.batch = .init(got, slot.index);
-                return self.learnReadEntry(slot, got.voter, (try repair.batch.?.take(slot.index)).?);
+                return self.learnReadEntry(repair, slot, got.voter, (try repair.batch.?.take(slot.index)).?);
             }
             defer got.response.deinit(self.alloc);
-            if (got.message == .learned) return self.learnReadEntry(slot, got.voter, got.message.learned);
+            if (got.message == .learned) return self.learnReadEntry(repair, slot, got.voter, got.message.learned);
             // Candidate bytes still require an agreement round for this slot.
             var proposal = blk: {
                 const protection = try self.lockForMutation();
@@ -1908,6 +1915,7 @@ pub fn Peer(comptime Log: type) type {
             const upper = if (required == 0 and !all) try self.readQuorum() else try self.readQuorumWithLocal(null, required, all);
             var entries = max_entries;
             var repair: ReadRepair = .{ .rounds = max_rounds };
+            defer if (repair.retained) |frame| frame.deinit();
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);
             var retry_ms: u8 = 0;
             while (true) {
@@ -1922,7 +1930,7 @@ pub fn Peer(comptime Log: type) type {
                     // local entry before opening a cross-store view.
                     const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
                     if (self.log.raftReturnCut() != null) return error.ConfigurationSealed;
-                    const progress = self.advanceApplicationLocked(sink, target, &entries) catch |err| {
+                    const progress = self.advanceApplicationLocked(sink, target, &entries, if (repair.retained) |*frame| frame else null) catch |err| {
                         if (!wait_for_writer or (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending))
                             return err;
                         // Continue unwinds the mutex before the cancellable
@@ -1930,6 +1938,10 @@ pub fn Peer(comptime Log: type) type {
                         retry_ms = @min(20, @max(1, retry_ms * 2));
                         continue;
                     };
+                    if (repair.retained) |frame| {
+                        frame.deinit();
+                        repair.retained = null;
+                    }
                     retry_ms = 0;
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
@@ -1959,10 +1971,10 @@ pub fn Peer(comptime Log: type) type {
         fn advanceApplication(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
-            return self.advanceApplicationLocked(sink, target, remaining);
+            return self.advanceApplicationLocked(sink, target, remaining, null);
         }
 
-        fn advanceApplicationLocked(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
+        fn advanceApplicationLocked(self: *Self, sink: anytype, target: u64, remaining: *usize, retained: ?*const Log.LearnedFrame) !ApplyProgress {
             _ = try self.log.readUpperBound();
             if (remaining.* != 0 and try self.resumeApplicationCompletion(sink)) {
                 remaining.* -= 1;
@@ -1979,7 +1991,7 @@ pub fn Peer(comptime Log: type) type {
             // recoverable apply attempt. Cancellation resumes between entries.
             const protection = self.io.swapCancelProtection(.blocked);
             defer _ = self.io.swapCancelProtection(protection);
-            if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
+            if (!try self.log.applyOneRetained(self.alloc, sink, retained)) return error.MissingReadyEntry;
             if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
             remaining.* -= 1;
             return .advanced;

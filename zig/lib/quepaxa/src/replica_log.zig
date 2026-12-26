@@ -1913,6 +1913,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const index = after + 1;
             const value = self.decisionValue(index).?;
             const content = try self.fetch(a, value);
+            errdefer content.deinit(a);
+            return try self.committedEntry(index, value, content);
+        }
+
+        fn committedEntry(self: *Self, index: u64, value: u256, content: Content) !Entry {
             const payload = self.payloads.get(value).?;
             const control = payload.identity == .control;
             const first = if (payload.identity == .command) self.firstRequest(content.request).? else index;
@@ -1930,6 +1935,24 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// Install an entry from the committed stream of a configured peer.
         /// Keep the source slot identity and verify the bytes before learning.
         pub fn catchUp(self: *Self, from: u64, id: qp.SlotId, value: u256, request: u128, data: []const u8) !void {
+            if (try self.catchUpRetained(from, id, value, request, data)) |frame| frame.deinit();
+        }
+
+        /// Own the one frame just appended until the next apply turn. The
+        /// WAL remains authoritative across cancellation and cursor races.
+        pub const LearnedFrame = struct {
+            allocator: std.mem.Allocator,
+            slot: qp.SlotId,
+            bytes: []u8,
+
+            pub fn deinit(self: LearnedFrame) void {
+                self.allocator.free(self.bytes);
+            }
+        };
+
+        /// Only a newly persisted payload can supply a frame. Repeated
+        /// decisions and previously staged payloads still use WAL reads.
+        pub fn catchUpRetained(self: *Self, from: u64, id: qp.SlotId, value: u256, request: u128, data: []const u8) !?LearnedFrame {
             try self.checkVoting();
             if (std.mem.indexOfScalar(u64, &self.config.members, from) == null) return error.UnknownVoter;
             try self.checkSlot(id);
@@ -1937,15 +1960,18 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (self.decisionValue(id.index)) |known| {
                 if (known != value) return error.ConflictingDecision;
                 _ = try isControl(known, request, data);
-                return;
+                return null;
             }
-            const prepared = (try self.preparePayload(value, request, data)) orelse
-                return self.learn(id, value);
-            defer self.store.a.free(prepared.frame);
+            const prepared = (try self.preparePayload(value, request, data)) orelse {
+                try self.learn(id, value);
+                return null;
+            };
+            errdefer self.store.a.free(prepared.frame);
             try self.checkPayloadSlot(prepared.payload, id.index);
             try self.reserveDecision(prepared.payload);
             try self.appendPayloadAndDecision(value, prepared, &decisionFrame(id.index, value));
             self.installNativeDecision(id.index, value, request, self.store.last_lsn);
+            return .{ .allocator = self.store.a, .slot = id, .bytes = prepared.frame };
         }
 
         fn appendPayloadAndDecision(self: *Self, value: u256, prepared: PreparedPayload, decision_frame: []const u8) !void {
@@ -2024,7 +2050,26 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// applyEntry must durably consume the slot before publishing its cursor.
         /// Reading the sink's cursor on every retry handles a lost apply ack.
         pub fn applyOne(self: *Self, a: std.mem.Allocator, sink: anytype) !bool {
+            return self.applyOneRetained(a, sink, null);
+        }
+
+        pub fn applyOneRetained(self: *Self, a: std.mem.Allocator, sink: anytype, retained: ?*const LearnedFrame) !bool {
             const cursor = try sink.appliedIndex(self.config.group);
+            if (retained) |frame| {
+                try self.checkReady();
+                // Membership or group ownership may have changed while
+                // the caller released the peer lock. Use the current WAL
+                // unless the frame belongs to this exact next slot.
+                if (cursor >= self.baseIndex() and cursor < self.committed and
+                    std.meta.eql(try self.slot(cursor + 1), frame.slot))
+                {
+                    const decoded = try decodePayload(frame.bytes);
+                    const value = self.decisionValue(frame.slot.index) orelse return error.MissingCommittedPrefix;
+                    if (decoded.value != value or decoded.request != self.requestAt(frame.slot.index)) return error.PayloadDigestMismatch;
+                    try sink.applyEntry(try self.committedEntry(frame.slot.index, value, .{ .request = decoded.request, .frame = frame.bytes }));
+                    return true;
+                }
+            }
             const entry = (try self.next(a, cursor)) orelse return false;
             defer entry.content.deinit(a);
             try sink.applyEntry(entry);
