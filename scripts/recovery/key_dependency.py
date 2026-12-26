@@ -222,6 +222,11 @@ def valid_source_pin(pin):
     )
 
 
+def valid_snapshot_pin(pin):
+    """A selected snapshot or selector must name a nonempty file."""
+    return valid_source_pin(pin) and pin != hashlib.sha256(b"").hexdigest()
+
+
 def source_artifact_cipher(row):
     """Validate the complete page-framed file even in key-only fleet audits."""
     logical, size = row.get("logical_bytes"), row.get("size_bytes")
@@ -1061,7 +1066,7 @@ def quepaxa_generation(copy):
             or not re.fullmatch(f"[0-9a-f]{{{width}}}", pin[field])
             for field, width in digests.items()
         )
-        or pin["selector_sha256"] == hashlib.sha256(b"").hexdigest()
+        or not valid_snapshot_pin(pin["selector_sha256"])
         or not valid_transfer_scope(pin["transfer_scope"])
         or any(
             type(pin[field]) is not int or not 0 < pin[field] < 2**64
@@ -1086,11 +1091,7 @@ def quepaxa_package_digest(copy):
             raise ValueError("unexpected QuePaxa package digest")
         return None
     digest = copy.get("quepaxa_package_sha256")
-    if (
-        not isinstance(digest, str)
-        or not re.fullmatch("[0-9a-f]{64}", digest)
-        or digest == hashlib.sha256(b"").hexdigest()
-    ):
+    if not valid_snapshot_pin(digest):
         raise ValueError("invalid or missing QuePaxa package digest")
     return digest
 

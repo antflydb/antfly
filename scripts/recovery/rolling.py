@@ -31,6 +31,7 @@ from recovery.evidence import (
     verify_checkpoint_publication,
 )
 from recovery.generations import current_generations
+from recovery.key_dependency import valid_snapshot_pin, valid_transfer_scope
 from recovery.quepaxa import (
     DataProgress,
     RestartCheckpointCapture,
@@ -695,6 +696,88 @@ def _restart_stage(step, pin, voter, cluster):
     return stage, schedule, index
 
 
+class _RestartPackages:
+    """Keep one cut and one set of roles per physical snapshot at the stop gate."""
+
+    def __init__(self):
+        self.wals = {}
+        self.packages = {}
+
+    def add(self, ref, use):
+        backend = use.get("backend")
+        group = use.get("group")
+        position = use.get("snapshot_index")
+        scope = use.get("transfer_scope")
+        package = use.get("package_sha256")
+        if (
+            backend not in ("raft", "quepaxa")
+            or "restore_scope" in use
+            or "spool_sha256" in use
+            or any(type(n) is not int or not 0 < n < 2**64 for n in (group, position))
+            or not valid_transfer_scope(scope)
+            or not valid_snapshot_pin(package)
+            or self.wals.setdefault(ref, (backend, group)) != (backend, group)
+        ):
+            raise ValueError("invalid restart snapshot binding")
+        if backend == "raft":
+            # Many snapshots may share a WAL. Each file has a unique
+            # inventory reference within its scope and a single WAL owner.
+            name = use.get("snapshot_ref")
+            generation = use.get("snapshot_term")
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or type(generation) is not int
+                or not 0 < generation < 2**64
+                or "generation_id" in use
+                or "selector_sha256" in use
+            ):
+                raise ValueError("invalid Raft restart snapshot")
+            identity = backend, ref[0], name
+        else:
+            # One QuePaxa selector (or a bare successor) per WAL.
+            selector = use.get("selector_sha256")
+            identifier = use.get("generation_id")
+            if (
+                "snapshot_ref" in use
+                or "snapshot_term" in use
+                or "generation_id" not in use
+                or "selector_sha256" not in use
+                or (identifier is None) != (selector is None)
+                or (
+                    identifier is not None
+                    and (
+                        not isinstance(identifier, str)
+                        or not re.fullmatch("[0-9a-f]{32}", identifier)
+                        or not valid_snapshot_pin(selector)
+                    )
+                )
+            ):
+                raise ValueError("invalid QuePaxa restart snapshot")
+            generation = identifier, selector
+            identity = backend, *ref
+        cut = ref, position, generation, scope, package
+        prior, roles = self.packages.setdefault(identity, (cut, set()))
+        role = use["transfer_role"]
+        if (
+            prior != cut
+            or role not in ("primary", "frozen", "payload", "witness", "envelope")
+            or role in roles
+        ):
+            raise ValueError("conflicting restart snapshot roles")
+        roles.add(role)
+
+    def check(self):
+        for (backend, _, _), (_, roles) in self.packages.items():
+            if backend == "raft":
+                if not {"envelope", "payload"} <= roles or (
+                    roles & {"frozen", "witness"} and "primary" not in roles
+                ):
+                    raise ValueError("incomplete Raft restart snapshot roles")
+            elif not {"primary", "payload", "witness"} <= roles or "envelope" in roles:
+                raise ValueError("incomplete QuePaxa restart snapshot roles")
+
+
 def _restart_dependencies(step, pin, cluster, key_index):
     """Rebuild the next voter's exact key set and recheck every peer's ring."""
     order = {node: index for index, node in enumerate(pin["order"])}
@@ -704,6 +787,7 @@ def _restart_dependencies(step, pin, cluster, key_index):
     live = {}
     envelopes = {}
     live_stores = set()
+    packages = _RestartPackages()
     nested = set()
     required = set()
     for key, uses in key_index.items():
@@ -728,6 +812,8 @@ def _restart_dependencies(step, pin, cluster, key_index):
                 raise ValueError("invalid restart envelope role")
             owner = node, store, use["envelope_sha256"], retained
             if nested_voter_use(use):
+                if "transfer_role" in use:
+                    packages.add(ref, use)
                 nested.add((ref, owner))
                 continue
             if ref in envelopes:
@@ -737,6 +823,7 @@ def _restart_dependencies(step, pin, cluster, key_index):
                 if store in live_stores or live.setdefault(node, scope) != scope:
                     raise ValueError("inconsistent live voter scope or store")
                 live_stores.add(store)
+    packages.check()
     if (
         live.keys() != order.keys()
         or live[step["voter"]] != step["scope_id"]

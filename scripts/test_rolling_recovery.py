@@ -1416,7 +1416,24 @@ def test_live_gate_rebuilds_dependencies_before_observing_any_voter(fault):
         planned,
         audited,
         history={("primary", "b"): {("backup", "old"): envelope("old", "retained")}},
-        raft_packages={("b", "b"): [("snapshot", dict(transfer_role="primary"))]},
+        raft_packages={
+            ("b", "b"): [
+                (
+                    "snapshot",
+                    dict(
+                        backend="raft",
+                        transfer_role=role,
+                        group=17,
+                        snapshot_ref="cut",
+                        snapshot_index=27,
+                        snapshot_term=2,
+                        transfer_scope="21" * 16,
+                        package_sha256=digest("package"),
+                    ),
+                )
+                for role in ("envelope", "payload", "primary")
+            ]
+        },
     )
     # Only the current cluster participates in this stop decision.
     key_index["remote"] = [dict(cluster="other", voter="b")]
@@ -1487,6 +1504,136 @@ def test_live_gate_rebuilds_dependencies_before_observing_any_voter(fault):
         require_restart_ready(step, pin, **gate)
     files.check.assert_not_called()
     observe.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "cross_cut",
+        "package",
+        "role",
+        "mixed_spool",
+        "conflicting_generation",
+        "foreign_backend",
+        "lost_optional_role",
+        "empty_package",
+        "zero_package",
+    ],
+)
+def test_live_gate_reconciles_shared_transfer_roles_before_stop(backend, fault):
+    from unittest.mock import Mock
+
+    pin = RECOVERY["rolling"]["primary"]
+    # Every required role shares one wrapping key. Checking the key set
+    # alone cannot distinguish a complete recovery plan from a partial cut.
+    uses = [
+        dict(
+            cluster="primary",
+            voter=node,
+            restart_index=i,
+            scope_id=node,
+            ref=node,
+            store_id=node,
+            envelope_sha256=digest(node),
+        )
+        for i, node in enumerate(ORDER)
+    ]
+    package = dict(
+        uses[-1],
+        backend=backend,
+        group=17,
+        snapshot_index=27,
+        transfer_scope="21" * 16,
+        package_sha256=digest("package"),
+    )
+    roles = ["payload", "primary", "frozen", "witness"]
+    if backend == "raft":
+        package.update(snapshot_ref="cut", snapshot_term=2)
+        roles.append("envelope")
+        # Another valid snapshot on this WAL is a distinct role set.
+        uses.extend(
+            dict(
+                package,
+                snapshot_ref="prior",
+                snapshot_index=23,
+                package_sha256=digest("prior"),
+                transfer_role=role,
+            )
+            for role in roles
+        )
+    else:
+        package.update(generation_id="81" * 16, selector_sha256=digest("selector"))
+    uses.extend(dict(package, transfer_role=role) for role in roles)
+    index = {"successor": uses}
+    files = Mock()
+    files.check.return_value = []
+
+    def check(step=None):
+        if step is None:
+            step = checkpoint(0, key_index=index)["clusters"]["primary"]
+        sample = dict(
+            membership_sha256=pin["membership_sha256"],
+            processes=step["expected_processes"],
+            ready=ORDER,
+            keyrings=pin["keyrings"],
+        )
+        return require_restart_ready(
+            step,
+            pin,
+            voter="a",
+            cluster="primary",
+            key_index=index,
+            restart_files=files,
+            observe=lambda: sample,
+        )
+
+    check()
+    files.reset_mock()
+    if fault == "lost_optional_role":
+        # An optional store can only be distinguished from an absent one
+        # by the trusted plan's commitment to the entire original index.
+        approved = checkpoint(0, key_index=index)["clusters"]["primary"]
+        uses.remove(
+            next(row for row in reversed(uses) if row.get("transfer_role") == "frozen")
+        )
+        with pytest.raises(ValueError, match="restart decision"):
+            check(approved)
+        files.check.assert_not_called()
+        return
+    row = uses[-1]
+    if fault in ("empty_package", "zero_package"):
+        for use in uses:
+            if use.get("snapshot_index") == package["snapshot_index"]:
+                use["package_sha256"] = (
+                    hashlib.sha256(b"").hexdigest()
+                    if fault == "empty_package"
+                    else "0" * 64
+                )
+    elif fault == "missing":
+        uses.pop()
+    elif fault == "duplicate":
+        uses.append(dict(row))
+    elif fault == "cross_cut":
+        row["snapshot_index"] += 1
+    elif fault == "package":
+        row["package_sha256"] = digest("different")
+    elif fault == "role":
+        row["transfer_role"] = "unknown"
+    elif fault == "mixed_spool":
+        row.update(restore_scope=digest("restore"), spool_sha256=digest("spool"))
+    elif fault == "conflicting_generation":
+        if backend == "raft":
+            row["snapshot_term"] += 1
+        else:
+            row["selector_sha256"] = digest("other")
+    elif fault == "foreign_backend":
+        row["backend"] = "raft" if backend == "quepaxa" else "quepaxa"
+    with pytest.raises(ValueError, match="snapshot"):
+        check()
+    files.check.assert_not_called()
 
 
 @pytest.mark.parametrize(
