@@ -1764,3 +1764,22 @@ native copy tests passed. The evidence checks reject unsupported
 customer-supplied encryption metadata and explicitly null KMS fields.
 These fixtures do not establish hosted IAM access or successful cloud
 recovery.
+
+### Disconnected donor and query-builder release checks
+
+At `67501e5dd7`, both local signed-backup coordinator drills passed
+again with the retained donor directory renamed out of reach during
+receipt replay. This removed access to the original attestations, seals,
+manifests, refs and blobs. The data case took 85 seconds and the metadata
+case took 226 seconds, using the same prebuilt CLI and OpenSSL as above.
+The restore and provider comparisons consumed the reverified receipt.
+
+At `6a918cfe12` and `98251927da`, 32 artifact HTTP tests passed in
+stripped Debug on spiderbeetle with one job and baseline CPU. All 66
+query authorization architecture checks passed. Query-builder validation
+and preflight check producer access before embedding and before releasing
+estimates or diagnostics. The distributed join request test covers a
+denied projection and an authorized historical audience followed by
+revocation. These focused checks do not qualify running distributed
+workers or a cluster upgrade. The rebuilt CLI is still needed for the
+end-to-end revocation and transport scenarios.
