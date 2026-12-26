@@ -18907,7 +18907,11 @@ pub const HBCIndex = struct {
             null;
         const posting_policy = PostingReadPolicy.current();
         if (opened.segments[0].isMapped()) {
-            if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
+            if (vector_directory) |*directory| {
+                directory.mapped_checksum_reads = true;
+                directory.compact_metadata_reads = builtin.os.tag == .linux and
+                    @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_METADATA_READS");
+            }
             if (quantized_directory) |*directory| {
                 posting_policy.configure(directory, true);
                 if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
