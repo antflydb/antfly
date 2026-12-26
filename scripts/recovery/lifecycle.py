@@ -638,10 +638,23 @@ def _bind_active(state, active):
     return dict(state, active_dependencies_sha256=digest)
 
 
+def confirm_inventory(table, secret, active, inventory):
+    """Recheck the catalog and physical generation observations as one cut."""
+    confirm_active_dependencies(table, secret, active)
+    # A retired or cancelled file can reappear during policy verification,
+    # even when both active envelope identities remain unchanged. The SDK
+    # returns tracked entries in catalog order and sorts untracked entries.
+    _require(
+        table.file_inventory(operator_secret=secret) == inventory,
+        "managed generation inventory changed during verification",
+    )
+
+
 def _active(table, expected, secret, *, include_history=False):
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
-    files = table.file_inventory(operator_secret=secret)["file_generations"]
+    inventory = table.file_inventory(operator_secret=secret)
+    files = inventory["file_generations"]
     active = [item for item in files if item["role"] == "active"]
     _require(
         len(active) == 1 and active[0]["presence"] == "file", "missing active file"
@@ -655,7 +668,7 @@ def _active(table, expected, secret, *, include_history=False):
         "unresolved generation",
     )
     history = table.policy().get("retired_generations") if include_history else None
-    confirm_active_dependencies(table, secret, keys)
+    confirm_inventory(table, secret, keys, inventory)
     return keys, files, history or {}
 
 

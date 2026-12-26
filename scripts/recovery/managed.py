@@ -36,7 +36,6 @@ from recovery.generations import (
 from recovery.key_dependency import (
     KeyDependency,
     RetainedDependencies,
-    confirm_active_dependencies,
     managed_descriptors,
     managed_envelope_bindings,
     MANAGED_CIPHERS,
@@ -276,7 +275,7 @@ def _collect(name, table, secret, reclaimed):
         raise ValueError("incomplete managed inventory")
     # Authenticating the retained files can outlast a concurrent rewrap.
     # Do not combine descriptors from different cuts in a fleet receipt.
-    confirm_active_dependencies(table, secret, active)
+    lifecycle.confirm_inventory(table, secret, active, inventory)
     return dict(
         table_id=inventory["table_id"],
         version=current[0],

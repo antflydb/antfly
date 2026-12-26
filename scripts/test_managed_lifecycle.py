@@ -123,11 +123,35 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         ),
     )
     table.policy.return_value = dict(retired_generations=dict(files=[record]))
+
+    # A cancelled file may return while the signed policy is being read.
+    # The active envelope is unchanged and cannot attest physical cleanup.
+    def reject_reappearance(*, cancel):
+        before_retry = path.read_bytes()
+        inventory = table.file_inventory.return_value
+
+        def reappear():
+            active, removed = inventory["file_generations"]
+            table.file_inventory.return_value = dict(
+                file_generations=[active, dict(removed, presence="file")]
+            )
+            return table.policy.return_value
+
+        table.policy.side_effect = reappear
+        with pytest.raises(ValueError, match="generation inventory changed"):
+            run(cancel=cancel)
+        assert path.read_bytes() == before_retry
+        table.policy.side_effect = None
+        table.file_inventory.return_value = inventory
+
+    reject_reappearance(cancel=True)
+    assert os.path.samestat(path.stat(), intent)
     cancelled = run(cancel=True)
     assert (
         cancelled["phase"] == "cancelled" and cancelled["cancelled_version"] == version
     )
     table.rekey_field.reset_mock()
+    reject_reappearance(cancel=False)
     assert run() == cancelled
     record["keys"]["file_wrapping_key_id"] = "other"
     with pytest.raises(ValueError, match="identity changed"):
@@ -2485,7 +2509,7 @@ def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("operation", ["migrate", "rotate", "recover", "retire"])
 @pytest.mark.parametrize(
-    "change", ["rollback", "authority", "late_authority", "replace"]
+    "change", ["rollback", "authority", "late_authority", "replace", "inventory"]
 )
 def test_terminal_retry_binds_live_verification_to_checkpoint(
     tmp_path, operation, change, monkeypatch
@@ -2554,6 +2578,15 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
     def inspect(**kwargs):
         if change == "rollback":
             publish(initial)
+        elif change == "inventory" and table.file_inventory.called:
+            # Stale physical observations cannot confirm a completed operation,
+            # even if the active file and envelopes still match the checkpoint.
+            current, old = table.file_inventory.return_value["file_generations"]
+            if operation == "retire":
+                old = dict(old, presence="file")
+            else:
+                current = dict(current, presence="missing")
+            table.file_inventory.return_value = dict(file_generations=[current, old])
         return active
 
     table.key_dependencies.side_effect = inspect
@@ -2578,10 +2611,10 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
         if revoked or (change == "authority" and table.key_dependencies.called):
             raise ValueError("authority changed")
 
-    with pytest.raises(
-        ValueError,
-        match="authority changed" if "authority" in change else "checkpoint changed",
-    ):
+    expected = "authority changed" if "authority" in change else "checkpoint changed"
+    if change == "inventory":
+        expected = "generation inventory changed"
+    with pytest.raises(ValueError, match=expected):
         advance(db, plan, path, operator_secret=secret, check_current=check)
     db.migrate_plaintext_table.assert_not_called()
     table.rekey_field.assert_not_called()
@@ -3447,6 +3480,28 @@ def test_recovery_rechecks_active_envelopes_before_reclaim(tmp_path, boundary):
         table.reclaim_retired_file.assert_not_called()
     else:
         assert path.read_bytes() == checkpoint
+
+
+def test_fleet_inventory_rechecks_physical_generations():
+    from recovery import managed
+
+    secret = secrets.token_bytes(32)
+    table = Mock()
+    table.policy.return_value = dict(policy=dict(table_id=1))
+    current = dict(role="active", version=None, presence="file")
+    table.file_inventory.side_effect = [
+        dict(table_id=1, file_generations=[current]),
+        dict(
+            table_id=1,
+            file_generations=[
+                current,
+                dict(role="untracked", version="ee" * 16, presence="file"),
+            ],
+        ),
+    ]
+    table.key_dependencies.return_value = dict(file_id="ab" * 16)
+    with pytest.raises(ValueError, match="generation inventory changed"):
+        managed._collect("docs", table, secret, {})
 
 
 def test_fleet_inventory_rechecks_active_envelopes():
