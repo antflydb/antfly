@@ -31,7 +31,7 @@ pub const Time = enum(u128) {
         return @fromBackingInt(@intCast(@backingInt(t) + 1));
     }
 
-    fn later(a: Time, b: Time) Time {
+    pub fn later(a: Time, b: Time) Time {
         return @fromBackingInt(@intCast(@max(@backingInt(a), @backingInt(b))));
     }
 };

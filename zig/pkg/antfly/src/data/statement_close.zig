@@ -282,6 +282,7 @@ pub const CloseSchedule = struct {
     active: u64 = 0,
     periodic_ns: u64 = 0,
     next_sweep_ns: u64 = 0,
+    sweep_physical_ns: ?u64 = null,
     pub const slice_attempts = 8;
 
     fn bit(table: []const u8) u64 {
@@ -324,7 +325,17 @@ pub const CloseSchedule = struct {
         return self.active == all or self.active & bit(table) != 0;
     }
 
+    // Sample after detaching dirty notifications. A resumed slice and
+    // every retry ask for the same floor, even across clock adjustments.
+    // A concurrent commit can already cover it. Later notifications stay
+    // pending for the next sweep. Never use the scheduling clock as a vote.
+    pub fn sweepTime(self: *CloseSchedule, physical_ns: u64) u64 {
+        if (self.sweep_physical_ns == null) self.sweep_physical_ns = physical_ns;
+        return self.sweep_physical_ns.?;
+    }
+
     pub fn finish(self: *CloseSchedule, now: u64) void {
+        self.sweep_physical_ns = null;
         if (self.active == all) self.periodic_ns = now +| std.time.ns_per_s;
         self.active = 0;
         self.wake.store(self.periodic_ns, .release);
@@ -353,11 +364,14 @@ fn checkCloseSchedule() !void {
     sliced.finish(0);
     sliced.changed("docs");
     sliced.dispatch(tick);
+    try std.testing.expectEqual(700, sliced.sweepTime(700));
     sliced.changed("idle");
     try std.testing.expect(!sliced.due(tick + 1));
     sliced.yieldSlice(tick + 1);
     try std.testing.expect(sliced.due(tick + 2));
     sliced.dispatch(tick + 2);
+    try std.testing.expectEqual(700, sliced.sweepTime(900));
+    try std.testing.expectEqual(700, sliced.sweepTime(300));
     try std.testing.expect(sliced.includes("docs") and !sliced.includes("idle"));
     // A timeout before consuming the next slice must not spin.
     try std.testing.expect(!sliced.due(tick + 3));
@@ -365,6 +379,7 @@ fn checkCloseSchedule() !void {
     try std.testing.expect(!sliced.due(2 * tick - 1));
     try std.testing.expect(sliced.due(2 * tick));
     sliced.dispatch(2 * tick);
+    try std.testing.expectEqual(1000, sliced.sweepTime(1000));
     try std.testing.expect(sliced.includes("idle") and !sliced.includes("docs"));
 
     var schedule: CloseSchedule = .{};

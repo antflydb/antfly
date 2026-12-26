@@ -7182,7 +7182,7 @@ pub const ProvisionedTableWriteSource = struct {
     routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
     decision_handoff: ?distributed_txn.DecisionHandoff = null,
-    sealed_retirement: ?distributed_txn.SealedRetirement.Port = null,
+    statement_retirement: ?distributed_txn.StatementRetirement.Port = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
     dropped_table_cleanup_outer_mutex: ?*Io.Mutex = null,
@@ -23599,7 +23599,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .completion = completion,
                 .completion_context = context,
                 .decision_handoff = if (live_catalog and attempt == .ephemeral and owned_prepare == null and tables.len == 1) self.decision_handoff else null,
-                .sealed_retirement = if (live_catalog and attempt == .ephemeral) self.sealed_retirement else null,
+                .statement_retirement = if (live_catalog and attempt == .ephemeral) self.statement_retirement else null,
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,

@@ -11277,7 +11277,7 @@ pub const DataServer = struct {
         _ = owner_source.withNativeMigrationPolicy(self.provisioned_storage.denseNativeMigrationPolicySource());
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
         _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
-        self.write_source.sealed_retirement = .{ .ptr = self, .submit = RetirementJob.submit };
+        self.write_source.statement_retirement = .{ .ptr = self, .submit = RetirementJob.submit };
         self.write_source.decision_handoff = .{ .ptr = self, .submit = submitRoutedDecision, .observe = observeRoutedDecision };
         owner_source.replicated_leann_group = .{ .ptr = self, .enabled = enablesReplicatedLeann };
         self.configureKernelTransactionRecovery(owner_source);
@@ -11989,6 +11989,7 @@ pub const DataServer = struct {
         const deadline = dispatch_ns +| Schedule.quantum;
         self.statement_closes.cadence = Schedule.Cadence.configured();
         self.statement_closes.dispatch(dispatch_ns);
+        const sweep_time = self.statement_closes.sweepTime(self.dataRaftRealtimeNs());
         defer if (self.statement_sweep.finishIfExhausted()) {
             self.statement_closes.finish(self.dataRaftMonotonicNs());
         };
@@ -12032,7 +12033,7 @@ pub const DataServer = struct {
             const close_deadline = self.dataRaftMonotonicNs() +| operation_ns;
             for (0..3) |attempt| {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
-                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, self.dataRaftRealtimeNs()) catch |err| switch (err) {
+                self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, sweep_time) catch |err| switch (err) {
                     error.NotLeader, error.TopologyChanged => break,
                     // A different prefix won or we lost a quorum reply.
                     // Resample on a later sweep and never resend this close.
@@ -12086,17 +12087,31 @@ pub const DataServer = struct {
         } else return error.TopologyChanged;
     }
 
-    // A background job only accelerates a durable sealed decision. It
+    // Qualification can drop both the queued hint and recovery attempts
+    // before dispatch. No worker sleeps or holds an admission while faulted.
+    fn requireTestDelivery(self: *DataServer, comptime variable: [:0]const u8) !void {
+        if (!trace_statement_rounds) return;
+        const marker = std.c.getenv(variable) orelse return;
+        const runtime = self.backend_runtime orelse return error.BackendRuntimeIoUnavailable;
+        const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
+        std.Io.Dir.accessAbsolute(io, std.mem.span(marker), .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        return error.ReadUnavailable;
+    }
+
+    // A background job only accelerates sealing and retiring a durable decision. It
     // uses ordinary maintenance capacity, never retains the request's worker and
     // cannot strand a decision if this server stops or loses leadership.
     const RetirementJob = struct {
         const txn = antfly.public_api.distributed_txn;
         server: *DataServer,
         slot: u64,
-        decision: txn.SealedRetirement,
+        decision: txn.StatementRetirement,
         deadline_ns: u64,
 
-        fn submit(ptr: *anyopaque, decision: *const txn.SealedRetirement) !void {
+        fn submit(ptr: *anyopaque, decision: *const txn.StatementRetirement) !void {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             const runtime = server.backend_runtime orelse return error.ResourceBudgetExceeded;
@@ -12135,6 +12150,7 @@ pub const DataServer = struct {
                 remote.router = remote.router.withBudget(.{ .clock = .{ .deadline_ns = job.deadline_ns }, .cancellation = stop });
                 break :blk remote.worker();
             } else local.worker();
+            try server.requireTestDelivery("ANTFLY_TEST_HOLD_COORDINATOR_SEAL");
             try job.decision.run(server.alloc, worker, server.dataRaftIo(), job.deadline_ns, stop);
         }
     };
@@ -12477,20 +12493,10 @@ pub const DataServer = struct {
             // crossing the qualification fixture's HTTP fault proxy. Decline
             // only a recovery delivery before proposing it. Never park a
             // worker, change the decision or bypass retry admission on heal.
-            if (trace_statement_rounds and committed and action == .resolve and group != result.groups[0]) {
-                if (std.c.getenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY")) |marker| {
-                    const runtime = job.server.backend_runtime orelse return error.BackendRuntimeIoUnavailable;
-                    const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
-                    const held = held: {
-                        std.Io.Dir.accessAbsolute(io, std.mem.span(marker), .{}) catch |err| switch (err) {
-                            error.FileNotFound => break :held false,
-                            else => return err,
-                        };
-                        break :held true;
-                    };
-                    if (held) return error.ReadUnavailable;
-                }
-            }
+            if (committed and action == .resolve and group != result.groups[0])
+                try job.server.requireTestDelivery("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY");
+            if (committed and action == .seal)
+                try job.server.requireTestDelivery("ANTFLY_TEST_HOLD_COORDINATOR_SEAL");
             var request = antfly.db.types.BatchRequest{ .sync_level = .write };
             request.transaction = switch (action) {
                 .resolve => .{ .resolve = .{ .txn_id = job.id, .status = if (committed) .committed else .aborted, .commit_version = result.timestamp, .statement_abort_group = if (committed) 0 else result.groups[0] } },

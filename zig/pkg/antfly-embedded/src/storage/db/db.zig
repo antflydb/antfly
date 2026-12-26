@@ -194599,7 +194599,9 @@ test "storage.db snapshot admission sees idle closes on cached text and dense pu
             try std.testing.expectError(error.RetainedReadSequenceMismatch, used.bindScope(.{}));
         }
         const old = (try held.visibilityWindow()).?;
-        try std.testing.expect(try old.interval(owner.incarnation) == null);
+        const committed = (try old.interval(owner.incarnation)).?;
+        try std.testing.expectEqual(T.tick(2), committed.since);
+        try std.testing.expectEqual(try T.tick(2).next(), committed.upper);
         try db.applyOrderedTimelineClose(.{ .term = 1, .index = 3 }, owner, T.tick(9));
         if (vector) {
             // ANN append tuning cannot displace a closed primary cut.
@@ -194654,7 +194656,7 @@ test "storage.db snapshot admission orders row changes with closes without movin
             var root = try db.core.store.beginReadTxn();
             defer root.abort();
             const progress = try vis.Progress.load(&root, owner);
-            try std.testing.expectEqual(tl.Time.tick(2), progress.idleClose(0).?);
+            try std.testing.expect(progress.idleClose(2) == null);
             try db.applyOrderedTimelineClose(.{ .term = 3, .index = 3 }, owner, progress.idleClose(3).?);
         }
         const k = try internal_keys.documentKeyAlloc(a, "visible");
@@ -194678,15 +194680,18 @@ test "storage.db snapshot admission orders row changes with closes without movin
         update.assignment = try fresh.propose(4, tl.Time.tick(1));
         try db.applyTimelineRows(&.{.{ .key = "visible", .value = "2" }}, &.{}, update, false);
         {
-            var pending = try db.core.store.beginReadTxn();
-            defer pending.abort();
+            var updated = try db.core.store.beginReadTxn();
+            defer updated.abort();
             var span: [1]tl.Interval = undefined;
-            try std.testing.expectEqual(0, (try vis.primary(&pending, owner, &span)).history.len);
-            const unclosed = (try vis.pinnedWindow(&pending, owner.incarnation)).?;
-            try std.testing.expect(try unclosed.interval(owner.incarnation) == null);
-            try std.testing.expectError(error.IndexRebuilding, db.requireDirectInstant(&pending));
+            const immediate = try vis.primary(&updated, owner, &span);
+            try std.testing.expectEqual(4, immediate.close_position);
+            try std.testing.expectEqual(tl.Time.tick(4), immediate.history[0].since);
+            const published = (try vis.pinnedWindow(&updated, owner.incarnation)).?;
+            try std.testing.expectEqual(immediate.history[0], (try published.interval(owner.incarnation)).?);
+            try db.requireDirectInstant(&updated);
             try db.requireDirectInstant(&old);
-            try std.testing.expectEqualStrings("2", try pending.get(k));
+            try std.testing.expectEqualStrings("2", try updated.get(k));
+            try std.testing.expectEqualStrings("1", try old.get(k));
         }
         try db.applyTimelineRows(&.{}, &.{"visible"}, Harness.assignment(owner, 5, 5), false);
         try db.recordOrderedApplyReceipt(.{ .term = 3, .index = 6 });

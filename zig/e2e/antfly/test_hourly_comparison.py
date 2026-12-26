@@ -805,6 +805,11 @@ def debt_sample(server):
         if match:
             values[match[2] + "_" + match[1]] = float(match[3])
     assert values, "missing maintenance metrics"
+    if "X-Antfly-Metrics-Generation" in response.headers:
+        values["metrics_generation"] = int(
+            response.headers["X-Antfly-Metrics-Generation"]
+        )
+        values["metrics_age_ms"] = int(response.headers["X-Antfly-Metrics-Age-Ms"])
     cadence = os.getenv("ANTFLY_TEST_CLOSE_CADENCE")
     if cadence:
         expected = ("immediate", "paced", "spaced").index(cadence)
@@ -813,6 +818,125 @@ def debt_sample(server):
             cadence,
         )
     return values
+
+
+def maintenance_windows(receipts, samples):
+    """Compare distinct counter observations. The server caches metrics for 5s.
+
+    These are scrape boundaries, not commit timestamps. Missing counters
+    and resets are not zero work. A pause can straddle a cache refresh.
+    """
+    windows = []
+    previous = None
+    left = {}
+    crossed_pause = False
+    for i, right in enumerate(samples):
+        counters = {
+            k: v for k, v in right.items() if k.endswith(("_total", "_sum", "_count"))
+        }
+        crossed_pause |= right["after_pause"]
+        # Older servers expose only the cached body. Equal counters
+        # cannot prove a refresh in that case.
+        generation = right.get("metrics_generation")
+        if not counters or (
+            previous is not None
+            and (
+                generation == left.get("metrics_generation")
+                if generation is not None
+                else counters == previous
+            )
+        ):
+            continue
+        if previous is None:
+            previous, left = counters, right
+            continue
+        first, last = left["batch"], right["batch"]
+        assert 0 <= first <= last <= len(receipts)
+        group = receipts[first:last]
+        assert all(r["batch"] == i for i, r in enumerate(group, first + 1))
+        if generation is not None and generation < left.get("metrics_generation", 0):
+            phase = "restart"
+        elif i == len(samples) - 1:
+            phase = "drain"
+        elif crossed_pause or left["after_pause"]:
+            phase = "pause_overlap"
+        elif left is samples[0]:
+            phase = "startup"
+        else:
+            phase = "active"
+        delta = {}
+        resets = []
+        for key in sorted(left.keys() & right.keys()) if phase != "restart" else ():
+            if not key.endswith(("_total", "_sum", "_count")):
+                continue
+            if right[key] < left[key]:
+                resets.append(key)
+                continue
+            delta[key] = right[key] - left[key]
+        windows.append(
+            dict(
+                phase=phase,
+                after_batch=first,
+                through_batch=last,
+                elapsed_ns=right["time_ns"] - left["time_ns"],
+                slow_batches=[
+                    r["batch"] for r in group if r.get("confirmed_ns", 0) > 250000000
+                ],
+                delta=delta,
+                resets=resets,
+            )
+        )
+        previous, left = counters, right
+        crossed_pause = False
+    return windows
+
+
+def test_maintenance_windows_separate_pauses_resets_and_drain():
+    samples = [
+        dict(
+            batch=i, time_ns=t, after_pause=p, sync_total=v, queue_sum=t / 2, depth=123
+        )
+        for i, t, p, v in [
+            (0, 0, False, 3),
+            (1, 10, False, 7),
+            (1, 20, True, 9),
+            (2, 30, False, 2),
+            (3, 40, False, 4),
+        ]
+    ]
+    receipts = [
+        dict(batch=i, confirmed_ns=250000001 if i == 2 else 250000000)
+        for i in range(1, 4)
+    ]
+    # Repeat the cached observation, changing only the live gauge.
+    samples.insert(1, dict(samples[0], time_ns=5, depth=7))
+    active, pause, resumed, drain = maintenance_windows(receipts, samples)
+    assert active["phase"] == "startup" and active["slow_batches"] == []
+    assert active["elapsed_ns"] == 10
+    assert resumed["phase"] == "pause_overlap"
+    assert active["delta"] == {"sync_total": 4, "queue_sum": 5}
+    assert pause["phase"] == "pause_overlap" and pause["delta"]["sync_total"] == 2
+    assert resumed["resets"] == ["sync_total"] and resumed["slow_batches"] == [2]
+    assert "sync_total" not in resumed["delta"]
+    assert drain["phase"] == "drain"
+
+
+def test_maintenance_fresh_idle_sample_differs_from_repeated_cache():
+    samples = [
+        dict(
+            batch=i,
+            time_ns=i * 10,
+            after_pause=False,
+            sync_total=8,
+            metrics_generation=g,
+        )
+        for i, g in enumerate((5, 5, 6, 7, 1))
+    ]
+    receipts = [dict(batch=i, confirmed_ns=1) for i in range(1, 5)]
+    first, idle, restarted = maintenance_windows(receipts, samples)
+    assert first["through_batch"] == 2
+    assert idle["phase"] == "active" and idle["delta"]["sync_total"] == 0
+    assert restarted["phase"] == "restart" and not restarted["delta"]
 
 
 def recovery_windows(receipts, pauses, width=20):
@@ -1819,6 +1943,7 @@ def test_hourly_comparison(stateful_api):
         reader_mode=reader_mode,
         pauses=pauses,
         debt=snapshots,
+        maintenance=maintenance_windows(receipts, snapshots),
         chronological=chronological_writes(receipts),
         slow_write_windows=[
             {
@@ -2000,14 +2125,23 @@ def test_hourly_comparison(stateful_api):
 @pytest.mark.skipif(
     os.getenv("ANTFLY_COMPARISON_ARM") != "fresh", reason="fresh distributed fixture"
 )
-@pytest.mark.parametrize("crash", [False, True], ids=["live", "restart"])
+@pytest.mark.parametrize(
+    "crash",
+    [None, "propose", "write", "full_index"],
+    ids=["live", "restart", "restart-visible", "restart-indexed"],
+)
 def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     """One proposal, one minimum read. Never retry an acknowledged mutation."""
     marker = tmp_path / "hold-decision-delivery"
     if crash:
         if os.getenv("ANTFLY_HOURLY_RETIREMENT") != "1":
             pytest.skip("requires statement terminal tracing")
-        monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
+        hook = (
+            "ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY"
+            if crash == "propose"
+            else "ANTFLY_TEST_HOLD_COORDINATOR_SEAL"
+        )
+        monkeypatch.setenv(hook, str(marker))
     api = request.getfixturevalue("stateful_api")
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
@@ -2037,13 +2171,28 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         marker.touch()
         offset = api._server.data_log_path.stat().st_size
     docs = hourly_documents(hours, prefixes, range(96), 0)
-    result = api.batch_write(name, inserts=docs, sync_level="propose")
-    assert result["status"] == "committed_pending", result
-    token = result["revision_token"]
+    level = crash or "propose"
+    result = api.batch_write(name, inserts=docs, sync_level=level)
+    assert result["status"] == (
+        "committed_pending" if level == "propose" else "committed"
+    ), result
+    if level == "propose":
+        token = result["revision_token"]
+    else:
+        # Synchronous acknowledgments carry no proposal token. Verify the
+        # actual rows before the crash, then reuse their read floor on restart.
+        routes = Counter()
+        prior = api.s.post(url, json=query, timeout=30)
+        assert (
+            check_read(prior, Counter({hour: 4 for hour in hours}), True, False, routes)
+            == "ok"
+        ), prior.text[:512]
+        if level == "full_index":
+            assert routes["materialized_temporal"] == 1, routes
+        payload = prior.json()
+        token = payload.get("responses", [payload])[0]["revision_token"]
     assert token.startswith("rev3_")
     if crash:
-        # A queued closure cannot be the recovery authority. Kill the
-        # process after the acknowledgement but before a follower seals.
         api._server.pause(crash=True)
         with api._server.data_log_path.open("rb") as trace:
             trace.seek(offset)
@@ -2059,6 +2208,7 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     assert check_read(response, expected, True, False) == "ok", response.text[:512]
 
     if crash:
+        require_retirement(api, 1)
         return
 
     # One extra document makes each rotation distinguishable from the

@@ -284,6 +284,20 @@ const State = struct {
         return s;
     }
 
+    // The row image, its lower bound and the proof of closure are one
+    // ordered write. Future assignments exceed last. Earlier unresolved
+    // votes still cap the readable interval in inspect(). A delayed decision
+    // must preserve a newer row floor and the original proof of a later close.
+    fn publishCommit(s: *State, at: Time) void {
+        s.last = s.last.later(at);
+        s.row_since = s.row_since.later(at);
+        s.row_position = s.entry.index;
+        if (@backingInt(at) > @backingInt(s.closed)) {
+            s.closed = at;
+            s.close_position = s.entry.index;
+        }
+    }
+
     fn assign(s: *State, a: Assignment) !void {
         const floor = try timeline.earliest(a.physical, a.dependency, s.last, s.closed);
         if (@backingInt(a.proposed) < @backingInt(floor) or !valid(a.proposed))
@@ -503,8 +517,7 @@ pub const MetadataReceipt = struct {
             .explicit => |at| {
                 if (!std.meta.eql(at.entry, head.entry)) return error.InvalidTimelinePosition;
                 try head.assign(at.assignment);
-                head.row_since = head.last;
-                head.row_position = incoming.index;
+                head.publishCommit(head.last);
             },
             .close => |proposal| {
                 // Rows can overtake a queued idle close. Consume the position
@@ -519,13 +532,7 @@ pub const MetadataReceipt = struct {
                 const clock = rows.clock orelse return error.MissingTimelineClock;
                 const assigned = try timeline.earliest(clock.physical, clock.dependency, head.last, head.closed);
                 if (!valid(assigned)) return error.ClockExhausted;
-                head.last = assigned;
-                head.row_since = assigned;
-                head.row_position = incoming.index;
-                // Future assignments must exceed last. Existing prepares
-                // still cap visibility until their decisions are applied.
-                head.closed = head.last;
-                head.close_position = incoming.index;
+                head.publishCommit(assigned);
             },
         }
         self.state = head.encode();
@@ -909,8 +916,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command, successor: ?*const Su
         .baseline => return error.DuplicateTimelineBaseline,
         .commit => |a| {
             try s.assign(a);
-            s.row_since = s.last;
-            s.row_position = entry.index;
+            s.publishCommit(s.last);
         },
         .prepare => |p| {
             // Backpressure must precede a positive prepare vote. Never
@@ -939,19 +945,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command, successor: ?*const Su
                 // A reserved commit may precede a later close. Its vote
                 // has prevented that close from exposing a partial batch.
                 if (@backingInt(commit) < @backingInt(t) or !valid(commit)) return error.InvalidTimelineDecision;
-                if (@backingInt(commit) > @backingInt(s.last)) s.last = commit;
-                // A late decision can install behind a newer local write.
-                if (@backingInt(commit) > @backingInt(s.row_since)) s.row_since = commit;
-                s.row_position = entry.index;
-                // Future reservations must exceed last, which already covers
-                // this decision. Earlier reservations remain in the debt
-                // index and cap inspect() until each is resolved. Publish the
-                // committed image and this floor atomically, without waiting
-                // for an idle heartbeat or regressing a later close.
-                if (@backingInt(commit) > @backingInt(s.closed)) {
-                    s.closed = commit;
-                    s.close_position = entry.index;
-                }
+                s.publishCommit(commit);
             }
             if (@backingInt(t) < @backingInt(s.oldest)) return error.InvalidTimelineRecord;
             if (t == s.oldest) {

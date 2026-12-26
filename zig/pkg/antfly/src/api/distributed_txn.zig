@@ -2077,10 +2077,11 @@ pub const DagSourceResolver = struct {
     release_journaled_receipts: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const []const u8) DagPortStatus = null,
 };
 
-/// Copy only the immutable identity of a sealed, single-table decision.
-/// The seal and participant records remain the durable recovery queue.
+/// Copy only the immutable identity after all participant visibility barriers.
+/// The committed decision and participant records remain the durable recovery
+/// queue until ordered sealing and retirement finish, even if this job is lost.
 /// No request allocator, worker, caller cancellation or route is retained.
-pub const SealedRetirement = struct {
+pub const StatementRetirement = struct {
     txn_id: db_mod.types.TxnId,
     groups: [64]u64 = @splat(0),
     count: usize,
@@ -2089,13 +2090,14 @@ pub const SealedRetirement = struct {
 
     pub const Port = struct {
         ptr: *anyopaque,
-        submit: *const fn (*anyopaque, *const SealedRetirement) anyerror!void,
+        submit: *const fn (*anyopaque, *const StatementRetirement) anyerror!void,
     };
 
     fn handoff(port: Port, id: db_mod.types.TxnId, participants: []const ParticipantTxn) bool {
         const table = participants[0].table_name;
         if (table.len == 0 or table.len > 1024 or participants.len < 2 or participants.len > 64) return false;
-        var job = SealedRetirement{ .txn_id = id, .count = participants.len, .len = table.len };
+        if (!(statementParticipants(participants) catch return false)) return false;
+        var job = StatementRetirement{ .txn_id = id, .count = participants.len, .len = table.len };
         @memcpy(job.table[0..table.len], table);
         for (participants, 0..) |member, i| {
             if (member.restore_staging_scope != null or member.restore_staging_plan_id != null or
@@ -2106,7 +2108,7 @@ pub const SealedRetirement = struct {
         return true;
     }
 
-    pub fn run(self: *const SealedRetirement, alloc: std.mem.Allocator, worker: ParticipantWorker, io: ?std.Io, deadline_ns: u64, stop: db_mod.types.CancellationToken) !void {
+    pub fn run(self: *const StatementRetirement, alloc: std.mem.Allocator, worker: ParticipantWorker, io: ?std.Io, deadline_ns: u64, stop: db_mod.types.CancellationToken) !void {
         const budget = ExecuteOptions{ .fanout_io = io, .external_deadline_ns = deadline_ns, .post_commit_cancellation = stop };
         try allowStatementRediscovery(budget);
         if (self.len == 0 or self.len > self.table.len or self.count < 2 or self.count > self.groups.len or
@@ -2122,7 +2124,7 @@ pub const SealedRetirement = struct {
             ids[i] = try participantIdForGroupScoped(a, table, group, null, null);
         }
         var pending: usize = 0;
-        try retireStatementParticipants(.{ .worker = worker, .txn_id = self.txn_id, .background_budget = &budget }, targets[0..self.count], ids[0..self.count], budget, &pending);
+        try sealAndRetireStatementParticipants(.{ .worker = worker, .txn_id = self.txn_id, .background_budget = &budget }, targets[0..self.count], ids[0..self.count], budget, &pending);
     }
 };
 
@@ -2138,7 +2140,7 @@ pub const DecisionHandoff = struct {
 
 pub const ExecuteOptions = struct {
     decision_handoff: ?DecisionHandoff = null,
-    sealed_retirement: ?SealedRetirement.Port = null,
+    statement_retirement: ?StatementRetirement.Port = null,
     transaction_protocol: ?struct {
         ptr: *anyopaque,
         probe: *const fn (*anyopaque, std.mem.Allocator, u64, db_mod.types.CancellationToken) anyerror!bool,
@@ -4440,8 +4442,8 @@ fn executeMultiTableCommitOnce(
         } };
     }
     var delivery_options = options;
-    if (resume_committed or sync_level == .propose or visibility_pending or propagation_pending)
-        delivery_options.sealed_retirement = null;
+    if (resume_committed or sync_level == .propose or visibility_pending or propagation_pending or propagation_failed)
+        delivery_options.statement_retirement = null;
     runResolveFollowerFanout(
         worker,
         txn_id,
@@ -7615,23 +7617,28 @@ fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.T
     var timing = StatementWriteTimer.start();
     var targets: [64]StatementTarget = undefined;
     for (participants, 0..) |member, i| targets[i] = .{ .group_id = member.group_id, .table_name = member.table_name };
-    try delivery.ordered(targets[0], ids[0..1], options);
-    timing.lap("seal", participants.len);
+    // The seal authorizes retirement only. The caller already waited for
+    // every required apply and index barrier. Strict, retained, aborted and
+    // incomplete deliveries cannot enter the asynchronous path.
     if (!options.retain_terminal and !options.report_post_commit_failure) {
-        if (options.sealed_retirement) |port| {
-            if (SealedRetirement.handoff(port, txn_id, participants)) {
+        if (options.statement_retirement) |port| {
+            if (StatementRetirement.handoff(port, txn_id, participants)) {
                 timing.lap("retirement_handoff", participants.len);
                 return;
             }
         }
     }
-    try retireStatementParticipants(delivery, targets[0..participants.len], ids, options, pending);
+    try sealAndRetireStatementParticipants(delivery, targets[0..participants.len], ids, options, pending);
 }
 
 const StatementTarget = struct { table_name: []const u8, group_id: u64 };
 
-fn retireStatementParticipants(delivery: StatementDelivery, participants: []const StatementTarget, ids: []const []const u8, options: ExecuteOptions, pending: *usize) !void {
+fn sealAndRetireStatementParticipants(delivery: StatementDelivery, participants: []const StatementTarget, ids: []const []const u8, options: ExecuteOptions, pending: *usize) !void {
     var timing = StatementWriteTimer.start();
+    // Never send retirement after an unknown or failed coordinator seal.
+    // Durable recovery will inspect the terminal record and resume in order.
+    try delivery.ordered(participants[0], ids[0..1], options);
+    timing.lap("seal", participants.len);
     // The seal certifies the entire roster. A follower can retire without
     // observing another follower's retirement. Join every dispatched RPC
     // before examining errors or letting the coordinator retire.
@@ -7695,9 +7702,9 @@ fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.Tx
     if (end == participants.len) {
         var pending: usize = 0;
         var completion = options;
-        if (!committed) completion.sealed_retirement = null;
+        if (!committed) completion.statement_retirement = null;
         for (slots) |slot| {
-            if (slot.err != null or slot.propagation_pending) completion.sealed_retirement = null;
+            if (slot.err != null or slot.propagation_pending) completion.statement_retirement = null;
         }
         finishStatementParticipants(worker, txn_id, participants, ids, slots, completion, &pending) catch |err| {
             // The decision has one outstanding delivery barrier. Attribute
@@ -8450,8 +8457,9 @@ fn implementationTests() type {
                     if (self.verify_ids) |canonical| {
                         try std.testing.expectEqualStrings("docs", name);
                         try std.testing.expectEqual(@as([16]u8, @splat(1)), req.txn_id);
-                        try std.testing.expectEqual(canonical.len, req.participants.len);
-                        for (canonical, req.participants) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+                        const expected_ids = if (self.batches == 0) canonical[0..1] else canonical;
+                        try std.testing.expectEqual(expected_ids.len, req.participants.len);
+                        for (expected_ids, req.participants) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
                     }
                     if (self.parallel) |parallel| return parallel.send(group, req.participants.len);
                     if (self.batches < self.order.len) self.order[self.batches] = group;
@@ -8489,15 +8497,15 @@ fn implementationTests() type {
             try finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, ordered_recorder.order[0..4]);
             const Queue = struct {
-                job: ?SealedRetirement = null,
-                fn submit(ptr: *anyopaque, job: *const SealedRetirement) !void {
+                job: ?StatementRetirement = null,
+                fn submit(ptr: *anyopaque, job: *const StatementRetirement) !void {
                     const queue: *@This() = @ptrCast(@alignCast(ptr));
                     if (queue.job != null) return error.ResourceBudgetExceeded;
                     queue.job = job.*;
                 }
             };
             var queue = Queue{};
-            var opt = ExecuteOptions{ .report_post_commit_failure = false, .sealed_retirement = .{ .ptr = &queue, .submit = Queue.submit } };
+            var opt = ExecuteOptions{ .report_post_commit_failure = false, .statement_retirement = .{ .ptr = &queue, .submit = Queue.submit } };
             var failed_seal = Recorder{ .failure = error.ConnectionRefused };
             try std.testing.expectError(error.ConnectionRefused, finishStatementParticipants(failed_seal.worker(), txn, &ordered_members, &roster, &ready, opt, &pending));
             try std.testing.expect(queue.job == null);
@@ -8534,10 +8542,14 @@ fn implementationTests() type {
                 handoff_slots = ready;
             }
             try std.testing.expect(acknowledgeStatementWindow(deferred.worker(), txn, &live_members, &canonical, &handoff_slots, 3, true, opt));
+            // A full queue falls back to the same ordered protocol inline.
+            var saturated = Recorder{};
+            try finishStatementParticipants(saturated.worker(), txn, &live_members, &canonical, &ready, opt, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, saturated.order[0..4]);
             owned_name = "gone".*;
             live_members[1].group_id = 55;
             deferred.verify_ids = &canonical;
-            try std.testing.expectEqual(1, deferred.batches);
+            try std.testing.expectEqual(0, deferred.batches);
             var fallback = Recorder{};
             try finishStatementParticipants(fallback.worker(), txn, &ordered_members, &roster, &ready, opt, &pending);
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, fallback.order[0..4]);
@@ -8545,7 +8557,11 @@ fn implementationTests() type {
             var stopped = std.atomic.Value(bool).init(true);
             try std.testing.expectError(error.DeadlineExceeded, queue.job.?.run(std.testing.allocator, deferred.worker(), null, 1, .none));
             try std.testing.expectError(error.Canceled, queue.job.?.run(std.testing.allocator, deferred.worker(), null, until, .fromAtomic(&stopped)));
-            try std.testing.expectEqual(1, deferred.batches);
+            try std.testing.expectEqual(0, deferred.batches);
+            var uncertain = Recorder{ .failure = error.RaftBatchWriteOutcomeUnknown };
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, queue.job.?.run(std.testing.allocator, uncertain.worker(), null, until, .none));
+            try std.testing.expectEqual(1, uncertain.batches);
+            try std.testing.expectEqual(7, uncertain.order[0]);
             try queue.job.?.run(std.testing.allocator, deferred.worker(), null, until, .none);
             try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, deferred.order[0..4]);
             queue.job = null;

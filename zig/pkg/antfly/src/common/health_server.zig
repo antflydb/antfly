@@ -79,6 +79,7 @@ pub const HealthServer = struct {
     metrics_cache_mutex: std.atomic.Mutex = .unlocked,
     metrics_cache_body: ?[]u8 = null,
     metrics_cache_built_at_ms: u64 = 0,
+    metrics_generation: u64 = 0,
     metrics_cache_refreshing: bool = false,
     metrics_refresh_future: ?Io.Future(void) = null,
     metrics_refresh_stop: std.atomic.Value(bool) = .init(false),
@@ -240,6 +241,10 @@ pub const HealthServer = struct {
     fn metricsResponseCached(self: *HealthServer, ctx: *httpx.Context) !httpx.Response {
         lockAtomic(&self.metrics_cache_mutex);
         const cached = self.metrics_cache_body;
+        // Copy the identity with the bytes. A refresh may replace the
+        // cache as soon as we unlock. Never refresh on the scrape path.
+        const generation = self.metrics_generation;
+        const built_ms = self.metrics_cache_built_at_ms;
         const body_copy = if (cached) |body|
             ctx.allocator.dupe(u8, body) catch |err| {
                 self.metrics_cache_mutex.unlock();
@@ -252,7 +257,12 @@ pub const HealthServer = struct {
         if (body_copy) |body| {
             defer ctx.allocator.free(body);
             var response = try ctx.text(body);
+            errdefer response.deinit();
             try response.headers.set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+            var buf: [20]u8 = undefined;
+            const now_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
+            try response.headers.set("X-Antfly-Metrics-Generation", try std.fmt.bufPrint(&buf, "{d}", .{generation}));
+            try response.headers.set("X-Antfly-Metrics-Age-Ms", try std.fmt.bufPrint(&buf, "{d}", .{now_ms -| built_ms}));
             return response;
         }
 
@@ -298,6 +308,7 @@ pub const HealthServer = struct {
         const old = self.metrics_cache_body;
         self.metrics_cache_body = body;
         self.metrics_cache_built_at_ms = now_ms;
+        self.metrics_generation +%= 1;
         self.metrics_cache_refreshing = false;
         self.metrics_cache_mutex.unlock();
         if (old) |prev| std.heap.page_allocator.free(prev);
@@ -451,7 +462,15 @@ test "health server metrics serves cached payload within ttl" {
     defer resp_b.deinit();
 
     try testing.expectEqualStrings(resp_a.body.?, resp_b.body.?);
+    try testing.expectEqualStrings("1", resp_a.headers.get("X-Antfly-Metrics-Generation").?);
+    try testing.expectEqualStrings("1", resp_b.headers.get("X-Antfly-Metrics-Generation").?);
+    _ = try std.fmt.parseInt(u64, resp_b.headers.get("X-Antfly-Metrics-Age-Ms").?, 10);
     try testing.expectEqual(@as(usize, 1), fake.call_count);
+    try hs.refreshMetricsCacheSync();
+    var refreshed = try hs.executeForTest(.GET, "/metrics");
+    defer refreshed.deinit();
+    try testing.expectEqualStrings("2", refreshed.headers.get("X-Antfly-Metrics-Generation").?);
+    try testing.expectEqualStrings("1", resp_a.headers.get("X-Antfly-Metrics-Generation").?);
 }
 
 test "health server metrics request path does not refresh stale cache" {

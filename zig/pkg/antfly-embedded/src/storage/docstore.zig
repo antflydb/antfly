@@ -5786,6 +5786,16 @@ test "docstore statement timeline retains debt and decisions across abort and re
         try Harness.apply(&store, 2, .{ .prepare = .{ .id = id, .vote = .{ .physical = 1, .proposed = vote, .dependency = baseline } } });
         try Harness.apply(&store, 3, .{ .prepare = .{ .id = other, .vote = .{ .physical = 1, .proposed = later, .dependency = baseline } } });
         try Harness.apply(&store, 4, .{ .commit = .{ .physical = 2, .proposed = T.tick(2), .dependency = baseline } });
+        {
+            var pinned = try store.beginReadTxn();
+            defer pinned.abort();
+            var span: [1]timeline.Interval = undefined;
+            const cut = try owner_state.primary(&pinned, owner, &span);
+            try std.testing.expectEqual(T.tick(2), cut.closed);
+            try std.testing.expectEqual(4, cut.close_position);
+            try std.testing.expectEqual(vote, cut.unresolved_min.?);
+            try std.testing.expectEqual(0, cut.history.len);
+        }
         try Harness.apply(&store, 5, .{ .close = T.tick(6) });
         try Harness.rejected(&store, 6, .{ .commit = .{ .physical = 1, .proposed = T.tick(5), .dependency = baseline } }, error.StaleTimelineAssignment);
         try Harness.rejected(&store, 6, .{ .resolve = .{ .id = id, .commit = baseline } }, error.InvalidTimelineDecision);

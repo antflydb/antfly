@@ -2884,7 +2884,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     break
                 if line.endswith(b"\n"):
                     line = b""
-                elif pending.done():
+                elif pending.done() and crash != "seal":
                     pytest.fail("writer returned before decision crash")
                 else:
                     time.sleep(0.001)
@@ -2896,8 +2896,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             assert b" event=abort" not in evidence
             assert evidence.count(b" event=seal") == int(crash == "seal")
             assert b" event=retire" not in evidence
-            with pytest.raises(requests.ConnectionError):
-                pending.result(timeout=10)
+            # Sealing can now run after the full_index acknowledgment.
+            try:
+                response = pending.result(timeout=10)
+            except requests.ConnectionError:
+                pass
+            else:
+                assert crash == "seal" and response.status_code == 200
+                assert response.json()["status"] == "committed"
         api.s.close()
         api.resume_server()
         if crash == "prepare":
