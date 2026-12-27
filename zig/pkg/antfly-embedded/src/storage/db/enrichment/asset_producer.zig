@@ -216,30 +216,72 @@ pub const ProducerType = enum {
     }
 };
 
+const models = @import("../../../common/model_replacement.zig");
+
+/// A borrowed slot in the parsed adapter. Keep the full configured ID in
+/// the recipe, dispatch receipt and selector, including the connection.
+pub const ModelSpec = struct {
+    kind: ProducerType,
+    provider: []const u8,
+    model: []const u8,
+    adapter: *std.json.Value,
+
+    pub fn init(kind: ProducerType, adapter: *std.json.Value) !ModelSpec {
+        const provider = models.providerName(adapter.*, kind == .decision) orelse return error.InvalidEnrichmentExecutionConfig;
+        const model = models.modelName(adapter.*, switch (kind) {
+            .reader => .reader,
+            .transcriber => .transcriber,
+            .decision => .decision,
+            else => .other,
+        }) orelse return error.InvalidEnrichmentExecutionConfig;
+        return .{ .kind = kind, .provider = provider, .model = model, .adapter = adapter };
+    }
+
+    pub fn replace(self: *ModelSpec, arena: Allocator, next: []const u8) !void {
+        const name = models.replacementName(self.model, next) orelse return error.InvalidEnrichmentExecutionConfig;
+        if (std.mem.eql(u8, self.provider, "antfly")) {
+            if (!immutableAntflyModel(name)) return error.InvalidEnrichmentExecutionConfig;
+        } else if (std.mem.eql(u8, self.provider, "cloudflare")) {
+            const cloudflare = @import("antfly_reader_config").cloudflare;
+            switch (self.kind) {
+                .decision => if (cloudflare.nativeTask(name) != .decide) return error.InvalidEnrichmentExecutionConfig,
+                .extractor => if (cloudflare.nativeTask(name) != .extract) return error.InvalidEnrichmentExecutionConfig,
+                .transcriber => if (!cloudflare.transcriptionModel(name)) return error.InvalidEnrichmentExecutionConfig,
+                else => cloudflare.modelId(name) catch return error.InvalidEnrichmentExecutionConfig,
+            }
+        } else if (std.mem.indexOfScalar(u8, name, '@') != null) return error.InvalidEnrichmentExecutionConfig;
+        try self.adapter.object.put(arena, "model", .{ .string = next });
+        self.model = next;
+    }
+
+    fn digest(self: ModelSpec) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(self.model, &out, .{});
+        return out;
+    }
+};
+
 /// Resolve only the adapter-owned model. Schemas, prompts, endpoints and
 /// credentials are immutable here. Never traverse arbitrary user objects.
-pub fn modelSpec(kind: ProducerType, cfg: std.json.Value) !std.json.Value {
-    if (cfg != .object) return error.InvalidEnrichmentExecutionConfig;
+pub fn modelSpec(kind: ProducerType, cfg: *std.json.Value) !ModelSpec {
+    if (cfg.* != .object) return error.InvalidEnrichmentExecutionConfig;
     const inner = switch (kind) {
-        .decision => cfg.object.get("decider") orelse return error.InvalidEnrichmentExecutionConfig,
+        .decision => cfg.object.getPtr("decider") orelse return error.InvalidEnrichmentExecutionConfig,
         .generator, .reader, .transcriber, .extractor => cfg,
         else => return error.InvalidEnrichmentExecutionConfig,
     };
-    if (!@import("../../../common/model_replacement.zig").compatible(inner)) return error.InvalidEnrichmentExecutionConfig;
-    const generator = inner.object.get("generator") orelse .null;
-    const spec = if (generator == .null) inner else generator;
-    if (spec != .object) return error.InvalidEnrichmentExecutionConfig;
-    const model = spec.object.get("model") orelse return error.InvalidEnrichmentExecutionConfig;
-    const provider = spec.object.get("provider") orelse return error.InvalidEnrichmentExecutionConfig;
-    if (provider != .string or model != .string or model.string.len == 0) return error.InvalidEnrichmentExecutionConfig;
-    return spec;
+    if (!models.compatible(inner.*)) return error.InvalidEnrichmentExecutionConfig;
+    if (kind == .decision or kind == .generator or kind == .extractor) {
+        if (inner.object.getPtr("generator")) |generator| {
+            if (generator.* != .null) return ModelSpec.init(.generator, generator);
+        }
+    }
+    return ModelSpec.init(kind, inner);
 }
 
-pub fn invocationDigest(kind: ProducerType, cfg: std.json.Value) ?[32]u8 {
+fn invocationDigest(kind: ProducerType, cfg: *std.json.Value) ?[32]u8 {
     const spec = modelSpec(kind, cfg) catch return null;
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(spec.object.get("model").?.string, &out, .{});
-    return out;
+    return spec.digest();
 }
 
 // Keep the original 32-byte input digest as the cache key. The suffix
@@ -326,26 +368,24 @@ pub const ModelReceipt = struct {
     }
 };
 
-pub fn applyBinding(alloc: Allocator, producer: *ProducerConfig, execution: []const u8) !void {
-    if (execution.len == 0) return;
-    const policy = try @import("execution_policy.zig").parseExecutionPolicyJson(alloc, execution);
-    const name = policy.invocation_model orelse return;
-    const model = name.slice();
-    const cfg = try std.json.parseFromSlice(std.json.Value, alloc, producer.config_json, .{});
-    defer cfg.deinit();
-    var spec = try modelSpec(producer.type, cfg.value);
-    if (!@import("../../../common/model_replacement.zig").sameConnection(spec.object.get("model").?.string, model)) return error.InvalidEnrichmentExecutionConfig;
-    if (std.mem.eql(u8, spec.object.get("provider").?.string, "antfly")) {
-        if (!immutableAntflyModel(model)) return error.InvalidEnrichmentExecutionConfig;
-    } else if (std.mem.indexOfScalar(u8, model, '@') != null) return error.InvalidEnrichmentExecutionConfig;
-    spec.object.getPtr("model").?.* = .{ .string = model };
-    const result = try std.json.Stringify.valueAlloc(alloc, cfg.value, .{});
-    alloc.free(producer.config_json);
-    producer.config_json = result;
-    producer.invocation_digest = invocationDigest(producer.type, cfg.value);
-}
+/// Carry just the numeric limits used during batching. Model names
+/// belong to the resolved adapter, never a second per-row policy copy.
+pub const BatchLimits = struct {
+    batch_items: ?usize = null,
+    batch_bytes: ?usize = null,
+    max_encoded_bytes_per_attachment: ?usize = null,
+
+    pub fn fromPolicy(policy: *const @import("execution_policy.zig").ExecutionPolicy) BatchLimits {
+        return .{
+            .batch_items = policy.batch_items,
+            .batch_bytes = policy.batch_bytes,
+            .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+        };
+    }
+};
 
 pub const ProducerConfig = struct {
+    limits: BatchLimits = .{},
     invocation_digest: ?[32]u8 = null,
     type: ProducerType = .copy,
     config_json: []const u8 = "",
@@ -357,9 +397,42 @@ pub const ProducerConfig = struct {
 };
 
 pub fn parseProducerConfig(alloc: Allocator, raw: []const u8) !ProducerConfig {
+    return parseInvocation(alloc, raw, "");
+}
+
+/// The active batch already owns the resolved adapter for matching
+/// requests. Copy its final bytes before append can flush the batch.
+/// A managed producer can have a separate, mutable execution override.
+pub fn parseBatchProducer(alloc: Allocator, request: @import("enrichment_types.zig").GeneratedEnrichmentRequest, items: anytype) !ProducerConfig {
+    if (items.len != 0) {
+        const prior = &items[0];
+        const artifact = @import("enrichment_types.zig").requestArtifactName;
+        const name = artifact(request);
+        if (!@import("../../../privacy/document.zig").isArtifactName(name) and
+            std.mem.eql(u8, name, artifact(prior.request)) and
+            std.mem.eql(u8, request.execution_json, prior.request.execution_json) and
+            std.mem.eql(u8, request.producer_json, prior.request.producer_json))
+        {
+            return .{
+                .type = prior.producer_type,
+                .config_json = try alloc.dupe(u8, prior.config_json),
+                .invocation_digest = prior.invocation_digest,
+                .limits = prior.limits,
+            };
+        }
+    }
+    return parseInvocation(alloc, request.producer_json, request.execution_json);
+}
+
+/// Resolve the model and output budget on the same tree before encoding
+/// the adapter once. Fingerprints still use the original recipe. Document
+/// extraction applies its own per-role policy after parsing the routes.
+pub fn parseInvocation(alloc: Allocator, raw: []const u8, execution_json: []const u8) !ProducerConfig {
     if (raw.len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    // A model overlay never interprets schema bounds or other numbers.
+    // Preserve their literal values until the owning adapter parses them.
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidAssetProducerConfig;
 
@@ -367,7 +440,25 @@ pub fn parseProducerConfig(alloc: Allocator, raw: []const u8) !ProducerConfig {
     if (type_value != .string) return error.InvalidAssetProducerConfig;
     const producer_type = ProducerType.parse(type_value.string) orelse return error.InvalidAssetProducerConfig;
 
-    const config_value = parsed.value.object.get("config") orelse .null;
+    var config_value = parsed.value.object.get("config") orelse .null;
+    const execution = @import("execution_policy.zig");
+    const policy = if (producer_type == .document_extraction or execution_json.len == 0)
+        execution.ExecutionPolicy{}
+    else
+        try execution.parseExecutionPolicyJson(alloc, execution_json);
+    if (producer_type == .reader or producer_type == .generator) {
+        if (policy.max_output_tokens_per_item) |budget| {
+            if (config_value != .object) return error.InvalidEnrichmentExecutionConfig;
+            const target = if (producer_type == .generator) config_value.object.getPtr("generator") orelse &config_value else &config_value;
+            try execution.setOutputTokenBudget(parsed.arena.allocator(), target, budget);
+        }
+    }
+    const digest = if (policy.invocation_model) |*name| blk: {
+        var spec = try modelSpec(producer_type, &config_value);
+        try spec.replace(parsed.arena.allocator(), name.slice());
+        break :blk spec.digest();
+    } else invocationDigest(producer_type, &config_value);
+
     const config_json = if (config_value == .null)
         ""
     else
@@ -376,7 +467,8 @@ pub fn parseProducerConfig(alloc: Allocator, raw: []const u8) !ProducerConfig {
     return .{
         .type = producer_type,
         .config_json = config_json,
-        .invocation_digest = invocationDigest(producer_type, config_value),
+        .invocation_digest = digest,
+        .limits = BatchLimits.fromPolicy(&policy),
     };
 }
 
@@ -1757,14 +1849,146 @@ test "asset producer preserves legacy native batch under request context" {
     try std.testing.expectEqual(@as(usize, 2), probe.batch_calls);
 }
 
+test "content aware OCR rotation follows reader and transcriber dispatch defaults" {
+    const a = std.testing.allocator;
+    const policy =
+        \\{"invocation_model":"next"}
+    ;
+    inline for (.{
+        .{ "reader", "openai", "gpt-4.1-mini" },
+        .{ "reader", "vertex", "gemini-2.5-flash" },
+        .{ "transcriber", "openai", "whisper-1" },
+        .{ "transcriber", "vertex", "latest_long" },
+    }) |case| {
+        const prefix = "{\"type\":\"" ++ case[0] ++ "\",\"config\":{\"provider\":\"" ++ case[1] ++ "\"";
+        const expected = "{\"provider\":\"" ++ case[1] ++ "\",\"model\":\"next\"}";
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(case[2], &digest, .{});
+        for ([_][]const u8{ prefix ++ "}}", prefix ++ ",\"model\":null}}" }) |recipe| {
+            var original = try parseProducerConfig(a, recipe);
+            defer original.deinit(a);
+            try std.testing.expectEqual(@as(?[32]u8, digest), original.invocation_digest);
+            var rotated = try parseInvocation(a, recipe, policy);
+            defer rotated.deinit(a);
+            try std.testing.expectEqualStrings(expected, rotated.config_json);
+        }
+    }
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseInvocation(a,
+        \\{"type":"reader","config":{"provider":"apple"}}
+    , policy));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseInvocation(a,
+        \\{"type":"generator","config":{"provider":"openai"}}
+    , policy));
+}
+
+test "content aware OCR model rotation attributes the adapter before and after replacement" {
+    const a = std.testing.allocator;
+    const pin = "@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    inline for (.{
+        .{ .kind = "decision", .config = .{ .decider = .{ .model = "org/old" ++ pin } }, .next = "org/new" ++ pin },
+        .{ .kind = "decision", .config = .{ .decider = .{ .provider = "cloudflare", .model = "@cf/cloudflare/clef" } }, .next = "@cf/cloudflare/clef-flash" },
+        .{ .kind = "decision", .config = .{ .decider = .{ .decision_method = "generated", .generator = .{ .provider = "cloudflare", .model = "@cf/owner/old" } } }, .next = "@hf/owner/next" },
+        .{ .kind = "reader", .config = .{ .provider = "antfly", .model = "connections/review/models/org/old" ++ pin }, .next = "connections/review/models/org/new" ++ pin },
+    }) |case| {
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .type = case.kind, .config = case.config }, .{});
+        defer a.free(raw);
+        var recipe = try parseProducerConfig(a, raw);
+        defer recipe.deinit(a);
+        const original = recipe.invocation_digest.?;
+        const policy = try std.json.Stringify.valueAlloc(a, .{ .invocation_model = case.next }, .{});
+        defer a.free(policy);
+        var updated = try parseInvocation(a, raw, policy);
+        defer updated.deinit(a);
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(case.next, &expected, .{});
+        try std.testing.expect(!std.mem.eql(u8, &expected, &original));
+        try std.testing.expectEqual(expected, updated.invocation_digest.?);
+    }
+}
+
+test "content aware OCR generator rotation preserves the OpenAI completion token field" {
+    const a = std.testing.allocator;
+    const adapter =
+        \\{"provider":"openai","model":"old","max_completion_tokens":9}
+    ;
+    const policy =
+        \\{"invocation_model":"new","max_output_tokens_per_item":73}
+    ;
+    inline for (.{ adapter, "{\"generator\":" ++ adapter ++ "}" }) |cfg| {
+        var resolved = try parseInvocation(a, "{\"type\":\"generator\",\"config\":" ++ cfg ++ "}", policy);
+        defer resolved.deinit(a);
+        var parsed = try @import("../../../generating/producer_config.zig").parse(a, resolved.config_json);
+        defer parsed.deinit(a);
+        try std.testing.expectEqualStrings("new", parsed.generator.model);
+        try std.testing.expectEqual(@as(?i64, 73), parsed.generator.max_completion_tokens);
+    }
+}
+
+test "content aware OCR invocation batches resolve once and own the selected adapter across flush" {
+    const Case = struct {
+        const raw =
+            \\{"type":"generator","config":{"generator":{"provider":"vertex","model":"old","max_tokens":9},"output_schema":{"model":"unchanged","minimum":1e-400,"maximum":1.0000000000000001}}}
+        ;
+        const policy =
+            \\{"invocation_model":"new","max_output_tokens_per_item":73,"batch_items":7,"batch_bytes":8192,"max_encoded_bytes_per_attachment":128}
+        ;
+        const expected =
+            \\{"generator":{"provider":"vertex","model":"new","max_tokens":73},"output_schema":{"model":"unchanged","minimum":1e-400,"maximum":1.0000000000000001}}
+        ;
+
+        fn run(a: Allocator) !void {
+            const request = @import("enrichment_types.zig").GeneratedEnrichmentRequest{
+                .kind = .asset,
+                .index_name = "summary",
+                .source_field = "body",
+                .doc_key = "one",
+                .producer_json = raw,
+                .execution_json = policy,
+            };
+            var buf: [expected.len]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&buf);
+            var second = blk: {
+                var first = try parseInvocation(a, raw, policy);
+                defer first.deinit(a);
+                try std.testing.expectEqualStrings(expected, first.config_json);
+                const prior = .{
+                    .request = request,
+                    .producer_type = first.type,
+                    .config_json = first.config_json,
+                    .invocation_digest = first.invocation_digest,
+                    .limits = first.limits,
+                };
+                var next = request;
+                next.doc_key = "two";
+                next.execution_json = "{}";
+                var other = try parseBatchProducer(a, next, &[_]@TypeOf(prior){prior});
+                defer other.deinit(a);
+                try std.testing.expectEqual(@as(?usize, null), other.limits.batch_items);
+                try std.testing.expect(!std.meta.eql(first.invocation_digest, other.invocation_digest));
+                next.execution_json = policy;
+                // An exact hit only needs space for its own final bytes.
+                break :blk try parseBatchProducer(fixed.allocator(), next, &[_]@TypeOf(prior){prior});
+            };
+            defer second.deinit(fixed.allocator());
+            try std.testing.expectEqualStrings(expected, second.config_json);
+            try std.testing.expectEqual(@as(?usize, 7), second.limits.batch_items);
+            try std.testing.expectEqual(@as(?usize, 8192), second.limits.batch_bytes);
+            try std.testing.expectEqual(@as(?usize, 128), second.limits.max_encoded_bytes_per_attachment);
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash("new", &hash, .{});
+            try std.testing.expectEqual(hash, second.invocation_digest.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
 test "content aware OCR model receipts bind the invoked adapter and output" {
     const a = std.testing.allocator;
     const recipe =
         \\{"type":"generator","config":{"generator":{"provider":"vertex","model":"old","api_url":"https://example.test"},"output_schema":{"model":"unchanged"}}}
     ;
-    var producer = try parseProducerConfig(a, recipe);
+    var producer = try parseInvocation(a, recipe, "{\"invocation_model\":\"new\"}");
     defer producer.deinit(a);
-    try applyBinding(a, &producer, "{\"invocation_model\":\"new\"}");
     try std.testing.expectEqualStrings("{\"generator\":{\"provider\":\"vertex\",\"model\":\"new\",\"api_url\":\"https://example.test\"},\"output_schema\":{\"model\":\"unchanged\"}}", producer.config_json);
     var receipt = ModelReceipt{};
     const input: [32]u8 = @splat(44);
@@ -1811,5 +2035,5 @@ test "content aware OCR model receipts bind the invoked adapter and output" {
     try std.testing.expectEqual(output, ModelReceipt.completedOutput(completed, &token).?);
     try std.testing.expect(ModelReceipt.completedOutput(completed, &input) == null);
     try std.testing.expect(ModelReceipt.attributedOutput(completed[0..100], &digest) == null);
-    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, applyBinding(a, &producer, "{\"invocation_model\":\"new@fake\"}"));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseInvocation(a, recipe, "{\"invocation_model\":\"new@fake\"}"));
 }

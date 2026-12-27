@@ -1370,6 +1370,95 @@ def _activate_ordered_generator(api, path, rotate, revision):
     assert job["reprocessed"] == 0 and job["failed"] == 0, job
 
 
+@pytest.mark.parametrize(
+    "decider,original,replacement,invalid",
+    [
+        ({"provider": "jev"}, None, "jev-v2", ["connections/other/models/jev"]),
+        (
+            {},
+            "org/old@" + "a" * 40,
+            "org/new@" + "b" * 40,
+            ["org/not-pinned", "org/new@fake", "org/../bad"],
+        ),
+        (
+            {"provider": "cloudflare", "account_id": "account"},
+            "@cf/cloudflare/clef",
+            "@cf/cloudflare/clef-flash",
+            ["@cf/cloudflare/clairic", "@cf/cloudflare/bogus", "clef"],
+        ),
+        (
+            {"provider": "cloudflare"},
+            "connections/review/models/@cf/cloudflare/clef",
+            "connections/review/models/@cf/cloudflare/clef-flash",
+            [
+                "connections/other/models/@cf/cloudflare/clef-flash",
+                "connections/review/models/@cf/cloudflare/clairic",
+                "@cf/cloudflare/clef-flash",
+            ],
+        ),
+        (
+            {"provider": "antfly"},
+            "connections/review/models/org/old@" + "a" * 40,
+            "connections/review/models/org/new@" + "b" * 40,
+            ["connections/review/models/org/new", "org/new@" + "b" * 40],
+        ),
+    ],
+)
+def test_classifier_rotation_respects_provider_and_model_contract(
+    stateful_api, decider, original, replacement, invalid
+):
+    api = stateful_api
+    table = f"classifier_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, "suggestion") + "/enrichment"
+    producer = {
+        "type": "decision",
+        "config": {
+            "version": "v1",
+            "decider": decider if original is None else {**decider, "model": original},
+            "questions": [
+                {
+                    "name": "answer",
+                    "type": "choice",
+                    "instructions": "Choose.",
+                    "choices": [{"value": "a"}, {"value": "b"}],
+                }
+            ],
+        },
+    }
+    api.put(
+        path,
+        {
+            "kind": "asset",
+            "field": "body",
+            "content_type": "application/json",
+            "producer": producer,
+        },
+    )
+
+    def rotate(model):
+        return api._request(
+            "PATCH",
+            path,
+            {
+                "role": "classifier",
+                "provider": decider.get("provider", "antfly"),
+                "model": model,
+                "reprocess": {"selection": "previous_model"},
+            },
+        )
+
+    # Empty table. Check admission, persistence and idempotence without a provider.
+    for model in invalid:
+        response = rotate(model)
+        assert response.status_code == 400, (model, response.text)
+    assert rotate(original or "jev-latest").status_code == 200
+    response = rotate(replacement)
+    assert response.status_code == 202, response.text
+    assert response.json()["selection"] == "previous_model"
+    assert rotate(replacement).status_code == 200
+
+
 def _rotation_generator_config(server, model):
     return {
         "kind": "asset",
@@ -1687,6 +1776,165 @@ def test_generator_rotation_superseded_by_explicit_producer(
     stale = api._request("POST", endpoint + "/advance", {})
     assert stale.status_code == 400, stale.text
     assert api.get(endpoint)["phase"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "provider,budget_field",
+    [("antfly", "max_tokens"), ("openai", "max_completion_tokens")],
+)
+def test_generator_rotation_preserves_nested_adapter_budget(
+    stateful_api, pdf_ocr_e2e_server, provider, budget_field
+):
+    api = stateful_api
+    server = pdf_ocr_e2e_server
+    table = f"nested_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, "advice")
+    config = _rotation_generator_config(server, "acme/rotate@" + "a" * 40)
+    adapter = config["producer"]["config"]
+    adapter[budget_field] = 9
+    if provider == "openai":
+        adapter.update(provider=provider, model="old", api_url=server.base_url + "/v1")
+    config["producer"]["config"] = {"generator": adapter}
+    config["execution"] = {"max_output_tokens_per_item": 73}
+    api.put(path + "/enrichment", config)
+    server.generator_model = (
+        "acme/rotate@" + "b" * 40 if provider == "antfly" else "new"
+    )
+    response = api._request(
+        "PATCH",
+        path + "/enrichment",
+        {
+            "role": "generator",
+            "model": server.generator_model,
+            "provider": provider,
+            "reprocess": {"selection": "incomplete"},
+        },
+    )
+    assert response.status_code == 202, response.text
+    endpoint = path + f"/reprocess-jobs/{response.json()['job_id']}/advance"
+    assert _advance_generator_job(api, endpoint)["scanned"] == 0
+    api.batch_write(
+        table,
+        inserts={"one": {"body": "one"}, "two": {"body": "two"}},
+        sync_level="full_index",
+    )
+    assert wait_until(lambda: len(server.generator_calls) >= 2, timeout_s=20)
+    assert [(c["model"], c.get(budget_field)) for c in server.generator_calls] == [
+        (server.generator_model, 73),
+        (server.generator_model, 73),
+    ]
+
+
+def test_transcriber_rotation_validates_the_dispatch_model(stateful_api):
+    api = stateful_api
+    table = f"speech_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+
+    def install(name, config):
+        path = _table_artifact_path(table, name) + "/enrichment"
+        api.put(
+            path,
+            {
+                "kind": "asset",
+                "field": "audio",
+                "content_type": "text/plain",
+                "producer": {"type": "transcriber", "config": config},
+            },
+        )
+
+        def rotate(model):
+            return api._request(
+                "PATCH",
+                path,
+                {
+                    "role": "transcriber",
+                    "provider": config["provider"],
+                    "model": model,
+                    "reprocess": {"selection": "incomplete"},
+                },
+            )
+
+        return rotate
+
+    current = "@cf/openai/whisper-large-v3-turbo"
+    cloudflare = install(
+        "speech",
+        {"provider": "cloudflare", "account_id": "account", "model": current},
+    )
+    unsupported = cloudflare("@cf/cloudflare/clef")
+    assert unsupported.status_code == 400, unsupported.text
+    assert cloudflare(current).status_code == 200
+    openai = install("speech2", {"provider": "openai", "model": None})
+    assert openai("whisper-1").status_code == 200
+    assert openai("gpt-4o-transcribe").status_code == 202
+
+
+def test_reader_rotation_uses_provider_default(stateful_api, pdf_ocr_e2e_server):
+    api = stateful_api
+    server = pdf_ocr_e2e_server
+    table = f"default_reader_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, "word")
+    api.put(
+        path + "/enrichment",
+        {
+            "kind": "asset",
+            "field": "media",
+            "content_type": "text/plain",
+            "producer": {
+                "type": "reader",
+                "config": {
+                    "provider": "openai",
+                    "base_url": server.base_url + "/v1",
+                    "api_key": "test",
+                },
+            },
+        },
+    )
+    image = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+        "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+
+    def read(key):
+        url = _document_artifact_path(table, key, "word") + "?detail=raw"
+        response = api._request("GET", url)
+        return response.json()["manifest_json"] if response.ok else None
+
+    def rotate(model):
+        return api._request(
+            "PATCH",
+            path + "/enrichment",
+            {
+                "role": "reader",
+                "provider": "openai",
+                "model": model,
+                "reprocess": {"selection": "previous_model"},
+            },
+        )
+
+    server.generator_text = "original"
+    api.batch_write(table, inserts={"one": {"media": image}}, sync_level="write")
+    assert wait_until(lambda: read("one") == "original", timeout_s=30)
+    default = "gpt-4.1-mini"
+    assert [c["model"] for c in server.generator_calls] == [default]
+    unchanged = rotate(default)
+    assert unchanged.status_code == 200, unchanged.text
+    server.generator_text = "updated"
+    response = rotate("replacement")
+    assert response.status_code == 202, response.text
+    endpoint = path + f"/reprocess-jobs/{response.json()['job_id']}/advance"
+    job = _advance_generator_job(api, endpoint)
+    # A first ordered publication predates the attribution protocol.
+    selected = 0 if api.uses_stateful_raft else 1
+    assert job["reprocessed"] == selected and job["skipped"] == 1 - selected, job
+    api.batch_write(table, inserts={"two": {"media": image}}, sync_level="write")
+    assert wait_until(lambda: read("two") == "updated", timeout_s=30)
+    assert read("one") == ("updated" if selected else "original")
+    assert [c["model"] for c in server.generator_calls] == [default] + [
+        "replacement"
+    ] * (1 + selected)
 
 
 def test_generator_rotation_preserves_the_initial_baseline(

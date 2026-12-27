@@ -91,24 +91,23 @@ pub fn validatePublicConfig(alloc: Allocator, cfg: types.EnrichmentConfig) !void
         }
         if (execution.ocr_reader_model != null or execution.ocr_recovery_model != null or execution.ocr_detector_model != null or execution.invocation_model != null) {
             if (cfg.kind != .asset) return error.InvalidEnrichmentExecutionConfig;
-            var recipe = try asset_producer.parseProducerConfig(alloc, cfg.producer_json);
-            defer recipe.deinit(alloc);
             const raw = try std.json.Stringify.valueAlloc(alloc, execution, .{});
             defer alloc.free(raw);
+            var recipe = try asset_producer.parseInvocation(alloc, cfg.producer_json, raw);
+            defer recipe.deinit(alloc);
             if (recipe.type == .document_extraction) {
                 var config = try document_extraction.parseConfig(alloc, recipe.config_json);
                 defer config.deinit(alloc);
                 try document_extraction.applyExecutionPolicy(alloc, &config, raw);
             } else {
-                if (execution.ocr_reader_model != null or execution.ocr_recovery_model != null or execution.ocr_detector_model != null or
+                if (recipe.type == .copy or execution.ocr_reader_model != null or execution.ocr_recovery_model != null or execution.ocr_detector_model != null or
                     @import("../../../privacy/document.zig").isArtifactName(cfg.name)) return error.InvalidEnrichmentExecutionConfig;
-                try asset_producer.applyBinding(alloc, &recipe, raw);
-                var arena = std.heap.ArenaAllocator.init(alloc);
-                defer arena.deinit();
-                const a = arena.allocator();
-                const cfg_value = try std.json.parseFromSliceLeaky(std.json.Value, a, recipe.config_json, .{});
-                const updated = try std.json.Stringify.valueAlloc(a, .{ .type = @tagName(recipe.type), .config = cfg_value }, .{});
-                try validateAssetProducerConfig(alloc, updated);
+                // Provider capability errors in the effective recipe are
+                // invalid bindings. Preserve allocation failures as such.
+                validateParsedAssetProducer(alloc, recipe) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidEnrichmentExecutionConfig,
+                };
             }
         }
         if (execution.max_encoded_bytes_per_attachment == 0) return error.InvalidEnrichmentExecutionConfig;
@@ -217,6 +216,10 @@ pub fn validateAssetProducerConfig(alloc: Allocator, raw: []const u8) !void {
         else => return error.InvalidAssetProducerConfig,
     };
     defer producer.deinit(alloc);
+    try validateParsedAssetProducer(alloc, producer);
+}
+
+fn validateParsedAssetProducer(alloc: Allocator, producer: asset_producer.ProducerConfig) !void {
     if (producer.type == .media_output) {
         var config = try @import("media_output.zig").parse(alloc, producer.config_json);
         defer config.deinit();

@@ -142,12 +142,25 @@ pub fn withGenerationBudgetAlloc(alloc: Allocator, config_json: []const u8, exec
     return withOutputTokenBudgetAlloc(alloc, config_json, (try parseExecutionPolicyJson(alloc, execution_json)).max_output_tokens_per_item);
 }
 
+/// Apply to the adapter itself, before taking any model pointer. A put
+/// may grow the object. OpenAI forbids sending both token fields.
+pub fn setOutputTokenBudget(arena: Allocator, adapter: *std.json.Value, budget: u32) !void {
+    if (adapter.* != .object) return error.InvalidEnrichmentExecutionConfig;
+    if (adapter.object.getPtr("max_completion_tokens")) |completion| {
+        if (completion.* != .null) {
+            completion.* = .{ .integer = budget };
+            return;
+        }
+    }
+    try adapter.object.put(arena, "max_tokens", .{ .integer = budget });
+}
+
 pub fn withOutputTokenBudgetAlloc(alloc: Allocator, config_json: []const u8, max_tokens: ?u32) !?[]u8 {
     const budget = max_tokens orelse return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{ .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidEnrichmentExecutionConfig;
-    try parsed.value.object.put(parsed.arena.allocator(), "max_tokens", .{ .integer = budget });
+    try setOutputTokenBudget(parsed.arena.allocator(), parsed.value.object.getPtr("generator") orelse &parsed.value, budget);
     return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
 }
 

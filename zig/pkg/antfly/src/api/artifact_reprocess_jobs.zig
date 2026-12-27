@@ -1454,13 +1454,13 @@ pub const ModelChange = struct {
         const raw = try text(item, "producer_json");
         const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
         const kind = try text(recipe, "type");
-        const cfg = recipe.object.get("config") orelse return error.InvalidModel;
+        var cfg = recipe.object.get("config") orelse return error.InvalidModel;
         if (cfg != .object) return error.InvalidModel;
         const pdf = std.mem.eql(u8, kind, "document_extraction");
         const Rotation = db_mod.types.ModelRotation;
         var slot: u8 = Rotation.invocation;
         var original: []const u8 = undefined;
-        var spec: std.json.Value = undefined;
+        var provider_name: []const u8 = undefined;
         var visual_provider: ?[]const u8 = null;
         var visual_registry = false;
         if (pdf and self.role != .transcriber) {
@@ -1478,11 +1478,12 @@ pub const ModelChange = struct {
                 .detector => Rotation.detector,
                 else => return error.InvalidModel,
             };
-            spec = switch (slot) {
+            const spec = switch (slot) {
                 1 => ocr.object.get("recovery_generator") orelse primary,
                 Rotation.detector => ocr.object.get("detector") orelse return error.InvalidModel,
                 else => primary,
             };
+            provider_name = try text(spec, "provider");
             original = if (slot == 1 and !ocr.object.contains("recovery_generator")) try text(ocr, "recovery_model") else try text(spec, "model");
             if (visual and !std.mem.eql(u8, self.provider, "antfly")) {
                 if (self.role != .captioner or self.revision == null) return error.InvalidModel;
@@ -1494,7 +1495,9 @@ pub const ModelChange = struct {
             if (pdf) {
                 const audio = cfg.object.get("transcription") orelse return error.InvalidModel;
                 if (audio != .object) return error.InvalidModel;
-                spec = audio.object.get("transcriber") orelse return error.InvalidModel;
+                const spec = audio.object.get("transcriber") orelse return error.InvalidModel;
+                provider_name = try text(spec, "provider");
+                original = try text(spec, "model");
             } else {
                 const compatible = switch (self.role) {
                     .classifier => std.mem.eql(u8, kind, "decision"),
@@ -1503,14 +1506,13 @@ pub const ModelChange = struct {
                     else => false,
                 };
                 if (!compatible) return error.InvalidModel;
-                const inner = if (self.role == .classifier) cfg.object.get("decider") orelse return error.InvalidModel else cfg;
-                if (inner != .object) return error.InvalidModel;
-                const generator = inner.object.get("generator") orelse .null;
-                spec = if (generator == .null) inner else generator;
+                const assets = @import("antfly_local_sources").storage_db_enrichment_asset_producer;
+                const spec = assets.modelSpec(assets.ProducerType.parse(kind) orelse return error.InvalidModel, &cfg) catch return error.InvalidModel;
+                original = spec.model;
+                provider_name = spec.provider;
             }
-            original = try text(spec, "model");
         }
-        if (!std.mem.eql(u8, try text(spec, "provider"), self.provider)) return error.ProviderMismatch;
+        if (!std.mem.eql(u8, provider_name, self.provider)) return error.ProviderMismatch;
         const key: []const u8 = switch (slot) {
             0 => "ocr_reader_model",
             1 => "ocr_recovery_model",

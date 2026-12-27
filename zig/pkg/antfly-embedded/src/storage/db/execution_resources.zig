@@ -1593,6 +1593,10 @@ pub const NeighborContextReplayHints = struct {
 };
 
 pub const PrecomputeAssetProducerBatchItem = struct {
+    limits: asset_producer_mod.BatchLimits = .{},
+    /// Prefix total through this item. The active batch is append-only
+    /// until flush, so admission never needs to rescan earlier items.
+    batch_bytes: usize = 0,
     request: enrichment_types.GeneratedEnrichmentRequest,
     producer_type: asset_producer_mod.ProducerType,
     config_json: []u8,
@@ -1606,6 +1610,7 @@ pub const PrecomputeAssetProducerBatchItem = struct {
     pub fn asRequest(self: *const @This()) asset_producer_mod.Request {
         return .{
             .producer_type = self.producer_type,
+            .max_encoded_bytes_per_attachment = self.limits.max_encoded_bytes_per_attachment,
             .config_json = self.config_json,
             .source_text = self.source_text,
             .source_parts_json = self.source_parts_json,

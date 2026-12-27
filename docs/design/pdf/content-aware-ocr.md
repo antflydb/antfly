@@ -579,7 +579,10 @@ support a literal match. Require complete, warning-free output from
 the pinned reader, acceptable text quality on both sides, and confidence
 of 0.70 through 1.00 for every reported score on the result, document
 or individual regions. The response and page model names must agree with
-the request, including any reported revision. An older image response can
+the request, including any reported revision. For a managed connection,
+compare the reported model with the pin sent to the provider. The receipt
+and replay selector retain the full connection-qualified ID.
+An older image response can
 omit status if its enclosing read completed. Nonempty findings, explicit
 origins other than transcription on the reading or its regions, and
 conflicting or composite attribution cannot corroborate the page. Plain lines must match in order, including digits,

@@ -127,10 +127,20 @@ fn credibleLeaf(value: std.json.ObjectMap, reference: []const u8) bool {
     return true;
 }
 
+/// Managed connections send only the provider model. Use that pin for
+/// response checks and retain the full route in the grounding and receipt.
+pub fn readerPin(configured: []const u8) ?[]const u8 {
+    if (configured.len > 512) return null;
+    const route = @import("../../../common/config.zig").InferenceModelReference.parse(configured) catch return null;
+    const model = if (route) |ref| ref.model else configured;
+    return if (registry.immutableAntflyModel(model)) model else null;
+}
+
 // Only a complete leaf read can corroborate the native layer. A pinned
 // invocation may have no document metadata. If present, that metadata must
 // agree and must not attribute any range to a different or unknown reader.
-pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference: []const u8, text: []const u8) !bool {
+pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, configured: []const u8, text: []const u8) !bool {
+    const reference = readerPin(configured) orelse return false;
     if (!result.contains("completion") or !credibleLeaf(result, reference)) return false;
     if (result.get("regions")) |regions| {
         if (regions != .array) return false;
@@ -265,7 +275,7 @@ fn intact(unit: doc.Unit) bool {
 }
 
 pub fn record(a: std.mem.Allocator, unit: doc.Unit, reader: []const u8, literal: []const u8, base: []const u8) !?[]u8 {
-    if (!intact(unit) or reader.len > 512 or !registry.immutableAntflyModel(reader) or
+    if (!intact(unit) or readerPin(reader) == null or
         !doc.hasMeaningfulOcrContent(literal) or @import("pdf_evidence.zig").hasImageMarkup(literal) or
         !matches(unit.text, literal)) return null;
     const text_hash = digest(unit.text);
@@ -294,7 +304,7 @@ pub fn confirmed(unit: doc.Unit) bool {
     var bounded = std.heap.FixedBufferAllocator.init(&storage);
     const envelope = std.json.parseFromSliceLeaky(struct { embedded_text_proof: Receipt }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
     const proof = envelope.embedded_text_proof;
-    return proof.version == 1 and proof.page == unit.page_number.? and proof.reader.len <= 512 and registry.immutableAntflyModel(proof.reader) and
+    return proof.version == 1 and proof.page == unit.page_number.? and readerPin(proof.reader) != null and
         std.mem.eql(u8, proof.pdf_sha256, unit.source_sha256.?) and doc.isValidSha256Hex(proof.reading_sha256) and
         std.mem.eql(u8, proof.text_sha256, &digest(unit.text)) and std.mem.eql(u8, proof.grounding_sha256, &digest(unit.grounded_page_json.?));
 }
@@ -341,6 +351,8 @@ test "content aware OCR rejects ambiguous and conflicting reader identity" {
         try envelope.put(a, "completion", .{ .string = "complete" });
         try envelope.put(a, "document_json", .{ .string = raw });
         try std.testing.expectEqual(i == 0, try completeRead(a, envelope, model, "text"));
+        try std.testing.expectEqual(i == 0, try completeRead(a, envelope, "connections/vision/models/hf:" ++ model, "text"));
+        try std.testing.expect(!try completeRead(a, envelope, "connections/vision/models/org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "text"));
         try std.testing.expect(!try completeRead(a, envelope, "org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "text"));
     }
 }
