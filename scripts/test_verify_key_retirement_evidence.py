@@ -2763,7 +2763,10 @@ def test_destruction_registry_requires_path_and_pin(
 
 @pytest.fixture
 def voter_plan(inventories, tmp_path, request):
-    count = getattr(request, "param", 3)
+    return add_voter_recovery(inventories, tmp_path, getattr(request, "param", 3))
+
+
+def add_voter_recovery(inventories, tmp_path, count):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     report = reports["local"]
@@ -3097,6 +3100,9 @@ def test_directory_walk_requires_distinct_envelope_files(
         "nested_replaced",
         "nested_added",
         "nested_omitted",
+        "standalone",
+        "standalone_added",
+        "standalone_changed",
     ],
 )
 def test_fleet_compares_directory_walks_without_mount_access(
@@ -3122,6 +3128,18 @@ def test_fleet_compares_directory_walks_without_mount_access(
         root = str(tmp_path / "replica/3")
         second["scope"]["directory_envelope_roots"] = [root]
         mirror["directory_envelope_coverage"][0].update(path=root, envelope_count=1)
+    elif change.startswith("standalone"):
+        # A detached inventory can pin one of the files covered by a
+        # different scope without asserting a complete walk of its own.
+        second["scope"]["directory_envelope_roots"] = []
+        mirror["directory_envelope_coverage"] = []
+        inventory["copies"] = [item]
+        mirror["copies"] = [copy]
+        if change == "standalone_added":
+            item["path"] = "replica/3/extra/directory.key"
+        elif change == "standalone_changed":
+            # The new generation can still use exactly the same wrapping key.
+            item["sha256"] = copy["expected_sha256"] = "ee" * 32
     elif change.startswith("nested"):
         root = str(tmp_path / "replica/3")
         second["scope"]["directory_envelope_roots"] = [root]
@@ -3155,7 +3173,7 @@ def test_fleet_compares_directory_walks_without_mount_access(
         raw
     ).hexdigest()
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
-    if change in ("same", "different_root", "nested"):
+    if change in ("same", "different_root", "nested", "standalone"):
         assert result["status"] == evidence.CLEAR
         return
     assert result["status"] == evidence.UNVERIFIED
@@ -4737,21 +4755,8 @@ def test_fleet_reconciles_checkpoint_manifest_after_rewrap(change, index):
     )
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        "manifest",
-        "blob",
-        "bool",
-        "omission",
-        "unlisted",
-        "wrong-root",
-        "detached",
-        "shared-stream",
-        "no-roots",
-    ],
-)
-def test_replay_native_repository_coverage(inventories, tmp_path, change):
+@pytest.fixture
+def two_generation_repository(inventories, tmp_path):
     plan, reports, write, now = inventories
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = tmp_path / scope["inventory"]
@@ -4838,6 +4843,210 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
         return evidence.reconcile(write(), lambda: now)
 
     assert reconcile()["status"] == evidence.CLEAR
+    return scope, document, report, coverage, catalog, reconcile
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "mirror",
+        "mirror-manifest",
+        "mirror-blob",
+        "mirror-disputed",
+        "mirror-disputed-reverse",
+        "orphan",
+        "extra-orphan",
+        "extra-retiring",
+        "extra-manifest",
+        "extra-lite",
+        "other-root",
+        "wrong-path",
+    ],
+)
+def test_reconcile_unmounted_repository_generations(
+    inventories, tmp_path, two_generation_repository, change
+):
+    plan, reports, write, now = inventories
+    scope, document, report, _, _, _ = two_generation_repository
+    second = deepcopy(scope)
+    second.update(id="external", inventory="external.inventory", report="external.json")
+    second["scope"]["directory_envelope_roots"] = []
+    plan["scopes"].append(second)
+    other = reports["external"] = deepcopy(report)
+    other["directory_envelope_coverage"] = []
+    # The repository retains two generations under the same keys. Its
+    # independently pinned inventories can choose different local refs.
+    items = deepcopy(document["copies"][1:])
+    other["copies"] = other["copies"][1:]
+    for item, row in zip(items, other["copies"], strict=True):
+        item["ref"] = row["ref"] = "other-" + item["ref"]
+    if change == "mirror-manifest":
+        item, row = items[1], other["copies"][1]
+        item["sha256"] = row["manifest_sha256"] = row["expected_sha256"] = "fd" * 32
+        item["manifest_trust"]["signature_set_sha256"] = "fc" * 32
+        row["manifest_trust"] = item["manifest_trust"]
+    if not change.startswith("mirror"):
+        # A standalone archive can confirm an existing orphan, but
+        # cannot retroactively add another generation to this walk.
+        second["scope"]["repository_roots"] = []
+        del other["repository_coverage"]
+        items = items[-1:]
+        other["copies"] = other["copies"][-1:]
+    if change.startswith("mirror-disputed") or change in (
+        "mirror-blob",
+        "extra-orphan",
+        "extra-retiring",
+        "extra-lite",
+    ):
+        alternate = "fa" * 32
+        items[-1].update(path=f"repository/blobs/sha256/{alternate}", sha256=alternate)
+        other["copies"][-1].update(expected_sha256=alternate, object_id="fa" * 16)
+    if change == "extra-lite":
+        items[-1]["format"] = other["copies"][-1]["format"] = "aflite"
+    if change == "extra-manifest":
+        items[-1]["path"] = "repository/manifests/" + items[-1]["sha256"]
+    if change == "other-root":
+        items[-1]["path"] = "detached/blobs/sha256/" + items[-1]["sha256"]
+    if change == "wrong-path":
+        items[-1]["path"] = "repository/blobs/sha256/" + "f3" * 32
+    if change == "extra-retiring":
+        other["copies"][-1].update(wrapping_key_id="old", status="requires_key")
+        other["status"] = evidence.DEPENDENCY
+    raw = json.dumps(dict(version=1, copies=items)).encode()
+    (tmp_path / second["inventory"]).write_bytes(raw)
+    second["inventory_sha256"] = other["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    disputed = {"local", "external"}
+    if change.startswith("mirror-disputed"):
+        # A third scope pins the first root's orphan, omitted by the second.
+        # Conflicting walks must invalidate this pin in either input order.
+        third = deepcopy(scope)
+        third.update(id="partial", inventory="partial.inventory", report="partial.json")
+        third["scope"].update(repository_roots=[], directory_envelope_roots=[])
+        partial = reports["partial"] = deepcopy(report)
+        partial["directory_envelope_coverage"] = []
+        del partial["repository_coverage"]
+        partial["copies"] = partial["copies"][-1:]
+        raw = json.dumps(dict(version=1, copies=document["copies"][-1:])).encode()
+        (tmp_path / third["inventory"]).write_bytes(raw)
+        third["inventory_sha256"] = partial["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        disputed.add("partial")
+        plan["scopes"].append(third)
+        if change.endswith("-reverse"):
+            plan["scopes"].reverse()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if change in ("mirror", "orphan", "other-root"):
+        assert result["status"] == evidence.CLEAR, result
+        manifest_scopes(result)
+        return
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == disputed
+    assert "dependency_manifest" not in result
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    if change == "extra-retiring":
+        old = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert old["dependencies"] == [
+            dict(scope_id="external", ref="other-orphan", format="afe")
+        ]
+
+
+def test_one_key_keeps_each_directory_repository_and_cloud_use(
+    inventories, two_generation_repository, tmp_path
+):
+    local, _, report, _, _, publish = two_generation_repository
+    report["copies"][0].update(wrapping_key_id="old", status="requires_key")
+    for row in report["copies"][1:3]:
+        row["wrappers"][0]["wrapping_key_id"] = "old"
+        row["status"] = "requires_key"
+    report["status"] = evidence.DEPENDENCY
+    assert publish()["status"] == evidence.DEPENDENCY
+    # All live voters recover under the replacement. The retained directory
+    # and both historical generations still use the retiring key.
+    plan, reports, _, _, write, now = add_voter_recovery(inventories, tmp_path, 3)
+
+    # The same managed archive occupies two distinct object versions. Both
+    # roles use the target key, so index both components of each copy.
+    s3 = reports["s3"]
+    entry = next(row for row in plan["scopes"] if row["id"] == "s3")
+    path = tmp_path / entry["inventory"]
+    contents = json.loads(path.read_bytes())
+    contents["copies"].append(dict(contents["copies"][0], version_id="second"))
+    path.write_text(json.dumps(contents))
+    entry["inventory_sha256"] = s3["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    original = s3["copies"][0]
+    original["managed_tables"][0].update(
+        file_wrapping_key_id="old", field_wrapping_key_id="old"
+    )
+    original["required_retiring_keys"] = ["old"]
+    s3["copies"].append(dict(original, version_id="second"))
+    s3["status"] = evidence.DEPENDENCY
+
+    # This scope selects a provider KMS target only. A restore independently
+    # establishes the additional application key needed by this generation.
+    gcs, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    receipt, restored = pin_gcs_lite_recovery(tmp_path, gcs, audit, source)
+    restored["archive"]["wrapping_key_id"] = "old"
+    receipt.write_text(json.dumps(restored))
+    pin = gcs["archive_recoveries"][0]
+    pin["report_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["fleet"]["voter_recovery"]["status"] == "verified"
+    assert result["fleet"]["voter_recovery"]["store_count"] == 3
+    scopes = manifest_scopes(result)
+    old = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+    rows = next(
+        key["resources"]
+        for key in result["dependency_manifest"]["key_index"]
+        if key["key_reference"] == "old"
+    )
+    assert len(rows) == len(old["dependencies"]) == 6
+    assert [
+        len(row["component_indices"]) for row in rows if row["scope_id"] == "s3"
+    ] == [2, 2]
+    assert {
+        row["ref"] for row in old["dependencies"] if row["scope_id"] == local["id"]
+    } == {"generation", "one", "two"}
+    assert {
+        row["version_id"] for row in old["dependencies"] if row["scope_id"] == "s3"
+    } == {"pinned", "second"}
+    assert any(
+        row.get("generation") == source["generation"] and row["scope_id"] == "gcs"
+        for row in old["dependencies"]
+    )
+    assert not scopes["gcs"]["provider_only"]
+
+    pin["report_sha256"] = "ef" * 32
+    blocked = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert blocked["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in blocked
+    remaining = next(row for row in blocked["fleet"]["keys"] if row["key"] == "old")
+    assert remaining["dependencies"] == [
+        row for row in old["dependencies"] if row["scope_id"] != "gcs"
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "manifest",
+        "blob",
+        "bool",
+        "omission",
+        "unlisted",
+        "wrong-root",
+        "detached",
+        "shared-stream",
+        "no-roots",
+    ],
+)
+def test_replay_native_repository_coverage(two_generation_repository, change):
+    scope, document, report, coverage, catalog, reconcile = two_generation_repository
     if change == "manifest":
         coverage["manifest_count"] += 1
     elif change == "blob":

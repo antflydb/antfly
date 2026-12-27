@@ -204,6 +204,7 @@ from recovery.rolling import (
 from recovery.snapshots import (
     EBS,
     GCP_DISK,
+    PAYLOAD_FILES,
     VAULTS,
     MountedGenerations,
     SnapshotPaths,
@@ -1075,23 +1076,29 @@ def conflicting_table_siblings(reports):
     return conflicts
 
 
-def directory_walk_conflicts(reports):
-    """Each counted walk must include every observed envelope under its root."""
-    walks = {}
-    paths = set()
-    for _, _, scan in reports.values():
-        for key, members in scan.envelope_bindings:
-            if isinstance(key, tuple) and key[0] == "directory_walk":
-                walks.setdefault(key[1], []).append(members)
-                paths.update(members)
-    # Visit only ancestors of known paths. Comparing every pair of mounts
-    # would scale quadratically with the number of independent voter roots.
-    conflicts = set()
-    for path in paths:
-        roots = [parent for parent in path.parents if parent in walks]
-        if any(path not in members for root in roots for members in walks[root]):
-            conflicts.update(("directory_walk", root) for root in roots)
-    return conflicts
+def inventory_walk_conflicts(bindings, conflicts):
+    """A complete walk must agree with individually pinned files in other scopes."""
+    # Equal-root membership and exact file digests are already compared by
+    # fleet_status. Look up only ancestors of observed paths, without opening
+    # remote mounts or comparing every pair of independent inventories.
+    for key, digest in bindings.items():
+        if not isinstance(key, tuple):
+            continue
+        if key[0] == "directory_mount":
+            path = key[1]
+            for parent in path.parents:
+                walk = ("directory_walk", parent)
+                if walk in bindings and path not in bindings[walk]:
+                    yield walk
+                    yield key
+        elif key[0] == "repository_member":
+            path = key[1]
+            walk = ("repository_walk", path.parent)
+            if walk in bindings and (
+                key in conflicts or path.name != digest or digest not in bindings[walk]
+            ):
+                yield walk
+                yield key
 
 
 def fleet_status(targets, reports, results, fleet_ciphers=()):
@@ -1107,8 +1114,15 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
         for digest, binding in retained_bindings(*scope):
             if bindings.setdefault(digest, binding) != binding:
                 conflicts.add(digest)
+                if isinstance(digest, tuple) and digest[0] in (
+                    "directory_walk",
+                    "repository_walk",
+                ):
+                    # Independent pins must appear in every complete walk,
+                    # regardless of the order of three or more scopes.
+                    bindings[digest] &= binding
     conflicts.update(predecessor_conflicts(bindings))
-    conflicts.update(directory_walk_conflicts(reports))
+    conflicts.update(inventory_walk_conflicts(bindings, conflicts))
     if conflicts:
         for scope_id, scope in reports.items():
             if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
@@ -1671,6 +1685,7 @@ def match_repository_coverage(
             blobs.setdefault(path.parent.parent.parent, set()).add(path.name)
     if manifests.keys() != {Path(row["path"]) for row in coverage}:
         raise ValueError("native repository roots differ from inventory")
+    bindings = []
     for row in coverage:
         root = Path(row["path"])
         if (
@@ -1685,6 +1700,20 @@ def match_repository_coverage(
             snapshot_paths.register_repository(
                 root, manifests[root], blobs.get(root, ())
             )
+        # A second audit can observe the same counts after replacing one
+        # generation, even under the same key. Bind both complete namespaces,
+        # including orphaned blobs and a repository with no live manifest.
+        for directory, names in (
+            (root / "manifests", manifests[root]),
+            (root / "blobs" / "sha256", blobs.get(root, ())),
+        ):
+            bindings.append(
+                (
+                    ("repository_walk", Path(os.path.abspath(directory))),
+                    frozenset(names),
+                )
+            )
+    return bindings
 
 
 def match_local_inventory(
@@ -1729,15 +1758,26 @@ def match_local_inventory(
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if item["format"] == "directory_key" or (
+            inventory_dir is not None and item["format"] in PAYLOAD_FILES
+        ):
+            path = Path(os.path.abspath((inventory_dir or Path()) / item["path"]))
+            if inventory_dir is not None and (
+                path.parent.name == "manifests"
+                or path.parent.parts[-2:] == ("blobs", "sha256")
+            ):
+                bindings.append((("repository_member", path), item["sha256"]))
         if item["format"] == "directory_key":
             # Replay the authenticated mount policy against the independent
             # physical inventory, including detached and retained generations.
-            parent = Path(
-                os.path.abspath((inventory_dir or Path()) / item["path"])
-            ).parent
             EnvelopeDependency.retained_directory_policy(
-                row, path=parent, owner=item["owner"], required=require_voter_controls
+                row,
+                path=path.parent,
+                owner=item["owner"],
+                required=require_voter_controls,
             )
+            if inventory_dir is not None and path.name == "directory.key":
+                bindings.append((("directory_mount", path), item["sha256"]))
         if raft_packages is not None:
             raft_packages.register(inventory_dir, item)
         if item["format"] == "native_repository":
@@ -1832,7 +1872,7 @@ def match_local_inventory(
             if require_voter_controls or "envelope_count" in coverage:
                 # Reconcile observed walks even in inventory-only plans. A
                 # count alone cannot distinguish two same-sized generations.
-                envelopes = {}
+                envelopes = set()
                 for item in members_in_root:
                     if item["format"] != "directory_key":
                         continue
@@ -1843,7 +1883,7 @@ def match_local_inventory(
                         or path in envelopes
                     ):
                         raise ValueError("invalid or duplicate directory envelope path")
-                    envelopes[path] = item["sha256"]
+                    envelopes.add(path)
                 count = coverage.get("envelope_count")
                 if type(count) is not int or count <= 0 or count != len(envelopes):
                     raise ValueError(
@@ -1852,10 +1892,6 @@ def match_local_inventory(
                 # The same root must have the same membership. Nested walks
                 # may cover a subset, but must agree on every shared file.
                 bindings.append((("directory_walk", root), frozenset(envelopes)))
-                bindings.extend(
-                    (("directory_mount", path), digest)
-                    for path, digest in envelopes.items()
-                )
             if require_voter_controls:
                 for family in VOTER_CONTROL_FAMILIES:
                     refs = check_voter_controls(
@@ -1893,8 +1929,10 @@ def match_local_inventory(
     if coverage := report.get("repository_coverage"):
         if inventory_dir is None:
             raise ValueError("missing native repository inventory location")
-        match_repository_coverage(
-            inventory_dir, expected, copies, coverage, snapshot_paths
+        bindings.extend(
+            match_repository_coverage(
+                inventory_dir, expected, copies, coverage, snapshot_paths
+            )
         )
     # Replay control membership in inventory order. Never modify the supplied
     # evidence when the local auditor invalidates a control or a linked file.
