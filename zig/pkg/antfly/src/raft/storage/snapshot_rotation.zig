@@ -20,6 +20,7 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const RaftOwner = @import("../../storage/replica_protection.zig").Raft;
 const replica = @import("../../replication/replica_root.zig");
 const encrypted = @import("snapshot_payload_encryption.zig");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const Dir = std.Io.Dir;
 const File = std.Io.File;
 const A = std.mem.Allocator;
@@ -40,19 +41,13 @@ pub const Input = struct {
 };
 
 fn requireSameFile(before: File.Stat, after: File.Stat) !void {
-    if (before.kind != after.kind or before.inode != after.inode or before.size != after.size or
-        !std.meta.eql(before.mtime, after.mtime) or !std.meta.eql(before.ctime, after.ctime)) return error.SourceFileChanged;
+    if (!snapshot_files.sameVersion(before, after)) return error.SourceFileChanged;
 }
 
 fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *File.Stat) !File {
-    const info = try dir.statFile(io, name, .{ .follow_symlinks = false });
-    if (info.kind != .file) return error.InvalidSnapshot;
-    if (info.size > limit) return error.SnapshotPayloadTooLarge;
-    const file = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
-    errdefer file.close(io);
-    try requireSameFile(info, try file.stat(io));
-    original.* = info;
-    return file;
+    const source = try snapshot_files.Published.openFile(io, dir, name, limit, error.InvalidSnapshot);
+    original.* = source.before;
+    return source.file;
 }
 
 fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport) ![]u8 {

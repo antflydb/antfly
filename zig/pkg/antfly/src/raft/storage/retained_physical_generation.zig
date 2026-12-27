@@ -17,9 +17,11 @@
 
 const std = @import("std");
 const local = @import("antfly_local_sources");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const cohort = @import("retained_cohort_evidence.zig");
 const replica_root = @import("../../replication/replica_root.zig");
 const checkpoint = @import("../../data/storage/managed_apply_snapshot.zig");
+const KeyringPin = checkpoint.KeyringPin;
 const projection = @import("../../data/storage/apply_store.zig");
 const record = local.common_secret_record;
 const directory_key = local.common_directory_key;
@@ -141,11 +143,13 @@ pub const PrimaryKind = enum { document, relational };
 /// Verify an independently retained, stopped primary even when its Raft
 /// WAL and apply directories were copied elsewhere.
 pub fn verifyPrimary(a: A, io: std.Io, input: PrimaryInput) ![]u8 {
-    const source = try std.Io.Dir.cwd().openFile(io, input.path, .{ .follow_symlinks = false, .allow_directory = false });
+    const published = try snapshot_files.Published.openFile(io, .cwd(), input.path, null, error.UnsupportedSnapshotFormat);
+    const source = published.file;
     defer source.close(io);
-    const before = try source.stat(io);
-    if (before.kind != .file) return error.UnsupportedSnapshotFormat;
+    const before = published.before;
     if (before.size > input.max_bytes) return error.BackupInputLimitExceeded;
+    const directory_keys = try KeyringPin.capture(io, input.directory_keyring);
+    const field_keys = try KeyringPin.capture(io, input.field_keyring);
     const digest = try hashFile(io, source, before.size);
 
     var directories: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.directory_keyring };
@@ -160,8 +164,9 @@ pub fn verifyPrimary(a: A, io: std.Io, input: PrimaryInput) ![]u8 {
     defer keys.deinit(a);
     const evidence = Wrapper.primary(keys);
 
-    const after = try std.Io.Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false });
-    if (!sameVersion(before, after) or !sameVersion(before, try source.stat(io))) return error.SourceFileChanged;
+    try published.requireCurrent(io, .cwd());
+    try directory_keys.check(io);
+    try field_keys.check(io);
     return std.json.Stringify.valueAlloc(a, .{
         .format = "raft_managed_primary",
         .sha256 = std.fmt.bytesToHex(digest, .lower),
@@ -239,6 +244,11 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
     const root = try std.Io.Dir.cwd().openDir(io, input.path, .{ .iterate = true, .follow_symlinks = false });
     defer root.close(io);
     const before = try root.stat(io);
+    // A physical generation may span many separately verified snapshots.
+    // Pin the original providers across the entire directory walk.
+    const directory_keys = try KeyringPin.capture(io, input.directory_keyring);
+    const field_keys = try KeyringPin.capture(io, input.field_keyring);
+    const transfer_keys = try KeyringPin.capture(io, input.transfer_keyring);
     var directories: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.directory_keyring };
     var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.field_keyring };
     var transfer: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.transfer_keyring };
@@ -287,6 +297,9 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
     });
 
     const digest = try scan.finishDigest(root, before, "antfly/raft/retained-physical-generation/v1\x00");
+    try directory_keys.check(io);
+    try field_keys.check(io);
+    try transfer_keys.check(io);
 
     return std.json.Stringify.valueAlloc(alloc, .{
         .format = "raft_physical_generation",
@@ -329,6 +342,8 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
     if (root.statFile(io, Paths.manifest, .{ .follow_symlinks = false })) |_| {
         return error.RetainedPhysicalGenerationRequired;
     } else |err| if (err != error.FileNotFound) return err;
+    const directory_keys = try KeyringPin.capture(io, input.directory_keyring);
+    const transfer_keys = if (snapshot_keys) |keys| try KeyringPin.capture(io, keys.transfer_keyring) else null;
     var directories: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = input.directory_keyring };
     var scan: Scan = .{
         .a = a,
@@ -357,6 +372,8 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
     }
     if (!inspect_members) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     const digest = try scan.finishDigest(root, before, "antfly/raft/retained-ordinary-state/v1\x00");
+    try directory_keys.check(io);
+    if (transfer_keys) |pin| try pin.check(io);
     return std.json.Stringify.valueAlloc(alloc, .{
         .format = "raft_ordinary_state",
         .sha256 = std.fmt.bytesToHex(digest, .lower),
@@ -522,12 +539,10 @@ const Scan = struct {
         try self.wrappers.append(self.a, Wrapper.authenticated(.raft_manifest, try record.decode(encoded)).located("cohort_manifest", Paths.manifest));
     }
 
-    fn beginMember(self: *Scan, file: std.Io.File) !std.Io.File.Stat {
-        const stat = try file.stat(self.io);
+    fn chargeMember(self: *Scan, stat: std.Io.File.Stat) !void {
         if (stat.kind != .file) return error.UnsupportedSnapshotFormat;
         if (stat.size > self.remaining) return error.BackupInputLimitExceeded;
         self.remaining -= stat.size;
-        return stat;
     }
 
     fn readMember(self: *Scan, allocator: A, dir: std.Io.Dir, path: []const u8, limit: u64) ![]u8 {
@@ -537,9 +552,13 @@ const Scan = struct {
     const HashedMember = struct { bytes: []u8, digest: [32]u8 };
 
     fn readHashedMember(self: *Scan, allocator: A, dir: std.Io.Dir, path: []const u8, limit: u64) !HashedMember {
-        const file = try dir.openFile(self.io, path, .{ .follow_symlinks = false, .allow_directory = false });
+        // Envelopes and manifests can be read before walk() classifies
+        // entries. Admit their named generation before reading any bytes.
+        const published = try snapshot_files.Published.openFile(self.io, dir, path, null, error.UnsupportedSnapshotFormat);
+        const file = published.file;
         defer file.close(self.io);
-        const stat = try self.beginMember(file);
+        const stat = published.before;
+        try self.chargeMember(stat);
         if (stat.size > limit) return error.BackupInputLimitExceeded;
         const bytes = try allocator.alloc(u8, @intCast(stat.size));
         errdefer allocator.free(bytes);
@@ -647,7 +666,8 @@ const Scan = struct {
 
         const file = try dir.openFile(self.io, name, .{ .follow_symlinks = false, .allow_directory = false });
         defer file.close(self.io);
-        const stat = try self.beginMember(file);
+        const stat = try file.stat(self.io);
+        try self.chargeMember(stat);
         const sha = if (cut) |expected|
             try self.auditSnapshot(expected.key, expected.value, stat.size)
         else if (wal_member != null and self.wal_ciphers != null)
@@ -858,10 +878,7 @@ fn decodeHex(comptime len: usize, bytes: []const u8) ![len]u8 {
     return result;
 }
 
-fn sameVersion(before: std.Io.File.Stat, after: std.Io.File.Stat) bool {
-    return before.kind == after.kind and before.inode == after.inode and before.size == after.size and
-        std.meta.eql(before.mtime, after.mtime) and std.meta.eql(before.ctime, after.ctime);
-}
+const sameVersion = snapshot_files.sameVersion;
 
 test "retained physical Raft generation pins only the idle replica root lock without writing" {
     const t = std.testing;
@@ -898,6 +915,7 @@ test "retained physical Raft generation pins only the idle replica root lock wit
     _ = try scan.finishDigest(tmp.dir, before, "test");
     try t.expectError(error.ReplicaAlreadyOpen, replica_root.lockReplica(io, tmp.dir));
 
+    try t.expectError(error.UnsupportedSnapshotFormat, scan.readHashedMember(a, tmp.dir, ".", 1024));
     try t.expectError(error.UnsupportedSnapshotFormat, scan.auditMember(tmp.dir, "other.lock", "other.lock"));
     try t.expectError(error.UnsupportedSnapshotFormat, scan.auditMember(tmp.dir, replica_root.lock_name, Paths.wal ++ "/" ++ replica_root.lock_name));
     try tmp.dir.writeFile(io, .{ .sub_path = replica_root.lock_name, .data = "not an empty lock" });

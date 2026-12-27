@@ -22,6 +22,41 @@ const File = std.Io.File;
 
 pub const permissions: File.Permissions = .fromMode(0o600);
 
+/// A published checkpoint is immutable, but replacing its name can leave
+/// an open descriptor pointing at an earlier, still authentic generation.
+/// Keep the borrowed name until the audit selects its final directory.
+/// Unlike a writable staging file, a publication may have retained links.
+pub const Published = struct {
+    file: File,
+    before: File.Stat,
+    path: []const u8,
+
+    pub fn openFile(io: std.Io, dir: Dir, path: []const u8, limit: ?u64, comptime invalid: anyerror) !Published {
+        // Inspect the entry before opening it. In particular, opening a
+        // FIFO for reading could otherwise block recovery indefinitely.
+        const before = try dir.statFile(io, path, .{ .follow_symlinks = false });
+        if (before.kind != .file) return invalid;
+        if (limit) |max| if (before.size > max) return error.SnapshotPayloadTooLarge;
+        const file = try dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+        errdefer file.close(io);
+        if (!sameVersion(before, try file.stat(io))) return error.SourceFileChanged;
+        return .{ .file = file, .before = before, .path = path };
+    }
+
+    pub fn requireCurrent(self: Published, io: std.Io, dir: Dir) !void {
+        const current = dir.statFile(io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return error.SourceFileChanged,
+            else => return err,
+        };
+        if (!sameVersion(self.before, current) or !sameVersion(self.before, try self.file.stat(io))) return error.SourceFileChanged;
+    }
+};
+
+pub fn sameVersion(before: File.Stat, after: File.Stat) bool {
+    return before.kind == after.kind and before.inode == after.inode and before.size == after.size and
+        std.meta.eql(before.mtime, after.mtime) and std.meta.eql(before.ctime, after.ctime);
+}
+
 /// Hard links inherit inode permissions. Older published donors may be
 /// readable outside their owner, so preserve them and make a private copy.
 pub fn canLink(stat: File.Stat) bool {

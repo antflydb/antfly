@@ -17,6 +17,7 @@
 //! The receiver must independently have the matching retained consensus log.
 const std = @import("std");
 const checkpoint_storage = @import("replication_checkpoint");
+const Published = @import("../storage/snapshot_files.zig").Published;
 const ReceiptPrefix = @import("results.zig").Results.SnapshotPrefix;
 const ReceiptEncoding = @import("results.zig").SnapshotEncoding;
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -91,7 +92,7 @@ pub const Snapshot = struct {
         /// staging. The published package must still pass openFile.
         pub fn requireSource(self: NativePolicy, io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
             if (self == .allow_native) return;
-            const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+            const file = (try Published.openFile(io, dir, name, null, error.InvalidApplicationSnapshot)).file;
             defer file.close(io);
             var header: [protected_native_magic.len]u8 = undefined;
             const length = try file.readPositionalAll(io, &header, 0);
@@ -558,6 +559,10 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
         try policy.requirePrefix(bytes);
         try Snapshot.writeNativeFile(policy, io, file, cut, artifact, receipts, key, incarnation, limit);
         try policy.requireSource(io, tmp.dir, "package");
+        if (format == .protected_native and @import("builtin").os.tag != .windows) {
+            try tmp.dir.symLink(io, "package", "package-alias", .{});
+            try std.testing.expectError(error.InvalidApplicationSnapshot, required.requireSource(io, tmp.dir, "package-alias"));
+        }
         if (format == .native) try std.testing.expectError(error.InvalidApplicationSnapshot, required.requireSource(io, tmp.dir, "package"));
         const stored = try policy.openFile(io, file, key, incarnation, limit);
         if (format == .native) {

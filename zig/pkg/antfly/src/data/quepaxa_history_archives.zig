@@ -175,7 +175,7 @@ pub fn voterCount(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []co
     defer a.free(path);
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer dir.close(io);
-    const file = try dir.openFile(io, manifest_name, .{ .follow_symlinks = false });
+    const file = (try Published.openFile(io, dir, manifest_name, null, error.InvalidHistoryArchiveManifest)).file;
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     const len = try file.readPositionalAll(io, &buffer, 0);
@@ -185,7 +185,7 @@ pub fn voterCount(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []co
     return shape.value.config.members.len;
 }
 
-const sameFile = @import("antfly_local_sources").api_local_backups.localArtifactStatsEqual;
+const Published = snapshot_files.Published;
 const ReadyCut = @import("../metadata/quepaxa_successor_plan.zig").ReadyCut;
 
 /// Audit the selected data voter's encrypted transfer. This verifies the
@@ -200,10 +200,9 @@ pub fn verifyCompaction(a: std.mem.Allocator, io: std.Io, path: []const u8, inca
     if (generation == null and epoch == 1) return error.InvalidVoterWalGeneration;
     const dir = if (generation) |g| try g.openDir(io, root) else root;
     defer if (generation != null) dir.close(io);
-    const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+    const published = try Published.openFile(io, dir, voter_wal.snapshot_name, null, error.InvalidApplicationSnapshot);
+    const file = published.file;
     defer file.close(io);
-    const initial = try file.stat(io);
-    if (initial.kind != .file) return error.InvalidApplicationSnapshot;
     var key: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &key);
     try loadPeerKey(&key);
@@ -222,7 +221,7 @@ pub fn verifyCompaction(a: std.mem.Allocator, io: std.Io, path: []const u8, inca
     if (!std.meta.eql(try voter_wal.Generation.read(io, current), generation)) return error.SourceFileChanged;
     const selected = if (generation) |g| try g.openDir(io, current) else current;
     defer if (generation != null) selected.close(io);
-    if (!sameFile(initial, try selected.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+    try published.requireCurrent(io, selected);
     const report = try checkpoint.report(false) orelse return error.InvalidApplicationSnapshot;
     return std.json.Stringify.valueAlloc(a, .{
         .version = 1,
@@ -252,10 +251,9 @@ pub fn verifyRetained(a: std.mem.Allocator, io: std.Io, path: []const u8, ring: 
     const ready = try ReadyCut.decode(a, ready_json);
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer dir.close(io);
-    const file = try dir.openFile(io, manifest_name, .{ .follow_symlinks = false });
+    const published = try Published.openFile(io, dir, manifest_name, null, error.InvalidHistoryArchiveManifest);
+    const file = published.file;
     defer file.close(io);
-    const initial = try file.stat(io);
-    if (initial.kind != .file) return error.InvalidHistoryArchiveManifest;
     var buffer: [4096]u8 = undefined;
     const len = try file.readPositionalAll(io, &buffer, 0);
     if (len == buffer.len) return error.InvalidHistoryArchiveManifest;
@@ -272,7 +270,7 @@ pub fn verifyRetained(a: std.mem.Allocator, io: std.Io, path: []const u8, ring: 
     errdefer a.free(report);
     const selected = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer selected.close(io);
-    if (!sameFile(initial, try selected.statFile(io, manifest_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+    try published.requireCurrent(io, selected);
     return report;
 }
 
@@ -424,7 +422,7 @@ pub fn Archive(comptime Replica: type) type {
             defer a.free(path);
             const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
             errdefer dir.close(io);
-            const manifest_file = try dir.openFile(io, manifest_name, .{ .follow_symlinks = false });
+            const manifest_file = (try Published.openFile(io, dir, manifest_name, null, error.InvalidHistoryArchiveManifest)).file;
             defer manifest_file.close(io);
             var buffer: [4096]u8 = undefined;
             const len = try manifest_file.readPositionalAll(io, &buffer, 0);
@@ -507,8 +505,13 @@ pub fn Archive(comptime Replica: type) type {
             defer a.free(envelope_path);
             const envelope = try @import("antfly_local_sources").common_backup_files.verifyDirectoryKey(a, io, envelope_path, owner, ring);
             defer a.free(envelope);
-            if (!sameFile(enrolled.key, try std.Io.Dir.cwd().statFile(io, envelope_path, .{ .follow_symlinks = false })) or
-                !sameFile(enrolled.marker, try wal_dir.statFile(io, "wal.protection", .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+            // Reopen the selected WAL directory for both halves. Reusing
+            // wal_dir here could pair a displaced marker with a new envelope.
+            const selected = try std.Io.Dir.cwd().openDir(io, journal_path, .{ .follow_symlinks = false });
+            defer selected.close(io);
+            const current = try protection.Journal.enrollment(io, selected, .retained) orelse return error.SourceFileChanged;
+            if (!snapshot_files.sameVersion(enrolled.key, current.key) or
+                !snapshot_files.sameVersion(enrolled.marker, current.marker)) return error.SourceFileChanged;
             const verified = try std.json.parseFromSlice(std.json.Value, a, envelope, .{});
             defer verified.deinit();
             const report = try checkpoint.report(false);
@@ -570,15 +573,15 @@ pub fn Archive(comptime Replica: type) type {
 
         fn verifySnapshot(policy: Snapshot.NativePolicy, io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor, transfer: ?*TransferAudit) !Snapshot.NativeFile {
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
-            const file = try dir.openFile(io, Peer.archive_name, .{ .follow_symlinks = false });
+            const published = try Published.openFile(io, dir, Peer.archive_name, null, error.InvalidApplicationSnapshot);
+            const file = published.file;
             defer file.close(io);
-            const initial = if (transfer != null) try file.stat(io) else undefined;
             const image = try policy.openFile(io, file, key, log.config.incarnation, limit);
             try Checkpoint.verifySnapshotCut(log, image.cut, seal.index);
             try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, rejection);
             if (transfer) |audit_context| {
                 try audit_context.verify(io, file, image, log.config.epoch);
-                if (!sameFile(initial, try dir.statFile(io, Peer.archive_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+                try published.requireCurrent(io, dir);
             }
             return image;
         }

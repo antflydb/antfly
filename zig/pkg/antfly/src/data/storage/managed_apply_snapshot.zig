@@ -317,24 +317,26 @@ const CheckpointCiphers = struct {
     aes256_gcm_runs: u64 = 0,
 };
 
+/// Every dependency in a retained inventory must be recoverable under the
+/// same mounted keyring generations. Secret projections may be symlinks.
+pub const KeyringPin = struct {
+    path: []const u8,
+    stat: std.Io.File.Stat,
+
+    pub fn capture(io: std.Io, path: []const u8) !KeyringPin {
+        return .{ .path = path, .stat = try local.common_backup_files.keyringStat(io, path) };
+    }
+
+    pub fn check(self: KeyringPin, io: std.Io) !void {
+        try local.common_backup_files.verifySourcePath(io, self.path, self.stat);
+    }
+};
+
 /// Bind the outer journal and any nested transfer to one set of mounted
 /// keyring generations. A transfer may finish before WAL replay or staging
 /// does. Recheck every dependency at publication and before reporting it.
 pub const RetainedCheckpoint = struct {
-    const files = local.common_backup_files;
-    const Pin = struct {
-        path: []const u8,
-        stat: std.Io.File.Stat,
-
-        fn capture(io: std.Io, path: []const u8) !Pin {
-            return .{ .path = path, .stat = try files.keyringStat(io, path) };
-        }
-
-        fn check(self: Pin, io: std.Io) !void {
-            try files.verifySourcePath(io, self.path, self.stat);
-        }
-    };
-
+    const Pin = KeyringPin;
     pub const Transfer = struct { keyring: []const u8, scope: [16]u8 };
     pub const Options = struct {
         journal: ?[]const u8 = null,

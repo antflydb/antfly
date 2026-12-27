@@ -16,6 +16,8 @@
 //! Consensus snapshots and the embedded online-copy paths use the same
 //! private staging, recovery and immutable-file retention rules.
 const files = @import("antfly_runtime_fs").snapshot_files;
+pub const Published = files.Published;
+pub const sameVersion = files.sameVersion;
 pub const permissions = files.permissions;
 pub const create = files.createFile;
 pub const stagingSize = files.stagingSize;
