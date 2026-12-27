@@ -49,6 +49,7 @@ const ComputeBackend = ops.ComputeBackend;
 const model = @import("diffusion_gemma.zig");
 const plan_mod = @import("../plan/root.zig");
 const block_diffusion = @import("../pipelines/block_diffusion.zig");
+const projector_mod = @import("gemma4_projector.zig");
 const roundBf16Value = @import("antfly_tile").fexpr.roundBf16Value;
 
 /// `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` serves from the resident forward. The
@@ -120,6 +121,12 @@ pub const Planned = struct {
     expert_scales: []CT,
     /// Prompt rows per planned forward (`ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS`).
     chunk_rows: usize,
+    /// The largest live activation bytes the plan's memory planner measured
+    /// for each phase (`phase_peaks`), from recorded forwards.
+    measured: [phase_count]u64 = @splat(0),
+    /// The vision tower's own plan and resident weights (`attachProjector`).
+    vision_plan: ?*plan_mod.PlanCompute = null,
+    vision_weights: ?*projector_mod.PlannedTowerWeights = null,
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend, text: *const model.TextModel) !*Planned {
         const self = try allocator.create(Planned);
@@ -148,9 +155,134 @@ pub const Planned = struct {
     pub fn destroy(self: *Planned) void {
         if (plan_mod.stats_requested()) plan_mod.logStats(self.plan);
         self.plan.destroy();
+        if (self.vision_plan) |vision| vision.destroy();
+        if (self.vision_weights) |weights| {
+            weights.deinit();
+            self.allocator.destroy(weights);
+        }
         for (self.expert_scales) |t| self.cb.free(t);
         self.allocator.free(self.expert_scales);
         self.allocator.destroy(self);
+    }
+
+    pub const Phase = enum(u8) { prefill, encode, refine, tower };
+    const phase_count = @typeInfo(Phase).@"enum".field_names.len;
+
+    /// Note what the plan's memory planner measured for the forward that
+    /// just ended (unguided forwards record their lifetimes).
+    fn notePeak(self: *Planned, plan: *const plan_mod.PlanCompute, phase: Phase, guided_before: u64) void {
+        // A guided forward replays a recording and measures nothing new.
+        if (plan.stats.guided_forwards != guided_before) return;
+        const slot = &self.measured[@backingInt(phase)];
+        slot.* = @max(slot.*, plan.stats.peak_live_bytes);
+    }
+
+    /// A phase's live activation bytes: the plan's measured peak for the
+    /// phase when larger than the bound below, which follows the forward's
+    /// own tensors (F32 rows; F16 key/value copies the attention reads; the
+    /// routed experts' per-route rows; the canvas logits).
+    pub fn phaseWorkspace(self: *const Planned, phase: Phase, rows: usize, prefix: usize, tower_bytes: usize) u64 {
+        const cfg = self.text.cfg;
+        const width: u64 = cfg.hidden_size;
+        var q_width: u64 = 0;
+        var kv_width: u64 = 0;
+        for (self.text.layers) |layer| {
+            q_width = @max(q_width, layer.attention.heads * layer.attention.dim);
+            kv_width = @max(kv_width, layer.attention.kv_heads * layer.attention.dim);
+        }
+        const inner: u64 = if (self.text.layers.len != 0) self.text.layers[0].moe.down.columns else 0;
+        const shared: u64 = if (self.text.layers.len != 0) self.text.layers[0].ffn.intermediate else 0;
+        const r: u64 = rows;
+        const keys: u64 = @as(u64, prefix) + r;
+        const routes = r * cfg.num_experts_per_tok;
+        const layer_bytes = r * (6 * width + q_width + 3 * kv_width + 2 * shared) * 4 +
+            keys * kv_width * 2 * 2 + // F16 key and value rows
+            routes * (3 * inner + width) * 4 + routes * 8 + // per-route rows, ids and weights
+            keys * kv_width * 4 * 2; // the joined, retained keys and values
+        const logits: u64 = if (phase == .refine) 3 * r * cfg.vocab_size * 4 else 0;
+        const bound = switch (phase) {
+            .tower => tower_bytes,
+            else => layer_bytes + logits,
+        };
+        return @max(bound, self.measured[@backingInt(phase)]);
+    }
+
+    /// The request's admission from the phases' workspace: the encoded
+    /// prefix's keys and values (F32, both, on every layer, the last
+    /// `window - 1` rows on sliding layers) and, as scratch, the largest
+    /// phase. Phases run one after another, so the tower's workspace is
+    /// charged against the text phases', not added to them.
+    pub fn estimate(self: *const Planned, prompt_tokens: usize, aligned_output: usize, media: bool, tower_bytes: usize) !@import("../runtime/tier/memory.zig").Estimate {
+        const cfg = self.text.cfg;
+        const context = try std.math.add(usize, prompt_tokens, aligned_output);
+        const chunk = if (media) @max(prompt_tokens, block_diffusion.canvas_length) else @min(@max(prompt_tokens, block_diffusion.canvas_length), self.chunk_rows);
+        var kv: u64 = 0;
+        var window_prefix: usize = context;
+        for (self.text.layers) |layer| {
+            const att = layer.attention;
+            const kept: u64 = if (att.sliding_window != 0) @min(context, att.sliding_window - 1) else context;
+            if (att.sliding_window != 0) window_prefix = @min(window_prefix, att.sliding_window - 1);
+            kv += kept * att.kv_heads * att.dim * 4 * 2;
+        }
+        const prefill = self.phaseWorkspace(.prefill, chunk, if (prompt_tokens > chunk) prompt_tokens - chunk else 0, 0);
+        const refinement = self.phaseWorkspace(.refine, block_diffusion.canvas_length, context, 0);
+        const block_encode = self.phaseWorkspace(.encode, block_diffusion.canvas_length, context, 0);
+        const tower = if (media) self.phaseWorkspace(.tower, 0, 0, tower_bytes) else 0;
+        const scratch = @max(@max(prefill, refinement), @max(block_encode, tower));
+        return .{
+            .prompt_tokens = prompt_tokens,
+            .retained_tokens = context,
+            .kv_tier = .backend,
+            .kv_bytes = std.math.cast(usize, kv) orelse return error.ResourceLimitExceeded,
+            .scratch_tier = .backend,
+            .scratch_bytes = std.math.cast(usize, scratch) orelse return error.ResourceLimitExceeded,
+            // The sampler's host rows of one canvas.
+            .host_metadata_bytes = block_diffusion.canvas_length * cfg.vocab_size * 4,
+        };
+    }
+
+    /// Serve image requests' vision tower from a planned forward over the
+    /// Gemma 4 tower's backend ops, with its weights resident on the wrapped
+    /// backend. `ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER=0` leaves images on the
+    /// resident session's source arithmetic.
+    pub fn attachProjector(self: *Planned, projector: *projector_mod.ProjectorStore) !void {
+        if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER", true)) return;
+        const weights = try self.allocator.create(projector_mod.PlannedTowerWeights);
+        errdefer self.allocator.destroy(weights);
+        weights.* = .init(&self.cb, self.allocator, projector);
+        errdefer weights.deinit();
+        var options = plan_mod.optionsFor(&self.cb);
+        options.adopt_foreign = true;
+        self.vision_plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options);
+        self.vision_weights = weights;
+    }
+
+    pub fn hasTower(self: *const Planned) bool {
+        return self.vision_plan != null;
+    }
+
+    /// Project `images` through the planned tower (`attachProjector`).
+    pub fn projectImages(self: *Planned, allocator: std.mem.Allocator, images: []const []const u8, resample: ?@import("../pipelines/image.zig").Resample) !projector_mod.ProjectedImages {
+        const plan = self.vision_plan orelse return error.UnsupportedBackendOp;
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            const guided_before = plan.stats.guided_forwards;
+            plan.begin(plan_mod.key("diffusiongemma-tower", &.{images.len}));
+            var forward = plan.backend();
+            const failure: anyerror = blk: {
+                var projected = projector_mod.encodeProjectedImagesThrough(&forward, allocator, self.vision_weights.?, images, resample) catch |err| break :blk err;
+                plan.end() catch |err| {
+                    projected.deinit();
+                    break :blk err;
+                };
+                self.notePeak(plan, .tower, guided_before);
+                return projected;
+            };
+            plan.abandon();
+            if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+            if (failure == error.PlanDiverged and attempt == 0) continue;
+            return failure;
+        }
     }
 
     /// Encode prompt or committed rows at the cache's positions, in planned
@@ -197,12 +329,14 @@ pub const Planned = struct {
         const plan = self.plan;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
+            const guided_before = plan.stats.guided_forwards;
             plan.begin(plan_mod.key("diffusiongemma-encode", &.{ ids.len, prior.positions, @intFromBool(media != null) }));
             var forward = plan.backend();
             var made = try Cache.init(self.allocator, prior.layers.len);
             const failure: anyerror = blk: {
                 self.encodeForward(&forward, ids, prior, &made, media) catch |err| break :blk err;
                 plan.end() catch |err| break :blk err;
+                self.notePeak(plan, if (ids.len == block_diffusion.canvas_length and prior.positions != 0 and media == null) .encode else .prefill, guided_before);
                 made.positions = prior.positions + ids.len;
                 return made;
             };
@@ -257,6 +391,7 @@ pub const Planned = struct {
         const plan = self.plan;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
+            const guided_before = plan.stats.guided_forwards;
             plan.begin(plan_mod.key("diffusiongemma-refine", &.{ ids.len, cache.positions, @intFromBool(soft != null) }));
             var forward = plan.backend();
             const failure: anyerror = blk: {
@@ -269,6 +404,7 @@ pub const Planned = struct {
                     self.cb.free(raw);
                     break :blk err;
                 };
+                self.notePeak(plan, .refine, guided_before);
                 return raw;
             };
             plan.abandon();
