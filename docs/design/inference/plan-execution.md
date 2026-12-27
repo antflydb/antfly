@@ -15972,6 +15972,225 @@ What remains, measured or traced:
   not written.
 - CUDA was not measured (lowest priority there); Qwen4 MTP is not started.
 
+## Whisper on CUDA: planned decode steps relaunch one recording, 2026-12-27
+
+The previous section left the planned decoder (the default) 6 to 76%
+slower than the eager one, because none of its segments ran as a CUDA
+graph. Each step now relaunches one recorded graph. The planned decoder
+is at or ahead of the eager one on every size and clip, with the same
+transcript hashes. GB10 (glowworm), ReleaseFast `-Dstrip=true`.
+
+### What failed, the verified causes and the fixes
+
+`ANTFLY_INFERENCE_PLAN_STATS=1` on small at 30 s gave 88 forwards, 0 as
+one submission, 0 relaunched. New diagnostics found five causes, in
+order: a frame now names the plan entry that was running when it became
+unreplayable, and the arena logs any layout it could not replay.
+
+1. **The split cross attention refused stream capture**
+   (`CudaGraphCaptureUnsafeMatmulPlan at crossAttention`). It now records
+   inside a plan frame and refuses only when it must upload a mask; its
+   workspace and output come from the plan arena.
+2. **The self cache write and the self attention took the step's values
+   on the host** (`cacheWrite` kept segments from relaunch). `cacheWrite`,
+   `sliceRows2D` and `crossAttention` are now CUDA step ops.
+   - A step's write of its own row runs
+     `antfly_kv_write_suffix_decode_scalars_f32` on the step words.
+   - Attention over the whole self cache reads the live key count from
+     word 2: `antfly_cross_split_hd64_f32/_f16` take an optional
+     `key_words`, and their CTAs stride over the 128-key tiles. A
+     relaunched step's grid is fixed at 8 CTAs a row, so one recording
+     serves every length.
+   - A CTA with one tile runs the old single-tile arithmetic, so up to
+     1,024 keys the result is bit-identical to the per-tile split (new
+     test).
+   - The F32 self cache takes this split for every key count, framed or
+     not; its short prefixes no longer take the one-launch kernel. The
+     eager and planned steps therefore run the same kernels.
+3. **The step read its logits row back.** A new
+   `ComputeBackend.rowSelectionStats` op computes Whisper's choice
+   statistics into a 16-float device tensor (the existing
+   `antfly_tile_whisper_logits_partials` in device-window mode). The
+   timestamp window and the suppressed ids come from an int32 device
+   tensor. The plan defers the op like any other, and the step reads back
+   64 bytes.
+   - The plan key includes the choice's fixed operands: the suppressed-id
+     count, the no-speech probe and the timestamp start. The first free
+     token therefore gets its own plan instead of re-recording the steady
+     one.
+   - Single-token steps begin with `beginStep`.
+4. **The arena layout recorded unframed did not match a framed run.**
+   Symptoms: `ordinary release of 12288 bytes` from the token-id upload,
+   then `arena place missed in crossAttention` and
+   `CudaGraphCaptureUnsafeTempAlloc`. The CUDA plan arena hands out places
+   in allocation order. A framed run hoisted the forward's uploads ahead
+   of its calls; the unframed recording did not. Now every run of a keyed
+   forward runs its uploads first (`plan/compute.zig`). This is generic:
+   it applies to every planned step that uploads host data.
+5. **The attention workspace came from the persistent command scratch
+   unframed and from the arena framed.** It now takes the arena whenever a
+   planned forward is active (`plan_arena.active`), and the F32
+   self-cache split's workspace is the same size at every step.
+
+After these, small at 30 s gives 86 guided forwards, 84 relaunched and 0
+declined. The same binary with `ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0`
+gives 266 ms against 234.
+
+### Plan against eager and the references
+
+All arms run on the same binary; eager is `ANTFLY_INFERENCE_PLAN=0`.
+"Before" is the previous section's binary (planned, default). References:
+whisper.cpp v1.9.6 with `-fa`, and PyTorch float16 with SDPA. Every arm
+waits for a quiet GPU (three samples at 5% or below) inside the timing
+lock. Times are ms, one median per round: two rounds for tiny and
+large-v3 (session m2), three for small and large-v3-turbo (session m3).
+The tiny, large-v3-turbo and large-v3 directories were re-pulled with
+`antfly-inference-dev pull openai/<name>` and now have receipts, so the
+16 ms of manifest reads per request is gone from every row.
+
+| Size | Clip | Before | Plan (default) | Eager | whisper.cpp | PyTorch f16 |
+|------|------|--------|----------------|-------|-------------|-------------|
+| tiny | 5 s | 37.4, 36.4 | 27.1, 28.4 | 27.4, 27.7 | 37.4, 37.2 | 47.2, 46.5 |
+| | 30 s | 63.7, 63.7 | 48.6, 49.0 | 50.4, 49.5 | 51.8, 64.2 | 63.3, 61.2 |
+| | 180 s | 857.5, 861.0 | 543.7, 555.7 | 580.5, 573.4 | 733.9, 746.9 | 1,140.0, 1,113.6 |
+| | dense | 1,015.3, 1,016.9 | 583.4, 584.4 | 620.6, 623.0 | 2,078.7, 2,128.4 | 2,235.0, 2,153.1 |
+| small | 5 s | 90.0, 90.0, 90.6 | 74.5, 73.4, 74.1 | 74.8, 75.8, 75.5 | 99.8, 93.6, 100.0 | 95.0, 99.4, 95.7 |
+| | 30 s | 321.0, 321.1, 322.3 | 234.6, 233.4, 233.7 | 246.6, 249.3, 248.1 | 273.2, 269.0, 270.7 | 330.0, 331.2, 333.1 |
+| | 180 s | 2,122.1, 2,121.4, 2,136.0 | 1,590.2, 1,591.4, 1,591.3 | 1,678.2, 1,693.0, 1,687.2 | 1,925.1, 1,920.2, 1,924.0 | 2,521.4, 2,525.9, 2,545.4 |
+| | dense | 2,103.7, 2,118.0, 2,117.0 | 1,612.8, 1,573.8, 1,605.9 | 1,631.3, 1,652.3, 1,638.0 | 839.0 (24 words) | 2,097.2, 2,092.3, 2,115.8 |
+| large-v3-turbo | 5 s | 131.9, 132.5, 131.6 | 120.7, 121.0, 120.9 | 120.3, 122.9, 120.7 | 240.8, 241.7, 240.1 | 155.0, 155.5, 154.8 |
+| | 30 s | 314.9, 314.6, 314.7 | 258.7, 259.8, 258.0 | 262.1, 266.0, 265.4 | 399.4, 399.1, 399.4 | 357.8, 357.7, 358.5 |
+| | 180 s | 2,107.2, 2,091.6, 2,085.9 | 1,736.1, 1,750.9, 1,738.0 | 1,771.5, 1,790.6, 1,779.7 | 2,451.2, 2,450.1, 2,454.3 | 2,542.0, 2,562.3, 2,580.4 |
+| | dense | 3,725.2, 3,730.0, 3,719.9 | 3,047.3, 3,063.2, 3,057.1 | 3,141.9, 3,157.5, 3,147.1 | 4,199.7, 4,215.6, 4,214.0 | 2,635.5, 2,634.3, 2,651.6 |
+| large-v3 | 5 s | 324.4, 324.8 | 294.5, 293.7 | 300.7, 298.8 | 437.5, 444.6 | 374.4, 371.2 |
+| | 30 s | 1,141.9, 1,136.8 | 959.4, 963.7 | 1,005.3, 1,004.5 | 1,168.4, 1,179.7 | 1,278.8, 1,277.5 |
+| | 180 s | 7,637.8, 7,603.1 | 6,536.1, 6,545.7 | 6,798.5, 6,800.3 | 10,954.6, 11,187.5 | 9,258.0, 9,260.3 |
+| | dense | 7,129.5, 7,099.5 | 6,043.1, 6,034.4 | 6,312.9, 6,318.2 | 20,203.7, 20,333.5 | 12,921.0, 12,931.9 |
+
+The planned decoder is ahead of the eager one on every row except
+large-v3-turbo at 5 s. There the two are level: 120.9 against 120.7 ms,
+inside the spread of the rounds. The plan is also ahead of the fastest
+reference on every row except two dense rows. On small, whisper.cpp is
+faster but returns 24 words. On large-v3-turbo, PyTorch is faster and
+returns more words (below).
+
+Transcripts:
+
+- Plan, eager and before give the same hash on every clip of every size
+  within a session.
+- whisper.cpp and PyTorch agree with them at 5 s and 30 s, and give 485
+  to 495 words at 180 s against our 492 to 494.
+
+Dense clip, words and word error against the clip's script
+(`dense.txt`, first 601 words; the clip ends in the 601st), session m2:
+
+| Size | Ours (plan = eager = before) | whisper.cpp | PyTorch f16 |
+|------|------------------------------|-------------|-------------|
+| tiny | 411, 77.0% | 543, 79.9% | 504, 83.4% |
+| small | 445, 34.9% | 24, 97.0% | 461, 88.0% |
+| large-v3-turbo | 516, 23.3% | 438, 44.8% | 610, 8.0% |
+| large-v3 | 464, 25.3% | 702, 21.8% | 693, 21.6% |
+
+On large-v3-turbo and large-v3 our transcript drops words, not just
+time:
+
+- The second window stops at the decoder's 224-token context without
+  timestamps.
+- The words past that limit are lost, and the next window starts 30 s
+  later. PyTorch instead resumes from the last complete segment.
+
+Committed fix: when a window's attempt without timestamps passes the
+guards but stops at the context limit, it is decoded again greedily with
+timestamps. If that attempt passes the guards, its last complete segment
+is where the next window resumes. If it fails, the attempt without
+timestamps is kept. The same pipeline code runs on Metal and Native. Its
+effect has not been measured yet (see Not done).
+
+Peak device MiB (nvidia-smi, per arm), plan / eager / whisper.cpp /
+PyTorch:
+
+| Size | Plan | Eager | whisper.cpp | PyTorch |
+|------|------|-------|-------------|---------|
+| tiny | 350 | 334 | 528 | 406 |
+| small | 1,010 | 968 | 1,008 | 884 |
+| large-v3-turbo | 1,985 | 1,971 | 2,102 | 2,064 |
+| large-v3 | 3,854 | 3,702 | 3,784 | 3,834 |
+
+On small's 30 s clip alone, plan and eager peak at 957 and 955 MiB. The
+planned decoder's extra 14 to 152 MiB shows only on the longer clips. It
+holds the arena and the graph executables while the eager step's command
+scratch stays allocated as well. That attribution is inferred, not traced
+by allocation.
+
+### Non-plan code removed
+
+- The CUDA `token_selection` region: `rowSelectionStatsEncode`,
+  `rowSelectionStatsRead`, the module's completed-stats slots and its
+  synchronous launch. Both the eager and the planned CUDA step now choose
+  through `rowSelectionStats`. The region stays on Metal, whose pipelined
+  steps use it.
+- The seq2seq profile's one-launch short self-cache cross attention
+  (`launchCrossAttentionF32`'s `q1` route for F32 prefixes below 128
+  keys).
+
+The architecture code's eager Whisper step (`ANTFLY_INFERENCE_PLAN=0`)
+stays, for three reasons:
+
+- It is the code a plan records.
+- Native, and Metal's float16 and quantized checkpoints, still run it
+  unplanned.
+- The CUDA dense decoder program, whose services Florence shares, still
+  serves the `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` opt-out.
+
+### Tests
+
+Debug, `-Dstrip=true`, `-Dcuda=true`, on the GB10, run on the tree before
+the arena-order fixes, with these filters: `--test-filter "row selection"
+"split cross" seq2seq Whisper whisper transcription "CUDA reduced"
+"source refactor evidence" flash plan row-pair rowpair`.
+
+- The inference binary selected 738 tests: 643 passed, 94 were skipped,
+  and 1 failed. The failure was the new planned-step test, which did not
+  relaunch then.
+- Every other binary's selected tests passed (`finetune-tests` exits 1
+  with no matching test).
+- A later run on the rebased tree stopped at a compile error in a
+  plan-2106 test ("a plan segment's failed recording leaves decode graph
+  capture on" calls `allocRetainedDeviceBuffer` as a method). It is fixed
+  here; the rerun is queued.
+
+What the tests cover:
+
+- The four row-selection tests run against `rowSelectionStats`.
+- The split cross attention test compares the fixed grid with device keys
+  to the per-tile split, bit for bit up to 1,024 keys and against an F64
+  oracle past that.
+- New tests: "CUDA split cross attention over device key words on a fixed
+  grid matches the per-tile split" and "CUDA Whisper decode steps through
+  a plan relaunch one recording and match eager steps bit for bit".
+
+The CUDA images were regenerated with CUDA 13.2.86. The four Q4 receipts
+were re-bound with `check_cuda_native_programs.py --strict`, with no
+instruction or resource change in the qualified programs. On the laptop:
+tile codegen twice and `zig build check` with `-Dcuda=true`.
+
+### Measured and inferred
+
+Measured: every time, word count, hash, WER and memory figure, and the
+plan statistics and relaunch counts. Inferred: where the plan's extra
+peak memory goes.
+
+### Not done
+
+- The context-limit window fix is committed but not measured. The dense
+  WER above is from before it, and it applies to every backend.
+- The planned decoder's peak memory is 14 to 152 MiB over the eager
+  one's. Small's is 14% over PyTorch's (1,010 against 884 MiB).
+- The non-plan Whisper code shared with Native and Metal is not deleted,
+  because Metal's float16 and quantized checkpoints and Native still need
+  it. That code includes the `profile.assigned` branches, the slot paths
+  and the CUDA dense-program opt-out.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
@@ -16001,15 +16220,15 @@ What remains, measured or traced:
   prefill is still on the resident sessions, not the ops/plan forward,
   which is where further image work belongs.
 
-- **Whisper on CUDA** (see Whisper on CUDA: the reduced route by
-  default): large-v3 and large-v3-turbo are ahead of the fastest
-  reference on 5 s, 30 s and 180 s, small at 5 s; tiny is 1.4 to 2.3
-  times whisper.cpp on short clips and 18 to 20% at 180 s, small 12 to
-  21% at 30 s and 180 s, large-v3-turbo's dense clip 17 to 20% behind
-  PyTorch. The planned decoder is 6 to 76% slower than the eager one
-  (no graph relaunch: the reduced cross attention refuses capture,
-  `cacheWrite` and the self attention's live length are host values, and
-  the step reads its logits back).
+- **Whisper on CUDA** (see Whisper on CUDA: planned decode steps
+  relaunch one recording): the planned decoder relaunches one CUDA graph
+  per step. It is at or ahead of the eager one and of the fastest
+  reference on every size and clip, with two dense-clip exceptions: small
+  against whisper.cpp (which returns 24 words) and large-v3-turbo against
+  PyTorch (8.0% WER against our 23.3%). The fix for the dropped words
+  (re-decoding a context-limited window with timestamps) is committed but
+  not measured. The plan's peak memory is 14 to 152 MiB over the eager
+  decoder's, and small's is 14% over PyTorch's.
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
   float32 one-row projections and encoder attention), the Nemotron 3
