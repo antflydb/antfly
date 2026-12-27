@@ -20913,9 +20913,15 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
     const name = requestArtifactName(item.request);
     if (privacy.isArtifactName(name) or privacy.consumerPolicyVersion(name) != null) return null;
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly-submitted-output-v5\x00");
+    hash.update("antfly-submitted-output-v6\x00");
     hash.update(&.{@intFromBool(item.request.model_replay_target != null)});
-    if (item.request.model_replay_target) |target| hash.update(&target.digest);
+    if (item.request.model_replay_target) |target| {
+        // The selection digest binds the adapter and row versions. A
+        // rollback can recreate both while superseding the refused replay.
+        hash.update(&target.digest);
+        hash.update(std.mem.asBytes(&target.generation));
+        hash.update(std.mem.asBytes(&target.epoch));
+    }
     // Ordered commands already bind the rendered input, model, source
     // and output revisions. Avoid hashing large source parts a second time.
     const token = if (item.producer_context) |*context| context else return null;
@@ -20925,7 +20931,7 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
     hash.update(std.mem.asBytes(&token.epoch));
     hash.update(&token.catalog_digest);
     hash.update(&digest);
-    for ([_][]const u8{ item.config_json, item.artifact_key }) |part| {
+    for ([_][]const u8{ item.config_json, item.artifact_key, item.request.content_type }) |part| {
         var size: [8]u8 = undefined;
         std.mem.writeInt(u64, &size, part.len, .little);
         hash.update(&size);
@@ -20938,6 +20944,70 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
 }
 
 const SubmittedOutputs = @import("asset_submissions.zig").SubmittedOutputs;
+
+test "content aware OCR refused direct results belong to one replay generation and output format" {
+    const a = std.testing.allocator;
+    const Rotation = types.ModelRotation;
+    const owner = ordered_publication.Authority{ .namespace = @splat(1), .epoch = 3, .catalog_digest = @splat(2) };
+    var guard = @import("../model_replay_guard.zig").Guard{
+        .generation = 7,
+        .document = "doc",
+        .output = "out",
+        .evidence = "state",
+        .expected = .{ .authority = owner, .value = null, .primary = null, .evidence = null, .seed = null },
+    };
+    const role = Rotation.bindRole(Rotation.invocation, "previous", "recipe", "", "", "", "current");
+    try guard.selectInvocation(&Rotation.withGeneration(role, 8));
+    const original = try guard.invocationTarget();
+    var item = AssetProducerBatchItem{
+        .request = .{ .kind = .asset, .index_name = "note", .doc_key = "doc", .source_field = "body", .content_type = "text/plain", .model_replay_target = &original },
+        .producer_type = .reader,
+        .config_json = @constCast("config"),
+        .raw_doc = &.{},
+        .source_text = "page",
+        .artifact_key = @constCast("out"),
+        .state_key = &.{},
+        .state_value = &.{},
+        .producer_context = .{
+            .arena = std.heap.ArenaAllocator.init(a),
+            .namespace = owner.namespace,
+            .epoch = owner.epoch,
+            .catalog_digest = owner.catalog_digest,
+            .producer_name = "note",
+            .producer_kind = .enrichment,
+            .producer_generation = 1,
+            .artifact_name = "note",
+            .source = .{ .document_key = "doc", .content_digest = @splat(3), .timestamp = 1, .input_position = null },
+            .invocation_digest = @splat(4),
+            .invocation_input = @splat(5),
+        },
+    };
+    defer item.producer_context.?.deinit();
+    var cache: SubmittedOutputs = .{};
+    defer cache.deinit(a);
+    const first = submittedOutputKey(&item).?;
+    try cache.deferAdmission(a, first, "old result", null);
+    // Roll back to the same adapter after the refused attempt was superseded.
+    // The source and prior output have not advanced between deployments.
+    try guard.selectInvocation(&Rotation.withGeneration(role, 10));
+    const rollback = try guard.invocationTarget();
+    item.request.model_replay_target = &rollback;
+    item.submission_key = null;
+    const next = submittedOutputKey(&item).?;
+    try std.testing.expect(!std.mem.eql(u8, &first, &next));
+    item.request.model_replay_target = &original;
+    item.request.content_type = "application/json";
+    item.submission_key = null;
+    try std.testing.expect(!std.mem.eql(u8, &first, &submittedOutputKey(&item).?));
+    item.request.content_type = "text/plain";
+    item.request.sequence += 1;
+    item.submission_key = null;
+    const retry = submittedOutputKey(&item).?;
+    var claimed = (try cache.acquire(a, retry)).deferred;
+    defer cache.release(retry);
+    defer claimed.deinit(a);
+    try std.testing.expectEqualStrings("old result", claimed.output);
+}
 
 fn trackDirectSubmission(runtime: *EnrichmentRuntime, item: *const AssetProducerBatchItem) bool {
     if (comptime builtin.os.tag == .freestanding) return false;
