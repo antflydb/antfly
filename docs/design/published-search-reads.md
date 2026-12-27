@@ -29,27 +29,12 @@ to look up prior results and superseded designs.
 
 The [visibility protocol](statement-visibility.md) defines the read cut.
 
-Before release, verify that every acknowledged distributed write carries
-its revision, including when background delivery falls back to inline
-completion. Recheck voter replacement and the indexed seed under load.
-
-### Work in progress on main
-
-| Workstream | Main implementation under test | Required evidence |
-| --- | --- | --- |
-| Completion | Carry one deadline through voter selection, decision recovery and participant delivery. Wait for the requested index revision once. | Replace owners and race retirement. Both engines must avoid early acknowledgments, missing writes and duplicate decisions. |
-| Aggregation | Require a compatible count layout for grouped hourly results. Charge the pinned scan and replay corrections to one budget. | Compare mixed and exact buckets and revisions after filtered deletes, updates, named index replacement and replay. |
-| Lifetime | Account for overlapping Lite pins and physical LSM retirement. Bound remote cleanup and Lake reads. | Cancel or expire construction, drop cursor and fork replies, reject late pages and verify reclamation and sibling survival. |
-| Performance | Coalesce exact decision hints, use a bounded queue for temporal work and borrow scalar values during projected reads. | Confirm fewer disjoint captures and closes per replacement. Exercise skew, strict transfer limits, cancellation and pending corrections. Compare admission, ordinary and forced reads, and indexed commit under the same reader cadence. |
-| Simplification | Use the replicated activation queue and a decoder floor for fresh tables. Remove coordinator history and table-name nomination. | Use a new coordinator, check the first read on both engines, restart with recovery only and verify Lite compatibility. |
-
-| Qualification step | Required observation |
-| --- | --- |
-| Local storage | Reject an unpublished index even at a current replay cursor. Resume a paused replica build after reopening. Preserve recipes through schema changes. Verify global, negative and per-list filters at the pinned revision. Keep member-backed requests on one compatible reader or reject an unsupported explicit guarantee. |
-| Fresh distributed tables | Require a confirmed indexed seed. Distinguish unavailable owners, deadlines and ambiguous proposals through the callback and HTTP boundaries. Restore participant delivery during a single in-flight query. No second write or client retry. Verify exact results, one observation of every replacement voter through its own revision, then accelerated reads on every frontend. |
-| Sustained workload | Pass [#2164](https://github.com/antflydb/antfly/issues/2164) with the 120,000-row, 16-shard fixture. Check read-only, mixed and slow-reader execution, transaction retirement, zero leaked pins and eventual replay convergence. |
-| Performance | Measure acquisition, materialized, exact and full-index commit p99 against 20, 50, 200 and 250 ms. Use identical optimized flags, 120k rows, 16 ranges, 1,200 replacements and four readers at 100 ms. Report the original distribution and a separate balanced control. Exclude runs overlapping compilation or other active Antfly workloads from timing claims. |
-| Stack | Repeat public Sources and CLI tests. Verify AJ and Boris receive only currently authorized results. Test delegated Slack separately from the four indexed sources. |
+Use the 120,000-row, 16-shard [#2164 workload](https://github.com/antflydb/antfly/issues/2164)
+with 1,200 replacements and four readers at 100 ms. The p99 targets are
+20 ms for acquisition, 50 ms for materialized reads, 200 ms for exact
+reads and 250 ms for indexed commits. Measure the original distribution
+and the balanced control separately on an idle host. Also run read-only,
+saturation and deliberately slow-reader workloads.
 
 **Release gates** require no mixed revisions, unauthorized delivery, leaks,
 lost committed decisions or avoidable availability failures. Slow readers
@@ -61,10 +46,20 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
-- [x] Run 2114py5 passed 141 offline checks including timed row
-  progress, offered deadlines and maintenance cadence. Six were skipped and
-  36 cluster cases excluded. The joined OpenAPI and Rust mirror
-  matched. Fourteen schema tests and 16 Go package suites passed.
+- [x] Run 2114py6 passed 150 offline checks including timed row
+  progress, deadlines, cadence and failed reads. Six were skipped and
+  36 cluster cases excluded. The joined OpenAPI and Rust mirror matched.
+  Fourteen schema tests passed.
+- [x] Local grant tests at `88d56af76a` denied delivery when a grant
+  changed during a viewer check. They also prevented unauthorized model
+  calls and suppressed a generated response after revocation. All 16
+  Go package suites passed.
+- [ ] Check published freshness in the rebuilt grepaf before rendering
+  text or JSON. Verify isolation with two actual identities after rollout.
+
+<details>
+<summary>Required main qualification cases and fault injections</summary>
+
 - [ ] Repeat all 39 data-runtime cases after the history fixture repair.
   Require the real routed write to pass directory transfer preflight.
   Verify a held owner registry defers a clock sample, pending owner
@@ -76,15 +71,17 @@ workloads and report outliers separately from correctness failures.
   a cold start. A future hint must leave a reachable decision runnable.
   Require no extra sweep for late delivery of an attempted decision.
   Keep the final busy owner runnable and announce a newer pending floor
-  even when the first publisher pauses. Require idle followers to avoid
-  active retries. Test independent
-  leaders with no shared memory, stationary and oscillating clocks,
+  even when the first publisher pauses. Retain the lower eligible
+  notification in either order if the clock rolls back between delivery
+  and dispatch. Require idle followers to avoid active retries. Test independent leaders with no shared memory, stationary and oscillating clocks,
   voter rotation and a later prepare that aborts. Require the restored
   committed row time and reject stale routes, seals and late replies.
 - [ ] Repeat the 32,000-row plain and indexed controls. Require every
   batch to finish without ambiguous outcomes or internal timeouts.
   Pause a caught-up worker and verify one pending journal record,
-  exact persisted cursor recovery and both hourly counts after resume.
+  refusal of the full-index barrier during a manual pause, exact
+  persisted cursor recovery after reopening and both hourly counts after
+  receipt redelivery. A replay must advance the derived sequence once.
 - [ ] Park row apply, participant commit and projection independently
   for ten seconds. Require sibling writes, ReadIndex and exact indexed
   histograms during the hold. Forbid early success, then verify all
@@ -99,8 +96,7 @@ workloads and report outliers separately from correctness failures.
   counter exactly once without a new user write.
 - [ ] Separate routing lookup and descriptor loading within admission.
   Report both for skewed and balanced runs using one build throughout.
-- [ ] Rerun the data-runtime suite after the typed predicate compile
-  fix. Qualify single-decode histogram plans and confirm that a missed
+- [ ] Qualify single-decode histogram plans and confirm that a missed
   apply notification permits a single early retry per new position.
 - [ ] Require one forced checkpoint per dirty worker under overlapping
   waits. On repair rollback, preserve both the live cursor and durable
@@ -110,10 +106,14 @@ workloads and report outliers separately from correctness failures.
   identity traversal during replacement and both reader cohort suites.
   The replica replacement test failed before readmission. Missing cached
   output also prevented several dependent suites from linking.
-- [ ] Repeat replica replacement after the checkpoint changes. Verify
+- [ ] Reject an unpublished index even at a current replay cursor.
+  Repeat replica replacement after the checkpoint changes. Verify
   immediate reuse after scheduled cleanup and authority-only graph
   replacement and resolver notifications.
-- [ ] Require identical source paths for accelerated and exact reads,
+- [ ] Verify grouped counts, pending corrections and per-list filters
+  across replay, schema changes and index replacement. Require the same
+  pinned revision through scoped joins or a clear unsupported response.
+  Require identical source paths for accelerated and exact reads,
   including index aliases, dotted keys and typed or JSON Pointer filters.
   Compare visible ordinals over immutable runs, tombstones and inserts.
 - [ ] Qualify a completion owner once before ReadIndex. Require the same
@@ -172,6 +172,8 @@ workloads and report outliers separately from correctness failures.
 - [ ] Close partial joins, orphaned readers and their apply fences
   within one cleanup budget. Track physical storage with overlapping
   readers, including a rolling sequence that never has zero readers.
+
+</details>
 
 ## Query contract
 
@@ -304,9 +306,21 @@ correctness result on a busy host cannot qualify latency.
 
 ## Connector qualification
 
-Run the local native contract using `python3 scripts/ci/check_source_native.py --no-build`
-with the qualified server and CLI. Follow with the same searches in the
-managed environment. Discover and search on the public interface.
+Check source grants before and after delegated viewer checks. Repeat this
+check before passing citations to a generator and before returning the
+answer. A provider allowing the item cannot restore a revoked source grant.
+Require a successful published source outcome to carry either scalar
+freshness or a nonempty list of independent shard observations. Reject
+missing or contradictory evidence before producing human or JSON output.
+Live and legacy responses can omit the database observation.
+
+The release stage of `scripts/ci/zig-statement-ladder.sh` builds both
+executables. It runs `scripts/ci/check_source_native.py --no-build --binary`
+with the installed server, then the public federation tests with the
+installed grepaf. The Go delivery tests require `GREPAF_TEST_BINARY`
+to point to that client. Require each named check to pass, including
+distributed freshness, catalog pagination and revocation for Google and
+Microsoft accounts. Follow with the same searches in the managed environment. Discover and search on the public interface.
 Require indexed delivery to honor current provider permissions and source
 ownership. Never use a prior catalog page when the current lookup fails.
 

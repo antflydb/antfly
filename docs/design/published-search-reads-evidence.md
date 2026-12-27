@@ -9,6 +9,25 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- At `3b0d63b58a`, 2114py6 passed 150 offline comparisons, six
+  skipped, 36 cluster cases deselected. Injected transport failures,
+  malformed responses, HTTP 503 and a nested 504 each consumed exactly
+  one timed slot. The next call ran, the diagnostic delay was excluded
+  and the failure still disqualified the run. Commit `8b2fd51d33`
+  also counts unsuccessful route attempts before shard capture.
+  Validate its phase counters with the next binary.
+- At `88d56af76a`, run 2114auth passed the SDK and Sources suites
+  with `GOWORK=off GOMAXPROCS=1 go test -p 1 -count=1 ./...` in each
+  module. With only the test overlaid on the old Sources implementation,
+  four cases of `TestRankedGrantRevokedDuringViewerRecheck` failed.
+  With the fix all five passed three times. Each used one published
+  query. A provider continued to allow the file in every case.
+  Revoking the enclosing grant during the last provider call blocked
+  output or the pending model call. Revocation after generation
+  discarded the answer. This tests synthetic policies locally.
+- With the pre-change grepaf, `test_published_freshness_required_before_output`
+  failed for missing scalar and empty shard evidence in text and JSON.
+  The rebuilt client must pass the release script before qualification.
 - Run 2114 on `38e28e1eff` passed both Raft suites. Case 20 of 39 in
   data-runtime aborted in the ordered history fixture. Matching the
   stripped crash offsets to the original object identified the routed
