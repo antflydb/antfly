@@ -9097,17 +9097,29 @@ fn runGlideReadout(
     return result;
 }
 
-/// The joint Decider forward through a plan kept between requests (one
-/// per input shape): every call is a backend op, the plan defers them into
-/// segments and replays a shape's device allocations from its arena once
-/// it has seen that shape; its temporaries otherwise stay cached under the
-/// forward's in-use peak (`plan_segment.begin_temporaries`). Null when plans
-/// are off (`ANTFLY_INFERENCE_PLAN=0`) or the forward needed an entry plans
-/// cannot represent; the caller then runs the same forward on `cb`.
-fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const glide_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
+/// A GLiDE or Decider decoder forward through a plan kept between requests
+/// (one per input shape): every call is a backend op, the plan defers them
+/// into segments and replays a shape's device allocations from its arena
+/// once it has seen that shape; its temporaries otherwise stay cached under
+/// the forward's in-use peak (`plan_segment.begin_temporaries`). Null when
+/// plans are off (`ANTFLY_INFERENCE_PLAN=0`) or the forward needed an entry
+/// plans cannot represent; the caller then runs the same forward on `cb`.
+fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, comptime Forward: type, forward: Forward) !?[]f32 {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
-    const batch, const seq_len, const rows = shape;
     const cache = try planCache(self);
+    // A long forward gains nothing from CUDA graphs, and its chunked
+    // recurrence and staged projections run outside captures.
+    if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
+        if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
+        return result;
+    }
+    if (plan_mod.stats_requested()) std.debug.print("decider plan: unsupported entry; the forward runs on the backend directly\n", .{});
+    self.plans_unsupported.store(true, .monotonic);
+    return null;
+}
+
+fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const glide_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
+    const batch, const seq_len, const rows = shape;
     const Forward = struct {
         config: @import("../models/gpt.zig").Config,
         allocator: std.mem.Allocator,
@@ -9127,16 +9139,7 @@ fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.m
         }
     };
     const forward = Forward{ .config = self.arch_config.gpt, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .markers = readout_index, .readout = head.readout };
-    // A long forward gains nothing from CUDA graphs, and its chunked
-    // recurrence and staged projections run outside captures.
-    const key = plan_mod.key("decider-joint", &.{ batch, seq_len, rows });
-    if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
-        if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
-        return result;
-    }
-    if (plan_mod.stats_requested()) std.debug.print("decider plan: unsupported entry; the forward runs on the backend directly\n", .{});
-    self.plans_unsupported.store(true, .monotonic);
-    return null;
+    return runPlannedDecoder(self, cb, allocator, plan_mod.key("decider-joint", &.{ batch, seq_len, rows }), Forward, forward);
 }
 
 /// Extract one frozen feature per decision with the same padded layout and
@@ -9174,21 +9177,49 @@ pub fn glideTrainingFeatureRows(session: Session, cb: *ops.ComputeBackend, a: st
 }
 
 fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
+    // The readout's geometry selects GB10's long-request cache budget and
+    // retires idle buffers of another geometry; the request's temporaries
+    // stay under its in-use peak whether or not a plan runs the forward.
     if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
         try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
     defer if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
         cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
 
+    const batch, const seq_len, _ = shape;
     if (images.len > 0) {
         if (self.arch_config != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
         return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
     }
-    const batch, const seq_len, _ = shape;
-    return switch (self.arch_config) {
-        .modern_bert => |cfg| glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
-        .gpt => |cfg| glide_decoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, self.glide_head.?.config.midloop),
+    switch (self.arch_config) {
+        .modern_bert => |cfg| return glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
+        .gpt => |cfg| {
+            const midloop = self.glide_head.?.config.midloop;
+            const Forward = struct {
+                config: @import("../models/gpt.zig").Config,
+                allocator: std.mem.Allocator,
+                ids: []const i64,
+                mask: []const i64,
+                batch: usize,
+                seq_len: usize,
+                readout: []const i64,
+                last_ffn_input: bool,
+                midloop: bool,
+
+                pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
+                    return glide_decoder.featureRows(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.readout, f.last_ffn_input, f.midloop);
+                }
+
+                pub fn discard(f: @This(), result: []f32) void {
+                    f.allocator.free(result);
+                }
+            };
+            const forward = Forward{ .config = cfg, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .readout = readout_index, .last_ffn_input = last_ffn_input, .midloop = midloop };
+            const key = plan_mod.key("glide-readout", &.{ batch, seq_len, readout_index.len, @intFromBool(last_ffn_input), @intFromBool(midloop) });
+            if (try runPlannedDecoder(self, cb, allocator, key, Forward, forward)) |rows| return rows;
+            return forward.run(cb);
+        },
         else => return error.UnsupportedGlideBackbone,
-    };
+    }
 }
 
 fn countRightPaddedTokens(mask: []const i64, batch: usize, seq_len: usize) !usize {
