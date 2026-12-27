@@ -2319,3 +2319,51 @@ The linked
 `quepaxa-mounted-table-test` still needs to run for the new voter restart
 and retired cleanup assertions. Its 18 GiB build reservation exceeds the
 16 GiB secondary host.
+
+## December 26 consolidated checks
+
+### Storage, SQL and durable proofs
+
+* Native backup now checks that the hardlink captures the same LEANN file
+  selected under the graph lock. The same-size replacement test passed.
+  Stopped index reconciliation checks selected payload and authority digests
+  through the end of the scan. All 275 inventory cases passed with the
+  existing macOS arm64 CLI `6d7a4a1181e9` and library `09083e75f644`.
+* The stripped Debug baseline managed SQL suite passed 27 cases through
+  `43505e8b45`. They cover hidden aggregate dependencies, ordered-set
+  fractions, filters and mixed protected and ordinary inputs. The 60
+  pgcrypto scalar cases include byte-oriented substring boundaries.
+* The 52 managed proof cases include a leader election during activation.
+  A new leader term requires a fresh set of approvals even with the same
+  client nonce. The prior offline reader accepted a PQ enrollment without
+  activation. The rebuilt storage fixture `0006b9fe3025` passed 13 archive
+  and retirement cases, including admission of historical classical
+  enrollments. The local full-server archive selection now requires 17
+  cases, including both orders of membership rows. All 202 architecture
+  checks passed, including the expanded inventory of signing calls.
+
+### Recovery and transport evidence
+
+The 308 lifecycle cases with library `09083e75f644` exercise lost staging
+receipts and native reservation checks. For a missing retired managed file,
+reconciliation now reproduces the approved reclaim plan against a successor
+that was active in that table's history. Regenerate development receipts
+that omit `reclaim_successor_file_id`. The four offline handoff scenarios
+used simulated provider evidence. All eight protected-archive integration
+cases passed, including the v0.3.10 plaintext export, projected reads and
+simulated GCS and S3 restore with cold SDK reads. Native staging passed
+81 focused cases including cancellation after process interruption,
+unchanged partial data and approval across bounded copy attempts. See the
+[staging instructions](../reference/backup-preflight.md#stage-a-signed-native-restore).
+
+The [transport verifier](../../scripts/recovery/transport.py) can bind a
+service request across a terminating proxy. List every required operation's
+`probe_id` in `required_service_probes`. Pin `client_request` on the first
+TLS hop and `server_request` on the last, or both on a direct connection.
+Match terminal authority, operation, principal and resource digests, and
+require the same successful provider request ID on both observations.
+Only those paired operations appear in `verified_requests`. Keep plan pins
+and observed receipts in independently trusted storage. The 775 transport
+and runner tests used local fixtures. No hosted provider was contacted.
+GCP still needs an approved retained copy, isolated restore target and
+real client, proxy, service and identity observations. AWS remains offline.
