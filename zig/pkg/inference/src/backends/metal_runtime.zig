@@ -868,7 +868,8 @@ fn metalJitRejectionMemoClear(key: kernel_jit.ArtifactKey) void {
     }
 }
 
-pub const decoder_runtime_layer_norm_slot_capacity: usize = 256;
+/// Matches ANTFLY_METAL_LAYER_NORM_SLOT_CAPACITY.
+pub const decoder_runtime_layer_norm_slot_capacity: usize = 512;
 pub const decoder_runtime_rms_norm_slot_capacity: usize = 512;
 // Prepared A4B decode coexists with the canonical multi-row prefill registry:
 // roughly 300 fixed decoder slots plus 206 dynamic prefill entries and 90
@@ -2383,6 +2384,32 @@ pub fn retainPreparedEmbeddingF32(runtime: *RawMetalDecodeRuntime, key: Embeddin
     return MetalTensor.deviceRetainedExternal(@ptrCast(runtime), handle, offset, bytes, &shape);
 }
 
+extern fn antfly_metal_retain_embedding_raw16_value(runtime: *RawMetalDecodeRuntime, rows: usize, dim: usize, format: u32, value: u64, revision: u64, offset: *usize) ?*anyopaque;
+
+/// A prepared float16 table (`prepareNative16Table`) as `.i16` rows.
+pub fn retainPreparedEmbeddingF16(runtime: *RawMetalDecodeRuntime, key: EmbeddingTableIdentity, rows: usize, dim: usize) !?MetalTensor {
+    const shape = [_]i32{ std.math.cast(i32, rows) orelse return error.InvalidTensorShape, std.math.cast(i32, dim) orelse return error.InvalidTensorShape };
+    const bytes = try std.math.mul(usize, try std.math.mul(usize, rows, dim), @sizeOf(u16));
+    var offset: usize = 0;
+    const handle = antfly_metal_retain_embedding_raw16_value(runtime, rows, dim, 2, key.value, key.revision, &offset) orelse return null;
+    var tensor = MetalTensor.deviceRetainedExternal(@ptrCast(runtime), handle, offset, bytes, &shape);
+    tensor.dtype = .i16;
+    return tensor;
+}
+
+/// Rows of a float16 table (`.i16` storage) at device indices, widened into
+/// the F32 `output`: the raw rows are gathered, then cast.
+pub fn decoderRuntimeGatherHalfRowsInto(self: anytype, table: MetalTensor, indices: MetalTensor, output: MetalTensor) !bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (table.dtype != .i16 or output.dtype != .f32 or indices.dtype == .f32) return false;
+    var rows = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .i16, .private, output.shape());
+    defer rows.deinit();
+    if ((try decoderRuntimeGatherTypedDeviceInto(self, table, indices, 0, rows)) == null) return false;
+    if (antfly_metal_decode_runtime_cast_typed_device(runtime, rows.deviceHandle(), rows.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), output.elemCount(), 7, 0) != 0)
+        return error.PreparedKernelBindingChanged;
+    return true;
+}
+
 /// Prepare an immutable F32 model table for device lookups. A table that lies
 /// in `mapped`, a file mapping the model owner keeps open past the runtime,
 /// is aliased in place and the mapping stays its only copy. Any other table
@@ -2696,6 +2723,43 @@ pub fn decoderRuntimeQuantEmbeddingLookupIds(
         output.deviceByteOffset(),
     );
     return finishDeviceOutput(&output, lookup_rc);
+}
+
+/// Rows of a quantized table at device indices (i32 or i64) into the F32
+/// `output` of a plan.
+pub fn decoderRuntimeQuantEmbeddingLookupIdsInto(self: anytype, storage: *const QuantizedStorage, ids: MetalTensor, dim: usize, output: MetalTensor) !bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    const total = ids.elemCount();
+    if (!ids.isDevice() or !output.isDevice() or output.dtype != .f32 or total == 0 or output.elemCount() != total * dim) return false;
+    if (ids.dtype != .i32 and ids.dtype != .i64) return false;
+    const format = quantizedEmbeddingFormat(storage, dim) orelse return false;
+    const rows = quantizedEmbeddingRows(storage, dim) orelse return false;
+    if (!prepareQuantEmbeddingTable(self, runtime, storage, format, rows, dim, false)) return false;
+    var narrow: ?MetalTensor = null;
+    defer if (narrow) |*value| value.deinit();
+    const indices = if (ids.dtype == .i64) wide: {
+        const shape = [_]i32{std.math.cast(i32, total) orelse return error.InvalidTensorShape};
+        narrow = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .i32, .private, &shape);
+        if (antfly_metal_decode_runtime_cast_typed_device(runtime, ids.deviceHandle(), ids.deviceByteOffset(), narrow.?.deviceHandle(), narrow.?.deviceByteOffset(), total, 2, 1) != 0)
+            return error.PreparedKernelBindingChanged;
+        break :wide narrow.?;
+    } else ids;
+    if (antfly_metal_decode_runtime_quant_embedding_lookup_prepared_ids(runtime, @backingInt(format), indices.deviceHandle(), indices.deviceByteOffset(), total, dim, 1.0, output.deviceHandle(), output.deviceByteOffset()) != 0)
+        return error.PreparedKernelBindingChanged;
+    return true;
+}
+
+/// The device format of a quantized table's rows, when the lookup kernels
+/// read it.
+pub fn quantizedEmbeddingFormat(storage: *const QuantizedStorage, dim: usize) ?MetalQuantFormat {
+    const kind = quantizedRuntimeLinearKind(storage);
+    const format = metalQuantFormatForKind(kind);
+    if (format == .unsupported) return null;
+    const layout = packedQuantBlockLayout(kind) orelse return null;
+    if (dim == 0 or dim % layout.values_per_block != 0) return null;
+    _ = quantizedEmbeddingRows(storage, dim) orelse return null;
+    return format;
 }
 
 pub fn decoderRuntimeQuantEmbeddingLookup(
@@ -30182,6 +30246,16 @@ fn tryApplyQuantizedLinearInto(comptime strict_dispatch: bool, self: anytype, sl
     if (kind == .none or referenceQuantizedRuntimeLinearDebug()) return false;
     const format = quantizedLinearIntoFormat(self, slot, kind, rows, in_dim, out_dim) orelse return false;
     return dispatchQuantizedLinearInto(strict_dispatch, self, runtime, format, slot, input, rows, in_dim, out_dim, out);
+}
+
+/// Whether `tryApplyQuantizedRuntimeLinearInto` takes these rows of a
+/// prepared quantized slot (a single-stage device kernel writing the rows in
+/// place), without encoding anything.
+pub fn quantizedLinearIntoReady(self: anytype, slot: usize, rows: usize, in_dim: usize, out_dim: usize) bool {
+    if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or self.raw_linear_slot_kinds[slot] != .quantized) return false;
+    const kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slot, in_dim, out_dim);
+    if (kind == .none or referenceQuantizedRuntimeLinearDebug()) return false;
+    return quantizedLinearIntoFormat(self, slot, kind, rows, in_dim, out_dim) != null;
 }
 
 fn quantizedLinearIntoFormat(self: anytype, slot: usize, kind: RawQuantizedRuntimeLinearKind, rows: usize, in_dim: usize, out_dim: usize) ?MetalQuantFormat {

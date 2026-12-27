@@ -5766,6 +5766,11 @@ pub const WhisperNativeDecoder = struct {
     /// Enter or leave pipelined decoding (`.pipelined` steps); false when
     /// the backend cannot keep a step in flight.
     pub fn setPipelined(self: *WhisperNativeDecoder, enabled: bool) bool {
+        // A pipelined step embeds the token the previous one chose on the
+        // device; a table the device lookup cannot read (a quantized one)
+        // keeps synchronous steps.
+        const backend = &self.cb.backend;
+        if (enabled and backend.vtable.embeddingDeviceTokenTable != null and !backend.embeddingDeviceTokenTable(self.cache.weights.embed, self.config.d_model)) return false;
         return whisper_arch.setPipelinedDecode(&self.cb.backend, &self.cache, enabled);
     }
 
@@ -6454,7 +6459,10 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     if (cb.kind() == .native) try NativeCompute.stampHeldF32WeightSources(cb, data, self.weights.?.fetcher.handles.items);
     trace.mark("cold.weights");
     // On Metal the program is the decoder: a model it cannot serve is an error.
-    if (cb.kind() == .metal and !try self.weights.?.prepareMetalSchedulePayload(cb, data, config)) return error.MissingPreparedWhisperSchedule;
+    if (cb.kind() == .metal and !try self.weights.?.prepareMetalSchedulePayload(cb, data, config)) {
+        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: schedule payload declined\n", .{});
+        return error.MissingPreparedWhisperSchedule;
+    }
     trace.mark("cold.schedule_payload");
     const schedule = @import("dense_decoder_schedule.zig");
     const arch: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -6661,23 +6669,22 @@ pub fn whisperRetainedDefinitionHostBytes(session: Session) !usize {
     return std.math.add(usize, decode_bytes, initial_bytes);
 }
 
-/// On Metal the planned decoder is the only decoder of an F32 checkpoint: a
-/// declined program is the request's error, never a non-plan decoder. (A
+/// On Metal the planned decoder is the only decoder of an F32, float16 or
+/// quantized checkpoint: a declined program is the request's error, never a
+/// non-plan decoder. (A
 /// session or encoder the program cannot be prepared for at all, such as a
 /// foreign resident encoder, still prepares no program.)
-/// Quantized checkpoints (no planned decoder yet) and float16 ones (planned
-/// only with `ANTFLY_METAL_PLANNED_F16_SOURCES=1`) keep the non-plan one.
 fn optionalColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, observation: *WhisperConstructionObservation, options: IncrementalDecoderAdapter.PreparationOptions) !?*ColdNativeWhisper {
     const planned_only = session.backend() == .metal;
     const cold = prepareColdNativeWhisperWithInitial(session, allocator, control, config, geometry, base, encoder, options.expected_initial_query_rows) catch |err| {
         if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: planned decoder declined ({s})\n", .{@errorName(err)});
         observation.program.error_name = @import("diagnostics.zig").Text.init(@errorName(err));
-        if (planned_only and err != error.UnsupportedQuantization and err != error.UnsupportedTensorType) {
+        if (planned_only) {
             observation.program.outcome = .failed;
             return err;
         }
         switch (err) {
-            error.UnsupportedDenseSchedule, error.UnsupportedQuantization, error.UnsupportedTensorType, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {
+            error.UnsupportedDenseSchedule, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {
                 observation.program.outcome = .declined;
                 observation.sampleTemplates(session);
                 return null;

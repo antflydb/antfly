@@ -382,7 +382,9 @@ static void antfly_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange rang
 }
 #pragma clang diagnostic pop
 
-#define ANTFLY_METAL_LAYER_NORM_SLOT_CAPACITY 256
+// A 32-layer decoder program prepares 97 layer norms, and a window's
+// temperature fallback keeps several programs alive before their slots retire.
+#define ANTFLY_METAL_LAYER_NORM_SLOT_CAPACITY 512
 #define ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY 512
 #define ANTFLY_METAL_LINEAR_SLOT_CAPACITY 1024
 // Gemma4 A4B routes stable page-aligned ranges inside a model-lifetime mmap.
@@ -45218,6 +45220,24 @@ void *antfly_metal_retain_embedding_f32_value(
         rows * dim * sizeof(float) != bytes) return NULL;
     const antfly_metal_embedding_table_cache_entry *entry = antfly_metal_find_embedding_cache_source(
         runtime, 0, 0, rows, dim, bytes, value_identity, value_revision, 1
+    );
+    if (entry == NULL || entry->buffer_offset > entry->buffer.length ||
+        bytes > entry->buffer.length - entry->buffer_offset) return NULL;
+    *offset = entry->buffer_offset;
+    return (__bridge_retained void *)entry->buffer;
+}
+
+// A prepared 16-bit table (format 2 F16, 3 BF16) held by value identity,
+// for a plan's gather over its raw rows.
+void *antfly_metal_retain_embedding_raw16_value(
+    antfly_metal_decode_runtime *runtime, size_t rows, size_t dim, uint32_t format,
+    uint64_t value_identity, uint64_t value_revision, size_t *offset
+) {
+    if (runtime == NULL || value_identity == 0 || offset == NULL || rows == 0 || dim == 0 ||
+        (format != 2 && format != 3) || rows > SIZE_MAX / dim || rows * dim > SIZE_MAX / sizeof(uint16_t)) return NULL;
+    const size_t bytes = rows * dim * sizeof(uint16_t);
+    const antfly_metal_embedding_table_cache_entry *entry = antfly_metal_find_embedding_cache_source(
+        runtime, 0, 0, rows, dim, bytes, value_identity, value_revision, format
     );
     if (entry == NULL || entry->buffer_offset > entry->buffer.length ||
         bytes > entry->buffer.length - entry->buffer_offset) return NULL;

@@ -12735,6 +12735,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             source: CT,
             plane: @import("../execution/storage_ownership.zig").Plane,
             device: MetalTensor = .empty,
+            /// A quantized table, gathered by the lookup kernels in place of
+            /// `device` (`decoderRuntimeQuantEmbeddingLookupIdsInto`).
+            quantized: ?*const QuantizedStorage = null,
 
             fn checked(compute: *MetalCompute, implementation: route.Implementation, binding: route.Binding, shape: ml.graph.Shape) ?Operand {
                 if (binding != .tensor or binding.tensor.implementation.context != implementation.context or
@@ -12784,8 +12787,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     const shape = descriptor.input_shapes[0];
                     if (shape.rank() != 2 or shape.dim(0) <= 0 or shape.dim(1) <= 0) return false;
                     var table = Operand.checked(compute, implementation, request.inputs[0], shape) orelse return false;
-                    const key = embeddingTableIdentity(toBuf(table.source)) orelse return false;
-                    table.device = (try metal_runtime.retainPreparedEmbeddingF32(runtime, key, @intCast(shape.dim(0)), @intCast(shape.dim(1)))) orelse return false;
+                    const table_buf = toBuf(table.source);
+                    if (table_buf.quantized_storage orelse table_buf.runtime_quantized_storage) |storage| {
+                        _ = metal_runtime.quantizedEmbeddingFormat(storage, @intCast(shape.dim(1))) orelse return false;
+                        table.quantized = storage;
+                        output[0] = table;
+                        return true;
+                    }
+                    const key = embeddingTableIdentity(table_buf) orelse return false;
+                    // A float16 checkpoint's table is gathered from its
+                    // float16 rows (`decoderRuntimeGatherHalfRowsInto`).
+                    table.device = (if (toBuf(table.source).native_dense_dtype == .f16)
+                        try metal_runtime.retainPreparedEmbeddingF16(runtime, key, @intCast(shape.dim(0)), @intCast(shape.dim(1)))
+                    else
+                        try metal_runtime.retainPreparedEmbeddingF32(runtime, key, @intCast(shape.dim(0)), @intCast(shape.dim(1)))) orelse return false;
                     output[0] = table;
                 },
                 .norm => |norm| {
@@ -12840,6 +12855,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         fn releaseOperands(operands: *[3]?Operand) void {
             for (operands) |*maybe| if (maybe.*) |*operand| operand.device.deinit();
+        }
+        fn quantizedTable(owner: ?*const PreparedCachedOperands) ?*const QuantizedStorage {
+            const prepared = owner orelse return null;
+            const operand = prepared.operands[0] orelse return null;
+            return operand.quantized;
         }
         fn deviceInput(owner: ?*const PreparedCachedOperands, value: CT, index: usize) ?MetalTensor {
             if (owner) |prepared| if (prepared.operands[index]) |operand| return operand.device;
@@ -12912,8 +12932,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         fn prepareWith(compute: *MetalCompute, request: route.Prepare, table: *const ops.ComputeBackend.VTable, comptime direct: bool) !?route.Owned {
             if (comptime !build_options.enable_metal) return null;
             const key = bindingKey(compute, request.descriptor, request.inputs) orelse return null;
-            const slot = compute.assignedDenseLinearSlot(key) orelse return null;
+            // A region's members must be dense; a direct route takes a
+            // quantized slot too (`tryApplyQuantizedRuntimeLinearInto`).
+            const slot = (if (direct) compute.assignedAnyLinearSlot(key) else compute.assignedDenseLinearSlot(key)) orelse return null;
             const linear = request.descriptor.operation.linear;
+            if (compute.quantizedSlot(slot) and !directRowsReady(compute, slot, linear)) return null;
             const needs_vendor = direct and !directRowsReady(compute, slot, linear);
             if (needs_vendor and !assignedMpsRowsReady(compute, slot, linear)) return null;
             var facts: [3]route.Binding = undefined;
@@ -12974,6 +12997,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 self.host_sources[index - 1] == tensor.value and self.pinValid();
         }
         fn directRowsReady(compute: *MetalCompute, slot: usize, linear: ops.kernel_descriptor.Linear) bool {
+            if (compute.quantizedSlot(slot)) return metal_runtime.quantizedLinearIntoReady(compute.provider_impl, slot, linear.rows, linear.in_dim, linear.out_dim);
             return linear.rows == 1 or metal_runtime.antfly_metal_dense_linear_direct_rows_ready(compute.provider_impl.raw_decode_runtime, slot, linear.rows) != 0;
         }
         fn assignedMpsRowsReady(compute: *MetalCompute, slot: usize, linear: ops.kernel_descriptor.Linear) bool {
@@ -15079,7 +15103,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn assignedDenseLinearKey(linear: ops.kernel_descriptor.Linear, weight_ct: CT, bias_ct: ?CT) ?DynamicLinearSlotKey {
         const weight = toBuf(weight_ct);
-        if (weight.mutable_state or bufHasAnyQuantizedStorage(weight)) return null;
+        if (weight.mutable_state) return null;
         // A float16 checkpoint matrix's slot holds its exact values; other
         // native dense formats keep their own routes.
         if (weight.native_dense_dtype) |dtype| if (dtype != .f16) return null;
@@ -15088,7 +15112,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (toBuf(bias).mutable_state) return null;
             return dynamicLinearSlotKey(weight_ct, bias, linear.in_dim, linear.out_dim);
         }
-        return .{ .weight_value = parameterIdentity(weight), .bias_value = .{ .value = 0, .version = 0 }, .weight_buf = dynamicLinearDenseBufferKey(weight), .bias_buf = 0, .quantized_storage = 0, .in_dim = linear.in_dim, .out_dim = linear.out_dim };
+        const quantized = weight.quantized_storage orelse weight.runtime_quantized_storage;
+        return .{ .weight_value = parameterIdentity(weight), .bias_value = .{ .value = 0, .version = 0 }, .weight_buf = if (quantized) |storage| @intFromPtr(storage) else dynamicLinearDenseBufferKey(weight), .bias_buf = 0, .quantized_storage = if (quantized) |storage| @intFromPtr(storage) else 0, .in_dim = linear.in_dim, .out_dim = linear.out_dim };
     }
     fn assignedDenseLinearSlot(self: *MetalCompute, key: DynamicLinearSlotKey) ?usize {
         const entry = self.livePreparedSlot("dynamic_linear_slots", .linear, key) orelse return null;
@@ -15099,6 +15124,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.provider_impl.raw_linear_slot_in_dims[slot] != key.in_dim or
             self.provider_impl.raw_linear_slot_out_dims[slot] != key.out_dim) return null;
         return slot;
+    }
+    /// A dense or quantized prepared slot: routes that dispatch either kind
+    /// (`PreparedDenseLinear`, the cross projection) ask for it here.
+    fn assignedAnyLinearSlot(self: *MetalCompute, key: DynamicLinearSlotKey) ?usize {
+        if (key.quantized_storage == 0) return self.assignedDenseLinearSlot(key);
+        const entry = self.livePreparedSlot("dynamic_linear_slots", .linear, key) orelse return null;
+        const slot = entry.slot;
+        if (slot >= metal_runtime.decoder_runtime_linear_slot_capacity or
+            !self.provider_impl.raw_linear_slots_prepared[slot] or
+            self.provider_impl.raw_linear_slot_kinds[slot] != .quantized or
+            self.provider_impl.raw_linear_slot_in_dims[slot] != key.in_dim or
+            self.provider_impl.raw_linear_slot_out_dims[slot] != key.out_dim) return null;
+        return slot;
+    }
+    fn quantizedSlot(self: *const MetalCompute, slot: usize) bool {
+        return slot < metal_runtime.decoder_runtime_linear_slot_capacity and self.provider_impl.raw_linear_slot_kinds[slot] == .quantized;
     }
     fn assignedLinearSlot(self: *MetalCompute, request: ops.kernel_descriptor.Invocation) ?usize {
         if (request.auxiliaries.len != 0) return null;
@@ -15168,7 +15209,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const half_kv = dense_attention and index != 0 and descriptor.input_shapes[index].dtype == .f16;
             const dtype = (if (half_kv) .i16 else hostInputMetalDType(descriptor.input_shapes[index].dtype)) orelse return false;
             if (half_kv and !buf.half_storage) return false;
-            if (buf.integer_storage != (dtype != .f32) or hasHostView(buf) or buf.lazy_multiply != null or bufHasAnyQuantizedStorage(buf)) return false;
+            // A quantized weight is read through its prepared slot, a
+            // quantized table through its prepared device table.
+            const prepared_quantized = (request.prepared_route != null and index != 0) or (index == 0 and descriptor.operation == .gather and cached_operands != null);
+            if (buf.integer_storage != (dtype != .f32) or hasHostView(buf) or buf.lazy_multiply != null or (bufHasAnyQuantizedStorage(buf) and !prepared_quantized)) return false;
+            if (index == 0 and PreparedCachedOperands.quantizedTable(cached_operands) != null) continue;
             const tensor = PreparedCachedOperands.deviceInput(cached_operands, input, index) orelse {
                 const prepared = request.prepared_route orelse return false;
                 if (descriptor.operation != .linear or index == 0 or prepared.vtable != &PreparedDenseLinear.vtable) return false;
@@ -15176,7 +15221,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 if (!source.descriptor.shape.eq(descriptor.input_shapes[index])) return false;
                 continue;
             };
-            if (!tensor.isDevice() or tensor.dtype != dtype or tensor.elemCount() != descriptor.input_shapes[index].numElements().?) return false;
+            // A cached float16 table's raw rows stand for the F32 table.
+            const half_table = index == 0 and descriptor.operation == .gather and cached_operands != null and tensor.dtype == .i16 and dtype == .f32;
+            if (!tensor.isDevice() or (tensor.dtype != dtype and !half_table) or tensor.elemCount() != descriptor.input_shapes[index].numElements().?) return false;
             if (typed_gather) {
                 const shape = descriptor.input_shapes[index];
                 if (tensor.ndim() != shape.rank()) return false;
@@ -15386,6 +15433,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             },
             .slice => |map| (try metal_runtime.decoderRuntimeSliceTypedDeviceInto(self.provider_impl, input, try map.plan(descriptor.input_shapes[0], descriptor.output_shape), out_tensor)) != null,
             .gather => |gather| blk: {
+                if (PreparedCachedOperands.quantizedTable(cached_operands)) |storage| {
+                    if (!typed_gather or gather.axis != 0) return error.PreparedKernelBindingChanged;
+                    break :blk try metal_runtime.decoderRuntimeQuantEmbeddingLookupIdsInto(self.provider_impl, storage, toBuf(request.inputs[1]).metal_tensor.?, @intCast(descriptor.output_shape.dim(descriptor.output_shape.rank() - 1)), out_tensor);
+                }
+                if (typed_gather and input.dtype == .i16 and descriptor.input_shapes[0].dtype == .f32) {
+                    if (gather.axis != 0) return error.PreparedKernelBindingChanged;
+                    break :blk try metal_runtime.decoderRuntimeGatherHalfRowsInto(self.provider_impl, input, toBuf(request.inputs[1]).metal_tensor.?, out_tensor);
+                }
                 if (typed_gather) break :blk (try metal_runtime.decoderRuntimeGatherTypedDeviceInto(self.provider_impl, input, toBuf(request.inputs[1]).metal_tensor.?, gather.axis, out_tensor)) != null;
                 const shape = ops.kernel_descriptor.nativeDimensions(i32, descriptor.output_shape);
                 break :blk (try metal_runtime.decoderRuntimeGatherAxis0F32_2DDeviceInto(self.provider_impl, input, toBuf(request.inputs[1]).metal_tensor.?, gather.geometry.extent, gather.geometry.suffix, @intCast(descriptor.input_shapes[1].numElements().?), shape[0..descriptor.output_shape.rank()], out_tensor)) != null;
@@ -15412,6 +15467,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .linear => |linear| blk: {
                 const scope = self.beginActivePlannedComputeScopeIfPossible(.tail, .tail);
                 defer self.endActivePlannedComputeScope(scope);
+                if (self.quantizedSlot(linear_slot.?)) {
+                    if (request.prepared_route == null) return error.PreparedKernelBindingChanged;
+                    if (!try metal_runtime.tryApplyQuantizedCacheLinearInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor)) break :blk false;
+                    if (request.epilogue_activation) |activation| {
+                        break :blk (try metal_runtime.decoderRuntimeApplyActivationDeviceInto(self.provider_impl, out_tensor, activation, linear.rows, linear.out_dim, out_tensor)) != null;
+                    }
+                    break :blk true;
+                }
                 if (request.epilogue_activation) |activation| {
                     // One row through a half slot takes the activation in the
                     // row kernel's store; otherwise the projection, then the
@@ -41676,9 +41739,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (@as(*const anyopaque, @ptrCast(self.data)) != model) return error.ForeignDenseWeightModel;
         if (!denseDecoderAvailable(ctx)) return error.UnsupportedDenseSchedule;
         const buffer = toBuf(value);
-        // Quantized checkpoints (Whisper GGUF exports) have no planned
-        // decoder yet; the caller tells this refusal apart.
-        if (bufHasAnyQuantizedStorage(buffer)) return error.UnsupportedQuantization;
         const full_name = buffer.weight_handle_name orelse return error.DenseWeightPreparationChanged;
         if (buffer.weight_handle_refs == 0 or self.weight_handles.get(full_name) != value) return error.DenseWeightPreparationChanged;
         if (name) |expected| {
@@ -41692,6 +41752,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const dimensions = buffer.logical_shape orelse return error.UnsupportedDenseSchedule;
         if (dimensions.len > ml.graph.shape.max_rank) return error.UnsupportedDenseSchedule;
         const shape = ml.graph.Shape.init(.f32, dimensions);
+        if (bufHasAnyQuantizedStorage(buffer)) return heldQuantizedPlane(buffer, shape);
         if (buffer.metal_tensor == null) return self.heldHostProjectionPlane(buffer, shape) catch |err| {
             if (getenvBool("ANTFLY_DENSE_SCHEDULE_TRACE")) {
                 const loaded_dtype: ?tensor_mod.DType = if (buffer.lazy_entry) |entry| if (entry.host_loaded) |*loaded| loaded.tensor.dtype else null else null;
@@ -41739,14 +41800,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// The F32 value of a float16 checkpoint matrix (a float16 Whisper
     /// checkpoint's projections and token table). Plans consume it only
-    /// through what was prepared from it (float16 slots, the F32 token table),
+    /// through what was prepared from it (float16 slots, the float16 token
+    /// table a gather widens),
     /// never through host memory: the plane has no backing and grants no
     /// residency; its extent is the logical F32 one.
     fn heldHostF16ProjectionPlane(self: *MetalCompute, buffer: *const Buf, shape: ml.graph.Shape, bytes: []const u8) !@import("../execution/storage_ownership.zig").Plane {
-        // Opt-in until a plan gathers from a half token table: the F32 table
-        // costs a float16 checkpoint more memory than the non-plan decoder
-        // (`ANTFLY_METAL_PLANNED_F16_SOURCES=1`).
-        if (!getenvBool("ANTFLY_METAL_PLANNED_F16_SOURCES")) return error.UnsupportedTensorType;
         if (buffer.native_dense_dtype != .f16 or buffer.owned or buffer.mutable_state or buffer.integer_storage or
             buffer.lazy_multiply != null or bufHasAnyQuantizedStorage(buffer) or hasHostView(buffer)) return error.UnsupportedDenseSchedule;
         const entry = buffer.lazy_entry orelse return error.UnsupportedDenseSchedule;
@@ -41763,6 +41821,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         desc.current_backend = .metal;
         desc.resident_backend = .native;
         return .{ .descriptor = desc, .role = .primary, .backing = null, .byte_offset = 0, .base_alignment = @alignOf(f16), .logical_bytes = logical, .readable_bytes = logical };
+    }
+
+    /// The F32 value of a quantized checkpoint matrix (a Whisper GGUF
+    /// export's projections and token table). Plans consume it only through
+    /// what was prepared from it (quantized slots, the quantized token table
+    /// a gather dequantizes): no backing, the logical F32 extent.
+    fn heldQuantizedPlane(buffer: *const Buf, shape: ml.graph.Shape) !@import("../execution/storage_ownership.zig").Plane {
+        const storage = buffer.quantized_storage orelse buffer.runtime_quantized_storage orelse return error.UnsupportedQuantization;
+        if (buffer.mutable_state or buffer.lazy_multiply != null or hasHostView(buffer) or shape.rank() != 2) return error.UnsupportedQuantization;
+        if (metal_runtime.quantizedRuntimeLinearKind(storage) == .none) return error.UnsupportedQuantization;
+        const count = std.math.cast(usize, shape.numElements() orelse return error.UnsupportedQuantization) orelse return error.UnsupportedQuantization;
+        const logical = try std.math.mul(usize, count, @sizeOf(f32));
+        var desc = @import("../graph/backend_contracts.zig").TensorDesc.init(shape, .host_dense);
+        desc.current_backend = .metal;
+        desc.resident_backend = .native;
+        return .{ .descriptor = desc, .role = .primary, .backing = null, .byte_offset = 0, .base_alignment = 1, .logical_bytes = logical, .readable_bytes = logical };
     }
 
     fn denseDecoderHasPackedQkv(ctx: *anyopaque, slots: [3]usize, width: usize) !bool {
@@ -41791,23 +41865,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (shape.rank() != 2 or shape.dim(0) <= 0 or shape.dim(1) <= 0) return false;
         if (plane.descriptor.resident_backend == .metal) return true;
         const source = toBuf(value);
+        // A quantized table is read in place by the lookup kernels.
+        if (source.quantized_storage orelse source.runtime_quantized_storage) |storage|
+            return metal_runtime.quantizedEmbeddingFormat(storage, @intCast(shape.dim(1))) != null;
         const identity = embeddingTableIdentity(source) orelse return false;
         const runtime = self.provider_impl.raw_decode_runtime orelse return false;
         const rows: usize = @intCast(shape.dim(0));
         const dim: usize = @intCast(shape.dim(1));
         if (source.native_dense_dtype == .f16) {
-            // A float16 checkpoint's table: the F32 table is its exact
-            // widening, made once for the runtime.
-            if (try metal_runtime.retainPreparedEmbeddingF32(runtime, identity, rows, dim)) |prepared| {
-                var retained = prepared;
-                retained.deinit();
-                return true;
-            }
+            // A float16 checkpoint's table stays float16 (the rows the
+            // non-plan device-token lookup reads, in the file's pages when
+            // they can be mapped); a plan's gather widens the rows it reads.
             const bytes = source.native_dense_bytes orelse return false;
-            // A transient widening: no F32 host peer stays on the weight.
-            const wide = try convertNativeDenseBytesToOwnedF32(self.allocator, bytes, .f16, rows * dim);
-            defer self.allocator.free(wide);
-            return metal_runtime.prepareF32TableValue(runtime, wide.ptr, rows, dim, identity, null) == 0;
+            const expected = try std.math.mul(usize, try std.math.mul(usize, rows, dim), @sizeOf(u16));
+            if (bytes.len != expected) return false;
+            return metal_runtime.prepareNative16Table(false, runtime, bytes, self.modelEmbeddingMap(source.native_dense_mmap_source_bytes), expected, rows, dim, identity, .supplied_bytes);
         }
         if (source.data.len != rows * dim) return false;
         return metal_runtime.prepareF32TableValue(runtime, source.data.ptr, rows, dim, identity, self.modelF32TableMap(source)) == 0;
@@ -41854,8 +41926,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const output_elements = std.math.mul(usize, dims.rows, dims.out_dim) catch return false;
         const output_bytes = std.math.mul(usize, output_elements, if (half_output) @sizeOf(f16) else @sizeOf(f32)) catch return false;
         if (output.deviceByteLen() != output_bytes) return false;
-        const slot = self.assignedLinearSlot(.{ .descriptor = descriptor, .inputs = inputs, .output = null }) orelse return projectionDeclined("slot", index_none);
-        switch (metal_runtime.antfly_metal_decode_runtime_linear_slot_dtype(self.provider_impl.raw_decode_runtime, slot)) {
+        const key = assignedDenseLinearKey(dims, inputs[1], if (dims.bias) inputs[2] else null) orelse return projectionDeclined("slot key", index_none);
+        const slot = self.assignedAnyLinearSlot(key) orelse return projectionDeclined("slot", index_none);
+        const quantized = self.quantizedSlot(slot);
+        if (quantized) {
+            if (!metal_runtime.quantizedLinearIntoReady(self.provider_impl, slot, dims.rows, dims.in_dim, dims.out_dim)) return projectionDeclined("quantized rows", index_none);
+        } else switch (metal_runtime.antfly_metal_decode_runtime_linear_slot_dtype(self.provider_impl.raw_decode_runtime, slot)) {
             @backingInt(metal_runtime.DenseLinearSlotDtype.f32), @backingInt(metal_runtime.DenseLinearSlotDtype.f32_mps), @backingInt(metal_runtime.DenseLinearSlotDtype.f16) => {},
             else => return projectionDeclined("slot dtype", index_none),
         }
@@ -41872,12 +41948,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const shape = [_]i32{ output.dim(0), output.dim(1) };
             var projected = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .f32, .private, &shape);
             defer projected.deinit();
-            if (!try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, projected)) return error.PreparedDenseProjectionChanged;
+            if (!(if (quantized)
+                try metal_runtime.tryApplyQuantizedCacheLinearInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, projected)
+            else
+                try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, projected))) return error.PreparedDenseProjectionChanged;
             try metal_runtime.decoderRuntimeCastHalfDeviceInto(self.provider_impl, projected, output.*);
             output.invalidateHostMirror();
             return true;
         }
-        if (!try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*)) return error.PreparedDenseProjectionChanged;
+        if (!(if (quantized)
+            try metal_runtime.tryApplyQuantizedCacheLinearInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*)
+        else
+            try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*))) return error.PreparedDenseProjectionChanged;
         output.invalidateHostMirror();
         return true;
     }

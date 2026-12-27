@@ -1480,11 +1480,11 @@ pub const PreparedDecoderWeights = struct {
             if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS")) .request else .reuse;
         if (!try prepareScheduleLinear(cb, .{ .w = w.lm_head, .b = null }, width, config.vocab_size, model_slot)) return false;
         if (!try dense_backend.prepareEmbeddingF32(cb, model, w.embed) or
-            !try dense_backend.prepareEmbeddingF32(cb, model, w.positions)) return false;
+            !try dense_backend.prepareEmbeddingF32(cb, model, w.positions)) return setupDeclined("token or position table");
         for (w.layers, cross) |layer, projections| {
-            if (layer.qkv_slots == null) return false;
+            if (layer.qkv_slots == null) return setupDeclined("Q/K/V slots");
             for ([_]Norm{ layer.self_ln, layer.cross_ln, layer.ffn_ln }) |norm| {
-                if (!try prepareScheduleNorm(cb, norm, width)) return false;
+                if (!try prepareScheduleNorm(cb, norm, width)) return setupDeclined("norm slot");
             }
             for ([_]Linear{ layer.o, layer.cross_q, layer.cross_o, projections.k, projections.v }) |linear| {
                 if (!try prepareScheduleLinear(cb, linear, width, width, model_slot)) return false;
@@ -1495,12 +1495,19 @@ pub const PreparedDecoderWeights = struct {
         return try prepareScheduleNorm(cb, w.final_ln, width);
     }
 
+    fn setupDeclined(comptime what: []const u8) bool {
+        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: no " ++ what ++ "\n", .{});
+        return false;
+    }
+
     fn prepareScheduleNorm(cb: *const ComputeBackend, norm: Norm, width: usize) !bool {
         return (try cb.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm.w, .bias = norm.b, .hidden_size = width, .host_visible_storage = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HOST_VISIBLE_NORM_SLOTS") })) != null;
     }
 
     fn prepareScheduleLinear(cb: *const ComputeBackend, linear: Linear, in_dim: usize, out_dim: usize, model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot) !bool {
-        return (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim, .model_slot = model_slot })) != null;
+        if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim, .model_slot = model_slot })) != null) return true;
+        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: no linear slot in={d} out={d} model_slot={s}\n", .{ in_dim, out_dim, @tagName(model_slot) });
+        return false;
     }
 
     pub fn deinit(self: *PreparedDecoderWeights) void {
