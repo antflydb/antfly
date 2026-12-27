@@ -40,15 +40,18 @@ type SearchVerification struct {
 	MaxBytes     int  `json:"max_bytes"`
 }
 type SearchRequest struct {
-	Verification    *SearchVerification `json:"verification,omitempty"`
-	RequireSnapshot bool                `json:"require_snapshot,omitempty"`
-	Stream          string              `json:"stream"`
-	Mode            string              `json:"mode"`
-	Text            string              `json:"text,omitempty"`
-	Vector          []float32           `json:"vector,omitempty"`
-	VectorSpace     *VectorSpace        `json:"vector_space,omitempty"`
-	Limit           int                 `json:"limit,omitempty"`
-	Matches         int                 `json:"matches,omitempty"`
+	// RequirePublished is selected by the calling application. It cannot
+	// be enabled or disabled by an input vector file.
+	RequirePublished bool                `json:"-"`
+	Verification     *SearchVerification `json:"verification,omitempty"`
+	RequireSnapshot  bool                `json:"require_snapshot,omitempty"`
+	Stream           string              `json:"stream"`
+	Mode             string              `json:"mode"`
+	Text             string              `json:"text,omitempty"`
+	Vector           []float32           `json:"vector,omitempty"`
+	VectorSpace      *VectorSpace        `json:"vector_space,omitempty"`
+	Limit            int                 `json:"limit,omitempty"`
+	Matches          int                 `json:"matches,omitempty"`
 }
 
 func selectRankedStream(binding Binding, request SearchRequest) (*SearchStream, error) {
@@ -84,7 +87,7 @@ func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildSearchQuery(binding, request, *stream, false)
+	return buildSearchQuery(binding, request, *stream, request.RequirePublished)
 }
 
 func validatedRankedStream(binding Binding, request SearchRequest) (*SearchStream, error) {
@@ -94,7 +97,19 @@ func validatedRankedStream(binding Binding, request SearchRequest) (*SearchStrea
 	if binding.SearchVersion != SearchVersion {
 		return nil, fmt.Errorf("ranked stream retrieval requires search_version=2")
 	}
-	return selectRankedStream(binding, request)
+	stream, err := selectRankedStream(binding, request)
+	if err != nil {
+		return nil, err
+	}
+	if request.RequirePublished {
+		if request.RequireSnapshot {
+			return nil, fmt.Errorf("published reads are incompatible with require_snapshot")
+		}
+		if request.Mode == "semantic" && (stream.Retrieval.Semantic == nil || !stream.Retrieval.Semantic.External) {
+			return nil, fmt.Errorf("published semantic reads require an external vector stream")
+		}
+	}
+	return stream, nil
 }
 
 func buildSearchQuery(binding Binding, request SearchRequest, stream SearchStream, published bool) ([]byte, error) {
@@ -223,15 +238,30 @@ type PublishedTextClient struct{ IndexedSearchClient }
 
 func (PublishedTextClient) PublishedTextReads() bool { return true }
 
+func publishedStream(p IndexedSearchClient, request SearchRequest) bool {
+	if request.RequirePublished {
+		return true
+	}
+	capable, ok := p.(interface{ PublishedTextReads() bool })
+	return ok && capable.PublishedTextReads() && !request.RequireSnapshot && request.Mode == "full_text"
+}
+
 // SearchIndexed shares the native generation and publication checks with hosted clients.
 func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
-	if capable, ok := p.(interface{ PublishedTextReads() bool }); ok && capable.PublishedTextReads() && request.Mode == "full_text" && !request.RequireSnapshot {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	selected, err := validatedRankedStream(binding, request)
+	if err != nil {
+		return nil, err
+	}
+	if publishedStream(p, request) {
 		// Do not downgrade a failed native read or retry normal index advancement.
-		return searchIndexedOnce(ctx, p, binding, request, true)
+		return searchIndexedOnce(ctx, p, binding, request, selected, true)
 	}
 	// A concurrent write can invalidate the observation or race the query.
 	// Retry a single full read under the same deadline, never a partial result.
-	response, err := searchIndexedOnce(ctx, p, binding, request, false)
+	response, err := searchIndexedOnce(ctx, p, binding, request, selected, false)
 	if err == nil || !transientSearchObservation(err) {
 		return response, err
 	}
@@ -241,21 +271,17 @@ func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-timer.C:
-		return searchIndexedOnce(ctx, p, binding, request, false)
+		return searchIndexedOnce(ctx, p, binding, request, selected, false)
 	}
 }
 
-func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest, published bool) ([]byte, error) {
+func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest, selected *SearchStream, published bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	ctx = scopedSearchContext(ctx, binding)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
-	}
-	selected, err := validatedRankedStream(binding, request)
-	if err != nil {
-		return nil, err
 	}
 	raw, err := buildSearchQuery(binding, request, *selected, published)
 	if err != nil {
@@ -320,7 +346,7 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	// Unretained relevance results cannot prove authoritative absence.
 	meta := map[string]any{"source_id": binding.ID, "stream": selected.Name, "index": indexName, "mode": request.Mode, "purpose": selected.Purpose, "generated": selected.Generated, "consistency": consistency}
 	if published {
-		if err := publishedMetadata(result, *selected, indexName, meta); err != nil {
+		if err := publishedMetadata(result, *selected, indexName, semantic, meta); err != nil {
 			return nil, err
 		}
 	}
@@ -404,13 +430,23 @@ func deliverSearchResponse(ctx context.Context, binding Binding, encoded []byte)
 	return encoded, nil
 }
 
+// Store numbers losslessly. Rounding a malformed dimension to the
+// requested integer would incorrectly accept an incompatible projection.
+type publishedConfig map[string]any
+
+func (c *publishedConfig) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*map[string]any)(c))
+}
+
 type publishedObservation struct {
 	GroupID uint64 `json:"group_id"`
 	Proof   struct {
-		Mode   string         `json:"mode"`
-		Index  string         `json:"index"`
-		Config map[string]any `json:"config"`
-		Read   *uint64        `json:"read_revision"`
+		Mode   string          `json:"mode"`
+		Index  string          `json:"index"`
+		Config publishedConfig `json:"config"`
+		Read   *uint64         `json:"read_revision"`
 	} `json:"consistency"`
 	Freshness struct {
 		Target   *uint64 `json:"target_revision"`
@@ -418,24 +454,35 @@ type publishedObservation struct {
 	} `json:"freshness"`
 }
 
-func (o publishedObservation) validate(stream SearchStream, index string) error {
+func (o publishedObservation) validate(stream SearchStream, index string, semantic bool) error {
 	p, f := o.Proof, o.Freshness
 	if p.Mode != "published" || p.Index != index || p.Read == nil || f.Target == nil || f.CaughtUp == nil || *p.Read > *f.Target || *f.CaughtUp != (*p.Read == *f.Target) {
 		return fmt.Errorf("missing or incompatible published read evidence")
 	}
-	return checkNativeStream(stream, nativeSearchIndex{Config: p.Config}, false)
+	if semantic {
+		// Public receipts must carry an explicit, integral dimension and
+		// distance metric. Legacy index readback can apply defaults.
+		dimension, ok := p.Config["dimension"].(json.Number)
+		dim, err := dimension.Int64()
+		sparse, hasSparse := p.Config["sparse"]
+		binding := stream.Retrieval.Semantic
+		if !ok || err != nil || (hasSparse && sparse != false) || binding == nil || !binding.External || dim != int64(binding.VectorSpace.Dimension) || p.Config["distance_metric"] != string(binding.VectorSpace.Metric) {
+			return fmt.Errorf("missing or incompatible published vector projection")
+		}
+	}
+	return checkNativeStream(stream, nativeSearchIndex{Config: p.Config}, semantic)
 }
 
 // A distributed read has independent counters. Never turn these into a
 // scalar revision or let one valid group attest to another group's stream.
-func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, index string, meta map[string]any) error {
+func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, index string, semantic bool, meta map[string]any) error {
 	raw, distributed := result["shard_reads"]
 	if !distributed {
 		var o publishedObservation
 		if json.Unmarshal(result["consistency"], &o.Proof) != nil || json.Unmarshal(result["freshness"], &o.Freshness) != nil {
 			return fmt.Errorf("invalid published read evidence")
 		}
-		if err := o.validate(stream, index); err != nil {
+		if err := o.validate(stream, index, semantic); err != nil {
 			return err
 		}
 		meta["freshness"] = management.ReadFreshness{ReadRevision: *o.Proof.Read, TargetRevision: *o.Freshness.Target, CaughtUp: *o.Freshness.CaughtUp}
@@ -453,7 +500,7 @@ func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, i
 			return fmt.Errorf("invalid published group identity")
 		}
 		seen[o.GroupID] = true
-		if err := o.validate(stream, index); err != nil {
+		if err := o.validate(stream, index, semantic); err != nil {
 			return err
 		}
 		if !reflect.DeepEqual(o.Proof.Config, observations[0].Proof.Config) {

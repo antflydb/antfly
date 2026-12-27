@@ -504,6 +504,76 @@ func TestRankedGenerationRetry(t *testing.T) {
 
 }
 
+func TestPublishedExternalVectorRead(t *testing.T) {
+	space := testVectorSpace()
+	index, err := ExternalVectorIndex("original_vectors", space)
+	require.NoError(t, err)
+	stream := SearchStream{Name: "original", ResourceField: "content.resource", Retrieval: &RetrievalBindings{Semantic: &management.SemanticRetrieval{
+		Index: index.Name, External: true, VectorSpace: space, QueryInputs: []management.SemanticRetrievalQueryInputs{"vector"},
+	}}}
+	until := time.Now().Add(time.Minute).Unix()
+	binding := Binding{ID: testSourceID, Table: "docs", SearchVersion: 2, Streams: []SearchStream{stream}, Filter: SourceFilter(testSourceID), Status: "searchable", ValidUntil: &until}
+	req := SearchRequest{Stream: stream.Name, Mode: "semantic", Vector: []float32{0, 1, 0}, VectorSpace: &space, Limit: 1}
+	for _, fault := range []string{"", "wrong recipe", "missing metric", "fractional dimension", "rounded dimension", "invalid sparse", "wrong producer", "missing proof"} {
+		t.Run("distributed "+fault, func(t *testing.T) {
+			var calls atomic.Int32
+			native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var q map[string]json.RawMessage
+				if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` ||
+					!strings.Contains(string(q["filter_query"]), testSourceID) || !strings.Contains(string(q["filter_query"]), VectorSpaceIdentity(space)) {
+					http.Error(w, "unexpected request", 400)
+					return
+				}
+				var shards []any
+				for _, id := range []int{7, 19} {
+					cfg, _ := ExternalVectorIndex(index.Name, space)
+					if id == 19 {
+						switch fault {
+						case "wrong recipe":
+							cfg.Config["external_vector_space"] = "other"
+						case "missing metric":
+							delete(cfg.Config, "distance_metric")
+						case "fractional dimension":
+							cfg.Config["dimension"] = 3.5
+						case "rounded dimension":
+							cfg.Config["dimension"] = json.Number("3.0000000000000001")
+						case "invalid sparse":
+							cfg.Config["sparse"] = "false"
+						case "wrong producer":
+							cfg.Config["external"] = false
+						case "missing proof":
+							cfg.Config = nil
+						}
+					}
+					shards = append(shards, map[string]any{"group_id": id,
+						"consistency": map[string]any{"mode": "published", "index": index.Name, "config": cfg.Config, "read_revision": id},
+						"freshness":   map[string]any{"target_revision": id + 1, "caught_up": false}})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "hits": map[string]any{"hits": []any{}}, "shard_reads": shards})
+			}))
+			defer native.Close()
+			p := &Publisher{Endpoint: native.URL}
+			require.False(t, publishedStream(PublishedTextClient{p}, req))
+			published := req
+			published.RequirePublished = true
+			out, err := SearchIndexed(t.Context(), p, binding, published)
+			require.EqualValues(t, 1, calls.Load())
+			if fault != "" {
+				require.Error(t, err)
+				require.Empty(t, out)
+				return
+			}
+			require.NoError(t, err)
+			page, err := indexedPage(out, req, nil, "")
+			require.NoError(t, err)
+			require.Equal(t, "published", page.Consistency)
+			require.Len(t, page.ShardFreshness, 2)
+			require.Nil(t, page.Freshness)
+		})
+	}
+}
+
 func TestRankedPublishedRead(t *testing.T) {
 	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
 	require.NoError(t, err)

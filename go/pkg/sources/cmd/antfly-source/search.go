@@ -20,15 +20,20 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	sources "github.com/antflydb/antfly/go/pkg/sources"
 	"io"
 	"os"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sources"
 )
 
 // Search and processing use ordinary native APIs. Neither command installs a
 // second retrieval endpoint or reuses provider credentials as data-plane auth.
 func searchCommand(args []string) error {
+	return searchCommandTo(args, os.Stdout)
+}
+
+func searchCommandTo(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("antfly-source search", flag.ContinueOnError)
 	allowScan := flags.Bool("allow-scan", false, "permit bounded original-value verification on tables without indexed scope predicates")
 	maxDocs := flags.Int("max-verify-documents", 10000, "maximum source documents verified per shard")
@@ -40,9 +45,13 @@ func searchCommand(args []string) error {
 	mode := flags.String("mode", "semantic", "semantic or full_text")
 	query := flags.String("query", "", "query text")
 	vectorFile := flags.String("vector", "", "JSON object containing vector and vector_space")
+	published := flags.Bool("require-published", false, "require native published read evidence for full-text or external vector search")
 	tokenEnv := flags.String("token-env", "ANTFLY_TOKEN", "data-plane token environment reference")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments")
 	}
 	catalogFile, err := os.Open(*path)
 	if err != nil {
@@ -93,12 +102,13 @@ func searchCommand(args []string) error {
 		request.Stream = *stream
 		request.Mode = *mode
 	}
+	request.RequirePublished = *published
 	if *explain {
 		raw, err := sources.BuildSearchQuery(*binding, request)
 		if err != nil {
 			return err
 		}
-		_, err = os.Stdout.Write(append(raw, '\n'))
+		_, err = out.Write(append(raw, '\n'))
 		return err
 	}
 	publisher := &sources.Publisher{Endpoint: catalog.Endpoint, Token: os.Getenv(*tokenEnv)}
@@ -108,7 +118,7 @@ func searchCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = os.Stdout.Write(append(result, '\n'))
+	_, err = out.Write(append(result, '\n'))
 	return err
 }
 func processingCommand(args []string) error {

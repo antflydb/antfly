@@ -428,9 +428,14 @@ set `"require_published_text": true` in the top level of the profile used
 by `antfly-source serve`. Each full-text search then sends one scoped query
 and requires matching index configuration, read revision and freshness
 evidence for every reported shard. Missing evidence fails the request.
-Changing this setting requires fresh discovery. Existing profiles retain
-compatibility checks. The setting leaves semantic queries, explicit
-snapshots and live providers unchanged.
+For direct searches on a qualified server, use
+`antfly-source search --require-published` or set `SearchRequest.RequirePublished`
+in Go. This works with full-text searches and externally supplied vectors.
+Each shard must prove the external vector space, dimension, metric and
+producer. The query retains the source filter and document embedding receipt.
+An incompatible or missing proof fails the search without a compatibility
+retry. Managed embeddings and explicit snapshots cannot use this option.
+The federated service takes text input. It does not generate external vectors.
 
 The [management API](../../../specs/openapi/sources/management.yaml) advertises
 `federated_search`. On the authenticated source service mount, page through
