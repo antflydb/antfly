@@ -131,6 +131,44 @@ pub const UnitReader = struct {
         self.selected = next;
     }
 
+    /// Readers of the public inventory must use its units. Before
+    /// protocol 30, a full physical seed could replace that inventory
+    /// without retiring the old immutable directory. Check the root
+    /// descriptor once per producer, never the prior page bodies. Only
+    /// callers enumerating authenticated inventory keys may use .seed.
+    pub fn bindPublished(self: *UnitReader, doc: []const u8, producer: []const u8) !enum { current, retired, seed } {
+        const selected = if (self.selected) |*view| view else return .current;
+        const page = try self.nextPage();
+        const a = page.alloc;
+        const key = try keys.artifactNamedPrefixAlloc(a, doc, "asset", producer);
+        const raw = page.scope.get(key) catch |err| if (err == error.NotFound) return .retired else return err;
+        if (selected.plan.core.spec.output.count == 0) return .current;
+        const directory = View(Scope){ .txn = page.scope, .plan = selected.plan };
+        const descriptor = try directory.findDescriptor(a, "root") orelse return error.ArtifactCatalogCorrupt;
+        const digest = try entryDigest(.{ .name = "root", .value = raw });
+        if (std.mem.eql(u8, &digest, &descriptor.digest)) return .current;
+
+        const completion = @import("enrichment/document_extraction_completion.zig");
+        const header = completion.parseHeader(a, raw) catch |err| switch (err) {
+            error.InvalidDocumentExtractionManifest => return .current,
+            else => return err,
+        };
+        defer header.deinit();
+        const h = &header.value;
+        if (h.generation == 0 or h.reprocess_sequence != 0 or h.mergeState() != .complete or
+            h.source_fingerprint.len == 0 or !std.mem.eql(u8, h._parent_doc_key, doc) or
+            !std.mem.eql(u8, h._artifact_name, producer)) return .current;
+        const records = @import("artifact_seed_chunks.zig");
+        if (!records.protectsExtractionHeader(h, null)) {
+            const marker = try records.extractionKeyAlloc(a, doc, producer);
+            const binding = page.scope.get(marker) catch |err| if (err == error.NotFound) return .current else return err;
+            if (!records.protectsExtractionHeader(h, binding)) return .current;
+        }
+        selected.deinit();
+        self.selected = null;
+        return .seed;
+    }
+
     /// Navigation metadata remains physical. Release its bytes before
     /// the next metadata lookup or payload, including on pinned graphs.
     pub fn metadata(self: *UnitReader, key: []const u8) !?[]const u8 {

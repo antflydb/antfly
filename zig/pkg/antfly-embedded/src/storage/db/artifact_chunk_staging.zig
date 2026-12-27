@@ -1707,6 +1707,54 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     try publication.stageAuthority(&txn, next_activation);
     try std.testing.expectError(error.ArtifactPublicationPending, Accepted.open(a, &txn, next_catalog, "doc", "units"));
     try std.testing.expectEqualStrings(empty_manifest, (try extraction.readUnit(a, &txn, root)).?);
+
+    // The synthetic authority change above was a read-fence probe.
+    txn.abort();
+    txn_open = false;
+    txn = try db.core.store.beginWriteTxn();
+    txn_open = true;
+    // An older writer could commit a full replacement without clearing
+    // the selected head or hidden rows. Before its proof is renewed,
+    // readers must agree with the public navigation blocks and sidecar.
+    // Import the legacy rows before activating the current writer's
+    // input capture. The old directory and publication proof survive.
+    try txn.delete(publication.authority_key);
+    try txn.delete(@import("artifact_activation_boundary.zig").key);
+    try txn.put(primary, "{}");
+    try txn.put(root, manifest);
+    for (selection.extraction_projection) |row| try txn.put(row.key, row.value);
+    try publication.stageAuthority(&txn, activation);
+    try txn.commit();
+    txn_open = false;
+    const types = @import("types.zig");
+    const order = [_]types.SortField{ .{ .field = "_hierarchy.position" }, .{ .field = "_id" } };
+    var page_result = try db.navigateHierarchyChildren(a, .{
+        .hierarchy_children = .{ .parent_id = "doc" },
+        .return_mode = .unit,
+        .order_by = &order,
+        .limit = 1,
+        .include_stored = true,
+        .include_all_fields = true,
+    });
+    defer page_result.deinit();
+    try std.testing.expectEqual(1, page_result.hits.len);
+    try std.testing.expectEqualStrings("A\x00B", page_result.hits[0].artifact_ref.?.unit_id.?);
+    try std.testing.expect(std.mem.indexOf(u8, page_result.hits[0].stored_data.?, "hello") != null);
+    const derived = @import("derived/derived_types.zig");
+    const targets = [_]derived.DerivedTargetRef{.{ .kind = .full_text, .index_name = "pages" }};
+    const docs = [_]derived.DerivedDocument{
+        .{ .key = hidden, .targets = &targets, .sequence = 47 },
+        .{ .key = unit, .targets = &targets, .sequence = 47 },
+    };
+    for ([_]?usize{ null, 1 }) |limit| {
+        var collected = try @import("document_collectors.zig").collectTextDocumentWritesForIndex(a, db.core.store, db.core.index_manager, &docs, "pages", true, .{ .start = "", .end = "" }, .{ .unit_page_bytes = limit });
+        defer collected.deinit();
+        try std.testing.expectEqual(2, collected.consumed);
+        try std.testing.expectEqual(0, collected.missing_required);
+        try std.testing.expectEqual(1, collected.docs.items.len);
+        try std.testing.expectEqualStrings(unit, collected.docs.items[0].key);
+        try std.testing.expectEqualStrings(payload, collected.docs.items[0].value);
+    }
 }
 
 test "ordered artifact inventory extraction replacement needs local ranges and the same child catalog" {

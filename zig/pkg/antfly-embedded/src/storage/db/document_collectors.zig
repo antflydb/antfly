@@ -538,17 +538,21 @@ const UnitCursor = struct {
             defer manager.catalog_mutex.unlockShared();
             if (!try manager.textPublicationContextConsumesKeyAssumeCatalogLocked(index_name, snapshot, key)) return;
         }
-        const reader = try @import("artifact_extraction_generation.zig").UnitReader.open(alloc, txn, ref.document_id, ref.name);
-        self.reader = reader;
-        if (reader.selected != null) {
-            // A primary deletion retires the public manifest before GC.
-            // Use page scratch so large manifests never build up in txn.
-            const page = try self.reader.?.nextPage();
-            _ = page.scope.get(self.prefix[0 .. self.prefix.len - 1]) catch |err| {
-                if (err != error.NotFound) return err;
-                self.reader.?.deinit();
+        self.reader = try @import("artifact_extraction_generation.zig").UnitReader.open(alloc, txn, ref.document_id, ref.name);
+        const reader = &self.reader.?;
+        switch (try reader.bindPublished(ref.document_id, ref.name)) {
+            .current => {},
+            .retired => {
+                // A primary deletion retires the public manifest before GC.
+                reader.deinit();
                 self.reader = null;
-            };
+            },
+            .seed => {
+                // The old head can hide physical rows outside the new
+                // inventory. Filter those even when a point read succeeds.
+                self.physical = try PhysicalMembership.open(reader.scratch.child_allocator, try reader.nextPage(), self.prefix, key);
+                if (self.physical.?.names == null) return error.InvalidDocumentExtractionState;
+            },
         }
     }
 
@@ -559,7 +563,9 @@ const UnitCursor = struct {
         // Preserve the sorted multi-get and inline fallback for legacy
         // materialized batches. Positioned replay also bounds physical
         // units if a new synchronous seed has replaced a selected head.
-        if (reader.selected == null and opts.unit_page_bytes == null) return false;
+        if (self.physical) |physical| {
+            if (physical.retired(key)) return true;
+        } else if (reader.selected == null and opts.unit_page_bytes == null) return false;
         const page = try reader.nextPage();
         const encoded = key[self.prefix.len .. key.len - 2];
         const id = (try internal_keys.decodeBodyView(encoded)) orelse try internal_keys.decodeBodyAlloc(page.alloc, encoded);
@@ -583,8 +589,9 @@ const UnitCursor = struct {
 };
 
 /// An earlier journal window may see a newer physical seed before it
-/// reaches the replacement's deletes. Only on a miss, authenticate that
-/// directory once in the same snapshot and retain just its member names.
+/// reaches the replacement's deletes. On a miss or when a prior head
+/// still hides physical rows, authenticate that directory once in the
+/// same snapshot and retain just its member names.
 /// A missing member payload or an incomplete publication must still wait.
 const PhysicalMembership = struct {
     const Names = std.StringHashMapUnmanaged(void);

@@ -61783,6 +61783,8 @@ pub const DB = struct {
             const unit_id = artifact_ref.unit_id orelse return error.InvalidDocumentExtractionState;
             if (selected_name == null or !std.mem.eql(u8, selected_name.?, artifact_ref.name)) {
                 try reader.select(navigation.parent_id, artifact_ref.name);
+                if (try reader.bindPublished(navigation.parent_id, artifact_ref.name) == .retired)
+                    return error.StorageReadTemporarilyUnavailable;
                 selected_name = artifact_ref.name;
             }
             const unit_page = try reader.nextPage();

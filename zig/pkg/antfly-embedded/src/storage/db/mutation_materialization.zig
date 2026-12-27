@@ -8725,6 +8725,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer read.abort();
                 var pages = try generation.UnitReader.open(alloc, &read, request.doc_key, artifact_name);
                 defer pages.deinit();
+                if (try pages.bindPublished(request.doc_key, artifact_name) != .current) return error.VersionConflict;
                 const manifest = try pages.root(manifest_key) orelse return error.VersionConflict;
                 const parsed = try completion.parseHeader(alloc, manifest);
                 defer parsed.deinit();
