@@ -839,8 +839,10 @@ a prior proposal. Unresolved votes continue to bound readable time.
 A participant applies its decision and closes through the logical commit
 in storage. Notify local maintenance of the exact committed time after
 successful application. Coalesce repeated notifications in a fixed set
-of slots using the maximum logical value. Only the first higher physical
-tick requests early scheduling. Space new early sweeps by at least 5 ms,
+of slots using the maximum logical value. Compare both clock and counter
+against the last attempted instant. A new decision in the same physical
+tick qualifies for early scheduling. A duplicate keeps the normal cadence.
+Space new early sweeps by at least 5 ms,
 resume interrupted sweeps without that delay, and leave the periodic
 control deadline unchanged. A slot collision can cause an additional
 probe, never a claim that a range is safe. Skip a proposal when the

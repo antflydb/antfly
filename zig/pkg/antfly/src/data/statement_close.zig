@@ -331,7 +331,7 @@ pub const CloseSchedule = struct {
     sample_slots: u64 = 0,
     floors: [64]std.atomic.Value(u128) = @splat(.init(0)),
     detached: [64]u128 = @splat(0),
-    attempted: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    attempted: [64]std.atomic.Value(u128) = @splat(.init(0)),
     next_early_ns: std.atomic.Value(u64) = .init(0),
     pending: std.atomic.Value(u64) = .init(0),
     // Only the sweep worker marks deferred visits. A late duplicate can
@@ -358,13 +358,17 @@ pub const CloseSchedule = struct {
         return @truncate(std.hash.Wyhash.hash(0, table));
     }
 
+    fn raise(cell: *std.atomic.Value(u128), floor: u128) void {
+        var prev = cell.load(.monotonic);
+        while (prev < floor) {
+            prev = cell.cmpxchgWeak(prev, floor, .release, .monotonic) orelse break;
+        }
+    }
+
     fn request(self: *CloseSchedule, i: u6, floor: u128) void {
         // Every publisher can finish announcing the winning floor, even
         // if another producer stops between its CAS and publishing the bit.
-        var prev = self.floors[i].load(.monotonic);
-        while (prev < floor) {
-            prev = self.floors[i].cmpxchgWeak(prev, floor, .release, .monotonic) orelse break;
-        }
+        raise(&self.floors[i], floor);
         _ = self.pending.fetchOr(@as(u64, 1) << i, .release);
     }
 
@@ -386,7 +390,9 @@ pub const CloseSchedule = struct {
     }
 
     fn promotable(self: *const CloseSchedule, i: u6) bool {
-        return self.floors[i].load(.acquire) >> 64 > self.attempted[i].load(.acquire);
+        // Freezing or rolling back the physical clock still allows
+        // distinct commits at increasing logical counters.
+        return self.floors[i].load(.acquire) > self.attempted[i].load(.acquire);
     }
 
     pub const Target = struct {
@@ -438,7 +444,7 @@ pub const CloseSchedule = struct {
         const at = goal.decision orelse Time.tick(goal.physical_ns);
         if (@backingInt(at) == 0) return self.changed(table);
         const i = slot(table);
-        _ = self.attempted[i].fetchMax(@truncate(@backingInt(at) >> 64), .release);
+        raise(&self.attempted[i], @backingInt(at));
         self.deferFloor(i, @backingInt(at));
     }
 
@@ -460,7 +466,7 @@ pub const CloseSchedule = struct {
         return @popCount(self.pending.load(.acquire) | self.changes.load(.acquire));
     }
 
-    // Only a decision beyond the last attempted tick can start a sweep
+    // Only a decision beyond the last attempted instant can start a sweep
     // early. A stale bit, retry or delayed duplicate cannot promote other
     // dirty slots. This is scheduling state and never certifies closure.
     fn promotions(self: *const CloseSchedule) u64 {
@@ -522,7 +528,7 @@ pub const CloseSchedule = struct {
             // A publisher that raced the previous detach can leave just
             // the bit. An empty bit must never trigger a wall-clock close.
             if (self.detached[i] == 0) continue;
-            _ = self.attempted[i].fetchMax(@truncate(self.detached[i] >> 64), .release);
+            raise(&self.attempted[i], self.detached[i]);
             self.active |= @as(u64, 1) << i;
         }
         if (dirty != 0) self.next_early_ns.store(now +| minimum_spacing, .release);
@@ -820,13 +826,14 @@ fn checkBusyClose(progress: visibility.Progress) !void {
     try std.testing.expectEqual(1, schedule.pendingSlots());
 }
 
-fn checkPendingVisits(progress: visibility.Progress, mounted: bool) !void {
+fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: bool) !void {
     const q = CloseSchedule.quantum;
     var schedule: CloseSchedule = .{};
     schedule.dispatch(0);
     _ = schedule.sweepTime(1);
     const first = try Time.tick(9).next();
-    const second = try Time.tick(12).next();
+    const second = if (same_tick) try first.next() else try Time.tick(12).next();
+    const second_clock: u64 = if (same_tick) 9 else 12;
     var hint: [16]u8 = undefined;
     std.mem.writeInt(u128, &hint, @backingInt(first), .big);
     schedule.committed("docs", hint);
@@ -850,9 +857,9 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool) !void {
             std.mem.writeInt(u128, &hint, @backingInt(second), .big);
             schedule.committed("docs", hint);
             schedule.committed("docs", hint);
-            try std.testing.expect(schedule.pendingVisit("docs", 11) == null);
+            try std.testing.expect(schedule.pendingVisit("docs", second_clock - 1) == null);
         }
-        const goal = schedule.pendingVisit("docs", 12) orelse base;
+        const goal = schedule.pendingVisit("docs", second_clock) orelse base;
         if (index == 6) {
             // The visit can retry without suppressing the pending decision.
             try std.testing.expect(try schedule.retryBusy("docs", base, error.StorageBusy, 0, q));
@@ -885,11 +892,15 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool) !void {
     try std.testing.expectEqual(18, closes);
     schedule.finish(next);
     try std.testing.expectEqual(0, schedule.pendingSlots());
+    schedule.committed("docs", hint);
+    try std.testing.expect(!schedule.due(next + CloseSchedule.minimum_spacing));
 }
 
 fn checkDecisionSchedule(progress: visibility.Progress) !void {
-    try checkPendingVisits(progress, false);
-    try checkPendingVisits(progress, true);
+    for ([_]bool{ false, true }) |mounted| {
+        try checkPendingVisits(progress, mounted, false);
+        try checkPendingVisits(progress, mounted, true);
+    }
     try checkBusyClose(progress);
     const quantum = CloseSchedule.quantum;
     var schedule: CloseSchedule = .{};
