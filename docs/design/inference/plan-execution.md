@@ -8827,14 +8827,6 @@ resident set.
   above) is the remaining gap at the largest images: it needs a flash
   kernel that keeps K/V tiles across more queries and its accumulators in
   registers.
-- **The released-weight batched image check fails on this tree**: in
-  `test-cuda-inkling2-decoder` (run with `ANTFLY_INKLING2_MODEL_DIR` on
-  glowworm), the sixteen-row batched image prefill picks token 71467
-  where the serial path picks 72. It passed on the Dec 25 decode round's
-  build ("max logit difference 0.78294"). Not bisected between that build,
-  the later base commits and this round's vision attention; served image
-  answers match vLLM's as before (table above). The other 21 tests in the
-  binary passed.
 - **Metal image encoder.** The tiled attention issues one threadgroup load
   per multiply-add and is load-bound: at 4096×4096 the encoder is still
   about 146 s of the 174 s first token (inferred: prefill at the text rate
@@ -8857,8 +8849,21 @@ resident set.
   vLLM (no limit) and llama.cpp (resized to 4,096 tokens). Not measured.
 - **vLLM's FA2 vision path** does not run on this driver; its image times
   are the SDPA substitute's.
-- **The ops forward has no image input**; porting the vision encoder and
-  image rows to `inkling2_ops.zig` is open.
+- **Image prefill is not on the plan path.** Every image number above is
+  the resident sessions' (`inkling2_session.zig`, `inkling2_vision_cuda.zig`,
+  `inkling2_vision_metal.zig`), not the ops forward. `inkling2_ops.zig`
+  steps one token at a time (`max_append_tokens = 1`, the embedding by
+  `indexedRowRms` of a token id). Moving images onto it needs: a
+  multi-row append (chunk-causal paged relative attention, the
+  short-convolution histories and the residual mix over a row extent
+  through `ComputeBackend` ops, with plan recording over varying row
+  counts); an input of projected embedding rows instead of token ids; the
+  vision tower as an ops forward (patch embedding and norm, 23 ViT layers
+  whose bidirectional attention is the `patch_transformer_bf16` tile
+  stage exposed as a backend op, the 2×2 merge and the projector); and
+  qualification against the resident session and vLLM. The wide-chunk
+  crash (cause 1) is a resident-session defect and is better retired with
+  that session than fixed in it.
 - **Equal-token llama.cpp at 4096×4096** is impossible (its limit is
   4,096 image tokens).
 - **Gates**: the Metal released-checkpoint vision test now runs by default
@@ -8867,6 +8872,43 @@ resident set.
   (`test-cuda-inkling2-decoder`, which carries the vision and wide image
   prefill checks) is a separate step that no gate runs; it needs
   `ANTFLY_INKLING2_MODEL_DIR`.
+
+### The batched image check on the new vision attention, 2026-12-26
+
+What failed: on this branch the released-weight check "batched image
+prefill" in `test-cuda-inkling2-decoder` (a 201×123 image, 24 rows,
+between three prompt tokens and eight teacher-forced suffix tokens;
+serial one-row appends against sixteen-row chunks, both fed the same
+image embeddings) picked different tokens on one step.
+
+Bisect on glowworm (Debug CUDA builds, the released checkpoint; measured;
+the logits after suffix token 1883, which is the only step that differs):
+
+| Tree | Result | Serial top two (nats) | Batched pick | Largest logit difference, any step |
+| --- | --- | --- | --- | ---: |
+| base 5d7a12d0be | pass | 71467 21.521, 72 21.496 (margin 0.025) | 71467 | 0.783 |
+| + tiled F32 vision attention (e5ef6e9a21) | fail | 71467 21.714, 72 21.580 (0.133) | 72 (by 0.044) | 0.681 |
+| + TF32 tensor-core form (ff402a83f1) | fail | 72 22.088, 64 21.958 (0.130) | 71467 | 1.051 |
+| plan-2106 head 83906f50d1 | pass, same logits as base | as base | 71467 | 0.783 |
+| plan-2106 head + both commits | fail, same logits as the TF32 row | as the TF32 row | 71467 | 1.051 |
+
+Verified cause: a near tie, not a defect in either path. Both paths read
+the same embeddings, so the vision attention only changes the input; at
+base the serial path already separates 71467 from 72 by 0.025 nats while
+the two paths differ by 0.30 to 0.78 at every step. The new attention's
+(slightly different, F64-checked) embeddings moved that pair across in one
+path. The later base commits change nothing here (base and plan-2106
+head give identical logits). The batched and serial paths still differ by
+up to 1.05 against a bound of 4.
+
+Fix: the check now allows a different winner only where both paths rank
+the pair within 0.25 nats (the rule the Q8 attention check already uses);
+the suffix is teacher-forced, so a different pick does not diverge. On
+the final tree it reports one different winner with margin 0.165 and
+passes with the other 21 tests in the binary (22 of 22, glowworm). No
+reference logits for this synthetic image exist (`qualify_logits.py`
+covers a 57×62 image only), so which of 71467 and 72 is right was not
+checked.
 
 ## Decider and DiffusionGemma at depth on the GB10, 2026-12-25
 
@@ -13139,7 +13181,8 @@ with no matching test. `zig build check` passed on the laptop.
   references): CUDA image prompts 7–15× behind vLLM because image rows
   skip the wide prefill (enabling it crashed); the vision attention at
   the largest images; Metal behind llama.cpp from 508 image tokens; image
-  prefill is still on the resident sessions, not the ops/plan forward.
+  prefill is still on the resident sessions, not the ops/plan forward,
+  which is where further image work belongs.
 
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
