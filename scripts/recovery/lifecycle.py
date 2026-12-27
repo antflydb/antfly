@@ -716,6 +716,11 @@ def _active(table, expected, secret, *, allow_pending=False, pin_active=None):
         )
         pin_active(inventory["table_id"], active[0]["version"])
     confirm_inventory(table, secret, keys, inventory, policy)
+    if pin_active is not None:
+        # Reopening the final Lite writer to authenticate a rewrap may
+        # checkpoint in place. Require the same inode across both reads
+        # and hold its final generation through receipt publication.
+        pin_active(inventory["table_id"], active[0]["version"])
     return keys, files, policy
 
 
@@ -748,7 +753,7 @@ def _published_migration(db, table, plan, state, secret, pin_active=None):
     return _bind_active(state, active)
 
 
-def _migrate(db, plan, state, secret, check):
+def _migrate(db, plan, state, secret, check, pin_active):
     name = plan["table"]
     table = db.protected_table(name)
     stage = state["phase"] == "planned"
@@ -791,7 +796,10 @@ def _migrate(db, plan, state, secret, check):
             "migration receipt changed",
         )
     # Publication may have committed before its caller received the reply.
-    return dict(_published_migration(db, table, plan, state, secret), phase="complete")
+    return dict(
+        _published_migration(db, table, plan, state, secret, pin_active),
+        phase="complete",
+    )
 
 
 def _rewrap_observation(table, plan, secret, pin_active=None):
@@ -865,25 +873,31 @@ def _rewrap_observation(table, plan, secret, pin_active=None):
     return active, published, job is not None
 
 
-def _rewrap(table, plan, state, secret, cancel, check):
+def _rewrap(table, plan, state, secret, cancel, check, pin_active):
     active, published, pending = _rewrap_observation(table, plan, secret)
     if cancel:
         _require(not published, "cannot cancel published rewrap")
-    if pending or (not cancel and not published):
+    mutate = pending or (not cancel and not published)
+    if mutate:
         check()
         changed = table.rewrap_key(
             plan["scope"], plan["key_id"], operator_secret=secret, cancel=cancel
         )
         _require(changed is True, "unexpected rewrap result")
+    # Pin only the final generation. A lost reply can leave the successor
+    # already published, or a cancellation finished, without a native call.
+    if mutate or pin_active is not None:
         check()
-        active, published, pending = _rewrap_observation(table, plan, secret)
+        active, published, pending = _rewrap_observation(
+            table, plan, secret, pin_active
+        )
     _require(not pending and published != cancel, "rewrap not confirmed")
     return dict(
         _bind_active(state, active), phase="cancelled" if cancel else "complete"
     )
 
 
-def _rotate(table, plan, state, secret, cancel):
+def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
     result = table.rekey_field(
         **{k: plan[k] for k in _FIELDS["rotate"]}, operator_secret=secret, cancel=cancel
     )
@@ -908,7 +922,9 @@ def _rotate(table, plan, state, secret, cancel):
             result.get("file_id") == plan["expected_file_id"],
             "cancelled source changed",
         )
-        version, active = _cancelled_generation(table, plan, secret)
+        version, active = _cancelled_generation(
+            table, plan, secret, pin_active, pin_predecessor
+        )
         _require((version is None) == (cleanup is None), "missing cancellation record")
         return dict(
             _bind_active(state, active), phase="cancelled", cancelled_version=version
@@ -927,13 +943,13 @@ def _rotate(table, plan, state, secret, cancel):
             "rotation stalled",
         )
         return dict(state, phase="copying", rows=rows)
-    active = _verify_successor(table, plan, file_id, secret)
+    active = _verify_successor(table, plan, file_id, secret, pin_active)
     return dict(
         _bind_active(state, active), phase="complete", file_id=file_id, rows=rows
     )
 
 
-def _cancelled_generation(table, plan, secret, pin_active=None):
+def _cancelled_generation(table, plan, secret, pin_active, pin_predecessor):
     """Verify the signed cancellation and physical removal without repeating cleanup."""
     active, files, policy = _active(
         table, plan["expected_file_id"], secret, pin_active=pin_active
@@ -962,6 +978,10 @@ def _cancelled_generation(table, plan, secret, pin_active=None):
             and matches[0]["presence"] == "missing",
             "cancelled generation cleanup unverified",
         )
+        # An acknowledged cleanup must remain true through SDK close and
+        # fleet publication, just like an already reclaimed predecessor.
+        if pin_predecessor is not None:
+            pin_predecessor(policy["policy"]["table_id"], version, "missing")
         found = version
     return found, active
 
@@ -1453,12 +1473,14 @@ def advance(
                 )
                 state = save(dict(state, phase="cancelling" if cancel else "planned"))
             confirm_checkpoint(state, "rewrap intent changed")
-            return save(_rewrap(table, plan, state, operator_secret, cancel, check))
+            return save(
+                _rewrap(table, plan, state, operator_secret, cancel, check, pin_active)
+            )
         if state["phase"] == "cancelled":
             check()
             table = db.protected_table(plan["table"])
             version, active = _cancelled_generation(
-                table, plan, operator_secret, pin_active
+                table, plan, operator_secret, pin_active, pin_predecessor
             )
             _require(
                 version == state["cancelled_version"], "cancelled generation changed"
@@ -1513,7 +1535,7 @@ def advance(
         # Recheck the caller's authority after the sync, before native work.
         check()
         if kind == "migrate":
-            result = _migrate(db, plan, state, operator_secret, check)
+            result = _migrate(db, plan, state, operator_secret, check, pin_active)
         elif kind == "rotate":
             table = db.protected_table(plan["table"])
             if cancel:
@@ -1522,7 +1544,9 @@ def advance(
                 confirm_checkpoint(state, "cancellation intent changed")
             else:
                 check()
-            result = _rotate(table, plan, state, operator_secret, cancel)
+            result = _rotate(
+                table, plan, state, operator_secret, cancel, pin_active, pin_predecessor
+            )
         else:
             table = db.protected_table(plan["table"])
             result = _historical(

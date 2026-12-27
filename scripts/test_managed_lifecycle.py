@@ -21,7 +21,7 @@ import secrets
 import sys
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call as mock_call
 
 import pytest
 
@@ -149,7 +149,9 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
         step(cancel=True)
     with pytest.raises(ValueError, match="explicit cancellation"):
         step()
-    assert step(cancel=True)["phase"] == "cancelled"
+    pin = Mock()
+    assert step(cancel=True, pin_active=pin)["phase"] == "cancelled"
+    assert pin.call_args_list == [mock_call(1, None)] * 2
     assert step()["phase"] == "cancelled"
     assert table.rewrap_key.call_count == 2
     assert files[1]["presence"] == "file"
@@ -217,7 +219,9 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
         return True
 
     table.rewrap_key.side_effect = finish
-    assert step()["phase"] == "complete"
+    pin = Mock()
+    assert step(pin_active=pin)["phase"] == "complete"
+    assert pin.call_args_list == [mock_call(1, "ee" * 16)] * 2
     assert step()["phase"] == "complete"
     assert table.rewrap_key.call_count == 2
     complete = path.read_bytes()
@@ -258,6 +262,107 @@ def rotation():
         field_key_id="new",
         max_rows=2,
     )
+
+
+@pytest.mark.parametrize("fault", ["rotate", "cancel", "reappear"])
+def test_offline_rotation_first_receipt_survives_close(tmp_path, monkeypatch, fault):
+    from contextlib import contextmanager
+    from recovery import lifecycle, managed
+
+    root = tmp_path / "store"
+    tables = root / "embedded/tables"
+    tables.mkdir(parents=True)
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "checkpoint"
+    plan = rotation()
+    cancel = fault != "rotate"
+    version = "cc" * 16
+    active = None if cancel else version
+    target = tables / f"4-{version}.aflite"
+    current = tables / "4.aflite" if cancel else target
+    current.write_bytes(b"active")
+    db = Mock()
+    table = db.protected_table.return_value
+    file_id = plan["expected_file_id"] if cancel else version
+    table.key_dependencies.return_value = {
+        "file_id": file_id,
+        "file_wrapping_key_id": "new",
+        "field_wrapping_key_id": "new",
+    }
+    files = [{"role": "active", "presence": "file", "version": active}]
+    policy = {"policy": {"table_id": 4}}
+    table.file_inventory.return_value = {"table_id": 4, "file_generations": files}
+    table.policy.return_value = policy
+    result = {
+        "cancelled": cancel,
+        "complete": not cancel,
+        "rows_copied": 0,
+        "file_id": file_id,
+    }
+    if cancel:
+        result["cleanup"] = "removed"
+        files.append({"role": "cancelled", "version": version, "presence": "missing"})
+        policy["retired_generations"] = {
+            "files": [
+                {
+                    "version": bytes.fromhex(version),
+                    "keys": {
+                        "file_id": bytes.fromhex(version),
+                        "file_wrapping_key_id": "new",
+                        "field_wrapping_key_id": "new",
+                    },
+                    "cancelled_rekey": {
+                        "operation_id": bytes.fromhex(plan["operation_id"]),
+                        "source_file_id": bytes.fromhex(plan["expected_file_id"]),
+                    },
+                }
+            ]
+        }
+    table.rekey_field.return_value = result
+
+    @contextmanager
+    def swap(*args, **kwargs):
+        yield db
+        if fault == "reappear":
+            target.write_bytes(b"cancelled")
+        else:
+            replacement = tmp_path / "new"
+            replacement.write_bytes(current.read_bytes())
+            replacement.replace(current)
+
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    af.open.side_effect = swap
+
+    def step():
+        store = managed.StorePin(root, None)
+        return lifecycle.advance_offline(
+            root,
+            {},
+            {},
+            plan,
+            path,
+            operator_secret=secret,
+            store=store.identity,
+            check_current=store.check,
+            store_pin=store,
+            cancel=cancel,
+        )
+
+    with pytest.raises(
+        ValueError, match="managed (active generation|predecessor) changed"
+    ):
+        step()
+    # The native action and receipt were durable before close failed. Retry
+    # verifies the store again without a second rotation or cleanup.
+    af.open.side_effect = None
+    af.open.return_value = nullcontext(db)
+    if fault == "reappear":
+        with pytest.raises(ValueError, match="managed predecessor changed"):
+            step()
+        target.unlink()
+    assert step()["phase"] == ("cancelled" if cancel else "complete")
+    table.rekey_field.assert_called_once()
 
 
 def test_rotate_checkpoint_and_cancel(tmp_path):
@@ -1107,12 +1212,14 @@ def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
     table = db.protected_table.return_value
     table.key_dependencies.return_value = {"file_id": receipt["file_id"]}
     table.file_inventory.return_value = {
-        "file_generations": [{"role": "active", "presence": "file"}]
+        "table_id": 4,
+        "file_generations": [{"role": "active", "presence": "file", "version": None}],
     }
-    table.policy.return_value = {}
+    table.policy.return_value = {"policy": {"table_id": 4}}
+    pin = Mock()
 
     def step():
-        return advance(db, plan, cursor, operator_secret=secret)
+        return advance(db, plan, cursor, operator_secret=secret, pin_active=pin)
 
     assert step()["phase"] == "staged"
     staged = cursor.read_bytes()
@@ -1127,7 +1234,9 @@ def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
     db.migrate_plaintext_table.reset_mock()
     db.list_tables.side_effect = None
     db.list_tables.return_value = ["docs"]
+    pin.reset_mock()
     assert step()["phase"] == "complete"
+    assert pin.call_args_list == [mock_call(4, None)] * 2
     db.migrate_plaintext_table.assert_not_called()
 
 
