@@ -59118,6 +59118,38 @@ test "Metal cross attention outside a schedule takes the split kernels for every
     }
 }
 
+test "Metal prepared decoder output accepts either plane of an F32 K/V pair" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    // A cross projection's destination: V sits after K in one bank, so its
+    // offset counts from the bank while its own reference spans one plane.
+    const rows = 6;
+    const width = 8;
+    const shape = [_]i32{ rows, width };
+    const plane_bytes = rows * width * @sizeOf(f32);
+    const pair = (try ops.physical_storage.KvPair.allocate(a, cb, &shape, .f32, ops.physical_storage.KvPair.request(plane_bytes).?)) orelse return error.SkipZigTest;
+    defer cb.free(pair.k);
+    defer cb.free(pair.v);
+    var values: [rows * width]f32 = undefined;
+    for (&values, 0..) |*value, index| value.* = @floatFromInt(index);
+    const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&values, &.{ rows, width }));
+    defer cb.free(input);
+    const input_tensor = MetalCompute.toBuf(input).metal_tensor.?;
+    for ([_]CT{ pair.k, pair.v }) |plane| {
+        const tensor = MetalCompute.toBuf(plane).metal_tensor.?;
+        try std.testing.expect(metal_runtime_mod.preparedDecoderOutputCompatible(@ptrCast(runtime), tensor, plane_bytes, &shape, &.{input_tensor}));
+    }
+    // A plane still refuses more bytes than it holds.
+    const v_tensor = MetalCompute.toBuf(pair.v).metal_tensor.?;
+    try std.testing.expect(!metal_runtime_mod.preparedDecoderOutputCompatible(@ptrCast(runtime), v_tensor, plane_bytes + @sizeOf(f32), &shape, &.{input_tensor}));
+}
+
 /// A half K/V pair in one bank (V at an offset, as a planned cross cache
 /// holds it), filled with `k` and `v` rounded to half on the device.
 fn testHalfKvPair(a: std.mem.Allocator, cb: ops.ComputeBackend, compute: *MetalCompute, k: CT, v: CT, keys: usize, width: usize) !ops.physical_storage.KvPair {

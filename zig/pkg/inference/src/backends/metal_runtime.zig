@@ -5452,14 +5452,24 @@ pub fn preparedDecoderOutputCompatible(runtime: *RawMetalDecodeRuntime, output: 
     if (output.isReadOnlyPhysical() or !output.isDevice() or output.dtype != .f32 or
         !std.mem.eql(i32, output.shape(), shape)) return false;
     const target = output.device orelse return false;
+    const target_extent = deviceBufferExtent(target.ref);
     if (target.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or target.byte_len < bytes or
-        target.byte_offset > target.ref.byte_len or bytes > target.ref.byte_len - target.byte_offset) return false;
+        target.byte_offset > target_extent or bytes > target_extent - target.byte_offset) return false;
     for (inputs) |input| {
         const source = input.device orelse return false;
+        const source_extent = deviceBufferExtent(source.ref);
         if (input.dtype != .f32 or source.ref.runtime != target.ref.runtime or source.ref.handle == target.ref.handle or
-            source.byte_offset > source.ref.byte_len or source.byte_len > source.ref.byte_len - source.byte_offset) return false;
+            source.byte_offset > source_extent or source.byte_len > source_extent - source.byte_offset) return false;
     }
     return true;
+}
+
+/// The bytes a tensor's offset is measured in. A leased view (a K or V plane
+/// of a bank) has a reference of its own length while its offset counts from
+/// the start of the buffer it borrows, whose owner holds the whole extent.
+fn deviceBufferExtent(ref: anytype) usize {
+    const owner = ref.write_owner orelse return ref.byte_len;
+    return if (owner.handle == ref.handle) @max(ref.byte_len, owner.byte_len) else ref.byte_len;
 }
 
 fn declinePreparedDecoderOutput(destination: ?PreparedDecoderOutput) !?MetalTensor {
