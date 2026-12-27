@@ -347,7 +347,15 @@ pub fn reconcileWithHints(a: std.mem.Allocator, unit: *document.Unit, hints: []c
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var page = try std.json.parseFromSliceLeaky(Page, scratch, raw, .{});
+    const original = try std.json.parseFromSliceLeaky(Page, scratch, raw, .{});
+    const page = try withCoverage(scratch, unit, original, hints);
+    if (page.missing.len != 0 or page.ambiguous_table.len != 0 or document.hasUncoveredDetection(unit.*)) try save(a, unit, page);
+}
+
+/// Compute coverage against the retained spans. The frame borrows the
+/// original page and scratch space until the caller serializes it.
+pub fn withCoverage(scratch: std.mem.Allocator, unit: *const document.Unit, original: Page, hints: []const PixelBox) !Page {
+    var page = original;
     if (page.width != unit.ocr_rendered_width or page.height != unit.ocr_rendered_height or page.detections.len > 1024 or page.version != 1) return error.InvalidDetection;
     var boxes: std.ArrayList(PixelBox) = .empty;
     // Spend the crop budget on wholly unrepresented locations first.
@@ -388,7 +396,7 @@ pub fn reconcileWithHints(a: std.mem.Allocator, unit: *document.Unit, hints: []c
     page.ambiguous_table = uncertain.items;
     page.missing = boxes.items;
     page.missing = try withCaptionHints(scratch, page, unit.text);
-    if (page.missing.len != 0 or page.ambiguous_table.len != 0 or document.hasUncoveredDetection(unit.*)) try save(a, unit, page);
+    return page;
 }
 
 const recovery = @import("ocr_region_recovery.zig");

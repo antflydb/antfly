@@ -2579,9 +2579,9 @@ def _rotation_reader_config(server, *, grounding=False):
     return artifact, model
 
 
-@pytest.mark.parametrize("wrong_model", [False, True])
+@pytest.mark.parametrize("reading", ["pinned", "wrong_model", "caption_gap"])
 def test_pdf_corroboration_requires_the_requested_reader(
-    stateful_api, pdf_ocr_e2e_server, wrong_model
+    stateful_api, pdf_ocr_e2e_server, reading
 ):
     api, server = stateful_api, pdf_ocr_e2e_server
     artifact, model = _rotation_reader_config(server, grounding=True)
@@ -2600,7 +2600,10 @@ def test_pdf_corroboration_requires_the_requested_reader(
         f"![text](0,{i * 180},990,{i * 180 + 160}) {line}"
         for i, line in enumerate(lines)
     )
-    if wrong_model:
+    if reading == "caption_gap":
+        # A literal match can still leave visible lettering uncovered.
+        server.whole_page_text += "\n![image](10,720,980,940) Large letter K"
+    elif reading == "wrong_model":
         server.reported_reader_model = model + "@" + "b" * 40
     pdf = _region_window_pdf(1, footer=lines[-1], hidden_layer=True)
     api.batch_write(
@@ -2636,8 +2639,11 @@ def test_pdf_corroboration_requires_the_requested_reader(
     assert page["text"].splitlines() == lines and not p["ocr_used"]
     assert server.stats()["png_requests"] == 1
     proof = json.loads(p["ocr_output_quality"]).get("embedded_text_proof")
-    if wrong_model:
+    if reading != "pinned":
         assert proof is None
+        if reading == "caption_gap":
+            assert "uncovered_text_regions" in p["quality"]["reasons"]
+            assert json.loads(p["grounded_page_json"])["missing"]
         assert "unverified_text_layer" in p["quality"]["reasons"]
         assert p["tasks"]["ocr"] == "partial"
     else:
@@ -2749,6 +2755,77 @@ def test_pdf_reader_rotation_superseded_by_source_or_producer(
     expected = {"metadata": "ab", "pdf": "abc", "recreate": "aba"}
     assert [r["model"] for r in server.stats()["requests"]] == [
         model + "@" + letter * 40 for letter in expected[mode]
+    ]
+
+
+def test_pdf_generator_rotation_uses_dispatched_adapter_for_replay(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api, server = stateful_api, pdf_ocr_e2e_server
+    table = f"pdf_generator_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)
+    server.generator_text = "Open weekdays from nine until five\nAB12345678"
+    artifact = _document_units_asset_enrichment()
+    # The generator runtime dispatches the nested provider when a legacy
+    # envelope also has model fields of its own.
+    recipe = artifact["producer"]
+    recipe["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "generator": {
+            "provider": "openai",
+            "model": "envelope",
+            "generator": {
+                "provider": "openai",
+                "model": "outgoing",
+                "url": server.base_url + "/v1",
+                "api_key": "fixture",
+                "max_tokens": 11,
+            },
+        },
+    }
+    artifact["execution"] = {"max_output_tokens_per_item": 73}
+    api.put(path + "/enrichment", artifact)
+    pdf = base64.b64encode(_region_window_pdf(1, footer="AB12345678")).decode()
+    api.batch_write(
+        table,
+        inserts={
+            "one": {
+                "filename": "one.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + pdf,
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    first = wait_until(lambda: _manifest_ready(api, table, "one"), timeout_s=60)
+    assert first
+    reply = api._request(
+        "PATCH",
+        path + "/enrichment",
+        {
+            "role": "generator",
+            "provider": "openai",
+            "model": "replacement",
+            "reprocess": {"selection": "previous_model"},
+        },
+    )
+    assert reply.status_code == 202, reply.text
+    job = _advance_generator_job(
+        api, path + f"/reprocess-jobs/{reply.json()['job_id']}/advance"
+    )
+    assert job["reprocessed"] == 1
+
+    def published():
+        current = _manifest_ready(api, table, "one")
+        return current and current["generation"] > first["generation"]
+
+    assert wait_until(published, timeout_s=60)
+    assert [(call["model"], call["max_tokens"]) for call in server.generator_calls] == [
+        ("outgoing", 73),
+        ("replacement", 73),
     ]
 
 

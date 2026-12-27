@@ -21855,9 +21855,15 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
     const name = requestArtifactName(item.request);
     if (privacy.isArtifactName(name) or privacy.consumerPolicyVersion(name) != null) return null;
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly-submitted-output-v5\x00");
+    hash.update("antfly-submitted-output-v6\x00");
     hash.update(&.{@intFromBool(item.request.model_replay_target != null)});
-    if (item.request.model_replay_target) |target| hash.update(&target.digest);
+    if (item.request.model_replay_target) |target| {
+        // The selection digest binds the adapter and row versions. A
+        // rollback can recreate both while superseding the refused replay.
+        hash.update(&target.digest);
+        hash.update(std.mem.asBytes(&target.generation));
+        hash.update(std.mem.asBytes(&target.epoch));
+    }
     const work = if (item.producer_context) |*context| context.work_token else null;
     hash.update(&.{@intFromBool(work != null)});
     if (work) |token| hash.update(&token);
@@ -21871,8 +21877,19 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
         break :blk true;
     } else false;
     hash.update(&.{ @intFromBool(bound), @intCast(@backingInt(item.producer_type)) });
-    const parts = [_][]const u8{ item.config_json, item.artifact_key, item.source_text, item.source_parts_json orelse "" };
-    for (parts[0..if (bound) @as(usize, 2) else parts.len]) |part| {
+    // Local items already own the digest of the rendered text, parts
+    // and recipe. Frame their lengths to keep part boundaries distinct
+    // without walking the attachment bytes again.
+    const reuse_state = !bound and item.state_value.len == 32;
+    hash.update(&.{ @intFromBool(reuse_state), @intFromBool(item.source_parts_json != null) });
+    if (reuse_state) hash.update(item.state_value);
+    for ([_]usize{ item.source_text.len, if (item.source_parts_json) |parts| parts.len else 0 }) |length|
+        hash.update(std.mem.asBytes(&length));
+    if (!bound and !reuse_state) {
+        hash.update(item.source_text);
+        hash.update(item.source_parts_json orelse "");
+    }
+    for ([_][]const u8{ item.config_json, item.artifact_key, item.request.content_type }) |part| {
         var size: [8]u8 = undefined;
         std.mem.writeInt(u64, &size, part.len, .little);
         hash.update(&size);
@@ -21885,6 +21902,86 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
 }
 
 const SubmittedOutputs = @import("asset_submissions.zig").SubmittedOutputs;
+
+test "content aware OCR refused direct results belong to one replay generation and output format" {
+    const a = std.testing.allocator;
+    const Rotation = types.ModelRotation;
+    const owner = ordered_publication.Authority{ .namespace = @splat(1), .epoch = 3, .catalog_digest = @splat(2) };
+    var guard = @import("../model_replay_guard.zig").Guard{
+        .generation = 7,
+        .document = "doc",
+        .output = "out",
+        .evidence = "state",
+        .expected = .{ .authority = owner, .value = null, .primary = null, .evidence = null, .seed = null },
+    };
+    const role = Rotation.bindRole(Rotation.invocation, "previous", "recipe", "", "", "", "current");
+    try guard.selectInvocation(&Rotation.withGeneration(role, 8));
+    const original = try guard.invocationTarget();
+    var item = AssetProducerBatchItem{
+        .request = .{ .kind = .asset, .index_name = "note", .doc_key = "doc", .source_field = "body", .content_type = "text/plain", .model_replay_target = &original },
+        .producer_type = .reader,
+        .config_json = @constCast("config"),
+        .raw_doc = &.{},
+        .source_text = "page",
+        .artifact_key = @constCast("out"),
+        .state_key = &.{},
+        .state_value = &.{},
+        .producer_context = .{
+            .arena = std.heap.ArenaAllocator.init(a),
+            .namespace = owner.namespace,
+            .epoch = owner.epoch,
+            .catalog_digest = owner.catalog_digest,
+            .producer_name = "note",
+            .producer_kind = .enrichment,
+            .producer_generation = 1,
+            .artifact_name = "note",
+            .source = .{ .document_key = "doc", .content_digest = @splat(3), .timestamp = 1, .input_position = null },
+            .invocation_digest = @splat(4),
+            .invocation_input = @splat(5),
+        },
+    };
+    defer item.producer_context.?.deinit();
+    var cache: SubmittedOutputs = .{};
+    defer cache.deinit(a);
+    const first = submittedOutputKey(&item).?;
+    try cache.deferAdmission(a, first, "old result", null);
+    // Roll back to the same adapter after the refused attempt was superseded.
+    // The source and prior output have not advanced between deployments.
+    try guard.selectInvocation(&Rotation.withGeneration(role, 10));
+    const rollback = try guard.invocationTarget();
+    item.request.model_replay_target = &rollback;
+    item.submission_key = null;
+    const next = submittedOutputKey(&item).?;
+    try std.testing.expect(!std.mem.eql(u8, &first, &next));
+    item.request.model_replay_target = &original;
+    item.request.content_type = "application/json";
+    item.submission_key = null;
+    try std.testing.expect(!std.mem.eql(u8, &first, &submittedOutputKey(&item).?));
+    item.request.content_type = "text/plain";
+    item.request.sequence += 1;
+    item.submission_key = null;
+    const retry = submittedOutputKey(&item).?;
+    var claimed = (try cache.acquire(a, retry)).deferred;
+    defer cache.release(retry);
+    defer claimed.deinit(a);
+    try std.testing.expectEqualStrings("old result", claimed.output);
+
+    var local = item;
+    local.producer_context = null;
+    local.request.model_replay_target = null;
+    local.submission_key = null;
+    local.source_text = "page";
+    local.source_parts_json = @constCast(" []");
+    local.state_value = try assetStateValueAlloc(a, local.source_text, local.source_parts_json, "recipe");
+    defer a.free(local.state_value);
+    const page = submittedOutputKey(&local).?;
+    // The legacy state hash concatenates these fields. A different
+    // prompt with the same concatenation cannot reuse the refused result.
+    local.source_text = "page ";
+    local.source_parts_json = @constCast("[]");
+    local.submission_key = null;
+    try std.testing.expect(!std.mem.eql(u8, &page, &submittedOutputKey(&local).?));
+}
 
 fn trackDirectSubmission(runtime: *EnrichmentRuntime, item: *const AssetProducerBatchItem) bool {
     if (comptime builtin.os.tag == .freestanding) return false;
@@ -31150,6 +31247,15 @@ fn splitGroundedPage(a: Allocator, unit: *document_extraction_mod.Unit, parsed: 
     page.reader = model;
     page.generated = generated.regions;
     page.rejected_visual = split.rejected;
+    if (scan_proof.requested(unit.*)) {
+        // Corroboration always retains the native spans. Resolve detector
+        // and caption gaps before hashing the frame, while the projections
+        // are still borrowed. A gap must not leave a stale proof on disk.
+        const final = try grounded_page.withCoverage(scratch, unit, page, split.hints.items);
+        try grounded_page.save(a, unit, final);
+        parsed.coverage_finalized = true;
+        return;
+    }
     if (split.hints.items.len != 0) {
         const hints = try a.dupe([4]f64, split.hints.items);
         a.free(parsed.visual_hints);
@@ -32016,7 +32122,8 @@ fn applyRuntimeGeneratedUnitTextInPlace(
         try parseRuntimeGeneratedUnitTextOutputAlloc(alloc, produced, output_mode);
     defer parsed.deinit(alloc);
     try applyParsedRuntimeGeneratedUnitText(alloc, unit, &parsed, method, status, kind, output_mode, quality_config, ocr_prompt, .compare_quality);
-    if (kind == .ocr and unit.grounded_page_json != null) try grounded_page.reconcileWithHints(alloc, unit, parsed.visual_hints);
+    if (kind == .ocr and unit.grounded_page_json != null and !parsed.coverage_finalized)
+        try grounded_page.reconcileWithHints(alloc, unit, parsed.visual_hints);
 }
 
 const pdf_evidence = @import("pdf_evidence.zig");
@@ -32471,6 +32578,7 @@ fn runtimeGeneratedTextFailureStage(err: anyerror) []const u8 {
 const RuntimeParsedGeneratedUnitText = struct {
     text: []u8,
     complete_read: bool = false,
+    coverage_finalized: bool = false,
     // Only coordinates cross the projection boundary. The rejected body
     // cannot be used as a transcription or a caption.
     visual_hints: [][4]f64 = &.{},
@@ -69354,9 +69462,18 @@ test "content aware OCR preserves the native transcript and binds a corroboratin
         const other_route = types.ModelRotation.bindRole(0, "connections/other/models/" ++ pin, "recipe", "new", "", "", "");
         try std.testing.expect(!try matchesPreviousModel(a, other_route, unit));
     }
-    const Case = struct { text: []const u8 = reading, completion: []const u8 = "complete", confidence: f64 = 0.9, warn: bool = false, expect: bool = false };
+    const Case = struct {
+        text: []const u8 = reading,
+        completion: []const u8 = "complete",
+        confidence: f64 = 0.9,
+        warn: bool = false,
+        detection: bool = false,
+        expect: bool = false,
+    };
     for ([_]Case{
         .{ .expect = true },
+        .{ .text = reading ++ "\n![image](10,10,800,200) A mountain range", .expect = true },
+        .{ .detection = true },
         .{ .completion = "length" },
         .{ .completion = "unresolved" },
         .{ .confidence = 0.3 },
@@ -69373,12 +69490,21 @@ test "content aware OCR preserves the native transcript and binds a corroboratin
         var unit = try cloneDocumentExtractionUnit(a, fixture);
         defer unit.deinit(a);
         if (case.warn) unit.extraction_warning = try a.dupe(u8, "pdf_render_quality:degraded");
+        if (case.detection) try grounded_page.save(a, &unit, .{
+            .width = unit.ocr_rendered_width.?,
+            .height = unit.ocr_rendered_height.?,
+            .detector = "detector",
+            .detections = &.{.{ .text = "", .bbox = .{ 20, 200, 240, 265 }, .coordinate_space = "image_pixels_top_left", .confidence = 0.92 }},
+        });
         const response = try std.json.Stringify.valueAlloc(a, .{.{ .text = case.text, .completion = case.completion, .confidence = case.confidence }}, .{});
         try applyRuntimeGeneratedUnitText(a, a, &unit, response, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = pin }, "grounding");
         try std.testing.expectEqualStrings(native, unit.text);
         try std.testing.expectEqualStrings("pdf_text", unit.method);
         try std.testing.expect(!unit.ocr_used and unit.ocr_attempted and !doc.pageQuality(unit).human_verified);
         try std.testing.expectEqual(case.expect, scan_proof.confirmed(unit));
+        // A literal match can acquire an uncovered caption or detector
+        // region during reconciliation. Never publish a stale frame digest.
+        try std.testing.expectEqual(case.expect, std.mem.indexOf(u8, unit.ocr_output_quality.?, "\"embedded_text_proof\"") != null);
         try std.testing.expect(recoveryRoute(.{ .max_ocr_recovery_regions = 4, .ocr_recovery_model = pin }, unit) == null);
         try std.testing.expect(doc.pageQuality(unit).reviewReason(unit, doc.review_selection_version) == null);
         try std.testing.expectEqual(case.expect, doc.pageQuality(unit).status == .accepted);
