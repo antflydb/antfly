@@ -120,7 +120,7 @@ test "a CUDA request whose answer outruns its window store does not replay, and 
 pub fn cudaWindowEligible(config: Config, request: Request, dtype: pool.KvDType) bool {
     if (comptime !@import("build_options").enable_cuda) return false;
     return dtype == .f16 and cudaWindowConfig(config) and
-        !request.prompt_cache and !request.compaction and !request.speculation and !request.draft and
+        !request.prompt_cache and !request.compaction and !request.speculationReadsHistory() and
         !slidingTrimForced() and cudaWindowEnabled();
 }
 
@@ -173,6 +173,15 @@ pub const Request = struct {
     compaction: bool,
     speculation: bool,
     draft: bool,
+    /// The speculation runs as planned rounds (`planned_speculation`): the
+    /// drafter reads only the target's rows inside the sliding window, and a
+    /// round's rejected rows are rewritten before any later query reads
+    /// them, so the window's ring or window store serves it.
+    planned_speculation: bool = false,
+
+    fn speculationReadsHistory(self: Request) bool {
+        return (self.speculation or self.draft) and !self.planned_speculation;
+    }
 };
 
 pub fn slidingTrimForced() bool {
@@ -183,7 +192,7 @@ pub fn ringRequestEligible(request: Request, sampled_qualified: bool) bool {
     // Select full-history storage before prefill for unsupported consumers;
     // never switch layouts or weaken the read guard after ring eviction.
     return ((request.pure_greedy and !request.grammar) or sampled_qualified) and
-        !request.prompt_cache and !request.compaction and !request.speculation and !request.draft;
+        !request.prompt_cache and !request.compaction and !request.speculationReadsHistory();
 }
 
 /// The opt-in sampled or grammar ring is a direct eager route. A scheduler

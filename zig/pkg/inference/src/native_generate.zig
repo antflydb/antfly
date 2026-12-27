@@ -831,6 +831,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         !config.speculation_requested and
         opts.video_path == null and opts.image_count == 0 and
         opts.audio_count == 0;
+    config.planned_speculation = generation.plannedSpeculationRequested(switch (backend_kind) {
+        .cuda => .cuda,
+        .metal => .metal,
+        .native => .native,
+    }, gpt_config, draft_gpt_config, config);
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
         if (compiled_whole_model_route or live_whole_model_route)
             .metal_whole_model

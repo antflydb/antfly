@@ -491,6 +491,10 @@ pub const GenerationConfig = struct {
     /// True when speculative decoding was requested even if policy prevents
     /// loading or using the draft backend.
     speculation_requested: bool = false,
+    /// Speculation is expected to run as planned rounds
+    /// (`plannedSpeculationRequested`); storage may then keep only the
+    /// sliding window.
+    planned_speculation: bool = false,
     /// Production policy for speculative decoding when a draft model is present.
     speculation_policy: SpeculationPolicy = .auto,
     /// Explicit calibration state for auto speculative decoding. Unknown Gemma4
@@ -2262,7 +2266,21 @@ fn decoderStorageRequest(config: GenerationConfig) decoder_storage.Request {
         .compaction = config.cache_compaction_ratio != null,
         .speculation = config.speculation_requested,
         .draft = config.draft_model != null,
+        .planned_speculation = config.planned_speculation,
     };
+}
+
+/// Whether a request's speculation will take planned rounds: a Gemma 4
+/// assistant drafting plain greedy text for a target that decodes through
+/// planned steps on Metal or CUDA (the static half of
+/// `plannedSpeculationServes`).
+pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Config, draft: ?gpt_mod.Config, config: GenerationConfig) bool {
+    const draft_config = draft orelse return false;
+    if (!draft_config.gemma4_mtp_assistant or (backend != .metal and backend != .cuda)) return false;
+    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_SPECULATION", true)) return false;
+    if (!isPureGreedyConfig(config) or config.grammar != null or config.kv_cache_mode == .select_v1 or config.prompt_cache_enabled) return false;
+    if (draft_config.sliding_window > target.sliding_window) return false;
+    return gpt_arch.plainKvServes(&target) and std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
 }
 
 const requiresCudaDecodeGraphBeforeEagerFallback = decoder_routes.requiresCudaDecodeGraphBeforeEagerFallback;
@@ -3354,8 +3372,10 @@ pub const NativeGenerationPipeline = struct {
             draft_is_gemma4_mtp and
             self.cb.kind() == .metal and
             !gemma4MtpMetalAutoEnabled();
+        // Planned rounds verify with one-row steps, which a qLen=1-only
+        // target decode serves.
         const target_speculative_verification_unavailable =
-            !supportsSpeculativeTargetVerification(self.cb.kind(), self.gpt_config);
+            !config.planned_speculation and !supportsSpeculativeTargetVerification(self.cb.kind(), self.gpt_config);
         const use_speculative = speculation_policy != .off and
             !mtp_auto_uncalibrated and
             !mtp_auto_too_short and
@@ -4358,6 +4378,9 @@ pub const NativeGenerationPipeline = struct {
                 _ = self.cb.attachCompanionWeights(planned_speculation.companion_prefix, null) catch false;
             };
             if (planned_mtp != null) speculative_stats.mtp_graph_replay_status = "planned";
+            // Storage chosen for planned rounds (a window ring or store) cannot
+            // serve the non-plan rounds, which read rejected history.
+            if (config.planned_speculation and planned_mtp == null and use_gemma4_mtp and enter_speculative_loop) return error.PlannedSpeculationUnavailable;
             if (use_gemma4_mtp and enter_speculative_loop and planned_mtp == null) {
                 var accepted_decoder = self.physicalDecoder();
                 mtp_activation.cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, mtp_hidden_source);
