@@ -452,6 +452,9 @@ FOCUSED = {
         },
     },
     REPLICA_FOCUS: {
+        "test_encrypted_mixed_merge": {
+            "test_encrypted_mixed_merge_rejoin": ("raft", "quepaxa"),
+        },
         "test_encrypted_mixed_rejoin": {
             "test_encrypted_mixed_index_rejoin": ("raft", "quepaxa"),
         },

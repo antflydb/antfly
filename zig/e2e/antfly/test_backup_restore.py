@@ -5523,6 +5523,7 @@ def _exercise_online_document_merge(
     after_accept=None,
     before_merge=None,
     expect_online=True,
+    expect_quepaxa_ineligible=False,
     reverse_merge=False,
     first_merge_range=0,
     table_name=None,
@@ -5533,6 +5534,9 @@ def _exercise_online_document_merge(
     request_headers=None,
     offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
+    if expect_quepaxa_ineligible:
+        assert cluster.backend == "quepaxa" and not expect_online
+        assert not restore_before_merge and after_accept is None
     table_name = table_name or f"online_merge_{time.time_ns()}"
     session = requests.Session()
     session.headers.update({"Content-Type": "application/json", "Connection": "close"})
@@ -5702,6 +5706,7 @@ def _exercise_online_document_merge(
     initial_scope = observed_online["scope"] if observed_online is not None else None
     last_transition: dict | None = None
     saw_completed = False
+    saw_rollback = False
     last_observed_phase = None
     deadline = time.monotonic() + 180.0
     while time.monotonic() < deadline:
@@ -5724,6 +5729,16 @@ def _exercise_online_document_merge(
                 )
             if not expect_online:
                 assert last_transition.get("online") is None, last_transition
+            if last_transition["phase"] == "rolled_back":
+                assert expect_quepaxa_ineligible, last_transition
+                assert last_transition["rollback_reason"] == (
+                    "Online merge is unavailable for these shards"
+                ), last_transition
+                saw_rollback = True
+                break
+            if not expect_online and last_transition["phase"] == "finalized":
+                assert not expect_quepaxa_ineligible, last_transition
+                assert last_transition.get("rollback_reason") is None, last_transition
             if last_transition.get("online") is not None:
                 observed_online = last_transition["online"]
                 phase = observed_online.get("phase")
@@ -5741,11 +5756,15 @@ def _exercise_online_document_merge(
                 assert observed_online.get("phase") != "cancelled", (
                     f"online merge canceled: {last_transition!r}\n{cluster.debug_logs()}"
                 )
-        elif observed_online is not None or (not expect_online and last_transition):
-            # Completed transitions are retired after source release. A poll
-            # can miss the brief terminal record, especially across elections;
-            # require its removal AND the committed cutover, not a particular
-            # observation cadence. Cancellation cannot satisfy this topology.
+        if (not transitions and observed_online is not None) or (
+            not expect_online
+            and not expect_quepaxa_ineligible
+            and last_transition
+            and (not transitions or last_transition["phase"] == "finalized")
+        ):
+            # A guarded transition can show finalized before donor release.
+            # The terminal record can also disappear between polls. In both
+            # cases wait for the actual cutover in a single catalog snapshot.
             live_groups = {
                 int(value["group_id"])
                 for value in snapshot["ranges"]
@@ -5763,18 +5782,30 @@ def _exercise_online_document_merge(
         assert observed_online is not None, (
             f"never admitted online: {last_transition!r}\n{cluster.debug_logs()}"
         )
-    assert saw_completed, (
-        f"{'online' if expect_online else 'guarded'} merge did not release source: "
-        f"{last_transition!r}\n{cluster.debug_logs()}"
-    )
-    if timings:
-        timings.mark("merge.complete_and_source_released")
-    remaining = {
-        int(value["group_id"])
-        for value in snapshot["ranges"]
-        if int(value["table_id"]) == table_id
-    }
-    assert donor not in remaining and receiver in remaining and len(remaining) == 2
+    current_ranges = [
+        value for value in snapshot["ranges"] if int(value["table_id"]) == table_id
+    ]
+    remaining = {int(value["group_id"]) for value in current_ranges}
+    if expect_quepaxa_ineligible:
+        assert saw_rollback, f"missing QuePaxa merge rollback: {last_transition!r}"
+
+        def boundaries(entries):
+            return sorted(
+                (int(row["group_id"]), row["start_key"], row["end_key"])
+                for row in entries
+            )
+
+        assert len(remaining) == 3 and boundaries(current_ranges) == boundaries(ranges)
+        if timings:
+            timings.mark("merge.rolled_back")
+    else:
+        assert saw_completed, (
+            f"{'online' if expect_online else 'guarded'} merge did not release source: "
+            f"{last_transition!r}\n{cluster.debug_logs()}"
+        )
+        assert donor not in remaining and receiver in remaining and len(remaining) == 2
+        if timings:
+            timings.mark("merge.complete_and_source_released")
     if len(cluster.data_node_ids) == 5:
         for group in remaining:
             assert {
