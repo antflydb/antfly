@@ -531,6 +531,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
     }
     const prefilled = now();
     result.prefill_s = @as(f64, @floatFromInt(prefilled - started)) / 1e9;
+    // Eager drafting stages a pass's context and drafts the next block in
+    // one frame (`prepared`).
+    var prepared: u32 = 0;
     outer: while (result.ids.items.len < max_tokens) {
         const remaining = max_tokens - result.ids.items.len;
         tokens[0] = pending_token;
@@ -538,7 +541,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         const pass_started = now();
         if (draft) |d| if (remaining > 1) {
             const count: u32 = @intCast(@min(k, remaining - 1));
-            if (plan) |p| {
+            if (prepared != 0) {
+                // Drafted at the end of the previous pass.
+            } else if (plan) |p| {
                 // The drafter's block through the plan: its position is the
                 // step value (rotary start, live keys, cache rows).
                 const at: usize = d.position;
@@ -563,11 +568,14 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
                 try d.propose(cb, pending_token, count);
                 if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
             }
-            const proposal = try d.readProposal(cb, count);
-            @memcpy(tokens[1..][0..count], proposal[0..count]);
-            rows += count;
-            result.proposed += count;
+            const drafted = if (prepared != 0) prepared else count;
+            prepared = 0;
+            const proposal = try d.readProposal(cb, drafted);
+            @memcpy(tokens[1..][0..drafted], proposal[0..drafted]);
+            rows += drafted;
+            result.proposed += drafted;
         };
+        var deferred_stage: ?[2]u32 = null;
         const proposed_at = now();
         result.draft_s += @as(f64, @floatFromInt(proposed_at - pass_started)) / 1e9;
         var context_ns: u64 = 0;
@@ -597,9 +605,13 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             while (kept < rows and best[kept - 1] == tokens[kept]) kept += 1;
             try step.commit(@intCast(kept));
             if (draft) |d| {
-                const staged = now();
-                try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
-                context_ns += now() - staged;
+                if (plan == null) {
+                    deferred_stage = .{ @intCast(seq.position() - kept), @intCast(kept) };
+                } else {
+                    const staged = now();
+                    try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
+                    context_ns += now() - staged;
+                }
             }
             pending_token = best[kept - 1];
         }
@@ -612,6 +624,19 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             try result.ids.append(allocator, t);
             if (t == turn_end or result.ids.items.len == max_tokens) break :outer;
         }
+        if (deferred_stage) |stage| if (draft) |d| {
+            const staged = now();
+            const next_remaining = max_tokens - result.ids.items.len;
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try d.stageContext(cb, stage[0], stage[1]);
+            if (next_remaining > 1) {
+                prepared = @intCast(@min(k, next_remaining - 1));
+                try d.propose(cb, pending_token, prepared);
+            }
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            result.draft_s += @as(f64, @floatFromInt(now() - staged)) / 1e9;
+        };
     }
     result.decode_s = @as(f64, @floatFromInt(now() - prefilled)) / 1e9;
     return result;
