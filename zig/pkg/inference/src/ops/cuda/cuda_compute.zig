@@ -52165,11 +52165,13 @@ fn takeKvStatePoolBuffer(self: *CudaCompute, bytes: usize) ?buffer_mod.DeviceBuf
     return null;
 }
 
-/// True when the released bank went to the pool instead of the driver.
-fn keepKvStatePoolBuffer(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer) !bool {
+/// True when the released bank went to the pool instead of the driver. A
+/// release never fails here: without room in the pool's list the bank is
+/// freed as before (release runs on error paths too).
+fn keepKvStatePoolBuffer(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer) bool {
     if (!kvStatePoolEnabled(self) or buffer.allocation_purpose != .kv_state or buffer.borrowed or
         buffer.allocation_bytes != buffer.len or self.kv_state_pool_bytes + buffer.len > kv_state_pool_limit_bytes) return false;
-    try self.kv_state_pool.append(self.allocator, buffer);
+    self.kv_state_pool.append(self.allocator, buffer) catch return false;
     self.kv_state_pool_bytes += buffer.len;
     return true;
 }
@@ -52187,7 +52189,7 @@ fn releaseKvStatePool(self: *CudaCompute) void {
 fn freePhysicalRootChecked(self: *CudaCompute, tensor: *CudaTensor) !void {
     if (!tensor.physical_storage_base or !tensor.owns_buffer or tensor.buffer.borrowed or tensor.physical_lease != null or tensor.resident_parent != null or tensor.model_constant or tensor.retained_quota.hasLease() or tensor.storage_retirement != null or tensor.tc_quant != null or tensor.bf16_mirror.ptr != 0 or tensor.training_upload_host.ptr != null or tensor.resident_indices != null) return error.InvalidPhysicalStorageRoot;
     for (tensor.auxiliary_leases) |lease| if (lease != null) return error.InvalidPhysicalStorageRoot;
-    if (tensor.buffer.ptr != 0 and !try keepKvStatePoolBuffer(self, tensor.buffer)) {
+    if (tensor.buffer.ptr != 0 and !keepKvStatePoolBuffer(self, tensor.buffer)) {
         self.stats.device_free_calls += 1;
         _ = try tensor.buffer.freeChecked(&self.ctx);
     }
@@ -57554,7 +57556,9 @@ test "CUDA split cross static dtype cache survives source release and matches in
         defer compute.deinit();
         compute.capability_profile = .transformer_seq2seq;
         // Missing artifacts on an actual CUDA worker fail qualification.
-        try compute.configureSeq2seqPolicy(.{ .cross_kv = precision, .cross_schedule = .split_kv_128 });
+        // The device ledger checks below count every released bank, so the
+        // window-to-window KV pool is off here.
+        try compute.configureSeq2seqPolicy(.{ .cross_kv = precision, .cross_schedule = .split_kv_128, .kv_reuse = false });
         const cb = compute.computeBackend();
         const geometry = try @import("../../architectures/whisper.zig").CacheGeometry.init(.{
             .d_model = heads * dim,
