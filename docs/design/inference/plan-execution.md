@@ -7498,17 +7498,41 @@ requests 3,244 → 3,620 (PyTorch 6,508). The lane's provider, the input
 table (84 MB), the device copies of the LSTM and projector weights and the
 batch buffers replace the two host decoders' prepacked copies.
 
-TABLE_CUDA
+**CUDA, GB10 (glowworm), ReleaseFast `-Dstrip=true`, warm server, medians
+in ms, one session; PyTorch 2.14 bfloat16 in process.** No decoder lane:
+a decode takes the device's turn, and a long transcription's first call
+batches its next windows (22e6bd3755, the final tree's CUDA behaviour; fc0aa0b5a9
+before the server named the windows ahead). The old CUDA decode
+(`tdtGreedyDevice`, one readback per joint window) is from "CUDA reference
+rows on the GB10" above, another session, not rerun:
 
-**Not done.** The 180 s request is 4 to 5% slower than the host decode
-(the 60 s request 1%): the server hands the model one window per call, so
+| Request | Old decode (earlier session) | Ours, one window a call | Ours, windows batched ahead | PyTorch bf16 |
+|---------|------------------------------|-------------------------|-----------------------------|--------------|
+| 10 s | 76.0 | 58.2 | 58.3 | 77.4 |
+| 60 s | 340 | 238.2 | 214.0 | 179.0 |
+| 180 s | 944 | 661.6 | 519.9 | 859.4 |
+| 30 s | 162 | 122.2 | 124.7 | 173.8 |
+| 30 s, four at once | 618 | 464.2 | 468.5 | 235.6 (batch of four) |
+| 30 s, eight at once | 1,222 | 907.7 | 907.8 | 334.9 (batch of eight) |
+
+Our transcripts equal the Metal and float32 ones; PyTorch's bfloat16
+output varies between runs (two to five distinct texts). The 60 s request
+and the concurrent rows are bound by our encoder: PyTorch encodes 60 s in
+one pass and batches concurrent requests' encoders, ours encodes 30 s
+windows one forward at a time.
+
+**Not done.** On Metal the 180 s request is 2 to 5% slower than the host
+decode (the 60 s request up to 1%): the server hands the model one window per call, so
 on Metal each window's decode runs beside the next window's encoder and
 slows it (encoder 423 → about 460 ms over six windows) by more than its
 shorter tail decode saves (about 25 against 50 ms); decoding the windows
 together after encoding them all is slower still (above). The decode is
 near its F32 weight traffic, so the remaining lever is reading less: a
 reduced-precision head or predictor would change logits and needs its own
-qualification. The step loop still serves dictionary biasing.
+qualification. The step loop still serves dictionary biasing. On CUDA the
+60 s and concurrent rows trail PyTorch through the encoder, not the
+decode. A same-session CUDA row for the old decode was not taken (the
+GB10 was shared).
 
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
