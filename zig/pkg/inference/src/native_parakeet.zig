@@ -815,6 +815,15 @@ pub const Model = struct {
         self.aheads[index] = kept;
     }
 
+    fn holdsPrepared(self: *Model, owner: u64, piece: []const f32) bool {
+        if (owner == 0) return false;
+        self.lockAheads();
+        defer self.ahead_lock.unlock();
+        const fingerprint = fingerprintOf(piece);
+        for (self.aheads) |slot| if (slot) |ahead| if (ahead.owner == owner and ahead.samples == piece.len and ahead.fingerprint == fingerprint) return true;
+        return false;
+    }
+
     fn holdsAhead(self: *Model, owner: u64) bool {
         self.lockAheads();
         defer self.ahead_lock.unlock();
@@ -1130,7 +1139,10 @@ pub const Model = struct {
         // Batching needs no lane: without one the batch decodes after the
         // forwards, still reading the weights once for every window.
         const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
-        if (batch_ahead) for (options.next_windows) |window| {
+        // While an earlier call's prepared run lasts, nothing is prepared:
+        // the next batch starts when this caller holds none of its windows.
+        const prepared_run = options.next_windows.len != 0 and self.holdsPrepared(options.ahead_owner, options.next_windows[0]);
+        if (batch_ahead and !prepared_run) for (options.next_windows) |window| {
             if (window.len < min_piece or window.len > max_piece or !self.aheadFree(options.ahead_owner) or own + ahead_count >= capacity) break;
             const encoded = self.encodePcmGated(self.allocator, window, options.control) catch break;
             const job = self.queueWindow(allocator, encoded, options, &encodings, &jobs, transcript) catch break;
@@ -1712,8 +1724,10 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
         defer first.deinit(a);
         try std.testing.expectEqual(@as(usize, 2), model.heldAheads());
         try std.testing.expectEqualStrings(alone[0].text, first.text);
-        for (pieces[1..], alone[1..]) |piece, expected_piece| {
-            var later = try model.transcribePcmWithOptions(a, piece, 30, .{ .ahead_owner = 9 });
+        for (pieces[1..], alone[1..], 1..) |piece, expected_piece, index| {
+            // Each later call names the windows after it, as a long
+            // transcription does: they are prepared already.
+            var later = try model.transcribePcmWithOptions(a, piece, 30, .{ .next_windows = pieces[index + 1 ..], .ahead_owner = 9 });
             defer later.deinit(a);
             try std.testing.expectEqualStrings(expected_piece.text, later.text);
             try std.testing.expectEqual(expected_piece.tokens, later.tokens);
