@@ -1695,8 +1695,11 @@ pub const ResourceManager = struct {
     dense_snapshot_ordinal_windows: bool = builtin.os.tag == .linux,
     ordinal_partial: bool = false,
     ordinal_scope: bool = false,
-    ordinal_first_fill: bool = false,
-    ordinal_expand: bool = false,
+    ordinal_first_fill: bool = builtin.os.tag == .linux,
+    ordinal_expand: bool = builtin.os.tag == .linux,
+    lsm_merge_reads: bool = false,
+    ordinal_interleaved: bool = false,
+    ordinal_window_prefix: bool = false,
     ordinal_two_way: bool = false,
     ordinal_mib: u64 = 32,
     dense_query_snapshot_native_only: bool = false,
@@ -1792,8 +1795,11 @@ pub const ResourceManager = struct {
             .dense_snapshot_ordinal_windows = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS", builtin.os.tag == .linux),
             .ordinal_partial = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_PARTIAL"),
             .ordinal_scope = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_SCOPE"),
-            .ordinal_first_fill = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL"),
-            .ordinal_expand = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_EXPAND"),
+            .ordinal_first_fill = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL", builtin.os.tag == .linux),
+            .ordinal_expand = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_ORDINAL_EXPAND", builtin.os.tag == .linux),
+            .ordinal_interleaved = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED"),
+            .lsm_merge_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_READS"),
+            .ordinal_window_prefix = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX"),
             .ordinal_two_way = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY"),
             .ordinal_mib = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") orelse 32,
             .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
@@ -7025,8 +7031,34 @@ test "ordinal map budget keeps snapshot windows within the existing cache and re
     defer manager.deinit(std.testing.allocator);
     const windows = dense_perf.enabledOverride("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS") orelse (builtin.os.tag == .linux);
     try std.testing.expectEqual(windows, manager.dense_snapshot_ordinal_windows);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL") orelse (builtin.os.tag == .linux), manager.ordinal_first_fill);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_EXPAND") orelse (builtin.os.tag == .linux), manager.ordinal_expand);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED") orelse false, manager.ordinal_interleaved);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX") orelse false, manager.ordinal_window_prefix);
     if (@import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") == null) {
         try std.testing.expectEqual(32, manager.ordinal_mib);
+    }
+    // A full selection spanning three windows at 1/16 density. The
+    // density override and the empty-slot override must act independently.
+    if (windows and manager.dense_snapshot_ordinal_ranges and std.heap.pageSize() <= ProjectionPageCache.page_size) {
+        const cache = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
+        const n = ProjectionPageCache.Cache.Mapping.width / 16;
+        var ordinals: [3 * n]u32 = undefined;
+        for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(i * 16);
+        var scan = cache.windowScan("snapshot", &ordinals);
+        defer scan.finish();
+        try std.testing.expectEqual(manager.ordinal_expand, scan.windows);
+        if (scan.windows) {
+            var ids: [n]u64 = undefined;
+            const request = scan.copy(0, ordinals[0..n], &ids);
+            if (manager.ordinal_first_fill) {
+                try std.testing.expect(request == .admit and request.admit.empty_only);
+            } else {
+                try std.testing.expect(request == .miss);
+            }
+        }
+        ordinals[ordinals.len - 1] = 16 * ordinals.len;
+        try std.testing.expect(!cache.windowScan("snapshot", &ordinals).windows);
     }
     manager.dense_snapshot_ordinal_ranges = false;
     try std.testing.expect(manager.snapshotOrdinalCache() == null);
