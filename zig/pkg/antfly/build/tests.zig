@@ -1037,22 +1037,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-rewrite-generated-name-admission-test", "Verify primary-key rewrite naming guard recovery and frozen intent binding")
         .dependOn(&addFilteredTestRunArtifact(b, rewrite_name_admission_tests).step);
-    const relation_command_test_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/metadata/relation_reconciliation_command.zig"),
+    const relation_test_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/metadata_relation_reconciliation_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, relation_command_test_mod, true);
-    const relation_command_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = relation_command_test_mod, .filters = &.{"system catalog relation"} });
+    test_imports.configure(b, relation_test_mod, true);
+    const relation_command_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = relation_test_mod,
+        .filters = &.{ "system catalog relation", "incoming FK directory maintenance wire" },
+    });
     b.step("system-catalog-reconciliation-command-test", "Verify bounded catalog control framing and decoder/activation floors")
         .dependOn(&b.addRunArtifact(relation_command_tests).step);
-    const relation_worker_test_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/metadata/relation_reconciliation_worker.zig"),
-        .target = target,
-        .optimize = optimize,
+    const relation_worker_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = relation_test_mod,
+        .filters = &.{ "relation reconciliation worker", "relation publication preparation", "relation publication proof pool" },
     });
-    test_imports.configure(b, relation_worker_test_mod, true);
-    const relation_worker_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = relation_worker_test_mod, .filters = &.{ "relation reconciliation worker", "relation publication preparation", "relation publication proof pool" } });
     b.step("system-catalog-reconciliation-worker-test", "Verify bounded publication preparation and capability-preserving coordinator scheduling")
         .dependOn(&b.addRunArtifact(relation_worker_tests).step);
     const relation_coordinator_tests = b.addTest(.{
