@@ -2235,6 +2235,86 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
     try std.testing.expect(planner.stats.ir_reuses > 0);
 }
 
+test "plan compute CUDA defers packed gated delta and head norm M-RoPE with the eager results" {
+    if (comptime !@import("build_options").enable_cuda) return;
+    const a = std.testing.allocator;
+    try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+    const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    device.glide.cuda = true;
+    device.lighton.cached_recurrent_gates = true;
+    const eager = device.computeBackend();
+    defer eager.deinit();
+    const planner = try PlanCompute.create(a, eager, .{ .frames = false });
+    defer planner.destroy();
+    const kh: usize = 16;
+    const vh: usize = 32;
+    const channels = (2 * kh + vh) * 128;
+    const width = vh * 128;
+    const lengths = [_]u32{ 300, 260 };
+    const n: usize = lengths[0] + lengths[1];
+    const segments = [_]u32{ 0, lengths[0], lengths[0], lengths[1] };
+    var host: [8][]f32 = undefined;
+    for (&host, [_]usize{ n * channels, n * width, n * vh, n * vh, channels * 4, vh, vh, 128 }, 0..) |*values, count, index| {
+        values.* = try a.alloc(f32, count);
+        for (values.*, 0..) |*v, i| v.* = switch (index) {
+            4 => @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.25,
+            5 => -1,
+            6 => -2,
+            7 => 1,
+            else => @sin(@as(f32, @floatFromInt(i + index * 17)) * 0.031) * 0.3,
+        };
+    }
+    defer for (host) |values| a.free(values);
+    // Head norm M-RoPE over interleaved query/gate heads: 3 rows of 2 heads.
+    const rows = 3;
+    const qg = try a.alloc(f32, rows * 2 * 512);
+    defer a.free(qg);
+    for (qg, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.019);
+    const positions = [_]u32{ 0, 1, 2, 0, 1, 2, 0, 1, 2 };
+    var results: [2][2][]f32 = undefined;
+    for (0..2) |pass| {
+        const planned = pass == 1;
+        const cb = if (planned) planner.backend() else eager;
+        if (planned) planner.begin(91);
+        var tensors: [8]CT = undefined;
+        for (&tensors, host, 0..) |*t, values, i| t.* = if (i < 4)
+            try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(values.len / n) })
+        else
+            try cb.fromFloat32Shape(values, &.{@intCast(values.len)});
+        defer for (tensors) |t| cb.free(t);
+        const core = (try cb.depthwiseGatedDelta(&.{
+            .mixed = tensors[0],
+            .z = tensors[1],
+            .beta = tensors[2],
+            .a = tensors[3],
+            .conv_weight = tensors[4],
+            .a_log = tensors[5],
+            .dt_bias = tensors[6],
+            .norm_weight = tensors[7],
+            .geometry = .{ .rows = @intCast(n), .key_heads = kh, .value_heads = vh, .key_dim = 128, .value_dim = 128 },
+            .kernel = 4,
+            .eps = 1e-6,
+            .segments = &segments,
+        })) orelse return error.UnsupportedBackendOp;
+        defer cb.free(core);
+        const input = try cb.fromFloat32Shape(qg, &.{ rows, 2 * 512 });
+        defer cb.free(input);
+        var norm_values: [256]f32 = undefined;
+        for (&norm_values, 0..) |*v, i| v.* = 0.5 + @as(f32, @floatFromInt(i % 7)) * 0.1;
+        const norm = try cb.fromFloat32Shape(&norm_values, &.{256});
+        defer cb.free(norm);
+        const rotated = (try cb.headNormMrope(&.{ .input = input, .norm_weight = norm, .rows = rows, .heads = 2, .head_dim = 256, .stride = 512, .positions = &positions, .sections = .{ 11, 11, 10 }, .theta = 1e7, .eps = 1e-6, .offset = 1 })) orelse return error.UnsupportedBackendOp;
+        defer cb.free(rotated);
+        results[pass][0] = try cb.toFloat32(core, a);
+        results[pass][1] = try cb.toFloat32(rotated, a);
+        if (planned) try planner.end();
+    }
+    defer for (results) |pair| for (pair) |values| a.free(values);
+    try std.testing.expectEqualSlices(f32, results[0][0], results[1][0]);
+    try std.testing.expectEqualSlices(f32, results[0][1], results[1][1]);
+    try std.testing.expect(planner.stats.nodes > 0);
+}
+
 test "plan compute CUDA rounds BF16 in FP32 transport across schedule reuse" {
     if (comptime !@import("build_options").enable_cuda) return;
     const a = std.testing.allocator;

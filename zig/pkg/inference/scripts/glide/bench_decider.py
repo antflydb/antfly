@@ -158,6 +158,8 @@ def main():
 
         modeling_qwen3_5.Qwen3_5Model.from_pretrained = classmethod(from_pretrained)
     model = Decider(args.checkpoint, device=args.device, fast=False)
+    if args.dtype:
+        model.readout.to(getattr(torch, args.dtype))
     if args.extend or args.long:
         template = cases[-1]["request"]
         if args.long:

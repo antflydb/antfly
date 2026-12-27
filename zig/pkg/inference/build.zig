@@ -2074,6 +2074,8 @@ pub fn build(b: *std.Build) void {
     run_shot_tests.has_side_effects = true;
     b.step("test-shot-boundaries", "Qualify native shot-boundary detection, windowing and shot-cut chunk placement").dependOn(&run_shot_tests.step);
     b.step("test-plan", "Qualify plan execution: deferred segments, rewrites, guides and memory planning").dependOn(&run_shot_tests.step);
+    // Build without running, for a run under a host's GPU lock.
+    b.step("install-test-plan", "Install the plan execution test binary as zig-out/bin/plan-tests").dependOn(&b.addInstallArtifact(shot_tests, .{ .dest_sub_path = "plan-tests" }).step);
     const run_video_model_tests = b.addRunArtifact(video_model_tests);
     // Device availability and producer/consumer lifetimes must be checked on
     // each qualification run, even when the executable itself is cached.
