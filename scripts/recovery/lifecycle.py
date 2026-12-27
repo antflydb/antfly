@@ -665,9 +665,13 @@ def _bind_active(state, active):
     return dict(state, active_dependencies_sha256=digest)
 
 
-def confirm_inventory(table, secret, active, inventory):
+def confirm_inventory(table, secret, active, inventory, policy):
     """Recheck the catalog and physical generation observations as one cut."""
     confirm_active_dependencies(table, secret, active)
+    # A published rewrap can retain a writer fence without a pending
+    # generation. The signed cancellation and cutover records also live in
+    # the enrollment, independently of the active envelope descriptors.
+    _require(table.policy() == policy, "managed policy changed during verification")
     # A retired or cancelled file can reappear during policy verification,
     # even when both active envelope identities remain unchanged. The SDK
     # returns tracked entries in catalog order and sorts untracked entries.
@@ -705,7 +709,7 @@ def _active(table, expected, secret, *, allow_pending=False):
     policy = table.policy()
     if not allow_pending:
         require_finished_rewrap(policy)
-    confirm_inventory(table, secret, keys, inventory)
+    confirm_inventory(table, secret, keys, inventory, policy)
     return keys, files, policy
 
 

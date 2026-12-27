@@ -155,7 +155,9 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     assert files[1]["presence"] == "file"
 
 
-@pytest.mark.parametrize("change", ["digest", "missing", "fence", "unchanged"])
+@pytest.mark.parametrize(
+    "change", ["digest", "missing", "fence", "late_fence", "unchanged"]
+)
 def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
     tmp_path, rewrap_table, change
 ):
@@ -195,8 +197,13 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
         files[0]["presence"] = "missing"
     elif change == "fence":
         policy["file_rewrap"]["successor"]["version"] = [1] * 16
+    elif change == "late_fence":
+        # Another resume finished the published job during inspection.
+        # The old receipt must not authorize a second writer call.
+        table.policy.side_effect = [policy, dict(policy, file_rewrap=None)]
     if change != "unchanged":
-        with pytest.raises(ValueError, match="rewrap"):
+        expected = "managed policy changed" if change == "late_fence" else "rewrap"
+        with pytest.raises(ValueError, match=expected):
             step()
         table.rewrap_key.assert_called_once()
         assert json.loads(path.read_bytes())["phase"] == "planned"
@@ -220,6 +227,18 @@ def test_published_rewrap_fence_blocks_fleet_inventory(rewrap_table):
 
     rewrap_table.policy.return_value["file_rewrap"] = dict(published=True)
     with pytest.raises(ValueError, match="unfinished file rewrap"):
+        managed._collect("docs", rewrap_table, secrets.token_bytes(32), {})
+
+
+def test_fleet_inventory_rejects_late_rewrap_fence(rewrap_table):
+    from recovery import managed
+
+    policy = rewrap_table.policy.return_value
+    rewrap_table.policy.side_effect = [
+        policy,
+        dict(policy, file_rewrap=dict(published=True)),
+    ]
+    with pytest.raises(ValueError, match="managed policy changed"):
         managed._collect("docs", rewrap_table, secrets.token_bytes(32), {})
 
 
@@ -340,6 +359,13 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
 
     reject_reappearance(cancel=True)
     assert os.path.samestat(path.stat(), intent)
+    # Stable envelopes and a missing candidate cannot replace a signed
+    # cancellation record that disappears during the confirmation read.
+    table.policy.side_effect = [table.policy.return_value, {}]
+    with pytest.raises(ValueError, match="managed policy changed"):
+        run(cancel=True)
+    assert os.path.samestat(path.stat(), intent)
+    table.policy.side_effect = None
     cancelled = run(cancel=True)
     assert (
         cancelled["phase"] == "cancelled" and cancelled["cancelled_version"] == version
@@ -2861,7 +2887,8 @@ def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("operation", ["migrate", "rotate", "recover", "retire"])
 @pytest.mark.parametrize(
-    "change", ["rollback", "authority", "late_authority", "replace", "inventory"]
+    "change",
+    ["rollback", "authority", "late_authority", "replace", "inventory", "policy"],
 )
 def test_terminal_retry_binds_live_verification_to_checkpoint(
     tmp_path, operation, change, monkeypatch
@@ -2930,6 +2957,12 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
     def inspect(**kwargs):
         if change == "rollback":
             publish(initial)
+        elif change == "policy" and table.policy.called:
+            # The writer fence can change even when file_id, envelope
+            # descriptors and every physical generation remain identical.
+            table.policy.return_value = dict(
+                table.policy.return_value, file_rewrap=dict(published=True)
+            )
         elif change == "inventory" and table.file_inventory.called:
             # Stale physical observations cannot confirm a completed operation,
             # even if the active file and envelopes still match the checkpoint.
@@ -2966,6 +2999,8 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
     expected = "authority changed" if "authority" in change else "checkpoint changed"
     if change == "inventory":
         expected = "generation inventory changed"
+    elif change == "policy":
+        expected = "managed policy changed"
     with pytest.raises(ValueError, match=expected):
         advance(db, plan, path, operator_secret=secret, check_current=check)
     db.migrate_plaintext_table.assert_not_called()
