@@ -31,7 +31,7 @@ import tempfile
 import time
 import zlib
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -922,8 +922,8 @@ class HACluster:
         return f"[primary]\n{self.primary.debug_logs()}\n[standby]\n{self.standby.debug_logs()}"
 
 
-@pytest.fixture
-def standby_storage(request):
+@contextmanager
+def _standby_storage(request):
     if os.environ.get(
         "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"
     ) != "1" or request.node.name not in (
@@ -946,7 +946,7 @@ def standby_storage(request):
 
 
 @pytest.fixture
-def ha_cluster(request: pytest.FixtureRequest, standby_storage) -> HACluster:
+def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).exists():
         pytest.skip(f"Antfly binary not found: {binary}")
@@ -957,19 +957,21 @@ def ha_cluster(request: pytest.FixtureRequest, standby_storage) -> HACluster:
             f"Antfly binary does not expose HA standalone flags; rebuild current Zig binary: {binary}"
         )
 
-    workspace, volume = standby_storage
-    cluster = HACluster(binary, workspace=workspace)
-    try:
-        if workspace:
-            assert cluster.root.stat().st_dev == workspace.stat().st_dev
-            cluster.verifier_volume = volume
-        yield cluster
-    finally:
-        report = getattr(request.node, "rep_call", None)
-        test_failed = bool(report and report.failed)
-        if test_failed:
-            print(cluster.debug_logs())
-        cluster.close(test_failed=test_failed)
+    # Other modules import this fixture directly. Keep its storage lifetime
+    # here so each import gets the same setup and teardown automatically.
+    with _standby_storage(request) as (workspace, volume):
+        cluster = HACluster(binary, workspace=workspace)
+        try:
+            if workspace:
+                assert cluster.root.stat().st_dev == workspace.stat().st_dev
+                cluster.verifier_volume = volume
+            yield cluster
+        finally:
+            report = getattr(request.node, "rep_call", None)
+            test_failed = bool(report and report.failed)
+            if test_failed:
+                print(cluster.debug_logs())
+            cluster.close(test_failed=test_failed)
 
 
 def _wait_for_standby_applied(
@@ -3439,6 +3441,39 @@ def check_retrieval(request):
     return check
 
 
+def _confirm_answer_withdrawal(cluster, api, keys, key_id, before, response):
+    """Reconcile one in-flight withdrawal only after its answer was withheld."""
+    pending = response.status_code == 503 and response.json() == {
+        "code": "key_withdrawal_outcome_unknown"
+    }
+    assert pending or response.status_code == 204, response.text
+    committed = _primary_lsn(cluster)
+    assert committed > before
+    if not pending:
+        _wait_for_standby_applied(cluster, committed)
+        return
+
+    # A timeout can follow the local delete but precede the RemoteApply ACK.
+    # Never issue another mutation if the original key is still present.
+    assert all(key["key_id"] != key_id for key in api.get(keys))
+    deadline = time.monotonic() + 20.0
+    _wait_for_standby_applied(
+        cluster,
+        committed,
+        require_live_replication=True,
+        timeout_s=max(0.0, deadline - time.monotonic()),
+    )
+    _wait_for_primary_slot_applied(
+        cluster, "standby-a", committed, timeout_s=max(0.0, deadline - time.monotonic())
+    )
+    # An absent key takes the server's confirmAbsent path. A second successful
+    # mutation or a new WAL record cannot confirm the original withdrawal.
+    confirmed = api.request_raw("DELETE", f"{keys}/{key_id}", timeout=60)
+    assert confirmed.status_code == 404, confirmed.text
+    assert confirmed.text == "not found"
+    assert _primary_lsn(cluster) == committed
+
+
 class _PendingAnswers:
     """Seed live keys, then withdraw each one while its answer is pending."""
 
@@ -3564,14 +3599,10 @@ class _PendingAnswers:
     def withdraw(self, cluster, ids):
         _as(self.api, "admin", AUTH_BOOTSTRAP_PASSWORD)
         for call in self.bodies:
-            before = _primary_lsn(cluster)
-            self.withdraw_one(call, ids)
-            after = _primary_lsn(cluster)
-            assert after > before
-            _wait_for_standby_applied(cluster, after)
+            self.withdraw_one(cluster, call, ids)
         self.check_revoked(self.api, ids)
 
-    def withdraw_one(self, call, ids):
+    def withdraw_one(self, cluster, call, ids):
         changed = Future()
         agent, stream = call
         answer = self.answer
@@ -3588,22 +3619,24 @@ class _PendingAnswers:
             else:
                 assert accepted.json()["status"] == "clarification_required"
 
+        key_id = self.tokens[call]["key_id"]
+
         def reply(payload):
             try:
                 response = self.api.request_raw(
-                    "DELETE", f"{self.path}/{self.tokens[call]['key_id']}", timeout=60
+                    "DELETE", f"{self.path}/{key_id}", timeout=60
                 )
-                assert response.status_code == 204, response.text
             except Exception as exc:
                 changed.set_exception(exc)
             else:
-                changed.set_result(json.dumps(payload))
+                changed.set_result((json.dumps(payload), response))
             return _answer_response(answer)
 
         self.generator.reply = reply
+        before = _primary_lsn(cluster)
         blocked = self.submit(self.api, call)
         assert changed.done(), (blocked.text, self.generator.errors)
-        prompt = changed.result()
+        prompt, withdrawal = changed.result()
         assert not self.generator.errors, self.generator.errors
         assert self.answer not in blocked.text
         if agent == "research":
@@ -3619,6 +3652,9 @@ class _PendingAnswers:
             _assert_revoked_stream(blocked, ids if agent == "retrieval" else ())
         else:
             _assert_query_withheld(blocked, ids, (401, 403))
+        _confirm_answer_withdrawal(
+            cluster, self.api, self.path, key_id, before, withdrawal
+        )
         step = f"pending-{agent}" + ("-stream" if stream else "")
         _record_revocation(self.request, step, blocked)
 
