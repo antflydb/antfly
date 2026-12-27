@@ -220,6 +220,12 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
     assert step()["phase"] == "complete"
     assert step()["phase"] == "complete"
     assert table.rewrap_key.call_count == 2
+    complete = path.read_bytes()
+    for preview in (True, False):
+        with pytest.raises(ValueError, match="cannot cancel published member"):
+            step(cancel=True, dry_run=preview)
+    assert table.rewrap_key.call_count == 2
+    assert path.read_bytes() == complete
 
 
 def test_published_rewrap_fence_blocks_fleet_inventory(rewrap_table):
@@ -1010,6 +1016,8 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
         step()
     db.migrate_plaintext_table.assert_not_called()
     preflight.side_effect = None
+    if boundary == "publish":
+        db.list_tables.side_effect = [[], ["docs"]]
     assert step()["phase"] == ("staged" if boundary == "stage" else "complete")
     db.migrate_plaintext_table.assert_called_once()
     assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] == (
@@ -1073,9 +1081,54 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
     assert cursor.read_bytes() == original
 
     db.pending_plaintext_migrations.return_value = [verified]
+    db.list_tables.side_effect = [[], ["docs"]]
     assert advance(db, plan, cursor, operator_secret=secret)["phase"] == "complete"
     db.migrate_plaintext_table.assert_called_once()
     assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] is False
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_migration_confirms_publication_after_inventory(tmp_path, lost_reply):
+    secret = secrets.token_bytes(32)
+    cursor = tmp_path / "checkpoint"
+    db = Mock()
+    plan = {
+        "operation": "migrate",
+        "table": "docs",
+        "schema": {"storage_mode": "protected_document"},
+        "source": str(tmp_path / "source"),
+        "source_sha256": "ab" * 32,
+    }
+    receipt = {"file_id": "cd" * 16, "source_sha256": plan["source_sha256"], "rows": 3}
+    db.migrate_plaintext_table.return_value = receipt
+    db.pending_plaintext_migrations.return_value = [
+        dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    ]
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = {"file_id": receipt["file_id"]}
+    table.file_inventory.return_value = {
+        "file_generations": [{"role": "active", "presence": "file"}]
+    }
+    table.policy.return_value = {}
+
+    def step():
+        return advance(db, plan, cursor, operator_secret=secret)
+
+    assert step()["phase"] == "staged"
+    staged = cursor.read_bytes()
+    db.migrate_plaintext_table.reset_mock()
+    # An existing handle still sees the active file after the catalog entry
+    # disappears, including on a retry that already observed publication.
+    db.list_tables.side_effect = [["docs"] if lost_reply else [], []]
+    with pytest.raises(ValueError, match="no longer published"):
+        step()
+    assert cursor.read_bytes() == staged
+    assert db.migrate_plaintext_table.call_count == int(not lost_reply)
+    db.migrate_plaintext_table.reset_mock()
+    db.list_tables.side_effect = None
+    db.list_tables.return_value = ["docs"]
+    assert step()["phase"] == "complete"
+    db.migrate_plaintext_table.assert_not_called()
 
 
 def test_scope_binds_checkpoint_to_store(tmp_path):
@@ -1176,6 +1229,14 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
             retry()
         db.list_tables.return_value = ["docs"]
     elif kind == "rotate":
+        db.protected_table.reset_mock()
+        for preview in (True, False):
+            with pytest.raises(ValueError, match="cannot cancel published member"):
+                advance(
+                    db, plan, path, operator_secret=secret, cancel=True, dry_run=preview
+                )
+        db.protected_table.assert_not_called()
+        assert os.path.samestat(path.stat(), original)
         # Matching key labels alone cannot turn the source into a successor.
         stale = tmp_path / "stale"
         keys["file_id"] = plan["expected_file_id"]

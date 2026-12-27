@@ -734,6 +734,14 @@ def _verified_stage_digest(db, plan, receipt, secret):
     return _hex(job.get("file_sha256"), 64)
 
 
+def _published_migration(db, table, plan, state, secret):
+    # The table handle may predate publication. Confirm catalog visibility
+    # after reading the active generation on initial completion and on retry.
+    active, _, _ = _active(table, state["file_id"], secret)
+    _require(plan["table"] in db.list_tables(), "migration no longer published")
+    return _bind_active(state, active)
+
+
 def _migrate(db, plan, state, secret, check):
     name = plan["table"]
     table = db.protected_table(name)
@@ -777,8 +785,7 @@ def _migrate(db, plan, state, secret, check):
             "migration receipt changed",
         )
     # Publication may have committed before its caller received the reply.
-    active, _, _ = _active(table, state["file_id"], secret)
-    return dict(_bind_active(state, active), phase="complete")
+    return dict(_published_migration(db, table, plan, state, secret), phase="complete")
 
 
 def _rewrap_observation(table, plan, secret):
@@ -1177,6 +1184,7 @@ def _require_action(plan, cancel, reclaim):
 
 
 def _require_resume_action(phase, cancel, reclaim):
+    _require(not (cancel and phase == "complete"), "cannot cancel published member")
     if phase in {"complete", "cancelled"}:
         return
     if reclaim:
@@ -1336,8 +1344,8 @@ def advance(
                 check_current()
             cursor.check()
 
+        _require_resume_action(state["phase"], cancel, reclaim)
         if dry_run:
-            _require_resume_action(state["phase"], cancel, reclaim)
             check()
             return action_preview(state, cancel=cancel, reclaim=reclaim)
 
@@ -1395,7 +1403,6 @@ def advance(
                 )
                 _bind_active(state, active)
                 return confirm_terminal()
-            _require_resume_action(state["phase"], cancel, reclaim)
             if cursor.generation is None or (cancel and state["phase"] != "cancelling"):
                 # Only a durable intent can resume an in-flight native copy or
                 # acknowledge publication after losing the original reply.
@@ -1426,11 +1433,7 @@ def advance(
             # the caller repeats the original reclaim or publication request.
             table = db.protected_table(plan["table"])
             if kind == "migrate":
-                _require(
-                    plan["table"] in db.list_tables(), "migration no longer published"
-                )
-                active, _, _ = _active(table, state["file_id"], operator_secret)
-                _bind_active(state, active)
+                _published_migration(db, table, plan, state, operator_secret)
             elif kind == "rotate":
                 active = _verify_successor(
                     table, plan, state["file_id"], operator_secret
@@ -1447,7 +1450,6 @@ def advance(
                     pin_predecessor=pin_predecessor,
                 )
             return confirm_terminal()
-        _require_resume_action(state["phase"], cancel, reclaim)
         if cancel:
             check()
             # Publication can commit before the final checkpoint reaches disk.

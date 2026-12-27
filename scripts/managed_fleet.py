@@ -539,8 +539,6 @@ def run(argv=None):
         if phase in {"planned", "running"} and receipts[cursor] is not None:
             actual = receipts[cursor]["phase"]
             lifecycle._require_resume_action(actual, args.cancel, args.reclaim)
-            if args.cancel and actual == "complete":
-                raise ValueError("cannot cancel published member")
 
         if args.dry_run:
             return preview(receipts)
