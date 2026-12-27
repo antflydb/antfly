@@ -58,9 +58,20 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-- [ ] Requalify statement admission, grouped counts, profiled hybrid reads
-  and LSM retirement after the Run 2103 failures. Confirm materialization
-  in the execution profile and compare the result with the exact scan.
+- [x] Run 2104 on `6a2410988a` passed four local Raft tests for grouped
+  counts and minimum revisions. The small workload passed 305 reads.
+- [ ] Require exact hourly counts and materialization before and after
+  the first write. Run 2104 returned correct totals but scanned the 12
+  untouched ranges out of 16 at 5k, 10k and 12k rows. Recheck Lite,
+  LSM and distributed execution including retained empty readers.
+- [ ] Requalify statement admission, profiled hybrid reads and LSM
+  retirement. Run 2107 passed adjacent seeks, page resets, grouped
+  corrections and bounded parallel reduction. Repeat after resolving
+  the four named-filter failures on Lite and LSM, idle-close assertions,
+  runtime filter selection and two QuePaxa fixture build failures.
+- [ ] Block a sparse refresh and require the final owner to progress.
+  Check partial replacement, cancellation, failed joins and tied
+  frontiers. A scheduler hint must never change the admitted cut.
 - [ ] Recheck the optimized control and candidate at the same cadence.
   Report close attempts and acceptances per replacement, descriptor
   reuse, time aligning readers, critical shard CPU and queue delay.
@@ -77,7 +88,15 @@ workloads and report outliers separately from correctness failures.
   a control probe and transaction resolution to progress under pressure.
   Join all children, including failed sends, and release their capacity
   before rediscovery or final coordinator retirement.
-- [x] Run 2104py11 passed 102 offline checks. Debug smoke runs cover the
+- [ ] Verify adjacent LSM seeks preserve ordering, snapshot isolation and
+  deletion visibility across skipped sidecars. Require fair rotation of
+  repair debt, a single wake after overlapping structural leases and no
+  early retry of actual failures. Return unused capacity on partial
+  retirement dispatch even when inline work is canceled.
+- [x] Run 2107py2 passed 110 offline checks. Failed attempts count toward
+  client latency. Incomplete native samples cannot qualify admission.
+  Unidentified routes invalidate materialized timing. A pending receipt,
+  a partial sample or a write-only run cannot qualify indexed commit. Debug runs cover the
   original and balanced layouts, async resource sampling, paced readers
   and the isolated serial control. Repeat the timings in ReleaseFast on
   a quiet host before attributing a performance change.
@@ -195,8 +214,10 @@ host contention, CPU time, queue wait and wall time alongside throughput,
 latency percentiles and retention. A failing baseline cannot establish a
 speedup. Include the release line when backport qualification begins.
 
-Use `--size release --reader-period-ms 100` for the historical paced
-diagnostic. Omit the period for the fixed-concurrency release comparison.
+Use `--size release --reader-period-ms 100` for the paced latency gate.
+Omit the period for the separate saturation run. Both enforce the p99
+targets. Each balanced run is a control and cannot qualify the original
+skewed workload. Other cadences are diagnostic.
 The paced reader drops overdue slots. Report scheduled, issued, drained
 and missed slots per stream alongside latency for completed requests.
 The primary percentiles include connection setup. Use `latency_by_start`

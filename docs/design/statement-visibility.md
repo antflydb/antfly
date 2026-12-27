@@ -430,13 +430,16 @@ A reader still needs a valid visibility interval on every participant.
 
 ### Independent capture after activation
 
-The catalog fixes the lineage before contacting any owner. Admit all
-participants, then capture, pin and validate each range in turn. Release
-its fence before contacting the next range. Only immutable readers cross
-that boundary. Check schema and namespace, intersect the proven logical
-intervals and apply the requested revision floors. If a later validation
-fails, unwind the current fence and every previously acquired reference.
+The catalog fixes the lineage before contacting any owner. A bounded
+set of workers admits, captures, pins and validates independent ranges.
+Each releases its fence before claiming another range. Only immutable
+readers survive that boundary. Join every worker before intersecting
+the proven intervals and checking schema, namespace and revision floors.
+On failure, drain in-flight captures and release all acquired references.
 An absent or foreign window on an activated route is a hard failure.
+The admission profile counts busy captures across all workers and records
+the subset that could not establish a prefix. A busy pin, an owner
+remount and a failed validation each have separate accounting.
 
 This path bypasses the table-wide capture queue. Keep overlapping fences
 on legacy routes even if a participant unexpectedly returns a window.
@@ -449,6 +452,36 @@ preparation before reusing the participant. Never retry a changed
 lineage or a wrong owner as contention. Bound both attempts and total
 elapsed time by the original admission budget.
 
+An untouched range may have no visibility summary. Establish emptiness
+through the pinned ordinal head and the absence of both primary and
+identity keys in the same transaction. A missing summary by itself
+cannot prove that materialized counts cover all visible documents.
+A stale or ambiguous directory still needs an exact scan.
+
+Temporal reductions reuse those same pins. Workers claim their next
+range when ready so one slow range cannot delay independent ranges in
+a later batch. Keep one scratch arena per active reduction, bound copied
+payload bytes before allocating and fold in keyspace order. A permission
+or storage error takes precedence over a recoverable transfer decline.
+A declined reduction may only scan rows from the same statement.
+Flat scalar objects can supply borrowed columns for the current row.
+Nested objects and escaped strings use the ordinary projection machinery.
+A partial decode never enters an accumulator.
+
+Resolve live ordinals through one read scope on the pinned primary.
+Reset it after copying each page of ordinals. If the adapter lacks
+reset support, close the scope at that boundary. An LSM prefix skip
+can establish the next key from adjacent entries in the same snapshot
+or leased block. Retain the normal lower-bound lookup across blocks,
+for long suffixes and for mutable sources. Resolve duplicate keys and
+tombstones through the same merge heap in either case.
+
+For this schedule a wave is one dispatch and join. The tail CPU and
+service times cover the last-finishing worker's entire sequence of ranges.
+`longest_wave_last_shard` identifies its final range. Use `slowest_shard`
+for the largest individual reduction including its initial queue wait.
+CPU time across workers overlaps with elapsed time.
+
 When windows do not intersect, keep compatible readers while recapturing
 the lagging participants. If progress stops through the bounded backoff,
 release the entire cohort before reacquiring. Retaining a healthy reader
@@ -457,6 +490,14 @@ by another range. This happens before execution. A running operator can
 never splice a newer reader into the statement.
 
 ### Temporal coverage on replicas
+
+Give each runnable repair one turn. Inspect a bounded queue window,
+then resume at the selected entry’s successor even when that entry
+retains its place. A structural lease can interrupt the worker before
+admission or during repair. Its final release wakes only the interrupted
+generation. Preserve recent deliveries, removals and durable retry
+deadlines. Charge failure backoff only for genuine failures. An
+unrelated cancellation still requires independent error handling.
 
 A replica without the maintenance assignment may rebuild an index only
 from local committed data. Fixed schema-bound timestamp counts qualify
@@ -491,10 +532,20 @@ When individually valid intervals do not intersect, keep the readers
 that can still cover the latest lower bound. Refresh an empty interval,
 one whose exclusive upper bound is at or before that lower bound, or
 one beyond the permitted replay lag. Recompute the intersection over
-**all** readers after replacement. Keep at most one extra pin during
-a swap. A changed domain, range, publication or schema invalidates
+**all** readers after replacement. Use the same bounded workers for the
+initial acquisition and for the ordered list of incompatible slots.
+A worker may hold one extra pin while checking a replacement. It releases
+the superseded reader before claiming another slot. On failure, join the
+workers and release what each slot owns, including unchanged slots.
+A changed domain, range, publication or schema invalidates
 the acquisition. Both the admission deadline and cancellation apply
 while aligning. No fence or structural admission survives the wait.
+A completed local position can defer recapture of an unchanged, caught-up
+range. It cannot certify an interval. Always probe at the pacing limit,
+close to a deadline and for explicit minima. If several owners share
+the smallest upper bound, fewer owners at that bound counts as progress
+only while the lower bound does not rise. Compare with the best round
+so oscillating owners do not reset the wait. No hint extends a pin.
 This prevents a busy range from moving the target every time an idle
 peer catches up. Independent hot ranges can still require retained
 history when no combination of current readers overlaps.
@@ -594,8 +645,9 @@ A ranked reader can safely encounter an unresolved reservation if the
 pinned visibility interval ends at or before that vote. An ordinary
 intent without such evidence still blocks capture. When the coordinator
 already exposes the decision but another owner is awaiting delivery,
-their current primary intervals may be disjoint. Release all readers
-and retry admission within budget. Recovery delivers the same logical
+their current primary intervals may be disjoint. Refresh incompatible
+readers first. If progress stalls, release the cohort and retry admission
+within the original budget. Recovery delivers the same logical
 decision even when both owners have since advanced their closes.
 
 This database interface does not authorize network callers to choose
@@ -700,20 +752,100 @@ durable retirement proof or coordinated retention. Keep activation off
 until the recovery worker can finish that case after a fresh election.
 
 The gated maintenance worker visits up to eight ranges per turn with
-a 100 ms admission budget. Its cursor is only a discovery hint. Take an
-authoritative route, acquire a matching owner lease within the
-remaining deadline, and release it before peer I/O or proposal. Acquire ordinary routed
-write admission and revalidate the catalog. Under proposal serialization
+a 100 ms admission budget. Its cursor is only a discovery hint. Share
+one authoritative point projection across that table's batch, including
+the initial owner lookup. Check the issuing catalog and reject a compact
+or eventual projection as a source of physical descriptors. The ordinary
+owner watermark and stale refresh rules still apply. Release the lease
+before peer I/O or proposal. Take routed write admission and revalidate
+the catalog. Under proposal serialization
 require a current-term barrier, an unchanged mount, an empty Raft suffix
 and the exact replicated target. Compare the canonical descriptor and
 stamp identity independent of the command payload. A new worker can
 therefore suppress another close after a lost reply without remembering
 a prior proposal. Unresolved votes continue to bound readable time.
 
+A participant applies its decision and closes through the logical commit
+in storage. Notify local maintenance of the exact committed time after
+successful application. Coalesce repeated notifications in a fixed set
+of slots using the maximum logical value. Only the first higher physical
+tick requests early scheduling. Space new early sweeps by at least 5 ms,
+resume interrupted sweeps without that delay, and leave the periodic
+control deadline unchanged. A slot collision can cause an additional
+probe, never a claim that a range is safe. Skip a proposal when the
+durable prefix already covers the requested decision. Prefix and seal
+checks still apply on both consensus engines.
+
+Each sweep detaches the work and samples one clock. On a periodic sweep,
+or for an unknown row assignment, use the later of the exact hint and
+the applicable clock. Round a mounted range's idle clock to the maintenance
+quantum. A Raft range on the same server still uses the original clock.
+A lagging clock postpones the exact target. A retry preserves the requested
+floor and reacquires authority. A later decision can raise the next floor.
+Bound pre-dispatch owner contention to three attempts within the original
+deadline. Keep the floor pending even if the busy range was the last visit.
+After an uncertain submission, read the prefix again on a later pass.
+A cold coordinator or a host that missed every notification can still
+derive its progress from durable state during an ordinary periodic sweep.
+No read submits metadata or creates a new committed timestamp.
+
+Charge interrupted catalog lookups a cooldown from completion. Preserve
+the detached target, the cursor and any concurrent notifications for
+the next attempt. Measure close visits in disjoint stages across both
+consensus engines. Capture, catalog lookup, storage observation, admission,
+validation, append and release share one elapsed clock. An interrupted
+visit charges its last stage. A mounted owner may combine admission
+and validation with its append. Compare deltas across distinct metric
+generations and report attempts per committed replacement.
+
+A committed full-index request still waits for all required projections.
+Launch projection work only after all participants confirm delivery.
+As each worker finishes, it claims the next owner without waiting for a
+whole group to finish. Bound concurrency to eight and join every worker
+before reading its result. Refresh the reporting worker's view of index
+status after coverage. Sending that update to the catalog can proceed
+independently of the acknowledgement. Interrupted waits and retryable
+projection responses may hand retirement to the bounded
+background queue. Return the pending result to the caller. Never infer
+delivery from a visibility error during transaction resolution, or
+treat a terminal projection failure as success. Queue saturation still
+uses the ordered inline path. The durable decision remains recoverable
+until the last acknowledgement is sealed.
+
+Background retirement uses the durable maintenance executor. A parent
+occupies one slot. After the coordinator seal, follower workers may
+borrow at most half the retirement budget. Count all parents and
+followers together against the same ceiling. A parent sends inline
+when no parallel capacity is available. If dispatch accepts only a prefix,
+return capacity for the unsubmitted suffix before the parent attempts
+inline delivery. Hold each accepted worker’s permit through the join.
+Return all permits before rediscovery, failure propagation or retirement.
+Recovery retains its own admission slots. Health and shutdown probes
+keep their reserved control executor.
+
+The slow commit event records placement, participant setup, completion
+and protocol checks within the routing interval. Measure a request’s
+remaining routing time by subtraction on that same event. Do not add
+phase percentiles or attribute an unpaired slow event to a nearby write.
+
 Cold owners, split and restore exclusion, leader churn, shutdown under
 contention and automatic progress without any queries require live
-qualification. The production decoder gate stays closed. The native
-decision path also needs replicated vote and resolution dispatch.
+qualification before enabling distributed activation by default.
+
+### Aligning disjoint published readers
+
+A locally held, caught-up primary has a durable applied position. If the
+position is unchanged, a disjoint range can skip a redundant capture in
+the early part of a retry. The signal can only postpone work. It cannot
+extend a window, certify an owner or satisfy a minimum. A lagging index
+can advance without a new commit. Always probe lagging or empty readers,
+explicit minimum reads, and owners with missing progress information.
+
+Measure retry intervals from the start of the previous capture. At the
+maximum interval or near the operation deadline, ignore the signal and
+perform a full capture. Revalidate replacements against the original
+table, range and generation. Only the common interval of pinned readers
+can admit the statement.
 
 ### Routed row admission
 

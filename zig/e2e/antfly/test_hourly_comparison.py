@@ -49,6 +49,7 @@ from test_hourly_statement import (
     fold_records,
     histogram_errors,
     shard_proof_error,
+    scan_route,
     valid_instant,
     hourly_config,
     hourly_documents,
@@ -1833,7 +1834,7 @@ def check_read(
     route = profile.get("aggregation_execution")
     if active and not str(result.get("revision_token", "")).startswith("rev3_"):
         return "missing_timeline_token"
-    if exact and not str(route).startswith("scan"):
+    if exact and not scan_route(route):
         return "unexpected_exact_route"
     if active:
         instant = profile["statement_read_time"]
@@ -1992,11 +1993,11 @@ def client_latencies(latency):
             continue
         if kind == "forced":
             # check_read accepts scan and reason-specific scan_* responses.
-            assert route.startswith("scan")
+            assert scan_route(route)
             forced.update(bins)
         else:
             normal.update(bins)
-            if route.startswith("scan"):
+            if scan_route(route):
                 fallback += bins.total()
             elif route != "materialized_temporal":
                 other += bins.total()
@@ -2386,11 +2387,29 @@ def p99_observations(report):
         # A missing slow admission could otherwise make an incomplete sample pass.
         acquire = {"samples": native.get("complete", 0)}
 
+    # A 202 may be confirmed at the primary, but a later ready index
+    # status alone cannot prove coverage of that particular replacement.
+    # Preserve those raw latencies in the report without qualifying them.
     confirmed = {}
     if report.get("replacement_sync") == "full_index":
-        confirmed["samples"] = report["batches"]
-        if report["batches"] == report.get("requested"):
+        receipts = report.get("receipts", ())
+        confirmed["samples"] = sum(
+            r.get("status") == "committed" and "confirmed_ns" in r for r in receipts
+        )
+        if (
+            confirmed["samples"]
+            == len(receipts)
+            == report["batches"]
+            == report.get("requested")
+        ):
             confirmed["p99_ms"] = report["write_p99_ms"]
+
+    # Unclassified successes stay in normal end-to-end timings but
+    # cannot silently disappear from the route-specific target.
+    materialized = routes.get("normal/materialized_temporal", {})
+    normal = report.get("latency_by_client", {}).get("normal", {})
+    if normal.get("other_count", 0):
+        materialized = {"count": materialized.get("count", 0)}
 
     def observation(limit, metric):
         value = metric.get("p99_ms")
@@ -2406,7 +2425,7 @@ def p99_observations(report):
     return {
         "acquisition": observation(20, acquire),
         "normal": observation(50, clients.get("normal", {})),
-        "materialized": observation(50, routes.get("normal/materialized_temporal", {})),
+        "materialized": observation(50, materialized),
         "exact": observation(200, clients.get("forced", {})),
         "confirmed_commit": observation(250, confirmed),
     }
@@ -2453,6 +2472,7 @@ def test_target_observations_keep_route_and_confirmation_boundaries():
             "requested": 10,
             "ack_p99_ms": 50,
             "write_p99_ms": 260,
+            "receipts": [{"status": "committed", "confirmed_ns": 260_000_000}] * 10,
         }
     )
     assert metrics["acquisition"]["below_target"] is None
@@ -2488,7 +2508,38 @@ def test_targets_cannot_pass_on_failed_reads_or_partial_indexed_writes():
     report.update(replacement_sync="full_index", batches=9)
     assert p99_observations(report)["confirmed_commit"]["below_target"] is None
     report.update(batches=10)
+    assert p99_observations(report)["confirmed_commit"]["below_target"] is None
+    report["receipts"] = [
+        {"status": "committed", "confirmed_ns": 20_000_000} for _ in range(10)
+    ]
     assert p99_observations(report)["confirmed_commit"]["below_target"] is True
+    report["receipts"][3]["status"] = "committed_pending"
+    pending = p99_observations(report)["confirmed_commit"]
+    assert pending["samples"] == 9 and pending["below_target"] is None
+
+
+def test_materialized_target_requires_identified_routes():
+    clients = client_latencies(
+        {
+            "normal/materialized_temporal": Counter({10_000: 99}),
+            "normal/unreported": Counter({10_000: 1}),
+        }
+    )
+    metrics = p99_observations(
+        {
+            "latency_by_route": {
+                "normal/materialized_temporal": {"count": 99, "p99_ms": 10}
+            },
+            "latency_by_client": clients,
+        }
+    )
+    assert metrics["normal"]["below_target"] is True
+    assert metrics["normal"]["samples"] == 100
+    assert metrics["materialized"]["below_target"] is None
+    assert scan_route("scan") and scan_route("scan_missing_temporal_index")
+    assert not scan_route(None) and not scan_route("scanner")
+    with pytest.raises(AssertionError):
+        client_latencies({"forced/scanner": Counter({5: 1})})
 
 
 def cpu_seconds(value):

@@ -22,6 +22,7 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
+build=(python3 tools/run_bounded_zig_build.py -- build)
 # Keep developer benchmark controls and fault markers out of the
 # component executables as well as the later server processes. Only
 # individual cases below opt into delays or alternate diagnostics.
@@ -32,7 +33,7 @@ done
 unset ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_LOG_FLIGHT_RECORDER ANTFLY_SLOW_OPERATION_MS ANTFLY_READER_PERIOD_MS
-targets=(statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -75,12 +76,14 @@ if [[ "$stage" == release ]]; then
         "statement repair pins a grouped hourly count before clipping and through pending changes"
         "statement repair corrects paused temporal deletes and replacements on the pinned generation"
         "statement repair applies identity and authority checks to a filtered replayed temporal index"
+        "time series projected batches preserve date-only UTC midnight before the epoch"
         "time series projected batches share nested fields without array fanout"
         "time series projected batches preserve scoped exact predicates and hourly bins across scratch resets"
         "time series projected batches decline unsupported paths and scalar roots before counting"
         "time series projected numeric metrics preserve exact row order on partial projection fallback"
         "time series projected numeric array declines before materializing a large DOM"
         "statement repair rejects incomplete temporal live coverage and older identity generations"
+        "statement repair reuses the pinned live directory across page resets and concurrent replacement"
         "statement repair scans a named temporal replacement without reopening its pinned primary"
         "statement repair only admits named primary text fallback for unrestricted compatible reads"
         "statement repair certifies an empty managed temporal generation and recovers interrupted admission"
@@ -135,15 +138,15 @@ require_test_passed() {
 if [[ "$stage" == release ]]; then
     # The CLI inventory audits every requested filter. Runtime/storage
     # filters belong only to their own suites.
-    zig build antfly-cmd-test -Dstatement-timeline=fresh -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/cli.log"
+    "${build[@]}" antfly-cmd-test -Dstatement-timeline=fresh -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/cli.log"
     require_test_passed "$reports/cli.log" "table create observes committed readiness without replay on both catalog paths"
     require_test_passed "$reports/cli.log" "table create bounds a delayed status read and never accepts a replacement"
     # Curated server and maintenance suites also check their own inventories.
-    zig build antfly-server-db-test antfly-producer-maintenance-test \
+    "${build[@]}" antfly-server-db-test antfly-producer-maintenance-test \
         -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/maintenance.log"
     # Exercise unfiltered recovery and scheduler suites before fault injection.
-    zig build lib-raft-test antfly-raft-snapshot-publication-test \
+    "${build[@]}" lib-raft-test antfly-raft-snapshot-publication-test \
         -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     for required in \
@@ -152,7 +155,7 @@ if [[ "$stage" == release ]]; then
         "multi raft blocked storage head isolates healthy reads writes and ticks for ten seconds"; do
         require_test_passed "$reports/recovery.log" "$required"
     done
-    zig build lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
+    "${build[@]}" lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
 fi
 # Only stages that deliberately stop a worker or withhold delivery need
 # fault hooks. The shorter stages exercise the ordinary traced build.
@@ -164,16 +167,27 @@ esac
 # A local qualification must never replace the normal installation or
 # silently use a server left over from an earlier build.
 prefix="$reports/install"
-zig build "${targets[@]}" --prefix "$prefix" \
+# Each runtime audits its requested filters against its own linked binaries.
+# Keep the curated component inventories independent of both selections.
+flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=true
+    -Dstatement-test-faults="$test_faults" -Dstrip=true -j1)
+"${build[@]}" antfly-raft-runtime-test "${flags[@]}" \
+    -Dtest-filter="managed raft progress driver publishes source failure" \
+    -Dtest-filter="managed raft progress driver coalesces request wakes" \
+    2>&1 | tee "$reports/component.log"
+"${build[@]}" antfly-data-runtime-test "${flags[@]}" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
+    -Dtest-filter="data runtime indexed acknowledgement " \
+    -Dtest-filter="data runtime repair " \
+    -Dtest-filter="data runtime preserves causal repair handoff" \
     -Dtest-filter="data runtime background worker capacity" \
     -Dtest-filter="published Raft prefix survives driver contention" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
-    -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstatement-test-faults="$test_faults" \
-    -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
+    2>&1 | tee -a "$reports/component.log"
+"${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
     cat "$reports/maintenance.log" >> "$reports/component.log"
 fi
@@ -186,9 +200,16 @@ for required in \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
+    "lsm monotone adjacent seeks preserve tombstones, skipped suffixes and namespace bounds" \
+    "data runtime indexed acknowledgement schedules a full report without structural refresh" \
+    "data runtime repair backoff allows discovery alongside parked debt" \
+    "data runtime repair queue rotates a retained head and resumes only interrupted debt" \
+    "data runtime background worker capacity attributes completed and interrupted owner visits" \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
+    "retained read client search cohort distinguishes duplicate retirement from capacity at admission" \
+    "retained read client search cohort charges retirement followers without consuming resolution" \
     "retained read client search cohort resumes a single participant after either lost ACK" \
     "retained read client search cohort recovers a partial roster without satisfying a full index wait" \
     "retained read client search cohort native ACK and resolve intersect both admission budgets before dispatch" \
@@ -201,6 +222,7 @@ for required in \
     "distributed txn propagates one absolute deadline through ambiguous decision recovery" \
     "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" \
     "decision dispatch uses an epoch-bound candidate only before authoritative admission" \
+    "distributed txn acknowledgement windows project delivered owners beyond a stalled lane" \
     "distributed txn acknowledgement windows join owner checks before BEGIN" \
     "distributed txn acknowledgement windows require exact metadata admission for cached placement" \
     "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" \
@@ -217,6 +239,7 @@ for required in \
     "statement recovery follows the durable queue without catalog discovery" \
     "statement recovery cursor carries only the physical queue key across the projection wire" \
     "aggregation completeness over pinned ranked rows pushes late temporal declines only to uncovered owners" \
+    "aggregation completeness over pinned ranked rows keeps matching non-scalar dates out of exact bins" \
     "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" \
     "retained read client search cohort preserves hot ranges across slower idle closes" \
     "retained read client search cohort releases all owners when selective alignment stalls" \
@@ -248,8 +271,36 @@ for required in \
     "recovers through a delayed completed prefix" \
     "restarts every completion phase from durable state" \
     "isolates transient owner admission from healthy windows" \
+    "managed raft progress driver publishes source failure" \
+    "managed raft progress driver coalesces request wakes without accelerating ticks" \
     "aligns sparse logical windows in bounded waves" \
+    "retained read client search cohort counts work against retry cadence" \
+    "retained read client search cohort keeps one pin when its completed prefix advances" \
+    "retained read client search cohort bounds completed prefix refresh to one Raft mount" \
+    "worker IO counters measure span deltas across wrap" \
+    "projected root fields evaluate hourly scan predicates without scratch allocations" \
+    "projected root fields compile signed date bounds once for scalar and array predicates" \
+    "projected root fields preserve member semantics and nested fallback" \
+    "paired row filters share one projection for exact ranges and exclusions" \
     "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" \
+    "aggregation completeness over pinned ranked rows schedules the fifth reader while the first is held" \
+    "retained read client search cohort advances past a blocked owner and unwinds holes" \
+    "retained read client search cohort recognizes partial advances of a tied frontier" \
+    "retained read client search cohort preserves idle close wakes across control rounds" \
+    "retained read client search cohort preserves idle close slices across lookup timeouts" \
+    "retained read client search cohort checks idle close leadership and active ownership" \
+    "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback" \
+    "statement repair folds untouched temporal owners on their original empty cut" \
+    "statement repair folds untouched temporal owners on their original empty cut on Lite" \
+    "time series RFC3339 fields preserve signed instants and reject nondecimal bytes" \
+    "datetime shared contract rejects malformed signed fields and normalizes UTC" \
+    "time series projected scalar rows agree with stored predicates on unique payloads" \
+    "time series projected scalar rows borrow strings and decline invalid documents atomically" \
+    "time series projected scalar and ordinary rows agree on hourly filters and JSON boundaries" \
+    "time series projected scalar numeric columns agree across a late array decline" \
+    "published text query pins multiple text indexes with membership operator names as filter references" \
+    "published text query pins multiple text indexes with vectors on Lite" \
+    "published text query pins multiple text indexes with vectors on LSM" \
     "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" \
     "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" \
     "joins physical windows before interval validation" \

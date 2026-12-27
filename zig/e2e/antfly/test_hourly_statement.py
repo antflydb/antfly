@@ -279,6 +279,10 @@ def failure_category(response):
     return "unknown"
 
 
+def scan_route(route):
+    return isinstance(route, str) and (route == "scan" or route.startswith("scan_"))
+
+
 def activation_observation(response, shards, *, mode="published"):
     """Return the readiness result and the participant set for a fixed topology."""
     if response.status_code == 503:
@@ -1383,6 +1387,7 @@ def slow_operation_summary(stream, *, pair_commit=False):
                 "rows_scanned",
                 "inclusive_wall_ns",
                 "backend_lock_wait_ns",
+                "capture_yield_ns",
                 "wal_lock_ns",
                 "wal_append_ns",
                 "append_fsync_ns",
@@ -1429,6 +1434,7 @@ def slow_operation_summary(stream, *, pair_commit=False):
                         for key in (
                             *COMMIT_FIELDS,
                             *ROUTE_FIELDS,
+                            "delegated_completion_ns",
                             "delivery_ack_ns",
                             "delivery_window_ns",
                             "delivery_rediscovery_ns",
@@ -1563,6 +1569,10 @@ def check_operation_logs(path, table_name, shards):
                     (stats[key] or 0) for key in COMMIT_FIELDS if key.endswith("_ns")
                 )
                 assert 0 <= duration <= record["wall_ns"]
+                if stats.get("delegated_completion_ns") is not None:
+                    assert stats.get("route_ns") is None
+                    assert stats.get("completion_preflight_ns") is None
+                    assert 0 <= stats["delegated_completion_ns"] <= stats["tail_ns"]
                 if stats.get("route_ns") is not None:
                     assert (
                         sum(stats.get(k) or 0 for k in ROUTE_FIELDS)
@@ -1821,8 +1831,9 @@ def test_acquisition_profile_keeps_worst_request_together():
 def write_phase_bins(lines, *, trace_duration_ms):
     """Aggregate complete, anonymous samples including seed and recovery work.
 
-    Placement and completion are nested in route. Seal and retirement are
-    nested in delivery. Phase percentiles are independent.
+    Preflight is nested in routing for ordinary commits. A delegated
+    completion returns before that boundary. Only inline seals and
+    retirement are part of delivery. Phase percentiles are independent.
     """
     allowed = {
         "route",
@@ -1831,6 +1842,8 @@ def write_phase_bins(lines, *, trace_duration_ms):
         "placement",
         "participant_ids",
         "completion_preflight",
+        "delegated_completion",
+        "protocol_preflight",
         "begin_coordinator",
         "begin_followers",
         "prepare",
@@ -1843,16 +1856,23 @@ def write_phase_bins(lines, *, trace_duration_ms):
         "retire_coordinator",
     }
     pattern = re.compile(
-        r"statement_write phase=(\w+) participants=([1-9]\d{0,9}) duration_us=(\d{1,20})"
+        r"statement_(write|retirement) phase=(\w+) participants=([1-9]\d{0,9}) duration_us=(\d{1,20})"
     )
     bins = {}
     for line in lines:
         match = pattern.fullmatch(line.rstrip("\r\n"))
-        if not match or match[1] not in allowed:
+        if not match or match[2] not in allowed:
             continue
-        micros = int(match[3])
+        if match[1] == "retirement" and match[2] not in {
+            "seal",
+            "retire_followers",
+            "retire_coordinator",
+        }:
+            continue
+        micros = int(match[4])
         if micros <= trace_duration_ms * 1000:
-            bins.setdefault("write_" + match[1], Counter())[(micros + 999) // 1000] += 1
+            name = match[1] + "_" + match[2]
+            bins.setdefault(name, Counter())[(micros + 999) // 1000] += 1
     return bins
 
 
@@ -1871,6 +1891,42 @@ def test_write_phase_bins_reject_spliced_and_unrecognized_events():
         ],
         trace_duration_ms=10,
     ) == {"write_seal": {2: 2, 0: 1}}
+
+
+def test_write_phases_distinguish_delegation_and_background_retirement():
+    template = "statement_{} phase={} participants=4 duration_us=1001"
+    rows = [
+        template.format(lane, phase)
+        for lane in ("write", "retirement")
+        for phase in ("seal", "protocol_preflight", "delegated_completion")
+    ]
+    assert write_phase_bins(rows, trace_duration_ms=10) == {
+        "write_seal": {2: 1},
+        "retirement_seal": {2: 1},
+        "write_protocol_preflight": {2: 1},
+        "write_delegated_completion": {2: 1},
+    }
+
+
+def test_public_write_yield_is_separate_from_delegated_commit():
+    def row(operation, **stats):
+        return json.dumps(
+            dict(
+                event="slow_operation",
+                operation=operation,
+                wall_ns=100,
+                **stats,
+            )
+        )
+
+    events = [
+        row("write", capture_yield_ns=14),
+        row("transaction_commit", commit=dict(tail_ns=85, delegated_completion_ns=42)),
+    ]
+    worst = slow_operation_summary(events)
+    assert worst["write"]["capture_yield_ns"] == 14
+    assert worst["transaction_commit"]["commit_delegated_completion_ns"] == 42
+    assert "commit_completion_preflight_ns" not in worst["transaction_commit"]
 
 
 def statement_phase_bins(lines, *, trace_duration_ms):
@@ -2259,6 +2315,17 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         )
         try:
             initial_groups = fresh_roster(response, shards)
+            if mode == "empty_ranges":
+                # All ranges are still pristine. Empty exact scans also
+                # produce the right count but do not demonstrate coverage.
+                payload = response.json()
+                empty = payload.get("responses", [payload])[0]
+                assert (
+                    empty["profile"]["aggregation_execution"] == "materialized_temporal"
+                )
+                assert empty["hits"]["total"]["relation"] == "exact"
+                assert empty["hits"]["total"]["value"] == 0
+                assert not empty["aggregations"]["h"].get("buckets")
         except AssertionError:
             print_admission_failure(api.debug_logs())
             report_failure_phases()
@@ -2499,7 +2566,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         if diagnostics is not None:
             diagnostics.update(execution_timings(result))
         if compound:
-            if not str(route).startswith("scan"):
+            if not scan_route(route):
                 errors.append(f"unexpected_{route}")
         elif restrict and mode == "backfill":
             # The owner can certify histogram mass as the exact hit count
@@ -2534,8 +2601,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
 
     def successful(outcome):
         return len(outcome) == 1 and (
-            outcome[0] in ("scan", "materialized_temporal")
-            or str(outcome[0]).startswith("scan_")
+            outcome[0] == "materialized_temporal" or scan_route(outcome[0])
         )
 
     if (distributed_indexed or mode in ("indexed", "empty_ranges")) and shards > 1:
@@ -2822,7 +2888,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 # failure still fails the final gate after retirement checks.
                 # Only successful exact scans can prove writer progress.
                 if exact and successful(outcome):
-                    assert outcome[0].startswith("scan"), outcome
+                    assert scan_route(outcome[0]), outcome
                     scan_progress[committed - before] += 1
                 counts[outcome] += 1
                 elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000

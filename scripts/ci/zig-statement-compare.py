@@ -68,6 +68,15 @@ def comparable(load, previous, cpus):
     return max(loads) <= cpus / 2 and max(loads) - min(loads) <= cpus / 4
 
 
+def qualification_kind(size, layout, reader_period_ms):
+    # A lower request rate can hide stalls. Only the original fixed-rate
+    # and saturation workloads have release targets. Keep controls separate.
+    if size != "release" or reader_period_ms not in (0, 100):
+        return "diagnostic"
+    kind = "latency" if reader_period_ms else "saturation"
+    return kind if layout == "skewed" else "balanced_" + kind + "_control"
+
+
 def unmet_targets(metrics):
     # Presence of a successful profile on one route cannot qualify another.
     observations = metrics.get("p99_observations", {})
@@ -118,7 +127,7 @@ def main():
         "--reader-period-ms",
         type=int,
         default=0,
-        help="diagnostic per-reader cadence, zero for saturation",
+        help="per-reader cadence, 100 for paced latency or zero for saturation",
     )
     parser.add_argument(
         "--isolated",
@@ -139,9 +148,8 @@ def main():
         parser.error("Data control interval must be 1..60000 ms")
     if args.reader_period_ms < 0:
         parser.error("Reader cadence cannot be negative")
-    # Size controls row and batch counts. A paced run at release size
-    # reproduces older latency measurements but cannot qualify throughput.
-    qualification = args.size == "release" and args.reader_period_ms == 0
+    scope = qualification_kind(args.size, args.layout, args.reader_period_ms)
+    check_targets = scope != "diagnostic"
     baseline, output = args.baseline.resolve(), args.output.resolve()
     base = git(ROOT, "rev-parse", args.base_ref)
     candidate = git(ROOT, "rev-parse", "HEAD")
@@ -190,7 +198,9 @@ def main():
         runs=[],
         reader_period_ms=args.reader_period_ms,
         data_control_tick_ms=args.data_control_tick_ms,
-        qualification=qualification,
+        qualification=scope in ("latency", "saturation"),
+        qualification_kind=scope,
+        enforce_targets=check_targets,
         performance_review="pending",
     )
 
@@ -199,7 +209,7 @@ def main():
 
     prior = None
     if args.reuse:
-        if qualification:
+        if check_targets:
             parser.error("Release qualification requires fresh builds")
         prior = json.loads((args.reuse / "manifest.json").read_text())
         if any(
@@ -224,7 +234,13 @@ def main():
         dest = output / arm
         dest.mkdir()
         source = controls[arm][0] if arm in controls else ROOT
-        cmd = ["zig", "build", "antfly", "-Dstrip=true", "-j1"]
+        wrapper = Path("tools/run_bounded_zig_build.py")
+        driver = (
+            [sys.executable, str(wrapper), "--"]
+            if (source / "zig" / wrapper).is_file()
+            else ["zig"]
+        )
+        cmd = [*driver, "build", "antfly", "-Dstrip=true", "-j1"]
         if optimized:
             cmd.append("--release=fast")
         if arm not in controls:
@@ -366,7 +382,7 @@ def main():
                 failed = True
             if arm == "fresh":
                 run["unmet_targets"] = unmet_targets(metrics)
-                if qualification and run["unmet_targets"]:
+                if check_targets and run["unmet_targets"]:
                     print(
                         "Missing or unmet fresh p99 targets",
                         run["unmet_targets"],
