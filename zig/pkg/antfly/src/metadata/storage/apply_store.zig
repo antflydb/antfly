@@ -82815,6 +82815,11 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     successor.public_key = next_public;
     const next_root: StoreRootSigning.State = .{ .seed = next_seed, .root_incarnation = successor.root_incarnation, .public_key = next_public };
     const next_pq: StoreRootSigning.PqIdentity = .{ .seed = wrong_seed, .root_incarnation = successor.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&wrong_public) };
+    // A registration alone cannot replace an enrolled root. Confirm that
+    // the old installation still owns this slot until the store is removed.
+    try restored.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = successor.store_id, .node_id = successor.node_id, .reporter_incarnation = 14, .replica_root_incarnation = successor.root_incarnation, .replica_root_public_key = next_public, .role = "data", .live = true, .schema_reader = .current } });
+    _ = try restored.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid });
+    try restored.applyStandaloneCommand(group, .{ .remove_store = .{ .store_id = identity.store_id } });
     try restored.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = successor.store_id, .node_id = successor.node_id, .reporter_incarnation = 14, .replica_root_incarnation = successor.root_incarnation, .replica_root_public_key = next_public, .role = "data", .live = true, .schema_reader = .current } });
     const next_enrollment = try store_root_enrollment.Request.sign(successor, next_seed);
     try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, next_enrollment, .{}) });

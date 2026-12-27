@@ -4258,6 +4258,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // Initial FK placement exercises the catalog and storage apply paths
+    // together and exceeds the default 16 MiB main stack in Debug.
+    if (optimize == .debug) managed_raft_recovery_tests.stack_size = 32 * 1024 * 1024;
     const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);
     const install_managed_raft_recovery = b.addInstallArtifact(managed_raft_recovery_tests, .{ .dest_sub_path = "managed-raft-recovery-tests" });
     b.step("install-managed-raft-recovery-tests", "Install the Raft test driver for mixed-package recovery qualification").dependOn(&install_managed_raft_recovery.step);

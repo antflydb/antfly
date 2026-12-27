@@ -28898,6 +28898,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn executeFkInitialChild(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("relational_fk_generation_publication.zig").InitialChildRequest, context: api_operation.RequestContext) !@import("relational_fk_generation_publication.zig").InitialChildReceipt {
+        if (!context.setting_admin or !context.fk_generation_publication_authority) return error.Forbidden;
         try context.ensureActive();
         try request.validate(group_id);
         if (!std.mem.eql(u8, request.child_table_name, table_name)) return error.InvalidGenerationPublication;
@@ -48211,7 +48212,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             std.debug.print("unexpected managed SQL result: {s}\n", .{statement.sql});
             return error.TestUnexpectedResult;
         } else |err| {
-            const expected = if (statement.predicate) err == error.Forbidden else err == error.UnknownColumn or err == error.UndefinedColumn;
+            // reverse() takes text. The binder rejects this bytea argument
+            // before the protected column can reach a data voter.
+            const expected = if (statement.predicate) err == error.Forbidden else err == error.SqlTypeMismatch;
             if (!expected) std.debug.print("unexpected managed SQL error {s} for {s}\n", .{ @errorName(err), statement.sql });
             try std.testing.expect(expected);
         }
@@ -75540,6 +75543,31 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
         local_calls: usize = 0,
         local_owner: bool = false,
         ordinary_expected: bool = false,
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(context.setting_admin and context.fk_generation_publication_authority);
+            const query = input.fk_initial_child_decision;
+            try std.testing.expectEqual(child_request.plan_id, query.plan_id);
+            try std.testing.expectEqual(child_request.child_group_id, query.child_group_id);
+            try std.testing.expectEqual(child_request.child_table_id, query.child_table_id);
+            try std.testing.expectEqual(child_request.action, query.action);
+            var selected_table = captured.table;
+            if (self.ordinary_expected) selected_table.sql_persistence = null;
+            return std.json.Stringify.valueAlloc(alloc, @import("../metadata/fk_generation_publication.zig").InitialChildDecision{
+                .plan_id = query.plan_id,
+                .plan_digest = @splat(2),
+                .revision = 1,
+                .phase = .provisioning_child,
+                .child = selected_table,
+                .range = captured.range,
+                .catalog_b64 = "e30=",
+                .catalog_digest = @splat(3),
+                .schema_digest = @splat(4),
+                .metadata_group_id = 1,
+                .metadata_incarnation = @splat('1'),
+                .metadata_epoch = 1,
+            }, .{});
+        }
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 2188, .metrics = .{} };
         }
@@ -75641,7 +75669,7 @@ test "SQL relation lifetime captured retirement delivery selects exact native st
         .internal_service_issuer = "delivery-test",
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
         .relational_maintenance_leadership = .{ .ptr = &fixture, .vtable = &.{ .is_local_leader = Fixture.raft, .native_local = Fixture.native } },
-    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .native_owner_data_uri = Fixture.endpoint, .free_admin_snapshot = Fixture.release, .routing_snapshot = Fixture.routing, .linearizable_routing_snapshot = Fixture.routing, .free_routing_snapshot = Fixture.freeRouting } }, null, null);
+    }, .{ .ptr = &fixture, .vtable = &.{ .system_catalog = Fixture.catalog, .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .native_owner_data_uri = Fixture.endpoint, .free_admin_snapshot = Fixture.release, .routing_snapshot = Fixture.routing, .linearizable_routing_snapshot = Fixture.routing, .free_routing_snapshot = Fixture.freeRouting } }, null, null);
     defer server.deinit();
     const context: api_operation.RequestContext = .{ .setting_admin = true, .schema_validation_authority = true, .fk_generation_publication_authority = true };
     try std.testing.expectError(error.Forbidden, server.executeCapturedFkGenerationSource(a, captured, source_request, .{}));
