@@ -8202,14 +8202,12 @@ pub const vtable_impl: ComputeBackend.VTable = .{
             .trainingBackward = &modernBertTrainingAttentionBackwardV1Op,
         },
 
-        .vision = .{
-            .splitRotaryQkv = &splitRotaryQkvOp,
-        },
         .relative_encoder = .{
             .trainingAttention = &debertaTrainingAttentionV1Op,
             .trainingAttentionBackward = &debertaTrainingAttentionBackwardV1Op,
         },
     },
+    .splitRotaryQkv = &splitRotaryQkvOp,
     .localRelativeAttention = &gemma4AudioLocalAttentionOp,
     .causalSelfAttention = &causalSelfAttentionOp,
     .crossAttention = &crossAttentionOp,

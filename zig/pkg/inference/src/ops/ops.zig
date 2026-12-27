@@ -3793,7 +3793,6 @@ pub const ComputeBackend = struct {
     };
 
     pub const VisionRegion = struct {
-        splitRotaryQkv: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?SplitLastDim3Result = null,
         setWorkspace: ?*const fn (ctx: *anyopaque, spec: ?VisionWorkspaceSpec) anyerror!bool = null,
         requireWorkspace: ?*const fn (ctx: *anyopaque, required: bool) bool = null,
         tryUnmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
@@ -4323,6 +4322,11 @@ pub const ComputeBackend = struct {
         /// Copy row_count contiguous rows from src into dst. Shapes are logical
         /// [*, cols] f32 row-major tensors. Returns false when unsupported.
         copyRows2D: ?*const fn (ctx: *anyopaque, dst: CT, dst_start_row: usize, src: CT, src_start_row: usize, row_count: usize, cols: usize) anyerror!bool = null,
+        /// Split packed vision QKV and rotate Q and K with two-axis positions
+        /// in resident storage (formerly in `regions.vision`, top-level so a
+        /// plan defers it). Null means the backend declined the layout before
+        /// encoding any work.
+        splitRotaryQkv: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?SplitLastDim3Result = null,
         /// Optional model-scoped vision-attention routes (formerly in
         /// `regions.vision`, top-level so a plan defers them). They have the same unmasked,
         /// unbiased semantics as scaledDotProductAttention with an empty mask,
@@ -7550,7 +7554,7 @@ pub const ComputeBackend = struct {
     /// Split packed QKV and apply two-axis rotation to Q and K in resident storage.
     /// Null means the backend declined the layout before encoding any work.
     pub fn splitRotaryQkv(self: *const ComputeBackend, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) !?SplitLastDim3Result {
-        const op = self.vtable.regions.vision.splitRotaryQkv orelse return null;
+        const op = self.vtable.splitRotaryQkv orelse return null;
         return op(self.ptr, input, rows, hidden, head_dim, theta, positions);
     }
 

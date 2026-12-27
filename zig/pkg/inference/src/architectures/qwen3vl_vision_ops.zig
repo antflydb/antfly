@@ -91,11 +91,22 @@ fn block(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: anyty
     const planes = planes: {
         defer cb.free(qkv);
         if (try cb.splitRotaryQkv(qkv, rows, hidden_size, head_dim, cfg.rope_theta, input.positions)) |rotated| break :planes rotated;
-        const q_plane = try cb.sliceLastDim(qkv, 0, hidden_size);
+        // One three-plane split where the backend has it; slices otherwise
+        // (its generic split goes through the host).
+        const split: ops.SplitLastDim3Result = if (cb.vtable.splitLastDim3 != null)
+            try cb.splitLastDim3(allocator, qkv, rows, hidden_size)
+        else sliced: {
+            const first = try cb.sliceLastDim(qkv, 0, hidden_size);
+            errdefer cb.free(first);
+            const second = try cb.sliceLastDim(qkv, hidden_size, 2 * hidden_size);
+            errdefer cb.free(second);
+            break :sliced .{ .first = first, .second = second, .third = try cb.sliceLastDim(qkv, 2 * hidden_size, 3 * hidden_size) };
+        };
+        const q_plane = split.first;
         defer cb.free(q_plane);
-        const k_plane = try cb.sliceLastDim(qkv, hidden_size, 2 * hidden_size);
+        const k_plane = split.second;
         defer cb.free(k_plane);
-        const v_plane = try cb.sliceLastDim(qkv, 2 * hidden_size, 3 * hidden_size);
+        const v_plane = split.third;
         errdefer cb.free(v_plane);
         const q = (try cb.visionRope(q_plane, rows, head_dim, cfg.rope_theta, input.positions)) orelse return error.UnsupportedVisionRopeBackend;
         errdefer cb.free(q);
