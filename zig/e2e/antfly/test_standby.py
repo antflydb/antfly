@@ -454,11 +454,17 @@ class HAStandaloneNode:
                 return self._check(response)
 
     def create_table(
-        self, table_name: str, *, schema: dict[str, Any] | None = None
+        self,
+        table_name: str,
+        *,
+        schema: dict[str, Any] | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         definition: dict[str, Any] = {"num_shards": 1}
         if schema is not None:
             definition["schema"] = schema
+        if storage is not None:
+            definition["storage"] = storage
         response = self._request(
             "POST",
             f"{self.url}{DB_API_ROOT}/tables/{table_name}",
@@ -2551,7 +2557,8 @@ def test_standby_metadata_seed_activation_and_retirement(ha_cluster, monkeypatch
     primary = cluster.primary
     table = "keyed_standby"
     primary.start(standalone_setup=True)
-    primary.create_table(table)
+    # This table will reopen under HA, where local-only vector_store is unsupported.
+    primary.create_table(table, storage={"dense_embeddings": "primary_lsm"})
     row = {"body": "before-capture"}
     primary.batch_write(table, {"seeded": row})
     primary.stop()

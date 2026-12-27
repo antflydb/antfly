@@ -202,6 +202,8 @@ class AuthApi:
 
     def request_raw(self, method: str, path: str, **kwargs) -> requests.Response:
         """Issue a request whose non-2xx response is part of the assertion contract."""
+        # An outer polling deadline cannot interrupt a blocked HTTP request.
+        kwargs.setdefault("timeout", 30)
         with self._request_lock:
             raise_if_server_process_exited(self._server)
             try:
