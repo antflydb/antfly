@@ -81,4 +81,72 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &out_u32, &source_u32, &offset_u32, &per_input_u32 };
         try self.program.launch(ctx, if (r.staged) .bf16_staged else .bf16, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), 128, &args);
     }
+
+    /// The tile schedule of `run` over a grouping, for the fused pair.
+    pub const Grouping = struct {
+        sorted: buffer.DeviceBuffer,
+        tiles: buffer.DeviceBuffer,
+        tile_count: buffer.DeviceBuffer,
+        max_tiles: usize,
+    };
+
+    /// act(gate) * up of a stacked `[experts * 2 * inter, in_dim]` bank
+    /// (each expert's gate rows, then its up rows) as BF16 route rows
+    /// `[routes, inter]`; F32 input row `route / routes_per_input`.
+    /// `activation` is 1 (tanh GELU) or 2 (SiLU).
+    pub fn gated(self: *Module, ctx: *context.CudaContext, g: Grouping, output: buffer.DeviceBuffer, input: buffer.DeviceBuffer, weight: buffer.DeviceBuffer, in_dim: usize, inter: usize, activation: u32, routes_per_input: usize) !void {
+        if (g.max_tiles == 0 or g.max_tiles > 65535 or in_dim == 0 or in_dim % 64 != 0 or inter == 0 or inter % 64 != 0 or
+            (activation != 1 and activation != 2) or in_dim > std.math.maxInt(u32) or inter > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        if (weight.ptr % 16 != 0 or input.ptr % 16 != 0) return error.InvalidTensorShape;
+        try self.program.init(ctx);
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var output_ptr = output.ptr;
+        var sorted_ptr = g.sorted.ptr;
+        var tiles_ptr = g.tiles.ptr;
+        var count_ptr = g.tile_count.ptr;
+        var in_u32: u32 = @intCast(in_dim);
+        var inter_u32: u32 = @intCast(inter);
+        var activation_u32: u32 = activation;
+        var per_input_u32: u32 = @intCast(routes_per_input);
+        var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &inter_u32, &activation_u32, &per_input_u32 };
+        try self.program.launch(ctx, .gated, @intCast(inter / 64), @intCast(g.max_tiles), 128, &args);
+    }
+
+    /// route_weight * (row x down) as BF16 route rows `[routes, out_dim]`
+    /// from the BF16 route rows `gated` wrote.
+    pub fn weighted(self: *Module, ctx: *context.CudaContext, g: Grouping, output: buffer.DeviceBuffer, input: buffer.DeviceBuffer, weight: buffer.DeviceBuffer, route_weights: buffer.DeviceBuffer, in_dim: usize, out_dim: usize) !void {
+        if (g.max_tiles == 0 or g.max_tiles > 65535 or in_dim == 0 or in_dim % 64 != 0 or out_dim == 0 or
+            in_dim > std.math.maxInt(u32) or out_dim > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        if (weight.ptr % 16 != 0 or input.ptr % 8 != 0) return error.InvalidTensorShape;
+        try self.program.init(ctx);
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var output_ptr = output.ptr;
+        var sorted_ptr = g.sorted.ptr;
+        var tiles_ptr = g.tiles.ptr;
+        var count_ptr = g.tile_count.ptr;
+        var weights_ptr = route_weights.ptr;
+        var in_u32: u32 = @intCast(in_dim);
+        var out_u32: u32 = @intCast(out_dim);
+        var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &weights_ptr, &in_u32, &out_u32 };
+        try self.program.launch(ctx, .weighted, @intCast((out_dim + 127) / 128), @intCast(g.max_tiles), 128, &args);
+    }
+
+    /// Each token's `top_k` BF16 route rows summed in route order into F32
+    /// `[tokens, width]`.
+    pub fn routeSum(self: *Module, ctx: *context.CudaContext, output: buffer.DeviceBuffer, rows: buffer.DeviceBuffer, tokens: usize, top_k: usize, width: usize) !void {
+        const total = std.math.mul(usize, tokens, width) catch return error.InvalidTensorShape;
+        if (total == 0 or tokens > std.math.maxInt(u32) or width > std.math.maxInt(u32) or top_k == 0) return error.InvalidTensorShape;
+        const blocks = (total + 255) / 256;
+        if (blocks > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        try self.program.init(ctx);
+        var rows_ptr = rows.ptr;
+        var output_ptr = output.ptr;
+        var tokens_u32: u32 = @intCast(tokens);
+        var k_u32: u32 = @intCast(top_k);
+        var width_u32: u32 = @intCast(width);
+        var args = [_]?*anyopaque{ &rows_ptr, &output_ptr, &tokens_u32, &k_u32, &width_u32 };
+        try self.program.launch(ctx, .route_sum, @intCast(blocks), 1, 256, &args);
+    }
 };

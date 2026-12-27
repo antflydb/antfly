@@ -43,6 +43,9 @@ pub const plane_source = quant_matmul.renderCudaPlaneSource(&plane_entries);
 pub const grouped_bf16_entries = [_]quant_matmul.GroupedBf16{
     .{ .name = "antfly_bf16_grouped_mm" },
     .{ .name = "antfly_bf16_grouped_mm_staged", .staged = true },
+    .{ .name = "antfly_bf16_grouped_gated_mm", .staged = true, .kind = .gated },
+    .{ .name = "antfly_bf16_grouped_weighted_mm", .staged = true, .kind = .weighted },
+    .{ .name = "antfly_bf16_route_sum", .kind = .route_sum },
 };
 
 pub const grouped_bf16_source = quant_matmul.renderCudaGroupedBf16Source(&grouped_bf16_entries);

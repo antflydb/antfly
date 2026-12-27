@@ -32433,6 +32433,14 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
 /// 128 and 512).
 const bf16_staged_routes_per_expert: usize = 64;
 
+/// Prompt chunks over a stacked BF16 gate/up bank take the fused pair
+/// (`quant_matmul.GroupedBf16.Kind.gated`/`.weighted`). Default on;
+/// ANTFLY_INFERENCE_CUDA_BF16_EXPERTS_FUSED=0 keeps the three F32
+/// projections for A/B.
+fn bf16FusedExpertsEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BF16_EXPERTS_FUSED", true);
+}
+
 fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
     const k = request.top_k;
     const routes = try checkedMul(request.total, k);
@@ -32454,6 +32462,25 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
     try ensureCount(input, try checkedMul(request.total, request.hidden_size));
     var grouping = (try RouteGrouping.buildRows(self, ids.buffer, routes, request.num_experts)) orelse return null;
     defer grouping.deinit(self);
+    const staged = routes >= bf16_staged_routes_per_expert * request.num_experts;
+    const activation_id: u32 = @backingInt(request.activation);
+    if (staged and request.packed_gate_up and (activation_id == 1 or activation_id == 2) and bf16FusedExpertsEnabled()) {
+        // A prompt chunk: gate/up/activation in one tile, the route weight in
+        // the down epilogue, BF16 route rows, one ordered sum (vLLM's fused
+        // MoE schedule).
+        const g: grouped_bf16_mod.Module.Grouping = .{ .sorted = grouping.sorted, .tiles = grouping.tiles, .tile_count = grouping.tile_count, .max_tiles = grouping.max_tiles };
+        var activated = try allocDeviceBuffer(self, try checkedMul(try checkedMul(routes, request.inter_size), @sizeOf(u16)));
+        defer releaseDeviceBuffer(self, &activated);
+        try self.grouped_bf16.gated(&self.ctx, g, activated, input.buffer, gate_w.buffer, request.hidden_size, request.inter_size, activation_id, k);
+        var route_rows = try allocDeviceBuffer(self, try checkedMul(try checkedMul(routes, request.hidden_size), @sizeOf(u16)));
+        defer releaseDeviceBuffer(self, &route_rows);
+        try self.grouped_bf16.weighted(&self.ctx, g, route_rows, activated, down_w.buffer, weights.buffer, request.inter_size, request.hidden_size);
+        var fused_output = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
+        defer fused_output.deinit();
+        try self.grouped_bf16.routeSum(&self.ctx, fused_output.buffer, route_rows, request.total, k, request.hidden_size);
+        self.stats.launch_linear += 2;
+        return fused_output.intoTensor();
+    }
     var gate = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
     defer gate.deinit();
     var up = try OwnedF32Output.alloc2(self, routes, request.inter_size, try checkedMul(routes, request.inter_size));
@@ -32473,7 +32500,7 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
         .row_offset = 0,
         // Full tiles (a prompt chunk) take the staged schedule; a canvas
         // (about 16 rows an expert) the unstaged one.
-        .staged = routes >= bf16_staged_routes_per_expert * request.num_experts,
+        .staged = staged,
     };
     try self.grouped_bf16.run(&self.ctx, base);
     var up_request = base;
@@ -67404,7 +67431,8 @@ test "CUDA routed experts over BF16 banks agree with a host reference" {
     const top_k: usize = 3;
     const hidden: usize = 128;
     const inner: usize = 64;
-    // 600 rows (225 routes an expert) take the staged tile.
+    // 600 rows (225 routes an expert) take the staged fused pair
+    // (gate/up/activation, then the weighted down and the route sum).
     for ([_]usize{ 5, 130, 600 }) |rows| {
         var prng = std.Random.DefaultPrng.init(rows);
         const random = prng.random();
