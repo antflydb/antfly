@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Barrier, Event
 
@@ -30,9 +30,11 @@ import pytest
 import requests
 from conftest import finish_create_table
 from test_hourly_statement import (
+    recovery_evidence,
     COMMIT_FIELDS,
     acquisition_profile,
-    activated_read,
+    activation_observation,
+    fresh_roster,
     admission_wait_counts,
     admission_wait_samples,
     alignment_counts,
@@ -44,6 +46,8 @@ from test_hourly_statement import (
     fold_profile,
     fold_records,
     histogram_errors,
+    shard_proof_error,
+    valid_instant,
     hourly_config,
     hourly_documents,
     hourly_fields,
@@ -157,6 +161,54 @@ def test_write_and_commit_pair_requires_matching_trace():
         assert "statement_id" not in pair["transaction_commit"]
 
 
+def check_projection_boundary(span, level):
+    assert span["matched_write"]
+    assert "commit_delivery_projection_ns" in span, "missing projection observation"
+    projection = span["commit_delivery_projection_ns"]
+    critical = span.get("commit_delivery_tail_is_projection")
+    assert type(critical) is bool
+    if level == "full_index":
+        assert projection is not None and 0 < projection <= span["commit_delivery_ns"]
+    else:
+        assert level == "write" and projection is None and not critical
+
+
+def test_projection_boundary_distinguishes_absent_null_and_invalid_measurements():
+    base = dict(event="slow_operation", statement_id=2**127, wall_ns=100)
+    write = json.dumps(dict(base, operation="write"))
+
+    def sample(**fields):
+        commit = dict(delivery_ns=90, **fields)
+        log = json.dumps(dict(base, operation="transaction_commit", commit=commit))
+        return slow_operation_summary([write, log], pair_commit=True)[
+            "transaction_commit"
+        ]
+
+    for level in ("write", "full_index"):
+        with pytest.raises(AssertionError, match="missing projection"):
+            check_projection_boundary(sample(delivery_tail_is_projection=False), level)
+        for malformed in (False, "1", -1, 2**64):
+            span = sample(
+                delivery_projection_ns=malformed, delivery_tail_is_projection=False
+            )
+            with pytest.raises(AssertionError, match="missing projection"):
+                check_projection_boundary(span, level)
+        with pytest.raises(AssertionError):
+            check_projection_boundary(sample(delivery_projection_ns=None), level)
+    visible = sample(delivery_projection_ns=None, delivery_tail_is_projection=False)
+    indexed = sample(delivery_projection_ns=10, delivery_tail_is_projection=True)
+    check_projection_boundary(visible, "write")
+    check_projection_boundary(indexed, "full_index")
+    with pytest.raises(AssertionError):
+        check_projection_boundary(visible, "full_index")
+    with pytest.raises(AssertionError):
+        check_projection_boundary(indexed, "write")
+    with pytest.raises(AssertionError):
+        check_projection_boundary(
+            dict(visible, commit_delivery_tail_is_projection=True), "write"
+        )
+
+
 def test_measured_window_excludes_seed_and_incomplete_records(tmp_path):
     path = tmp_path / "data.log"
 
@@ -184,6 +236,8 @@ def test_measured_window_excludes_seed_and_incomplete_records(tmp_path):
 def delivery_breakdown(windows):
     """Partition delivery for paired writes. CPU and sync can overlap these phases."""
     totals = Counter()
+    boundaries = Counter()
+    admission_detail = Counter()
     samples = 0
     worst = None
     incomplete = 0
@@ -220,9 +274,36 @@ def delivery_breakdown(windows):
         queued = tail["queued_ns"]
         apply = tail["local_apply_ns"]
         admission = tail["statement_admission_ns"]
+        # Confirmation includes the leader read barrier and owner check.
+        # It is nested in admission, never an extra delivery phase.
+        confirmation = tail.get("terminal_confirmation_ns")
+        if confirmation is not None:
+            assert 0 <= confirmation <= admission
+            admission_detail.update(
+                samples=1,
+                terminal_confirmation_ns=confirmation,
+                remaining_admission_ns=admission - confirmation,
+            )
         wait = tail["proposal_wait_ns"]
         hold = tail["proposal_hold_ns"]
         assert queued + worker <= critical <= elapsed - ack - rediscovery
+        # Batch-wide stages are an alternative partition of elapsed time.
+        # Never add a critical worker to the stage already containing it.
+        stages = None
+        projection = event.get("commit_delivery_projection_ns")
+        if projection is not None:
+            delivery = elapsed - ack - rediscovery - projection
+            assert delivery >= 0
+            is_projection = event["commit_delivery_tail_is_projection"]
+            assert critical <= (projection if is_projection else delivery)
+            stages = dict(
+                delivery_ns=delivery,
+                rediscovery_ns=rediscovery,
+                projection_ns=projection,
+                ack_ns=ack,
+            )
+            boundaries.update(stages)
+            boundaries["samples"] += 1
         route = tail["route_lookup_ns"]
         discovery = tail["decision_route_ns"]
         validation = tail["decision_validate_ns"]
@@ -271,10 +352,20 @@ def delivery_breakdown(windows):
                 shard=tail.get("shard"),
                 delivery_ns=elapsed,
                 phases=phases,
+                boundaries=stages,
+                terminal_confirmation_ns=confirmation,
+                projection_critical=event.get("commit_delivery_tail_is_projection")
+                if stages
+                else None,
                 worker_cpu_ns=tail.get("cpu_ns"),
             )
     return dict(
-        samples=samples, incomplete=incomplete, phases=dict(totals), worst=worst
+        samples=samples,
+        incomplete=incomplete,
+        phases=dict(totals),
+        boundaries=dict(boundaries),
+        admission_detail=dict(admission_detail),
+        worst=worst,
     )
 
 
@@ -316,6 +407,28 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
     assert result["samples"] == 1
     assert result["phases"]["statement_admission_ns"] == 1
     assert result["phases"]["other_worker_ns"] == 1
+    assert not result["boundaries"] and not result["admission_detail"]
+    commit["delivery_tail"]["terminal_confirmation_ns"] = 1
+    commit.update(delivery_projection_ns=81, delivery_tail_is_projection=True)
+    traced = slow_operation_summary([json.dumps(base)])
+    traced["transaction_commit"]["matched_write"] = True
+    measured = delivery_breakdown([{"overlap": traced}])
+    assert measured["boundaries"] == dict(
+        samples=1, ack_ns=10, rediscovery_ns=5, delivery_ns=4, projection_ns=81
+    )
+    assert measured["worst"]["projection_critical"] is True
+    assert measured["worst"]["terminal_confirmation_ns"] == 1
+    assert measured["admission_detail"] == dict(
+        samples=1, terminal_confirmation_ns=1, remaining_admission_ns=0
+    )
+    assert sum(measured["worst"]["phases"].values()) == 100
+    traced["transaction_commit"]["delivery_tail"]["terminal_confirmation_ns"] = 2
+    with pytest.raises(AssertionError):
+        delivery_breakdown([{"overlap": traced}])
+    assert sum(measured["worst"]["boundaries"].values()) == 100
+    traced["transaction_commit"]["commit_delivery_tail_is_projection"] = False
+    with pytest.raises(AssertionError):
+        delivery_breakdown([{"overlap": traced}])
     # Older traces lack an observation. Do not count them as zero-cost.
     del event["delivery_tail"]["statement_admission_ns"]
     missing = delivery_breakdown([{"overlap": summary}])
@@ -732,6 +845,7 @@ def overlapping_waits(path, start, end):
     return dict(
         truncated=offset > start,
         counts=admission_wait_counts(lines),
+        recovery=recovery_evidence(lines),
         samples=admission_wait_samples(lines),
     )
 
@@ -821,6 +935,8 @@ def test_comparison_preserves_only_known_categories(body, expected):
 DEBT_GAUGES = frozenset(
     """
 antfly_lsm_immutable_bytes antfly_lsm_immutable_memtables
+antfly_data_runtime_status_groups antfly_lsm_observed_groups
+antfly_lsm_oldest_sample_ns antfly_lsm_newest_sample_ns antfly_lsm_summary_collected_ns
 antfly_lsm_backend_lock_wait_ns_total antfly_lsm_wal_sync_records_total
 antfly_lsm_wal_sync_ns_total antfly_lsm_wal_append_ns_total
 antfly_lsm_manifest_ns_total antfly_lsm_compaction_ns_total
@@ -833,7 +949,8 @@ antfly_lsm_immutable_rotations_total antfly_data_replay_debt_sequences
 antfly_data_replay_debt_groups antfly_async_index_workers_with_replay_debt
 antfly_lsm_active_immutable_logical_bytes antfly_lsm_compactions_total
 antfly_raft_pending_apply_entries antfly_lsm_write_stalls_total
-antfly_statement_close_cadence
+antfly_statement_close_pending_slots
+antfly_statement_close_active
 antfly_statement_close_attempts_total antfly_statement_close_accepted_total
 antfly_statement_close_ns_total antfly_statement_close_admission_ns_total
 antfly_statement_peer_barriers_total antfly_statement_peer_barrier_ns_total
@@ -872,13 +989,6 @@ def debt_sample(server):
         age_ns = values["metrics_age_ms"] * 1_000_000
         values["published_earliest_ns"] = sent - age_ns - 1_000_000
         values["published_latest_ns"] = received - max(0, age_ns - 1_000_000)
-    cadence = os.getenv("ANTFLY_TEST_CLOSE_CADENCE")
-    if cadence:
-        expected = ("immediate", "paced", "spaced").index(cadence)
-        assert values.get("antfly_statement_close_cadence") == expected, (
-            "server missing requested frontier scheduling control",
-            cadence,
-        )
     return values
 
 
@@ -896,7 +1006,21 @@ DRAIN_GAUGES = (
 )
 
 
-def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0):
+def drain_timeout_phase(observations, budget_ns):
+    # Freeze the decision at the deadline. A later sample can diagnose
+    # recovery but cannot prove what the owners had published earlier.
+    for obs in reversed(observations):
+        if obs["observed_after_ns"] > budget_ns:
+            continue
+        if not obs["fresh_owners"]:
+            return "owner_coverage"
+        if any(obs["gauges"].values()):
+            return "debt"
+        return "confirmation"
+    return "no_publication"
+
+
+def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0, shards=1):
     """Require two consecutive fresh publications after ingestion stops."""
     previous = baseline.get("metrics_generation")
     if previous is None:
@@ -906,6 +1030,9 @@ def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0):
     if last_lsm is None:
         return dict(state="missing_lsm_generation")
     clean = 0
+    # Each owner in this single-table fixture must have been sampled
+    # again. HTTP and LSM cache generations alone cannot establish this.
+    last_owner = baseline.get("antfly_lsm_newest_sample_ns", 0)
     observations = []
     # Follow a missed deadline to distinguish delayed flush from persistent
     # debt. Later observations never turn a timeout into a passing result.
@@ -921,11 +1048,31 @@ def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0):
             if lsm is None or lsm < last_lsm:
                 return dict(state="lsm_discontinuity", observations=observations)
             gauges = {key: sample.get(key) for key in DRAIN_GAUGES}
+            groups = sample.get("antfly_data_runtime_status_groups")
+            observed_groups = sample.get("antfly_lsm_observed_groups")
+            oldest = sample.get("antfly_lsm_oldest_sample_ns")
+            newest = sample.get("antfly_lsm_newest_sample_ns")
+            collected = sample.get("antfly_lsm_summary_collected_ns")
+            if None in (groups, observed_groups, oldest, newest, collected):
+                return dict(state="missing_owner_coverage", observations=observations)
+            # Subtract the owner's age in the server's monotonic clock
+            # from a lower bound for publication in the client's clock.
+            fresh = (
+                observed_groups == groups == shards
+                and last_owner < oldest <= newest <= collected
+                and sample["published_earliest_ns"] - (collected - oldest) >= stopped_ns
+            )
             observations.append(
                 dict(
                     generation=generation,
                     gauges=gauges,
                     lsm_generation=lsm,
+                    groups=groups,
+                    observed_groups=observed_groups,
+                    oldest_ns=oldest,
+                    newest_ns=newest,
+                    collected_ns=collected,
+                    fresh_owners=fresh,
                     lsm_age_seconds=sample.get(
                         "antfly_metrics_lsm_snapshot_age_seconds"
                     ),
@@ -942,6 +1089,7 @@ def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0):
             if (
                 generation != previous + 1
                 or lsm != last_lsm + 1
+                or not fresh
                 or any(gauges.values())
             ):
                 clean = 0
@@ -949,7 +1097,8 @@ def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0):
             if lsm == last_lsm:
                 continue
             last_lsm = lsm
-            if not any(gauges.values()):
+            last_owner = max(last_owner, newest)
+            if fresh and not any(gauges.values()):
                 clean += 1
                 if clean == 2:
                     observed = observations[-1]["observed_after_ns"]
@@ -963,24 +1112,48 @@ def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0):
                     )
                     if late:
                         result["late_drain_ns"] = observed
-                        result["timeout_phase"] = (
-                            "confirmation" if stopped_ns + first <= deadline else "debt"
+                        result["timeout_phase"] = drain_timeout_phase(
+                            observations, deadline - stopped_ns
                         )
                     return result
         time.sleep(0.5)
-    return dict(state="timeout", observations=observations)
+    return dict(
+        state="timeout",
+        timeout_phase=drain_timeout_phase(observations, deadline - stopped_ns),
+        observations=observations,
+    )
+
+
+def drain_sample(generation, debt=0):
+    return dict(
+        dict.fromkeys(DRAIN_GAUGES, 0),
+        metrics_generation=generation,
+        antfly_metrics_lsm_snapshot_refreshes_total=generation,
+        antfly_data_runtime_status_groups=1,
+        antfly_lsm_observed_groups=1,
+        antfly_lsm_oldest_sample_ns=generation,
+        antfly_lsm_newest_sample_ns=generation,
+        antfly_lsm_summary_collected_ns=generation,
+        published_earliest_ns=100,
+        antfly_lsm_immutable_bytes=debt,
+    )
+
+
+def test_drain_deadline_includes_slow_reader_shutdown(monkeypatch):
+    # The last write completed at 100. A reader took until 170 to return.
+    # A still-clean sample at 210 misses the 100 ns deadline.
+    sample = drain_sample
+    queue = iter([sample(2), sample(3)])
+    clock = iter([170, 180, 190, 210])
+    monkeypatch.setitem(observe_drain.__globals__, "debt_sample", lambda _: next(queue))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(clock))
+    result = observe_drain(None, sample(1), 100, 1e-7, followup=1)
+    assert result["state"] == "timeout" and result["confirmed_ns"] == 110
 
 
 def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
-    def sample(generation, debt=0):
-        return dict(
-            dict.fromkeys(DRAIN_GAUGES, 0),
-            metrics_generation=generation,
-            antfly_metrics_lsm_snapshot_refreshes_total=generation,
-            published_earliest_ns=100,
-            antfly_lsm_immutable_bytes=debt,
-        )
-
+    sample = drain_sample
     queue = iter(
         [
             sample(1),
@@ -1010,6 +1183,34 @@ def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
     assert [row["lsm_generation"] for row in result["observations"]] == [2, 2, 4, 5]
     queue = iter([{**sample(3), key: 1}])
     assert observe_drain(None, sample(2), 100)["state"] == "lsm_discontinuity"
+    queue = iter(
+        [
+            sample(2),
+            dict(sample(3), antfly_lsm_observed_groups=0),
+            sample(4),
+            dict(sample(5), antfly_lsm_oldest_sample_ns=4),
+            sample(6),
+            dict(
+                sample(7), antfly_lsm_oldest_sample_ns=5, antfly_lsm_newest_sample_ns=6
+            ),
+            sample(8),
+            sample(9),
+        ]
+    )
+    coverage = observe_drain(None, sample(1), 100)
+    assert coverage["state"] == "drained"
+    assert [r["fresh_owners"] for r in coverage["observations"]] == [
+        True,
+        False,
+        True,
+        False,
+        True,
+        False,
+        True,
+        True,
+    ]
+    queue = iter([dict(sample(2), antfly_lsm_newest_sample_ns=None)])
+    assert observe_drain(None, sample(1), 100)["state"] == "missing_owner_coverage"
     queue = iter([sample(2, 1), sample(3), sample(4)])
     clock = iter([100, 101, 201, 202, 301, 302])
     monkeypatch.setattr(time, "monotonic_ns", lambda: next(clock))
@@ -1023,6 +1224,13 @@ def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
     assert confirmation["timeout_phase"] == "confirmation"
     assert confirmation["first_clean_ns"] == 99
     assert confirmation["confirmed_ns"] == 102
+    clock = iter([100, 101, 201])
+    queue = iter([dict(sample(2), antfly_lsm_observed_groups=0)])
+    stale = observe_drain(None, sample(1), 100, 1e-7)
+    assert stale["state"] == "timeout"
+    assert stale["timeout_phase"] == "owner_coverage"
+    empty = observe_drain(None, sample(1), 100, 0)
+    assert empty["timeout_phase"] == "no_publication"
 
 
 def publication_interval(left, right, origin, slow):
@@ -1360,7 +1568,17 @@ def test_comparison_rejects_disk_pressure(monkeypatch):
 
 
 def check_read(
-    response, expected, active, exact, routes=None, *, proof=None, shards=0, sample=None
+    response,
+    expected,
+    active,
+    exact,
+    routes=None,
+    *,
+    proof=None,
+    shards=0,
+    sample=None,
+    mode="published",
+    expected_groups=None,
 ):
     if response.status_code != 200:
         if routes is not None:
@@ -1386,28 +1604,31 @@ def check_read(
         return "missing_timeline_token"
     if exact and not str(route).startswith("scan"):
         return "unexpected_exact_route"
+    if active:
+        instant = profile["statement_read_time"]
+        if not valid_instant(instant):
+            return "missing_logical_read_time"
+        observations = result.get("shard_reads") or []
+        issue = shard_proof_error(
+            observations,
+            shards,
+            mode,
+            quiet=proof is not None,
+            expected_groups=expected_groups,
+        )
+        if issue:
+            return issue
     if proof is not None:
         proof["route"] = route
         if not exact and route != "materialized_temporal":
             return "missing_materialization"
         if active:
-            observations = result.get("shard_reads") or []
-            revisions = {}
-            for row in observations:
-                group = row["group_id"]
-                rev = row["consistency"]["read_revision"]
-                freshness = row["freshness"]
-                if (
-                    group in revisions
-                    or not freshness["caught_up"]
-                    or rev != freshness["target_revision"]
-                ):
-                    return "invalid_quiet_cut"
-                revisions[group] = rev
-            if len(revisions) != shards:
-                return "incomplete_cut"
             proof.update(
-                revisions=revisions, instant=int(profile["statement_read_time"])
+                revisions={
+                    row["group_id"]: row["consistency"]["read_revision"]
+                    for row in observations
+                },
+                instant=int(instant),
             )
     if routes is not None:
         routes[route or "unreported"] += 1
@@ -1828,6 +2049,49 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     assert capture == [result]
     assert check_read(response, expected, True, False) == "wrong_activation"
     assert check_read(response, expected, False, True) == "unexpected_exact_route"
+    result["profile"]["statement_read_time"] = "5"
+    result["revision_token"] = "rev3_test"
+    a = dict(
+        group_id=1,
+        consistency=dict(mode="published", read_revision=3),
+        freshness=dict(caught_up=False, target_revision=4),
+    )
+    b = dict(a, group_id=2)
+    result["shard_reads"] = [a, b]
+    assert check_read(response, expected, True, False, shards=2) == "ok"
+    assert (
+        check_read(response, expected, True, False, shards=2, proof={})
+        == "invalid_shard_proof"
+    )
+    assert (
+        check_read(response, expected, True, False, shards=2, mode="at_least")
+        == "invalid_shard_proof"
+    )
+    assert (
+        check_read(response, expected, True, False, shards=2, expected_groups={1, 3})
+        == "unexpected_shard_cover"
+    )
+    for bad_id in (None, 0, -1, 2**64, "2", True, []):
+        result["shard_reads"] = [a, dict(b, group_id=bad_id)]
+        assert (
+            check_read(response, expected, True, False, shards=2)
+            == "missing_shard_proof"
+        )
+    result["shard_reads"] = [a, a]
+    assert (
+        check_read(response, expected, True, False, shards=2) == "missing_shard_proof"
+    )
+    result["shard_reads"] = [a, b]
+    a["freshness"]["caught_up"] = True
+    assert (
+        check_read(response, expected, True, False, shards=2) == "invalid_shard_proof"
+    )
+    result["profile"]["statement_read_time"] = str(2**128 - 1)
+    assert (
+        check_read(response, expected, True, False, shards=2)
+        == "missing_logical_read_time"
+    )
+    del result["profile"]["statement_read_time"]
     buckets[1]["key"] = "c"
     assert check_read(response, expected, False, False) == "h_mixed_bins"
     response.status_code = 503
@@ -1881,6 +2145,7 @@ def test_hourly_comparison(stateful_api):
     )
     url = api.url + table + "/query"
     startup_failure = None
+    initial_groups = None
     pending_reads = Counter()
     deadline = time.monotonic() + 90
     while True:
@@ -1898,7 +2163,7 @@ def test_hourly_comparison(stateful_api):
             pytest.fail(
                 f"activation HTTP {response.status_code}: {response.text[:512]}"
             )
-        state = activated_read(response, shards)
+        state, initial_groups = activation_observation(response, shards)
         if state == ("active" if active else "legacy"):
             break
         # A completed fresh CREATE owes a serving reader on the first
@@ -1985,8 +2250,11 @@ def test_hourly_comparison(stateful_api):
             exact,
             proof=cuts[index],
             shards=shards,
+            expected_groups=initial_groups,
         )
 
+    # The fixture never splits. Even the first populated read must
+    # match the roster established by the empty-table observation.
     initial = quiet(0)
 
     failed_windows = [[] for _ in range(4)]
@@ -2021,7 +2289,14 @@ def test_hourly_comparison(stateful_api):
                 try:
                     response = client.post(url, json=queries[exact], timeout=180)
                     status = check_read(
-                        response, expected, active, exact, route, sample=sample
+                        response,
+                        expected,
+                        active,
+                        exact,
+                        route,
+                        shards=shards,
+                        expected_groups=initial_groups,
+                        sample=sample,
                     )
                 except requests.RequestException as exc:
                     status = type(exc).__name__
@@ -2087,7 +2362,12 @@ def test_hourly_comparison(stateful_api):
     # Sample outside the measured loops. Process totals include maintenance
     # and all server threads, never attribute them to an individual request.
     cpu_start = fixture_cpu(api._server)
-    with ThreadPoolExecutor(max(1, workers)) as pool:
+    # The drain clock starts with the last write. Reserve a sampler
+    # alongside the readers so their shutdown cannot extend the deadline.
+    drain = None
+    with ThreadPoolExecutor(
+        max(1, workers + int(check_drain and not isolated))
+    ) as pool:
         futures = [pool.submit(reader, i) for i in range(reader_count)]
         try:
             ready.wait()
@@ -2127,9 +2407,37 @@ def test_hourly_comparison(stateful_api):
                     sample(i + 1)
         finally:
             stop.set()
-            clock.append(time.monotonic_ns())
-    end = time.monotonic_ns()
-    cpu_end = fixture_cpu(api._server)
+            # Attribute the end to the last confirmed receipt, excluding
+            # log inspection and work done while stopping the readers.
+            clock.append(
+                clock[0] + receipts[-1]["start_ns"] + receipts[-1]["confirmed_ns"]
+                if receipts and "confirmed_ns" in receipts[-1] and not stopped
+                else time.monotonic_ns()
+            )
+        if check_drain and not stopped:
+            drain = pool.submit(
+                observe_drain,
+                api._server,
+                snapshots[-1],
+                clock[1],
+                followup=60,
+                shards=shards,
+            )
+        wait(futures)
+        end = time.monotonic_ns()
+        cpu_end = fixture_cpu(api._server)
+        read_end = data_path.stat().st_size
+        if retirement and not stopped:
+            require_retirement(api, len(seed_receipts) + rounds)
+        if trace:
+            phase_end = api._server.data_log_path.stat().st_size
+        # Preserve end-of-workload resources before waiting for drain.
+        # The sampler owns its own baseline from inside the writer loop.
+        sample(batches.total())
+        # Finish sampling before issuing either quiet queries or the
+        # sentinel mutation. Neither is part of the measured workload.
+        if drain is not None:
+            drain = drain.result()
     cpu = (
         {
             "reads": cpu_interval(cpu_start, cpu_split),
@@ -2138,13 +2446,7 @@ def test_hourly_comparison(stateful_api):
         if isolated
         else {"concurrent": cpu_interval(cpu_start, cpu_end)}
     )
-    read_end = data_path.stat().st_size
     seconds = ((read_end_ns if isolated else end) - clock[0]) / 1e9
-    if retirement and not stopped:
-        require_retirement(api, len(seed_receipts) + rounds)
-    if trace:
-        phase_end = api._server.data_log_path.stat().st_size
-    sample(batches.total())
     latency = defaultdict(Counter)
     normal, scan, outcomes = Counter(), Counter(), Counter()
     route_counts = []
@@ -2192,6 +2494,8 @@ def test_hourly_comparison(stateful_api):
                         changed,
                         active,
                         bool(exact),
+                        shards=shards,
+                        expected_groups=initial_groups,
                     )
                 )
     scheduled = (
@@ -2207,7 +2511,6 @@ def test_hourly_comparison(stateful_api):
         * 1e9
         / max(1, clock[1] - writer_start - pause_ns),
         pause_seconds=pause_ns / 1e9,
-        close_cadence=os.getenv("ANTFLY_TEST_CLOSE_CADENCE"),
         replacement_sync=sync,
         reader_mode=reader_mode,
         pauses=pauses,
@@ -2361,8 +2664,8 @@ def test_hourly_comparison(stateful_api):
     report["control_commits"] = slow_commit_breakdown(controls)
     report["control_delivery"] = delivery_breakdown(controls)
     report["p99_observations"] = p99_observations(report)
-    if check_drain and not stopped:
-        report["drain"] = observe_drain(api._server, snapshots[-1], end, followup=60)
+    if drain is not None:
+        report["drain"] = drain
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)
     )
@@ -2382,6 +2685,9 @@ def test_hourly_comparison(stateful_api):
             assert worker_io[op + "_wal_append_ns_samples"] > 0, worker_io
     if trace and retirement:
         assert report["write_phases"].get("write_retirement_handoff"), report
+    if not isolated and reader_count:
+        required = {"normal", "forced"} if reader_mode == "mixed" else {"normal"}
+        assert required <= {key.split("/")[0] for key in verified}, report
     assert not isolated or outcomes.total() == 4 * rounds, report
     assert not active or advanced(*cuts), report
     if arm == "fresh":
@@ -2415,6 +2721,8 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
             else "ANTFLY_TEST_HOLD_COORDINATOR_SEAL"
         )
         monkeypatch.setenv(hook, str(marker))
+        if crash in ("write", "full_index"):
+            monkeypatch.setenv("ANTFLY_SLOW_OPERATION_MS", "0")
     api = request.getfixturevalue("stateful_api")
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
@@ -2428,17 +2736,8 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     table = f"/tables/{name}"
     finish_create_table(api, name, api._request("POST", table, config))
     url = api.url + table + "/query"
-    deadline = time.monotonic() + 90
     query = hourly_query(hours, "h", 0, False, False)
-    while True:
-        response = api.s.post(url, json=query, timeout=10)
-        if response.status_code != 404:
-            state = activated_read(response, 4)
-            if state == "active":
-                break
-            assert state in ("query_503", "http_503"), state
-        assert time.monotonic() < deadline, response.text[:512]
-        time.sleep(0.25)
+    initial_groups = fresh_roster(api.s.post(url, json=query, timeout=10), 4)
 
     if crash:
         marker.touch()
@@ -2457,7 +2756,15 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         routes = Counter()
         prior = api.s.post(url, json=query, timeout=30)
         assert (
-            check_read(prior, Counter({hour: 4 for hour in hours}), True, False, routes)
+            check_read(
+                prior,
+                Counter({hour: 4 for hour in hours}),
+                True,
+                False,
+                routes,
+                shards=4,
+                expected_groups=initial_groups,
+            )
             == "ok"
         ), prior.text[:512]
         if level == "full_index":
@@ -2472,13 +2779,34 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
             evidence = trace.read()
         assert evidence.count(b" event=commit") == 1
         assert b" event=seal" not in evidence and b" event=retire" not in evidence
+        if level in ("write", "full_index"):
+            # A fast replay can hide a missing barrier. Require the actual
+            # commit trace to prove which boundary this caller waited for.
+            span = workload_slow_operations(
+                api._server.data_log_path,
+                offset,
+                offset + len(evidence),
+                pair_commit=True,
+            )["transaction_commit"]
+            check_projection_boundary(span, level)
         marker.unlink()
         api.s.close()
         api.resume_server()
     query["consistency"] = {"mode": "at_least", "minimum_revision_token": token}
     response = api.s.post(url, json=query, timeout=30)
     expected = Counter({hour: 4 for hour in hours})
-    assert check_read(response, expected, True, False) == "ok", response.text[:512]
+    assert (
+        check_read(
+            response,
+            expected,
+            True,
+            False,
+            shards=4,
+            mode="at_least",
+            expected_groups=initial_groups,
+        )
+        == "ok"
+    ), response.text[:512]
 
     if crash:
         require_retirement(api, 1)
@@ -2507,7 +2835,18 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         floors[(time.monotonic_ns() - before + 999999) // 1000000] += 1
         counts = expected.copy()
         counts[hours[shift]] += 1
-        assert check_read(response, counts, True, exact) == "ok", response.text[:512]
+        assert (
+            check_read(
+                response,
+                counts,
+                True,
+                exact,
+                shards=4,
+                mode="at_least",
+                expected_groups=initial_groups,
+            )
+            == "ok"
+        ), response.text[:512]
     print(
         f"proposal_samples={proposals.total()} "
         f"proposal_p99_ms={percentile_99_ms(proposals)} "

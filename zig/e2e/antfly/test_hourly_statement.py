@@ -18,6 +18,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -278,25 +279,39 @@ def failure_category(response):
     return "unknown"
 
 
-def activated_read(response, shards):
-    """Only a pending migration may delay the first qualified statement."""
+def activation_observation(response, shards):
+    """Return the readiness result and the participant set for a fixed topology."""
     if response.status_code == 503:
-        return "http_503"
+        return "http_503", None
     assert response.status_code == 200, ("activation HTTP error", response.status_code)
     payload = response.json()
     result = payload.get("responses", [payload])[0]
     if result.get("status") == 503:
-        return "query_503"
+        return "query_503", None
     assert result.get("status") == 200, ("activation query error", result.get("status"))
     instant = result.get("profile", {}).get("statement_read_time")
     if instant is None:
-        return "legacy"
-    assert isinstance(instant, str) and instant.isdecimal()
-    assert 0 < int(instant) < 2**128 - 1
+        return "legacy", None
+    assert valid_instant(instant)
     assert result["revision_token"].startswith("rev3_")
     observations = result.get("shard_reads") or []
-    assert len(observations) == len({row["group_id"] for row in observations}) == shards
-    return "active"
+    groups = [row["group_id"] for row in observations]
+    assert all(type(group) is int and 0 < group < 2**64 for group in groups)
+    roster = frozenset(groups)
+    assert len(groups) == len(roster) == shards
+    return "active", roster
+
+
+def activated_read(response, shards):
+    return activation_observation(response, shards)[0]
+
+
+def fresh_roster(response, shards):
+    # finish_create_table already handles a 202. Retrying the first query
+    # after a completed CREATE would conceal an availability failure.
+    state, groups = activation_observation(response, shards)
+    assert state == "active", state
+    return groups
 
 
 def check_activation_probes(probes):
@@ -350,14 +365,23 @@ def test_activation_requires_a_complete_statement():
 
     probe = Probe()
     assert activated_read(probe, 2) == "legacy"
+    with pytest.raises(AssertionError, match="legacy"):
+        fresh_roster(probe, 2)
+    probe.status_code = 404
+    with pytest.raises(AssertionError, match="activation HTTP"):
+        fresh_roster(probe, 2)
     probe.status_code = 503
     assert activated_read(probe, 2) == "http_503"
+    with pytest.raises(AssertionError, match="http_503"):
+        fresh_roster(probe, 2)
     probe.status_code = 500
     with pytest.raises(AssertionError, match="activation HTTP"):
         activated_read(probe, 2)
     probe.status_code = 200
     probe.result["status"] = 503
     assert activated_read(probe, 2) == "query_503"
+    with pytest.raises(AssertionError, match="query_503"):
+        fresh_roster(probe, 2)
     probe.result["status"] = 500
     with pytest.raises(AssertionError, match="activation query"):
         activated_read(probe, 2)
@@ -371,10 +395,26 @@ def test_activation_requires_a_complete_statement():
         activated_read(probe, 2)
     probe.result["shard_reads"][1]["group_id"] = 2
     assert activated_read(probe, 2) == "active"
+    roster = fresh_roster(probe, 2)
+    assert roster == {1, 2}
+    for row in probe.result["shard_reads"]:
+        row.update(
+            consistency=dict(mode="published", read_revision=1),
+            freshness=dict(caught_up=True, target_revision=1),
+        )
+    rows = probe.result["shard_reads"][::-1]
+    assert shard_proof_error(rows, 2, "published", expected_groups=roster) is None
+    rows[0]["group_id"] = 3
+    assert (
+        shard_proof_error(rows, 2, "published", expected_groups=roster)
+        == "unexpected_shard_cover"
+    )
 
 
 def retirement_counts(events):
     commits = {key for key, event in events if event == "commit"}
+    aborted = {key for key, event in events if event == "abort"}
+    assert commits.isdisjoint(aborted), "contradictory terminal decisions"
     retired = {key for key, event in events if event == "retire"}
     return len(commits), len(commits - retired)
 
@@ -383,6 +423,8 @@ def test_retirement_requires_matching_final_ack():
     events = [("a", "commit"), ("a", "seal"), ("b", "retire"), ("b", "retire")]
     assert retirement_counts(events) == (1, 1)
     assert retirement_counts(events + [("a", "retire")]) == (1, 0)
+    with pytest.raises(AssertionError, match="contradictory terminal"):
+        retirement_counts(events + [("a", "retire"), ("a", "abort")])
 
 
 def cluster_terminal_events(paths):
@@ -405,7 +447,9 @@ def cluster_terminal_events(paths):
 def require_retirement(api, expected):
     # Read the local qualification log incrementally. debug_logs() only
     # returns its tail, so long ingestion runs could otherwise lose commits.
-    pattern = re.compile(rb"statement_terminal id=([a-f0-9]{32}) event=(commit|retire)")
+    pattern = re.compile(
+        rb"statement_terminal id=([a-f0-9]{32}) event=(commit|abort|retire)"
+    )
     deadline = time.monotonic() + 90
     events = set()
     remaining = b""
@@ -645,7 +689,8 @@ def hourly_resources(server, batch):
     # A load average alone cannot attribute latency to the database.
     if hasattr(os, "getloadavg"):
         print(
-            f"hourly host batch={batch} load1={os.getloadavg()[0]:.2f} cpus={os.cpu_count()}"
+            f"hourly host batch={batch} load1={os.getloadavg()[0]:.2f} cpus={os.cpu_count()} "
+            f"free_bytes={shutil.disk_usage(server.root).free}"
         )
     return usage
 
@@ -685,6 +730,48 @@ def test_hourly_resource_limits_require_checkpoint_and_bound_each_sample():
     for key in first:
         with pytest.raises(AssertionError):
             check_hourly_resources([{**first, key: first[key] + 1}, last])
+
+
+def valid_instant(instant):
+    return (
+        isinstance(instant, str)
+        and instant.isascii()
+        and instant.isdecimal()
+        and len(instant) <= 39
+        and 0 < int(instant) < 2**128 - 1
+    )
+
+
+def shard_proof_error(
+    observations, shards, mode, *, quiet=False, minimum=None, expected_groups=None
+):
+    if not isinstance(observations, list) or shards <= 0 or len(observations) != shards:
+        return "missing_shard_proof"
+    groups = set()
+    for item in observations:
+        group = item.get("group_id") if isinstance(item, dict) else None
+        if type(group) is not int or not 0 < group < 2**64 or group in groups:
+            return "missing_shard_proof"
+        groups.add(group)
+        observed = item.get("consistency") or {}
+        freshness = item.get("freshness") or {}
+        if not isinstance(observed, dict) or not isinstance(freshness, dict):
+            return "invalid_shard_proof"
+        read = observed.get("read_revision")
+        target = freshness.get("target_revision")
+        if (
+            observed.get("mode") != mode
+            or type(read) is not int
+            or type(target) is not int
+            or not 0 <= read <= target < 2**64
+            or freshness.get("caught_up") is not (read == target)
+            or (quiet and read != target)
+            or (minimum is not None and (group not in minimum or read < minimum[group]))
+        ):
+            return "invalid_shard_proof"
+    if expected_groups is not None and groups != expected_groups:
+        return "unexpected_shard_cover"
+    return None
 
 
 def histogram_errors(key, buckets, expected):
@@ -764,6 +851,58 @@ def test_recovery_trace_counts_only_known_stages():
     }
 
 
+RECOVERY_STAGE = (
+    r"stage=(hint|initial_proof|route|descriptor|binding|continuation|driver_busy|"
+    r"completed_prefix|leader_term|coordinator|participant|read_resolve|read_retire|read_purge|"
+    r"destination|resolve|seal|retire|purge|abort)"
+)
+
+
+def recovery_evidence(lines):
+    """Bounded stage totals for local jobs. Timings may overlap across workers."""
+    counts = {}
+    for line in lines:
+        if not line.startswith("statement_recovery_work "):
+            continue
+        sample = re.fullmatch(
+            r"statement_recovery_work phase=(?:begun|prepared|committed|aborted) "
+            + RECOVERY_STAGE
+            + r" queue_ns=([0-9]{1,20}) execution_ns=([0-9]{1,20})",
+            line.rstrip("\r\n"),
+        )
+        if not sample:
+            continue
+        queue, execution = int(sample[2]), int(sample[3])
+        if max(queue, execution) >= 2**64:
+            continue
+        row = counts.setdefault(sample[1], Counter())
+        row["jobs"] += 1
+        row["queue_ns"] += queue
+        row["execution_ns"] += execution
+        row["max_queue_ns"] = max(row["max_queue_ns"], queue)
+        row["max_execution_ns"] = max(row["max_execution_ns"], execution)
+    return counts
+
+
+def test_recovery_evidence():
+    case = "statement_recovery_work phase=committed stage=resolve queue_ns=19 execution_ns=21"
+    assert recovery_evidence(
+        [
+            case,
+            case.replace("19", "7") + "\r\n",
+            case + " data=private",
+            case.replace("resolve", "private"),
+            case.replace("committed", "private"),
+            case.replace("19", str(2**64)),
+            case.replace("21", "-1"),
+        ]
+    ) == {
+        "resolve": dict(
+            jobs=2, queue_ns=26, execution_ns=42, max_queue_ns=19, max_execution_ns=21
+        )
+    }
+
+
 def admission_wait_counts(lines):
     """Keep only bounded categories from the local fixture after timing."""
     counts = Counter()
@@ -788,10 +927,8 @@ def admission_wait_counts(lines):
         if line.startswith("statement_recovery "):
             stage = re.fullmatch(
                 r"statement_recovery phase=(?:begun|prepared|committed|aborted) "
-                r"stage=(hint|initial_proof|route|descriptor|binding|continuation|driver_busy|"
-                r"completed_prefix|leader_term|coordinator|participant|read_resolve|read_retire|read_purge|"
-                r"destination|resolve|"
-                r"seal|retire|purge|abort) error=ReadUnavailable",
+                + RECOVERY_STAGE
+                + r" error=ReadUnavailable",
                 line.rstrip("\r\n"),
             )
             if stage:
@@ -1209,10 +1346,22 @@ def slow_operation_summary(stream, *, pair_commit=False):
                             "delivery_ack_ns",
                             "delivery_window_ns",
                             "delivery_rediscovery_ns",
+                            "delivery_projection_ns",
                         )
                         if type(commit.get(key)) is int and 0 <= commit[key] < 2**64
                     }
                 )
+                # The explicit null is a measured write-only boundary.
+                # Keep missing or malformed observations absent.
+                if (
+                    "delivery_projection_ns" in commit
+                    and commit["delivery_projection_ns"] is None
+                ):
+                    sample["commit_delivery_projection_ns"] = None
+                if type(commit.get("delivery_tail_is_projection")) is bool:
+                    sample["commit_delivery_tail_is_projection"] = commit[
+                        "delivery_tail_is_projection"
+                    ]
                 tail = commit.get("delivery_tail")
                 if isinstance(tail, dict):
                     sample["delivery_tail"] = {
@@ -1224,6 +1373,7 @@ def slow_operation_summary(stream, *, pair_commit=False):
                             "cpu_ns",
                             "local_apply_ns",
                             "statement_admission_ns",
+                            "terminal_confirmation_ns",
                             "proposal_wait_ns",
                             "proposal_hold_ns",
                             "route_lookup_ns",
@@ -1951,6 +2101,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
         enroll_local_owner(api)
     finish_create_table(api, name, api._request("POST", table, config))
+    # Index replacement and coordinator restart preserve these ranges.
+    # Establish the expected participants before any data is written.
+    initial_groups = None
     boundaries = []
     if qualified:
         # Admission happens on the metadata maintenance worker. Wait for
@@ -1982,7 +2135,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 # Empty-table admission can fail before the write loop starts.
                 # Record the same bounded phase diagnostics before teardown.
                 report_failure_phases()
-            state = activated_read(response, shards)
+            state, initial_groups = activation_observation(response, shards)
             if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
                 assert state == "active", (state, response.text[:512])
             probes[state] += 1
@@ -2094,6 +2247,16 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         }
         confirm_batch(api, name, outliers, indexed=False)
 
+    # The terminal trace only covers multi-owner decisions. The empty
+    # ranges fixture writes to one owner. The bounded scan adds one
+    # cross-range batch. Sparse validation writes are always single-owner.
+    seed_decisions = 0 if mode == "empty_ranges" else (n + 4999) // 5000
+    decisions = seed_decisions + rounds + int(mode == "bounded_scan")
+
+    def check_retirement():
+        if qualified and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
+            require_retirement(api, decisions)
+
     # Idle closes may advance logical time without changing any rows.
     # Keep tokens opaque and compare every physical revision separately.
     issued_times = {}
@@ -2168,6 +2331,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 "hourly request failed",
                 response.status_code,
                 keys,
+                f"free_bytes={shutil.disk_usage(api._server.root).free}",
                 diagnostics[-8:],
                 flush=True,
             )
@@ -2190,11 +2354,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         if shards > 1:
             if qualified:
                 instant = result.get("profile", {}).get("statement_read_time")
-                if (
-                    not isinstance(instant, str)
-                    or not instant.isdecimal()
-                    or not 0 < int(instant) < 2**128 - 1
-                ):
+                if not valid_instant(instant):
                     errors.append("missing_logical_read_time")
                 else:
                     token = result["revision_token"]
@@ -2212,29 +2372,19 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             if proof is not None:
                 proof["token"] = result["revision_token"]
             observations = result.get("shard_reads") or []
-            groups = {item["group_id"] for item in observations}
-            if len(groups) != shards or len(observations) != shards:
-                errors.append("missing_shard_proof")
-            for item in observations:
-                observed = item["consistency"]
-                freshness = item["freshness"]
-                if proof is not None:
-                    proof[item["group_id"]] = observed["read_revision"]
-                if (
-                    observed["mode"]
-                    != ("at_least" if minimum is not None else "published")
-                    or (
-                        minimum is not None
-                        and observed["read_revision"] < minimum[item["group_id"]]
-                    )
-                    or (
-                        proof is not None and not writing and not freshness["caught_up"]
-                    )
-                    or observed["read_revision"] > freshness["target_revision"]
-                    or freshness["caught_up"]
-                    != (observed["read_revision"] == freshness["target_revision"])
-                ):
-                    errors.append("invalid_shard_proof")
+            issue = shard_proof_error(
+                observations,
+                shards,
+                "at_least" if minimum is not None else "published",
+                quiet=proof is not None and not writing,
+                minimum=minimum,
+                expected_groups=initial_groups,
+            )
+            if issue:
+                errors.append(issue)
+            elif proof is not None:
+                for item in observations:
+                    proof[item["group_id"]] = item["consistency"]["read_revision"]
         if total["relation"] != "exact" or total["value"] != n:
             errors.append("inexact_total")
         if tagged:
@@ -2447,8 +2597,13 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             # Hit totals come from the rows, never from histogram mass.
             confirm_batch(api, name, {"a_missing": {"other": hours[0]}}, indexed=True)
             n += 1
-            sparse = read(api.s, restrict=False)
+            sparse_cut = {}
+            sparse = read(api.s, restrict=False, proof=sparse_cut)
             assert successful(sparse), sparse
+            if qualified:
+                advances = [sparse_cut[g] - accelerated[g] for g in initial_groups]
+                assert min(advances) >= 0 and advances.count(0) == shards - 1, advances
+            check_retirement()
             return
     if mode == "distributed":
         control = read(api.s, restrict=False)
@@ -2457,8 +2612,10 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     assert successful(quiet), quiet
     if mode == "bounded_scan" and not rounds:
         assert quiet == ("scan_missing_temporal_index",), quiet
+        check_retirement()
         return
     if mode == "backfill" and shards > 1:
+        check_retirement()
         # Index DDL can change the revision domain. Compare both paths
         # inside each stable domain, never recycle a floor across DDL.
         for cycle in range(2):
@@ -2812,14 +2969,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             assert successful(outcome), outcome
             assert same_versions(reopened, final_cut), (reopened, final_cut)
 
-    if qualified and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
-        assert mode in {
-            "distributed",
-            "distributed_fallback",
-            "tagged",
-            "restart_indexed",
-        }
-        require_retirement(api, (n + 4999) // 5000 + rounds)
+    check_retirement()
 
     if measure:
         resource_samples.append(hourly_resources(api._server, "retired"))
@@ -3088,11 +3238,15 @@ def test_ordered_storage_managed_isolation(stateful_api):
                 json=query,
                 timeout=10,
             )
-            if activated_read(probe, 4) == "active":
-                payload = probe.json()
-                result = payload.get("responses", [payload])[0]
-                groups[name] = {int(row["group_id"]) for row in result["shard_reads"]}
+            state, roster = activation_observation(probe, 4)
+            if state == "active":
+                groups[name] = roster
                 break
+            # A migration build can still be serving legacy reads.
+            assert (
+                state == "legacy"
+                and os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh"
+            ), state
             assert time.monotonic() < deadline, name
             time.sleep(0.1)
 
@@ -3162,7 +3316,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
                 json=query,
                 timeout=8,
             )
-            assert activated_read(proof, 4) == "active"
+            assert fresh_roster(proof, 4) == groups[sibling]
         if pending.done():
             check_outcome(pending.result(), released=False)
         evidence += trace.read()
