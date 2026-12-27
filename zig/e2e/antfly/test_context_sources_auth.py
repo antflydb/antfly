@@ -5448,30 +5448,40 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             owner = f"/auth/v1/users/{reader}"
             role = "role:answer-source"
             policy = f"/auth/v1/subjects/{role}/row-filters/{resource}"
-            api.post(f"{owner}/roles", {"role": role})
-            assert api.get(f"{owner}/roles") == [role]
-            assert run(bearer=bearer).json()["generation"] == answer
-            restrictions = []
+            roles = f"{owner}/roles"
+            observer = "answer_observer"
+            _create_user(api, observer, grants)
 
-            def restrict_source(payload):
-                result = reply(payload)
+            def join_role():
+                api.post(roles, {"role": role})
+
+            def leave_role():
+                api.delete(f"{roles}?role={quote(role, safe='')}")
+
+            def restrict_role():
                 api.put(policy, {"term": {"title": "different"}})
-                restrictions.append(True)
-                return result
 
-            def replace_source(payload):
-                # Restoring the exact inherited policy before delivery must
-                # not resurrect a model response from a previous revision.
-                result = restrict_source(payload)
-                api.delete(policy)
-                return result
+            def check_change(restrict, restore, stream):
+                restrictions = []
 
-            for stream in (False, True):
+                def restrict_source(payload):
+                    result = reply(payload)
+                    restrict()
+                    restrictions.append(True)
+                    return result
+
+                def replace_source(payload):
+                    # Restoring the exact inherited policy before delivery must
+                    # not resurrect a model response from a previous revision.
+                    result = restrict_source(payload)
+                    restore()
+                    return result
+
                 generator.reply = restrict_source
-                restrictions.clear()
                 with run(stream, bearer=bearer) as changed:
                     check_blocked(changed, stream)
                 assert restrictions == [True] and not generator.errors, generator.errors
+                assert api.get(roles) == [role]
                 assert api.get(f"{owner}/row-filters") == []
                 public = requests.get(
                     api.url + "/tables/answers/documents/doc:a?fields=body",
@@ -5484,7 +5494,17 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                 for headers in (bearer, None):
                     check_blocked(run(bearer=headers), False)
                 assert restrictions == [True] and not generator.errors, generator.errors
-                api.delete(policy)
+                # The same ranked source remains visible to another reader.
+                visible = requests.post(
+                    api.url + "/tables/answers/query",
+                    auth=(observer, observer),
+                    json={k: v for k, v in query.items() if k != "table"},
+                    timeout=15,
+                )
+                assert visible.status_code == 200, visible.text
+                other_hits = visible.json()["responses"][0]["hits"]["hits"]
+                assert [hit["_id"] for hit in other_hits] == [hits[0]["_id"]]
+                restore()
                 generator.reply = replace_source
                 restrictions.clear()
                 with run(stream, bearer=bearer) as changed:
@@ -5492,6 +5512,21 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                 assert restrictions == [True] and not generator.errors, generator.errors
                 generator.reply = reply
                 assert run(bearer=bearer).json()["generation"] == answer
+
+            join_role()
+            assert api.get(roles) == [role]
+            assert run(bearer=bearer).json()["generation"] == answer
+            for stream in (False, True):
+                check_change(restrict_role, lambda: api.delete(policy), stream)
+
+            # Now keep the role filter fixed. Membership alone changes while
+            # a response is pending, including a join/leave in one model call.
+            restrict_role()
+            leave_role()
+            assert run(bearer=bearer).json()["generation"] == answer
+            for stream in (False, True):
+                check_change(join_role, leave_role, stream)
+                assert api.get(roles) == []
 
 
 @pytest.mark.e2e_resource("antfly_process")
