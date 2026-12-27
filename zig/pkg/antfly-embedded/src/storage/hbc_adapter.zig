@@ -186,6 +186,8 @@ const PostingReadPolicy = struct {
     hot_limit: usize = 0,
     refill: bool = false,
     sample: bool = false,
+    selected: bool = false,
+    adaptive: bool = false,
 
     fn current() @This() {
         const perf = @import("dense_perf_experiments.zig");
@@ -194,6 +196,8 @@ const PostingReadPolicy = struct {
             .hot_limit = hotPostingLimit(),
             .refill = refill,
             .sample = refill and perf.enabled("ANTFLY_EXPERIMENT_SAMPLE_POSTING_RESIDENCY"),
+            .selected = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_SELECTED_POSTING_READS"),
+            .adaptive = builtin.os.tag == .linux and perf.enabled("ANTFLY_EXPERIMENT_ADAPTIVE_POSTING_READS"),
         };
     }
 
@@ -201,6 +205,8 @@ const PostingReadPolicy = struct {
         directory.mapped_checksum_reads = mapped;
         directory.refill_evicted = mapped and self.refill;
         directory.sample_refill = directory.refill_evicted and self.sample;
+        directory.selected_reads = mapped and (self.selected or self.adaptive);
+        directory.adaptive_reads = mapped and self.adaptive;
         if (mapped) directory.enableHotLeaves(self.hot_limit);
     }
 };
@@ -17049,6 +17055,7 @@ pub const HBCIndex = struct {
         }
         base_reclaimer.reclaimObserved();
         const quantized_finish = try quantized_directory.finish(sink);
+        sink.retainCompletedRange(quantized_finish.offset, quantized_finish.len, foreground_manager, .postings);
         if (test_replica) std.debug.print("checkpoint_replica sequence={} attempts={} hits={} encoded={} hinted={}\n", .{ covered_source_sequence, replica.attempts, replica.hits, replica.encoded, replica.hinted });
         std.log.info("dense checkpoint encoded row reuse sequence={} enabled={} reused_rows={} reused_bytes={} scan_bytes={}", .{
             covered_source_sequence, reuse_rows, reused_rows, reused_bytes, quantized_finish.len,
@@ -18109,6 +18116,7 @@ pub const HBCIndex = struct {
                 }
             }
             const quantized_finish = try quantized.finish(sink);
+            sink.retainCompletedRange(quantized_finish.offset, quantized_finish.len, self.resource_manager, .postings);
             try writer.appendWrittenValueAt(sink, 0, .quantized_directory, sequence, quantized_finish.offset, quantized_finish.len, quantized_finish.outer_checksum);
         }
 
@@ -24133,6 +24141,21 @@ pub const HBCIndex = struct {
             reused = false;
             var permit = try resource_manager_mod.StorageIo.acquireFor(self.resource_manager, resource_manager_mod.StorageIo.current, self.runtimeIo());
             defer permit.release();
+            var selected = directory.selected_reads and !refill_checked and directory.pending.len != 0;
+            if (comptime @TypeOf(txn) == *vectorindex_store.NamespaceReadTxn) {
+                if (selected and directory.adaptive_reads)
+                    selected = vectorindex_quantized_directory.VerifiedReader.clusteredSelection(&txn.posting_density, handle.entry_index);
+            }
+            if (selected) {
+                const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
+                if (root.retained_segments.len != 0) {
+                    if (root.retained_segments[0].borrowMapping()) |mapping| {
+                        const bytes = try directory.readSelected(self.alloc, handle.entry_index, mapping, self.runtimeIo());
+                        if (builtin.is_test and bytes != 0 and platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO"))
+                            std.debug.print("passage_selected_read bytes={d}\n", .{bytes});
+                    }
+                }
+            }
             const probe = RefillProbe.init(txn, directory.sample_refill, false);
             var hint = if (!refill_checked and probe.sample()) directory.adviseEvicted(handle.entry_index) else @as(vectorindex_quantized_directory.ReadHint, .{});
             if (hint.bytes != 0) probe.miss();
@@ -25719,7 +25742,11 @@ pub const HBCIndex = struct {
                 try s.artifact.readAllAt(out, s.start + offset);
             }
         };
-        const span = @import("dense_perf_experiments.zig").orderedPostingSpan();
+        const maximum = @import("dense_perf_experiments.zig").orderedPostingSpan();
+        const span = if (dir.adaptive_reads)
+            vectorindex_quantized_directory.VerifiedReader.selectedSpan(maximum, count, selected.?.count())
+        else
+            maximum;
         const source = Source{ .artifact = mapping, .start = base - origin, .request = &req, .manager = self.resource_manager, .io = self.runtimeIo() };
         const ordered = try self.readPostingExtents(lease, dir, &selected.?, req, source, span);
         if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });

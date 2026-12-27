@@ -112,6 +112,30 @@ pub const AtomicWriteSink = struct {
         return true;
     }
 
+    /// Exclude already written bytes from the next clean-page discard.
+    /// Never read pages back or extend the writeback window. The range must
+    /// follow any existing edge hints and be in the undrained suffix.
+    pub fn retainCompletedRange(self: *AtomicWriteSink, offset: usize, size: usize, manager: anytype, comptime kind: @import("../lifetime_memory.zig").Output) void {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable or size == 0) return;
+        const rm = manager orelse return;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        if (!native.cache_intent.discardClean() or offset > native.bytes_written or size > native.bytes_written - offset) return;
+        const page = std.heap.pageSize();
+        const start = @max(native.edges.drained, std.mem.alignBackward(usize, offset, page));
+        const end = offset + size;
+        if (start >= end or end > std.math.maxInt(usize) - page) return;
+        if (native.edges.keep.items.len > native.edges.cursor and native.edges.keep.items[native.edges.keep.items.len - 1].start > start) return;
+        // Large runs can span multiple drains. Retain at most the suffix
+        // containing the new directory, without displacing reserved edges.
+        const stop = std.mem.alignForward(usize, end, page);
+        const available = std.mem.alignBackward(usize, native.edges.remaining -| native.edges.reserved, page);
+        const bytes = @min(stop - start, available, @import("../lifetime_memory.zig").output_burst);
+        if (bytes == 0 or !rm.lifetimes.admitOutput(kind, bytes)) return;
+        native.edges.note(native.allocator, stop - bytes, bytes, bytes, page);
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO"))
+            std.debug.print("passage_output_admission kind={s} bytes={d}\n", .{ @tagName(kind), bytes });
+    }
+
     pub fn capEdgeBudgetForTest(self: *AtomicWriteSink, limit: usize) void {
         if (!builtin.is_test) @compileError("test-only edge pressure");
         if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return;
@@ -5406,6 +5430,49 @@ test "cold sequential reader capacity preserves output and persistent admission"
     // Capacity four reserves two descriptors for lifetime locks and one for
     // the compaction output, leaving exactly one private input descriptor.
     try std.testing.expectEqual(@as(usize, 1), native.storage().coldSequentialReaderCapacity());
+}
+
+test "checkpoint patch window finished ranges are limited to undrained pages and decline under pressure" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("storage");
+    defer tmp.cleanup();
+    var native = try NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}-output-{d}", .{ tmp.path(), atomic_write_nonce.fetchAdd(1, .monotonic) });
+    var writer = try native.storage().beginAtomicWrite(alloc, path);
+    defer writer.abort();
+    writer.setCacheIntent(.cold_sequential);
+    const page = std.heap.pageSize();
+    const data = try alloc.alloc(u8, 4 * page);
+    defer alloc.free(data);
+    @memset(data, 1);
+    try writer.appendSlice(data);
+    const TestManager = struct { lifetimes: @import("../lifetime_memory.zig").Ledger };
+    var manager: TestManager = .{ .lifetimes = .{ .retain_postings = true } };
+    const opt: ?*TestManager = &manager;
+    const sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
+    sink.edges.drained = page;
+    writer.retainCompletedRange(0, data.len + 1, opt, .postings);
+    writer.retainCompletedRange(0, page, opt, .postings);
+    manager.lifetimes.pressured.store(true, .monotonic);
+    writer.retainCompletedRange(0, data.len, opt, .postings);
+    try std.testing.expectEqual(0, writer.retainedEdgeBytes());
+    manager.lifetimes.pressured.store(false, .monotonic);
+    writer.retainCompletedRange(0, data.len - page, opt, .postings);
+    try std.testing.expectEqual(2 * page, writer.retainedEdgeBytes());
+    const discard = sink.edges.nextDiscard(data.len).?;
+    try std.testing.expectEqual(3 * page, discard.start);
+    try std.testing.expectEqual(data.len, discard.end);
+    try writer.appendSlice(data);
+    sink.edges.remaining = page;
+    writer.retainCompletedRange(0, writer.len(), opt, .postings);
+    try std.testing.expectEqual(3 * page, writer.retainedEdgeBytes());
+    const older = sink.edges.nextDiscard(writer.len()).?;
+    try std.testing.expectEqual(data.len, older.start);
+    try std.testing.expectEqual(writer.len() - page, older.end);
+    try std.testing.expectEqual(null, sink.edges.nextDiscard(writer.len()));
 }
 
 test "native atomic write sink bounds dirty cached sequential output" {

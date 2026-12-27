@@ -90,6 +90,57 @@ pub const RecentBlocks = struct {
     tags: [64]std.atomic.Value(u32) = @splat(.init(0)),
 };
 
+/// Limit how quickly streaming writers can leave clean pages behind. This
+/// is an advisory rate, never a reservation of memory. The kernel can evict
+/// the pages immediately. Use one counter per output class across all DBs.
+/// The counter represents the time at which the charged bytes have drained.
+pub const output_burst = 16 * MiB;
+const OutputBudget = struct {
+    const burst = output_burst;
+    const refill = 2 * MiB; // bytes per second
+    until_ns: Atomic = .init(0),
+
+    fn take(self: *@This(), now: u64, bytes: usize) bool {
+        if (bytes == 0 or bytes > burst) return false;
+        const cost = (@as(u64, bytes) * std.time.ns_per_s + refill - 1) / refill;
+        const limit = now +| (burst / refill * std.time.ns_per_s);
+        var seen = self.until_ns.load(.monotonic);
+        while (true) {
+            const start = @max(now, seen);
+            if (limit -| start < cost) return false;
+            seen = self.until_ns.cmpxchgWeak(seen, start + cost, .monotonic, .monotonic) orelse return true;
+        }
+    }
+};
+
+pub const Output = enum { postings, tables };
+var output_budgets: [2]OutputBudget = @splat(.{});
+
+test "lifetime pressure output admission declines both writers under pressure" {
+    var ledger = Ledger{};
+    try std.testing.expect(!ledger.admitOutput(.tables, 4096));
+    try std.testing.expect(!ledger.admitOutput(.postings, 4096));
+    ledger.retain_postings = true;
+    ledger.retain_tables = true;
+    ledger.pressured.store(true, .release);
+    try std.testing.expect(!ledger.admitOutput(.tables, 4096));
+    try std.testing.expect(!ledger.admitOutput(.postings, 4096));
+}
+
+test "lifetime pressure output admission limits bursts and recovers without timers" {
+    var budget: OutputBudget = .{};
+    const now = std.time.ns_per_s;
+    try std.testing.expect(!budget.take(now, 0));
+    try std.testing.expect(!budget.take(now, OutputBudget.burst + 1));
+    try std.testing.expect(budget.take(now, 12 * MiB));
+    try std.testing.expect(!budget.take(now, 5 * MiB));
+    try std.testing.expect(budget.take(now, 4 * MiB));
+    try std.testing.expect(!budget.take(now, 1));
+    try std.testing.expect(budget.take(2 * now, 2 * MiB));
+    try std.testing.expect(!budget.take(now, 1));
+    try std.testing.expect(budget.take(60 * now, OutputBudget.burst));
+}
+
 pub const Ledger = struct {
     events: [events_len]Atomic = @splat(.init(0)),
     // Only the sampler writes this timestamp. Expiry never mutates a
@@ -98,6 +149,8 @@ pub const Ledger = struct {
     admission_level: Atomic = .init(0),
     adaptive_blocks: bool = false,
     merge_scratch: bool = false,
+    retain_postings: bool = false,
+    retain_tables: bool = false,
     // Only the synthetic observer can opt its counting wrapper into the
     // separate page ledger. Never bypass a quota or failing allocator.
     test_merge_parent: if (builtin.is_test) ?Allocator else void = if (builtin.is_test) null else {},
@@ -118,6 +171,8 @@ pub const Ledger = struct {
             .io_signal = perf.enabled("ANTFLY_EXPERIMENT_IO_PRESSURE"),
             .adaptive_blocks = perf.enabled("ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"),
             .merge_scratch = perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"),
+            .retain_postings = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES"),
+            .retain_tables = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES"),
             .flex_windows = perf.enabled("ANTFLY_EXPERIMENT_FLEX_REPLAY"),
             .enabled = .{
                 perf.enabledOverride("ANTFLY_EXPERIMENT_CONSTRUCTION_SCRATCH") orelse all,
@@ -139,6 +194,15 @@ pub const Ledger = struct {
 
     pub fn underPressure(self: *const Ledger) bool {
         return self.pressured.load(.monotonic) and self.freshAt(@import("antfly_platform").time.monotonicNs());
+    }
+
+    pub fn admitOutput(self: *const Ledger, kind: Output, bytes: usize) bool {
+        if (builtin.os.tag != .linux or self.underPressure()) return false;
+        if (!(switch (kind) {
+            .postings => self.retain_postings,
+            .tables => self.retain_tables,
+        })) return false;
+        return output_budgets[@backingInt(kind)].take(@import("antfly_platform").time.monotonicNs(), bytes);
     }
 
     pub fn blockAdmissionLevel(self: *const Ledger) u64 {
