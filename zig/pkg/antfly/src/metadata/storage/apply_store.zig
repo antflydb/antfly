@@ -9377,6 +9377,111 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedReadVerifierTxn(&txn, group, identity, activation));
     }
 
+    // Exercise the catalog receipt path against the actual journal. Only
+    // consensus is replaced here. A repeat must observe the exact durable
+    // result without proposing a command or waiting on a synthetic receipt.
+    const SourceCatalog = struct {
+        const Context = @import("antfly_local_sources").api_operation.RequestContext;
+        metadata_group_id: u64,
+        store: *ApplyStore,
+        locked: bool = false,
+        proposals: u64 = 0,
+        waits: u64 = 0,
+
+        pub fn ensureTableTopologyProtocolReadyWithContext(_: *@This(), _: Context, required: u16) !u16 {
+            try std.testing.expectEqual(ProofPolicy.index_publication.version(), required);
+            return required;
+        }
+        pub fn ensureLinearizableReadWithContext(self: *@This(), _: Context) !void {
+            try std.testing.expect(!self.locked);
+        }
+        pub fn lockCatalogMutation(self: *@This()) void {
+            std.debug.assert(!self.locked);
+            self.locked = true;
+        }
+        pub fn unlockCatalogMutation(self: *@This()) void {
+            std.debug.assert(self.locked);
+            self.locked = false;
+        }
+        pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: Context, _: u16) !void {
+            try std.testing.expect(self.locked);
+        }
+        pub fn projectedStore(self: *@This()) ?*ApplyStore {
+            return self.store;
+        }
+        pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: TransitionCommand) !u64 {
+            try std.testing.expect(self.locked);
+            try std.testing.expect(if (self.proposals == 0) command == .accept_relational_index_delivery else command == .complete_relational_index_source);
+            try self.store.applyStandaloneCommand(self.metadata_group_id, command);
+            self.proposals += 1;
+            return self.proposals;
+        }
+        pub fn waitForTransitionAppliedWithContext(self: *@This(), receipt: u64, _: Context) !void {
+            try std.testing.expect(!self.locked);
+            try std.testing.expectEqual(self.waits + 1, receipt);
+            self.waits += 1;
+        }
+
+        fn submitAndReplay(self: *@This(), comptime submit: anytype, request: anytype) !index_delivery.Status {
+            const a = std.testing.allocator;
+            const context: Context = .{ .index_publication_authority = true };
+            const expected = self.proposals + 1;
+            const first = try submit(self, a, context, request);
+            defer a.free(first);
+            try std.testing.expectEqual(expected, self.proposals);
+            try std.testing.expectEqual(expected, self.waits);
+            const replay = try submit(self, a, context, request);
+            defer a.free(replay);
+            try std.testing.expectEqualStrings(first, replay);
+            // Even a replay must read back the journal and respect the
+            // outstanding standby effect before reporting success.
+            const pending = ApplyStore.metadata_hot_standby.outbox_key;
+            try self.store.store.put(pending, "pending-test-effect");
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, submit(self, a, context, request));
+            try self.store.store.delete(pending);
+            try std.testing.expect(!self.locked);
+            try std.testing.expectEqual(expected, self.proposals);
+            try std.testing.expectEqual(expected, self.waits);
+            var decoded = try std.json.parseFromSlice(index_delivery.Status, a, first, .{});
+            defer decoded.deinit();
+            return decoded.value;
+        }
+    };
+
+    fn testSourceCatalog(scratch: std.mem.Allocator, group: u64, initial: []const u8, activation: []const u8, enrollment: []const u8, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity, legacy: @import("../relational_index/source_delivery.zig").Signed) !void {
+        const operations = @import("../../system_catalog/operations.zig");
+        const Source = @import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream;
+        const a = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/source-catalog", .{tmp.sub_path});
+        var clone = try ApplyStore.init(a, .{ .root_dir = path });
+        defer clone.deinit();
+        try std.testing.expect(try clone.snapshotBuilder().installSnapshot(a, group, 100, initial));
+        try clone.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+        try clone.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrollment });
+        var svc: SourceCatalog = .{ .metadata_group_id = group, .store = &clone };
+
+        var part = legacy.data.parts.items[0];
+        try part.target.countersign(scratch, pq);
+        var signed = legacy;
+        signed.data.parts.items = &.{part};
+        const digest = try signed.data.digest();
+        signed.proof = try signed.proof.sign(root, digest);
+        signed.closure_mldsa87 = try @import("../hybrid_proof.zig").signAlloc(.index_source_closure, scratch, pq, signed.proof, digest, digest);
+        const request: index_delivery.Request = .{ .signed = signed };
+        const accepted = try svc.submitAndReplay(operations.acceptRelationalIndexSource, request);
+        try std.testing.expect(try accepted.isAccepted(request));
+        try std.testing.expect(!accepted.completed);
+
+        const record: Source.Consumption = .{ .accepted = accepted.head.?.accepted(), .header = signed.data.header, .position = .{ .raft = .{ .term = 2, .index = 9 } }, .previous_digest = @splat(0) };
+        var consumed = try index_delivery.Consumed.fromRecord(record, try signed.proof.sign(root, try record.prefix().digest()));
+        try consumed.countersign(scratch, pq);
+        const completion: index_delivery.CompletionRequest = .{ .query = index_delivery.Query.from(request), .consumed = consumed };
+        const completed = try svc.submitAndReplay(operations.completeRelationalIndexSource, completion);
+        try std.testing.expect(try completed.isCompleted(completion));
+    }
+
     fn testRaftSourceAcceptance(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof, activate_pq: bool) !void {
         const local = @import("antfly_local_sources");
         const control = local.storage_db_relational_index_owner_control;
@@ -9449,8 +9554,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const http = @import("../../api/store_root_enrollment_http.zig");
             const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, proof.identity, root, pq), .{});
             const activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version, .incarnation = proof.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
-            try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), try std.json.Stringify.valueAlloc(a, activation, .{}));
-            try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
+            const activation_bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
+            const enrollment_bytes = try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{});
+            try testSourceCatalog(a, group, initial, activation_bytes, enrollment_bytes, root, &pq, signed);
+            try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), activation_bytes);
+            try store.applyStoreRootEnrollmentTxn(&txn, group, enrollment_bytes);
             const source_key = try index_delivery.sourceKey(&buf, group, head.table_id, owner.owner.ordinal);
             const stripped = try index_delivery.SourceRecord.completed(a, accepted.source_bytes.?, consumed);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, stripped));

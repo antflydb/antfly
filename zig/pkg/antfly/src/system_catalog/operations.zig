@@ -2263,7 +2263,7 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     const receipt = if (preflight.submit) try svc.proposeTransitionCommandWithReceipt(.{ .accept_relational_index_delivery = bytes }) else null;
     svc.unlockCatalogMutation();
     gate_held = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
+    if (receipt) |pending| try commit_receipt.awaitReceipt(svc, context, pending, .workflow);
     const observed = store.relationalIndexSourceAcceptanceStatusJson(alloc, svc.metadata_group_id, journal.Query.from(request)) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
     var parsed = std.json.parseFromSlice(journal.Status, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
@@ -2292,7 +2292,7 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     const receipt = if (preflight.submit) try svc.proposeTransitionCommandWithReceipt(.{ .complete_relational_index_source = bytes }) else null;
     svc.unlockCatalogMutation();
     gate_held = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
+    if (receipt) |pending| try commit_receipt.awaitReceipt(svc, context, pending, .workflow);
     const observed = store.relationalIndexSourceAcceptanceStatusJson(alloc, svc.metadata_group_id, request.query) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
     var parsed = std.json.parseFromSlice(journal.Status, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
