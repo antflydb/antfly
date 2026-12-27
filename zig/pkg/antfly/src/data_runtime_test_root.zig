@@ -185,7 +185,16 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
     try std.testing.expectEqual(.none, (try Server.raftBatchRequirements(a, prepared)).seed_preparation);
     var vote = seeded;
     vote.transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } };
-    try std.testing.expectEqual(.explicit, (try Server.raftBatchRequirements(a, vote)).seed_preparation);
+    try std.testing.expectEqual(.vote, (try Server.raftBatchRequirements(a, vote)).seed_preparation);
+    var repair: Request = .{
+        .transaction = vote.transaction,
+        .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .set, .path = "_artifacts.pages", .value_json = "{}" }} }},
+        .predicates = &.{.{ .key = "doc", .expected_version = 1 }},
+    };
+    try std.testing.expectEqual(.vote, (try Server.sharedBatchRequirements(a, repair)).seed_preparation);
+    try std.testing.expectEqual(.vote, (try Server.raftBatchRequirements(a, repair)).seed_preparation);
+    repair.prepared_enrichments_json = "{\"version\":1,\"mode\":\"seeds\"}";
+    try std.testing.expectEqual(.none, (try Server.raftBatchRequirements(a, repair)).seed_preparation);
     vote.transaction.?.prepare.source_purpose = @splat(2);
     try std.testing.expectEqual(.none, (try Server.raftBatchRequirements(a, vote)).seed_preparation);
     vote.transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .committed, .commit_version = 1 } };

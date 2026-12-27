@@ -2662,7 +2662,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .cleanup => if (work_token == null or req.sync_level != .write) return error.ShardWorkChanged,
                 }
             } else try requireRows(req);
-            const minimum = try requiredBatchProtocol(a, req);
+            const requirements = try batchRequirements(a, req);
+            const minimum = requirements.version;
             // Activate the final receipt format while all voters can still
             // accept the merge. Cleanup can then run on a cold majority.
             var required_protocol = if (private_control) |control| blk: {
@@ -2691,7 +2692,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
-            if (req.commit_requires == .direct_enrichments) {
+            // A seed vote needs the same ordered read barrier and frozen
+            // effects as a direct vote. Resolution has only resolved rows.
+            if (req.commit_requires == .direct_enrichments or requirements.seed_preparation == .vote) {
                 if (self.binding.native_first) return error.CommitRequirementUnavailable;
                 if (req.prepared_enrichments_json == null) {
                     if (comptime !linked_storage) return error.CommitRequirementUnavailable;
@@ -3885,13 +3888,13 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         } };
         const a = std.testing.allocator;
         try std.testing.expect(!isDagActivationCommand(req));
-        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
-        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.caption_selection_protocol;
-        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.content_aware_ocr_protocol;
-        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
     }
 
     test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
@@ -4688,11 +4691,10 @@ test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed co
     try std.testing.expectError(error.InvalidBatchRequest, validatePolicyControl(req, fence));
 }
 
-fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
-    return protocol.withExactEnvelopeFloor(
-        try runtime.DataServer.requiredSharedBatchProtocolVersion(a, req),
-        local.api_internal_batch.requiresExactPrepareProtocol(req),
-    ).?;
+fn batchRequirements(a: std.mem.Allocator, req: types.BatchRequest) !runtime.DataServer.RaftBatchRequirements {
+    var requirements = try runtime.DataServer.sharedBatchRequirements(a, req);
+    requirements.version = protocol.withExactEnvelopeFloor(requirements.version, local.api_internal_batch.requiresExactPrepareProtocol(req)).?;
+    return requirements;
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {

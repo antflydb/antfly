@@ -918,7 +918,12 @@ def test_pdf_transcript_edit_republishes_without_reader(
             batch,
             {"transforms": [transform], "sync_level": "write"},
         )
-        assert not result.ok or result.json().get("errors"), result.text[:300]
+        # An invalid or stale seed must be rejected before a commit
+        # decision. An ambiguous outcome can strand the participant.
+        assert result.status_code in (400, 409) or (
+            result.ok and result.json().get("errors")
+        ), result.text[:300]
+        assert "transaction_outcome_unknown" not in result.text, result.text[:300]
 
     rejected()
     transform["expected_version"] = version

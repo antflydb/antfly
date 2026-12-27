@@ -28521,9 +28521,11 @@ pub const DataServer = struct {
         return @import("antfly_local_sources").storage_db_artifact_seeds.hasExplicitMembers(alloc, req);
     }
 
-    const RaftBatchRequirements = struct {
+    pub const RaftBatchRequirements = struct {
         version: u16,
-        seed_preparation: enum { none, explicit, check_mappings },
+        // Resolution has no original transforms or predicates. A seed
+        // vote must persist the admitted effects before voting to commit.
+        seed_preparation: enum { none, explicit, vote, check_mappings },
     };
 
     /// The request shapes a leader may prepare seeds for. Seeds that come only
@@ -28739,7 +28741,7 @@ pub const DataServer = struct {
         return result;
     }
 
-    fn sharedBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
+    pub fn sharedBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
         const protocol = @import("../common/data_raft_protocol.zig");
@@ -28815,7 +28817,7 @@ pub const DataServer = struct {
         }
         return .{
             .version = required,
-            .seed_preparation = if (!candidate) .none else if (explicit_seeds) .explicit else .check_mappings,
+            .seed_preparation = if (!candidate) .none else if (!explicit_seeds) .check_mappings else if (req.transaction != null) .vote else .explicit,
         };
     }
 
@@ -30692,8 +30694,9 @@ pub const DataServer = struct {
 
     /// One proposal's leader seed preparation (#1791).
     const SeedPreparationAttempt = struct {
-        /// Cleared for the last attempt, which accepts the seeds at apply.
+        /// An ordinary write can accept its seeds at apply on the last attempt.
         allowed: bool = true,
+        required_vote: bool = false,
         /// This server started preparing the write as its leader.
         started: bool = false,
         /// The preparation itself is running: nothing has been proposed.
@@ -30735,10 +30738,9 @@ pub const DataServer = struct {
         return error.TopologyChanged;
     }
 
-    /// Leader seed preparation is an optimization, never a precondition of the
-    /// write: a write whose preparation lost a race is prepared again, then
-    /// proposed without a packet so its seeds are accepted at apply. A
-    /// conflict the request itself asked for repeats there and is reported.
+    /// Retry an invalidated packet within the original proposal deadline.
+    /// Only ordinary batches can perform first-time seed validation at apply.
+    /// A participant must report conflicts while the coordinator can abort.
     fn proposeRaftBatchGroupWithLeaderWait(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -30794,6 +30796,9 @@ pub const DataServer = struct {
             const remaining_ns = if (deadline_ns) |deadline| deadline -| self.dataRaftMonotonicNs() else leader_wait_ns;
             if (route.local_write) |observed| observed.* = .{};
             return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
+                // A rejected prepare cannot fall back to an unvalidated
+                // intent. Reprepare only a packet invalidated after capture.
+                if (seeds.required_vote and (seeds.preparing or attempts + 1 >= max_seed_preparations)) return err;
                 const unavailable = seeds.preparing and SeedPreparationAttempt.unavailable(err);
                 if (unavailable) can_prepare = false;
                 if (!unavailable and (!seeds.started or !SeedPreparationAttempt.raced(err))) return err;
@@ -30958,6 +30963,7 @@ pub const DataServer = struct {
         var proposal_req = req;
         const protocol = @import("../common/data_raft_protocol.zig");
         const requirements = try raftBatchRequirements(alloc, req);
+        seeds.required_vote = requirements.seed_preparation == .vote;
         var minimum_protocol_version = protocol.withExactEnvelopeFloor(
             requirements.version,
             @import("antfly_local_sources").api_internal_batch.requiresExactPrepareProtocol(req),
@@ -31126,12 +31132,12 @@ pub const DataServer = struct {
                         required_protocol_version = protocol.batch_context_inherited_rows_protocol_version;
                     }
                 }
-                // Leader seed preparation is an optional upgrade: without it
-                // every replica accepts the seeds at apply, as before.
+                // Explicit seed votes require leader preparation. Ordinary
+                // writes retain their apply-time fallback on contention.
                 if (comptime linked_storage) {
                     if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and switch (requirements.seed_preparation) {
                         .none => false,
-                        .explicit => true,
+                        .explicit, .vote => true,
                         .check_mappings => seedMappingsSignal(self, group_id, table_name),
                     };
                     if (seed_preparation.?)
@@ -31259,8 +31265,7 @@ pub const DataServer = struct {
                 }
                 // Leader seed preparation (#1791): accept the write's seeds once,
                 // here, without inference, and propose the accepted output.
-                // Only when every applying peer decodes the packet; otherwise
-                // replicas keep accepting the seeds at apply.
+                // Only when every applying peer decodes the packet.
                 if (comptime linked_storage) if (seed_preparation orelse false) if (req.prepared_enrichments_json == null) if (protocol_activation_entry) |activation| {
                     const seed_version = @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
                     if (activation.protocol_version.load(.acquire) >= seed_version or protocol_preflight.activatable_version >= seed_version or activation.pending_version.load(.acquire) >= seed_version) {
@@ -31281,6 +31286,8 @@ pub const DataServer = struct {
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
                     }
                 };
+                if (seeds.required_vote and req.prepared_enrichments_json == null)
+                    return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
                 // A mapping can first become visible in the pinned plan.
                 // Raise the mandatory floor before append. If the first probe
                 // was for a lower version, keep the prepared bytes and retry
