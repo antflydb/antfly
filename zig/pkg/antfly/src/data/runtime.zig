@@ -48914,7 +48914,7 @@ const RemoteMetadataSource = struct {
         });
     }
 
-    fn fetchSnapshotWithBudget(
+    pub fn fetchSnapshotWithBudget(
         self: *RemoteMetadataSource,
         budget: antfly.metadata_http_client.RequestBudget,
     ) !antfly.metadata_api.AdminSnapshot {
@@ -76912,6 +76912,8 @@ fn consumerTests() type {
             defer source.deinit();
 
             const status = source.statusSource();
+            const features = antfly.metadata_api.catalog_capabilities;
+            try std.testing.expectEqual(features.legacy, features.advertised(status));
             try std.testing.expect(!status.supports(.object_tables));
             try std.testing.expect(status.supports(.sql_command_ownership));
             var executor = Executor{};
@@ -76934,6 +76936,7 @@ fn consumerTests() type {
                 RemoteMetadataSource.RoutingProtocol.compact_v2,
                 try source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expectEqual(features.hosted(false), features.advertised(status));
             try std.testing.expect(status.supports(.object_tables));
             try std.testing.expect(!status.supports(.sql_command_ownership));
             executor.advertised = antfly.metadata_api.catalog_capabilities.hosted(true);
@@ -76957,6 +76960,7 @@ fn consumerTests() type {
                 RemoteMetadataSource.RoutingProtocol.compact_v2,
                 try source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expectEqual(features.hosted(true), features.advertised(status));
             try std.testing.expect(status.supports(.sql_command_ownership));
             try std.testing.expectEqual(@as(usize, 3), executor.calls);
 
@@ -76967,6 +76971,7 @@ fn consumerTests() type {
                 error.MetadataRoutingProtocolIncompatible,
                 source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expectEqual(@as(u32, 0), features.advertised(status));
             try std.testing.expect(!status.supports(.sql_command_ownership));
             try std.testing.expect(!status.supports(.object_tables));
             try std.testing.expectEqual(@as(usize, 4), executor.calls);

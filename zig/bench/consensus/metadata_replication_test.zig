@@ -1147,6 +1147,13 @@ test "QuePaxa HTTP fences privacy publication when ownership returns to the orig
     const hosted = antfly.metadata.quepaxa_catalog_http.catalogStatusSource(&first, true);
     try std.testing.expectEqual(features.hosted(true), features.advertised(hosted));
     try std.testing.expectEqual(features.hosted(false), features.advertised(source));
+    // Both hosted profiles use the ordinary catalog dispatcher for join
+    // finalizer hints. Shared handlers are exercised against real voters.
+    try std.testing.expect(try hosted.upsertJoinShuffleLease(.{ .job_id = 17, .owner_group_id = 29, .expires_at_ms = std.math.maxInt(u64) }));
+    const hint = (try source.getJoinShuffleLease(17)).?;
+    try std.testing.expectEqual(@as(u64, 29), hint.owner_group_id);
+    try std.testing.expect(try source.removeJoinShuffleLease(17));
+    try std.testing.expectEqual(null, try hosted.getJoinShuffleLease(17));
     const paused = (try source.privacyAuthority()).?;
     try std.testing.expectEqualDeep(owner, paused.replicated);
     const successor = try second.claimWork(paused.generation());

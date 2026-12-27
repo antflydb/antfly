@@ -70,15 +70,37 @@ pub fn hosted(command_ownership: bool) u32 {
 /// Never infer support for future features from an absent field.
 pub const legacy: u32 = 0x79ff;
 
+pub const Surface = enum { service, hosted, gateway };
+
+/// Each new optional application callback must be present on every production
+/// surface. Exceptions are transport or deployment hooks with different roles.
+fn required(comptime surface: Surface, comptime name: []const u8) bool {
+    // Standalone may migrate a local vector store or wait for HA replay.
+    inline for (.{ "begin_vector_migration_command", "end_vector_migration_command", "publish_vector_migration_table", "replication_sources_supported", "acknowledge_catalog_replay" }) |local| {
+        if (std.mem.eql(u8, name, local)) return false;
+    }
+    // A data gateway forwards the request. Only the catalog executes a
+    // privacy job, checks its authority and drives local maintenance.
+    if (std.mem.eql(u8, name, "privacy_mutation")) return surface == .gateway;
+    inline for (.{ "privacy_authority", "privacy_work", "replace_privacy_definition", "run_round" }) |local| {
+        if (std.mem.eql(u8, name, local)) return surface != .gateway;
+    }
+    // The in-process test/service adapter has no public control listener.
+    if (std.mem.eql(u8, name, "control_snapshot")) return surface != .service;
+    return true;
+}
+
 /// Both the remote client and local services bind this same vtable. Test
 /// doubles can continue to declare just the capabilities they implement.
-pub fn bind(comptime VTable: type, comptime bits: u32, comptime callbacks: VTable) VTable {
+pub fn bind(comptime VTable: type, comptime surface: Surface, comptime bits: u32, comptime callbacks: VTable) VTable {
     @setEvalBranchQuota(80_000);
-    var result = callbacks;
+    var result = @import("catalog_client.zig").complete(callbacks);
     inline for (@typeInfo(VTable).@"struct".field_names) |field| {
         if (comptime std.mem.startsWith(u8, field, "supports_") or std.mem.eql(u8, field, "tracks_sql_submission")) {
             const key = if (comptime std.mem.startsWith(u8, field, "supports_")) field["supports_".len..] else field;
             if (!@hasField(Feature, key)) @compileError("unregistered catalog capability: " ++ field);
+        } else if (comptime @typeInfo(@FieldType(VTable, field)) == .optional and required(surface, field)) {
+            if (@field(result, field) == null) @compileError(@tagName(surface) ++ " missing catalog callback: " ++ field);
         }
     }
     inline for (@typeInfo(Feature).@"enum".field_names) |field| {

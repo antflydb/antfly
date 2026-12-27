@@ -158,5 +158,13 @@ pub fn bind(comptime VTable: type, comptime Session: type, comptime host: VTable
     methods.restore_table_with_context = Binding.restoreTableWithContext;
     methods.sync_restore_progress = Binding.progress;
     methods.extension_mutation = extension_operations.forService(Session);
+    // A protocol adapter may provide primitives. Shared callbacks cannot
+    // be overridden or silently replaced while installing the public API.
+    inline for (@typeInfo(VTable).@"struct".field_names) |field| {
+        if (comptime @typeInfo(@FieldType(VTable, field)) == .optional) {
+            if (@field(host, field) != null and @field(methods, field) != @field(host, field))
+                @compileError("protocol adapter overrides catalog operation: " ++ field);
+        }
+    }
     return methods;
 }

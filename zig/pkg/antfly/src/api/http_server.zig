@@ -3180,7 +3180,7 @@ pub const StatusSource = struct {
         return try BoundaryAbi.call("restore_extensions", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, installed, members, dependencies });
     }
 
-    fn makeServiceVTable(comptime T: type, comptime command_ownership: bool) VTable {
+    fn makeServiceVTable(comptime T: type) VTable {
         const Call = @import("../metadata/catalog_session.zig").PublicCall(T);
         const Gen = struct {
             fn cast(ptr: *anyopaque) *T {
@@ -3338,14 +3338,6 @@ pub const StatusSource = struct {
                 _ = try Call.invoke(ptr, .{}, updateSchemaOnService, .{ alloc, table_name, schema_json, null });
             }
 
-            fn updateSchemaVersioned(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) anyerror!u32 {
-                return try Call.invoke(ptr, .{}, updateSchemaOnService, .{ alloc, table_name, schema_json, null });
-            }
-
-            fn updateSchemaVersionedExpected(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8, expected_version: ?u32) anyerror!u32 {
-                return try Call.invoke(ptr, .{}, updateSchemaOnService, .{ alloc, table_name, schema_json, expected_version });
-            }
-
             fn mutateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) anyerror!tables_api.SchemaMutationResult {
                 return try Call.invoke(ptr, .{}, mutateSchemaOnService, .{ alloc, table_name, mode, body, expected_version });
             }
@@ -3412,18 +3404,6 @@ pub const StatusSource = struct {
                 return try Call.invoke(ptr, .{}, T.runRound, .{});
             }
 
-            fn getJoinShuffleLease(ptr: *anyopaque, job_id: u64) anyerror!?metadata_table_manager.ShuffleJoinLeaseRecord {
-                return try Call.invoke(ptr, .{}, T.getProjectedShuffleJoinLease, .{job_id});
-            }
-
-            fn upsertJoinShuffleLease(ptr: *anyopaque, record: metadata_table_manager.ShuffleJoinLeaseRecord) anyerror!void {
-                try Call.invoke(ptr, .{}, T.upsertShuffleJoinLease, .{record});
-            }
-
-            fn removeJoinShuffleLease(ptr: *anyopaque, job_id: u64) anyerror!void {
-                try Call.invoke(ptr, .{}, T.removeShuffleJoinLease, .{job_id});
-            }
-
             fn installExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.InstallExtensionRequest) anyerror!extension_domain.InstalledExtension {
                 return try Call.invoke(ptr, .{}, installExtensionOnService, .{ alloc, name, req });
             }
@@ -3463,7 +3443,7 @@ pub const StatusSource = struct {
         // prove ownership and submit system-catalog commands. Every hosted
         // service installs the operations below from the same definition.
         const Projection = if (@hasDecl(T, "PublicProjection")) T.PublicProjection else Gen;
-        return metadata_api.catalog_capabilities.bind(VTable, metadata_api.catalog_capabilities.hosted(command_ownership), .{
+        return .{
             .system_catalog = Call.systemCatalog,
             .status = Projection.status,
             .admin_snapshot = Projection.adminSnapshot,
@@ -3493,8 +3473,6 @@ pub const StatusSource = struct {
             .drop_table = Gen.dropTable,
             .drop_table_exact = Gen.dropTableExact,
             .update_schema = Gen.updateSchema,
-            .update_schema_versioned = Gen.updateSchemaVersioned,
-            .update_schema_versioned_expected = Gen.updateSchemaVersionedExpected,
             .mutate_schema = Gen.mutateSchema,
             .create_index = Gen.createIndex,
             .drop_index = Gen.dropIndex,
@@ -3509,9 +3487,6 @@ pub const StatusSource = struct {
             .acknowledge_catalog_replay = if (@hasDecl(T, "acknowledgeCatalogReplay")) Projection.acknowledgeCatalogReplay else null,
             .wait_table_projection = Gen.waitTableProjection,
             .run_round = Gen.runRound,
-            .get_join_shuffle_lease = Gen.getJoinShuffleLease,
-            .upsert_join_shuffle_lease = Gen.upsertJoinShuffleLease,
-            .remove_join_shuffle_lease = Gen.removeJoinShuffleLease,
             .install_extension = Gen.installExtension,
             .update_extension = Gen.updateExtension,
             .drop_extension = Gen.dropExtension,
@@ -3519,20 +3494,21 @@ pub const StatusSource = struct {
             .disable_extension = Gen.disableExtension,
             .configure_extension = Gen.configureExtension,
             .restore_extensions = Gen.restoreExtensions,
-        });
+        };
     }
 
     // Routing to a leader is a transport concern. Keep the complete local
     // dispatch and override only the calls with a remote forwarding path.
     fn catalogDispatch(comptime T: type, comptime command_ownership: bool) VTable {
-        var methods = makeServiceVTable(T, command_ownership);
+        var methods = makeServiceVTable(T);
         if (T == metadata_service.MetadataHttpService) {
             methods.system_catalog = HttpRoutedCatalog.call;
             methods.create_table = HttpRoutedTableMutations.createTable;
             methods.drop_table = HttpRoutedTableMutations.dropTable;
             methods.drop_table_exact = HttpRoutedTableMutations.dropTableExact;
         }
-        return methods;
+        const contract = metadata_api.catalog_capabilities;
+        return contract.bind(VTable, if (T == metadata_service.MetadataService) .service else .hosted, contract.hosted(command_ownership), methods);
     }
 
     const HttpRoutedCatalog = struct {
@@ -15627,14 +15603,14 @@ pub const ApiHttpServer = struct {
             return platform_time.monotonicNs();
         }
 
-        pub fn observe(self: @This(), name: []const u8, demand: convergence.Demand, _: bool) !bool {
+        pub fn observe(self: @This(), name: []const u8, demand: convergence.Demand, _: bool, _: u64) !bool {
             if (demand == .lifecycle) return (try self.server.tableExists(name)) == (demand.lifecycle == .present);
             var snapshot = (try self.server.source.adminSnapshot()) orelse return false;
             defer self.server.source.freeAdminSnapshot(&snapshot);
             return demand.matches(&snapshot, name, .local);
         }
 
-        pub fn advance(_: @This(), _: []const u8, delay: u64) !void {
+        pub fn advance(_: @This(), _: []const u8, delay: u64, _: bool) !void {
             sleepNs(delay);
         }
     };
@@ -34408,40 +34384,37 @@ pub const ApiHttpServer = struct {
         cancel: bool,
         identity: ?AuthenticatedIdentity,
     ) !contextual_operations.OwnedResponse {
-        if (!cancel) return self.observePublicRestoreJob(job_id, identity);
-        if (identity) |principal| {
-            if (!try self.restoreJobAllowed(principal, job_id)) return contextualJsonErrorResponse(self.alloc, 404, "not found");
-        }
-        const cancelled = (self.restore_job_store.cancel(self.alloc, job_id) catch |err| settled: {
-            if (err != error.RestoreJobFenced and err != error.RestoreJobCommitNotApplied and err != error.RestoreJobPersistenceUnavailable)
-                return err;
-            const current = (try self.restore_job_store.loadRecord(self.alloc, job_id)) orelse return err;
-            errdefer self.alloc.free(current);
-            if (!try @import("restore_job_inputs.zig").isCompletedNativeBackup(self.alloc, current)) return err;
-            break :settled current;
-        }) orelse return contextualJsonErrorResponse(self.alloc, 404, "not found");
-        defer self.alloc.free(cancelled);
-        self.signalRestoreRetryWakeup();
-        self.releaseTerminalNativeRestoreRetention(cancelled);
-        return self.restoreJobResponse(200, cancelled);
-    }
-
-    fn observePublicRestoreJob(self: *ApiHttpServer, job_id: u64, identity: ?AuthenticatedIdentity) !contextual_operations.OwnedResponse {
-        const encoded = (self.restore_job_store.loadRecord(self.alloc, job_id) catch |err| {
-            if (err == error.RestoreJobPersistenceUnavailable or metadata_authority.isRetryableError(err))
-                return contextualRetryableJsonErrorResponse(self.alloc, 503, "durable restore store unavailable");
-            return err;
-        }) orelse return contextualJsonErrorResponse(self.alloc, 404, "not found");
-        defer self.alloc.free(encoded);
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        var state = try std.json.parseFromSliceLeaky(restore_jobs.JobState, arena, encoded, .{ .ignore_unknown_fields = true });
         var names = RestoreCatalogNames{ .source = self.source, .arena = arena };
-        if (identity) |principal| {
-            if (!try restoreJobStateAllowed(principal, state, &names)) return contextualJsonErrorResponse(self.alloc, 404, "not found");
-        }
+        const Permissions = struct {
+            identity: ?AuthenticatedIdentity,
+            names: *RestoreCatalogNames,
 
+            pub fn allows(self_: @This(), state: restore_jobs.JobState) !bool {
+                const principal = self_.identity orelse return true;
+                return restoreJobStateAllowed(principal, state, self_.names);
+            }
+        };
+        const control = @import("restore_job_control.zig");
+        const result = try control.execute(&self.restore_job_store, self.alloc, job_id, cancel, Permissions{
+            .identity = identity,
+            .names = &names,
+        });
+        const encoded = switch (result) {
+            .missing => return contextualJsonErrorResponse(self.alloc, 404, "not found"),
+            .unavailable => return contextualRetryableJsonErrorResponse(self.alloc, 503, "durable restore store unavailable"),
+            .unknown => return contextualMutationOutcomeUnknownJsonResponse(self.alloc, "restore cancellation outcome unknown, poll the job"),
+            .current => |record| record,
+        };
+        defer self.alloc.free(encoded);
+        if (cancel) {
+            self.signalRestoreRetryWakeup();
+            self.releaseTerminalNativeRestoreRetention(encoded);
+            return self.restoreJobResponse(200, encoded);
+        }
+        var state = try std.json.parseFromSliceLeaky(restore_jobs.JobState, arena, encoded, .{ .ignore_unknown_fields = true });
         // Pending polls use the compact record. The original accepted response
         // already includes BEFORE notices from the immutable plan.
         if (restore_jobs.isTerminal(state.phase) or state.staging_resolution == .published) {
@@ -34622,18 +34595,6 @@ pub const ApiHttpServer = struct {
             return physical;
         }
     };
-
-    fn restoreJobAllowed(self: *ApiHttpServer, identity: AuthenticatedIdentity, job_id: u64) !bool {
-        const alloc = self.alloc;
-        const encoded = (try self.restore_job_store.loadRecord(alloc, job_id)) orelse return false;
-        defer alloc.free(encoded);
-        var parsed = try std.json.parseFromSlice(restore_jobs.JobState, alloc, encoded, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        var names = RestoreCatalogNames{ .source = self.source, .arena = arena.allocator() };
-        return restoreJobStateAllowed(identity, parsed.value, &names);
-    }
 
     fn restoreJobStateAllowed(identity: AuthenticatedIdentity, state: restore_jobs.JobState, catalog_names: *RestoreCatalogNames) !bool {
         // Schema rewrite admission authorizes the immutable dependency cohort,
@@ -65114,6 +65075,9 @@ test "restore job observation authorizes one replicated record and retries autho
         record: []const u8,
         reads: usize = 0,
         unavailable: bool = false,
+        writes: usize = 0,
+        apply_before_timeout: bool = false,
+        applied: ?[]u8 = null,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
@@ -65125,10 +65089,13 @@ test "restore job observation authorizes one replicated record and retries autho
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.reads += 1;
             if (self.unavailable) return error.QuorumUnavailable;
-            return try a.dupe(u8, self.record);
+            return try a.dupe(u8, self.applied orelse self.record);
         }
-        fn put(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {
-            return error.TestUnexpectedResult;
+        fn put(ptr: *anyopaque, _: []const u8, record: []const u8, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.writes += 1;
+            if (self.apply_before_timeout) self.applied = try std.testing.allocator.dupe(u8, record);
+            return error.MetadataMutationOutcomeUnknown;
         }
         fn delete(_: *anyopaque, _: []const u8, _: u64) !void {
             return error.TestUnexpectedResult;
@@ -65141,6 +65108,7 @@ test "restore job observation authorizes one replicated record and retries autho
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: Fixture = .{ .record = &.{} };
+    defer if (fixture.applied) |bytes| alloc.free(bytes);
     var server = ApiHttpServer.init(alloc, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status } }, null, null);
     defer server.deinit();
     try attachTestRestoreJobStore(alloc, &server, &tmp.sub_path, "restore-job-observation");
@@ -65193,6 +65161,43 @@ test "restore job observation authorizes one replicated record and retries autho
     try std.testing.expectEqualStrings("Retry-After", unavailable.headers[0].name);
     try std.testing.expectEqualStrings("1", unavailable.headers[0].value);
     try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+
+    // The same failing read must stop a DELETE before it can write.
+    var blocked = try server.handlePublicRestoreJob(job_id, true, identity);
+    defer blocked.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), blocked.status);
+    try std.testing.expectEqualStrings("Retry-After", blocked.headers[0].name);
+    try std.testing.expectEqual(@as(usize, 0), fixture.writes);
+    fixture.unavailable = false;
+    identity.permissions = &.{};
+    var forbidden = try server.handlePublicRestoreJob(job_id, true, identity);
+    defer forbidden.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 404), forbidden.status);
+    try std.testing.expectEqual(@as(usize, 0), fixture.writes);
+    identity.permissions = original_permissions;
+
+    const snapshot = (try server.restore_job_store.observeRecord(alloc, job_id)).?;
+    defer alloc.free(snapshot.record);
+    server.restore_job_store.replicated_leadership_term += 1;
+    try std.testing.expectError(error.RestoreJobObservationChanged, server.restore_job_store.cancelObserved(alloc, snapshot));
+    try std.testing.expectEqual(@as(usize, 0), fixture.writes);
+
+    // A missing acknowledgement may refer to either side of the commit.
+    var unknown = try server.handlePublicRestoreJob(job_id, true, identity);
+    defer unknown.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 409), unknown.status);
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_unknown, unknown.headers[0].value);
+    try std.testing.expectEqual(@as(usize, 1), fixture.writes);
+    fixture.apply_before_timeout = true;
+    var recovered = try server.handlePublicRestoreJob(job_id, true, identity);
+    defer recovered.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), recovered.status);
+    try std.testing.expect(std.mem.indexOf(u8, recovered.body, "\"cancel_requested\":true") != null);
+    try std.testing.expectEqual(@as(usize, 2), fixture.writes);
+    var repeated = try server.handlePublicRestoreJob(job_id, true, identity);
+    defer repeated.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), repeated.status);
+    try std.testing.expectEqual(@as(usize, 2), fixture.writes);
 }
 
 test "restore job list paginates after authorization filtering" {

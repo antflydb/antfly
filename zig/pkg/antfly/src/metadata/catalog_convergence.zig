@@ -47,17 +47,31 @@ pub const TableProjectionExpectation = struct {
     indexes_json: ?[]const u8 = null,
 };
 
-pub fn runRequestedLifecycleReconcile(optional_hook: ?LifecycleReconcileHook, requested: *std.atomic.Value(bool)) !void {
-    const hook = optional_hook orelse return;
-    if (!requested.swap(false, .acq_rel)) return;
-    hook.run() catch |err| {
-        // Consuming a wake is not completing its durable work. Preserve it for
-        // the next scheduled control round without spinning or requiring new
-        // external catalog activity to recover from temporary unavailability.
-        requested.store(true, .release);
-        return err;
-    };
-}
+/// Producers only set the pending bit. The serialized control loop owns
+/// the hook. Consuming the bit before calling the hook keeps wakeups issued
+/// during a running reconciliation, including after a failed attempt.
+pub const ReconcileSignal = struct {
+    pending: std.atomic.Value(bool) = .init(false),
+    hook: ?LifecycleReconcileHook = null,
+
+    pub fn request(self: *@This()) void {
+        self.pending.store(true, .release);
+    }
+
+    pub fn install(self: *@This(), hook: ?LifecycleReconcileHook) void {
+        self.hook = hook;
+        self.request();
+    }
+
+    pub fn pump(self: *@This()) !void {
+        const hook = self.hook orelse return;
+        if (!self.pending.swap(false, .acq_rel)) return;
+        hook.run() catch |err| {
+            self.request();
+            return err;
+        };
+    }
+};
 
 fn runPostMutationRound(svc: anytype) !void {
     // The production HTTP service has a dedicated Raft ticker, so this path
@@ -113,18 +127,39 @@ pub const Budget = struct {
     interval_ns: u64 = 10 * std.time.ns_per_ms,
 };
 
-/// An observation must release all borrowed state before waiting for progress.
-/// The first call must complete its read barrier or return the error. No
-/// caller may quietly replace a failed fence with a stale cache lookup.
+/// Only a failed observation is retried here. An explicit loss of authority,
+/// cancellation, or application error belongs to the caller. Never retry the
+/// original mutation or replace a failed initial barrier with a cached read.
+fn retryableObservation(err: anyerror) bool {
+    return switch (err) {
+        error.MetadataLinearizableReadTimeout,
+        error.MetadataSnapshotHeadMismatch,
+        error.MetadataSnapshotUnavailable,
+        => true,
+        else => false,
+    };
+}
+
 pub fn wait(driver: anytype, name: []const u8, demand: Demand, budget: Budget) !void {
     const deadline = driver.nowNs() +| budget.timeout_ns;
     var first = true;
+    var failed: u8 = 0;
     while (true) {
-        if (try driver.observe(name, demand, first)) return;
+        const ready = driver.observe(name, demand, first, deadline) catch |err| {
+            const remaining = deadline -| driver.nowNs();
+            if (remaining == 0 or !retryableObservation(err) or failed >= 4) return err;
+            const delay = budget.interval_ns *| (@as(u64, 1) << @intCast(failed));
+            failed += 1;
+            try driver.advance(name, @min(remaining, delay), false);
+            if (driver.nowNs() >= deadline) return err;
+            continue;
+        };
+        if (ready) return;
         first = false;
+        failed = 0;
         const remaining = deadline -| driver.nowNs();
         if (remaining == 0) return error.TableVisibilityTimeout;
-        try driver.advance(name, @min(remaining, budget.interval_ns));
+        try driver.advance(name, @min(remaining, budget.interval_ns), true);
     }
 }
 
@@ -136,14 +171,17 @@ fn Local(comptime Ptr: type) type {
             return platform_time.monotonicNs();
         }
 
-        pub fn observe(self: @This(), name: []const u8, demand: Demand, _: bool) !bool {
-            var snapshot = try self.service.adminSnapshot();
+        pub fn observe(self: @This(), name: []const u8, demand: Demand, _: bool, deadline: u64) !bool {
+            var snapshot = if (@hasDecl(@TypeOf(self.service.*), "adminSnapshotWithBudget"))
+                try self.service.adminSnapshotWithBudget(.{ .deadline_ns = deadline })
+            else
+                try self.service.adminSnapshot();
             defer self.service.freeAdminSnapshot(&snapshot);
             return demand.matches(&snapshot, name, .local);
         }
 
-        pub fn advance(self: @This(), name: []const u8, delay: u64) !void {
-            try awaitLifecycleProgress(self.service, name, delay);
+        pub fn advance(self: @This(), name: []const u8, delay: u64, assist: bool) !void {
+            try awaitLifecycleProgress(self.service, name, delay, assist);
         }
     };
 }
@@ -156,7 +194,7 @@ pub fn waitForTableProjectionConvergence(service: anytype, table_name: []const u
     return wait(Local(@TypeOf(service)){ .service = service }, table_name, .{ .projection = expected }, .{});
 }
 
-fn awaitLifecycleProgress(service: anytype, table_name: ?[]const u8, wait_ns: u64) !void {
+fn awaitLifecycleProgress(service: anytype, table_name: ?[]const u8, wait_ns: u64, assist: bool) !void {
     const ServiceType = @TypeOf(service);
     const ServiceDeclType = switch (@typeInfo(ServiceType)) {
         .pointer => |pointer| pointer.child,
@@ -170,7 +208,10 @@ fn awaitLifecycleProgress(service: anytype, table_name: ?[]const u8, wait_ns: u6
         if (current.global_epoch != observed.global_epoch or current.table_epoch != observed.table_epoch) return;
     }
 
-    try service.runLifecycleRound();
+    // Some services make progress in a dedicated control task. Their
+    // observation already obtained a certified cut. An extra barrier here
+    // doubles the work and adds a second point of failure.
+    if (assist and @hasDecl(ServiceDeclType, "runLifecycleRound")) try service.runLifecycleRound();
     if (!(@hasDecl(ServiceDeclType, "captureLifecycleSignal") and @hasDecl(ServiceDeclType, "waitForLifecycleSignal"))) {
         platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), @divFloor(wait_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
     }
@@ -269,14 +310,14 @@ test "catalog convergence respects the first fence and one deadline" {
             return self.now;
         }
 
-        pub fn observe(self: *@This(), _: []const u8, _: Demand, first: bool) !bool {
+        pub fn observe(self: *@This(), _: []const u8, _: Demand, first: bool, _: u64) !bool {
             try std.testing.expectEqual(self.reads == 0, first);
             self.reads += 1;
             if (self.fail_first) return error.NotLeader;
             return false;
         }
 
-        pub fn advance(self: *@This(), _: []const u8, delay: u64) !void {
+        pub fn advance(self: *@This(), _: []const u8, delay: u64, _: bool) !void {
             self.now += delay;
         }
     };
@@ -314,4 +355,74 @@ test "catalog convergence blocks restoring ranges locally and at the gateway" {
     statuses[0].replay_required = true;
     statuses[0].replay_caught_up = false;
     try std.testing.expect(!demand.matches(&snapshot, "docs", .local));
+}
+
+test "catalog convergence recovers transient reads without weakening the initial barrier" {
+    const Probe = struct {
+        now: u64 = 100,
+        reads: u8 = 0,
+        progress: u8 = 0,
+        unavailable: bool = false,
+        expected_deadline: u64 = 160,
+
+        pub fn nowNs(self: *@This()) u64 {
+            return self.now;
+        }
+
+        pub fn observe(self: *@This(), _: []const u8, _: Demand, first: bool, deadline: u64) !bool {
+            try std.testing.expectEqual(self.expected_deadline, deadline);
+            self.reads += 1;
+            if (self.unavailable) return error.MetadataSnapshotUnavailable;
+            try std.testing.expectEqual(self.reads <= 2, first);
+            return switch (self.reads) {
+                1 => error.MetadataSnapshotUnavailable,
+                2 => false,
+                3 => error.MetadataSnapshotHeadMismatch,
+                else => true,
+            };
+        }
+
+        pub fn advance(self: *@This(), _: []const u8, delay: u64, assist: bool) !void {
+            if (assist) self.progress += 1;
+            self.now += delay;
+        }
+    };
+    var driver: Probe = .{};
+    try wait(&driver, "orders", .{ .lifecycle = .present }, .{ .timeout_ns = 60, .interval_ns = 10 });
+    try std.testing.expectEqual(@as(u8, 4), driver.reads);
+    try std.testing.expectEqual(@as(u8, 1), driver.progress);
+    driver = .{ .unavailable = true };
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, wait(&driver, "orders", .{ .lifecycle = .absent }, .{ .timeout_ns = 60, .interval_ns = 10 }));
+    try std.testing.expectEqual(@as(u64, 160), driver.now);
+    try std.testing.expectEqual(@as(u8, 0), driver.progress);
+    driver = .{ .unavailable = true, .expected_deadline = 1100 };
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, wait(&driver, "orders", .{ .lifecycle = .absent }, .{ .timeout_ns = 1000, .interval_ns = 10 }));
+    try std.testing.expectEqual(@as(u8, 5), driver.reads);
+}
+
+test "metadata lifecycle reconciles hidden generation after a transient control failure" {
+    const Capture = struct {
+        signal: *ReconcileSignal,
+        calls: usize = 0,
+        fn run(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.calls == 1) return error.StorageReadTemporarilyUnavailable;
+            if (self.calls == 2) self.signal.request();
+        }
+    };
+    var signal = ReconcileSignal{};
+    var capture: Capture = .{ .signal = &signal };
+    signal.request();
+    try signal.pump();
+    try std.testing.expect(signal.pending.load(.acquire));
+    signal.install(.{ .ptr = &capture, .vtable = &.{ .run = Capture.run } });
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, signal.pump());
+    try std.testing.expect(signal.pending.load(.acquire));
+    try signal.pump();
+    try std.testing.expect(signal.pending.load(.acquire));
+    try signal.pump();
+    try std.testing.expect(!signal.pending.load(.acquire));
+    try signal.pump();
+    try std.testing.expectEqual(@as(usize, 3), capture.calls);
 }

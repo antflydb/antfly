@@ -2286,6 +2286,9 @@ test "metadata public api server carries auth and restore configuration" {
     });
     defer server.deinit();
 
+    const capabilities = @import("catalog_capabilities.zig");
+    try std.testing.expectEqual(capabilities.hosted(true), server.application.?.features);
+    try std.testing.expectEqual(server.application.?.features, capabilities.advertised(server.owned_public_http_server.?.source));
     try std.testing.expect(server.owned_public_http_server != null);
     try std.testing.expect(server.owned_admin_mux != null);
     try std.testing.expect(server.owned_public_http_server.?.cfg.auth_enabled);

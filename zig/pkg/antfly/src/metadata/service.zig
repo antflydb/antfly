@@ -7983,8 +7983,7 @@ pub const MetadataService = struct {
     // generation signal instead of polling independently.
     proposal_progress_driver: MetadataProposalProgressDriver = .{},
     lifecycle_signal: LifecycleSignal,
-    lifecycle_reconcile_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    lifecycle_reconcile_hook: ?LifecycleReconcileHook = null,
+    lifecycle_reconcile: convergence.ReconcileSignal = .{},
     local_replica_root_reconcile_hook: ?LocalReplicaRootReconcileHook = null,
     local_replica_root_reconcile_permit_hook: ?LocalReplicaRootReconcilePermitHook = null,
     lifecycle_listener_mutex: std.Io.Mutex = .init,
@@ -8244,12 +8243,11 @@ pub const MetadataService = struct {
     }
 
     pub fn requestLifecycleReconcile(self: *MetadataService) void {
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.request();
     }
 
     pub fn setLifecycleReconcileHook(self: *MetadataService, hook: ?LifecycleReconcileHook) void {
-        self.lifecycle_reconcile_hook = hook;
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.install(hook);
     }
 
     pub fn setLocalGroupStatusProvider(self: *MetadataService, provider: ?LocalGroupStatusProvider) void {
@@ -8388,7 +8386,7 @@ pub const MetadataService = struct {
 
     fn metadataServiceCommittedKeySignal(ptr: *anyopaque, _: metadata_storage.raft_apply_store.CommittedKeySignal) void {
         const self: *MetadataService = @ptrCast(@alignCast(ptr));
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.request();
         self.proposal_progress_driver.notifyWaiters();
         self.lifecycle_signal.notify(null);
     }
@@ -9587,7 +9585,7 @@ pub const MetadataService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcileOnce(self);
@@ -9597,7 +9595,7 @@ pub const MetadataService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcilePrepared(self);
@@ -9627,7 +9625,7 @@ pub const MetadataService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         try finalizeOneNativeSchemaMigration(self);
@@ -10699,7 +10697,7 @@ pub const MetadataService = struct {
     }
 
     fn runLifecycleReconcileHookIfRequested(self: *MetadataService) !void {
-        try runRequestedLifecycleReconcile(self.lifecycle_reconcile_hook, &self.lifecycle_reconcile_requested);
+        try self.lifecycle_reconcile.pump();
     }
 
     fn runReplicationBackfillRound(self: *MetadataService) !void {
@@ -10846,8 +10844,7 @@ pub const MetadataHttpService = struct {
     proposal_progress_driver: MetadataProposalProgressDriver = .{},
     table_topology_protocol_probe: TableTopologyProtocolProbeCoordinator = .{},
     lifecycle_signal: LifecycleSignal,
-    lifecycle_reconcile_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    lifecycle_reconcile_hook: ?LifecycleReconcileHook = null,
+    lifecycle_reconcile: convergence.ReconcileSignal = .{},
     local_replica_root_reconcile_hook: ?LocalReplicaRootReconcileHook = null,
     local_replica_root_reconcile_permit_hook: ?LocalReplicaRootReconcilePermitHook = null,
     lifecycle_listener_mutex: std.Io.Mutex = .init,
@@ -11066,12 +11063,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn requestLifecycleReconcile(self: *MetadataHttpService) void {
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.request();
     }
 
     pub fn setLifecycleReconcileHook(self: *MetadataHttpService, hook: ?LifecycleReconcileHook) void {
-        self.lifecycle_reconcile_hook = hook;
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.install(hook);
     }
 
     const CdcLakeRequest = metadata_replication_backfill.ExternalStreamDestination.Request;
@@ -11254,7 +11250,7 @@ pub const MetadataHttpService = struct {
 
     fn metadataHttpServiceCommittedKeySignal(ptr: *anyopaque, _: metadata_storage.raft_apply_store.CommittedKeySignal) void {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
-        self.lifecycle_reconcile_requested.store(true, .release);
+        self.lifecycle_reconcile.request();
         self.proposal_progress_driver.notifyWaiters();
         self.lifecycle_signal.notify(null);
     }
@@ -14096,7 +14092,7 @@ pub const MetadataHttpService = struct {
         // only the resulting exact-membership cache while holding that lane.
         _ = self.ensureTableTopologyProtocolReadyWithContext(.{ .deadline_ns = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms }, metadata_topology_protocol.relational_integrity_topology_version) catch {};
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcileOnce(self);
@@ -14106,7 +14102,7 @@ pub const MetadataHttpService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         return try loop.reconcilePrepared(self);
@@ -14136,7 +14132,7 @@ pub const MetadataHttpService = struct {
         const has_reconcile_lease = try self.ensureReconcileLease();
         if (!has_reconcile_lease) return null;
         if (!try backgroundInitialPlacementReadCut(self)) {
-            self.lifecycle_reconcile_requested.store(true, .release);
+            self.lifecycle_reconcile.request();
             return null;
         }
         try finalizeOneNativeSchemaMigration(self);
@@ -16216,7 +16212,7 @@ pub const MetadataHttpService = struct {
     }
 
     fn runLifecycleReconcileHookIfRequested(self: *MetadataHttpService) !void {
-        try runRequestedLifecycleReconcile(self.lifecycle_reconcile_hook, &self.lifecycle_reconcile_requested);
+        try self.lifecycle_reconcile.pump();
     }
 
     fn runReplicationBackfillRound(self: *MetadataHttpService) !void {
@@ -20589,28 +20585,6 @@ fn allocPeerNodeIdsExcludingSelf(alloc: std.mem.Allocator, voters: []const u64, 
 
 pub const TableLifecycleExpectation = convergence.TableLifecycleExpectation;
 pub const TableProjectionExpectation = convergence.TableProjectionExpectation;
-
-const runRequestedLifecycleReconcile = convergence.runRequestedLifecycleReconcile;
-
-test "metadata lifecycle reconciles hidden generation after a transient control failure" {
-    const Capture = struct {
-        calls: usize = 0,
-        fn run(ptr: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
-            if (self.calls == 1) return error.StorageReadTemporarilyUnavailable;
-        }
-    };
-    var capture: Capture = .{};
-    const hook: LifecycleReconcileHook = .{ .ptr = &capture, .vtable = &.{ .run = Capture.run } };
-    var requested = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, runRequestedLifecycleReconcile(hook, &requested));
-    try std.testing.expect(requested.load(.acquire));
-    try runRequestedLifecycleReconcile(hook, &requested);
-    try std.testing.expect(!requested.load(.acquire));
-    try runRequestedLifecycleReconcile(hook, &requested);
-    try std.testing.expectEqual(@as(usize, 2), capture.calls);
-}
 
 fn lifecycleKeyMatchesMetadataNamespace(metadata_group_id: u64, signal: metadata_storage.raft_apply_store.CommittedKeySignal) bool {
     if (signal.metadata_group_id != metadata_group_id) return false;

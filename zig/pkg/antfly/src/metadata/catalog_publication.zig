@@ -36,6 +36,18 @@ pub const Scheduler = struct {
         return false;
     }
 
+    fn prepareAssignment(self: *Scheduler, io: std.Io, observed: ?index.Authority) bool {
+        const current = observed orelse return self.suspendAssignment(io);
+        if (self.indices.authority == null or !std.meta.eql(self.indices.authority.?, current)) {
+            // A follower may have missed the entire intervening assignment.
+            // Rewind cursors even if the same node owns the same incarnation.
+            _ = self.suspendAssignment(io);
+        }
+        // The index coordinator reacquires the authority under its own
+        // lock before dispatch. This observation cannot authorize publication.
+        return true;
+    }
+
     /// The caller serializes scheduling. The job coordinator may drop its
     /// lock for RPCs and must validate the captured lease again on return.
     pub fn step(
@@ -48,12 +60,7 @@ pub const Scheduler = struct {
         index_host: anytype,
         transport: anytype,
     ) !bool {
-        const current = (try index_host.currentAuthority()) orelse return self.suspendAssignment(io);
-        if (self.indices.authority == null or !std.meta.eql(self.indices.authority.?, current)) {
-            // A follower may have missed the entire intervening assignment.
-            // Rewind cursors even if the same node owns the same incarnation.
-            _ = self.suspendAssignment(io);
-        }
+        if (!self.prepareAssignment(io, try index_host.currentAuthority())) return false;
         var schema_error: ?anyerror = null;
         const schema_advanced = self.schema.step(a, group, schema_host, time.monotonicNs()) catch |err| blk: {
             schema_error = err;
@@ -101,3 +108,51 @@ pub const Scheduler = struct {
         }
     }
 };
+
+test "catalog publication preserves renewals and forgets work after ownership returns" {
+    const io = std.testing.io;
+    const incarnation: [32]u8 = @splat(0x3d);
+    var lease = @import("reconcile_lease.zig").Stats{
+        .held_by_local = true,
+        .owner_node_id = 4,
+        .acquisition_count = 7,
+        .expires_at_ms = 100,
+        .enabled = true,
+    };
+    const raft = index.Authority.metadataLease(incarnation, 1, 4, 19, lease, 10).?;
+    lease.expires_at_ms += 100;
+    try std.testing.expectEqualDeep(raft, index.Authority.metadataLease(incarnation, 1, 4, 19, lease, 11).?);
+    lease.acquisition_count += 1;
+    const returned = index.Authority.metadataLease(incarnation, 1, 4, 19, lease, 12).?;
+    const qp = index.Authority.metadataQuePaxa(.{ .group = 1, .node = 4, .engine = .quepaxa, .generation = 19, .incarnation = incarnation });
+    const next = index.Authority.metadataQuePaxa(.{ .group = 1, .node = 4, .engine = .quepaxa, .generation = 21, .incarnation = incarnation });
+    for ([_]index.Authority{ raft, qp }, [_]index.Authority{ returned, next }) |initial, resumed| {
+        var scheduler: Scheduler = .{};
+        defer scheduler.deinit(io);
+        scheduler.indices.authority = initial;
+        scheduler.indices.after_table = 51;
+        scheduler.indices.discover_at_ns = 71;
+        scheduler.indices.prefer_discovery = false;
+        scheduler.schema.idle_until_ns = 81;
+        try std.testing.expect(scheduler.prepareAssignment(io, initial));
+        try std.testing.expectEqual(@as(u64, 51), scheduler.indices.after_table);
+        try std.testing.expectEqual(@as(u64, 81), scheduler.schema.idle_until_ns);
+
+        try std.testing.expect(scheduler.prepareAssignment(io, resumed));
+        try std.testing.expectEqual(null, scheduler.indices.authority);
+        try std.testing.expectEqual(@as(u64, 0), scheduler.indices.after_table);
+        try std.testing.expectEqual(@as(u64, 0), scheduler.indices.discover_at_ns);
+        try std.testing.expect(scheduler.indices.prefer_discovery);
+        try std.testing.expectEqual(@as(u64, 0), scheduler.schema.idle_until_ns);
+
+        scheduler.indices.authority = resumed;
+        scheduler.schema.idle_until_ns = 91;
+        var restored = resumed;
+        restored.metadata_incarnation[0] ^= 1;
+        try std.testing.expect(scheduler.prepareAssignment(io, restored));
+        try std.testing.expectEqual(@as(u64, 0), scheduler.schema.idle_until_ns);
+        scheduler.indices.authority = restored;
+        try std.testing.expect(!scheduler.prepareAssignment(io, null));
+        try std.testing.expectEqual(null, scheduler.indices.authority);
+    }
+}

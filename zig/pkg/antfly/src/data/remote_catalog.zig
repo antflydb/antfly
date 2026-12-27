@@ -62,7 +62,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             result.disable_extension = remoteDisableExtension;
             result.configure_extension = remoteConfigureExtension;
             result.restore_extensions = remoteRestoreExtensions;
-            return features.bind(VTable, features.all, result);
+            return features.bind(VTable, .gateway, features.all, result);
         }
 
         pub fn remoteValidateCatalogPublication(
@@ -852,13 +852,13 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                 return self.source.awakeNs();
             }
 
-            pub fn observe(self: @This(), name: []const u8, demand: convergence.Demand, first: bool) !bool {
-                var snapshot = if (first) try fetchLifecycleSnapshot(self.source) else try self.source.fetchSnapshot();
+            pub fn observe(self: @This(), name: []const u8, demand: convergence.Demand, first: bool, deadline: u64) !bool {
+                var snapshot = try fetchLifecycleSnapshot(self.source, first, deadline);
                 defer freeAdminSnapshotOwned(self.source.alloc, &snapshot);
                 return demand.matches(&snapshot, name, .routed);
             }
 
-            pub fn advance(self: @This(), _: []const u8, delay: u64) !void {
+            pub fn advance(self: @This(), _: []const u8, delay: u64, _: bool) !void {
                 try self.source.io.sleep(.fromNanoseconds(delay), .awake);
             }
         };
@@ -877,11 +877,19 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         /// incarnation. Prefer the metadata service's linearizable snapshot,
         /// which also installs the fenced result in the process cache. The
         /// fallback is only for servers that do not expose that capability.
-        fn fetchLifecycleSnapshot(self: *RemoteMetadataSource) !antfly.metadata_api.AdminSnapshot {
-            if (@import("builtin").is_test)
-                _ = self.test_faults.lifecycle_linearizable_snapshot_calls.fetchAdd(1, .release);
-            if (try remoteLinearizableSnapshot(self, .{})) |snapshot| return snapshot;
-            return self.fetchSnapshot();
+        fn fetchLifecycleSnapshot(self: *RemoteMetadataSource, first: bool, deadline: u64) !antfly.metadata_api.AdminSnapshot {
+            if (first) {
+                if (@import("builtin").is_test)
+                    _ = self.test_faults.lifecycle_linearizable_snapshot_calls.fetchAdd(1, .release);
+                if (try remoteLinearizableSnapshot(self, .{
+                    .deadline_ns = deadline,
+                    .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io),
+                })) |snapshot| return snapshot;
+            }
+            return self.fetchSnapshotWithBudget(.{
+                .deadline_ns = @min(deadline, self.awakeNs() +| remote_metadata_snapshot_timeout_ns),
+                .io = self.io,
+            });
         }
     };
 }

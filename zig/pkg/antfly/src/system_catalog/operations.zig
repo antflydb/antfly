@@ -3810,6 +3810,30 @@ fn dispatchAtCut(svc: anytype, alloc: std.mem.Allocator, context: operation.Requ
         .lake_index_lifecycle_read => |table_id| @import("../metadata/lake_index_lifecycle.zig").readOnService(svc, alloc, table_id, context),
         .lake_index_lifecycle_work => |after| @import("../metadata/lake_index_lifecycle.zig").workOnService(svc, alloc, after, context),
         .lake_index_lifecycle_mutate => |write| mutateLakeIndexLifecycle(svc, alloc, context, write),
+        .shuffle_join_lease_read => |job| blk: {
+            if (job == 0) return error.InvalidRequest;
+            const store = try @import("../metadata/catalog_session.zig").readConsistent(svc, context);
+            const lease = try store.getShuffleJoinLease(svc.metadata_group_id, job);
+            break :blk std.json.Stringify.valueAlloc(alloc, lease, .{});
+        },
+        .shuffle_join_lease_upsert, .shuffle_join_lease_remove => blk: {
+            const command: storage.TransitionCommand = switch (input) {
+                .shuffle_join_lease_upsert => |record| if (record.job_id == 0 or record.owner_group_id == 0 or record.expires_at_ms == 0)
+                    return error.InvalidRequest
+                else
+                    .{ .upsert_shuffle_join_lease = record },
+                .shuffle_join_lease_remove => |job| if (job == 0)
+                    return error.InvalidRequest
+                else
+                    .{ .remove_shuffle_join_lease = .{ .job_id = job } },
+                else => unreachable,
+            };
+            try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
+            const response = try alloc.dupe(u8, "{}");
+            errdefer alloc.free(response);
+            _ = try commit_receipt.apply(svc, context, command);
+            break :blk response;
+        },
         .setting_snapshot => |scope| settingSnapshotJson(svc, alloc, context, scope),
         .policy_definition_read => |request| policyDefinitionReadJson(svc, alloc, context, request),
         .policy_snapshot => |request| policySnapshotJson(svc, alloc, context, request),

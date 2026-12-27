@@ -443,29 +443,12 @@ fn AdapterFor(comptime Group: type) type {
                 return self.ensureLinearizableReadWithContext(self.request);
             }
 
-            pub const runLifecycleRound = runRound;
-
             pub fn waitForTableLifecycle(self: *@This(), name: []const u8, expected: service.TableLifecycleExpectation) !void {
                 return service.waitForTableLifecycleConvergence(self, name, expected);
             }
 
             pub fn waitForTableProjection(self: *@This(), name: []const u8, expected: service.TableProjectionExpectation) !void {
                 return service.waitForTableProjectionConvergence(self, name, expected);
-            }
-
-            pub fn getProjectedShuffleJoinLease(self: *@This(), job: u64) !?manager.ShuffleJoinLeaseRecord {
-                try self.ensureCatalogMutationReadWithContext(self.request);
-                return self.group.store.getShuffleJoinLease(self.metadata_group_id, job);
-            }
-
-            pub fn upsertShuffleJoinLease(self: *@This(), record: manager.ShuffleJoinLeaseRecord) !void {
-                try self.ensureCatalogMutationReadWithContext(self.request);
-                _ = try transition_commit.apply(self, self.request, .{ .upsert_shuffle_join_lease = record });
-            }
-
-            pub fn removeShuffleJoinLease(self: *@This(), job: u64) !void {
-                try self.ensureCatalogMutationReadWithContext(self.request);
-                _ = try transition_commit.apply(self, self.request, .{ .remove_shuffle_join_lease = .{ .job_id = job } });
             }
 
             pub fn retryContendedCatalogMutation(self: *@This(), context: operation.RequestContext, comptime handler: anytype, args: anytype) anyerror![]u8 {
@@ -784,6 +767,12 @@ fn AdapterFor(comptime Group: type) type {
             pub fn tableRecord(self: *@This(), a: std.mem.Allocator, name: []const u8) !?manager.TableRecord {
                 try self.ensureCatalogMutationReadWithContext(self.request);
                 return self.group.store.tableByName(a, self.metadata_group_id, name);
+            }
+
+            pub fn adminSnapshotWithBudget(self: *@This(), limit: RoutingBudget) !api.AdminSnapshot {
+                var request = try self.request.platformDeadline();
+                if (limit.deadline_ns) |end| request.deadline_ns = @min(request.deadline_ns orelse end, end);
+                return adminSnapshotAtCut(self.group, request, &self.cut);
             }
 
             pub fn adminSnapshot(self: *@This()) !api.AdminSnapshot {

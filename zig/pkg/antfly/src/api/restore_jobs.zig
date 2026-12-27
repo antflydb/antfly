@@ -1770,12 +1770,31 @@ pub const Store = struct {
         return encoded;
     }
 
-    /// Public status and authorization need only the compact mutable record.
-    pub fn loadRecord(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
+    /// A compact snapshot can be authorized outside the job lock. The
+    /// subsequent write must match both the observed job and the owner.
+    pub const Observation = struct {
+        job_id: u64,
+        record: []u8,
+        revision: RefreshObservation,
+        generation: u64,
+    };
+
+    pub fn observeRecord(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?Observation {
         try self.refreshReplicatedJob(alloc, job_id, false);
         self.lock();
         defer self.mutex.unlock();
-        return if (self.jobs.get(job_id)) |encoded| try alloc.dupe(u8, encoded) else null;
+        const encoded = self.jobs.get(job_id) orelse return null;
+        return .{
+            .job_id = job_id,
+            .record = try alloc.dupe(u8, encoded),
+            .revision = self.observeRefreshLocked(job_id),
+            .generation = self.replicated_leadership_term,
+        };
+    }
+
+    pub fn loadRecord(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
+        const observed = (try self.observeRecord(alloc, job_id)) orelse return null;
+        return observed.record;
     }
 
     pub fn loadCached(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
@@ -2395,9 +2414,24 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return null;
+        return try self.cancelLocked(alloc, current);
+    }
+
+    pub fn cancelObserved(self: *Store, alloc: std.mem.Allocator, observed: Observation) ![]u8 {
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.replicated_leadership_term != observed.generation or
+            !self.refreshObservationMatchesLocked(observed.job_id, observed.revision))
+            return error.RestoreJobObservationChanged;
+        const current = self.jobs.get(observed.job_id) orelse return error.RestoreJobObservationChanged;
+        if (!std.mem.eql(u8, current, observed.record)) return error.RestoreJobObservationChanged;
+        return self.cancelLocked(alloc, current);
+    }
+
+    fn cancelLocked(self: *Store, alloc: std.mem.Allocator, current: []const u8) ![]u8 {
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        if (isTerminal(parsed.value.phase)) return try alloc.dupe(u8, current);
+        if (isTerminal(parsed.value.phase) or parsed.value.cancel_requested) return try alloc.dupe(u8, current);
         return try self.updateLocked(alloc, parsed.value, .{
             .phase = if (parsed.value.phase == .running or stagingNeedsExecution(parsed.value)) parsed.value.phase else .cancelled,
             .cancel_requested = true,

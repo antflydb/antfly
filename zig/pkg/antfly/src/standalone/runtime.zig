@@ -3487,6 +3487,8 @@ const LocalStandaloneMetadata = struct {
         }
         switch (call) {
             // These private RPC envelopes are terminated by the hosted metadata service.
+            // A standalone join has no remote shard finalizer to coordinate.
+            .shuffle_join_lease_read, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.UnsupportedOperation,
             .transaction_session_read, .transaction_session_compare => return error.UnsupportedOperation,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => return error.UnsupportedOperation,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write, .quepaxa_replica_admission, .native_raft_return_cutover => return error.UnsupportedOperation,

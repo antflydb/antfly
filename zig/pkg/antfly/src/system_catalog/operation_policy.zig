@@ -125,6 +125,10 @@ pub fn definition(tag: Tag) Policy {
         .sql_population_lineage => .{ .access = .read, .grant = .admin, .setting_read = true },
         .sql_snapshot_cohort => .{ .access = .read, .grant = .owner },
         .resolver_authority_mutate => .{ .access = .mutation, .grant = .service, .submission = .handler, .retry = .conditional, .mutation_identity = true },
+        .shuffle_join_lease_read => .{ .access = .read, .grant = .service },
+        // A shuffle lease is a finalizer preference, not a publication fence.
+        // An uncertain update may not be replayed over a later assignment.
+        .shuffle_join_lease_upsert, .shuffle_join_lease_remove => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .projection = .independent },
         .lake_index_lifecycle_read => .{ .access = .read, .grant = .service, .setting_read = true },
         .lake_index_lifecycle_work => .{ .access = .read, .grant = .service, .setting_read = true },
         .lake_index_lifecycle_mutate => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .projection = .independent },
