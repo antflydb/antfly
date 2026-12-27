@@ -37,7 +37,9 @@ and fully qualified resource including any version or generation. Never
 supply tokens, request bodies or object contents. Each corresponding
 observation repeats those fields and records succeeded=true, observed_at
 and the same provider request_id from the client response and service
-audit. Pin required_service_probes in the plan to the complete nonempty
+audit. Both observations must fall within the common TLS observation
+window of every hop on the probe route, including intermediate proxies.
+Pin required_service_probes in the plan to the complete nonempty
 list of probe IDs requiring such receipts. Without service pins only TLS
 is qualified.
 
@@ -331,7 +333,7 @@ def _check_paths(hops, proxies):
             )
 
 
-def _service_requests(plan, pinned, actual, proxies, now):
+def _service_requests(plan, pinned, actual, proxies, route_starts, now):
     """Join the two endpoint observations only after validating the TLS route."""
     routes = {}
     for name, hop in pinned.items():
@@ -364,7 +366,7 @@ def _service_requests(plan, pinned, actual, proxies, now):
             ):
                 raise ValueError(f"unverified service request for {name}")
             when = timestamp(proof["observed_at"])
-            if not timestamp(row["observed_at"]) <= when <= now:
+            if not route_starts[probe] <= when <= now:
                 raise ValueError(
                     f"service request outside TLS observation window for {name}"
                 )
@@ -419,6 +421,7 @@ def verify(plan, evidence, now=None):
     now = datetime.now(UTC) if now is None else now
     connections = set()
     instances = {}
+    route_starts = {}
     verified = []
     for name, hop in pinned.items():
         row = actual[name]
@@ -492,10 +495,12 @@ def verify(plan, evidence, now=None):
                 **_issuer_rotation(hop, row, observed),
             }
         )
+        if probe := hop.get("probe_id"):
+            route_starts[probe] = max(route_starts.get(probe, observed), observed)
     # Build and instance pins have now been validated on both plan and observation.
     proxies = string_set(plan.get("proxies", []))
     _check_paths(pinned.values(), proxies)
-    requests = _service_requests(plan, pinned, actual, proxies, now)
+    requests = _service_requests(plan, pinned, actual, proxies, route_starts, now)
     return {
         "version": 1,
         "deployment": plan["deployment"],

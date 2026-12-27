@@ -897,6 +897,32 @@ def test_offline_recovery_requests_bind_terminating_proxy_legs(recovery_routes):
     ]
 
 
+@pytest.mark.parametrize("leg", ["origin", "proxy", "terminal"])
+@pytest.mark.parametrize("side", ["client_request", "server_request"])
+def test_request_cannot_predate_any_tls_leg(recovery_routes, leg, side):
+    plan, evidence = recovery_routes
+    plan["proxies"].append("gateway")
+    for document in recovery_routes:
+        origin, target = document["hops"][:2]
+        middle = dict(target, id="middle", server="gateway", endpoint="gateway:443")
+        del middle["server_request"]
+        target["client"] = "gateway"
+        document["hops"].append(middle)
+    middle["connection_id"] = "session-middle"
+    late = {"origin": origin, "proxy": middle, "terminal": target}[leg]
+    late["observed_at"] = "2026-12-17T11:59:35Z"
+    origin["client_request"]["observed_at"] = late["observed_at"]
+    target["server_request"]["observed_at"] = late["observed_at"]
+    # Other probes have independent windows. The order of evidence is arbitrary.
+    evidence["hops"].reverse()
+    assert len(verify(plan, evidence, NOW)["verified_requests"]) == 4
+    for row in (origin, target):
+        if side in row:
+            row[side]["observed_at"] = "2026-12-17T11:59:20Z"
+    with pytest.raises(ValueError, match="outside TLS observation window"):
+        verify(plan, evidence, NOW)
+
+
 def test_offline_direct_gcs_requires_both_observers(recovery_routes):
     plan, evidence = recovery_routes
     for doc in recovery_routes:
