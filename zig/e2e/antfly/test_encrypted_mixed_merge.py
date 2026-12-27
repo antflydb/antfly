@@ -24,9 +24,7 @@ from pathlib import Path
 import pytest
 import requests
 import test_backup_restore as backups
-from conftest import DEFAULT_ANTFLY_BIN, resolve_binary_path
 from e2e_scheduler import e2e_resource
-from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, vector_markers
 from test_encrypted_mixed_rejoin import (
@@ -62,16 +60,14 @@ owner_link_fault = _owner_link_fault
     ],
 )
 def test_encrypted_mixed_merge_rejoin(
-    request,
     monkeypatch,
-    encrypted_owner_workspace,
+    protected_index_cluster,
     rate_limited_openai_embedder,
     backend,
 ):
     _run_mixed_merge(
-        request,
         monkeypatch,
-        encrypted_owner_workspace,
+        protected_index_cluster,
         rate_limited_openai_embedder,
         backend,
     )
@@ -84,16 +80,14 @@ def test_encrypted_mixed_merge_rejoin(
 )
 @pytest.mark.parametrize("owner_link_fault", ["guarded_adoption"], indirect=True)
 def test_encrypted_guarded_merge_adoption_restarts(
-    request,
     monkeypatch,
-    encrypted_owner_workspace,
+    protected_index_cluster,
     rate_limited_openai_embedder,
     owner_link_fault,
 ):
     _run_mixed_merge(
-        request,
         monkeypatch,
-        encrypted_owner_workspace,
+        protected_index_cluster,
         rate_limited_openai_embedder,
         "quepaxa-atomic",
         after_accept=partial(_interrupt_adoption, owner_link_fault),
@@ -170,9 +164,8 @@ def _interrupt_adoption(fault, cluster, table_id, donor, receiver, _table, docum
 
 
 def _run_mixed_merge(
-    request,
     monkeypatch,
-    encrypted_owner_workspace,
+    protected_index_cluster,
     rate_limited_openai_embedder,
     backend,
     *,
@@ -182,23 +175,13 @@ def _run_mixed_merge(
     guarded = backend == "quepaxa-atomic"
     if guarded:
         backend = "quepaxa"
-    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
     provider = rate_limited_openai_embedder
     provider.allow_all_requests()
-    cluster = backups.ThreeByThreeBackupCluster(
-        binary,
-        backend=backend,
+    with protected_index_cluster(
+        backend,
         auth_enabled=row_access is not None,
-        root_parent=encrypted_owner_workspace,
-        protect_primary=True,
-        enroll_store_roots=backend == "quepaxa",
-        protect_raft_wal=backend == "raft",
-        protect_raft_transfer=backend == "raft",
-        protect_quepaxa_replica=backend == "quepaxa",
-    )
-    try:
-        backups._assert_owner_device(encrypted_owner_workspace, cluster)
+    ) as cluster:
         with requests.Session() as session:
             if row_access is not None:
                 assert guarded
@@ -215,10 +198,7 @@ def _run_mixed_merge(
                 after_accept=after_accept,
                 row_access=row_access,
             )
-    finally:
-        cluster.stop()
     assert provider.stats() == cut
-    record_volume_evidence(request)
 
 
 def _merge_and_rejoin(

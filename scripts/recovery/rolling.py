@@ -56,6 +56,9 @@ from recovery.replica_roster import (
 from recovery.retirement_targets import RetirementTargets
 
 
+_REJOIN_CHECKS = ("cold_reopen", "local_read", "quorum_healthy")
+
+
 def _confirm_checkpoint(directory, path, expected, resume_from, check_current):
     """Retry an uncertain publication only after reconciling the original evidence."""
     try:
@@ -479,7 +482,6 @@ def rotation_step(
             step.update(
                 next_check="membership_transition",
                 from_membership_sha256=handoff[0],
-                required_local_reads=sorted(order),
             )
         if "nonvoting" in stage:
             step["nonvoting"] = sorted(stage["nonvoting"])
@@ -489,7 +491,7 @@ def rotation_step(
             if "outgoing" in group
         }
         if joint:
-            step["joint_groups"] = joint
+            step["joint_groups"] = deepcopy(joint)
         if "placement" in stage:
             step["required_placement_survivors"] = _survivors(stage, voter)
         step["expected_before_process"] = pin["initial_processes"][voter]
@@ -498,7 +500,10 @@ def rotation_step(
         step.update(next_check="final_local_reads", required_ready=sorted(order))
     else:
         step["next_check"] = "verify_retirement"
-    if step["next_check"] in {"membership_transition", "final_local_reads"}:
+    if step["next_check"] == "before_restart":
+        step["required_rejoin_checks"] = list(_REJOIN_CHECKS)
+    elif step["next_check"] in {"membership_transition", "final_local_reads"}:
+        step["required_local_reads"] = sorted(order)
         step["required_live_inputs"] = sorted(order)
     return step
 
@@ -641,6 +646,7 @@ def _restart_history(step, order, schedule, index):
         or transitions.keys() != expected
         or "final_sha256" not in step
         or step["final_sha256"] is not None
+        or step.get("required_rejoin_checks") != list(_REJOIN_CHECKS)
         or not step.keys().isdisjoint(
             {
                 "from_membership_sha256",
@@ -679,10 +685,11 @@ def _restart_stage(step, pin, voter, cluster):
         stage["membership_sha256"] != step["membership_sha256"]
         or step["completed"] != order[:index]
         or step["required_ready"] != sorted(voters)
+        or type(step.get("voter_count")) is not int
         or step["voter_count"] != len(voters)
-        or step["group_quorums"]
-        != {name: group["quorum"] for name, group in stage["groups"].items()}
-        or step.get("joint_groups", {}) != joint
+        or digest(step.get("group_quorums"))
+        != digest({name: group["quorum"] for name, group in stage["groups"].items()})
+        or digest(step.get("joint_groups", {})) != digest(joint)
         or step.get("nonvoting", []) != sorted(stage.get("nonvoting", []))
         or initial.keys() != voters
         or processes.keys() != voters
@@ -835,7 +842,7 @@ def _restart_dependencies(step, pin, cluster, key_index):
         raise ValueError("restart decision differs from audited voter dependencies")
 
 
-def _restart_placement_floor(step, stage, schedule, index, voter, evidence):
+def _restart_placement_floor(step, stage, schedule, index, voter, evidence, cluster):
     """Recover progress from the last verified receipt or approved handoff."""
     if step.get("required_placement_survivors") != _survivors(stage, voter):
         raise ValueError("wrong restart placement survivors")
@@ -843,21 +850,39 @@ def _restart_placement_floor(step, stage, schedule, index, voter, evidence):
         if evidence is not None:
             raise ValueError("unexpected prior placement evidence")
         return None, None
-    previous = schedule[max(n for n in schedule if n < index)][-1][0]
+    previous, groups = schedule[max(n for n in schedule if n < index)][-1]
+    processes = step["expected_processes"]
     if index in schedule:
         expected = step.get("transition_sha256", {}).get(voter)
         if not expected or digest(evidence) != expected:
             raise ValueError("missing or changed prior placement handoff")
         last = evidence[-1] if isinstance(evidence, list) else evidence
+        if (
+            not isinstance(last, dict)
+            or last.get("membership_sha256") != stage["membership_sha256"]
+            or last.get("processes") != processes
+            or string_set(last.get("ready")) != processes.keys()
+            or string_set(last.get("local_reads")) != processes.keys()
+        ):
+            raise ValueError("prior placement handoff differs from confirmed processes")
         reports = last["committed_placements"]
         check_committed_placements(reports, stage)
         return committed_positions(reports), previous
     if digest(evidence) != step["receipt_sha256"][-1]:
         raise ValueError("missing or changed prior placement receipt")
-    return (
-        check_placement_sample(evidence["restart"]["placement_after"], stage),
-        previous,
-    )
+    # Readiness can recover after an interrupted rejoin. The currently
+    # observed process must be the one that actually confirmed a cold read.
+    returning = step["completed"][-1]
+    _require_rejoin(evidence, cluster, returning, processes.keys(), groups)
+    restart = evidence["restart"]
+    if (
+        evidence.get("rollout") != step["rollout"]
+        or restart.get("membership_sha256") != stage["membership_sha256"]
+        or restart.get("after_process") != processes[returning]
+        or restart.get("processes_after_sha256") != digest(processes)
+    ):
+        raise ValueError("prior placement receipt differs from confirmed processes")
+    return check_placement_sample(restart["placement_after"], stage), previous
 
 
 def require_restart_ready(step, pin, **kwargs):
@@ -901,7 +926,7 @@ def prepare_restart(
     placement = pin.get("membership_format") == PLACEMENT_FORMAT
     if placement:
         floor, previous = _restart_placement_floor(
-            step, stage, schedule, index, voter, prior_evidence
+            step, stage, schedule, index, voter, prior_evidence, cluster
         )
     data = _data_progress(pin, cluster, key_index)
     if data and step["completed"]:
@@ -1108,9 +1133,7 @@ def voter_rows(rows, *, observed, rolling=False):
         fields |= {
             "inventory_sha256",
             "recovered_at",
-            "cold_reopen",
-            "local_read",
-            "quorum_healthy",
+            *_REJOIN_CHECKS,
         }
     if not isinstance(rows, list) or not rows:
         raise ValueError("expected a nonempty voter roster")
@@ -1243,6 +1266,28 @@ def require_raft_catalog_restart(
     ):
         raise ValueError("Raft catalog did not apply the restart cut")
     return cut
+
+
+def _require_rejoin(row, cluster, voter, voters, groups):
+    """Only a cold read on this voter and a surviving quorum finish a restart."""
+    if (
+        row.get("cluster") != cluster
+        or row.get("voter") != voter
+        or any(row.get(field) is not True for field in _REJOIN_CHECKS)
+    ):
+        raise ValueError("missing voter cold reopen, local read or quorum confirmation")
+    restart = row["restart"]
+    during = string_set(restart["ready_during"])
+    # A global majority can hide an unavailable shard. Use the voters
+    # continuously ready during the whole outage for each group.
+    if (
+        string_set(restart["ready_before"]) != voters
+        or string_set(restart["ready_after"]) != voters
+        or not during <= voters - {voter}
+        or any(len(during & members) < quorum for members, quorum in groups)
+    ):
+        raise ValueError("incomplete readiness or lost group quorum")
+    return during
 
 
 def check_rolling_recovery(
@@ -1439,8 +1484,10 @@ def check_rolling_recovery(
                     "available_keys",
                 }
                 or restart["membership_sha256"] != stage["membership_sha256"]
+                or row.get("scope_id") != planned[cluster, voter]["scope_id"]
             ):
                 raise ValueError("missing restart evidence or changed membership")
+            ready_during = _require_rejoin(row, cluster, voter, voters, groups)
             if voter in quepaxa:
                 previous_prefix = require_quepaxa_catalog_restart(
                     restart[catalog_kind],
@@ -1489,6 +1536,7 @@ def check_rolling_recovery(
                     positions,
                     stage,
                     voter,
+                    ready=ready_during,
                 )
             if data:
                 if prior_mount and prior_mount[0] == completed_count - 1:
@@ -1535,19 +1583,6 @@ def check_rolling_recovery(
                 or not set(planned[cluster, voter]["stores"].values()) <= available
             ):
                 raise ValueError("incomplete successor-only recovery key set")
-            before, during, after = (
-                string_set(restart[field])
-                for field in ("ready_before", "ready_during", "ready_after")
-            )
-            # A global majority can hide an unavailable shard. Use the voters
-            # continuously ready during the whole outage for each group.
-            if (
-                before != voters
-                or after != voters
-                or not during <= voters - {voter}
-                or any(len(during & members) < quorum for members, quorum in groups)
-            ):
-                raise ValueError("incomplete readiness or lost group quorum")
 
         if prior_mount and prior_mount[0] == completed_count:
             data.resume_mounted(*prior_mount[1:])

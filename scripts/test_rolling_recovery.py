@@ -143,6 +143,21 @@ def test_retry_preserves_verified_cut_across_reencoding():
     require_continuation(previous, current, RECOVERY)
 
 
+def test_resume_requires_each_rejoin_check_then_all_final_reads():
+    for count in range(len(ORDER) + 1):
+        previous = checkpoint(count)
+        step = previous["clusters"]["primary"]
+        if count < len(ORDER):
+            required = step["required_rejoin_checks"]
+            assert required == ["cold_reopen", "local_read", "quorum_healthy"]
+        else:
+            required = step["required_local_reads"]
+            assert required == ORDER
+        required.pop()
+        with pytest.raises(ValueError, match="history"):
+            require_continuation(previous, checkpoint(3, final=True), RECOVERY)
+
+
 def test_rotation_checkpoint_worker_exit_after_install(tmp_path):
     import subprocess
     import sys
@@ -336,7 +351,16 @@ def test_joint_membership_requires_both_majorities_before_advancing():
         started_at="2026-01-01T00:01:00Z",
         available_keys=["new"],
     )
-    row = dict(scope_id="a", restart=restart, recovered_at="2026-01-01T00:02:00Z")
+    row = dict(
+        cluster="primary",
+        voter="a",
+        scope_id="a",
+        restart=restart,
+        recovered_at="2026-01-01T00:02:00Z",
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
+    )
 
     def check():
         return check_rolling_recovery(
@@ -448,7 +472,12 @@ def handoff():
         processes[voter] = restart["after_process"]
         restart["processes_after_sha256"] = digest(processes)
         observed["primary", voter] = dict(
-            member, restart=restart, recovered_at=at(10 * i + 5)
+            member,
+            restart=restart,
+            recovered_at=at(10 * i + 5),
+            cold_reopen=True,
+            local_read=True,
+            quorum_healthy=True,
         )
     final = dict(
         membership_sha256=stages[-1]["membership_sha256"],
@@ -890,8 +919,15 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
         observe=lambda: sample,
     )
     assert require_restart_ready(step, pin, **gate) == sample
+    joint = deepcopy(step.get("joint_groups", {}))
+    if joint:
+        joint["data"]["outgoing"]["quorum"] = 2.0
+        with pytest.raises(ValueError, match="placement stage"):
+            require_restart_ready(step | dict(joint_groups=joint), pin, **gate)
     for change in (
         dict(transition_sha256={}),
+        dict(required_rejoin_checks=["cold_reopen", "quorum_healthy"]),
+        dict(group_quorums=dict(step["group_quorums"], data=2.0)),
         dict(joint_groups={} if count == 1 else {"data": pin["groups"]["data"]}),
         dict(nonvoting=[voter]),
         dict(required_keys=["old"]),
@@ -1338,7 +1374,14 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
         available_keys=["new"],
     )
     row = dict(
-        scope_id="primarya", restart=restart, recovered_at="2026-01-01T00:02:00Z"
+        cluster="primary",
+        voter="a",
+        scope_id="primarya",
+        restart=restart,
+        recovered_at="2026-01-01T00:02:00Z",
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
     )
 
     identity = ("primary" if pending == "same_cluster" else "secondary", "c")
@@ -2130,6 +2173,8 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
         assert check_restart_cut(positions, rows, positions, stage, "104") == (
             {"17": 8} if backend == "raft" else {}
         )
+        with pytest.raises(ValueError, match="placement majority"):
+            check_restart_cut(positions, rows, positions, stage, "104", ready={"101"})
         for node in (True, "104", 103):
             with pytest.raises(ValueError, match="stopped placement voter"):
                 stable_catalog_sample(
@@ -2515,6 +2560,141 @@ def test_raft_placement_uses_each_voters_applied_configuration():
         membership_index=23,
         applied_index=23,
     )
+
+
+def test_raft_restart_requires_the_same_ready_and_applied_quorum():
+    from recovery.replica_roster import (
+        check_placement_sample,
+        check_restart_cut,
+        voter_set_fingerprint,
+    )
+
+    nodes = list("12345")
+    stage = dict(
+        groups={"17": dict(voters=nodes, quorum=3)},
+        placement=dict(backend="raft", generations={"17": dict.fromkeys(nodes, 1)}),
+    )
+
+    def sample(*positions):
+        return {
+            "17": {
+                node: dict(
+                    group_id=17,
+                    local_voter=True,
+                    voter_set_known=True,
+                    joint_consensus=False,
+                    transition_pending=False,
+                    voter_count=5,
+                    relocation_generation=1,
+                    voter_set_fingerprint=list(voter_set_fingerprint([1, 2, 3, 4, 5])),
+                    raft_membership_index=10,
+                    raft_applied_index=applied,
+                )
+                for node, applied in zip(nodes, positions, strict=True)
+                if applied
+            }
+        }
+
+    before = check_placement_sample(sample(20, 19, 19, 19, 19), stage)
+    during = sample(None, 20, 20, 19, 21)
+    ready = {"2", "3", "4"}
+    after = check_placement_sample(sample(21, 20, 20, 20, 21), stage)
+    # Voters 2, 3 and 5 reached 20 but voter 5 was intermittently offline.
+    with pytest.raises(ValueError, match="pre-restart placement cut"):
+        check_restart_cut(before, during, after, stage, "1", ready=ready)
+    during["17"]["4"]["raft_applied_index"] = 20
+    # Voter 5's high-water mark still binds the returning voter.
+    late = check_placement_sample(sample(20, 20, 20, 20, 21), stage)
+    with pytest.raises(ValueError, match="outage placement cut"):
+        check_restart_cut(before, during, late, stage, "1", ready=ready)
+    assert check_restart_cut(before, during, after, stage, "1", ready=ready) == {
+        "17": 21
+    }
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("fault", ["partial_read", "returning", "earlier"])
+def test_placement_gate_reconciles_interrupted_rejoin_before_next_stop(backend, fault):
+    from unittest.mock import Mock
+    from recovery.replica_roster import PLACEMENT_FORMAT, placement_digest
+
+    order = ["1", "2", "3"]
+    groups = {"17": dict(voters=order, quorum=2)}
+    placement = dict(backend=backend, generations={"17": dict.fromkeys(order, 1)})
+    pin = dict(
+        order=order,
+        groups=groups,
+        placement=placement,
+        membership_format=PLACEMENT_FORMAT,
+        membership_sha256=placement_digest("primary", groups, placement),
+        keyrings={node: ["new"] for node in order},
+        initial_processes={node: "old-" + node for node in order},
+    )
+    index = _handoff_key_index(pin)
+    processes = {"1": "new-1", "2": "new-2", "3": "old-3"}
+    prior = dict(
+        cluster="primary",
+        voter="2",
+        rollout="upgrade",
+        cold_reopen=True,
+        local_read=fault != "partial_read",
+        quorum_healthy=True,
+        restart=dict(
+            membership_sha256=pin["membership_sha256"],
+            ready_before=order,
+            ready_during=["1", "3"],
+            ready_after=order,
+            after_process="new-2",
+            processes_after_sha256=digest(processes),
+        ),
+    )
+    # Reconstructing a stop from a freshly ready roster must not move a
+    # completed voter's cold-read confirmation onto a different process.
+    if fault != "partial_read":
+        processes["2" if fault == "returning" else "1"] = "replacement"
+    step = rotation_step(
+        "primary",
+        pin,
+        {("primary", node): dict(rollout="upgrade", scope_id=node) for node in order},
+        [digest("earlier"), digest(prior)],
+        None,
+        processes=processes,
+        required_keys={("primary", "3"): {"new"}},
+        key_index_sha256=digest(index),
+    )
+    files, observe = Mock(), Mock()
+    with pytest.raises(ValueError, match="confirmation|confirmed processes"):
+        require_restart_ready(
+            step,
+            pin,
+            cluster="primary",
+            voter="3",
+            key_index=index,
+            observe=observe,
+            restart_files=files,
+            prior_evidence=prior,
+        )
+    files.check.assert_not_called()
+    observe.assert_not_called()
+
+
+@pytest.mark.parametrize("lagging", [1, 4])
+def test_joint_restart_needs_a_caught_up_quorum_on_each_side(lagging):
+    from recovery.replica_roster import raft_restart_placements
+
+    stage, before = _raft_placement_capture()
+    before[1]["applied_index"] = 21
+    during = [dict(r, applied_index=26) for r in before if r["node_id"] != 2]
+    after = [dict(r, applied_index=26) for r in before]
+    captures = dict(before=before, during=during, after=after)
+    raft_restart_placements(captures, stage, offline=2)
+    # One side has two caught-up voters. The other side needs the lagging
+    # survivor to have reached the stopped voter's index of 21.
+    for row in during:
+        if row["group_id"] == 17 and row["node_id"] == lagging:
+            row["applied_index"] = 20
+    with pytest.raises(ValueError, match="pre-restart placement cut"):
+        raft_restart_placements(captures, stage, offline=2)
 
 
 def test_raft_handoff_preserves_progress_for_unchanged_groups():
@@ -2961,6 +3141,11 @@ def catalog_sample():
         "opaque",
         "zero_incarnation",
         "invalid_generation",
+        "cold_reopen",
+        "local_read",
+        "quorum_healthy",
+        "other_voter",
+        "other_cluster",
     ],
 )
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
@@ -3046,18 +3231,23 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
     elif fault == "opaque":
         del pin["membership_format"]
 
+    row = dict(
+        cluster=cluster,
+        voter="1",
+        scope_id="1",
+        restart=restart,
+        recovered_at="2026-01-01T00:02:00Z",
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
+    )
+
     def check():
         return check_rolling_recovery(
             {cluster: pin},
             {},
             planned,
-            {}
-            if pending
-            else {
-                (cluster, "1"): dict(
-                    scope_id="1", restart=restart, recovered_at="2026-01-01T00:02:00Z"
-                )
-            },
+            {} if pending else {(cluster, "1"): row},
             {v: ({}, dict(completed_at="2026-01-01T00:00:00Z")) for v in labels},
             ["old"],
             timestamp("2026-01-01T00:03:00Z"),
@@ -3071,7 +3261,26 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
             progress=True,
         )
 
-    if fault == "invalid_generation" and backend == "raft":
+    if fault in (
+        "cold_reopen",
+        "local_read",
+        "quorum_healthy",
+        "other_voter",
+        "other_cluster",
+    ):
+        # An interrupted rejoin can already have all catalog observations.
+        # None of them supplies confirmation that this voter read locally.
+        field = fault.removeprefix("other_")
+        previous = row.pop(field)
+        with pytest.raises(ValueError, match="confirmation"):
+            check()
+        for value in (False, 1, "other"):
+            row[field] = value
+            with pytest.raises(ValueError, match="confirmation"):
+                check()
+        row[field] = previous
+        assert check()["steps"][cluster]["voter"] == "2"
+    elif fault == "invalid_generation" and backend == "raft":
         assert check()["steps"][cluster]["voter"] == "1"
     elif fault:
         with pytest.raises(ValueError, match="catalog|missing restart evidence"):

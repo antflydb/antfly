@@ -26,9 +26,8 @@ from urllib.parse import quote
 import pytest
 import requests
 import test_backup_restore as backups
-from conftest import DEFAULT_ANTFLY_BIN, internal_service_headers, resolve_binary_path
+from conftest import internal_service_headers
 from e2e_scheduler import e2e_resource
-from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, vector_markers
 from test_encrypted_mixed_rejoin import (
@@ -262,17 +261,15 @@ def test_split_posting_diagnostics(monkeypatch, recover):
     ],
 )
 def test_encrypted_mixed_split_cold_restart(
-    request,
     monkeypatch,
-    encrypted_owner_workspace,
+    protected_index_cluster,
     rate_limited_openai_embedder,
     backend,
     rejoin,
 ):
     _run_mixed_split(
-        request,
         monkeypatch,
-        encrypted_owner_workspace,
+        protected_index_cluster,
         rate_limited_openai_embedder,
         backend=backend,
         rejoin=rejoin,
@@ -280,34 +277,23 @@ def test_encrypted_mixed_split_cold_restart(
 
 
 def _run_mixed_split(
-    request,
     monkeypatch,
-    encrypted_owner_workspace,
+    protected_index_cluster,
     rate_limited_openai_embedder,
     *,
     backend,
     rejoin,
     row_access=None,
 ):
-    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
     provider = rate_limited_openai_embedder
     provider.allow_all_requests()
-    cluster = backups.ThreeByThreeBackupCluster(
-        binary,
-        backend=backend,
+    with protected_index_cluster(
+        backend,
         auth_enabled=row_access is not None,
-        root_parent=encrypted_owner_workspace,
         automatic_split_bytes=512 * 1024,
         shard_limits=(1, 2),
-        protect_primary=True,
-        enroll_store_roots=backend == "quepaxa",
-        protect_raft_wal=backend == "raft",
-        protect_raft_transfer=backend == "raft",
-        protect_quepaxa_replica=backend == "quepaxa",
-    )
-    try:
-        backups._assert_owner_device(encrypted_owner_workspace, cluster)
+    ) as cluster:
         with requests.Session() as session:
             if row_access is not None:
                 from test_auth import _basic_auth
@@ -318,10 +304,7 @@ def _run_mixed_split(
             cut = _split_and_recover(
                 cluster, session, provider, rejoin=rejoin, row_access=row_access
             )
-    finally:
-        cluster.stop()
     assert provider.stats() == cut
-    record_volume_evidence(request)
 
 
 def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):

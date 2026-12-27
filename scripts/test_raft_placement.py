@@ -528,6 +528,8 @@ def test_outage_requires_every_majority_before_first_request(stage, side):
         "missing",
         "wrong_node",
         "missed_write",
+        "incoming_behind",
+        "outgoing_behind",
         "other_entry",
         "commit_regression",
         "invalid_pin",
@@ -550,6 +552,16 @@ def test_verify_joint_restart_from_independent_pins(stage, fault, tmp_path, caps
         del captures["during"]
     elif fault == "missed_write":
         captures["after"][1]["applied_index"] = 14
+    elif fault in ("incoming_behind", "outgoing_behind"):
+        # The fastest surviving voter covers the stopped voter's index.
+        # One of the two majorities still needs another local apply.
+        lagging = 4 if fault == "incoming_behind" else 1
+        for row in captures["before"]:
+            if row["group_id"] == 17 and row["node_id"] == 2:
+                row["applied_index"] = 23
+        for row in captures["during"]:
+            if row["group_id"] == 17 and row["node_id"] == lagging:
+                row["applied_index"] = 22
     elif fault == "other_entry":
         for row in captures["during"]:
             row["membership_index"] += 1

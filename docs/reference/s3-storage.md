@@ -1229,9 +1229,11 @@ stage, collect the full sample. Always collect the full sample before
 stopping the voter and after it returns.
 
 The gate recomputes the survivor roster from the approved plan before
-admitting a restart. Each Raft group must preserve its highest observed
-applied index through the outage. The returning voter must reach the
-highest survivor index in each of its groups.
+admitting a restart. For each affected Raft group, record the highest
+applied index before the stop. During the outage, a quorum of voters in
+`ready_during` must each reach that index. Check both majorities separately
+during joint consensus. The returning voter must then reach the highest
+index observed on **any** survivor in each of its groups.
 
 For QuePaxa data groups in `catalog-placements-v1`, collect settled
 `quepaxa-applied.v1` checkpoints alongside placement reports. Call
@@ -1421,11 +1423,15 @@ The operator verifies consensus commits. The offline verifier checks
 the supplied evidence and cannot initiate or observe a live change.
 
 Use operator report version 2 with this plan. Keep the version 1 voter
-fields and add a `restart` object to each voter. For voter 4 it might
-look like this.
+fields and add a `restart` object to each voter. This excerpt shows the
+rejoin confirmations and common restart fields for voter 4. Include the
+placement and checkpoint evidence required by the selected backend.
 
 ```json
 {
+  "cold_reopen": true,
+  "local_read": true,
+  "quorum_healthy": true,
   "restart": {
     "membership_sha256": "<same membership digest>",
     "started_at": "2026-12-14T13:10:00Z",
@@ -1466,7 +1472,7 @@ For a `before_restart` decision, call
 [`require_restart_ready`](../../scripts/recovery/rolling.py) with the verified
 cluster step, its approved rolling plan and an `observe` callback. The
 gate hashes the mounted restart files before invoking the callback.
-Read the current roster inside that call and return a dictionary with
+Read the current roster on **both** calls and return a dictionary with
 `membership_sha256`, `processes`, `ready` and `keyrings`. Include the complete
 ready set and all available key IDs on each voter, including peers that
 have already restarted. The gate rechecks file generations after the
@@ -1547,8 +1553,13 @@ Record all available key identifiers, including Cloud KMS versions.
 Every planned replacement key must be available and every retiring
 key absent. Start after the corresponding audit completes. Record only
 voters continuously ready throughout the outage in `ready_during`.
-Stop if membership changes during a restart or any group loses quorum. Verify all voters
-ready before and after each restart. The next restart must begin
+Stop if membership changes during a restart or any group loses quorum.
+Verify all voters are ready before and after each restart. Complete
+`required_rejoin_checks` only after the successor cold-starts, catches up,
+serves a direct local read and passes the quorum check. If interrupted,
+match the live process map to the last confirmed receipt or approved
+handoff before stopping another voter. If a completed voter restarted
+again, stop and re-audit under a fresh plan. The next restart must begin
 strictly later than the preceding `recovered_at` in that cluster.
 
 After the last recovery, test a direct read on each voter again. Add a
@@ -1736,8 +1747,23 @@ store ID and envelope digest. Resolve its zero-based `restart_index` in
 `clusters[cluster]`. If the index is below the length of `completed`, the
 matching `receipt_sha256` entry identifies the verified restart. Otherwise
 that voter is pending. The verifier rechecks the entire index on resume.
-Regenerate checkpoints from earlier PR builds using the approved plan and
-receipt history.
+
+**Regenerating an in-progress checkpoint from an earlier PR build.** Pause
+restarts. Keep the last acknowledged checkpoint, its approved plan and
+the exact pinned voter report. Reverify that same report into a new file
+without passing the old checkpoint to `--resume-from`.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress --checkpoint-out "$REBUILT_CHECKPOINT" "$PLAN"
+```
+
+Require exit 3. Compare the result with the trusted checkpoint. Only the
+new `required_rejoin_checks` on `before_restart` and `required_local_reads`
+on `final_local_reads` may differ. Preserve every receipt, handoff, process
+identity and mounted QuePaxa checkpoint and prefix. If evidence is missing,
+has changed or fails verification, stop for a fresh audit and approved
+plan. Never fill in missing confirmations by editing a receipt. After a
+match, use the rebuilt checkpoint for the next `--resume-from`.
 
 Use `retirement_blockers.keys` to locate copies that still depend on
 each retiring key across scopes and `retirement_blockers.archive_ciphers`
@@ -1754,7 +1780,7 @@ Each cluster advances independently in its pinned order.
 |---|---|
 | `before_restart` | Reconcile any interrupted work on the indicated voter. Confirm current membership, readiness, successor keys and per-group quorum before starting or resuming the restart. |
 | `membership_transition` | Submit the pending handoff and all voter reads. Wait for a verified `before_restart` checkpoint. |
-| `final_local_reads` | Verify readiness, direct reads and any required live inputs on all voters, then pin the final record. |
+| `final_local_reads` | Verify readiness and live inputs on every voter. Read directly from each voter in `required_local_reads`, then pin the final record. |
 | `verify_retirement` | When every cluster reaches this stage, run full verification with the completed checkpoint. |
 
 The verifier checks the entire voter roster, including pending stores.

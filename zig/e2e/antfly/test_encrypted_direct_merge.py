@@ -23,9 +23,7 @@ from pathlib import Path
 import pytest
 import requests
 import test_backup_restore as backups
-from conftest import DEFAULT_ANTFLY_BIN, resolve_binary_path
 from e2e_scheduler import e2e_resource
-from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, embedded_markers
 from test_encrypted_mixed_rejoin import _recover_and_audit
@@ -46,28 +44,14 @@ from test_encrypted_mixed_rejoin import _recover_and_audit
     ],
 )
 def test_encrypted_direct_merge_cold_restart(
-    request,
-    encrypted_owner_workspace,
+    protected_index_cluster,
     backend,
 ):
-    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    cluster = backups.ThreeByThreeBackupCluster(
-        binary,
-        backend=backend,
-        root_parent=encrypted_owner_workspace,
-        protect_primary=True,
-        enroll_store_roots=backend == "quepaxa",
-        protect_raft_wal=backend == "raft",
-        protect_raft_transfer=backend == "raft",
-        protect_quepaxa_replica=backend == "quepaxa",
-    )
-    try:
-        backups._assert_owner_device(encrypted_owner_workspace, cluster)
+    with protected_index_cluster(
+        backend,
+    ) as cluster:
         with requests.Session() as session:
             _merge_and_recover(cluster, session)
-    finally:
-        cluster.stop()
-    record_volume_evidence(request)
 
 
 def _merge_and_recover(cluster, session):

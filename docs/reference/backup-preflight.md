@@ -467,8 +467,8 @@ under the same approved joint stage. Run `collect` before stopping the
 voter and after it rejoins. While voter 3 is offline, for example, call
 `collect_during_restart(jointStage, request, offline=3, timeout=30)`.
 Keep the original incoming and outgoing voter sets. Only the stopped
-voter is omitted from the responses. Each group must retain a majority
-on each side.
+voter is omitted from the responses. For each affected group, wait for
+a majority on each side to apply at least the highest pre-stop index.
 
 Store the three arrays in a JSON object with keys `before`, `during` and
 `after`. Verify the file against its independently retained digest.
@@ -480,9 +480,12 @@ python3 scripts/verify_raft_placement.py \
   --restarting-voter 3
 ```
 
-Copy the resulting three placement fields into the restart receipt. The
-returning voter must reach the highest applied index observed during
-its outage in each affected group. Retain the captures before leaving
+Copy the resulting three placement fields into the restart receipt. Record
+continuous readiness separately in `ready_during`. The
+[rolling verifier](s3-storage.md#resuming-rolling-recovery-checks) counts
+only continuously ready voters toward those majorities. The returning
+voter must reach the highest applied index observed during its outage in
+each affected group before the local read. Retain the captures before leaving
 joint consensus. A later handoff observation cannot reconstruct them.
 
 If the reconciler already exited, call
@@ -962,6 +965,12 @@ streams the selected objects into the new directory and verifies both
 signatures and every encrypted object there. Use `--max-input-bytes` and
 `--max-expanded-bytes` to bound individual archive objects. It publishes
 the entire refs directory in one rename after checking every generation.
+The command rechecks the pinned inputs, staged files and directory
+membership after syncing the rename and again after syncing removal of
+the staging marker. These checks read file identities without copying
+the archives again. A change at either point withholds the receipt even
+when refs are visible. After resolving the change, use `--resume` if
+the marker remains or `--verify-published` if the marker is gone.
 Only exit 0 and a JSON status of `staged` qualify the copy for a restore
 attempt. A multi-generation response includes a distinct `blob_count`
 and a `generations` array in request order. Preserve the original JSON

@@ -670,10 +670,15 @@ def validate_raft_outage(stage, node):
     _require_survivors(stage["groups"], str(node))
 
 
-def _require_survivors(groups, voter):
+def _require_survivors(groups, voter, *, ready=None):
     for config in groups.values():
         for side in (config, config.get("outgoing")):
-            if side and len(set(side["voters"]) - {voter}) < side["quorum"]:
+            if not side:
+                continue
+            survivors = set(side["voters"]) - {voter}
+            if ready is not None:
+                survivors.intersection_update(ready)
+            if len(survivors) < side["quorum"]:
                 raise ValueError("outage loses a placement majority")
 
 
@@ -908,9 +913,9 @@ def check_raft_restart_cut(before, during, after, stage, voter):
     return check_restart_cut(before, during, after, stage, voter)
 
 
-def check_restart_cut(before, during, after, stage, voter):
+def check_restart_cut(before, during, after, stage, voter, *, ready=None):
     """Verify the complete surviving roster and any reported Raft apply positions."""
-    _require_survivors(stage["groups"], voter)
+    _require_survivors(stage["groups"], voter, ready=ready)
     survivors = _placement_sample(during, stage, None, offline=voter)
     if stage["placement"]["backend"] != "raft":
         return {}
@@ -920,14 +925,30 @@ def check_restart_cut(before, during, after, stage, voter):
     _advance_positions(before, survivors)
     _advance_positions(survivors, after)
     cuts = {}
-    for (group, node), index in survivors.applied.items():
-        if (group, voter) in before.applied:
-            cuts[group] = max(cuts.get(group, 0), index)
-    for key, index in before.applied.items():
-        if key[0] in cuts and index > cuts[key[0]]:
-            raise ValueError("Raft survivors missed the pre-restart placement cut")
-    for group, index in cuts.items():
-        if after.applied[group, voter] < index:
+    for group, config in stage["groups"].items():
+        if (group, voter) not in before.applied:
+            continue
+        nodes = stage["placement"]["generations"][group]
+        prior = max(before.applied[group, node] for node in nodes)
+        # A single fast survivor cannot establish that a serving quorum
+        # reached the pre-stop cut. Count the same ready voters on each side
+        # of joint consensus, even when the stopped voter belongs to only one.
+        caught_up = {
+            node
+            for node in nodes
+            if node != voter
+            and (ready is None or node in ready)
+            and survivors.applied[group, node] >= prior
+        }
+        for side in (config, config.get("outgoing")):
+            if side and len(caught_up.intersection(side["voters"])) < side["quorum"]:
+                raise ValueError("Raft survivors missed the pre-restart placement cut")
+        # Rejoin still has to cover the highest observed apply position,
+        # including a peer that was not continuously ready.
+        cuts[group] = max(
+            survivors.applied[group, node] for node in nodes if node != voter
+        )
+        if after.applied[group, voter] < cuts[group]:
             raise ValueError("returning Raft voter missed the outage placement cut")
     return cuts
 

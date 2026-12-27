@@ -4275,6 +4275,10 @@ def test_recovery_startup_retries_only_definite_contention(monkeypatch, fault):
 
 def _assert_archive_device(mount, *paths):
     assert mount.is_mount()
+    _assert_workspace_paths(mount, *paths)
+
+
+def _assert_workspace_paths(mount, *paths):
     for path in paths:
         resolved = Path(path).resolve(strict=True)
         assert resolved.is_relative_to(mount.resolve()), resolved
@@ -4282,11 +4286,14 @@ def _assert_archive_device(mount, *paths):
 
 
 def _assert_owner_device(mount, cluster):
+    _assert_archive_device(mount, *_owner_paths(cluster))
+
+
+def _owner_paths(cluster):
     roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"]
     if cluster.backend == "quepaxa":
         roles.append("METADATA")
-    _assert_archive_device(
-        mount,
+    return (
         cluster.root,
         *cluster.data_volumes,
         *(
@@ -18805,9 +18812,6 @@ def _roll_audited_voters(
                 **member,
                 stores=opened,
                 inventory_sha256=scope["inventory_sha256"],
-                cold_reopen=True,
-                local_read=True,
-                quorum_healthy=True,
             )
         )
     recovery = root / "index-restarts.json"
@@ -19102,6 +19106,25 @@ def test_rolling_verification_resamples_after_unacknowledged_rename(
     assert len(attempts) == 2
 
 
+def _rolling_raft_cut_reached(rows, floor, quorum, returning=None):
+    if returning is not None:
+        return rows[str(returning)]["raft_applied_index"] >= floor
+    return sum(row["raft_applied_index"] >= floor for row in rows.values()) >= quorum
+
+
+def test_rolling_raft_cut_waits_for_the_quorum_then_the_returning_voter():
+    rows = {"4": {"raft_applied_index": 19}, "6": {"raft_applied_index": 21}}
+    assert not _rolling_raft_cut_reached(rows, 20, 2)
+    rows["4"]["raft_applied_index"] = 20
+    assert _rolling_raft_cut_reached(rows, 20, 2)
+    rows["4"]["raft_applied_index"] = 21
+    rows["5"] = {"raft_applied_index": 20}
+    assert _rolling_raft_cut_reached(rows, 21, 2)
+    assert not _rolling_raft_cut_reached(rows, 21, 2, returning=5)
+    rows["5"]["raft_applied_index"] = 21
+    assert _rolling_raft_cut_reached(rows, 21, 2, returning=5)
+
+
 def _roll_recovered_voters(
     cluster,
     table,
@@ -19146,15 +19169,14 @@ def _roll_recovered_voters(
         placement, reports = observed
         current_digest = placement_digest(name, groups, placement)
         assert current_digest == membership
-        if raft and floor:
-            rows = reports[str(group)]
-            applied = (
-                rows[str(catch_up)]["raft_applied_index"]
-                if catch_up is not None
-                else max(row["raft_applied_index"] for row in rows.values())
+        if (
+            raft
+            and floor
+            and not _rolling_raft_cut_reached(
+                reports[str(group)], floor, groups[str(group)]["quorum"], catch_up
             )
-            if applied < floor:
-                return None
+        ):
+            return None
         return current_digest, reports
 
     def processes():
@@ -19371,7 +19393,8 @@ def _roll_recovered_voters(
         proc.kill()
         proc.wait(timeout=10)
         others = set(nodes) - {node}
-        during = read(others)
+        during = sorted(map(str, read(others)), key=int)
+        assert during == step["required_placement_survivors"][str(group)]
         # Prove quorum service as well as local availability on both peers.
         _assert_group_local_rows(
             cluster,
@@ -19408,7 +19431,8 @@ def _roll_recovered_voters(
             )
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
-        after = scan()
+        expected_processes[str(node)] = str(cluster.data_procs[index].pid)
+        assert processes() == expected_processes
         after_digest, after_reports = require_sample(
             lambda: observe_membership(catch_up=node, floor=outage_cut),
             f"catch-up of {node}",
@@ -19418,16 +19442,26 @@ def _roll_recovered_voters(
             checkpoint_fields["data_checkpoints"]["after"] = require_sample(
                 lambda: capture.after(data_sample()), f"durable catch-up of {node}"
             )
+        # Confirm the returning process can read locally after it has applied
+        # the outage cut. Earlier cold recovery observations cannot cover it.
+        after = scan()
         if check_index is not None:
             check_index()
         verify_stores(node, receipt)
         assert available(node) == keys
-        expected_processes[str(node)] = str(cluster.data_procs[index].pid)
-        assert processes() == expected_processes
+        confirmations = dict(
+            cold_reopen=expected_processes[str(node)] != before_processes[str(node)],
+            local_read=str(node) in after,
+            quorum_healthy=len(during) >= step["group_quorums"][str(group)],
+        )
+        assert sorted(confirmations) == step["required_rejoin_checks"]
+        assert all(confirmations.values())
         previous = later(started)
+        assert processes() == expected_processes
         report["voters"].append(
             dict(
                 receipt,
+                **confirmations,
                 recovered_at=previous,
                 restart=dict(
                     **checkpoint_fields,
@@ -19437,11 +19471,11 @@ def _roll_recovered_voters(
                     placement_during=during_reports,
                     placement_after=after_reports,
                     before_process=str(proc.pid),
-                    after_process=str(cluster.data_procs[index].pid),
+                    after_process=expected_processes[str(node)],
                     processes_before_sha256=canonical_json_sha256(before_processes),
-                    processes_after_sha256=canonical_json_sha256(processes()),
+                    processes_after_sha256=canonical_json_sha256(expected_processes),
                     ready_before=before,
-                    ready_during=list(map(str, during)),
+                    ready_during=during,
                     ready_after=after,
                     available_keys=keys,
                 ),
@@ -19451,6 +19485,7 @@ def _roll_recovered_voters(
     assert step["next_check"] == "final_local_reads"
     assert processes() == step["expected_processes"]
     reads = scan()
+    assert sorted(reads) == step["required_local_reads"]
     live_inputs = {}
     for node, receipt in zip(nodes, recovered, strict=True):
         opened = verify_stores(node, receipt)
@@ -19461,16 +19496,18 @@ def _roll_recovered_voters(
         observe_membership, "final placement"
     )
     assert final_membership == membership
+    verified_at = later(previous)
+    assert processes() == step["expected_processes"]
     report["final"][name] = dict(
         membership_sha256=final_membership,
         placement_reports=final_reports,
         **({} if raft else dict(data_checkpoints=data_sample())),
         rollout=recovered[0]["rollout"],
-        verified_at=later(previous),
+        verified_at=verified_at,
         ready=reads,
         local_reads=reads,
         live_inputs=live_inputs,
-        processes=processes(),
+        processes=step["expected_processes"].copy(),
     )
     step = advance()
     assert step["next_check"] == "verify_retirement"

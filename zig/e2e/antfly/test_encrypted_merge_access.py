@@ -88,7 +88,7 @@ def _check_reader(api, table, documents, allowed):
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 def test_encrypted_guarded_merge_row_grants(
-    request, monkeypatch, encrypted_owner_workspace, rate_limited_openai_embedder
+    monkeypatch, protected_index_cluster, rate_limited_openai_embedder
 ):
     stages = []
 
@@ -123,9 +123,8 @@ def test_encrypted_guarded_merge_row_grants(
         stages.append(voters)
 
     _run_mixed_merge(
-        request,
         monkeypatch,
-        encrypted_owner_workspace,
+        protected_index_cluster,
         rate_limited_openai_embedder,
         "quepaxa-atomic",
         row_access=observe,

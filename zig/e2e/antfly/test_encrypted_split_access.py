@@ -88,7 +88,7 @@ def _read(url, table, generated, rows, terms, tier):
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 def test_encrypted_split_row_grants(
-    request, monkeypatch, encrypted_owner_workspace, rate_limited_openai_embedder
+    monkeypatch, protected_index_cluster, rate_limited_openai_embedder
 ):
     stages = []
 
@@ -128,9 +128,8 @@ def test_encrypted_split_row_grants(
         stages.append(voters)
 
     _run_mixed_split(
-        request,
         monkeypatch,
-        encrypted_owner_workspace,
+        protected_index_cluster,
         rate_limited_openai_embedder,
         backend="quepaxa",
         rejoin=True,
