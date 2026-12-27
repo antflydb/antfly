@@ -33094,12 +33094,22 @@ pub const ApiHttpServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const change = std.json.parseFromSliceLeaky(Change, a, body, .{}) catch return publicOperationTextResponse(self.alloc, 400, "invalid model replacement");
+        const change = std.json.parseFromSliceLeaky(Change, a, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return publicOperationTextResponse(self.alloc, 400, "invalid model replacement"),
+        };
         if (self.table_writes == null and change.reprocess.selection != .none) return publicOperationTextResponse(self.alloc, 405, "reprocessing unavailable");
-        const before = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
+        const before = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
+            if (!isTransientMetadataObservationError(err)) return err;
+            var response = try publicOperationTextResponse(self.alloc, 503, "artifact catalog temporarily unavailable");
+            response.retry_after_seconds = 1;
+            return response;
+        }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
         defer metadata_table_manager.freeTable(self.alloc, before);
         const update = (change.prepare(a, before.indexes_json, artifact_name) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.PrivacyManagedArtifact => return publicOperationJsonResponse(self.alloc, 409, "{\"error\":\"privacy-managed artifacts must be changed through the table Privacy API\"}"),
+            error.ProtectedArtifactGraph => return publicOperationJsonResponse(self.alloc, 409, "{\"error\":\"change the table Privacy policy before modifying its protected index or artifact graph\"}"),
             error.ArtifactNotFound => return publicOperationTextResponse(self.alloc, 404, "artifact not found"),
             error.ProviderMismatch => return publicOperationTextResponse(self.alloc, 400, "provider must match the installed connection"),
             error.InvalidSelection => return publicOperationTextResponse(self.alloc, 400, "invalid reprocess selection, limit or reasons"),

@@ -966,7 +966,16 @@ pub const ModelChange = struct {
             break :blk try std.fmt.allocPrint(arena, "{s}@{s}", .{ self.model, rev });
         } else self.model;
         if (target.len > 256) return error.InvalidModel;
-        var item = try find(try std.json.parseFromSliceLeaky(std.json.Value, arena, catalog, .{}), name);
+        // Inspect protection on the same catalog image used to derive the
+        // replacement and its CAS guard. A separate preflight could miss a
+        // policy change and also requires an extra metadata round trip.
+        if (std.mem.startsWith(u8, name, "_privacy_")) return error.PrivacyManagedArtifact;
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, catalog, .{});
+        if (try @import("antfly_local_sources").privacy_catalog.current(arena, root)) |resource| {
+            defer resource.deinit();
+            if (resource.value.policy.mode != .monitor) return error.ProtectedArtifactGraph;
+        }
+        var item = try find(root, name);
         if (!std.mem.eql(u8, try text(item, "kind"), "asset")) return error.InvalidModel;
         const raw = try text(item, "producer_json");
         const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
@@ -1076,6 +1085,12 @@ test "model rotation preserves the private recipe and defaults to no replay" {
     const recipe = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"a/old\",\"api_url\":\"https://example.test\"}}}}";
     const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "pdf", .kind = "asset", .producer_json = recipe, .execution = .{ .batch_items = 3 } }} }, .{});
     var change = ModelChange{ .model = "a/v2", .provider = "antfly", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+    const privacy = @import("antfly_local_sources").privacy_catalog;
+    const protected = try privacy.next(a, null, .{ .mode = .redact_for_search_and_ai, .fields = &.{"body"} }, null);
+    const monitoring = try privacy.next(a, null, .{ .mode = .monitor, .fields = &.{"body"} }, null);
+    try std.testing.expectError(error.PrivacyManagedArtifact, change.prepare(a, catalog, "_privacy_managed"));
+    try std.testing.expectError(error.ProtectedArtifactGraph, change.prepare(a, try privacy.replaceResource(a, catalog, protected), "pdf"));
+    try std.testing.expect((try change.prepare(a, try privacy.replaceResource(a, catalog, monitoring), "pdf")) != null);
     const first = (try change.prepare(a, catalog, "pdf")).?;
     try std.testing.expect(first.job == null);
     const persisted = try std.fmt.allocPrint(a, "{{\"enrichments\":[{s}]}}", .{first.admitted});

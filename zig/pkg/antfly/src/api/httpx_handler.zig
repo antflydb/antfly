@@ -16532,11 +16532,10 @@ pub const AntflyApiHandler = struct {
         defer alloc.free(decoded_table_name);
         const decoded_artifact_name = (try decodePathParamOrBadRequest(ctx, artifact_name)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_artifact_name);
-        if (try self.privacyCatalogMutationBlocked(ctx, decoded_table_name, decoded_artifact_name)) |response| return response;
         const body_data = (try ctx.body()) orelse "";
         const mutation = tableMutationContext(ctx, &authenticated_identity);
         var resp = try self.api_server.handleModelReplacement(decoded_table_name, decoded_artifact_name, body_data, mutation);
-        return respondOwnedApiResponse(ctx, &resp);
+        return respondOwnedApiResponseWithAllocator(ctx, &resp, self.api_server.alloc);
     }
 
     pub fn putArtifactEnrichment(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response {
@@ -18247,6 +18246,57 @@ test "internal routed batch preserves typed validation across the HTTP forwardin
         wire.unknown = false;
         wire.status = 500;
         try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
+    }
+}
+
+test "httpx model replacement owns responses and fences the observed catalog" {
+    const Source = struct {
+        const tm = @import("../metadata/table_manager.zig");
+        reads: usize = 0,
+        unavailable: bool = false,
+
+        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !?tm.TableRecord {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.unavailable) return error.ConnectionTimedOut;
+            self.reads += 1;
+            const catalog =
+                \\{"enrichments":[{"name":"pdf","kind":"asset","producer_json":"{\"type\":\"reader\",\"config\":{\"provider\":\"antfly\",\"model\":\"a/one\"}}"}]}
+            ;
+            // Simulate recreation between preparing the change and CAS admission.
+            return try tm.cloneTable(alloc, .{ .table_id = self.reads, .name = name, .indexes_json = catalog });
+        }
+    };
+    const alloc = std.testing.allocator;
+    var source = Source{};
+    var api = ApiHttpServer.init(alloc, .{}, .{ .ptr = &source, .vtable = &.{ .status = undefined, .table_record = Source.load } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    for ([_]u16{ 200, 409, 503 }) |expected| {
+        // Server-owned buffers must not be freed through the request arena.
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var request = try httpx.Request.init(arena.allocator(), .PATCH, "http://127.0.0.1/db/v1/tables/docs/artifacts/pdf/enrichment");
+        defer request.deinit();
+        try request.setBody(if (expected == 200)
+            \\{"provider":"antfly","model":"a/one"}
+        else
+            \\{"provider":"antfly","model":"a/two"}
+        );
+        source.reads = 0;
+        source.unavailable = expected == 503;
+        var ctx = httpx.Context.init(arena.allocator(), std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.replaceArtifactModel(&ctx, "docs", "pdf");
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        switch (expected) {
+            200 => {
+                try std.testing.expectEqualStrings("{}", response.body.?);
+                try std.testing.expectEqual(@as(usize, 1), source.reads);
+            },
+            409 => try std.testing.expectEqual(@as(usize, 2), source.reads),
+            else => try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?),
+        }
     }
 }
 
