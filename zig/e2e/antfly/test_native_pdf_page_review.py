@@ -339,13 +339,23 @@ def test_native_partial_review_search_correction_withdrawal(
             pdf_ocr_e2e_server.whole_page_text = (
                 "Equipment label serial number A12345678"
             )
-            put("POST", path.split("?")[0] + "/reprocess", {})
+            accepted = put("POST", path.split("?")[0] + "/reprocess", {})
             refreshed = wait_until(lambda: published(g), timeout_s=45)
             assert refreshed
+            assert (
+                json.loads(refreshed["manifest_json"])["reprocess_sequence"]
+                == accepted["accepted_sequence"]
+            )
             g = refreshed["generation"]
-            assert "heliotrope" in pages()[1]["text"]
+            current = pages()
+            assert current[1]["text"].count("heliotrope") == 1
+            assert (
+                current[1]["provenance"]["page_review"]
+                == after[1]["provenance"]["page_review"]
+            )
+            assert pdf_ocr_e2e_server.whole_page_text in current[2]["text"]
             reads = pdf_ocr_e2e_server.stats()["requests"]
-            second = pages()[2]["provenance"]
+            second = current[2]["provenance"]
             assert second["extraction_status"] != "failed_ocr"
             assert second["quality"]["status"] == "needs_review"
             g = submit(g, "alabaster", target=2)
@@ -355,10 +365,32 @@ def test_native_partial_review_search_correction_withdrawal(
             assert wait_until(
                 lambda: indexed("amethyst") and not indexed("heliotrope"), timeout_s=30
             )
-            submit(g, "")
-            assert "alabaster" in pages()[2]["text"]
-            assert pages()[1]["text"] == before[1]["text"]
+            g = submit(g, "")
+            retained = pages()
+            assert "alabaster" in retained[2]["text"]
+            assert retained[1]["text"] == before[1]["text"]
             assert wait_until(lambda: not indexed("amethyst"), timeout_s=30)
+
+            # New machine text may refresh a sibling. A new OCR failure
+            # must still leave the complete reviewed generation in place.
+            pdf_ocr_e2e_server.truncating_widths = {201, 202}
+            attempt = put("POST", path.split("?")[0] + "/reprocess", {})
+
+            def rejected():
+                response = call("GET", path)
+                response.raise_for_status()
+                value = response.json()
+                assert value["generation"] == g
+                replay = value["reprocess"]
+                assert replay["accepted_sequence"] == attempt["accepted_sequence"]
+                worker = replay.get("worker") or {}
+                return (
+                    worker.get("applied_sequence", 0) >= attempt["accepted_sequence"]
+                    and worker.get("last_error_code") == "OcrEvidenceRegression"
+                )
+
+            assert wait_until(rejected, timeout_s=45)
+            assert pages() == retained
         failed = False
     finally:
         server.stop(test_failed=failed)

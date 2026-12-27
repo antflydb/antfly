@@ -24396,8 +24396,9 @@ fn processDocumentExtractionAsset(
         recovery_ready = try prepareOcrRecovery(runtime, ordered.?);
     // A full OCR rerun under the same name can otherwise erase the
     // published pages before a migration client ever gets to compare them.
+    const compare_evidence = previous_binding != null or (config.content_aware and config.ocr_mode == .auto);
     const preserve_publication = force_reprocess and !reprocess.only_incomplete and
-        (repair_bound or previous_binding != null or (config.content_aware and config.ocr_mode == .auto)) and config.ocr_enabled and
+        (repair_bound or compare_evidence) and config.ocr_enabled and
         published.generation != 0 and prior.unit_count != 0 and
         std.mem.eql(u8, prior.route_type orelse "", "pdf") and std.mem.eql(u8, prior.source_url, source_url);
     if (previous_binding != null and !preserve_publication) return error.OcrResumeRequiresFullReprocess;
@@ -24828,6 +24829,7 @@ fn processDocumentExtractionAsset(
         .resume_token = ordered,
         .resume_units = if (resume_pdf and !previous_state.recovered_from_store_scan) previous_state.unit_descriptors else &.{},
         .comparison_units = if (compare_pdf) previous_state.unit_descriptors else &.{},
+        .refresh_machine_text = repair_bound and !compare_evidence,
         .retain_published_units = repair_retained,
         .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) pdf_sha256 else null,
         .runtime = runtime,
@@ -34035,6 +34037,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     // extra lookup before a full rerun. Machine pages still batch normally.
     reviewed_pages: std.AutoHashMapUnmanaged(u32, @import("pdf_transcript.zig").Edit) = .empty,
     comparison_units: []const DocumentExtractionUnitDescriptor = &.{},
+    refresh_machine_text: bool = false,
     compared: usize = 0,
     retain_published_units: bool = false,
     fresh_pdf_sha256: ?[64]u8 = null,
@@ -34191,6 +34194,13 @@ const RuntimeDocumentExtractionCollectContext = struct {
 
     fn comparePage(self: *@This(), candidate: *const document_extraction_mod.Unit, carried: ?*const document_extraction_mod.Unit) !void {
         if (self.compared >= self.comparison_units.len or (candidate.page_number orelse return error.OcrEvidenceRegression) != self.compared + 1) return error.OcrEvidenceRegression;
+        // Ordinary full OCR can refresh machine text alongside PDF-bound
+        // fragments. Keep the page inventory and compare any failures
+        // against the prior result. Whole transcripts require auto mode.
+        if (self.refresh_machine_text and !std.mem.eql(u8, candidate.extraction_status orelse "", "failed_ocr")) {
+            self.compared += 1;
+            return;
+        }
         // Selective replay authenticated this page against its descriptor
         // before batching. Check its original source before rebinding and
         // avoid a second storage read, decode and comparison of identical
