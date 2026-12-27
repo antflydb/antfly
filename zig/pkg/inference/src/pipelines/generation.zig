@@ -7852,6 +7852,13 @@ pub const NativeGenerationPipeline = struct {
         self.cb.free(planned.activation);
         planned.activation = verified.activation;
         for (0..count) |i| token_ids[seq_len.* + i] = verified.drafts[i];
+        if (enableGemma4MtpDebug()) {
+            std.debug.print("gemma4_mtp_debug: planned round start={d} source={d} drafts=", .{ start, token_ids[start] });
+            for (verified.drafts[0..count]) |draft| std.debug.print(" {d}", .{draft});
+            std.debug.print(" choices=", .{});
+            for (verified.choices[0 .. count + 1]) |choice| std.debug.print(" {d}", .{choice});
+            std.debug.print(" matched={d}\n", .{verified.matched});
+        }
         var round_penalties = try penalty_state.clone(allocator);
         defer round_penalties.deinit(allocator);
         const result = try self.acceptVerifiedDraftTokenChoicesGreedy(token_ids, seq_len.*, verified.drafts[0..count], verified.choices[0 .. count + 1], &round_penalties, true, config);
