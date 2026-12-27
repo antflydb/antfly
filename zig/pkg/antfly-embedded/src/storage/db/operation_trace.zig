@@ -139,6 +139,8 @@ pub const Admission = struct {
     alignment_repins: usize = 0,
     alignment_rounds: usize = 0,
     alignment_unchanged: usize = 0,
+    alignment_parks: usize = 0,
+    alignment_wakes: usize = 0,
     alignment_empty: usize = 0,
     alignment_replay_lag: usize = 0,
     alignment_floor: usize = 0,
@@ -380,13 +382,15 @@ pub const Commit = struct {
 pub const ScanPhases = struct {
     pages: u64 = 0,
     directory_opens: u64 = 0,
+    directory_seeks: u64 = 0,
     directory_ns: u64 = 0,
     visibility_and_load_ns: u64 = 0,
     filter_and_fold_ns: u64 = 0,
     cursor_and_other_ns: u64 = 0,
 
-    pub fn finish(self: *@This(), elapsed: u64, opens: usize) void {
+    pub fn finish(self: *@This(), elapsed: u64, opens: usize, seeks: usize) void {
         self.directory_opens = opens;
+        self.directory_seeks = seeks;
         self.cursor_and_other_ns = elapsed -| self.directory_ns -| self.visibility_and_load_ns -| self.filter_and_fold_ns;
     }
 };

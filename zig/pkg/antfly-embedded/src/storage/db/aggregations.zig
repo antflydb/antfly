@@ -8054,7 +8054,7 @@ pub const ExactDateHistograms = struct {
     /// visible page. The row arena and borrowed documents can be released
     /// immediately after projection, including for repeated intervals.
     pub const ProjectedBatch = struct {
-        const Rows = @import("query/projected_batch.zig").ScalarBatch(i128, timestampFromValue, .skip);
+        const Rows = @import("query/projected_batch.zig").TimestampBatch(timestampFromValue);
         pub const capacity = Rows.capacity;
         rows: Rows,
 
@@ -8155,6 +8155,61 @@ test "time series projected batches preserve scoped exact predicates and hourly 
     try std.testing.expectEqual(2, bins[1][0].count);
     try std.testing.expectEqual(2, bins[2].len);
     try std.testing.expectEqualDeep(try expected.finish(), bins);
+}
+
+test "time series projected batches share the hourly range instant only with its histogram field" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var include = try Matcher.init(a,
+        \\{"bool":{"must":[{"date_range":{"path":"/at","start_ns":1796083200000000000,"end_ns":1796169600000000000}},
+        \\{"term":{"path":"/other","value":"2026-12-01T00:00:00Z"}}]}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"2026-12-01T01:00:00Z"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(aa, &include, &exclude);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "h", .type = "date_histogram", .field = "at", .calendar_interval = "hour", .min_doc_count = 1 },
+        .{ .name = "x", .type = "date_histogram", .field = "other", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var actual = try ExactDateHistograms.init(aa, &requests, .{});
+    var expected = try ExactDateHistograms.init(aa, &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    const suffix = ",\"other\":\"2026-12-01T00:00:00Z\"}";
+    const rows = [_][]const u8{
+        "{\"at\":\"2026-12-01T11:00:00Z\"" ++ suffix,
+        "{\"at\":\"invalid\"" ++ suffix,
+        "{\"at\":\"2026-12-01\"" ++ suffix,
+        "{\"at\":\"2026-12-01T13:02:03.456+02:00\"" ++ suffix,
+        "{\"at\":\"2026-12-02T00:00:00Z\"" ++ suffix,
+        // Arrays and integral floats can pass a predicate but do not
+        // contribute an instant to the exact histogram.
+        "{\"at\":[\"2026-12-01T09:00:00Z\"]" ++ suffix,
+        "{\"at\":1796083200000000000.0" ++ suffix,
+        "{\"at\":\"2026-12-01T03:00:00Z\",\"other\":[\"2026-12-01T00:00:00Z\",\"2026-12-01T01:00:00Z\"]}",
+    };
+    for (rows, "abcdefgh", [_]bool{ true, false, true, true, false, true, true, false }) |row, id, matched| {
+        const key = [_]u8{id};
+        if (matched) try expected.collect(aa, &key, row);
+        try std.testing.expectEqual(matched, (try batch.project(&actual, &filters, aa, &key, row)).?);
+    }
+    // Under exclusion an invalid timestamp passes the filter. The row
+    // still contributes to the other field's histogram.
+    const complement = try Matcher.RowFilters.init(aa, null, &include);
+    try std.testing.expect((try batch.project(&actual, &complement, aa, "i", rows[1])).?);
+    try expected.collect(aa, "i", rows[1]);
+    try batch.drain(&actual);
+    const bins = try actual.finish();
+    try std.testing.expectEqualDeep(try expected.finish(), bins);
+    try std.testing.expectEqual(2, bins[0].len);
+    try std.testing.expectEqual(2, bins[0][1].count);
+    try std.testing.expectEqual(6, bins[1][0].count);
 }
 
 test "time series projected batches preserve date-only UTC midnight before the epoch" {

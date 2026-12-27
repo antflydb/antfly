@@ -88,6 +88,33 @@ pub fn recordRoute(route: Route) void {
     _ = RouteCounts.get()[@backingInt(route)].fetchAdd(1, .monotonic);
 }
 
+// Sample only after a failed native try-lock. The holder may have
+// released between observations. Never infer ownership from a miss.
+pub const CaptureConflict = enum {
+    primary_mutation,
+    primary_capture,
+    primary_other,
+    replay_mutation,
+    replay_capture,
+    replay_other,
+    transaction,
+
+    pub fn sample(comptime gate: enum { primary, replay }, admission: anytype) CaptureConflict {
+        const prefix = @tagName(gate);
+        if (admission.active_mutations.load(.acquire) != 0) return @field(CaptureConflict, prefix ++ "_mutation");
+        if (admission.lock.exclusiveAdmissionClosed() or
+            (gate == .primary and admission.physical_lock.exclusiveAdmissionClosed()))
+            return @field(CaptureConflict, prefix ++ "_capture");
+        return @field(CaptureConflict, prefix ++ "_other");
+    }
+
+    pub fn record(reason: CaptureConflict) void {
+        _ = CaptureCounters.get()[@backingInt(reason)].fetchAdd(1, .monotonic);
+    }
+};
+const conflict_names = @typeInfo(CaptureConflict).@"enum".field_names;
+const CaptureCounters = @import("operation_state.zig").shared("antfly_capture_conflicts_v1", [conflict_names.len]Counter, @splat(.init(0)), false);
+
 const AlignmentReasons = enum { empty, replay_lag, floor, disjoint };
 const reasons = @typeInfo(AlignmentReasons).@"enum".field_names;
 const AlignmentRepins = @import("operation_state.zig").shared("antfly_alignment_repins_v1", [reasons.len]Counter, @splat(.init(0)), false);
@@ -117,6 +144,10 @@ pub fn httpFailure(status: u16) void {
 
 pub fn writePrometheus(writer: *std.Io.Writer) !void {
     try writeCollection(writer, Operations.get());
+    try writer.writeAll("# HELP antfly_statement_capture_conflicts_total Native statement capture misses by observed gate state.\n# TYPE antfly_statement_capture_conflicts_total counter\n");
+    for (CaptureCounters.get(), conflict_names) |*counter, reason| {
+        try writer.print("antfly_statement_capture_conflicts_total{{observed=\"{s}\"}} {d}\n", .{ reason, counter.load(.monotonic) });
+    }
     try writer.writeAll("# HELP antfly_aggregation_executions_total Ranked aggregations by execution path.\n# TYPE antfly_aggregation_executions_total counter\n");
     for (RouteCounts.get(), routes) |*counter, route| {
         try writer.print("antfly_aggregation_executions_total{{route=\"{s}\"}} {d}\n", .{ route, counter.load(.monotonic) });
@@ -202,5 +233,5 @@ test "operation metrics bound series and export cumulative durations including f
 }
 
 pub fn provideState() void {
-    inline for (.{ Operations, Scanned, RouteCounts, Repins, AlignmentRepins, HttpFailures }) |State| State.provide();
+    inline for (.{ Operations, Scanned, RouteCounts, Repins, AlignmentRepins, HttpFailures, CaptureCounters }) |State| State.provide();
 }

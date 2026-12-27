@@ -775,11 +775,65 @@ pub const LiveOrdinalPages = struct {
     txn: *docstore_mod.DocStore.Txn,
     alloc: Allocator,
     scope: ?@import("../backend_erased.zig").ReadScope = null,
+    ordered: ?docstore_mod.DocStore.Txn.CursorAdapter = null,
+    unsupported: bool = false,
+    matched: bool = false,
     opened: usize = 0,
+    seeks: usize = 0,
+
+    // The cursor borrows its bounds across caller arena resets.
+    const prefix = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_live_doc_to_ordinal_kind };
+    const upper = [_]u8{ prefix[0], prefix[1] + 1 };
 
     pub fn close(self: *@This()) void {
+        if (self.ordered) |*cursor| cursor.close();
+        self.ordered = null;
+        self.matched = false;
         if (self.scope) |*scope| scope.close();
         self.scope = null;
+    }
+
+    /// Primary rows and live identities share the same escaped ID order.
+    /// Walk both on the same native read. Holes, range handoffs and filtered
+    /// pages can break adjacency. Compare the entire key and reseek on
+    /// mismatch to bound work even across large gaps in the directory.
+    pub fn lookupOrdered(self: *@This(), page_alloc: Allocator, ids: []const []const u8) ![]?DocOrdinal {
+        if (ids.len == 0) return &.{};
+        if (self.unsupported) return self.lookup(page_alloc, ids);
+        if (self.ordered == null) {
+            self.ordered = self.txn.openForwardPrefixCursor(&prefix) catch |err| switch (err) {
+                error.Unsupported => {
+                    self.unsupported = true;
+                    return self.lookup(page_alloc, ids);
+                },
+                else => return err,
+            };
+            self.ordered.?.setUpperBound(&upper);
+            self.ordered.?.boundPersistedRunBlockResidency();
+            self.opened += 1;
+        }
+        errdefer self.close();
+        const cursor = &self.ordered.?;
+        const ordinals = try page_alloc.alloc(?DocOrdinal, ids.len);
+        errdefer page_alloc.free(ordinals);
+        var keys = @import("lookup_key_scratch.zig").Scratch.init(page_alloc, ids.len);
+        defer keys.deinit();
+        for (ids, ordinals) |id, *out| {
+            const key = try keys.ordinalKey(id, true);
+            if (self.matched) {
+                if (try cursor.next()) |adjacent| {
+                    if (std.mem.eql(u8, adjacent.key, key)) {
+                        out.* = try decodeDirectoryOrdinal(adjacent.value, true);
+                        continue;
+                    }
+                }
+            }
+            self.seeks += 1;
+            const row = try cursor.seekAtOrAfter(key);
+            self.matched = row != null and std.mem.eql(u8, row.?.key, key);
+            out.* = if (self.matched) try decodeDirectoryOrdinal(row.?.value, true) else null;
+        }
+        return ordinals;
     }
 
     pub fn lookup(self: *@This(), page_alloc: Allocator, ids: []const []const u8) ![]?DocOrdinal {
@@ -802,6 +856,13 @@ pub const LiveOrdinalPages = struct {
         return ordinals;
     }
 };
+
+fn decodeDirectoryOrdinal(raw: []const u8, comptime live: bool) !DocOrdinal {
+    if (raw.len != @sizeOf(u32)) return error.InvalidDocIdentity;
+    const ordinal = std.mem.readInt(u32, raw[0..4], .big);
+    if (live and ordinal == 0) return error.InvalidDocIdentity;
+    return ordinal;
+}
 
 fn lookupOrdinalDirectory(alloc: Allocator, txn: anytype, doc_ids: []const []const u8, comptime live: bool) ![]?DocOrdinal {
     const mutable_txn = txn;
@@ -845,10 +906,7 @@ fn lookupOrdinalDirectory(alloc: Allocator, txn: anytype, doc_ids: []const []con
     try mutable_txn.getManySorted(read_keys, read_values);
     for (pending, 0..) |item, i| {
         const raw = read_values[i] orelse continue;
-        if (raw.len != @sizeOf(u32)) return error.InvalidDocIdentity;
-        const ordinal = std.mem.readInt(u32, raw[0..4], .big);
-        if (live and ordinal == 0) return error.InvalidDocIdentity;
-        ordinals[item.source_index] = ordinal;
+        ordinals[item.source_index] = try decodeDirectoryOrdinal(raw, live);
     }
     return ordinals;
 }

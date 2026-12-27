@@ -2622,11 +2622,17 @@ pub const PreparedPatternFilter = struct {
         }
 
         /// The caller prepares the union selector with the same numeric
-        /// and duplicate-key policy as matchesProjected.
+        /// and duplicate-key policy as matchesProjected. The result borrows
+        /// the view only until the caller finishes collecting this row.
+        pub fn matchProjectedRow(self: *const RowFilters, scratch: Allocator, key: []const u8, view: *JsonView) !?ProjectedDate {
+            var row = ProjectedRow{ .view = view };
+            if (self.positive) |plan| if (!try plan.compiled.matchesWith(scratch, key, &row)) return null;
+            if (self.negative) |plan| if (try plan.compiled.matchesWith(scratch, key, &row)) return null;
+            return row.date;
+        }
+
         pub fn matchesView(self: *const RowFilters, scratch: Allocator, key: []const u8, view: *JsonView) !bool {
-            if (self.positive) |plan| if (!try plan.compiled.matchesWith(scratch, key, view)) return false;
-            if (self.negative) |plan| if (try plan.compiled.matchesWith(scratch, key, view)) return false;
-            return true;
+            return try self.matchProjectedRow(scratch, key, view) != null;
         }
 
         pub fn matchesStored(self: *const RowFilters, scratch: Allocator, key: []const u8, stored: []const u8) !bool {
@@ -2653,7 +2659,8 @@ pub const PreparedPatternFilter = struct {
             var view = JsonView.init(arena.allocator(), stored);
             view.parse_numbers = true;
             try view.prepareProjectionWithOptions(selector, .all, .any_container, .{ .defer_fanout = true });
-            return try compiled.matchesWith(arena.allocator(), key, &view);
+            var row = ProjectedRow{ .view = &view };
+            return try compiled.matchesWith(arena.allocator(), key, &row);
         };
         return null;
     }
@@ -3138,6 +3145,19 @@ pub fn patternFilterNeedsStoredDoc(filter_query: std.json.Value) !bool {
     return true;
 }
 
+// A date-range predicate and a histogram can consume the same string.
+// Node identity distinguishes an unvisited field from a failed parse and
+// prevents reusing an instant from a different field or an array element.
+const ProjectedDate = struct {
+    node: ?*const JsonView.Node = null,
+    instant: ?i128 = null,
+};
+
+const ProjectedRow = struct {
+    view: *JsonView,
+    date: ProjectedDate = .{},
+};
+
 pub const CompiledPatternFilter = union(enum) {
     match_all,
     match_none,
@@ -3494,8 +3514,8 @@ pub const CompiledPatternFilter = union(enum) {
 
     fn matchesWith(self: CompiledPatternFilter, alloc: Allocator, key: []const u8, doc: anytype) anyerror!bool {
         return switch (self) {
-            .logical_value => |matcher| if (comptime @TypeOf(doc) == *JsonView)
-                try matcher.document(try doc.materialize(&doc.root))
+            .logical_value => |matcher| if (comptime @TypeOf(doc) == *ProjectedRow)
+                try matcher.document(try doc.view.materialize(&doc.view.root))
             else if (comptime @TypeOf(doc) == PreservedNumbers)
                 try matcher.document(try ordinaryStoredValue(alloc, doc.root))
             else
@@ -3540,7 +3560,8 @@ pub const CompiledPatternFilter = union(enum) {
             .field_matcher => |matcher| blk: {
                 var values = std.ArrayListUnmanaged(std.json.Value).empty;
                 defer values.deinit(alloc);
-                if (comptime @TypeOf(doc) == *JsonView) {
+                if (comptime @TypeOf(doc) == *ProjectedRow) {
+                    const view = doc.view;
                     const pointer = matcher.path == .json_pointer;
                     const parts: []const []const u8 = switch (matcher.path) {
                         .single => |name| &.{name},
@@ -3549,17 +3570,23 @@ pub const CompiledPatternFilter = union(enum) {
                     // One decoded member of an object has at most one terminal
                     // value. Borrow it directly instead of allocating traversal
                     // and result lists. Keep the raw spelling for exact ranges.
-                    if (parts.len == 1 and matcher.predicate != .standard_range and doc.root.kind() == '{') {
-                        const member = try doc.field(&doc.root, parts[0]);
+                    if (parts.len == 1 and matcher.predicate != .standard_range and view.root.kind() == '{') {
+                        const member = try view.field(&view.root, parts[0]);
                         if (matcher.predicate == .exists) break :blk member != null;
                         const node = member orelse break :blk try matcher.predicate.matches(alloc, &.{});
-                        break :blk try matcher.predicate.matches(alloc, &.{try doc.materialize(node)});
+                        const value = try view.materialize(node);
+                        if (matcher.predicate == .date_range and value == .string) {
+                            if (doc.date.node != node) doc.date = .{ .node = node, .instant = jsonDateNsFromValue(value) catch null };
+                            const instant = doc.date.instant orelse break :blk false;
+                            break :blk matcher.predicate.date_range.contains(instant);
+                        }
+                        break :blk try matcher.predicate.matches(alloc, &.{value});
                     }
-                    if (matcher.predicate == .exists) break :blk try doc.hasPath(parts, pointer);
+                    if (matcher.predicate == .exists) break :blk try view.hasPath(parts, pointer);
                     if (matcher.predicate == .standard_range)
-                        try doc.collectExactNumbers(parts, pointer, &values)
+                        try view.collectExactNumbers(parts, pointer, &values)
                     else
-                        try doc.collect(parts, pointer, &values);
+                        try view.collect(parts, pointer, &values);
                 } else if (comptime @TypeOf(doc) == PreservedNumbers) {
                     try matcher.path.collectValues(alloc, doc.root, &values);
                     if (matcher.predicate != .standard_range) {
@@ -4874,8 +4901,10 @@ const CompiledDateRange = struct {
 
     fn init(query: std.json.Value) !CompiledDateRange {
         if (query != .object) return error.InvalidArgument;
-        const start = query.object.get("start_ns");
-        const end = query.object.get("end_ns");
+        // Match structured validation and temporal planning. Falling back
+        // to the primary reader cannot drop an unnormalized date bound.
+        const start = query.object.get("start_ns") orelse query.object.get("start");
+        const end = query.object.get("end_ns") orelse query.object.get("end");
         if (start == null and end == null) return error.InvalidArgument;
         return .{
             .start = if (start) |value| try jsonDateNsFromValue(value) else null,
@@ -4885,6 +4914,16 @@ const CompiledDateRange = struct {
         };
     }
 
+    fn contains(self: *const CompiledDateRange, candidate: i128) bool {
+        if (self.start) |start| {
+            if (candidate < start or (!self.inclusive_start and candidate == start)) return false;
+        }
+        if (self.end) |end| {
+            if (candidate > end or (!self.inclusive_end and candidate == end)) return false;
+        }
+        return true;
+    }
+
     fn matches(self: *const CompiledDateRange, values: []const std.json.Value) bool {
         for (values) |value| {
             if (value == .array) {
@@ -4892,13 +4931,7 @@ const CompiledDateRange = struct {
                 continue;
             }
             const candidate = jsonDateNsFromValue(value) catch continue;
-            if (self.start) |start| {
-                if (candidate < start or (!self.inclusive_start and candidate == start)) continue;
-            }
-            if (self.end) |end| {
-                if (candidate > end or (!self.inclusive_end and candidate == end)) continue;
-            }
-            return true;
+            if (self.contains(candidate)) return true;
         }
         return false;
     }
@@ -8250,7 +8283,12 @@ test "projected root fields evaluate hourly scan predicates without scratch allo
             _ = try view.materialize(node);
         }
         view.alloc = std.testing.failing_allocator;
-        try std.testing.expectEqual(case.want, try filters.matchesView(std.testing.failing_allocator, "id", &view));
+        const matched = try filters.matchProjectedRow(std.testing.failing_allocator, "id", &view);
+        try std.testing.expectEqual(case.want, matched != null);
+        if (matched) |date| {
+            try std.testing.expect(date.node == (try view.field(&view.root, "at")).?);
+            try std.testing.expectEqual(@as(?i128, 1796083200000000000), date.instant);
+        }
     }
 }
 
@@ -8262,6 +8300,14 @@ test "projected root fields compile signed date bounds once for scalar and array
         \\{"start_ns":"1969-12-31T23:59:59Z","end_ns":0,"inclusive_start":false,"inclusive_end":true}
     , .{});
     const bounds = try CompiledDateRange.init(range);
+    const aliases = try CompiledDateRange.init(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"start":"1969-12-31T23:59:59Z","end":"1970-01-01T00:00:00Z","inclusive_start":false,"inclusive_end":true}
+    , .{}));
+    try std.testing.expectEqualDeep(bounds, aliases);
+    const mixed = try CompiledDateRange.init(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"start_ns":-1000000000,"start":1,"end":0,"inclusive_start":false,"inclusive_end":true}
+    , .{}));
+    try std.testing.expectEqualDeep(bounds, mixed);
     try std.testing.expect(!bounds.matches(&.{.{ .integer = -1_000_000_000 }}));
     try std.testing.expect(bounds.matches(&.{.{ .integer = 0 }}));
     try std.testing.expect(!bounds.matches(&.{ .null, .{ .string = "invalid" }, .{ .integer = 1 } }));

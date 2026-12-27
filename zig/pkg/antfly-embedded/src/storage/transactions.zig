@@ -4623,13 +4623,8 @@ pub const TxnManager = struct {
         // requireUnreserved rejects every unstamped prepare in the same
         // atomic batch. Validate the ordered debt head once regardless
         // of how many participants are awaiting phase two.
-        if (ranked) {
-            if (try range_visibility.recoveryOwner(&read)) |owner| {
-                var span: [1]@import("statement_timeline.zig").Interval = undefined;
-                _ = try range_visibility.primary(&read, owner, &span);
-                return try externalReadBarrierCount(&read) != 0;
-            }
-        }
+        if (ranked and try range_visibility.checkRankedBaseline(&read))
+            return try externalReadBarrierCount(&read) != 0;
         return statementReadHasDebt(&read);
     }
 

@@ -58617,18 +58617,25 @@ pub const DB = struct {
     }
 
     fn tryPrimaryReadFence(self: *DB, mode: enum { statement, ranked, backup }) !?StatementReadFence {
+        const Conflict = @import("operation_metrics.zig").CaptureConflict;
         const allow_unresolved = mode == .backup;
         const admission = self.core.snapshot_admission;
         const shard = self.core.identity_namespace.shard_id;
         var primary = admission.tryAcquireCapture() orelse {
-            if (!allow_unresolved) admission.recordConflict(.primary, shard);
+            if (!allow_unresolved) {
+                Conflict.sample(.primary, admission).record();
+                admission.recordConflict(.primary, shard);
+            }
             return null;
         };
         errdefer primary.release();
         const gate = self.core.snapshot_replay_admission;
         var replay = (if (allow_unresolved) gate.tryAcquireCapture() else gate.tryAcquireLogicalCapture()) orelse {
             primary.release();
-            if (!allow_unresolved) admission.recordConflict(.replay, shard);
+            if (!allow_unresolved) {
+                Conflict.sample(.replay, gate).record();
+                admission.recordConflict(.replay, shard);
+            }
             return null;
         };
         errdefer replay.release();
@@ -58640,6 +58647,7 @@ pub const DB = struct {
         if (!allow_unresolved and try manager.hasReadDebtForFence(mode == .ranked)) {
             replay.release();
             primary.release();
+            Conflict.record(.transaction);
             admission.recordConflict(.transaction, shard);
             return null;
         }
@@ -67511,7 +67519,7 @@ pub const DB = struct {
                     // before a later cancellation or a visibility failure.
                     if (timed) collector.phases.pages +|= 1;
                     const started = if (timed) platform_time.monotonicNs() else 0;
-                    const mapped = try collector.directory.lookup(page_alloc, collector.keys[0..collector.used]);
+                    const mapped = try collector.directory.lookupOrdered(page_alloc, collector.keys[0..collector.used]);
                     const mapped_at = if (timed) platform_time.monotonicNs() else 0;
                     var included: usize = 0;
                     for (mapped, 0..) |entry, i| {
@@ -67625,7 +67633,7 @@ pub const DB = struct {
                 span.statement_id = trace.statement_id;
                 span.shard = trace.shard;
                 span.rows = collector.visited;
-                collector.phases.finish(platform_time.monotonicNs() -| span.start_ns, collector.directory.opened);
+                collector.phases.finish(platform_time.monotonicNs() -| span.start_ns, collector.directory.opened, collector.directory.seeks);
                 span.scan = &collector.phases;
                 span.finish(null);
             };
@@ -68448,7 +68456,13 @@ pub const DB = struct {
         errdefer for (vectors) |*pin| pin.deinit();
         const owner_range = try self.captureOwnerRange(arena.allocator());
         if (fence) |held_fence| try self.bindStatementFence(&reader, held_fence);
-        reader.admitted_window = try self.statementWindowLocked(&reader.txn, reader.revision, reader.target, reader.generation);
+        // The primary-only branch acquired this transaction under the
+        // fence above. A cached index pin can predate it and always needs
+        // the independent row-generation and close-position checks.
+        reader.admitted_window = if (primary)
+            try apply_receipts.visibility.currentWindow(&reader.txn, self.statementBinding())
+        else
+            try self.statementWindowLocked(&reader.txn, reader.revision, reader.target, reader.generation);
         const reserved_vectors: []VectorPin = if (fence != null) try self.reserveStatementVectors(arena.allocator(), &reader, vectors) else &.{};
         self.core.unlockApplyShared();
         held = false;
@@ -147826,6 +147840,30 @@ test "statement repair applies identity and authority checks to a filtered repla
     try std.testing.expectEqual(T.wire.TemporalDecline.scan_temporal_materialization_declined, decline.value);
 }
 
+test "statement repair reports observed primary and replay capture conflicts separately" {
+    const metrics = @import("operation_metrics.zig");
+    const Conflict = metrics.CaptureConflict;
+    var gate = snapshot_admission_mod.SnapshotAdmission{};
+    try std.testing.expectEqual(Conflict.primary_other, Conflict.sample(.primary, &gate));
+    {
+        var applying = gate.tryAcquireMutation().?;
+        defer applying.release();
+        try std.testing.expectEqual(Conflict.primary_mutation, Conflict.sample(.primary, &gate));
+        try std.testing.expectEqual(Conflict.replay_mutation, Conflict.sample(.replay, &gate));
+    }
+    {
+        var pin = gate.tryAcquireLogicalCapture().?;
+        defer pin.release();
+        try std.testing.expectEqual(Conflict.primary_capture, Conflict.sample(.primary, &gate));
+        try std.testing.expectEqual(Conflict.replay_capture, Conflict.sample(.replay, &gate));
+    }
+    try std.testing.expectEqual(Conflict.replay_other, Conflict.sample(.replay, &gate));
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try metrics.writePrometheus(&output.writer);
+    try std.testing.expectEqual(7, std.mem.count(u8, output.written(), "antfly_statement_capture_conflicts_total{"));
+}
+
 test "statement repair folds untouched temporal owners on their original empty cut" {
     try checkUntouchedTemporalOwner(false);
 }
@@ -147860,6 +147898,10 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
 
     const body = try std.json.Stringify.valueAlloc(T.a, .{ .exact_histograms = T.request.aggregations_json }, .{});
     defer T.a.free(body);
+    const Exact = struct {
+        total: u64,
+        histograms: []const []const struct { instant: i128, count: u64 },
+    };
     for ([_]*DB.RankedStatement{ &full, &window }, 0..) |pin, i| {
         const encoded = try pin.temporalReduce(T.a, null);
         defer T.a.free(encoded);
@@ -147871,10 +147913,7 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
 
         const exact = try pin.temporalReduce(T.a, body);
         defer T.a.free(exact);
-        const scan = try std.json.parseFromSlice(struct {
-            total: u64,
-            histograms: []const []const struct { instant: i128, count: u64 },
-        }, T.a, exact, .{ .ignore_unknown_fields = true });
+        const scan = try std.json.parseFromSlice(Exact, T.a, exact, .{ .ignore_unknown_fields = true });
         defer scan.deinit();
         try std.testing.expectEqual(0, scan.value.total);
         try std.testing.expectEqual(1, scan.value.histograms.len);
@@ -147887,6 +147926,15 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
     const now = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, latest, .{});
     defer now.deinit();
     try std.testing.expectEqual(1, now.value.partials[0].len);
+    const exact_latest = try current.temporalReduce(T.a, body);
+    defer T.a.free(exact_latest);
+    const rows = try std.json.parseFromSlice(Exact, T.a, exact_latest, .{ .ignore_unknown_fields = true });
+    defer rows.deinit();
+    try std.testing.expectEqual(1, rows.value.total);
+    try std.testing.expectEqual(1, rows.value.histograms.len);
+    try std.testing.expectEqual(1, rows.value.histograms[0].len);
+    try std.testing.expectEqual(1, rows.value.histograms[0][0].count);
+    try std.testing.expectEqual(@import("../../datetime.zig").parseRfc3339ToSignedNs(T.late_hour).?, rows.value.histograms[0][0].instant);
 }
 
 test "statement repair rejects incomplete temporal live coverage and older identity generations" {
@@ -147903,6 +147951,221 @@ test "statement repair rejects incomplete temporal live coverage and older ident
     try std.testing.expect(!accepts(summary, 10, 3));
     try std.testing.expect(!accepts(summary, 11, 2));
     try std.testing.expect(!accepts(summary, 11, 4));
+}
+
+test "statement repair rejects invalid live cursors and closes on ordered lookup failure" {
+    const a = std.testing.allocator;
+    const Fake = struct {
+        mode: enum { truncated, zero, pressure, miss, bad_next, cancelled },
+        closes: usize = 0,
+
+        fn cast(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn seek(raw: *anyopaque, key: []const u8) !?backend_erased_mod.Entry {
+            const value: []const u8 = switch (cast(raw).mode) {
+                .truncated => "\x01",
+                .zero => "\x00\x00\x00\x00",
+                .pressure => return error.StorageReadTemporarilyUnavailable,
+                .miss => return .{ .key = "\x03\x07a\x00\x00x", .value = "\x00\x00\x00\x01" },
+                else => "\x00\x00\x00\x01",
+            };
+            return .{ .key = key, .value = value };
+        }
+        fn next(raw: *anyopaque) !?backend_erased_mod.Entry {
+            if (cast(raw).mode == .cancelled) return error.Cancelled;
+            return .{ .key = "\x03\x07b\x00\x00", .value = "\x00\x00\x00\x00" };
+        }
+        fn close(_: Allocator, raw: *anyopaque) void {
+            cast(raw).closes += 1;
+        }
+        fn cursor(self: *@This()) backend_erased_mod.Cursor {
+            return .{ .allocator = std.testing.allocator, .ptr = self, .vtable = &.{
+                .first = undefined,
+                .last = undefined,
+                .prev = undefined,
+                .next = next,
+                .seek_at_or_after = seek,
+                .seek_at_or_before = undefined,
+                .close = close,
+            } };
+        }
+    };
+    inline for (.{ .truncated, .zero, .pressure, .miss, .bad_next, .cancelled }) |mode| {
+        var fake = Fake{ .mode = mode };
+        var pages = doc_identity.LiveOrdinalPages{ .txn = undefined, .alloc = a, .ordered = fake.cursor() };
+        defer pages.close();
+        if (mode == .miss) {
+            const mapped = try pages.lookupOrdered(a, &.{"a"});
+            defer a.free(mapped);
+            try std.testing.expect(mapped[0] == null);
+            pages.close();
+        } else {
+            const failure: anyerror = switch (mode) {
+                .pressure => error.StorageReadTemporarilyUnavailable,
+                .cancelled => error.Cancelled,
+                else => error.InvalidDocIdentity,
+            };
+            try std.testing.expectError(failure, pages.lookupOrdered(a, &.{ "a", "b" }));
+        }
+        try std.testing.expect(pages.ordered == null and !pages.matched);
+        try std.testing.expectEqual(1, fake.closes);
+    }
+}
+
+test "statement repair advances one pinned live cursor across page resets and reseeks across gaps" {
+    try checkOrderedLiveDirectory(false);
+    try checkOrderedLiveDirectory(true);
+}
+
+fn checkOrderedLiveDirectory(comptime lite: bool) !void {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init(if (lite) "ordered-live.aflite" else "ordered-live");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false }, .start_index_workers = false };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    const ids = [_][]const u8{ "a", "a\x00b", "aa", "b", "c", "later" };
+    try db.batch(.{ .writes = &.{
+        .{ .key = ids[0], .value = "{}" },
+        .{ .key = ids[1], .value = "{}" },
+        .{ .key = ids[2], .value = "{}" },
+        .{ .key = ids[3], .value = "{}" },
+        .{ .key = ids[4], .value = "{}" },
+    }, .sync_level = .write });
+    var pinned = try db.core.store.beginReadTxn();
+    defer pinned.abort();
+    const expected = try doc_identity.lookupLiveOrdinalPage(a, &pinned, &ids);
+    defer a.free(expected);
+    for (expected[0..5]) |id| try std.testing.expect(id != null);
+    try std.testing.expect(expected[5] == null);
+
+    var directory = doc_identity.LiveOrdinalPages{ .txn = &pinned, .alloc = a };
+    defer directory.close();
+    var page = std.heap.ArenaAllocator.init(a);
+    defer page.deinit();
+    try std.testing.expectEqual(0, (try directory.lookupOrdered(page.allocator(), &.{})).len);
+    try std.testing.expectEqual(0, directory.opened);
+    for (0..5) |i| {
+        if (i == 2) try db.batch(.{
+            .writes = &.{.{ .key = "later", .value = "{}" }},
+            .deletes = &.{"b"},
+            .sync_level = .write,
+        });
+        const mapped = try directory.lookupOrdered(page.allocator(), ids[i..][0..1]);
+        try std.testing.expectEqual(expected[i], mapped[0]);
+        _ = page.reset(.free_all);
+    }
+    try std.testing.expectEqual(1, directory.opened);
+    try std.testing.expectEqual(1, directory.seeks);
+
+    const gaps = [_][]const u8{ "a", "b", "b", "ba", "c", "later", "z", "a\x00b" };
+    const reference = try doc_identity.lookupLiveOrdinalPage(a, &pinned, &gaps);
+    defer a.free(reference);
+    const mapped = try directory.lookupOrdered(page.allocator(), &gaps);
+    try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, reference, mapped);
+    try std.testing.expect(directory.seeks > 1);
+    try std.testing.expectEqual(1, directory.opened);
+
+    var current = try db.core.store.beginReadTxn();
+    defer current.abort();
+    var now = doc_identity.LiveOrdinalPages{ .txn = &current, .alloc = a };
+    defer now.close();
+    const latest = try now.lookupOrdered(page.allocator(), &ids);
+    try std.testing.expect(latest[3] == null and latest[4] == expected[4] and latest[5] != null);
+}
+
+test "statement repair cancels and retries paired primary and live cursors across persisted LSM pages" {
+    const T = StatementTemporalCoverageTest;
+    const Fold = aggregations_mod.ExactDateHistograms;
+    const capacity = Fold.ProjectedBatch.capacity;
+    var tmp = try TestDirectory.init("statement-paired-lsm");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(T.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Both key streams cross persisted blocks within each 64-row page.
+    // Put the varying bytes first so prefix compression keeps the suffix.
+    const suffix: [640]u8 = @splat('x');
+    var writes: [2 * capacity + 1]types.BatchWrite = undefined;
+    for (&writes, 0..) |*write, i| write.* = .{
+        .key = try std.fmt.allocPrint(a, "{d:0>3}-{s}", .{ i, &suffix }),
+        .value = if (i < capacity) T.early else T.late,
+    };
+    try db.batch(.{ .writes = &writes, .sync_level = .write });
+    const backend = db.core.primary_store_owner.lsmBackend().?;
+    try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
+    const persisted = backend.snapshotMaintenanceStats();
+    try std.testing.expect(backend.root_dir != null and persisted.l0_runs > 0);
+    try std.testing.expect(persisted.mutable_entries == 0 and persisted.immutable_memtables == 0);
+
+    var request = T.request;
+    request.index_name = null;
+    var pin = try T.capture(&db, request);
+    defer pin.deinit();
+    try db.batch(.{
+        .deletes = &.{writes[capacity].key},
+        .writes = &.{.{ .key = writes[2 * capacity].key, .value = T.early }},
+        .sync_level = .write,
+    });
+
+    // Measure one merge cursor on this pin. Cancel only after the first
+    // page has drained and the live cursor is still held alongside it.
+    const manager = backend.options.resource_manager.?;
+    const baseline = manager.sliceStats(.lsm_in_memory_state).used_bytes;
+    const one_cursor = blk: {
+        var cursor = try pin.reader.txn.openPhysicalCursorAdapter();
+        defer cursor.close();
+        break :blk manager.sliceStats(.lsm_in_memory_state).used_bytes;
+    };
+    try std.testing.expect(one_cursor > baseline);
+    const Stop = struct {
+        fold: *const Fold,
+        resources: *resource_manager_mod.ResourceManager,
+        single: u64,
+
+        fn check(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.fold.bins[0].buckets.count() != 0 and self.resources.sliceStats(.lsm_in_memory_state).used_bytes > self.single;
+        }
+    };
+    {
+        var partial = try Fold.init(a, pin.aggregates, .{});
+        const stop = Stop{ .fold = &partial, .resources = manager, .single = one_cursor };
+        pin.reader.request.cancellation = .{ .ptr = &stop, .is_cancelled_fn = Stop.check };
+        defer pin.reader.request.cancellation = null;
+        try std.testing.expectError(error.Cancelled, pin.collectPrimaryRows(T.a, &partial, .{}));
+        const first_page = (try partial.finish())[0];
+        try std.testing.expectEqual(1, first_page.len);
+        try std.testing.expectEqual(capacity, first_page[0].count);
+    }
+    try std.testing.expectEqual(baseline, manager.sliceStats(.lsm_in_memory_state).used_bytes);
+
+    const before = backend.snapshotReadStats();
+    var fold = try Fold.init(a, pin.aggregates, .{});
+    var page = try pin.collectPrimaryRows(T.a, &fold, .{});
+    defer page.result.deinit();
+    try std.testing.expectEqual(@as(u32, writes.len), page.result.total_hits);
+    try std.testing.expectEqualStrings(writes[0].key, fold.first);
+    try std.testing.expectEqualStrings(writes[2 * capacity].key, fold.last.items);
+    const bins = (try fold.finish())[0];
+    try std.testing.expectEqual(2, bins.len);
+    try std.testing.expectEqual(capacity, bins[0].count);
+    try std.testing.expectEqual(capacity + 1, bins[1].count);
+    try std.testing.expect(backend.snapshotReadStats().cursor_block_loads >= before.cursor_block_loads + 4);
+    try std.testing.expectEqual(baseline, manager.sliceStats(.lsm_in_memory_state).used_bytes);
 }
 
 test "statement repair reuses the pinned live directory across page resets and concurrent replacement" {
@@ -147962,6 +148225,9 @@ test "statement repair reuses the pinned live directory across page resets and c
             cast(raw).forks += 1;
             return cast(raw).inner.forkRead();
         }
+        fn noCursor(_: Allocator, _: *anyopaque) !backend_erased_mod.Cursor {
+            return error.Unsupported;
+        }
         fn open(alloc: Allocator, raw: *anyopaque) !backend_erased_mod.ReadScope {
             if (cast(raw).mode == .unsupported) return error.Unsupported;
             return .{ .allocator = alloc, .ptr = raw, .vtable = &.{ .get = get, .close = close } };
@@ -147978,7 +148244,7 @@ test "statement repair reuses the pinned live directory across page resets and c
     parent.read = .{ .allocator = a, .ptr = &adapter, .vtable = &.{
         .get = Adapter.get,
         .abort = undefined,
-        .open_cursor = undefined,
+        .open_cursor = Adapter.noCursor,
         .fork_read = Adapter.fork,
         .open_read_scope = Adapter.open,
     } };
@@ -147987,7 +148253,7 @@ test "statement repair reuses the pinned live directory across page resets and c
     defer pages.close();
     for (0..3) |i| {
         if (i == 1) adapter.mode = .single_page;
-        const mapped = try pages.lookup(a, &keys);
+        const mapped = try pages.lookupOrdered(a, &keys);
         defer a.free(mapped);
         try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, before, mapped);
         try std.testing.expectEqual(1, adapter.forks);
@@ -147996,7 +148262,7 @@ test "statement repair reuses the pinned live directory across page resets and c
         try std.testing.expect(pages.scope == null);
     }
     adapter.mode = .corrupt;
-    try std.testing.expectError(error.InvalidDocIdentity, pages.lookup(a, &keys));
+    try std.testing.expectError(error.InvalidDocIdentity, pages.lookupOrdered(a, &keys));
     try std.testing.expectEqual(1, adapter.forks);
     try std.testing.expectEqual(3, pages.opened);
     try std.testing.expectEqual(3, adapter.closed);
@@ -148258,11 +148524,15 @@ test "db managed algebraic admission builds and reopens an isolated generation" 
 }
 
 test "db algebraic generation build yields and resumes from its durable source cursor" {
-    try checkTemporalGenerationResume(false);
+    try checkTemporalGenerationResume(.ordinary);
 }
 
 test "statement repair publishes a replica local temporal generation after reopening" {
-    try checkTemporalGenerationResume(true);
+    try checkTemporalGenerationResume(.replica);
+}
+
+test "statement repair resumes replica local temporal replacement at replay 2 of 2 without a new write" {
+    try checkTemporalGenerationResume(.replica_replacement);
 }
 
 test "statement repair rejects mixed or unbound replica temporal recipes" {
@@ -148347,7 +148617,8 @@ test "statement repair drops obsolete temporal recipes before reloading a newer 
     }
 }
 
-fn checkTemporalGenerationResume(replica_only: bool) !void {
+fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replacement }) !void {
+    const replica_only = mode != .ordinary;
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
     defer path_tmp.cleanup();
@@ -148445,6 +148716,42 @@ fn checkTemporalGenerationResume(replica_only: bool) !void {
             }
         }
     };
+    const Follower = struct {
+        fn status(db: *DB, name: []const u8, building: bool) !void {
+            const a = std.testing.allocator;
+            // Inspect the serving gate before any status overlay or query.
+            try std.testing.expectEqual(building, db.core.index_manager.repairUnavailable(name));
+            try std.testing.expectEqual(building, db.core.index_manager.servingAlgebraicIndex(name) == null);
+            try std.testing.expectEqual(2, db.core.nextDerivedSequence());
+            const stats = try db.runtimeStatusStatsConsistent(a);
+            defer types.freeDBStats(a, stats);
+            for (stats.indexes) |item| {
+                if (!std.mem.eql(u8, item.name, name)) continue;
+                try std.testing.expectEqual(2, item.replay_applied_sequence);
+                try std.testing.expectEqual(2, item.replay_target_sequence);
+                try std.testing.expectEqual(building, item.backfill_active);
+                return;
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn publish(db: *DB, options: types.ArtifactRepairRunOptions) !void {
+            // Rediscover pending work through the owner scheduler. A follower
+            // cannot rely on another journal append to wake a caught-up index.
+            const pending = try db.indexRepairIntentSummary(std.testing.allocator);
+            try std.testing.expect(pending.runnable == 1 and pending.wake == .immediate);
+            for (0..16) |_| {
+                const step = try db.repairRecoverableStartupIndexFailures(std.testing.allocator, 1, options);
+                try std.testing.expectEqual(0, step.terminal);
+                if (step.repaired == 1) {
+                    try std.testing.expect(step.remaining == 0 and step.wake == .empty);
+                    return;
+                }
+                try std.testing.expect(step.wake == .immediate);
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
     test_algebraic_repair_rebuild_batch_size = 1;
     defer test_algebraic_repair_rebuild_batch_size = null;
     const Yield = struct {
@@ -148462,14 +148769,20 @@ fn checkTemporalGenerationResume(replica_only: bool) !void {
         });
         defer db.close();
         if (replica_only) try db.setSchemaJson(alloc, schema);
-        try db.batch(.{
-            .writes = &.{
-                .{ .key = "doc:a", .value = "{\"category\":\"tools\",\"at\":\"2026-12-01T01:00:00Z\"}" },
-                .{ .key = "doc:b", .value = "{\"category\":\"books\",\"at\":\"2026-12-01T02:00:00Z\"}" },
-            },
-            .sync_level = .write,
-        });
+        const writes = [_]types.BatchWrite{
+            .{ .key = "doc:a", .value = "{\"category\":\"tools\",\"at\":\"2026-12-01T01:00:00Z\"}" },
+            .{ .key = "doc:b", .value = "{\"category\":\"books\",\"at\":\"2026-12-01T02:00:00Z\"}" },
+        };
+        if (mode == .replica_replacement) {
+            for (0..writes.len) |i| try db.batch(.{ .writes = writes[i..][0..1], .sync_level = .write });
+            _ = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
+            try Follower.publish(&db, repair_options);
+            try Follower.status(&db, cfg.name, false);
+            try std.testing.expect(try db.deleteReplicaLocalIndex(cfg.name));
+            db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
+        } else try db.batch(.{ .writes = &writes, .sync_level = .write });
         repair_id = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
+        if (mode == .replica_replacement) try Follower.status(&db, cfg.name, true);
         var yield_options = repair_options;
         yield_options.yield_check = .{ .ptr = &yield_token, .is_requested = Yield.requested };
         const first = try db.advanceIndexRepairIntent(alloc, repair_id, yield_options);
@@ -148478,7 +148791,7 @@ fn checkTemporalGenerationResume(replica_only: bool) !void {
         try std.testing.expect(!first.repaired);
         try std.testing.expectEqual(@as(u64, 1), first.documents_reprocessed);
 
-        try Histogram.check(&db, false);
+        if (mode != .replica_replacement) try Histogram.check(&db, false);
         try std.testing.expect(aggregations_mod.resolveTemporalAlgebraicIndex(db.core.index_manager, cfg.name) == null);
         var state = try db.loadIndexRepairState(alloc);
         defer state.deinit(alloc);
@@ -148504,6 +148817,13 @@ fn checkTemporalGenerationResume(replica_only: bool) !void {
     });
     defer reopened.close();
     try std.testing.expectEqual(repair_id, (try reopened.indexRepairIdForIndex(alloc, cfg.name)).?);
+    if (mode == .replica_replacement) {
+        try Follower.status(&reopened, cfg.name, true);
+        try Follower.publish(&reopened, repair_options);
+        try Follower.status(&reopened, cfg.name, false);
+        try Histogram.check(&reopened, true);
+        return;
+    }
     try Histogram.check(&reopened, false);
     var repaired = false;
     for (0..16) |_| {

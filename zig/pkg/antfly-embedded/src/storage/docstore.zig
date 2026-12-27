@@ -2145,6 +2145,9 @@ pub const DocStore = struct {
         pub fn setUpperBound(self: *@This(), upper: ?[]const u8) void {
             self.physical.setUpperBound(upper);
         }
+        pub fn boundPersistedRunBlockResidency(self: *@This()) void {
+            self.physical.boundPersistedRunBlockResidency();
+        }
         pub fn setKeysOnly(self: *@This()) void {
             self.keys_only = true;
             self.physical.setKeysOnly();

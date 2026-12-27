@@ -379,10 +379,17 @@ const ReceiptPosition = @import("db/types.zig").OrderedApplyReceipt;
 
 fn appliedHead(txn: anytype, prior: ?ReceiptPosition, binding: ?Binding) !?State {
     const bytes = (try raw(txn, &state_key)) orelse return null;
+    return try checkReceipt(try decodeHead(bytes, binding), prior);
+}
+
+fn decodeHead(bytes: []const u8, binding: ?Binding) !State {
     if (!State.recognizable(bytes)) return error.InvalidTimelineRecord;
     const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = if (binding) |b| b.domain() orelse return error.InvalidTimelineOwner else bytes[20..36].* };
     try owner.validate();
-    const head = try State.decode(bytes, owner);
+    return State.decode(bytes, owner);
+}
+
+fn checkReceipt(head: State, prior: ?ReceiptPosition) !State {
     const marker = prior orelse return error.InvalidTimelinePosition;
     if (head.entry.term != marker.term or head.entry.index != marker.index) return error.InvalidTimelinePosition;
     return head;
@@ -391,16 +398,30 @@ fn appliedHead(txn: anytype, prior: ?ReceiptPosition, binding: ?Binding) !?State
 /// Called once per recovery page before opening the record cursor. An
 /// incomplete restore must never be mistaken for a legacy store.
 pub fn recoveryOwner(txn: anytype) !?Owner {
-    if (try raw(txn, &state_key) == null) {
+    const head = try recoveryHead(txn) orelse return null;
+    return head.entry.owner;
+}
+
+fn recoveryHead(txn: anytype) !?State {
+    const bytes = try raw(txn, &state_key) orelse {
         var cursor = try txn.openCursor();
         defer cursor.close();
         if (try cursor.seekAtOrAfter(&prefix)) |row| {
             if (std.mem.startsWith(u8, row.key, &prefix)) return error.MissingTimelineBaseline;
         }
         return null;
-    }
-    const marker = try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn);
-    return (try appliedHead(txn, marker, null) orelse return error.MissingTimelineBaseline).entry.owner;
+    };
+    // Copy before the next get invalidates the transaction's scratch slice.
+    const head = try decodeHead(bytes, null);
+    return try checkReceipt(head, try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn));
+}
+
+/// The pre-capture probe has no bound owner yet. Check the same receipt and
+/// oldest unresolved vote as primary() without reopening either record.
+pub fn checkRankedBaseline(txn: anytype) !bool {
+    const head = try recoveryHead(txn) orelse return false;
+    _ = try windowFromHead(txn, head);
+    return true;
 }
 
 pub fn alreadyApplied(store: *@import("docstore.zig").DocStore, binding: Binding, incoming: ReceiptPosition) !bool {
@@ -1002,6 +1023,14 @@ pub fn component(txn: anytype, owner: Owner, applied: @import("db/types.zig").Or
     return inspect(txn, owner, applied, history, null);
 }
 
+/// A primary transaction opened under the statement fence is itself the
+/// current head. Validate its binding, receipt and unresolved vote once.
+pub fn currentWindow(txn: anytype, binding: Binding) !?timeline.Window {
+    const readReceipt = @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn;
+    const head = try appliedHead(txn, try readReceipt(txn), binding) orelse return null;
+    return try windowFromHead(txn, head);
+}
+
 /// Validate that a later receipt can certify a cached row generation.
 /// Callers must separately establish identical journal sequence, identity
 /// and schema. A later close can advance without any new document writes.
@@ -1019,12 +1048,12 @@ pub fn admissionWindow(cached: anytype, current: anytype, binding: Binding, same
     // A resolution can change rows without moving either replay or clock.
     if (@backingInt(now.last) < @backingInt(old.last) or now.row_position < old.row_position or @backingInt(now.row_since) < @backingInt(old.row_since))
         return error.InvalidTimelinePosition;
-    if (!same_generation or old.row_position != now.row_position) return pinnedWindow(cached, binding.domain());
-    const fresh = (try pinnedWindow(current, binding.domain())) orelse return error.MissingTimelineBaseline;
+    if (!same_generation or old.row_position != now.row_position) return try windowFromHead(cached, old);
+    const fresh = try windowFromHead(current, now);
     // Preparing a vote need not destroy a previously usable interval.
     // The future decision is above the cached close by construction.
     if (try fresh.interval(now.entry.owner.incarnation) == null) {
-        const previous = (try pinnedWindow(cached, binding.domain())) orelse return error.MissingTimelineBaseline;
+        const previous = try windowFromHead(cached, old);
         if (try previous.interval(old.entry.owner.incarnation) != null) return previous;
     }
     return fresh;
@@ -1038,24 +1067,37 @@ pub fn pinnedWindow(txn: anytype, incarnation: ?Id) !?timeline.Window {
     const bytes = (try raw(txn, &state_key)) orelse return null;
     if (!State.recognizable(bytes)) return error.InvalidTimelineRecord;
     const owner = Owner{ .lineage = bytes[4..20].*, .incarnation = incarnation orelse return error.IncompatibleTimeline };
+    try owner.validate();
+    const head = try State.decode(bytes, owner);
+    const receipt = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.CloseNotApplied;
+    if (head.entry.term != receipt.term or head.entry.index != receipt.index) return error.CloseNotApplied;
+    return try windowFromHead(txn, head);
+}
+
+// Only call with a receipt-checked head decoded from this transaction.
+fn windowFromHead(txn: anytype, head: State) !timeline.Window {
+    const owner = head.entry.owner;
     var spans: [1]timeline.Interval = undefined;
-    const evidence = try primary(txn, owner, &spans);
+    const evidence = try inspectHead(txn, head, &.{}, &spans);
     // Distinguish a migrated owner with no closed suffix from a legacy owner.
     if (evidence.history.len == 0) spans[0] = .{ .since = timeline.Time.tick(0), .upper = timeline.Time.tick(0) };
     return timeline.Window.init(owner.lineage, owner.incarnation, spans[0], evidence.close_position, evidence.applied_position);
 }
 
 pub fn primary(txn: anytype, owner: Owner, span: *[1]timeline.Interval) !timeline.Component {
-    const applied = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.CloseNotApplied;
-    return inspect(txn, owner, applied, &.{}, span);
+    return inspect(txn, owner, null, &.{}, span);
 }
 
-fn inspect(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedApplyReceipt, history: []const timeline.Interval, primary_span: ?*[1]timeline.Interval) !timeline.Component {
+fn inspect(txn: anytype, owner: Owner, expected: ?ReceiptPosition, history: []const timeline.Interval, primary_span: ?*[1]timeline.Interval) !timeline.Component {
     try owner.validate();
     const s = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
-    if (applied.index != s.entry.index or applied.term != s.entry.term) return error.CloseNotApplied;
     const stored = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.CloseNotApplied;
-    if (!std.meta.eql(stored, applied)) return error.CloseNotApplied;
+    if (expected) |proof| if (!std.meta.eql(stored, proof)) return error.CloseNotApplied;
+    if (stored.index != s.entry.index or stored.term != s.entry.term) return error.CloseNotApplied;
+    return inspectHead(txn, s, history, primary_span);
+}
+
+fn inspectHead(txn: anytype, s: State, history: []const timeline.Interval, primary_span: ?*[1]timeline.Interval) !timeline.Component {
     var first: ?Time = null;
     if (s.debts != 0) {
         const id = blk: {
@@ -1078,13 +1120,66 @@ fn inspect(txn: anytype, owner: Owner, applied: @import("db/types.zig").OrderedA
         }
     }
     return .{
-        .lineage = owner.lineage,
+        .lineage = s.entry.owner.lineage,
         .closed = s.closed,
         .close_position = s.close_position,
-        .applied_position = applied.index,
+        .applied_position = s.entry.index,
         .unresolved_min = first,
         .history = spans,
     };
+}
+
+test "docstore statement timeline current primary verifies receipt once and rejects a stale cut" {
+    const receipts = @import("db/apply_receipts.zig");
+    const Read = struct {
+        head: [State.size]u8,
+        receipt: [receipts.ordered_apply_receipt_value_len]u8 = undefined,
+        lookups: usize = 0,
+        marker: ReceiptPosition = .{ .term = 4, .index = 11 },
+
+        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+            self.lookups += 1;
+            if (std.mem.eql(u8, key, &state_key)) return &self.head;
+            const kv = receipts.orderedApplyReceiptWrite(self.marker, &self.receipt);
+            if (std.mem.eql(u8, key, kv.key)) return kv.value;
+            return error.NotFound;
+        }
+        pub fn openCursor(_: *@This()) !@import("docstore.zig").DocStore.Txn.CursorAdapter {
+            return error.UnexpectedScan;
+        }
+    };
+    const binding = Binding{ .root = 71, .namespace = @import("db/doc_identity.zig").default_namespace };
+    const owner = Owner{ .lineage = @splat(1), .incarnation = binding.domain().? };
+    const state: State = .{
+        .entry = .{ .owner = owner, .term = 4, .index = 11, .predecessor = 0 },
+        .last = Time.tick(4),
+        .closed = Time.tick(7),
+        .close_position = 9,
+        .row_position = 5,
+        .row_since = Time.tick(2),
+        .debts = 0,
+    };
+    var snapshot = Read{ .head = state.encode() };
+    const fresh = (try currentWindow(&snapshot, binding)).?;
+    try std.testing.expectEqual(2, snapshot.lookups);
+    try std.testing.expectEqual(11, fresh.applied_position);
+    try std.testing.expectEqual(9, fresh.close_position);
+    snapshot.lookups = 0;
+    try std.testing.expect(try checkRankedBaseline(&snapshot));
+    try std.testing.expectEqual(2, snapshot.lookups);
+    var cached = Read{ .head = snapshot.head };
+    snapshot.lookups = 0;
+    try std.testing.expectEqualDeep(fresh, (try admissionWindow(&cached, &snapshot, binding, true)).?);
+    try std.testing.expectEqual(2, snapshot.lookups);
+    try std.testing.expectEqual(2, cached.lookups);
+    var replaced = binding;
+    replaced.root += 1;
+    try std.testing.expectError(error.IncompatibleTimeline, currentWindow(&snapshot, replaced));
+    snapshot.marker.index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, currentWindow(&snapshot, binding));
+    try std.testing.expectError(error.InvalidTimelinePosition, checkRankedBaseline(&snapshot));
+    try std.testing.expectError(error.InvalidTimelinePosition, admissionWindow(&cached, &snapshot, binding, true));
+    try std.testing.expectError(error.CloseNotApplied, component(&snapshot, owner, cached.marker, &.{}));
 }
 
 test "docstore statement timeline head upgrade never certifies rows before its receipt" {

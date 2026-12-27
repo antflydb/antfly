@@ -83,10 +83,22 @@ const ScalarObject = struct {
     }
 };
 
+const ArrayPolicy = enum { skip, decline };
+
+pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, comptime arrays: ArrayPolicy) type {
+    return Batch(Scalar, decode, arrays, false);
+}
+
+/// Histogram strings follow the date predicate's signed UTC conversion.
+/// Other decoders, including RFC3339-only columns, keep their own rules.
+pub fn TimestampBatch(comptime decode: fn (std.json.Value) ?i128) type {
+    return Batch(i128, decode, .skip, true);
+}
+
 /// One typed column per distinct field of an already visible page.
 /// The plan and columns live in the statement arena. No row data or
 /// borrowed views survive project(), so callers can reset row scratch.
-pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, comptime arrays: enum { skip, decline }) type {
+fn Batch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, comptime arrays: ArrayPolicy, comptime reuse_date: bool) type {
     return struct {
         pub const capacity = 64;
         selector: *const Selector,
@@ -164,7 +176,11 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
         }
 
         fn collect(self: *@This(), filters: anytype, scratch: Allocator, id: []const u8, view: *View) !?bool {
-            if (!try filters.matchesView(scratch, id, view)) return false;
+            const date = if (comptime reuse_date)
+                try filters.matchProjectedRow(scratch, id, view) orelse return false
+            else {
+                if (!try filters.matchesView(scratch, id, view)) return false;
+            };
             std.debug.assert(self.used < capacity);
             columns: for (self.paths, self.columns) |path, *column| {
                 // Aggregate fields only traverse objects. A filter may use
@@ -179,6 +195,12 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
                     }
                     column[self.used] = null;
                     continue :columns;
+                }
+                if (comptime reuse_date) {
+                    if (date.node == node) {
+                        column[self.used] = date.instant;
+                        continue;
+                    }
                 }
                 // Numeric arrays require recursive reduction. Decline
                 // before constructing a duplicate DOM in projection scratch.
