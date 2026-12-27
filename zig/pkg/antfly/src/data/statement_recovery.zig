@@ -802,6 +802,27 @@ test "retained read client search cohort recovers a partial roster without satis
     var third = second;
     third.ordinal = 2;
     const wait = @import("visibility_wait.zig").VisibilityWait{ .clock = .{}, .cancellation = .none };
+    // Retire only after delivery. A conflicting hint can still be lost
+    // between reservation and dispatch. Discard both volatile jobs, then
+    // let a new owner discover the committed roster in its durable scan.
+    {
+        const key = HintAdmission.Key{ .coordinator = first.groups[0], .id = id };
+        var slots = HintAdmission{};
+        const pending = try slots.recovery(key);
+        try std.testing.expectError(error.TimelineHintActive, slots.reserveRetirement(key, 2, null));
+        slots.release(pending);
+        var restored = Owners{ .records = .{ first, first, first } };
+        restored.records[1].ordinal = 1;
+        restored.records[2].ordinal = 2;
+        const hint = try restored.coordinator();
+        const retry = try slots.recovery(key);
+        defer slots.release(retry);
+        try resumeDecision(&restored, hint, 0);
+        try std.testing.expectEqual(4, restored.sends);
+        try std.testing.expectEqual(1, restored.records[0].certified);
+        for (restored.records) |record| try std.testing.expectEqual(1, record.retired);
+        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&restored, 2, "docs", .full_index, 42));
+    }
     for ([_]Action{ .resolve, .retire }) |phase| {
         var old = Owners{ .records = .{ first, second, third }, .fail_after = phase };
         // Foreground collects its decision before the background worker wins.

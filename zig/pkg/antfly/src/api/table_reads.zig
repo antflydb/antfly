@@ -3707,6 +3707,13 @@ pub const ProvisionedTableReadSource = struct {
                 self.published_admission;
         }
 
+        fn waitPosition(raw: *anyopaque, applied: u64, duration: u64) !?bool {
+            const self = get(raw);
+            const barrier = self.source.read_safety_barrier;
+            const park = barrier.vtable.wait_published_progress orelse return null;
+            return park(barrier.ptr, self.catalog_fence.route.group_id, applied, duration);
+        }
+
         fn unchangedPosition(raw: *anyopaque, applied: u64) bool {
             const self = get(raw);
             // Consult the local completed position. Neither an in-flight
@@ -3724,7 +3731,7 @@ pub const ProvisionedTableReadSource = struct {
                 self.consistency != .stale and local != null and local.?.remote_statement_fences_safe;
             const can_certify = recapturable and self.catalog_fence.route.execution == .replicated and self.graph_indexes.len == 0 and
                 self.source.read_safety_barrier.vtable.certify_completed_prefix != null;
-            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .unchanged_position = if (self.publishedLocal()) unchangedPosition else null, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
+            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .unchanged_position = if (self.publishedLocal()) unchangedPosition else null, .wait_position = if (self.publishedLocal() and self.source.read_safety_barrier.vtable.wait_published_progress != null) waitPosition else null, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
         }
 
         fn deinit(self: *@This()) void {
@@ -3928,6 +3935,8 @@ pub const ProvisionedTableReadSource = struct {
                 .alignment_repins = turn.alignment_repins,
                 .alignment_rounds = turn.alignment_rounds,
                 .alignment_unchanged = turn.alignment_unchanged,
+                .alignment_parks = turn.alignment_parks,
+                .alignment_wakes = turn.alignment_wakes,
                 .alignment_empty = turn.alignment_empty,
                 .alignment_replay_lag = turn.alignment_replay_lag,
                 .alignment_floor = turn.alignment_floor,

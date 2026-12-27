@@ -79,6 +79,10 @@ pub const ReadSafetyBarrier = struct {
         /// previous observation on the same mount. Never performs ReadIndex.
         /// Requires a separate native visibility window and current authority.
         published_prefix: ?*const fn (*anyopaque, u64, ?FrozenProof) anyerror!FrozenProof = null,
+        /// Park only while this applied position is current. A wake is a
+        /// scheduling hint. It grants no authority and carries no revision.
+        /// null means the caller should use its ordinary bounded delay.
+        wait_published_progress: ?*const fn (*anyopaque, u64, u64, u64) anyerror!?bool = null,
         ranked_progress: ?*const fn (*anyopaque, u64) ?Progress = null,
         capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,

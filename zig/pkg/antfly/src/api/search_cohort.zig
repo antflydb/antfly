@@ -138,6 +138,8 @@ pub const CaptureQueue = struct {
         alignment_repins: usize = 0,
         alignment_rounds: usize = 0,
         alignment_unchanged: usize = 0,
+        alignment_parks: usize = 0,
+        alignment_wakes: usize = 0,
         alignment_empty: usize = 0,
         alignment_replay_lag: usize = 0,
         alignment_floor: usize = 0,
@@ -603,9 +605,29 @@ pub const Options = struct {
     deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
 
-    fn sleep(self: Options, budget: RoutingBudget, duration: u64, comptime kind: enum { capture, alignment }) !void {
-        const turn = self.capture_turn orelse return budget.sleepNs(duration);
-        if (turn.phase_start == null) return budget.sleepNs(duration);
+    fn pause(self: Options, budget: RoutingBudget, duration: u64, progress: ?ProgressWait) !bool {
+        const hint = progress orelse {
+            try budget.sleepNs(duration);
+            return false;
+        };
+        const start = budget.nowNs();
+        if (try hint.wait(hint.ctx, hint.position, duration)) |woke| {
+            if (self.capture_turn) |turn| {
+                turn.alignment_parks +|= 1;
+                turn.alignment_wakes +|= @intFromBool(woke);
+            }
+            return woke;
+        }
+        // Owner replacement, budget pressure, and recovery can all make
+        // the completion cursor unsuitable. Keep the same retry deadline.
+        const left = retryRemaining(duration, start, budget.nowNs());
+        if (left > 0) try budget.sleepNs(left);
+        return false;
+    }
+
+    fn sleep(self: Options, budget: RoutingBudget, duration: u64, comptime kind: enum { capture, alignment }, progress: ?ProgressWait) !bool {
+        const turn = self.capture_turn orelse return self.pause(budget, duration, progress);
+        if (turn.phase_start == null) return self.pause(budget, duration, progress);
         turn.stopPhase();
         const start = time.monotonicNs();
         defer {
@@ -614,7 +636,7 @@ pub const Options = struct {
             counter.* +|= end -| start;
             turn.phase_start = end;
         }
-        try budget.sleepNs(duration);
+        return self.pause(budget, duration, progress);
     }
 
     fn checkDomain(self: Options) !void {
@@ -695,6 +717,12 @@ pub fn Reader(comptime Pin: type) type {
     };
 }
 
+const ProgressWait = struct {
+    ctx: *anyopaque,
+    position: u64,
+    wait: *const fn (*anyopaque, u64, u64) anyerror!?bool,
+};
+
 pub fn Participant(comptime Pin: type) type {
     return struct {
         group_id: u64,
@@ -708,6 +736,7 @@ pub fn Participant(comptime Pin: type) type {
         // Optional local scheduling hint. Can only defer a redundant
         // capture, never move the interval or attest to a reader.
         unchanged_position: ?*const fn (*anyopaque, u64) bool = null,
+        wait_position: ?*const fn (*anyopaque, u64, u64) anyerror!?bool = null,
         // Return null only when the peer has not negotiated owner-local
         // capture. An ambiguous pin must unwind this preparation.
         pin_published: ?*const fn (*anyopaque) anyerror!?Reader(Pin) = null,
@@ -1143,7 +1172,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
                 if (!recapture or retries == 8) return error.Backpressured;
                 batch.release();
                 try opts.check();
-                try opts.sleep(opts.replay_budget.?, std.time.ns_per_ms, .capture);
+                _ = try opts.sleep(opts.replay_budget.?, std.time.ns_per_ms, .capture, null);
                 retries += 1;
                 continue :capture;
             }
@@ -1291,7 +1320,7 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
             // Only a local owner that rechecks its route on capture may
             // reuse admission, and only before a pin or remount.
             admit = remount or !part.recapturable or turn.phase != .fence;
-            if (wait != 0) try opts.sleep(budget, wait, .capture);
+            if (wait != 0) _ = try opts.sleep(budget, wait, .capture, null);
             delay = @min(8 * std.time.ns_per_ms, delay * 2);
             continue;
         };
@@ -1325,6 +1354,7 @@ const Alignment = struct {
     upper: u128 = std.math.maxInt(u128),
     max_upper: u128 = 0,
     limiting: usize = 0,
+    slot: usize = 0,
     group: u64 = 0,
     lag: u64 = 0,
     empty: usize = 0,
@@ -1332,7 +1362,7 @@ const Alignment = struct {
 
     fn inspect(readers: anytype, floor: u128) Alignment {
         var result: Alignment = .{ .lower = floor };
-        for (readers) |entry| {
+        for (readers, 0..) |entry, slot| {
             const proof = entry.proof;
             const window = proof.visibility_window.?;
             const lag = proof.target_revision - proof.read_revision;
@@ -1354,10 +1384,24 @@ const Alignment = struct {
                 result.limiting = 1;
             }
             result.group = proof.group_id;
+            result.slot = slot;
             result.upper = upper;
             result.lag = lag;
         }
         return result;
+    }
+
+    // A ready primary with a disjoint upper bound cannot join this
+    // statement until ordered apply advances. Wait on one limiting owner.
+    // All peers still require ordinary recapture and interval validation.
+    fn progressWait(self: Alignment, parts: anytype, readers: anytype, opts: Options) ?ProgressWait {
+        if (self.empty != 0 or self.replay != 0 or self.lag != 0 or self.upper > self.lower or
+            opts.floor_time != null or opts.minimums.len != 0) return null;
+        const part = parts[self.slot];
+        const wait = part.wait_position orelse return null;
+        const position = readers[self.slot].proof.visibility_window.?.applied_position;
+        if (position == 0) return null;
+        return .{ .ctx = part.ctx, .position = position, .wait = wait };
     }
 
     // Only a tighter bottleneck earns shorter waits. A moving primary
@@ -1465,9 +1509,12 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var wait = retryRemaining(pace.next(round), previous_start, now);
         if (budget.deadline_ns) |end| wait = @min(wait, end -| now);
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
-        if (wait != 0) try opts.sleep(budget, wait, .alignment);
+        const woke = wait != 0 and try opts.sleep(budget, wait, .alignment, round.progressWait(participants, readers, opts));
         try opts.check();
         previous_start = budget.nowNs();
+        // next() accounts for the planned cadence. Early notifications
+        // must not exhaust the idle grace while this cohort is progressing.
+        if (woke) pace.idle_ns -|= retryRemaining(wait, now, previous_start);
         var remaining: u64 = std.math.maxInt(u64);
         if (budget.deadline_ns) |end| remaining = end -| previous_start;
         if (opts.deadline_ns) |end| remaining = @min(remaining, end -| time.monotonicNs());
@@ -1486,7 +1533,9 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             // another apply. Replay can change a lagging view in place.
             // Never postpone empty views, explicit minimums, or the full
             // probe at the pacing ceiling, even with a stale hint.
-            if (allow_hint and lag == 0 and upper != 0) {
+            // Ordered apply can signal just before the prefix cache updates.
+            // Give that owner one ordinary capture, including proof validation.
+            if (allow_hint and !(woke and index == round.slot) and lag == 0 and upper != 0) {
                 if (part.unchanged_position) |same| {
                     const applied = prior.visibility_window.?.applied_position;
                     if (applied != 0 and same(part.ctx, applied)) {
@@ -1568,7 +1617,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var wait = delay;
         if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
-        if (wait > 0) try opts.sleep(budget, wait, .alignment);
+        if (wait > 0) _ = try opts.sleep(budget, wait, .alignment, null);
         delay = @min(delay * 2, 25 * std.time.ns_per_ms);
         for (participants, readers) |part, *entry| {
             const original = entry.fenced orelse return error.CatalogGenerationChanged;
@@ -2095,6 +2144,69 @@ test "retained read client search cohort preserves hot ranges across slower idle
         try std.testing.expect(pace.idle_ns < AlignmentPace.max_grace + AlignmentPace.ceiling);
     }
     try std.testing.expectEqual(AlignmentPace.max_grace, turn.alignment_grace_ns);
+}
+
+test "retained read client search cohort treats a limiting applied wake as a hint only" {
+    const T = visibility_clock.Time;
+    const Probe = struct {
+        fn park(raw: *anyopaque, position: u64, duration: u64) !?bool {
+            const owner = Fixture.Owner.get(raw);
+            try std.testing.expectEqual(4, owner.id);
+            try std.testing.expectEqual(41, position);
+            try std.testing.expect(duration > 0 and duration <= AlignmentPace.ceiling);
+            try std.testing.expectEqual(0, owner.state.held);
+            owner.probed += 1;
+            if (owner.state.signal.load(.acquire)) return error.Canceled;
+            if (owner.probed == 1) return null;
+            return owner.probed == 2;
+        }
+    };
+    var state: Fixture = .{};
+    var hot = Fixture.Owner{ .state = &state, .id = 10 };
+    var idle = Fixture.Owner{ .state = &state, .id = 4 };
+    var parts = [_]Participant(Fixture.Pin){ hot.participant("", "m"), idle.participant("m", null) };
+    for (&parts) |*part| part.wait_position = Probe.park;
+    const windows = [_]visibility_clock.Window{
+        visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+        visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(8) }, 40, 41),
+    };
+    var readers: [2]Reader(Fixture.Pin) = undefined;
+    for (&readers, windows, parts) |*reader, window, part| {
+        reader.proof = .{
+            .group_id = part.group_id,
+            .table_id = 7,
+            .topology_epoch = 8,
+            .schema_version = 9,
+            .read_revision = 1,
+            .target_revision = 1,
+            .identity_generation = 2,
+            .visibility_window = window,
+        };
+    }
+    var opts = Fixture.options;
+    var turn: CaptureQueue.Turn = .{};
+    opts.capture_turn = &turn;
+    const round = Alignment.inspect(&readers, 0);
+    const hint = round.progressWait(&parts, &readers, opts).?;
+    for ([_]bool{ false, true, false }) |expected| {
+        try std.testing.expectEqual(expected, try opts.sleep(.init(null), 1, .alignment, hint));
+    }
+    try std.testing.expectEqual(2, turn.alignment_parks);
+    try std.testing.expectEqual(1, turn.alignment_wakes);
+    try std.testing.expectEqualDeep(round, Alignment.inspect(&readers, 0));
+    try std.testing.expectEqual(0, hot.probed);
+    state.signal.store(true, .release);
+    try std.testing.expectError(error.Canceled, opts.sleep(.init(null), 1, .alignment, hint));
+
+    // Replay can advance without apply, and a minimum may require stronger
+    // coordination. Neither is eligible for this local pacing hint.
+    opts.floor_time = 1;
+    try std.testing.expect(round.progressWait(&parts, &readers, opts) == null);
+    opts.floor_time = null;
+    readers[1].proof.target_revision += 1;
+    try std.testing.expect(Alignment.inspect(&readers, 0).progressWait(&parts, &readers, opts) == null);
+    parts[1].wait_position = null;
+    try std.testing.expect(round.progressWait(&parts, &readers, opts) == null);
 }
 
 test "retained read client search cohort releases all owners when selective alignment stalls" {
@@ -3133,6 +3245,149 @@ test "retained read client search cohort drains timeline siblings on failed admi
         } else try std.testing.expectError(if (trial == 0) error.ReadUnavailable else error.IndexRebuilding, attempt);
         try std.testing.expectEqual(1, second.validated);
         try std.testing.expectEqual(0, first.pinned + second.pinned + first.held + second.held);
+    }
+}
+
+test "retained read client search cohort closes rejected remote replacements once and orders mixed refresh failures" {
+    const Probe = struct {
+        owner: Fixture.Owner,
+        leases: [3]Lease = @splat(.{}),
+        failure: ?anyerror = null,
+
+        const Lease = struct {
+            assignments: usize = 0,
+            closes: usize = 0,
+            closed_with_ms: u32 = 0,
+
+            fn check(self: *const @This(), remote: bool, closed: bool) !void {
+                try std.testing.expectEqual(@as(usize, @intFromBool(closed)), self.closes);
+                try std.testing.expectEqual(@as(usize, @intFromBool(remote and closed)), self.assignments);
+                try std.testing.expectEqual(@as(u32, if (remote and closed) 100 else 0), self.closed_with_ms);
+            }
+        };
+        const Pin = struct {
+            base: Fixture.Pin,
+            lease: *Lease,
+            timeout_ms: u32 = 0,
+
+            pub fn setCleanupTimeout(self: *@This(), ms: u32) void {
+                self.lease.assignments += 1;
+                self.timeout_ms = ms;
+            }
+            pub fn deinit(self: *@This()) void {
+                self.lease.closes += 1;
+                self.lease.closed_with_ms = self.timeout_ms;
+                self.base.deinit();
+            }
+        };
+
+        fn get(raw: *anyopaque) *@This() {
+            return @fieldParentPtr("owner", Fixture.Owner.get(raw));
+        }
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            const self = get(raw);
+            if (self.owner.id == 3) return error.UnexpectedExportedFence;
+            if (self.failure) |err| return err;
+            return Fixture.Owner.capture(raw, a);
+        }
+        fn pin(raw: *anyopaque, a: std.mem.Allocator, fence: Fence) !Reader(Pin) {
+            const self = get(raw);
+            const issued = try Fixture.Owner.pin(raw, a, fence);
+            return .{
+                .proof = issued.proof,
+                .value = .{ .base = issued.value, .lease = &self.leases[self.owner.state.total_pins - 1] },
+            };
+        }
+        fn published(raw: *anyopaque) !?Reader(Pin) {
+            const a = std.testing.allocator;
+            const fence = (try Fixture.Owner.capture(raw, a)) orelse return error.Backpressured;
+            var result: ?Reader(Pin) = null;
+            errdefer if (result) |*entry| entry.value.deinit();
+            defer fence.release_fn(fence.ptr);
+            result = try pin(raw, a, fence);
+            try fence.validate_fn(fence.ptr);
+            result.?.remote = true;
+            return result;
+        }
+    };
+    const pool = try ParallelCapture.create(std.testing.allocator, std.testing.io, 3);
+    defer pool.destroy();
+    const Scenario = enum { peer_ok, peer_busy, denied };
+    for ([_]Scenario{ .peer_ok, .peer_busy, .denied }) |scenario| {
+        var states: [3]Fixture = undefined;
+        var probes: [3]Probe = undefined;
+        var parts: [3]Participant(Probe.Pin) = undefined;
+        var readers: [3]Reader(Probe.Pin) = undefined;
+        for (&states, &probes, &parts, 1..) |*state, *probe, *part, id| {
+            const window = visibility_clock.Window.init(@splat(1), @splat(@intCast(id)), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(8) }, 5, 6);
+            state.* = .{ .independent = true, .width = 1, .idle_id = id, .windows = .{ window, window }, .next_idle = window, .alignment = .recover };
+            probe.* = .{ .owner = .{ .state = state, .id = id, .lag = 0 } };
+            part.* = .{
+                .ctx = &probe.owner,
+                .group_id = id,
+                .admit = Fixture.Owner.admit,
+                .capture = Probe.capture,
+                .pin = Probe.pin,
+                .recapturable = id != 3,
+                .pin_published = if (id == 3) Probe.published else null,
+            };
+        }
+        var turn: CaptureQueue.Turn = .{};
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.capture_turn = &turn;
+        var pinned: usize = 0;
+        {
+            defer releaseReaders(Probe.Pin, readers[0..pinned]);
+            try captureIndependentWindows(Probe.Pin, .{ .open = &pinned }, &parts, &readers, opts, pool);
+            // All selected slots start in separate lanes. The remote pin
+            // passes its own fence, then fails the publication comparison.
+            if (scenario != .peer_ok) probes[0].failure = error.Backpressured;
+            if (scenario == .denied) probes[1].failure = error.PermissionDenied;
+            states[2].alignment = .replace;
+            const refresh = CaptureSet{ .refresh = if (scenario == .denied) &.{ 0, 1, 2 } else &.{ 0, 2 } };
+            const result = captureIndependentWindows(Probe.Pin, refresh, &parts, &readers, opts, pool);
+            // Route order breaks a pressure/generation tie. A later
+            // permission denial takes precedence over both.
+            const expected: anyerror = switch (scenario) {
+                .peer_ok => error.CatalogGenerationChanged,
+                .peer_busy => error.Backpressured,
+                .denied => error.PermissionDenied,
+            };
+            const group: u64 = switch (scenario) {
+                .peer_ok => 3,
+                .peer_busy => 1,
+                .denied => 2,
+            };
+            try std.testing.expectError(expected, result);
+            try std.testing.expectEqual(group, turn.group);
+            try std.testing.expectEqual(2, states[2].validated);
+            try probes[2].leases[1].check(true, true);
+            try probes[2].leases[0].check(true, false);
+            try probes[0].leases[0].check(false, scenario == .peer_ok);
+            try std.testing.expect(readers[2].value.lease == &probes[2].leases[0]);
+            try std.testing.expect(readers[0].value.lease == &probes[0].leases[@intFromBool(scenario == .peer_ok)]);
+            if (scenario == .peer_busy) {
+                // Exercise a second refresh of the surviving slots. Only
+                // the local peer can reuse its original admission.
+                probes[0].failure = null;
+                states[2].alignment = .recover;
+                try captureIndependentWindows(Probe.Pin, refresh, &parts, &readers, opts, pool);
+                try std.testing.expectEqual(3, states[2].admitted);
+                try probes[2].leases[0].check(true, true);
+                try probes[2].leases[2].check(true, false);
+            }
+            try std.testing.expectEqual(1, states[0].admitted);
+            try std.testing.expectEqual(1, states[1].total_pins);
+            for (&states) |*state| {
+                try std.testing.expectEqual(1, state.pinned);
+                try std.testing.expectEqual(0, state.held);
+            }
+        }
+        for (&states, &probes, 0..) |*state, *probe, i| {
+            try std.testing.expectEqual(0, state.pinned + state.held);
+            for (probe.leases[0..state.total_pins]) |*lease| try lease.check(i == 2, true);
+        }
     }
 }
 

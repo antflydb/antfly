@@ -1986,6 +1986,9 @@ pub const RaftTableApplyStateMachine = struct {
     const ReadBarrierState = enum { pending, ready, retired, missing };
     const read_barrier_context_prefix = "antfly-data-read-v2:";
     const max_read_barrier_waiters: usize = 4096;
+    // Optional waits use the existing group read epoch. Keep their capacity
+    // separate so disjoint reads cannot crowd out a write or ReadIndex.
+    const max_progress_waiters: usize = 256;
 
     alloc: std.mem.Allocator,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
@@ -2020,6 +2023,7 @@ pub const RaftTableApplyStateMachine = struct {
     // Only live registrations and parked readers retain a signal. Heap-owned
     // addresses survive map growth and retirement while futex waits are parked.
     completion_groups: std.AutoHashMapUnmanaged(u64, *CompletionGroup) = .empty,
+    progress_waiters: usize = 0,
     apply_outcome_io: std.Io = std.Options.debug_io,
     // ReadIndex is asynchronous: enqueuing it is not a read barrier. This
     // shared tracker owns the request identity and waits until the matching
@@ -2307,7 +2311,7 @@ pub const RaftTableApplyStateMachine = struct {
             signal.references += 1;
             return signal;
         }
-        if (self.completion_groups.count() >= max_apply_outcome_waiters + max_read_barrier_waiters) return error.ResourceBudgetExceeded;
+        if (self.completion_groups.count() >= max_apply_outcome_waiters + max_read_barrier_waiters + max_progress_waiters) return error.ResourceBudgetExceeded;
         const signal = try self.alloc.create(CompletionGroup);
         errdefer self.alloc.destroy(signal);
         signal.* = .{ .references = 1 };
@@ -2343,6 +2347,54 @@ pub const RaftTableApplyStateMachine = struct {
         _ = epoch.fetchAdd(1, .release);
         std.Io.futexWake(if (writes) self.apply_outcome_io else std.Options.debug_io, u32, &epoch.raw, std.math.maxInt(u32));
     }
+
+    /// A borrowed reference to the existing group apply epoch. Ordered
+    /// apply for both protocols publishes that epoch. This does not submit
+    /// ReadIndex, acquire the consensus driver or retain a storage lock.
+    const ProgressWatch = struct {
+        sm: *RaftTableApplyStateMachine,
+        group: u64,
+        signal: *CompletionGroup,
+        observed: u32,
+
+        fn arm(sm: *RaftTableApplyStateMachine, group: u64, position: u64) ?ProgressWatch {
+            // Parking is optional. Preserve writer priority under pressure.
+            if (!sm.applied_mutex.tryLock()) return null;
+            defer sm.applied_mutex.unlock();
+            // An old mount, recovery or non-row log entry can leave two
+            // cursors unequal. Keep the ordinary delay in that case.
+            if (position == 0 or sm.progress_waiters >= max_progress_waiters or
+                sm.applied_indexes.get(group) != position) return null;
+            const signal = sm.retainCompletionGroupLocked(group) catch return null;
+            sm.progress_waiters += 1;
+            return .{ .sm = sm, .group = group, .signal = signal, .observed = signal.writes.load(.acquire) };
+        }
+
+        fn deinit(self: ProgressWatch) void {
+            lockAtomic(&self.sm.applied_mutex);
+            defer self.sm.applied_mutex.unlock();
+            self.sm.progress_waiters -= 1;
+            self.sm.releaseCompletionGroupLocked(self.group);
+        }
+
+        fn now(sm: *RaftTableApplyStateMachine) u64 {
+            return @intCast(@max(0, std.Io.Clock.now(.awake, sm.apply_outcome_io).nanoseconds));
+        }
+
+        fn wait(self: ProgressWatch, end: u64) !bool {
+            // Ignore unrelated ReadIndex replies. Apply and mount retirement
+            // both invalidate the optional shortcut. A spurious futex wake
+            // cannot shorten the pacing interval.
+            while (self.signal.writes.load(.acquire) == self.observed) {
+                const remaining = end -| now(self.sm);
+                if (remaining == 0) return false;
+                try std.Io.futexWaitTimeout(self.sm.apply_outcome_io, u32, &self.signal.writes.raw, self.observed, .{
+                    .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(remaining)) },
+                });
+            }
+            return true;
+        }
+    };
 
     fn registerReadBarrier(self: *RaftTableApplyStateMachine, group_id: u64) !u64 {
         lockAtomic(&self.applied_mutex);
@@ -2966,8 +3018,21 @@ pub const RaftTableApplyStateMachine = struct {
         committed_entries: []const raft_engine.core.Entry,
         applied_index: u64,
     ) !void {
+        const visible_index = try self.publishApplyOutcomes(group_id, snapshot_index, committed_entries, applied_index);
+        // The read tracker may allocate and has its own lock. Failure here
+        // must never unlock a concurrent publisher or an awakened waiter.
+        try self.read_barriers.noteApplied(group_id, visible_index);
+    }
+
+    fn publishApplyOutcomes(
+        self: *RaftTableApplyStateMachine,
+        group_id: u64,
+        snapshot_index: u64,
+        committed_entries: []const raft_engine.core.Entry,
+        applied_index: u64,
+    ) !u64 {
         lockAtomic(&self.applied_mutex);
-        errdefer self.applied_mutex.unlock();
+        defer self.applied_mutex.unlock();
 
         // A snapshot proves state convergence through its index, but not the
         // typed outcome of a command this process did not execute. Never turn
@@ -2994,24 +3059,20 @@ pub const RaftTableApplyStateMachine = struct {
         }
 
         const existing = self.applied_indexes.get(group_id) orelse 0;
-        const wake_outcomes = self.apply_outcomes.count() != 0 and applied_index > existing;
+        const wake_outcomes = (self.apply_outcomes.count() != 0 or self.progress_waiters != 0) and applied_index > existing;
         if (applied_index > existing) {
             if (@import("builtin").is_test and self.test_faults.applied_index_publication_failure_once) {
                 self.test_faults.applied_index_publication_failure_once = false;
                 return error.TestAppliedIndexPublicationFailure;
             }
-            self.applied_indexes.put(self.alloc, group_id, applied_index) catch |err| {
-                return err;
-            };
+            try self.applied_indexes.put(self.alloc, group_id, applied_index);
         }
-        const visible_applied_index = @max(existing, applied_index);
         // Publish the group epochs in the existing critical section. Both
         // waiter types observe applied_indexes; a fallible tracker update
         // cannot strand confirmed progress or require another cache-lock pass.
         if (wake_outcomes) self.notifyCompletionGroupLocked(group_id, true);
         if (applied_index > existing) self.notifyCompletionGroupLocked(group_id, false);
-        self.applied_mutex.unlock();
-        try self.read_barriers.noteApplied(group_id, visible_applied_index);
+        return @max(existing, applied_index);
     }
 
     fn registerApplyOutcomeWaiter(
@@ -12242,6 +12303,21 @@ pub const DataServer = struct {
             return submitObserved(ptr, decision, null);
         }
 
+        fn duplicate(owner: ?*antfly.public_api.ProvisionedKernelOwnerSource, observation: ?*txn.StatementRetirement.Observation) !void {
+            // These participants have already delivered. A reservation alone
+            // proves neither delivery nor eventual dispatch. Only a durable
+            // scan can replace a lost retirement job. Never use this branch
+            // for a foreground decision handoff.
+            if (owner) |source| {
+                if (source.hasDurableTimelineRecovery()) {
+                    if (observation) |sample| sample.outcome = .deferred_duplicate;
+                    return;
+                }
+            }
+            if (observation) |sample| sample.outcome = .inline_duplicate;
+            return error.ResourceBudgetExceeded;
+        }
+
         fn submitObserved(ptr: *anyopaque, decision: *const txn.StatementRetirement, observation: ?*txn.StatementRetirement.Observation) !void {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
@@ -12258,15 +12334,26 @@ pub const DataServer = struct {
                 // a slot was reserved. Keep those separate from a full lane.
                 sample.outcome = .inline_submission_failed;
             }
+            const key = @import("statement_recovery.zig").HintAdmission.Key{ .coordinator = decision.groups[0], .id = decision.txn_id };
+            // Test the crash gap between reservation and dispatch. Never
+            // enqueue the injected job. A real concurrent hint can win too.
+            const lost: ?u64 = if (comptime statement_test_faults) blk: {
+                server.requireTestDelivery("ANTFLY_TEST_LOSE_RETIREMENT_HINT") catch |err| switch (err) {
+                    error.ReadUnavailable => break :blk server.timeline_recovery_slots.recovery(key) catch |failure| switch (failure) {
+                        error.TimelineHintActive => null,
+                        else => return failure,
+                    },
+                    else => return err,
+                };
+                break :blk null;
+            } else null;
+            defer if (lost) |held| server.timeline_recovery_slots.release(held);
             const slot = server.timeline_recovery_slots.reserveRetirement(
-                .{ .coordinator = decision.groups[0], .id = decision.txn_id },
+                key,
                 workers,
                 if (observation) |sample| &sample.occupied else null,
             ) catch |err| switch (err) {
-                error.TimelineHintActive => {
-                    if (observation) |sample| sample.outcome = .inline_duplicate;
-                    return error.ResourceBudgetExceeded;
-                },
+                error.TimelineHintActive => return duplicate(server.kernel_owner_source, observation),
                 error.ResourceBudgetExceeded => {
                     if (observation) |sample| sample.outcome = .inline_capacity;
                     return err;
@@ -23197,7 +23284,7 @@ pub const DataServer = struct {
     fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .ranked_progress = rankedReadProgress, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .wait_published_progress = waitPublishedPrefixProgress, .ranked_progress = rankedReadProgress, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
         };
     }
 
@@ -25111,6 +25198,16 @@ pub const DataServer = struct {
         defer apply.statement_permit = null;
         try host.proposeWithReceipt(group, bytes, accepted_index);
         if (accepted_index.* != proof.applied_index + 1) return error.InvalidTimelinePosition;
+    }
+
+    fn waitPublishedPrefixProgress(ptr: *anyopaque, group: u64, position: u64, duration: u64) !?bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const apply = self.data_raft_apply orelse return null;
+        const Watch = RaftTableApplyStateMachine.ProgressWatch;
+        const end = Watch.now(apply) +| duration;
+        const watch = Watch.arm(apply, group, position) orelse return null;
+        defer watch.deinit();
+        return try watch.wait(end);
     }
 
     fn publishedReadPrefix(ptr: *anyopaque, group: u64, expected: ?antfly.raft.ReadSafetyBarrier.FrozenProof) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -67602,6 +67699,97 @@ fn consumerTests() type {
             try std.testing.expectError(error.AppliedSnapshotIndexMismatch, RaftTableApplyStateMachine.captureNativeSnapshot(&apply_sm, 7002, 7));
         }
 
+        test "data raft read safety barrier tracker failure cannot unlock the next publication owner" {
+            const Fault = struct {
+                sm: *RaftTableApplyStateMachine,
+                acquired: bool = false,
+
+                fn reject(ptr: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+                    const fault: *@This() = @ptrCast(@alignCast(ptr));
+                    // Model another thread claiming the mutex after publication
+                    // and before the read tracker reports its allocation error.
+                    if (!fault.acquired) fault.acquired = fault.sm.applied_mutex.tryLock();
+                    return null;
+                }
+            };
+            var sm = try RaftTableApplyStateMachine.init(
+                std.testing.allocator,
+                "/tmp/unused-progress-error",
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                null,
+            );
+            defer sm.deinit();
+            {
+                var fault: Fault = .{ .sm = &sm };
+                const allocator = sm.read_barriers.allocator;
+                defer sm.read_barriers.allocator = allocator;
+                sm.read_barriers.allocator = .{
+                    .ptr = &fault,
+                    .vtable = &.{
+                        .alloc = Fault.reject,
+                        .resize = std.mem.Allocator.noResize,
+                        .remap = std.mem.Allocator.noRemap,
+                        .free = std.mem.Allocator.noFree,
+                    },
+                };
+                const result = sm.publishAppliedReady(9, 0, &.{}, 7);
+                const unexpected = sm.applied_mutex.tryLock();
+                defer if (fault.acquired or unexpected) sm.applied_mutex.unlock();
+                try std.testing.expectError(error.OutOfMemory, result);
+                try std.testing.expect(fault.acquired and !unexpected);
+            }
+            try std.testing.expectEqual(7, sm.appliedIndex(9));
+            try std.testing.expectEqual(0, sm.read_barriers.appliedIndex(9));
+            try sm.publishAppliedReady(9, 0, &.{}, 7);
+            try std.testing.expectEqual(7, sm.read_barriers.appliedIndex(9));
+        }
+
+        test "data raft read safety barrier parks a published reader only until its own applied epoch changes" {
+            const Watch = RaftTableApplyStateMachine.ProgressWatch;
+            var sm = try RaftTableApplyStateMachine.init(
+                std.testing.allocator,
+                "/tmp/unused-progress-epoch",
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                null,
+            );
+            defer sm.deinit();
+            try std.testing.expect(Watch.arm(&sm, 7, 5) == null);
+            try sm.publishAppliedReady(7, 0, &.{}, 5);
+            try sm.publishAppliedReady(8, 0, &.{}, 5);
+            try std.testing.expect(Watch.arm(&sm, 7, 4) == null);
+            try std.testing.expect(Watch.arm(&sm, 7, 6) == null);
+            sm.progress_waiters = RaftTableApplyStateMachine.max_progress_waiters;
+            try std.testing.expect(Watch.arm(&sm, 7, 5) == null);
+            sm.progress_waiters = 0;
+            {
+                // Race publication between registration and parking.
+                const first = Watch.arm(&sm, 7, 5).?;
+                defer first.deinit();
+                const second = Watch.arm(&sm, 7, 5).?;
+                defer second.deinit();
+                try std.testing.expect(first.signal == second.signal);
+                try sm.publishAppliedReady(8, 0, &.{}, 6);
+                try sm.publishAppliedReady(7, 0, &.{}, 5);
+                lockAtomic(&sm.applied_mutex);
+                sm.notifyCompletionGroupLocked(7, false);
+                sm.applied_mutex.unlock();
+                try std.testing.expect(!try first.wait(0));
+                try sm.publishAppliedReady(7, 0, &.{}, 6);
+                try std.testing.expect(try first.wait(Watch.now(&sm) +| std.time.ns_per_ms));
+                try std.testing.expect(try second.wait(0));
+                try std.testing.expectEqual(0, sm.read_barrier_waiters.count());
+                try std.testing.expectEqual(0, sm.apply_outcomes.count());
+            }
+            try std.testing.expectEqual(0, sm.completion_groups.count());
+            try std.testing.expectEqual(0, sm.progress_waiters);
+            // A timeout releases the registration but never fabricates a read.
+            var server: DataServer = undefined;
+            server.data_raft_apply = &sm;
+            try std.testing.expectEqual(@as(?bool, false), try DataServer.waitPublishedPrefixProgress(&server, 7, 6, 1));
+            try std.testing.expectEqual(0, sm.completion_groups.count());
+            try std.testing.expectEqual(0, sm.progress_waiters);
+        }
+
         test "data raft read safety barrier releases canceled decision readback" {
             var apply_sm = try RaftTableApplyStateMachine.init(
                 std.testing.allocator,
@@ -83263,6 +83451,13 @@ fn consumerTests() type {
             for (fields, [_]u64{ 4, 9, 7, 2, 3, 8, 2, 35 }) |field, expected| {
                 try std.testing.expectEqual(expected, stats.values[@backingInt(field)].load(.monotonic));
             }
+        }
+
+        test "data runtime background worker capacity never defers duplicate retirement without durable recovery" {
+            var observation: antfly.public_api.distributed_txn.StatementRetirement.Observation = .{};
+            try std.testing.expectError(error.ResourceBudgetExceeded, DataServer.RetirementJob.duplicate(null, &observation));
+            try std.testing.expect(observation.outcome == .inline_duplicate);
+            try std.testing.expectError(error.ResourceBudgetExceeded, DataServer.RetirementJob.duplicate(null, null));
         }
 
         test "data runtime background worker capacity is reserved and closes with its owner" {

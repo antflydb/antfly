@@ -2310,7 +2310,7 @@ pub const StatementRetirement = struct {
     // Request-local diagnostics only. Never copy a trace ID or an observation
     // pointer into the durable job. Zero capacity means no slot sample.
     pub const Observation = struct {
-        outcome: enum { background, inline_capacity, inline_duplicate, inline_submission_failed, inline_unsupported } = .inline_unsupported,
+        outcome: enum { background, deferred_duplicate, inline_capacity, inline_duplicate, inline_submission_failed, inline_unsupported } = .inline_unsupported,
         occupied: u8 = 0,
         capacity: u8 = 0,
 
@@ -2343,7 +2343,7 @@ pub const StatementRetirement = struct {
             if (port.submit_observed) |submit| {
                 submit(port.ptr, &job, sample) catch return false;
             } else port.submit(port.ptr, &job) catch return false;
-            sample.outcome = .background;
+            if (sample.outcome != .deferred_duplicate) sample.outcome = .background;
         } else port.submit(port.ptr, &job) catch return false;
         return true;
     }
@@ -9169,6 +9169,11 @@ fn implementationTests() type {
                     sample.* = .{ .outcome = .inline_duplicate, .occupied = 1, .capacity = 2 };
                     return error.ResourceBudgetExceeded;
                 }
+
+                fn deferredDuplicate(_: *anyopaque, _: *const StatementRetirement, observation: ?*StatementRetirement.Observation) !void {
+                    const sample = observation orelse return error.MissingObservation;
+                    sample.* = .{ .outcome = .deferred_duplicate, .occupied = 0, .capacity = 2 };
+                }
             };
             var queue = Queue{};
             var opt = ExecuteOptions{ .report_post_commit_failure = false, .statement_retirement = .{ .ptr = &queue, .submit = Queue.submit } };
@@ -9212,6 +9217,10 @@ fn implementationTests() type {
             try std.testing.expect(!StatementRetirement.handoff(observed_port, txn, &live_members, &observation));
             try std.testing.expect(queue.job == null and observation.outcome == .inline_duplicate);
             try std.testing.expect(observation.occupied == 1 and observation.capacity == 2);
+            observed_port.submit_observed = Queue.deferredDuplicate;
+            try std.testing.expect(StatementRetirement.handoff(observed_port, txn, &live_members, &observation));
+            try std.testing.expect(queue.job == null and observation.outcome == .deferred_duplicate);
+            try std.testing.expect(observation.occupied == 0 and observation.capacity == 2);
             var handoff_slots = ready;
             for (0..4) |case| {
                 var direct = Recorder{};
