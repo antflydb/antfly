@@ -806,8 +806,10 @@
     "producer": "bf16_rows_projection.cu",
     "exports": [
       "antfly_bf16_rows_projection_f32_split8",
+      "antfly_bf16_rows_projection_f32_split8_tiles4",
       "antfly_bf16_rows_projection_f32_split32",
       "antfly_bf16_rows_projection_bf16_split8",
+      "antfly_bf16_rows_projection_bf16_split8_tiles4",
       "antfly_bf16_rows_projection_bf16_split32"
     ],
     "nvcc_flags": [

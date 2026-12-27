@@ -59,9 +59,11 @@ pub const Module = struct {
         var has_bias: u32 = @intFromBool(bias != null);
         var args = [_]?*anyopaque{ &dst, &x, &w, &bias_ptr, &row_count, &k, &n, &has_bias };
         const schedule = description.Schedule.choose(schedule_width);
-        const blocks = std.math.divCeil(u32, n, description.Schedule.outputs_per_block) catch unreachable;
+        const blocks = std.math.divCeil(u32, n, schedule.outputsPerBlock()) catch unreachable;
         const entry: Program.Entry = if (schedule.split == 32)
             (if (f32_output) .f32_split32 else .bf16_split32)
+        else if (schedule.tiles == 4)
+            (if (f32_output) .f32_split8_tiles4 else .bf16_split8_tiles4)
         else if (f32_output) .f32_split8 else .bf16_split8;
         try self.program.launch(ctx, entry, blocks, 1, schedule.threads(), &args);
     }

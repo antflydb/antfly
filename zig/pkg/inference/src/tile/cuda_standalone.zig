@@ -392,8 +392,10 @@ pub const block_decoder_bf16_entries = .{
 };
 pub const bf16_rows_projection_entries = .{
     .f32_split8 = "antfly_bf16_rows_projection_f32_split8",
+    .f32_split8_tiles4 = "antfly_bf16_rows_projection_f32_split8_tiles4",
     .f32_split32 = "antfly_bf16_rows_projection_f32_split32",
     .bf16_split8 = "antfly_bf16_rows_projection_bf16_split8",
+    .bf16_split8_tiles4 = "antfly_bf16_rows_projection_bf16_split8_tiles4",
     .bf16_split32 = "antfly_bf16_rows_projection_bf16_split32",
 };
 pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });

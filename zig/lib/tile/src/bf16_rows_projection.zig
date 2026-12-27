@@ -31,11 +31,12 @@
 //! operand). A block's warps split one tile's width and add their partial
 //! tiles in warp order (`Schedule`, chosen by the call's width only).
 //!
-//! Launch contract (`antfly_bf16_rows_projection_{f32,bf16}_split{8,32}`):
+//! Launch contract (`antfly_bf16_rows_projection_{f32,bf16}_split8[_tiles4]`,
+//! `_split32`):
 //!
 //! | buffers | grid | threads |
 //! |---------|------|---------|
-//! | out, x, w, bias (or 0) | ceil(n / 16) | 32 * split |
+//! | out, x, w, bias (or 0) | ceil(n / (16 * tiles)) | 32 * split |
 //!
 //! Scalars: `rows` (1..8), `k` (a multiple of 32), `n`, `has_bias`. `x` rows
 //! are `k` values apart; `x` and `w` start 16-byte aligned. BF16 outputs
@@ -44,23 +45,33 @@
 pub const max_rows = 8;
 pub const width_multiple = 32;
 
-/// `split` warps, one block, over the width of one sixteen-output tile:
-/// eight, or thirty-two for calls up to 512 outputs wide so enough warps
-/// run. Chosen by the call's whole output width (a stacked projection's
-/// planes pass it too), never by the row count, since it fixes each
+/// `split` warps of one block over the width of `tiles` sixteen-output
+/// tiles. Chosen by the call's whole output width (a stacked projection's
+/// planes pass it too), never by the row count, since the split fixes each
 /// output's summation order.
 pub const Schedule = struct {
     split: u32,
+    tiles: u32,
 
+    /// From the GB10 bench (plan-execution.md, Inkling 2 DSpark): up to 512
+    /// outputs, thirty-two warps over one
+    /// tile; below 8000, eight warps over one tile; up to 16384, eight warps
+    /// over four tiles (four tiles share each activation load); wider (a
+    /// vocabulary head), thirty-two warps over one tile.
     pub fn choose(call_width: usize) Schedule {
-        return .{ .split = if (call_width <= 512) 32 else 8 };
+        if (call_width <= 512) return .{ .split = 32, .tiles = 1 };
+        if (call_width < 8000) return .{ .split = 8, .tiles = 1 };
+        if (call_width <= 16384) return .{ .split = 8, .tiles = 4 };
+        return .{ .split = 32, .tiles = 1 };
     }
 
     pub fn threads(self: Schedule) u32 {
         return self.split * 32;
     }
 
-    pub const outputs_per_block = 16;
+    pub fn outputsPerBlock(self: Schedule) u32 {
+        return 16 * self.tiles;
+    }
 };
 
 pub const cuda_source =
@@ -77,76 +88,97 @@ pub const cuda_source =
     \\                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     \\}
     \\
-    \\// A block owns a tile of sixteen outputs and all eight activation rows.
-    \\// Lane (g, t) = (lane / 4, lane % 4) loads sixteen bytes of weight rows
-    \\// g and g + 8 and of activation row g at width offset 32 c + 8 t, so one
-    \\// 32-wide chunk feeds two m16n8k16 products (the chunk's first and second
-    \\// eight values of each lane). The block's `split` warps share the tile, taking chunks
-    \\// warp, warp + split, ..., and add their tiles in warp order. Rows past
-    \\// `rows` are zero columns of the product, so a row's sums never depend on
-    \\// the others.
-    \\template <bool f32_out, unsigned split>
+    \\// A block owns `tiles` tiles of sixteen outputs each and all eight
+    \\// activation rows. Lane (g, t) = (lane / 4, lane % 4) loads sixteen bytes
+    \\// of weight rows g and g + 8 of each tile and of activation row g at width
+    \\// offset 32 c + 8 t, so one 32-wide chunk feeds two m16n8k16 products per
+    \\// tile (the chunk's first and second eight values of each lane). The
+    \\// block's `split` warps share the tiles, taking chunks warp, warp + split,
+    \\// ..., and add their partial tiles in warp order. Rows past `rows` are
+    \\// zero columns of the product, so a row's sums never depend on the others;
+    \\// `tiles` only changes how many outputs share an activation load.
+    \\template <bool f32_out, unsigned split, unsigned tiles>
     \\__device__ __forceinline__ void antfly_bf16_rows_projection(
     \\    void* out, const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* bias,
     \\    unsigned rows, unsigned k, unsigned n, unsigned has_bias
     \\) {
     \\    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     \\    const unsigned g = lane / 4, t = lane % 4;
-    \\    const unsigned tile = blockIdx.x;
-    \\    const unsigned n0 = tile * kTile;
-    \\    const unsigned part = warp;
-    \\    const bool row_a = n0 + g < n, row_b = n0 + g + 8 < n, live_x = g < rows;
-    \\    const uint4* wa = reinterpret_cast<const uint4*>(w + (size_t)(row_a ? n0 + g : 0) * k);
-    \\    const uint4* wb = reinterpret_cast<const uint4*>(w + (size_t)(row_b ? n0 + g + 8 : 0) * k);
+    \\    const unsigned n0 = blockIdx.x * kTile * tiles;
+    \\    const bool live_x = g < rows;
     \\    const uint4* xg = reinterpret_cast<const uint4*>(x + (size_t)(live_x ? g : 0) * k);
+    \\    const uint4* wa[tiles];
+    \\    const uint4* wb[tiles];
+    \\    bool row_a[tiles], row_b[tiles];
+    \\    #pragma unroll
+    \\    for (unsigned i = 0; i < tiles; ++i) {
+    \\        row_a[i] = n0 + kTile * i + g < n;
+    \\        row_b[i] = n0 + kTile * i + g + 8 < n;
+    \\        wa[i] = reinterpret_cast<const uint4*>(w + (size_t)(row_a[i] ? n0 + kTile * i + g : 0) * k);
+    \\        wb[i] = reinterpret_cast<const uint4*>(w + (size_t)(row_b[i] ? n0 + kTile * i + g + 8 : 0) * k);
+    \\    }
     \\    const uint4 zero = make_uint4(0, 0, 0, 0);
-    \\    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    float acc[tiles][4];
+    \\    #pragma unroll
+    \\    for (unsigned i = 0; i < tiles; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
     \\    if (n0 < n) {
     \\        const unsigned chunks = k / 32;
-    \\        for (unsigned chunk = part; chunk < chunks; chunk += split) {
+    \\        #pragma unroll 2
+    \\        for (unsigned chunk = warp; chunk < chunks; chunk += split) {
     \\            const unsigned at = chunk * 4 + t;
-    \\            const uint4 a = row_a ? __ldg(wa + at) : zero;
-    \\            const uint4 b = row_b ? __ldg(wb + at) : zero;
     \\            const uint4 v = live_x ? __ldg(xg + at) : zero;
-    \\            antfly_bf16_rows_mma(acc, a.x, b.x, a.y, b.y, v.x, v.y);
-    \\            antfly_bf16_rows_mma(acc, a.z, b.z, a.w, b.w, v.z, v.w);
+    \\            uint4 a[tiles], b[tiles];
+    \\            #pragma unroll
+    \\            for (unsigned i = 0; i < tiles; ++i) {
+    \\                a[i] = row_a[i] ? __ldg(wa[i] + at) : zero;
+    \\                b[i] = row_b[i] ? __ldg(wb[i] + at) : zero;
+    \\            }
+    \\            #pragma unroll
+    \\            for (unsigned i = 0; i < tiles; ++i) {
+    \\                antfly_bf16_rows_mma(acc[i], a[i].x, b[i].x, a[i].y, b[i].y, v.x, v.y);
+    \\                antfly_bf16_rows_mma(acc[i], a[i].z, b[i].z, a[i].w, b[i].w, v.z, v.w);
+    \\            }
     \\        }
     \\    }
-    \\    // acc[0..1]: output n0 + g, rows 2t and 2t + 1; acc[2..3]: output n0 + g + 8.
-    \\    __shared__ float partial[split][kTile][8];
+    \\    // acc[i][0..1]: output n0 + 16 i + g, rows 2t and 2t + 1; acc[i][2..3]: + 8.
+    \\    __shared__ float partial[split][kTile * tiles][8];
     \\    #pragma unroll
-    \\    for (unsigned i = 0; i < 4; ++i) partial[warp][g + (i >= 2 ? 8 : 0)][2 * t + i % 2] = acc[i];
+    \\    for (unsigned i = 0; i < tiles; ++i)
+    \\        #pragma unroll
+    \\        for (unsigned e = 0; e < 4; ++e) partial[warp][kTile * i + g + (e >= 2 ? 8 : 0)][2 * t + e % 2] = acc[i][e];
     \\    __syncthreads();
-    \\    const unsigned item = threadIdx.x;
-    \\    if (item >= kTile * 8) return;
-    \\    const unsigned column = n0 + item / 8, r = item % 8;
-    \\    if (column >= n || r >= rows) return;
-    \\    float total = partial[0][item / 8][r];
-    \\    #pragma unroll
-    \\    for (unsigned v = 1; v < split; ++v) total += partial[v][item / 8][r];
-    \\    const float value = has_bias ? total + __bfloat162float(bias[column]) : total;
-    \\    const size_t index = (size_t)r * n + column;
-    \\    if (f32_out) reinterpret_cast<float*>(out)[index] = value;
-    \\    else reinterpret_cast<__nv_bfloat16*>(out)[index] = __float2bfloat16_rn(value);
+    \\    for (unsigned item = threadIdx.x; item < kTile * tiles * 8; item += split * 32) {
+    \\        const unsigned column = n0 + item / 8, r = item % 8;
+    \\        if (column >= n || r >= rows) continue;
+    \\        float total = partial[0][item / 8][r];
+    \\        #pragma unroll
+    \\        for (unsigned v = 1; v < split; ++v) total += partial[v][item / 8][r];
+    \\        const float value = has_bias ? total + __bfloat162float(bias[column]) : total;
+    \\        const size_t index = (size_t)r * n + column;
+    \\        if (f32_out) reinterpret_cast<float*>(out)[index] = value;
+    \\        else reinterpret_cast<__nv_bfloat16*>(out)[index] = __float2bfloat16_rn(value);
+    \\    }
     \\}
     \\}  // namespace
     \\
-    \\#define ANTFLY_BF16_ROWS_ENTRY(name, f32, split, out_type) \
+    \\#define ANTFLY_BF16_ROWS_ENTRY(name, f32, split, tiles, out_type) \
     \\extern "C" __global__ void __launch_bounds__(split * 32) name( \
     \\    out_type* out, const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* bias, \
     \\    unsigned rows, unsigned k, unsigned n, unsigned has_bias \
-    \\) { antfly_bf16_rows_projection<f32, split>(out, x, w, bias, rows, k, n, has_bias); }
+    \\) { antfly_bf16_rows_projection<f32, split, tiles>(out, x, w, bias, rows, k, n, has_bias); }
     \\
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8, true, 8, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32, true, 32, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8, false, 8, __nv_bfloat16)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, __nv_bfloat16)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8, true, 8, 1, float)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4, true, 8, 4, float)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32, true, 32, 1, float)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8, false, 8, 1, __nv_bfloat16)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4, false, 8, 4, __nv_bfloat16)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, 1, __nv_bfloat16)
     \\
 ;
 
 pub const entries = [_][]const u8{
-    "antfly_bf16_rows_projection_f32_split8",  "antfly_bf16_rows_projection_f32_split32",
-    "antfly_bf16_rows_projection_bf16_split8", "antfly_bf16_rows_projection_bf16_split32",
+    "antfly_bf16_rows_projection_f32_split8",  "antfly_bf16_rows_projection_f32_split8_tiles4",  "antfly_bf16_rows_projection_f32_split32",
+    "antfly_bf16_rows_projection_bf16_split8", "antfly_bf16_rows_projection_bf16_split8_tiles4", "antfly_bf16_rows_projection_bf16_split32",
 };
 
 const std = @import("std");
