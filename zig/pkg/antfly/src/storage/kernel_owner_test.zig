@@ -2441,6 +2441,21 @@ test "opaque storage context owns Lite system namespaces auth and table owners" 
     var auth_write = try users.beginWrite();
     try auth_write.put(.{ .name = "usermgr_users" }, "userpass:admin", "hash");
     try auth_write.commit();
+    {
+        var check = try users.beginWrite();
+        defer check.abort();
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = "usermgr_casbin" }));
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = null }));
+        {
+            var cursor = try check.openCursor(.{ .name = "usermgr_users" });
+            defer cursor.close();
+            const entry = (try cursor.seekAtOrAfter("userpass:")).?;
+            try std.testing.expectEqualStrings("userpass:admin", entry.key);
+            try std.testing.expectEqualStrings("hash", entry.value);
+            try std.testing.expect((try cursor.next()) == null);
+        }
+        try check.delete(.{ .name = "usermgr_users" }, "userpass:admin");
+    }
     var auth_read = try users.beginRead();
     var auth_cursor = try auth_read.openCursor(.{ .name = "usermgr_users" });
     const first = (try auth_cursor.first()).?;

@@ -388,6 +388,7 @@ const single_namespace_write_vtable = backend.NamespaceWriteTxn.VTable{
     .get = singleNamespaceWriteGet,
     .put = singleNamespaceWritePut,
     .delete = singleNamespaceWriteDelete,
+    .open_cursor = singleNamespaceWriteOpenCursor,
 };
 
 fn singleNamespaceWrite(ptr: *anyopaque) *SingleNamespaceWrite {
@@ -414,6 +415,17 @@ fn singleNamespaceWriteGet(
     const wrapper = singleNamespaceWrite(ptr);
     try requireNamespace(wrapper.expected, namespace);
     return try wrapper.txn.get(key);
+}
+
+// Policy updates must inspect the same snapshot that receives the write.
+fn singleNamespaceWriteOpenCursor(
+    _: std.mem.Allocator,
+    ptr: *anyopaque,
+    namespace: backend.types.Namespace,
+) !backend.Cursor {
+    const wrapper = singleNamespaceWrite(ptr);
+    try requireNamespace(wrapper.expected, namespace);
+    return try wrapper.txn.openCursor();
 }
 
 fn singleNamespaceWritePut(

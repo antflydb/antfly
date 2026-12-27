@@ -16893,6 +16893,19 @@ pub const AntflyApiHandler = struct {
         return ctx.json(.{ .code = "row_filter_outcome_unknown" });
     }
 
+    fn rowFilterWriteFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        switch (err) {
+            error.InvalidPolicyKey, error.InvalidCasbinKey => return jsonErrorResponse(ctx, 400, "invalid row filter"),
+            error.PolicyConflict => return jsonErrorResponse(ctx, 409, "row filter conflicts with stored policy"),
+            error.HAAuthMutationNotReplicated => return jsonErrorResponse(ctx, 503, "row filter changes unavailable while HA is active"),
+            else => {
+                // Never include subjects, predicates or storage keys in the diagnostic.
+                std.log.warn("row filter write failed err={s}", .{@errorName(err)});
+                return jsonErrorResponse(ctx, 500, "row filter write failed");
+            },
+        }
+    }
+
     pub fn listRowFilters(self: *AntflyApiHandler, ctx: *httpx.Context, user_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -16989,9 +17002,7 @@ pub const AntflyApiHandler = struct {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => {
-                return jsonErrorResponse(ctx, 400, "invalid row filter");
-            },
+            else => return rowFilterWriteFailure(ctx, err),
         };
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -17018,7 +17029,7 @@ pub const AntflyApiHandler = struct {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => return err,
+            else => return rowFilterWriteFailure(ctx, err),
         };
         _ = ctx.status(204);
         return ctx.text("");
@@ -17112,7 +17123,7 @@ pub const AntflyApiHandler = struct {
         };
         manager.setSubjectRowFilter(subject, table, normalized_filter) catch |err| switch (err) {
             error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
-            else => return jsonErrorResponse(ctx, 400, "invalid row filter"),
+            else => return rowFilterWriteFailure(ctx, err),
         };
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -17139,7 +17150,7 @@ pub const AntflyApiHandler = struct {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => return err,
+            else => return rowFilterWriteFailure(ctx, err),
         };
         _ = ctx.status(204);
         return ctx.text("");

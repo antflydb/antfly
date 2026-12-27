@@ -3679,6 +3679,21 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         contract = (ROOT / "antfly/src/usermgr/portable_seed_contract.zig").read_text()
         self.assertIn("rowFilterFields(", function_flow(contract, "observe"))
 
+    def test_packaged_policy_store_keeps_transactional_cursor_access(self):
+        client = (
+            ROOT / "antfly/src/storage/kernel_system_store_client.zig"
+        ).read_text()
+        for access in ("Read", "Write"):
+            with self.subTest(access=access):
+                wrapper = f"singleNamespace{access}OpenCursor"
+                vtable = client.split(
+                    f"const single_namespace_{access.lower()}_vtable =", 1
+                )[1].split("};", 1)[0]
+                self.assertIn(f".open_cursor = {wrapper}", vtable)
+                body = function_flow(client, wrapper)
+                guard = body.index("tryrequireNamespace(wrapper.expected,namespace)")
+                self.assertLess(guard, body.index("wrapper.txn.openCursor()"))
+
     def test_unconfirmed_row_filters_fence_reads_removal_and_seed_export(self):
         casbin = (ROOT.parent / "lib/casbin/src/mod.zig").read_text()
         for operation in ("getFilteredNamedPolicy", "removeFilteredNamedPolicy"):
@@ -3707,6 +3722,11 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     "error.PolicyOutcomeUnknown=>returnrowFilterUnconfirmed(ctx)",
                     function_flow(handler, endpoint),
                 )
+                if endpoint.startswith(("set", "remove")):
+                    self.assertIn(
+                        "else=>returnrowFilterWriteFailure(ctx,err)",
+                        function_flow(handler, endpoint),
+                    )
 
     def test_auth_management_reads_clone_under_lease_and_free_with_owner(self):
         handler = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
