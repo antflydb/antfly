@@ -1257,6 +1257,38 @@ def test_lost_initial_intent_stops_before_native_operation(
     db.protected_table.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(table="default"),
+        dict(table="docs\x00suffix"),
+        dict(table="é" * 513),
+        dict(source="source\x00suffix"),
+    ],
+)
+def test_invalid_native_migration_target_never_pins_a_plan(tmp_path, invalid):
+    plan = dict(
+        operation="migrate",
+        table="é" * 512,
+        schema={"storage_mode": "protected_document"},
+        source="source",
+        source_sha256="ea" * 32,
+    )
+    checkpoint = tmp_path / "receipt"
+    for dry_run in [True, False]:
+        with pytest.raises(ValueError, match="invalid migration target or source"):
+            advance(
+                None,
+                dict(plan, **invalid),
+                checkpoint,
+                operator_secret=secrets.token_bytes(32),
+                dry_run=dry_run,
+            )
+        assert not checkpoint.exists()
+    preview = advance(None, plan, checkpoint, operator_secret=None, dry_run=True)
+    assert preview["phase"] == "planned"
+
+
 @pytest.mark.parametrize("rows", [True, 0, 129])
 def test_invalid_page(tmp_path, rows):
     with pytest.raises(ValueError, match="batch size"):
@@ -4361,8 +4393,17 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
     step.assert_not_called()
 
 
-def mock_history_fleet(tmp_path, monkeypatch, kind="retire", version=None, fault=None):
+def mock_history_fleet(
+    tmp_path,
+    monkeypatch,
+    kind="retire",
+    version=None,
+    fault=None,
+    *,
+    last_plan="rotate",
+):
     call, rows, state = mock_fleet(tmp_path)
+    rows[-1]["plan"] = last_plan
     plan = dict(
         operation=kind,
         table="docs",
@@ -4429,6 +4470,30 @@ def mock_history_fleet(tmp_path, monkeypatch, kind="retire", version=None, fault
         prepare(tmp_path / row["directory"], n) for n, row in enumerate(rows, 5)
     )
     return call, plan, state, files, removals, left, right
+
+
+@pytest.mark.parametrize("kind", ["recover", "retire"])
+def test_invalid_predecessor_cannot_strand_earlier_members(tmp_path, monkeypatch, kind):
+    call, plan, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, kind, last_plan="last"
+    )
+    later = tmp_path / "last"
+    later.write_text(json.dumps(dict(plan, version="00" * 16)))
+    for flags in [("--dry-run",), ()]:
+        with pytest.raises(ValueError, match="invalid predecessor version"):
+            call(*flags)
+        assert not list(state.iterdir())
+    left.verify_retired_file.assert_not_called()
+    right.verify_retired_file.assert_not_called()
+
+    # Only null denotes the original unsuffixed generation.
+    later.write_text(json.dumps(plan))
+    approval = call("--dry-run")
+    assert approval["phase"] == "planned"
+    assert call("--expect-plan-sha256", approval["plan_sha256"])["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    assert call()["phase"] == ("verified" if kind == "retire" else "complete")
+    assert not removals and all(path.is_file() for path in files)
 
 
 @pytest.mark.parametrize(

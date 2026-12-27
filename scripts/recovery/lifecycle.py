@@ -110,6 +110,10 @@ def _validate(plan):
     ):
         if field in plan and not (field == "version" and plan[field] is None):
             _hex(plan[field], 64 if field.endswith("_sha256") else 32)
+    if kind in ("recover", "retire"):
+        # Null denotes the unsuffixed file. Native decodeGenerationVersion
+        # rejects the reserved all-zero suffix, even for the original file.
+        _require(plan["version"] != "00" * 16, "invalid predecessor version")
     if kind == "rewrap":
         _require(
             plan["scope"] in ("file", "field")
@@ -133,6 +137,12 @@ def _validate(plan):
             "invalid batch size",
         )
     if kind == "migrate":
+        _require(
+            valid_name(plan["table"])
+            and plan["table"] != "default"
+            and "\x00" not in plan["source"],
+            "invalid migration target or source",
+        )
         _require(
             isinstance(plan["schema"], dict) and plan["schema"],
             "missing migration schema",
