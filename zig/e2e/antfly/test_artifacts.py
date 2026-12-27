@@ -1385,6 +1385,59 @@ def test_generator_rotation_superseded_by_explicit_producer(
     assert api.get(endpoint)["phase"] == "failed"
 
 
+def test_generator_rotation_preserves_the_initial_baseline(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api = stateful_api
+    table = f"first_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    # No warm-up PATCH. The first PUT uses an ordered catalog that
+    # predates invocation receipts, even on a newly created cluster.
+    _, server, _, path, model, _, rotate, _, _ = _rotation_generator(
+        api, pdf_ocr_e2e_server, table, create=False
+    )
+    original = {f"row-{i}": {"body": f"old {i}"} for i in range(11)}
+
+    def read(key):
+        url = _document_artifact_path(table, key, "advice") + "?detail=raw"
+        response = api._request("GET", url)
+        return response.json()["manifest_json"] if response.ok else None
+
+    server.generator_text = "initial"
+    api.batch_write(table, inserts=original, sync_level="write")
+    for key in original:
+        assert wait_until(lambda k=key: read(k) == "initial", timeout_s=30)
+
+    server.generator_model = model("b")
+    server.generator_text = "updated"
+    response = rotate("b", reprocess={"selection": "previous_model"})
+    assert response.status_code == 202, response.text
+    endpoint = path + f"/reprocess-jobs/{response.json()['job_id']}/advance"
+    job = _advance_generator_job(api, endpoint)
+    # Local receipts already identify the outgoing model. Ordered
+    # results remain unattributed and must survive later journal work.
+    selected = 0 if api.uses_stateful_raft else len(original)
+    assert job["reprocessed"] == selected and job["failed"] == 0, job
+    assert job["skipped"] == len(original) - selected, job
+    api.batch_write(
+        table, inserts={"later": {"body": "later"}}, sync_level="full_index"
+    )
+    assert wait_until(lambda: read("later") == "updated", timeout_s=30)
+    expected = [(model("b"), "later")]
+    for key, doc in original.items():
+        expected.append((model("a"), doc["body"]))
+        if selected:
+            expected.append((model("b"), doc["body"]))
+            assert wait_until(lambda k=key: read(k) == "updated", timeout_s=30)
+        else:
+            assert read(key) == "initial"
+    actual = [
+        (call["model"], call["messages"][-1]["content"])
+        for call in server.generator_calls
+    ]
+    assert sorted(actual) == sorted(expected)
+
+
 def test_generator_rotation_reuses_results_under_publication_pressure(
     stateful_api, pdf_ocr_e2e_server
 ):

@@ -68,6 +68,18 @@ fn loadState(alloc: std.mem.Allocator, txn: anytype, authority: publication.Auth
     return error.ArtifactCatalogCorrupt;
 }
 
+/// A Raft baseline stamps each pre-activation row with its first input
+/// position. A producer or model replay targeting the temporary null
+/// position would immediately go stale when that page commits. Newer
+/// writes have their own positions and never wait for the rest of the scan.
+/// Native owners can retain a null position indefinitely.
+pub fn requireStableInput(txn: anytype, position: ?publication.Position) !void {
+    if (position != null) return;
+    const baseline = (try obligations.loadMetadata(txn)) orelse return;
+    if (!baseline.baseline_complete and try @import("../source_authority.zig").externalPublicationNamespace(txn) != null)
+        return error.ArtifactPublicationPending;
+}
+
 /// Only discovers work. The caller must release this snapshot before queue
 /// admission, and must never credit successful enqueue as baseline progress.
 /// A fixed upper key makes the migration finite even under continued inserts;
