@@ -17137,9 +17137,23 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
     };
 }
 
+// The exact operator reads document paths. An algebraic field alias is
+// valid for the index planner, but it cannot substitute for a document
+// field with a different path. Check both directions before passing the
+// configured name to materialization selection or pending-row correction.
+fn temporalSourceField(index: *const algebraic_mod.index.Index, path: []const u8, class: algebraic_mod.index.FieldClass) ?algebraic_mod.index.FieldConfig {
+    const field = index.fieldConfig(path, class) orelse return null;
+    if (!std.mem.eql(u8, field.path, path)) return null;
+    if (!std.mem.eql(u8, field.name, path)) {
+        const canonical = index.fieldConfig(field.name, class) orelse return null;
+        if (!std.mem.eql(u8, canonical.name, field.name)) return null;
+    }
+    return field;
+}
+
 fn compileTemporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, request: SearchAggregationRequest, constraints: []const FixedConstraint) !?TemporalPlan {
     const shape = temporalShape(request) orelse return null;
-    const time = index.fieldConfig(shape.histogram.field, .time) orelse return null;
+    const time = temporalSourceField(index, shape.histogram.field, .time) orelse return null;
     var fixed = std.ArrayList(FixedConstraint).empty;
     defer {
         for (fixed.items) |constraint| {
@@ -17156,8 +17170,12 @@ fn compileTemporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Inde
             if (try search_agg_mod.truncateSignedToInterval(bounds.start_ns, interval) != bounds.start_ns or try search_agg_mod.truncateSignedToInterval(bounds.end_ns, interval) != bounds.end_ns) return null;
             range = bounds;
         } else {
-            const raw_field = if (std.mem.startsWith(u8, constraint.field, "/")) constraint.field[1..] else constraint.field;
-            const group = index.fieldConfig(raw_field, .group) orelse return null;
+            const path = @import("query/predicate.zig").nativeFilterFieldAlloc(a, constraint.field) catch |err| switch (err) {
+                error.InvalidArgument => return null,
+                else => return err,
+            };
+            defer if (constraint.field[0] == '/') a.free(path);
+            const group = temporalSourceField(index, path, .group) orelse return null;
             var decoded: ?[][]u8 = null;
             defer if (decoded) |parts| {
                 for (parts) |part| a.free(part);
@@ -17186,7 +17204,7 @@ fn compileTemporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Inde
     // time predicate excludes them. Do not substitute temporal counts otherwise.
     if (shape.groupCount() > 0 and range == null) return null;
     for (0..shape.groupCount()) |i| {
-        const field = index.fieldConfig(shape.groupField(i), .group) orelse return null;
+        const field = temporalSourceField(index, shape.groupField(i), .group) orelse return null;
         for (0..i) |j| {
             const prior = index.fieldConfig(shape.groupField(j), .group).?;
             if (std.mem.eql(u8, field.name, prior.name)) return null;
@@ -17194,6 +17212,9 @@ fn compileTemporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Inde
     }
     const metrics = try algebraicChildMetricsAlloc(a, shape.histogram.aggregations);
     defer a.free(metrics);
+    for (metrics) |metric| {
+        if (metric.op != .count and temporalSourceField(index, metric.field, .measure) == null) return null;
+    }
     var plan = try algebraic_mod.planner.planBucketQueryAlloc(a, index, .{
         .kind = .date_histogram,
         .aggregation_name = shape.histogram.name,

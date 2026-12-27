@@ -36,6 +36,57 @@ pub const Error = error{ OutOfMemory, InvalidQueryRequest };
 
 pub const max_depth: usize = 64;
 
+pub fn decodePatternJsonPointerSegmentAlloc(
+    alloc: std.mem.Allocator,
+    encoded: []const u8,
+) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, encoded, '~') == null) return encoded;
+    const decoded = try alloc.alloc(u8, encoded.len);
+    errdefer alloc.free(decoded);
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < encoded.len) {
+        if (encoded[read] != '~') {
+            decoded[written] = encoded[read];
+            read += 1;
+            written += 1;
+            continue;
+        }
+        if (read + 1 >= encoded.len) return error.InvalidArgument;
+        decoded[written] = switch (encoded[read + 1]) {
+            '0' => '~',
+            '1' => '/',
+            else => return error.InvalidArgument,
+        };
+        read += 2;
+        written += 1;
+    }
+    return try alloc.realloc(decoded, written);
+}
+
+/// Native indexes use dotted source paths. Only translate pointers whose
+/// components have the same meaning; literal dots and array positions need
+/// stored evaluation rather than an approximate index predicate.
+/// Borrow ordinary fields. The caller owns the result for a pointer.
+pub fn nativeFilterFieldAlloc(alloc: std.mem.Allocator, field: []const u8) ![]const u8 {
+    if (!std.mem.startsWith(u8, field, "/")) {
+        if (field.len == 0) return error.InvalidArgument;
+        return field;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var parts = std.mem.splitScalar(u8, field[1..], '/');
+    while (parts.next()) |part| {
+        const decoded = try decodePatternJsonPointerSegmentAlloc(alloc, part);
+        defer if (std.mem.indexOfScalar(u8, part, '~') != null) alloc.free(decoded);
+        if (decoded.len == 0 or std.mem.indexOfScalar(u8, decoded, '.') != null) return error.InvalidArgument;
+        if (std.fmt.parseInt(u64, decoded, 10)) |_| return error.InvalidArgument else |_| {}
+        if (out.items.len != 0) try out.append(alloc, '.');
+        try out.appendSlice(alloc, decoded);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// A field addressed by declared column name or by JSON pointer.
 pub const Target = union(enum) {
     field: []const u8,

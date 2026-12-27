@@ -1575,21 +1575,33 @@ pub const LocalExecutionState = struct {
     optional_runtime_workers_enabled: bool = false,
 };
 
+pub const StoreLookupKind = enum { raw, primary, group_source, relational };
+
+/// Point hydration and streaming scans must agree on which physical
+/// representation owns a logical document under the pinned schema.
+pub fn storeLookupKindWithPinnedSchema(self: anytype, key: []const u8, schema_view: ?schema_registry_mod.SchemaView) !StoreLookupKind {
+    if (self.core.store.portableImportPublicationInProgress())
+        return error.PortableImportPublicationInProgress;
+    if (internal_keys.isInternalUserKey(key) or std.mem.startsWith(u8, key, "\x00\x00__metadata__:") or isSplitMetadataKey(key))
+        return .raw;
+    if (@import("group_source_identity.zig").isAnchor(key)) return .group_source;
+    if (schema_view) |view| {
+        if (view.storageMode() == .relational) return .relational;
+    }
+    return .primary;
+}
+
 pub fn encodeStoreLookupKeyWithPinnedSchemaAlloc(
     self: anytype,
     alloc: Allocator,
     key: []const u8,
     schema_view: ?schema_registry_mod.SchemaView,
 ) ![]u8 {
-    if (self.core.store.portableImportPublicationInProgress())
-        return error.PortableImportPublicationInProgress;
-    if (internal_keys.isInternalUserKey(key) or std.mem.startsWith(u8, key, "\x00\x00__metadata__:") or isSplitMetadataKey(key))
-        return try alloc.dupe(u8, key);
-    if (@import("group_source_identity.zig").isAnchor(key)) return try internal_keys.documentKeyAlloc(alloc, key);
-    if (schema_view) |view| {
-        if (view.storageMode() == .relational) return try relational_store.keyAlloc(alloc, key);
-    }
-    return try internal_keys.documentKeyAlloc(alloc, key);
+    return switch (try storeLookupKindWithPinnedSchema(self, key, schema_view)) {
+        .raw => try alloc.dupe(u8, key),
+        .primary, .group_source => try internal_keys.documentKeyAlloc(alloc, key),
+        .relational => try relational_store.keyAlloc(alloc, key),
+    };
 }
 
 pub const NeighborContextReplayHints = struct {

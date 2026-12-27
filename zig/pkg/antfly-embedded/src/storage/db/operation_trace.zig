@@ -16,6 +16,7 @@
 const std = @import("std");
 const time = @import("antfly_platform").time;
 const metrics = @import("operation_metrics.zig");
+pub const CaptureConflict = metrics.CaptureConflict;
 pub const flight = @import("flight.zig");
 
 // Counter differences are sampled on the same worker only. No request

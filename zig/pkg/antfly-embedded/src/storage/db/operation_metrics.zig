@@ -88,9 +88,16 @@ pub fn recordRoute(route: Route) void {
     _ = RouteCounts.get()[@backingInt(route)].fetchAdd(1, .monotonic);
 }
 
-// Sample only after a failed native try-lock. The holder may have
-// released between observations. Never infer ownership from a miss.
+// Count at the point of failure, before internal failures are mapped to
+// public retry classes. Sample gate state only after a failed try-lock.
+// The holder may have released between observations.
 pub const CaptureConflict = enum {
+    owner_registry,
+    owner_transition,
+    owner_cold_slot,
+    owner_unavailable,
+    pin_native,
+    pin_prefix,
     primary_mutation,
     primary_capture,
     primary_other,
@@ -113,7 +120,7 @@ pub const CaptureConflict = enum {
     }
 };
 const conflict_names = @typeInfo(CaptureConflict).@"enum".field_names;
-const CaptureCounters = @import("operation_state.zig").shared("antfly_capture_conflicts_v1", [conflict_names.len]Counter, @splat(.init(0)), false);
+const CaptureCounters = @import("operation_state.zig").shared("antfly_capture_conflicts_v2", [conflict_names.len]Counter, @splat(.init(0)), false);
 
 const AlignmentReasons = enum { empty, replay_lag, floor, disjoint };
 const reasons = @typeInfo(AlignmentReasons).@"enum".field_names;
@@ -144,7 +151,7 @@ pub fn httpFailure(status: u16) void {
 
 pub fn writePrometheus(writer: *std.Io.Writer) !void {
     try writeCollection(writer, Operations.get());
-    try writer.writeAll("# HELP antfly_statement_capture_conflicts_total Native statement capture misses by observed gate state.\n# TYPE antfly_statement_capture_conflicts_total counter\n");
+    try writer.writeAll("# HELP antfly_statement_capture_conflicts_total Statement capture misses by owner, storage gate state or pin stage.\n# TYPE antfly_statement_capture_conflicts_total counter\n");
     for (CaptureCounters.get(), conflict_names) |*counter, reason| {
         try writer.print("antfly_statement_capture_conflicts_total{{observed=\"{s}\"}} {d}\n", .{ reason, counter.load(.monotonic) });
     }

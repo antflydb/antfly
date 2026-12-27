@@ -2072,20 +2072,42 @@ pub fn mediaWindowVectorParentAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
     return try std.mem.concat(alloc, u8, &.{ parent, key[base.len..] });
 }
 
+/// Validated once against the full physical key. The encoded ID borrows
+/// cursor storage and must be copied before advancing the cursor.
+pub const StoredDocumentRowKey = struct {
+    body: []const u8,
+    primary: bool,
+
+    pub fn idAlloc(row: @This(), alloc: Allocator) ![]u8 {
+        if (std.mem.indexOfScalar(u8, row.body, 0) == null) return alloc.dupe(u8, row.body);
+        return decodeBodyAlloc(alloc, row.body);
+    }
+};
+
+pub fn storedDocumentRowKey(key: []const u8) ?StoredDocumentRowKey {
+    if (!isInternalUserKey(key) or key.len < 4) return null;
+    const primary = switch (key[key.len - 1]) {
+        primary_kind => true,
+        relational_row_kind => false,
+        else => return null,
+    };
+    // The terminator check validates all component escapes and rejects
+    // sidecars even if the last byte happens to be a row kind.
+    const term = findComponentTerminator(key, 1) orelse return null;
+    if (term + 3 != key.len) return null;
+    return .{ .body = key[1..term], .primary = primary };
+}
+
 pub fn isPrimaryDocumentKey(key: []const u8) bool {
-    if (!isInternalUserKey(key)) return false;
-    const term = findComponentTerminator(key, 1) orelse return false;
-    return term + 3 == key.len and key[term + 2] == primary_kind;
+    return (storedDocumentRowKey(key) orelse return false).primary;
 }
 
 pub fn isRelationalRowKey(key: []const u8) bool {
-    if (!isInternalUserKey(key)) return false;
-    const term = findComponentTerminator(key, 1) orelse return false;
-    return term + 3 == key.len and key[term + 2] == relational_row_kind;
+    return !(storedDocumentRowKey(key) orelse return false).primary;
 }
 
 pub fn isStoredDocumentRowKey(key: []const u8) bool {
-    return isPrimaryDocumentKey(key) or isRelationalRowKey(key);
+    return storedDocumentRowKey(key) != null;
 }
 
 /// Private unit sources participate in artifact authority and range ownership,
@@ -2120,15 +2142,14 @@ pub fn isTtlKey(key: []const u8) bool {
 }
 
 pub fn decodePrimaryDocumentKeyAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
-    if (!isPrimaryDocumentKey(key)) return null;
-    const term = findComponentTerminator(key, 1).?;
-    return try decodeBodyAlloc(alloc, key[1..term]);
+    const row = storedDocumentRowKey(key) orelse return null;
+    if (!row.primary) return null;
+    return try row.idAlloc(alloc);
 }
 
 pub fn decodeStoredDocumentRowKeyAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
-    if (!isStoredDocumentRowKey(key)) return null;
-    const term = findComponentTerminator(key, 1).?;
-    return try decodeBodyAlloc(alloc, key[1..term]);
+    const row = storedDocumentRowKey(key) orelse return null;
+    return try row.idAlloc(alloc);
 }
 
 /// Decode a primary-row identity without allocating in the common case. Keys
@@ -2138,10 +2159,8 @@ pub fn decodeStoredDocumentRowKeyScratch(
     alloc: Allocator,
     key: []const u8,
 ) !?[]const u8 {
-    if (!isStoredDocumentRowKey(key)) return null;
-    const term = findComponentTerminator(key, 1).?;
-    const body = key[1..term];
-    return (try decodeBodyView(body)) orelse try decodeBodyIntoList(scratch, alloc, body);
+    const row = storedDocumentRowKey(key) orelse return null;
+    return (try decodeBodyView(row.body)) orelse try decodeBodyIntoList(scratch, alloc, row.body);
 }
 
 pub fn decodeDocumentComponentAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
@@ -2544,23 +2563,24 @@ pub fn matchesGraphEdgeContenderIndexName(key: []const u8, index_name: []const u
 
 pub fn componentEquals(key: []const u8, start: usize, raw: []const u8) bool {
     const term = findComponentTerminator(key, start) orelse return false;
-    var in_pos = start;
-    var raw_pos: usize = 0;
-    while (in_pos < term) {
-        if (raw_pos >= raw.len) return false;
-        const b = key[in_pos];
-        if (b != 0) {
-            if (raw[raw_pos] != b) return false;
-            in_pos += 1;
-            raw_pos += 1;
-            continue;
+    return encodedBodyEquals(key[start..term], raw);
+}
+
+/// Compare an entire encoded body, excluding its terminator. A literal
+/// NUL is always two bytes on disk, including one at the end of the ID.
+pub fn encodedBodyEquals(body: []const u8, raw: []const u8) bool {
+    if (body.len == raw.len)
+        return std.mem.eql(u8, body, raw) and std.mem.indexOfScalar(u8, raw, 0) == null;
+    var pos: usize = 0;
+    for (raw) |byte| {
+        if (pos == body.len or body[pos] != byte) return false;
+        pos += 1;
+        if (byte == 0) {
+            if (pos == body.len or body[pos] != 0xff) return false;
+            pos += 1;
         }
-        if (in_pos + 1 >= term or key[in_pos + 1] != 0xff) return false;
-        if (raw[raw_pos] != 0) return false;
-        in_pos += 2;
-        raw_pos += 1;
     }
-    return raw_pos == raw.len;
+    return pos == body.len;
 }
 
 /// Returns true if key is an embedding artifact: [0x01][doc][0x00 0x00][0x20]["embedding"][0x00 0x00][name][0x00 0x00]

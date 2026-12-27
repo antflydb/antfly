@@ -6453,6 +6453,11 @@ pub const DB = struct {
         resource_manager: ?*resource_manager_mod.ResourceManager,
     ) !void {
         const async_resources = self.core.asyncResources();
+        // Register the cleanup destination once, before the first job. A
+        // retry callback can otherwise read this pair concurrently with a
+        // second retirement scheduling another pass.
+        async_resources.index_manager.artifact_cleanup_lane = self.backend_runtime.durable_jobs;
+        async_resources.index_manager.artifact_cleanup_owner_id = self.repair_cleanup_owner_id;
         self.async_context.* = .{
             .publication_root_generation = self.core.root_generation,
             .alloc = self.runtime_alloc,
@@ -15577,8 +15582,6 @@ pub const DB = struct {
         lane: background_runtime_mod.DurableJobLane,
         owner_id: u64,
     ) void {
-        ctx.index_manager.artifact_cleanup_lane = lane;
-        ctx.index_manager.artifact_cleanup_owner_id = owner_id;
         @import("cleanup_job_owner.zig").schedule(.{
             .ptr = ctx,
             .state = &ctx.index_manager.artifact_cleanup_state,
@@ -15895,13 +15898,16 @@ pub const DB = struct {
     }
 
     fn rejectConflictingRetiredIndexCleanupForAdmission(self: *DB, cfg: types.IndexConfig) !void {
-        lockAtomicWithBackoff(&self.async_context.index_artifact_cleanup_mutex);
-        defer self.async_context.index_artifact_cleanup_mutex.unlock();
-        const retired_name = (try self.core.index_manager.pendingGeneratedArtifactCleanupIndexForConfigAlloc(
-            self.core.store,
-            cfg,
-        )) orelse return;
-        defer self.alloc.free(retired_name);
+        {
+            lockAtomicWithBackoff(&self.async_context.index_artifact_cleanup_mutex);
+            defer self.async_context.index_artifact_cleanup_mutex.unlock();
+            const retired_name = (try self.core.index_manager.pendingGeneratedArtifactCleanupIndexForConfigAlloc(
+                self.core.store,
+                cfg,
+            )) orelse return;
+            self.alloc.free(retired_name);
+        }
+        // An inline cleanup lane must be able to acquire the same mutex.
         self.scheduleGeneratedArtifactCleanup();
         return error.IndexArtifactCleanupPending;
     }
@@ -47610,10 +47616,15 @@ pub const DB = struct {
             };
             return delete_err;
         };
-        if (removed and !replica_local_only) {
-            self.clearGraphReplacementManager();
+        if (removed) {
+            // Replica-local retirement writes the same durable name reservation.
+            // Wake its existing cleanup owner even when startup has already
+            // drained. Only the authority can invalidate graph or resolver work.
+            if (!replica_local_only) self.clearGraphReplacementManager();
             self.scheduleGeneratedArtifactCleanup();
-            if (self.resolution_runtime) |runtime| runtime.notifyBackfill();
+            if (!replica_local_only) {
+                if (self.resolution_runtime) |runtime| runtime.notifyBackfill();
+            }
         }
         // Catalog absence is the committed API result. A runtime restart is a
         // supervised availability fault, not a reason to report that the
@@ -67583,7 +67594,8 @@ pub const DB = struct {
                     const collector: *@This() = @ptrCast(@alignCast(raw.?));
                     collector.visited +|= 1;
                     if (collector.input_bytes +| key.len +| physical.len > 256 * 1024) try collector.flush();
-                    const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(collector.pending.allocator(), key)) orelse return .@"continue";
+                    const row = internal_keys.storedDocumentRowKey(key) orelse return .@"continue";
+                    const id = try row.idAlloc(collector.pending.allocator());
                     const view = collector.pin;
                     const needs_body = !collector.membership or view.request.include_stored or collector.predicates.positive != null or collector.predicates.negative != null;
                     if (needs_body and collector.canonical) {
@@ -67591,8 +67603,8 @@ pub const DB = struct {
                         // primary key represents the logical document itself.
                         // Artifact references and typed rows require the loader.
                         const page = collector.pending.allocator();
-                        collector.canonical = internal_keys.isPrimaryDocumentKey(key) and
-                            std.mem.eql(u8, key, try encodeStoreLookupKeyWithPinnedSchemaAlloc(view.db, page, id, view.schema));
+                        collector.canonical = row.primary and
+                            try execution_resources.storeLookupKindWithPinnedSchema(view.db, id, view.schema) == .primary;
                         if (collector.canonical) collector.bodies[collector.used] = try page.dupe(u8, physical);
                     }
                     collector.keys[collector.used] = id;
@@ -147861,7 +147873,114 @@ test "statement repair reports observed primary and replay capture conflicts sep
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     try metrics.writePrometheus(&output.writer);
-    try std.testing.expectEqual(7, std.mem.count(u8, output.written(), "antfly_statement_capture_conflicts_total{"));
+    try std.testing.expectEqual(@typeInfo(Conflict).@"enum".field_names.len, std.mem.count(u8, output.written(), "antfly_statement_capture_conflicts_total{"));
+    inline for (.{ "owner_registry", "owner_transition", "owner_cold_slot", "owner_unavailable", "pin_native", "pin_prefix" }) |reason| {
+        try std.testing.expectEqual(1, std.mem.count(u8, output.written(), "antfly_statement_capture_conflicts_total{observed=\"" ++ reason ++ "\"} "));
+    }
+}
+
+test "statement repair checks typed source paths even when a JSON conjunct supplies the temporal range" {
+    const T = StatementTemporalCoverageTest;
+    const dt = @import("../../datetime.zig");
+    var arena = std.heap.ArenaAllocator.init(T.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var req = T.request;
+    req.filter_text = .{ .date_range = .{
+        .field = "/ts",
+        .start_ns = dt.parseRfc3339ToSignedNs(T.late_hour).?,
+        .end_ns = dt.parseRfc3339ToSignedNs("2026-11-06T14:00:00Z").?,
+        .inclusive_start = true,
+        .inclusive_end = false,
+    } };
+    try std.testing.expect(try T.wire.temporalStatementConstraints(a, req) != null);
+    req.aggregations_json =
+        \\{"h":{"type":"date_histogram","field":"/ts","calendar_interval":"hour","min_doc_count":1}}
+    ;
+    try std.testing.expect(try T.wire.temporalStatementConstraints(a, req) == null);
+    req.filter_query_json =
+        \\{"date_range":{"field":"/~1ts","start":"2026-11-06T13:00:00Z","end":"2026-11-06T14:00:00Z","inclusive_start":true,"inclusive_end":false}}
+    ;
+    try std.testing.expect(try T.wire.temporalStatementConstraints(a, req) == null);
+    req.filter_text = null;
+    try std.testing.expect(try T.wire.temporalStatementConstraints(a, req) != null);
+}
+
+test "statement repair requires the exact histogram source path for temporal substitution" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-temporal-paths");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    var config = T.cfg;
+    config.config_json =
+        \\{"version":1,"table":"docs","time_fields":[{"name":"ts","path":"event.ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    ;
+    try db.addIndex(config);
+    // Both the alias and the literal dotted key are outside the window.
+    // Only the nested source path contributes the maintained hour.
+    const row =
+        \\{"ts":"2026-11-06T12:01:00Z","event.ts":"2026-11-06T12:02:00Z","event":{"ts":"2026-11-06T13:03:00Z"}}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "one", .value = row }}, .sync_level = .full_index });
+    try std.testing.expect(try db.executor.pauseWorker(config.name));
+    defer db.executor.resumeWorker(config.name);
+    const nested =
+        \\{"h":{"type":"date_histogram","field":"event.ts","calendar_interval":"hour","min_doc_count":1}}
+    ;
+    const Case = struct {
+        predicate: []const u8,
+        literal: bool = false,
+        alias: bool = false,
+    };
+    for ([_]Case{
+        .{ .alias = true, .predicate = "ts" },
+        .{ .literal = true, .predicate = "/event.ts" },
+        .{ .predicate = "event.ts" },
+        .{ .predicate = "/event/ts" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(T.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var req = T.request;
+        if (!case.alias) req.aggregations_json = nested;
+        req.filter_query_json = try std.json.Stringify.valueAlloc(a, .{ .date_range = .{
+            .field = case.predicate,
+            .start = T.late_hour,
+            .end = "2026-11-06T14:00:00Z",
+            .inclusive_start = true,
+            .inclusive_end = false,
+        } }, .{});
+        const constraints = try T.wire.temporalStatementConstraints(a, req);
+        try std.testing.expectEqual(case.literal, constraints == null);
+        var page = if (case.literal) @import("../../api/aggregation_plan.zig").statementScanPage(req) else req;
+        if (case.literal) page.index_name = null;
+        var pin = try T.capture(&db, page);
+        defer pin.deinit();
+        if (!case.literal) {
+            const payload = try pin.temporalReduce(a, null);
+            if (case.alias) {
+                const reason = try std.json.parseFromSliceLeaky(T.wire.TemporalDecline, a, payload, .{});
+                try std.testing.expectEqual(T.wire.TemporalDecline.scan_temporal_materialization_declined, reason);
+            } else {
+                const shard = try std.json.parseFromSliceLeaky(T.wire.TemporalShard, a, payload, .{});
+                try std.testing.expectEqual(1, shard.partials[0].len);
+            }
+        }
+        const body = try std.json.Stringify.valueAlloc(a, .{ .exact_histograms = req.aggregations_json }, .{});
+        const exact = try pin.temporalReduce(a, body);
+        const scan = try std.json.parseFromSliceLeaky(struct {
+            total: u64,
+            histograms: []const []const struct { instant: i128, count: u64 },
+        }, a, exact, .{ .ignore_unknown_fields = true });
+        const included = !case.alias and !case.literal;
+        try std.testing.expectEqual(@intFromBool(included), scan.total);
+        try std.testing.expectEqual(@intFromBool(included), scan.histograms[0].len);
+        if (included) {
+            try std.testing.expectEqual(@import("../../datetime.zig").parseRfc3339ToSignedNs(T.late_hour).?, scan.histograms[0][0].instant);
+            try std.testing.expectEqual(1, scan.histograms[0][0].count);
+        }
+    }
 }
 
 test "statement repair folds untouched temporal owners on their original empty cut" {
@@ -148013,6 +148132,61 @@ test "statement repair rejects invalid live cursors and closes on ordered lookup
     }
 }
 
+test "statement repair recognizes only complete canonical primary rows for projected scans" {
+    const a = std.testing.allocator;
+    const Store = struct {
+        publishing: bool = false,
+        pub fn portableImportPublicationInProgress(self: @This()) bool {
+            return self.publishing;
+        }
+    };
+    const staged = .{ .core = .{ .store = Store{ .publishing = true } } };
+    try std.testing.expectError(error.PortableImportPublicationInProgress, execution_resources.storeLookupKindWithPinnedSchema(staged, "a", null));
+    const active = .{ .core = .{ .store = Store{} } };
+    // A malformed legacy row with the ordinary tag must not take the
+    // direct value path when point hydration resolves to a group source.
+    const anchor = try @import("group_source_identity.zig").anchor(a, 1, @splat(0), @splat(0));
+    defer a.free(anchor);
+    const group_key = try execution_resources.encodeStoreLookupKeyWithPinnedSchemaAlloc(active, a, anchor, null);
+    defer a.free(group_key);
+    try std.testing.expectEqual(internal_keys.group_source_primary_kind, group_key[group_key.len - 1]);
+    group_key[group_key.len - 1] = internal_keys.primary_kind;
+    const malformed = internal_keys.storedDocumentRowKey(group_key) orelse return error.MissingPrimary;
+    const group_id = try malformed.idAlloc(a);
+    defer a.free(group_id);
+    try std.testing.expect(malformed.primary);
+    try std.testing.expectEqual(.group_source, try execution_resources.storeLookupKindWithPinnedSchema(active, group_id, null));
+
+    const ordinary_ids = [_][]const u8{ "", "a", "a\x00", "a\x00\x00b", "a\xffc" };
+    const raw_ids = [_][]const u8{ "\x00\x00__metadata__:x", "splitstate:a", "splitdelta:b", &.{ internal_keys.user_namespace, 'a' } };
+    for (ordinary_ids ++ raw_ids, 0..) |id, i| {
+        const stored = try internal_keys.documentKeyAlloc(a, id);
+        defer a.free(stored);
+        const primary = internal_keys.storedDocumentRowKey(stored) orelse return error.MissingPrimary;
+        const decoded = try primary.idAlloc(a);
+        defer a.free(decoded);
+        try std.testing.expect(primary.primary);
+        try std.testing.expectEqualSlices(u8, id, decoded);
+        try std.testing.expect(internal_keys.encodedBodyEquals(primary.body, id));
+        const lookup = try execution_resources.encodeStoreLookupKeyWithPinnedSchemaAlloc(active, a, id, null);
+        defer a.free(lookup);
+        const ordinary = i < ordinary_ids.len;
+        try std.testing.expectEqual(ordinary, std.mem.eql(u8, stored, lookup));
+        try std.testing.expectEqual(ordinary, try execution_resources.storeLookupKindWithPinnedSchema(active, decoded, null) == .primary);
+        stored[stored.len - 1] = internal_keys.relational_row_kind;
+        const typed = internal_keys.storedDocumentRowKey(stored) orelse return error.MissingTypedRow;
+        try std.testing.expect(!typed.primary);
+        // A sidecar ending with a primary tag is never the primary itself.
+        const sidecar = try std.mem.concat(a, u8, &.{ stored, &.{internal_keys.primary_kind} });
+        defer a.free(sidecar);
+        try std.testing.expect(internal_keys.storedDocumentRowKey(sidecar) == null);
+    }
+    for ([_][]const u8{ "a\x00", "a\x00\x01", "a\x00\x00", "a\x00\xffx" }) |bad| {
+        try std.testing.expect(!internal_keys.encodedBodyEquals(bad, "a\x00"));
+    }
+    try std.testing.expect(internal_keys.storedDocumentRowKey(&.{ internal_keys.user_namespace, 0, 1, 0, 0, internal_keys.primary_kind }) == null);
+}
+
 test "statement repair advances one pinned live cursor across page resets and reseeks across gaps" {
     try checkOrderedLiveDirectory(false);
     try checkOrderedLiveDirectory(true);
@@ -148025,7 +148199,7 @@ fn checkOrderedLiveDirectory(comptime lite: bool) !void {
     const path = tmp.path();
     var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
     defer if (lite) handle.deinit();
-    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false }, .start_index_workers = false };
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false }, .start_index_workers = false, .start_independent_maintenance = false };
     if (lite) try handle.configureDbOpenOptions(&opts);
     var db = try DB.open(a, path, opts);
     defer db.close();
@@ -148037,6 +148211,8 @@ fn checkOrderedLiveDirectory(comptime lite: bool) !void {
         .{ .key = ids[3], .value = "{}" },
         .{ .key = ids[4], .value = "{}" },
     }, .sync_level = .write });
+    const backend = if (lite) null else db.core.primary_store_owner.lsmBackend().?;
+    if (!lite) try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
     var pinned = try db.core.store.beginReadTxn();
     defer pinned.abort();
     const expected = try doc_identity.lookupLiveOrdinalPage(a, &pinned, &ids);
@@ -148051,11 +148227,14 @@ fn checkOrderedLiveDirectory(comptime lite: bool) !void {
     try std.testing.expectEqual(0, (try directory.lookupOrdered(page.allocator(), &.{})).len);
     try std.testing.expectEqual(0, directory.opened);
     for (0..5) |i| {
-        if (i == 2) try db.batch(.{
-            .writes = &.{.{ .key = "later", .value = "{}" }},
-            .deletes = &.{"b"},
-            .sync_level = .write,
-        });
+        if (i == 2) {
+            try db.batch(.{
+                .writes = &.{.{ .key = "later", .value = "{}" }},
+                .deletes = &.{"b"},
+                .sync_level = .write,
+            });
+            if (!lite) try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
+        }
         const mapped = try directory.lookupOrdered(page.allocator(), ids[i..][0..1]);
         try std.testing.expectEqual(expected[i], mapped[0]);
         _ = page.reset(.free_all);
@@ -148077,6 +148256,29 @@ fn checkOrderedLiveDirectory(comptime lite: bool) !void {
     defer now.close();
     const latest = try now.lookupOrdered(page.allocator(), &ids);
     try std.testing.expect(latest[3] == null and latest[4] == expected[4] and latest[5] != null);
+    // Pin cuts on either side of a persisted tombstone while a third
+    // generation reintroduces the same logical ID.
+    try db.batch(.{ .writes = &.{.{ .key = ids[3], .value = "{}" }}, .sync_level = .write });
+    if (!lite) {
+        try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
+        try std.testing.expect(backend.snapshotMaintenanceStats().l0_runs >= 3);
+    }
+    var restored = try db.core.store.beginReadTxn();
+    defer restored.abort();
+    for ([_]*docstore_mod.DocStore.Txn{ &pinned, &current, &restored }, 0..) |snapshot, cut| {
+        var ordered = doc_identity.LiveOrdinalPages{ .txn = snapshot, .alloc = a };
+        defer ordered.close();
+        const point = try doc_identity.lookupLiveOrdinalPage(a, snapshot, &ids);
+        defer a.free(point);
+        try std.testing.expectEqual(cut == 1, point[3] == null);
+        try std.testing.expectEqual(cut == 0, point[5] == null);
+        for (0..3) |start| {
+            _ = page.reset(.free_all);
+            const offset = 2 * start;
+            const result = try ordered.lookupOrdered(page.allocator(), ids[offset..][0..2]);
+            try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, point[offset..][0..2], result);
+        }
+    }
 }
 
 test "statement repair cancels and retries paired primary and live cursors across persisted LSM pages" {
@@ -148778,8 +148980,16 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
             _ = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
             try Follower.publish(&db, repair_options);
             try Follower.status(&db, cfg.name, false);
+            // A still-running startup pass used to hide the lost wake on
+            // replica retirement. Require a new pass without an admission
+            // retry, reconciliation poll, reopen or subsequent write.
+            db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
             try std.testing.expect(try db.deleteReplicaLocalIndex(cfg.name));
             db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
+            if (try db.core.index_manager.pendingGeneratedArtifactCleanupIndexForConfigAlloc(db.core.store, cfg)) |name| {
+                defer db.alloc.free(name);
+                return error.ReplicaCleanupNotDrained;
+            }
         } else try db.batch(.{ .writes = &writes, .sync_level = .write });
         repair_id = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
         if (mode == .replica_replacement) try Follower.status(&db, cfg.name, true);

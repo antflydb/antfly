@@ -14884,27 +14884,7 @@ const FieldFuzzy = struct {
     auto_fuzzy: bool = false,
 };
 
-/// Native indexes use dotted source paths. Only translate pointers whose
-/// components have the same meaning; literal dots and array positions need
-/// stored evaluation rather than an approximate index predicate.
-fn nativeFilterFieldAlloc(alloc: Allocator, field: []const u8) ![]const u8 {
-    if (!std.mem.startsWith(u8, field, "/")) {
-        if (field.len == 0) return error.InvalidArgument;
-        return field;
-    }
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var parts = std.mem.splitScalar(u8, field[1..], '/');
-    while (parts.next()) |part| {
-        const decoded = try graph_exec.decodePatternJsonPointerSegmentAlloc(alloc, part);
-        defer if (std.mem.indexOfScalar(u8, part, '~') != null) alloc.free(decoded);
-        if (decoded.len == 0 or std.mem.indexOfScalar(u8, decoded, '.') != null) return error.InvalidArgument;
-        if (std.fmt.parseInt(u64, decoded, 10)) |_| return error.InvalidArgument else |_| {}
-        if (out.items.len != 0) try out.append(alloc, '.');
-        try out.appendSlice(alloc, decoded);
-    }
-    return out.toOwnedSlice(alloc);
-}
+const nativeFilterFieldAlloc = filter_predicate.nativeFilterFieldAlloc;
 
 fn scalarTermFilterToSearchQuery(
     alloc: Allocator,

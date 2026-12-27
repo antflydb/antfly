@@ -1653,13 +1653,8 @@ pub const IndexManager = struct {
     /// clear, but a genuinely permanent failure must not resubmit forever.
     /// Reset to 0 by `advanceArtifactCleanup`'s own non-error returns.
     artifact_cleanup_giveup_rounds: std.atomic.Value(u32) = .init(0),
-    /// Set by every `db.zig` `scheduleGeneratedArtifactCleanupContext` call
-    /// (mirrors `attachHllMaintenance`'s `hll_maintenance_lane`/
-    /// `hll_maintenance_owner_id` pair below). `cleanup_job_owner.Port`'s
-    /// `on_give_up` callback only receives its own `ptr`
-    /// (`*execution_resources.AsyncContext`), not the lane/owner_id used to
-    /// schedule it, so `onGeneratedArtifactCleanupGiveUp` reads these back
-    /// from `ctx.index_manager` to resubmit a bounded number of times.
+    /// Bound once at async initialization, before the cleanup owner can
+    /// requeue work from its on_give_up callback.
     artifact_cleanup_lane: ?background_runtime_mod.DurableJobLane = null,
     artifact_cleanup_owner_id: u64 = 0,
     // Bulk text backfill performs its own policy compaction at durable batch

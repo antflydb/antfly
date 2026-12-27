@@ -8119,48 +8119,65 @@ fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.
 }
 
 fn temporalSourceRangeAlloc(a: std.mem.Allocator, req: db_mod.types.SearchRequest, field: []const u8) !?db_mod.algebraic.ir.TimeRange {
-    if (req.filter_text) |text| if (temporalSourceTextRange(text, field)) |range| return range;
+    if (req.filter_text) |text| if (try temporalSourceTextRange(a, text, field)) |range| return range;
     if (req.filter_query_json.len == 0) return null;
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const tree = filter_predicate.treeFor(scratch.allocator(), req.parsed_filter, req.filter_query_json) catch return null;
-    return temporalSourceJsonRange(tree, field);
+    return temporalSourceJsonRange(scratch.allocator(), tree, field);
 }
 
-fn temporalSourceTextRange(query: db_mod.types.TextQuery, field: []const u8) ?db_mod.algebraic.ir.TimeRange {
+fn temporalSourceTextRange(a: std.mem.Allocator, query: db_mod.types.TextQuery, field: []const u8) std.mem.Allocator.Error!?db_mod.algebraic.ir.TimeRange {
     switch (query) {
         .date_range => |range| {
-            if (!std.mem.eql(u8, range.field, field) or range.start_ns == null or range.end_ns == null or !range.inclusive_start or range.inclusive_end) return null;
+            if (!try temporalFieldMatchesPath(a, range.field, field) or range.start_ns == null or range.end_ns == null or !range.inclusive_start or range.inclusive_end) return null;
             return .{ .start_ns = range.start_ns.?, .end_ns = range.end_ns.? };
         },
         .bool_query => |clauses| {
             if (!temporalTextFilterCanConsider(query)) return null;
-            for (clauses.must) |child| if (temporalSourceTextRange(child, field)) |range| return range;
+            for (clauses.must) |child| if (try temporalSourceTextRange(a, child, field)) |range| return range;
             return null;
         },
         else => return null,
     }
 }
 
-fn temporalSourceJsonRange(value: std.json.Value, field: []const u8) ?db_mod.algebraic.ir.TimeRange {
+fn temporalPredicateMatchesField(a: std.mem.Allocator, predicate: std.json.Value, field: []const u8) std.mem.Allocator.Error!bool {
+    // A dotted aggregation path and a literal pointer segment containing
+    // dots select different values. Use the same proof as scalar pushdown.
+    if (predicate.object.get("field") != null and predicate.object.get("path") != null) return false;
+    const raw = predicate.object.get("field") orelse predicate.object.get("path") orelse return false;
+    if (raw != .string) return false;
+    return temporalFieldMatchesPath(a, raw.string, field);
+}
+
+// Typed filters also become path predicates for exact evaluation. Normalize
+// their paths on both range discovery and the final all-conjuncts proof.
+fn temporalFieldMatchesPath(a: std.mem.Allocator, raw: []const u8, field: []const u8) std.mem.Allocator.Error!bool {
+    const path = filter_predicate.nativeFilterFieldAlloc(a, raw) catch |err| switch (err) {
+        error.InvalidArgument => return false,
+        else => return err,
+    };
+    defer if (raw[0] == '/') a.free(path);
+    return std.mem.eql(u8, path, field);
+}
+
+fn temporalSourceJsonRange(a: std.mem.Allocator, value: std.json.Value, field: []const u8) std.mem.Allocator.Error!?db_mod.algebraic.ir.TimeRange {
     if (value != .object) return null;
     if (value.object.get("conjuncts")) |children| {
         if (children != .array) return null;
-        for (children.array.items) |child| if (temporalSourceJsonRange(child, field)) |range| return range;
+        for (children.array.items) |child| if (try temporalSourceJsonRange(a, child, field)) |range| return range;
     }
     if (value.object.get("bool")) |clauses| {
         if (clauses != .object) return null;
         inline for (.{ "must", "filter" }) |key| if (clauses.object.get(key)) |children| {
             if (children != .array) return null;
-            for (children.array.items) |child| if (temporalSourceJsonRange(child, field)) |range| return range;
+            for (children.array.items) |child| if (try temporalSourceJsonRange(a, child, field)) |range| return range;
         };
     }
     const predicate = value.object.get("date_range") orelse value.object.get("range") orelse return null;
     if (predicate != .object) return null;
-    const path = predicate.object.get("field") orelse predicate.object.get("path") orelse return null;
-    if (path != .string) return null;
-    const simple = if (std.mem.startsWith(u8, path.string, "/")) path.string[1..] else path.string;
-    if (!std.mem.eql(u8, simple, field)) return null;
+    if (!try temporalPredicateMatchesField(a, predicate, field)) return null;
     const first = predicate.object.get("start_ns") orelse predicate.object.get("start") orelse predicate.object.get("gte") orelse return null;
     const last = predicate.object.get("end_ns") orelse predicate.object.get("end") orelse predicate.object.get("lt") orelse return null;
     const dt = @import("../datetime.zig");
@@ -8188,10 +8205,7 @@ fn collectTemporalMaterializedPredicate(a: std.mem.Allocator, value: std.json.Va
     }
     if (value.object.get("date_range")) |predicate| {
         if (value.object.count() != 1 or predicate != .object) return false;
-        const path = predicate.object.get("field") orelse predicate.object.get("path") orelse return false;
-        if (path != .string) return false;
-        const simple = if (std.mem.startsWith(u8, path.string, "/")) path.string[1..] else path.string;
-        if (!std.mem.eql(u8, simple, field)) return false;
+        if (!try temporalPredicateMatchesField(a, predicate, field)) return false;
         const first = predicate.object.get("start_ns") orelse predicate.object.get("start") orelse return false;
         const last = predicate.object.get("end_ns") orelse predicate.object.get("end") orelse return false;
         if (predicate.object.get("inclusive_start")) |flag| if (flag != .bool or !flag.bool) return false;
@@ -8205,12 +8219,10 @@ fn collectTemporalMaterializedPredicate(a: std.mem.Allocator, value: std.json.Va
     }
     if (value.object.get("range")) |predicate| {
         if (value.object.count() != 1 or predicate != .object or predicate.object.count() != 3) return false;
-        const path = predicate.object.get("path") orelse predicate.object.get("field") orelse return false;
+        if (!try temporalPredicateMatchesField(a, predicate, field)) return false;
         const first = predicate.object.get("gte") orelse return false;
         const last = predicate.object.get("lt") orelse return false;
-        if (path != .string or first != .string or last != .string) return false;
-        const simple = if (std.mem.startsWith(u8, path.string, "/")) path.string[1..] else path.string;
-        if (!std.mem.eql(u8, simple, field)) return false;
+        if (first != .string or last != .string) return false;
         const dt = @import("../datetime.zig");
         if ((dt.parseRfc3339ToSignedNs(first.string) orelse return false) != range.start_ns or (dt.parseRfc3339ToSignedNs(last.string) orelse return false) != range.end_ns) return false;
         found.* = true;
@@ -8244,22 +8256,11 @@ pub fn temporalTextFilterCanConsider(query: db_mod.types.TextQuery) bool {
     };
 }
 
-fn temporalTextRangeMatches(query: db_mod.types.TextQuery, field: []const u8, range: db_mod.algebraic.ir.TimeRange) bool {
-    return switch (query) {
-        .date_range => |predicate| std.mem.eql(u8, predicate.field, field) and predicate.start_ns != null and predicate.end_ns != null and predicate.start_ns.? == range.start_ns and predicate.end_ns.? == range.end_ns and predicate.inclusive_start and !predicate.inclusive_end,
-        .bool_query => |clauses| blk: {
-            if (!temporalTextFilterCanConsider(query)) break :blk false;
-            for (clauses.must) |child| if (!temporalTextRangeMatches(child, field, range)) break :blk false;
-            break :blk true;
-        },
-        else => false,
-    };
-}
-
 fn collectTemporalTextPredicate(a: std.mem.Allocator, query: db_mod.types.TextQuery, field: []const u8, range: db_mod.algebraic.ir.TimeRange, found: *bool, out: *std.ArrayListUnmanaged(db_mod.aggregations.FixedConstraint)) anyerror!bool {
     switch (query) {
         .date_range => {
-            if (!temporalTextRangeMatches(query, field, range)) return false;
+            const actual = try temporalSourceTextRange(a, query, field) orelse return false;
+            if (actual.start_ns != range.start_ns or actual.end_ns != range.end_ns) return false;
             found.* = true;
             return true;
         },

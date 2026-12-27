@@ -793,6 +793,11 @@ pub const LiveOrdinalPages = struct {
         self.scope = null;
     }
 
+    fn matchesLiveKey(key: []const u8, id: []const u8) bool {
+        if (key.len < prefix.len + 2 or !std.mem.startsWith(u8, key, &prefix) or !std.mem.endsWith(u8, key, "\x00\x00")) return false;
+        return internal_keys.encodedBodyEquals(key[prefix.len .. key.len - 2], id);
+    }
+
     /// Primary rows and live identities share the same escaped ID order.
     /// Walk both on the same native read. Holes, range handoffs and filtered
     /// pages can break adjacency. Compare the entire key and reseek on
@@ -819,15 +824,16 @@ pub const LiveOrdinalPages = struct {
         var keys = @import("lookup_key_scratch.zig").Scratch.init(page_alloc, ids.len);
         defer keys.deinit();
         for (ids, ordinals) |id, *out| {
-            const key = try keys.ordinalKey(id, true);
             if (self.matched) {
                 if (try cursor.next()) |adjacent| {
-                    if (std.mem.eql(u8, adjacent.key, key)) {
+                    if (matchesLiveKey(adjacent.key, id)) {
                         out.* = try decodeDirectoryOrdinal(adjacent.value, true);
                         continue;
                     }
                 }
             }
+            // Only construct a lookup key for the first row or a gap.
+            const key = try keys.ordinalKey(id, true);
             self.seeks += 1;
             const row = try cursor.seekAtOrAfter(key);
             self.matched = row != null and std.mem.eql(u8, row.?.key, key);
