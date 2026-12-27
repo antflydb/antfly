@@ -33,6 +33,7 @@ from conftest import data_control_tick_ms, finish_create_table
 from test_hourly_statement import (
     recovery_evidence,
     COMMIT_FIELDS,
+    ROUTE_FIELDS,
     acquisition_profile,
     activation_observation,
     fresh_roster,
@@ -641,6 +642,8 @@ def slow_commit_breakdown(windows):
     """Count each matched coordinator interval once, even with nested timing."""
     phases = Counter()
     delivery = Counter()
+    routing = Counter()
+    route_samples = 0
     matched = paired = 0
     for window in windows:
         event = window["overlap"].get("transaction_commit", {})
@@ -650,6 +653,15 @@ def slow_commit_breakdown(windows):
         for field in COMMIT_FIELDS:
             if field.endswith("_ns") and "commit_" + field in event:
                 phases[field] += event["commit_" + field]
+        route = event.get("commit_route_ns")
+        if route is not None and "commit_placement_ns" in event:
+            stages = {
+                k: event["commit_" + k] for k in ROUTE_FIELDS if "commit_" + k in event
+            }
+            assert sum(stages.values()) <= route
+            route_samples += 1
+            routing.update(stages)
+            routing["other_ns"] += route - sum(stages.values())
         ack = event.get("commit_delivery_ack_ns")
         total = event.get("commit_delivery_ns")
         if ack is not None and total is not None:
@@ -662,6 +674,8 @@ def slow_commit_breakdown(windows):
         matched=matched,
         phases=dict(phases),
         paired=paired,
+        route_samples=route_samples,
+        routing=dict(routing),
         paired_delivery=dict(delivery),
     )
 
@@ -685,12 +699,41 @@ def test_slow_commit_breakdown_keeps_nested_ack_out_of_totals():
         matched=2,
         phases={"delivery_ns": 50, "decision_ns": 7},
         paired=1,
+        route_samples=0,
+        routing={},
         paired_delivery={"ack_ns": 12, "other_ns": 18},
     )
     with pytest.raises(AssertionError):
         slow_commit_breakdown(
             [window(matched_write=True, commit_delivery_ns=1, commit_delivery_ack_ns=2)]
         )
+
+
+def test_routing_attribution_only_uses_matching_profiled_commits():
+    event = dict(
+        matched_write=True,
+        commit_route_ns=20,
+        commit_placement_ns=10,
+        commit_completion_preflight_ns=5,
+        commit_protocol_preflight_ns=2,
+    )
+    windows = [
+        dict(overlap=dict(transaction_commit=e))
+        for e in (
+            event,
+            dict(event, matched_write=False),
+            dict(matched_write=True, commit_route_ns=3),
+        )
+    ]
+    result = slow_commit_breakdown(windows)
+    assert result["route_samples"] == 1
+    assert result["phases"] == {"route_ns": 23}
+    assert result["routing"] == dict(
+        placement_ns=10, completion_preflight_ns=5, protocol_preflight_ns=2, other_ns=3
+    )
+    event["commit_placement_ns"] = 19
+    with pytest.raises(AssertionError):
+        slow_commit_breakdown(windows)
 
 
 def admission_evidence(path):
@@ -1894,7 +1937,7 @@ def test_reader_stream_unpaced_has_no_imputed_schedule():
 
 
 def client_latencies(latency):
-    """Pool successful requests by client intent, before computing percentiles."""
+    """Keep route evidence separate from the latency of all client attempts."""
     normal, forced = Counter(), Counter()
     fallback = other = 0
     for key, bins in latency.items():
@@ -1918,7 +1961,17 @@ def client_latencies(latency):
             p99_ms=percentile_99_ms(bins) / 1_000 if bins else None,
         )
 
+    def attempts(successes, failures):
+        return dict(**summary(successes + failures), failures=failures.total())
+
+    normal_failed = latency.get("normal/failed", Counter())
+    forced_failed = latency.get("forced/failed", Counter())
     return dict(
+        attempts=dict(
+            normal=attempts(normal, normal_failed),
+            forced=attempts(forced, forced_failed),
+            all=attempts(normal + forced, normal_failed + forced_failed),
+        ),
         normal=dict(
             **summary(normal),
             fallback_count=fallback,
@@ -1936,12 +1989,13 @@ def started_latencies(streams, origin, end):
     initial, steady = defaultdict(Counter), defaultdict(Counter)
     for kind, events in streams:
         for i, (started, finished, _, route) in enumerate(events):
-            if not (origin <= started < end) or route is None:
+            if not (origin <= started < end):
                 continue
             # The first POST on this reader includes connection setup.
             # Never remove it from pooled target observations.
             target = initial if i == 0 else steady
-            target[kind + "/" + route][duration_bin_us(finished - started)] += 1
+            key = kind + "/" + (route or "failed")
+            target[key][duration_bin_us(finished - started)] += 1
     return dict(first=client_latencies(initial), steady=client_latencies(steady))
 
 
@@ -1955,6 +2009,7 @@ def test_started_latencies_separate_connection_setup_and_keep_tail_drain():
     ]
     observed = started_latencies(streams, 0, 5 * ms)
     assert observed["first"]["normal"]["count"] == 1
+    assert observed["first"]["attempts"]["normal"]["count"] == 2
     assert observed["first"]["forced"]["p99_ms"] == 2
     assert observed["steady"]["normal"]["p99_ms"] == 7
     assert observed["steady"]["normal"]["fallback_fraction"] == 0.5
@@ -1976,6 +2031,11 @@ def test_client_latencies_include_all_scan_labels_and_keep_failures_separate():
         count=100, p99_ms=260, fallback_count=2, other_count=0, fallback_fraction=0.02
     )
     assert counts["forced"] == dict(count=100, p99_ms=220)
+    assert counts["attempts"] == {
+        "normal": dict(count=103, p99_ms=900, failures=3),
+        "forced": dict(count=104, p99_ms=800, failures=4),
+        "all": dict(count=207, p99_ms=900, failures=7),
+    }
     unknown = client_latencies({"normal/unreported": Counter({20_000: 1})})
     assert unknown["normal"]["other_count"] == 1
     assert unknown["normal"]["fallback_fraction"] is None
@@ -2207,20 +2267,28 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
 def p99_observations(report):
     """Use the same native admission evidence with or without verbose logging."""
     routes = report["latency_by_route"]
-    clients = report.get("latency_by_client", {})
+    clients = report.get("latency_by_client", {}).get("attempts", {})
     native = report.get("native_phases", {})
     acquire = native.get("milliseconds", {}).get("admission_elapsed", {})
-    if native.get("complete") != native.get("samples"):
+    if not (native.get("complete") == native.get("samples") == report.get("completed")):
         # A missing slow admission could otherwise make an incomplete sample pass.
         acquire = {"samples": native.get("complete", 0)}
 
+    confirmed = {}
+    if report.get("replacement_sync") == "full_index":
+        confirmed["samples"] = report["batches"]
+        if report["batches"] == report.get("requested"):
+            confirmed["p99_ms"] = report["write_p99_ms"]
+
     def observation(limit, metric):
         value = metric.get("p99_ms")
+        # Fast errors must not qualify a client even when its p99 is low.
+        valid = value is not None and not metric.get("failures")
         return {
             "target_below_ms": limit,
             "p99_ms": value,
             "samples": metric.get("samples", metric.get("count", 0)),
-            "below_target": None if value is None else value < limit,
+            "below_target": value < limit if valid else None,
         }
 
     return {
@@ -2228,15 +2296,14 @@ def p99_observations(report):
         "normal": observation(50, clients.get("normal", {})),
         "materialized": observation(50, routes.get("normal/materialized_temporal", {})),
         "exact": observation(200, clients.get("forced", {})),
-        "confirmed_commit": observation(
-            250, {"p99_ms": report["write_p99_ms"], "count": report["batches"]}
-        ),
+        "confirmed_commit": observation(250, confirmed),
     }
 
 
 def test_target_observations_require_complete_native_acquisition():
     report = {
         "latency_by_route": {},
+        "completed": 2,
         "write_p99_ms": None,
         "batches": 0,
         "read_phases": {"milliseconds": {"acquire": {"samples": 1, "p99_ms": 999}}},
@@ -2247,6 +2314,9 @@ def test_target_observations_require_complete_native_acquisition():
         },
     }
     assert p99_observations(report)["acquisition"]["below_target"] is True
+    # Failed statements have client timings but no successful native profile.
+    report["completed"] = 3
+    assert p99_observations(report)["acquisition"]["below_target"] is None
     report["native_phases"]["samples"] = 3
     assert p99_observations(report)["acquisition"]["below_target"] is None
 
@@ -2267,6 +2337,8 @@ def test_target_observations_keep_route_and_confirmation_boundaries():
                 "forced/scan_missing_temporal_index": {"count": 30, "p99_ms": 200},
             },
             "batches": 10,
+            "replacement_sync": "full_index",
+            "requested": 10,
             "ack_p99_ms": 50,
             "write_p99_ms": 260,
         }
@@ -2279,6 +2351,32 @@ def test_target_observations_keep_route_and_confirmation_boundaries():
     assert metrics["exact"]["samples"] == 30
     assert metrics["exact"]["below_target"] is False
     assert not metrics["confirmed_commit"]["below_target"]
+
+
+def test_targets_cannot_pass_on_failed_reads_or_partial_indexed_writes():
+    report = dict(
+        latency_by_client=client_latencies(
+            {
+                "normal/materialized_temporal": Counter({10_000: 98}),
+                "normal/failed": Counter({45_000: 2}),
+            }
+        ),
+        latency_by_route={"normal/materialized_temporal": {"count": 98, "p99_ms": 10}},
+        replacement_sync="write",
+        batches=10,
+        requested=10,
+        write_p99_ms=20,
+    )
+    metrics = p99_observations(report)
+    assert metrics["normal"]["samples"] == 100
+    assert metrics["normal"]["p99_ms"] == 45
+    assert metrics["normal"]["below_target"] is None
+    assert metrics["materialized"]["samples"] == 98
+    assert metrics["confirmed_commit"]["below_target"] is None
+    report.update(replacement_sync="full_index", batches=9)
+    assert p99_observations(report)["confirmed_commit"]["below_target"] is None
+    report.update(batches=10)
+    assert p99_observations(report)["confirmed_commit"]["below_target"] is True
 
 
 def cpu_seconds(value):
@@ -3187,8 +3285,8 @@ def test_hourly_comparison(stateful_api):
         reads_s=sum(outcomes.values()) / seconds,
         correct_reads_s=outcomes["ok"] / seconds,
         write_p99_ms=percentile_99_ms(batches) / 1_000 if batches else None,
-        normal_p99_ms=clients["normal"]["p99_ms"],
-        scan_p99_ms=clients["forced"]["p99_ms"],
+        normal_p99_ms=clients["attempts"]["normal"]["p99_ms"],
+        scan_p99_ms=clients["attempts"]["forced"]["p99_ms"],
         load1=loads,
         competing_zig_by_batch=compiler_overlap,
         peak_rss_kib=max(rss),

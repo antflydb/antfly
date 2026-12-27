@@ -1318,6 +1318,14 @@ def fold_records(lines, trace_duration_ms):
         yield match["id"], row
 
 
+# Nested clocks partition route_ns, including the metadata handshake.
+# Keep them out of the top-level wall-clock sum.
+ROUTE_FIELDS = (
+    "placement_ns",
+    "participant_ids_ns",
+    "completion_preflight_ns",
+    "protocol_preflight_ns",
+)
 COMMIT_FIELDS = (
     "participants",
     "route_ns",
@@ -1420,6 +1428,7 @@ def slow_operation_summary(stream, *, pair_commit=False):
                         "commit_" + key: commit[key]
                         for key in (
                             *COMMIT_FIELDS,
+                            *ROUTE_FIELDS,
                             "delivery_ack_ns",
                             "delivery_window_ns",
                             "delivery_rediscovery_ns",
@@ -1554,6 +1563,11 @@ def check_operation_logs(path, table_name, shards):
                     (stats[key] or 0) for key in COMMIT_FIELDS if key.endswith("_ns")
                 )
                 assert 0 <= duration <= record["wall_ns"]
+                if stats.get("route_ns") is not None:
+                    assert (
+                        sum(stats.get(k) or 0 for k in ROUTE_FIELDS)
+                        <= stats["route_ns"]
+                    )
                 if stats.get("delivery_ack_ns") is not None:
                     assert 0 <= stats["delivery_ack_ns"] <= stats["delivery_ns"]
                 # Seed batches touch a subset of the shards scanned by the query.
