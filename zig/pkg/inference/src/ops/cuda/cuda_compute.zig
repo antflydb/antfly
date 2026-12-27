@@ -34608,25 +34608,35 @@ fn gqaPagedAttentionInto(
         self.ctx.info.compute_major,
         self.ctx.info.compute_minor,
     ) != null;
-    // A planned decode step's attention reads its length and position from
-    // the step's words, so its arguments are the same every step.
-    const step_scalars: ?buffer_mod.DeviceBuffer = if (plan_frame_mod.stepAttentionScalars(self, attention.kv_sequence_len, attention.total_sequence_len)) |bank|
-        if (batch == 1 and attention.query_sequence_len == 1 and bias_mode == 0 and mask_len == 0 and attention.sliding_window == 0 and
-            attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph and !self.kernels.gqaSplitkOnlineDecodeProfileSelected())
-            bank
-        else step: {
-            plan_frame_mod.breakStep(self);
-            break :step null;
-        }
-    else
-        null;
     const native_warp_decode = if (self.gemma4.native_plan) |plan|
         plan.warp_decode and self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format)
     else
         false;
     const a4b_warp_decode = self.gemma4.a4b_inference != null and
         self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format);
-    if (step_scalars == null and
+    const plain_step_shape = batch == 1 and attention.query_sequence_len == 1 and bias_mode == 0 and mask_len == 0 and
+        attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph and !self.kernels.gqaSplitkOnlineDecodeProfileSelected();
+    // A planned decode step's attention reads its length and position from
+    // the step's words, so its arguments are the same every step. A model
+    // whose eager decode takes the F16 warp split (A4B, a native Gemma 4
+    // plan) takes it here too, windowed or not, reading the words as the
+    // bounded decode replay does; others take the wide decode kernel.
+    const plan_bank = plan_frame_mod.stepAttentionScalars(self, attention.kv_sequence_len, attention.total_sequence_len);
+    const step_split = plan_bank != null and plain_step_shape and (native_warp_decode or a4b_warp_decode) and
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PLAN_STEP_SPLIT_ATTENTION", true);
+    const step_scalars: ?buffer_mod.DeviceBuffer = if (plan_bank) |bank|
+        if (step_split)
+            null
+        else if (plain_step_shape and attention.sliding_window == 0)
+            bank
+        else step: {
+            plan_frame_mod.breakStepFor(self, if (attention.sliding_window != 0) "paged attention window" else "paged attention shape");
+            break :step null;
+        }
+    else
+        null;
+    const split_scalars = if (step_split) plan_bank.? else decode_scalars;
+    if ((step_scalars == null or step_split) and
         !self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
         !score_prework_selected and
         self.runtime_policy.splitAttentionEnabled(native_warp_decode or a4b_warp_decode or (self.capability_profile == .lightonocr3 and !self.resident_training_cache and self.lazy_host_store == null), self.ctx.info.compute_major) and
@@ -34652,7 +34662,7 @@ fn gqaPagedAttentionInto(
         const full_capacity = if (scalar_graph) attention.kv_sequence_len else cudaSplitAttentionCapacity(
             attention.kv_sequence_len,
             layer.capacity_tokens,
-            decode_scalars.ptr != 0 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active,
+            split_scalars.ptr != 0 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active,
             warp_f16 and cudaDebugGraphPersistentReplayEnabled(self),
         );
         // The F16 warp kernel partitions the visible window from its first
@@ -34702,11 +34712,13 @@ fn gqaPagedAttentionInto(
             layer.v,
             attention_block_table,
             q_count,
-            attention.kv_sequence_len,
+            // A step's words give the length and position, and its
+            // recording takes the same arguments at every step.
+            if (step_split) 1 else attention.kv_sequence_len,
             num_heads,
             num_kv_heads,
             head_dim,
-            query_position_offset,
+            if (step_split) 0 else query_position_offset,
             attention.kv_position_offset,
             attention.sliding_window,
             paged.key_row_bytes,
@@ -34716,7 +34728,7 @@ fn gqaPagedAttentionInto(
             paged.format,
             layer.value_format,
             layer.capacity_tokens,
-            decode_scalars,
+            split_scalars,
             chunk_size,
             chunk_count,
         ) catch |err| switch (err) {
@@ -34735,6 +34747,8 @@ fn gqaPagedAttentionInto(
             return output.intoTensor();
         }
     }
+    // The kernels below take this step's length as host values.
+    if (step_split) plan_frame_mod.breakStepFor(self, "split attention declined");
     if (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null) return error.InvalidExecutionPlan;
     // Optional mixed-precision library only. Retain the original default,
     // decode kernels, and unsupported storage/layout routes. KV suffixes have
