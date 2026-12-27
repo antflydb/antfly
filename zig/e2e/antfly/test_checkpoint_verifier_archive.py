@@ -415,3 +415,79 @@ def test_checkpoint_verifier_archive_requires_matching_policy_rows(storage, tmp_
     source.write_bytes(_checkpoint(policy, flags=flags))
     storage(source, recovered, pin, archive=archive, pq_verifiers=1)
     assert recovered.read_bytes() == original
+
+
+def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_path):
+    records = [_enrollment(99), _enrollment(100)]
+    cluster = b"0123456789abcdef0123456789abcdef"
+    foreign = b"fedcba9876543210fedcba9876543210"
+    prefix = f"metadata:{21:016x}:managed-checkpoint-proof-".encode()
+
+    def floor(group, *, owner=cluster, revision=17):
+        return (
+            prefix + f"floor:{group:016x}".encode(),
+            b"AFCPQF1\0" + owner + struct.pack(">QQ", group, revision) + b"c" * 32,
+        )
+
+    def intent(group, *, owner=cluster):
+        return (
+            prefix + f"rollout:{group:016x}:intent".encode(),
+            json.dumps(
+                {
+                    "metadata_incarnation": owner.decode(),
+                    "data_group": group,
+                    "catalog_revision": 17,
+                    "leader_term": 2,
+                    "leader": 9,
+                    "cohort": [3] * 32,
+                    "nonce": [4] * 32,
+                }
+            ).encode(),
+        )
+
+    def approval(group, node):
+        return (
+            prefix + f"rollout:{group:016x}:approval:{node:016x}".encode(),
+            struct.pack(">Q", node) + b"d" * 48,
+        )
+
+    source = tmp_path / "checkpoint"
+    archive = tmp_path / "archive"
+    recovered = tmp_path / "recovered"
+    old = tmp_path / "old.afver"
+    for policy in (
+        [floor(1, owner=foreign)],
+        [floor(1, revision=0)],
+        [floor(1), floor(1)],
+        [(floor(1)[0], floor(2)[1])],
+        [floor(1), intent(1)],
+        [intent(1, owner=foreign)],
+        [(intent(1)[0], intent(2)[1])],
+        [intent(1), intent(1)],
+        [approval(1, 7)],
+        [approval(1, 7), intent(2)],
+        [approval(1, 7), approval(1, 7), intent(1)],
+        [(approval(1, 7)[0], approval(1, 9)[1]), intent(1)],
+        [(approval(1, 7)[0], b"short"), intent(1)],
+        [(prefix + b"floor:garbage", b"x"), floor(2)],
+        [(prefix + b"rollout:bad", b"x"), intent(2)],
+    ):
+        data = _checkpoint([*records, *policy], flags=8)
+        pin = hashlib.sha256(data).hexdigest()
+        source.write_bytes(data)
+        storage(source, archive, pin, reject=True)
+        old.write_bytes(b"AFVER001" + bytes.fromhex(pin) + _checkpoint(records)[8:])
+        source.write_bytes(_checkpoint(policy, flags=8))
+        storage(source, recovered, pin, archive=old, reject=True)
+
+    # A committed group and a partially approved cohort for a different
+    # group can share one checkpoint. The public archive never owns either.
+    policy = [floor(1), floor(3), approval(2, 4), approval(2, 6), intent(2), intent(4)]
+    data = _checkpoint([*records, *policy], flags=8)
+    pin = hashlib.sha256(data).hexdigest()
+    source.write_bytes(data)
+    storage(source, archive, pin)
+    assert prefix not in archive.read_bytes()
+    source.write_bytes(_checkpoint(policy, flags=8))
+    storage(source, recovered, pin, archive=archive)
+    assert recovered.read_bytes() == data

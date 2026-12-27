@@ -19,6 +19,8 @@
 const std = @import("std");
 const checkpoint = @import("../storage/hot_standby/metadata_effects.zig");
 const enrollment = @import("store_root_enrollment.zig");
+const managed_policy = @import("managed_checkpoint_policy.zig");
+const rollout = @import("managed_checkpoint_rollout.zig");
 const hybrid = @import("hybrid_proof.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -76,6 +78,14 @@ const PublicRows = struct {
     pending: ?[32]u8 = null,
     verified: ?[32]u8 = null,
     group: ?u64 = null,
+    cluster: ?[32]u8 = null,
+    // Committed floors sort before rollouts. Retain only the group numbers
+    // and merge them with the ordered rollout groups to detect conflicts.
+    floors: std.ArrayList(u64) = .empty,
+    floor_index: usize = 0,
+    waiting_for_intent: ?u64 = null,
+    managed_key: [128]u8 = undefined,
+    managed_len: usize = 0,
     policies: checkpoint.ProofPolicies,
     seen: checkpoint.ProofPolicies = .{},
     value: [enrollment.Identity.max_record_bytes]u8 = undefined,
@@ -86,11 +96,57 @@ const PublicRows = struct {
         } else self.group = group;
     }
 
-    // Policy rows must be supplied by the checkpoint, never the public
-    // archive. Consume only fixed-size markers here. Other private records
-    // continue through the bounded copy loop, including managed rollouts.
-    fn policyValue(self: *PublicRows, input: *std.Io.Reader, row: *const Row, buffer: []u8) !?[]const u8 {
+    fn bindCluster(self: *PublicRows, cluster: [32]u8) !void {
+        if (self.cluster) |prior| {
+            if (!std.meta.eql(prior, cluster)) return invalid;
+        } else self.cluster = cluster;
+    }
+
+    fn managedValue(self: *PublicRows, a: std.mem.Allocator, input: *std.Io.Reader, row: *const Row, buffer: []u8) !?[]const u8 {
         const key = row.key();
+        const head = "metadata:";
+        const start = head.len + 16;
+        if (key.len <= start or !std.mem.startsWith(u8, key, head) or
+            !std.mem.startsWith(u8, key[start..], ":managed-checkpoint-proof-")) return null;
+        const group = std.fmt.parseInt(u64, key[head.len..start], 16) catch return invalid;
+        var buf: [144]u8 = undefined;
+        const floor_prefix = try managed_policy.keyPrefix(&buf, group);
+        const floor = std.mem.startsWith(u8, key, floor_prefix);
+        if (!floor and !std.mem.startsWith(u8, key, try rollout.prefix(&buf, group))) return null;
+        if (!self.policies.managed_checkpoint or row.key_len != key.len or row.value_len > buffer.len or
+            !std.mem.lessThan(u8, self.managed_key[0..self.managed_len], key)) return invalid;
+        try self.bindGroup(group);
+        const value = buffer[0..@intCast(row.value_len)];
+        try input.readSliceAll(value);
+        if (floor) {
+            const current = try managed_policy.decodeSnapshotRow(floor_prefix, key, value);
+            try self.bindCluster(current.scope.metadata_incarnation);
+            try self.floors.append(a, current.scope.data_group);
+        } else {
+            const decoded = try rollout.decodeSnapshotRow(a, group, key, value);
+            const groups = self.floors.items;
+            while (self.floor_index < groups.len and groups[self.floor_index] < decoded.group)
+                self.floor_index += 1;
+            if (self.floor_index < groups.len and groups[self.floor_index] == decoded.group) return invalid;
+            // Approval keys sort before their intent. The next group cannot
+            // start until the previous group's intent has been observed.
+            if (self.waiting_for_intent) |pending| if (pending != decoded.group) return invalid;
+            if (decoded.intent_cluster) |owner| {
+                try self.bindCluster(owner);
+                self.waiting_for_intent = null;
+            } else self.waiting_for_intent = decoded.group;
+        }
+        self.managed_len = key.len;
+        @memcpy(self.managed_key[0..key.len], key);
+        self.seen.managed_checkpoint = true;
+        return value;
+    }
+
+    // Policy rows must be supplied by the checkpoint, never the public
+    // archive. Other private records continue through the bounded copy loop.
+    fn policyValue(self: *PublicRows, a: std.mem.Allocator, input: *std.Io.Reader, row: *const Row, buffer: []u8) !?[]const u8 {
+        const key = row.key();
+        if (try self.managedValue(a, input, row, buffer)) |value| return value;
         if (key.len != row.key_len) return null;
         if (std.mem.eql(u8, key, checkpoint.outbox_key)) return invalid;
         if (hybrid.GroupFloor.address(key)) |address| {
@@ -116,11 +172,6 @@ const PublicRows = struct {
             self.seen.native_restore = true;
             return value;
         }
-        if (@import("managed_checkpoint_rollout.zig").isRecordKey(key)) {
-            if (!self.policies.managed_checkpoint) return invalid;
-            try self.bindGroup(try std.fmt.parseInt(u64, key["metadata:".len..][0..16], 16));
-            self.seen.managed_checkpoint = true;
-        }
         return null;
     }
 
@@ -136,6 +187,7 @@ const PublicRows = struct {
             var buf: [128]u8 = undefined;
             if (!std.mem.eql(u8, parent, try enrollment.key(&buf, group, id.store_id, id.root_incarnation))) return invalid;
             try self.bindGroup(group);
+            try self.bindCluster(id.metadata_incarnation);
             self.verified = null;
             self.pending = id.pq_key_id;
             report.enrollments += 1;
@@ -166,6 +218,7 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         try writer.write(&expected);
     }
     var public: PublicRows = .{ .policies = policies };
+    defer public.floors.deinit(a);
     var buffer: [64 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
     var current = try Row.read(input);
@@ -203,7 +256,7 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
             try writer.write(&row.header);
             try writer.write(row.key());
             try writer.write(value);
-        } else if (try public.policyValue(input, row, &buffer)) |marker| {
+        } else if (try public.policyValue(a, input, row, &buffer)) |marker| {
             if (archive == null) hash.update(marker) else try writer.write(marker);
         } else {
             var left = row.value_len + row.key_len - row.key().len;
@@ -216,7 +269,7 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         }
         current = try Row.read(input);
     }
-    if (public.pending != null or report.enrollments == 0 or !std.meta.eql(policies, public.seen)) return invalid;
+    if (public.pending != null or public.waiting_for_intent != null or report.enrollments == 0 or !std.meta.eql(policies, public.seen)) return invalid;
     const output = try writer.finish();
     const actual = if (archive == null) hash.finalResult() else output.sha256;
     if (!std.mem.eql(u8, &actual, &expected)) return error.CheckpointDigestMismatch;

@@ -4344,6 +4344,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const managed_proof_tests = b.addTest(.{
         .root_module = managed_proof_mod,
         .filters = &.{
+            "checkpoint policy activation persists",
+            "managed checkpoint rollout requires one leader",
             "managed checkpoint proof",
             "managed checkpoint route digest",
             "managed checkpoint activation",

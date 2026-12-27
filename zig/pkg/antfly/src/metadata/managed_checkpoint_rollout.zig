@@ -172,10 +172,15 @@ fn snapshotContains(rows: anytype, key: []const u8) !bool {
     return try optional(rows, key) != null;
 }
 
-/// Restores may retain an intent invalidated by later catalog work. Its
-/// records must still be canonical, belong to this cluster and agree on the
-/// group. A committed proof floor and pending rollout cannot coexist.
-pub fn validateSnapshotRow(a: A, metadata_group: u64, cluster: [32]u8, row_key: []const u8, value: []const u8, rows: anytype) !void {
+pub const SnapshotRow = struct {
+    group: u64,
+    // A receipt inherits the cluster from the intent of its data group.
+    intent_cluster: ?[32]u8,
+};
+
+/// Offline inspection and installation share key and payload validation.
+/// Each caller checks cross-row dependencies in its own store.
+pub fn decodeSnapshotRow(a: A, metadata_group: u64, row_key: []const u8, value: []const u8) !SnapshotRow {
     if (!isRecordKey(row_key)) return error.InvalidCheckpointActivation;
     var key_buf: [144]u8 = undefined;
     const row_prefix = try prefix(&key_buf, metadata_group);
@@ -186,20 +191,32 @@ pub fn validateSnapshotRow(a: A, metadata_group: u64, cluster: [32]u8, row_key: 
     const intent = try intentKey(&key_buf, metadata_group, group);
     if (!std.mem.eql(u8, row_key, intent)) {
         const receipt = try decodeReceipt(value);
-        if (receipt.node == 0 or !try snapshotContains(rows, intent)) return error.InvalidCheckpointActivation;
+        if (receipt.node == 0) return error.InvalidCheckpointActivation;
         if (!std.mem.eql(u8, row_key, try approvalKey(&key_buf, metadata_group, group, receipt.node)))
             return error.InvalidCheckpointActivation;
-        return;
+        return .{ .group = group, .intent_cluster = null };
     }
 
-    const floor = try policy.key(&key_buf, metadata_group, group);
-    if (try snapshotContains(rows, floor)) return error.InvalidCheckpointActivation;
     var parsed = try std.json.parseFromSlice(activation.Cut, a, value, .{});
     defer parsed.deinit();
     const cut = parsed.value;
     _ = try cut.encode();
-    if (cut.data_group != group or !std.mem.eql(u8, &cut.metadata_incarnation, &cluster))
+    if (cut.data_group != group) return error.InvalidCheckpointActivation;
+    return .{ .group = group, .intent_cluster = cut.metadata_incarnation };
+}
+
+/// Restores may retain an intent invalidated by later catalog work. Its
+/// records must still be canonical, belong to this cluster and agree on the
+/// group. A committed proof floor and pending rollout cannot coexist.
+pub fn validateSnapshotRow(a: A, metadata_group: u64, cluster: [32]u8, row_key: []const u8, value: []const u8, rows: anytype) !void {
+    const decoded = try decodeSnapshotRow(a, metadata_group, row_key, value);
+    var key_buf: [144]u8 = undefined;
+    if (decoded.intent_cluster) |owner| {
+        if (!std.meta.eql(owner, cluster) or try snapshotContains(rows, try policy.key(&key_buf, metadata_group, decoded.group)))
+            return error.InvalidCheckpointActivation;
+    } else if (!try snapshotContains(rows, try intentKey(&key_buf, metadata_group, decoded.group))) {
         return error.InvalidCheckpointActivation;
+    }
 }
 
 fn deleteIfPresent(txn: anytype, key: []const u8) !void {

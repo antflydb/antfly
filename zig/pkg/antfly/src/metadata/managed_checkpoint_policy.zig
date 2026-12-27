@@ -125,9 +125,16 @@ pub fn dataGroupForKey(prefix: []const u8, row_key: []const u8) !?u64 {
     return group;
 }
 
-pub fn validateSnapshotRow(prefix: []const u8, cluster: incarnation.MetadataClusterIncarnation, row_key: []const u8, raw: []const u8) !void {
+pub fn decodeSnapshotRow(prefix: []const u8, row_key: []const u8, raw: []const u8) !Activation {
     const group = (try dataGroupForKey(prefix, row_key)) orelse return error.InvalidCheckpointProofPolicy;
-    _ = try readActivation(.{ .metadata_incarnation = cluster, .data_group = group }, raw);
+    const current = try Activation.decode(raw);
+    if (current.scope.data_group != group) return error.InvalidCheckpointProofPolicy;
+    return current;
+}
+
+pub fn validateSnapshotRow(prefix: []const u8, cluster: incarnation.MetadataClusterIncarnation, row_key: []const u8, raw: []const u8) !void {
+    const current = try decodeSnapshotRow(prefix, row_key, raw);
+    if (!std.meta.eql(current.scope.metadata_incarnation, cluster)) return error.InvalidCheckpointProofPolicy;
 }
 
 /// Resolve the floor for a live route from the current catalog image.

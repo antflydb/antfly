@@ -212,6 +212,7 @@ VERIFIER_ARCHIVE = {
         "test_checkpoint_verifier_archive_pins_one_root_across_promotion": (None,),
         "test_checkpoint_verifier_archive_pins_same_root_pq_generation": (None,),
         "test_checkpoint_verifier_archive_requires_matching_policy_rows": (None,),
+        "test_checkpoint_verifier_archive_validates_managed_rollouts": (None,),
     },
 }
 
