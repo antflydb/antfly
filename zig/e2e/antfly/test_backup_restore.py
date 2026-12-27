@@ -8486,6 +8486,25 @@ def _replay_observation(path, offset=0):
                 ):
                     counts["leann"] = tuple(map(int, match.groups()))
                 continue
+            elif match := re.search(
+                rb"(?:storage-owner|local) query failed operation=[0-9]{1,20} "
+                rb"provider_error=([A-Z][A-Za-z0-9]{0,70}) hash=[a-f0-9]{1,64}\s*$",
+                line,
+            ):
+                counts["provider_error"] = match[1].decode("ascii")
+                continue
+            elif match := re.search(
+                rb"storage owner returned undeclared error err=([A-Z][A-Za-z0-9]{0,70})\s*$",
+                line,
+            ):
+                counts["storage_owner_error"] = match[1].decode("ascii")
+                continue
+            elif match := re.search(
+                rb"internal group query failed group=[0-9]{1,20} err=([A-Z][A-Za-z0-9]{0,70})\s*$",
+                line,
+            ):
+                counts["group_query_error"] = match[1].decode("ascii")
+                continue
             elif b"antfly_stall_dense " in line:
                 if match := re.search(
                     rb" query=(\d{1,20}) group=\d{1,20} phase=(read_gate|encode|"
@@ -8498,6 +8517,17 @@ def _replay_observation(path, offset=0):
                         match[2].decode("ascii"),
                         int(match[3]),
                     )
+                    # Keep only the latest static error tag. A later query
+                    # may succeed before the failed probe is reported.
+                    if match[2] in (b"error", b"kernel_error") and (
+                        tag := re.fullmatch(
+                            rb" err=([A-Z][A-Za-z0-9]{0,70})\s*", line[match.end() :]
+                        )
+                    ):
+                        counts["dense_error"] = (
+                            *counts["dense_query"],
+                            tag[1].decode("ascii"),
+                        )
                 continue
             elif b"artifact publication admission deferred " in line:
                 event = "publication_deferred"
@@ -8537,6 +8567,14 @@ def test_replay_observation_limits_index_progress_to_the_live_handoff(tmp_path):
             b"dense replay target advance deferred by unavailable materialized coverage index=generated\n"
             b"antfly_stall_owner_progress id=3 group=42 generation=2 index=profiles applied=250 target=300 at_ns=17\n"
             b"antfly_stall_owner_progress id=4 group=42 generation=3 index=private applied=1 target=2 at_ns=18\n"
+            b"storage-owner query failed operation=5 provider_error=IndexRebuilding hash=a87\n"
+            b"local query failed operation=6 provider_error=Secret hash=b2 key=private\n"
+            b"storage owner returned undeclared error err=OwnerUnavailable\n"
+            b"storage owner returned undeclared error err=Secret key=private\n"
+            b"internal group query failed group=42 err=Internal\n"
+            b"internal group query failed group=42 err=Secret value=private\n"
+            b"antfly_stall_dense query=3 group=42 phase=kernel_error at_ns=17 err=IndexRebuilding\n"
+            b"antfly_stall_dense query=4 group=42 phase=error at_ns=18 err=Unexpected private detail\n"
             b"antfly_stall_dense query=5 group=42 phase=kernel_query at_ns=19\n"
             b"antfly_stall_dense query=6 group=42 phase=private at_ns=20\n"
             b"antfly_stall_graph barrier=7 group=42 phase=quorum at_ns=21\n"
@@ -8555,6 +8593,10 @@ def test_replay_observation_limits_index_progress_to_the_live_handoff(tmp_path):
         "generated_unavailable": 1,
         "profiles_owner": (2, 250, 300, 17),
         "dense_query": (5, "kernel_query", 19),
+        "dense_error": (3, "kernel_error", 17, "IndexRebuilding"),
+        "provider_error": "IndexRebuilding",
+        "storage_owner_error": "OwnerUnavailable",
+        "group_query_error": "Internal",
         "graph_quorum": (7, 21),
         "visibility": (2, 1, 21, 20, 23),
         "leann": (1, 70, 65, 6, 4, 90, 24),
