@@ -103,6 +103,17 @@ pub const Snapshot = struct {
             try self.check(verified.protected_native);
             return verified;
         }
+
+        /// An authenticated package from another cut cannot back the WAL's
+        /// compaction anchor, even when the local projection is already ahead.
+        pub fn openCompacted(self: NativePolicy, io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize, expected: Cut) !NativeFile {
+            const image = try self.openFile(io, file, key, incarnation, limit);
+            if (image.cut.group != expected.group or image.cut.application != expected.application)
+                return error.WrongApplicationCheckpoint;
+            if (image.cut.index != expected.index or !std.mem.eql(u8, &image.cut.prefix, &expected.prefix))
+                return error.WrongApplicationHistory;
+            return image;
+        }
     };
 
     pub const Images = struct {
@@ -553,6 +564,21 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
             // A byte-identical, authenticated old spool still cannot be
             // adopted after restarting under a protected transfer policy.
             try std.testing.expectError(error.InvalidApplicationSnapshot, required.openFile(io, file, key, incarnation, limit));
+            try std.testing.expectError(error.InvalidApplicationSnapshot, required.openCompacted(io, file, key, incarnation, limit, cut));
+        } else {
+            // The same authenticated spool can survive a failed successor
+            // attempt. Match the independently selected WAL anchor on retry.
+            const retained = try required.openCompacted(io, file, key, incarnation, limit, cut);
+            try std.testing.expectEqual(stored.tag, retained.tag);
+            var wrong = cut;
+            wrong.prefix[0] ^= 1;
+            try std.testing.expectError(error.WrongApplicationHistory, required.openCompacted(io, file, key, incarnation, limit, wrong));
+            wrong = cut;
+            wrong.index += 1;
+            try std.testing.expectError(error.WrongApplicationHistory, required.openCompacted(io, file, key, incarnation, limit, wrong));
+            wrong = cut;
+            wrong.application += 1;
+            try std.testing.expectError(error.WrongApplicationCheckpoint, required.openCompacted(io, file, key, incarnation, limit, wrong));
         }
         try std.testing.expectEqualDeep(cut, stored.cut);
         try std.testing.expectEqual(package.tag, stored.tag);

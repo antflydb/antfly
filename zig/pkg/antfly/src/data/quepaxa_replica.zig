@@ -1224,8 +1224,10 @@ pub fn Replica(comptime voters: usize) type {
             // Opening has no live owner to flush if verification or admission
             // fails. Preserve the durable WAL for the next attempt.
             errdefer self.journal.abandonAfterCrash();
+            var retained_copy: ?RetainedCopy = null;
+            defer if (retained_copy) |copy| copy.file.close(io);
             const compacted = if (generation != null) null else if (successor) |input|
-                try self.selectCompactedSuccessor(input, config, peer_config, admitted)
+                try self.selectCompactedSuccessor(input, config, peer_config, admitted, &retained_copy)
             else
                 null;
             if (generation) |selected| {
@@ -1290,14 +1292,19 @@ pub fn Replica(comptime voters: usize) type {
                 empty.deinit();
             }
             const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted, options.apply) else false;
-            if (compacted) |selected| if (!downloaded_snapshot and !try self.hasStagedSnapshot()) {
-                const file = try self.genesis.dir.openFile(io, Peer.compaction_snapshot_name, .{ .follow_symlinks = false });
-                defer file.close(io);
-                const image = try self.native_policy.openFile(io, file, peer_config.key, config.incarnation, staged_snapshot_limit);
+            var promote_staged_snapshot = false;
+            if (compacted) |selected| if (!downloaded_snapshot) {
+                // A retained cursor can skip installation. Authenticate the
+                // exact package we will promote as this voter's donor image.
+                const staged = try self.hasStagedSnapshot();
+                const pinned = if (staged) null else retained_copy;
+                const package_name: []const u8 = if (staged) staged_snapshot_name else Peer.compaction_snapshot_name;
+                const file = if (pinned) |copy| copy.file else try self.genesis.dir.openFile(io, package_name, .{ .follow_symlinks = false });
+                defer if (pinned == null) file.close(io);
+                const image = if (pinned) |copy| copy.image else try self.openSuccessorSnapshot(io, file, peer_config.key, selected);
                 try Checkpoint.verifySnapshotCut(&self.log, image.cut, config.parent.?.index);
-                if (image.cut.index != selected.snapshot.index or !std.mem.eql(u8, &image.cut.prefix, &selected.snapshot.hash))
-                    return error.WrongApplicationHistory;
                 try @import("../quepaxa/results.zig").Results.verifySnapshotFile(&self.log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+                promote_staged_snapshot = staged;
             };
             self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
@@ -1334,7 +1341,7 @@ pub fn Replica(comptime voters: usize) type {
                 };
             }
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
-            if (compacted != null and !downloaded_snapshot and try self.hasStagedSnapshot()) {
+            if (promote_staged_snapshot) {
                 // The retained projection already has its own verified cursor.
                 // Keep the package so this voter can donate its compacted history.
                 const dir = self.genesis.dir;
@@ -1447,7 +1454,21 @@ pub fn Replica(comptime voters: usize) type {
             self.genesis.dir.deleteFile(self.genesis.io, staged_snapshot_progress) catch {};
         }
 
-        fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {
+        const RetainedCopy = struct { file: std.Io.File, image: Snapshot.NativeFile };
+
+        fn compactionCut(config: Log.Config, anchor: qp.membership.Anchor) Snapshot.Cut {
+            return .{ .group = config.group, .application = config.application, .index = anchor.index, .prefix = anchor.hash };
+        }
+
+        fn openSuccessorSnapshot(self: *const Self, io: std.Io, file: std.Io.File, key: [32]u8, compacted: ?Log.Compaction) !Snapshot.NativeFile {
+            const config = self.log.config;
+            if (compacted) |base| {
+                return self.native_policy.openCompacted(io, file, key, config.incarnation, staged_snapshot_limit, compactionCut(config, base.snapshot));
+            }
+            return self.native_policy.openFile(io, file, key, config.incarnation, staged_snapshot_limit);
+        }
+
+        fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool, retained_copy: *?RetainedCopy) !?Log.Compaction {
             const retained = if (input.retained) |prior| try prior.compactedHistoryAnchor() else null;
             if (try Log.compactedSuccessorSnapshot(self.alloc, &self.journal)) |anchor| {
                 if (input.retained != null and !std.meta.eql(retained, @as(?qp.membership.Anchor, anchor)))
@@ -1473,11 +1494,27 @@ pub fn Replica(comptime voters: usize) type {
                     error.PathAlreadyExists => {},
                     else => return err,
                 };
+                // No WAL has adopted this private copy yet. A failed attempt
+                // can leave a different or incomplete package at this path.
+                // Pin the verified handle through replay to avoid a second MAC
+                // pass over the full image when checking its receipt journal.
                 const file = try self.genesis.dir.openFile(io, name, .{ .follow_symlinks = false });
-                defer file.close(io);
+                var discard = false;
+                errdefer {
+                    file.close(io);
+                    if (discard) self.genesis.dir.deleteFile(io, name) catch {};
+                }
                 _ = try snapshot_files.stagingSize(io, file);
+                const image = self.native_policy.openCompacted(io, file, peer.key, config.incarnation, staged_snapshot_limit, compactionCut(config, anchor)) catch |err| {
+                    discard = switch (err) {
+                        error.InvalidApplicationSnapshot, error.SnapshotTooLarge, error.WrongApplicationCheckpoint, error.WrongApplicationHistory => true,
+                        else => false,
+                    };
+                    return err;
+                };
                 try file.sync(io);
                 try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, self.genesis.dir);
+                retained_copy.* = .{ .file = file, .image = image };
                 return Peer.archiveCompaction(anchor, peer.key);
             }
             const donor = input.predecessor orelse {
@@ -1516,7 +1553,12 @@ pub fn Replica(comptime voters: usize) type {
                 defer file.close(io);
                 const image = try self.native_policy.openFile(io, file, peer.key, config.incarnation, staged_snapshot_limit);
                 const anchor = try snapshotAnchor(image.cut, config, input.cut, 0);
-                if (anchor.index >= history.compacted_through) return Peer.archiveCompaction(anchor, peer.key);
+                if (anchor.index >= history.compacted_through) {
+                    // A crash may have interrupted the previous rename before
+                    // the directory sync. Settle it before committing the WAL.
+                    try fs.syncDirectoryHandlePortable(io, dir);
+                    return Peer.archiveCompaction(anchor, peer.key);
+                }
                 // No WAL has adopted this package yet. Another donor can
                 // supply a newer checkpoint for the same sealed prefix.
             }
@@ -1682,7 +1724,7 @@ pub fn Replica(comptime voters: usize) type {
             if (try self.hasStagedSnapshot()) {
                 const file = try dir.openFile(io, staged_snapshot_name, .{ .follow_symlinks = false });
                 defer file.close(io);
-                const image = try self.native_policy.openFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit);
+                const image = try self.openSuccessorSnapshot(io, file, peer.key, compacted);
                 try Checkpoint.verifySnapshotCut(&self.log, image.cut, input.cut.index);
                 if (input.application_snapshot) |explicit|
                     try requireExactSnapshot(io, file, image.length, explicit.bytes);
@@ -1720,7 +1762,7 @@ pub fn Replica(comptime voters: usize) type {
                 else => return err,
             };
             if (!downloaded) return false;
-            const image = self.native_policy.openFile(io, file, peer.key, self.log.config.incarnation, staged_snapshot_limit) catch |err| {
+            const image = self.openSuccessorSnapshot(io, file, peer.key, compacted) catch |err| {
                 self.discardSnapshotDownload();
                 return err;
             };
