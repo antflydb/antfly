@@ -109,6 +109,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var image_paths: std.ArrayList([]const u8) = .empty;
     defer image_paths.deinit(allocator);
     var adaptive = false;
+    var allow_mismatch = false;
     var i: usize = 2;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--plan")) {
@@ -123,6 +124,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         if (std.mem.eql(u8, args[i], "--no-baseline")) {
             baseline = false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--allow-mismatch")) {
+            allow_mismatch = true;
             i += 1;
             continue;
         }
@@ -284,7 +290,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             if (reference) |r| {
                 const same = std.mem.eql(u32, r.ids.items, speculative.ids.items);
                 std.debug.print("inkling2-ops: round={d} dspark_matches_greedy={}\n", .{ round, same });
-                if (!same) return error.Inkling2SpeculativeMismatch;
+                if (!same and !allow_mismatch) return error.Inkling2SpeculativeMismatch;
             }
         }
         std.debug.print("ids:", .{});

@@ -32548,7 +32548,7 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     const input = tensorFromCt(request.input).buffer;
     const weight = tensorFromCt(request.weight).buffer;
     if (request.plane_ends.len == 0) {
-        try rowConsistentBf16Matmul(self, blas, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width, request.f32_output);
+        try rowConsistentBf16Matmul(self, blas, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width, request.f32_output, request.out_width);
     } else {
         // Each plane is its weight rows' projection, stored `[rows, width]`
         // after the planes before it.
@@ -32561,7 +32561,7 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
             const cols = end - begin;
             const plane_weight = try weight.borrowRange(begin * request.in_width * 2, cols * request.in_width * 2);
             const plane_out = try output.buffer.borrowRange(begin * rows * out_size, cols * rows * out_size);
-            try rowConsistentBf16Matmul(self, blas, plane_out, input, plane_weight, workspace, request.rows, request.in_width, cols, request.f32_output);
+            try rowConsistentBf16Matmul(self, blas, plane_out, input, plane_weight, workspace, request.rows, request.in_width, cols, request.f32_output, request.out_width);
             begin = end;
         }
         if (begin != request.out_width) return error.InvalidShape;
@@ -32578,13 +32578,13 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
 /// at a time: cuBLASLt picks other reductions for other row counts, so each
 /// row's outputs then equal a one-row projection's bit for bit (speculative
 /// verification), at the cost of reading the weight once per row.
-fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool) !void {
+fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool, schedule_width: usize) !void {
     // One to eight rows take the row-count-invariant projection by default
     // (`ANTFLY_CUDA_BF16_ROWS_PROJECTION=0` keeps cuBLASLt), so a decode
     // step and a speculative verifier's row compute the same bits.
     const rows_projection = @import("bf16_rows_projection.zig");
     if (rows_projection.Module.admits(rows, in_width, input, weight) and platform.env.getenvBoolDefault("ANTFLY_CUDA_BF16_ROWS_PROJECTION", true))
-        return self.rows_projection.project(&self.ctx, dst, input, weight, null, rows, in_width, out_width, f32_output, out_width);
+        return self.rows_projection.project(&self.ctx, dst, input, weight, null, rows, in_width, out_width, f32_output, schedule_width);
     const per_row = rows > 1 and rows <= 8 and platform.env.getenvBool("ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT");
     const out_size: usize = if (f32_output) 4 else 2;
     const passes: usize = if (per_row) rows else 1;
@@ -32869,12 +32869,12 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const destination = tensorFromCt(request.destination).buffer;
     try self.residual_mix.mixPair(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair);
     const workspace = cublasLtWorkspace(self);
-    try rowConsistentBf16Matmul(self, blas, rank_rows, pair, tensorFromCt(request.down).buffer, workspace, rows, 2 * width, rank, false);
+    try rowConsistentBf16Matmul(self, blas, rank_rows, pair, tensorFromCt(request.down).buffer, workspace, rows, 2 * width, rank, false, rank);
     const gates = tensorFromCt(request.gates).buffer;
     const gate_bytes = width * rank * 2;
     const half = rows * width * 4;
     for (0..2) |index| {
-        try rowConsistentBf16Matmul(self, blas, try gate_values.borrowRange(index * half, half), rank_rows, try gates.borrowRange(index * gate_bytes, gate_bytes), workspace, rows, rank, width, true);
+        try rowConsistentBf16Matmul(self, blas, try gate_values.borrowRange(index * half, half), rank_rows, try gates.borrowRange(index * gate_bytes, gate_bytes), workspace, rows, rank, width, true, width);
     }
     try self.residual_mix.blend(&self.ctx, shape, destination, message, try gate_values.borrowRange(0, half), try gate_values.borrowRange(half, half), tensorFromCt(request.gamma).buffer, request.epsilon, output.buffer);
     const result = output.intoTensor();

@@ -1576,7 +1576,12 @@ pub const Bf16LinearRequest = struct {
 /// `rms_norm(sum_t weights[t] * planes[t][row]) * gamma` over `[rows, width]`
 /// rows (`width` at most 4096); BF16 out.
 pub const WeightedRowsRmsRequest = struct {
-    planes: [4]CT,
+    /// Four planes as fields rather than an array: a plan copies requests
+    /// whose fields are tensors, plain values or slices.
+    plane0: CT,
+    plane1: CT,
+    plane2: CT,
+    plane3: CT,
     weights: [4]f32,
     gamma: CT,
     rows: u32,

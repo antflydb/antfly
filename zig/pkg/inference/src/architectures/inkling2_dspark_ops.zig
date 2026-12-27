@@ -371,7 +371,7 @@ pub const Draft = struct {
         const f = self.features.?;
         var planes: [4]CT = undefined;
         for (&planes, f.planes) |*slot, plane| slot.* = if (first == 0) plane else try temps.rows(plane, first, count, width);
-        return temps.needAt(@src(), try temps.cb.weightedRowsRms(&.{ .planes = planes, .weights = self.mix_weights[weights_row], .gamma = gamma, .rows = count, .width = width, .epsilon = self.eps }));
+        return temps.needAt(@src(), try temps.cb.weightedRowsRms(&.{ .plane0 = planes[0], .plane1 = planes[1], .plane2 = planes[2], .plane3 = planes[3], .weights = self.mix_weights[weights_row], .gamma = gamma, .rows = count, .width = width, .epsilon = self.eps }));
     }
 
     /// The target committed `count` rows starting at `start` (the draft's
@@ -407,7 +407,7 @@ pub const Draft = struct {
         const anchor_row = try temps.needAt(@src(), try cb.indexedRowRms(&.{ .table = self.embed, .gamma = self.embed_norm, .ids = &.{anchor}, .table_rows = self.padded_vocab, .width = width, .epsilon = self.eps }));
         try temps.copy(self.block, 0, anchor_row, 0, width);
         var residual = self.block;
-        var normed = try temps.needAt(@src(), try cb.weightedRowsRms(&.{ .planes = @splat(residual), .weights = .{ 1, 0, 0, 0 }, .gamma = self.layerWeight(0, .input_norm), .rows = block_rows, .width = width, .epsilon = self.eps }));
+        var normed = try temps.needAt(@src(), try cb.weightedRowsRms(&.{ .plane0 = residual, .plane1 = residual, .plane2 = residual, .plane3 = residual, .weights = .{ 1, 0, 0, 0 }, .gamma = self.layerWeight(0, .input_norm), .rows = block_rows, .width = width, .epsilon = self.eps }));
         for (0..num_layers) |i| {
             const q = try temps.linear(normed, self.layerWeight(i, .q), block_rows, width, q_width);
             const k = try temps.linear(normed, self.layerWeight(i, .k), block_rows, width, kv_width);
@@ -551,7 +551,7 @@ fn checkBlockDecoderOps(backend: ComputeBackend, _: ComputeBackend) !void {
 
     // Weighted rows RMS.
     {
-        const out = (try cb.weightedRowsRms(&.{ .planes = planes, .weights = weights, .gamma = gamma, .rows = rows, .width = w, .epsilon = 1e-6 })) orelse return error.SkipZigTest;
+        const out = (try cb.weightedRowsRms(&.{ .plane0 = planes[0], .plane1 = planes[1], .plane2 = planes[2], .plane3 = planes[3], .weights = weights, .gamma = gamma, .rows = rows, .width = w, .epsilon = 1e-6 })) orelse return error.SkipZigTest;
         defer cb.free(out);
         const got = try testRead(cb, out, rows, w);
         defer a.free(got);

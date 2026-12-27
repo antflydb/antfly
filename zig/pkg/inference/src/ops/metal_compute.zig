@@ -9481,7 +9481,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (request.width == 0 or request.width > 4096 or request.rows == 0) return null;
         var planes: [4]*MetalTensor = undefined;
-        for (&planes, request.planes) |*slot, t| slot.* = metalTensorOf(t) orelse return null;
+        for (&planes, [_]CT{ request.plane0, request.plane1, request.plane2, request.plane3 }) |*slot, t| slot.* = metalTensorOf(t) orelse return null;
         const gamma = metalTensorOf(request.gamma) orelse return null;
         const bytes = @as(usize, request.rows) * request.width * 2;
         var output = try self.blockOutput(runtime, .i16, request.rows, request.width);

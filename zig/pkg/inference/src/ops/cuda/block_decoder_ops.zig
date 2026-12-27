@@ -97,7 +97,7 @@ pub fn weightedRowsRmsOp(ctx: *anyopaque, request: *const ops.WeightedRowsRmsReq
     defer output.deinit();
     var out_ptr = output.buffer.ptr;
     var inputs: [4]u64 = undefined;
-    for (&inputs, request.planes) |*ptr, plane| ptr.* = bufferOf(plane).ptr;
+    for (&inputs, [_]CT{ request.plane0, request.plane1, request.plane2, request.plane3 }) |*ptr, plane| ptr.* = bufferOf(plane).ptr;
     var alpha = request.weights;
     var gamma = bufferOf(request.gamma).ptr;
     var columns = request.width;
