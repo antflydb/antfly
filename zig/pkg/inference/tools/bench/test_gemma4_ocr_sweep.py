@@ -74,9 +74,6 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(batch, 1)
         self.assertEqual(extra[-1], "3")
         self.assertEqual(flags["ANTFLY_GEMMA4_MTP_SEED_CACHED_TARGET"], "0")
-        self.assertNotIn("ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME", flags)
-        flags, _, _ = sweep.flags_for("mtp2frame")
-        self.assertEqual(flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME"], "1")
 
     def test_post_attention_isolation_and_free_running_trace(self):
         flags, _, _ = sweep.flags_for("cohort4w8stable")

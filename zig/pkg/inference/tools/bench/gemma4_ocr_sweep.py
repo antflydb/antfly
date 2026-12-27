@@ -179,8 +179,6 @@ def flags_for(case):
             ANTFLY_GEMMA4_MTP_ACCEPT_BONUS="1",
             ANTFLY_GEMMA4_MTP_LONG_CONTEXT_FRAME="1",
             ANTFLY_GEMMA4_MTP_ENABLE_MASKED_EMBEDDING="1",
-            ANTFLY_METAL_ENABLE_GEMMA4_MTP_CLUSTER_HEAD="1",
-            ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_REPLAY="1",
             ANTFLY_GEMMA4_MTP_RECOVERY_CHOICE_ONLY="1",
         )
         if case.endswith("seedreduce"):
@@ -190,9 +188,6 @@ def flags_for(case):
             flags["ANTFLY_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
             flags["ANTFLY_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
             flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
-            flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME"] = "1"
-        if case.endswith(("frame", "all")):
-            flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME"] = "1"
         if case.endswith(("verify", "all")):
             flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME"] = "1"
             flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME"] = "1"
