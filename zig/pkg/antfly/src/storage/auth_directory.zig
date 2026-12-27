@@ -253,7 +253,11 @@ test "auth directory protection survives seed installation and rejects unprotect
     @memcpy(padded[padded.len - body.len ..], body);
     try topology.writeAuthFile(a, io, sealed, path, "seed", padded);
     try std.testing.expectError(error.PathAlreadyExists, topology.writeAuthFile(a, io, sealed, null, "seed", body));
-    const wire = try tmp.dir.readFileAlloc(io, "seed.afe", a, .limited(padded.len + 16384));
+    const wire_size = (try tmp.dir.statFile(io, "seed.afe", .{ .follow_symlinks = false })).size;
+    try std.testing.expectError(error.InvalidAuthSeedArtifact, topology.readAuthFile(a, io, sealed, 0));
+    try std.testing.expectError(error.AuthSeedArtifactMismatch, topology.readAuthFile(a, io, sealed, wire_size - 1));
+    try std.testing.expectError(error.AuthSeedArtifactMismatch, topology.readAuthFile(a, io, sealed, wire_size + 1));
+    const wire = try topology.readAuthFile(a, io, sealed, wire_size);
     defer a.free(wire);
     try std.testing.expect(std.mem.indexOf(u8, wire, "usermgr_users") == null);
     var digest: [32]u8 = undefined;

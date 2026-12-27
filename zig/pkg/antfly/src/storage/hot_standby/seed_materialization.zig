@@ -140,7 +140,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
     if (parsed.value.auth_artifact) |artifact| {
         const source = try std.fs.path.join(alloc, &.{ request.raw_generation_root, artifact.path });
         defer alloc.free(source);
-        const artifact_json = try readFileAlloc(io, alloc, source, @intCast(artifact.size_bytes));
+        const artifact_json = try seed_topology.readAuthFile(alloc, io, source, artifact.size_bytes);
         defer {
             std.crypto.secureZero(u8, artifact_json);
             alloc.free(artifact_json);

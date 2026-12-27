@@ -19130,7 +19130,10 @@ pub const DataServer = struct {
             alloc,
             topology_json,
             .{ .ignore_unknown_fields = false },
-        ) catch return error.InvalidHASeedSnapshotTopology;
+        ) catch |err| {
+            std.log.warn("standby seed topology decode failed error={s}", .{@errorName(err)});
+            return error.InvalidHASeedSnapshotTopology;
+        };
         defer parsed.deinit();
         const topology = parsed.value;
         antfly.hot_standby.seed_topology.validate(
@@ -19141,7 +19144,10 @@ pub const DataServer = struct {
             topology,
         ) catch |err| switch (err) {
             error.SeedLogicalDigestMismatch => return error.HASeedSnapshotLogicalDigestMismatch,
-            else => return error.InvalidHASeedSnapshotTopology,
+            else => {
+                std.log.warn("standby seed topology validation failed error={s}", .{@errorName(err)});
+                return error.InvalidHASeedSnapshotTopology;
+            },
         };
 
         for (topology.replicas, 0..) |replica, index| {

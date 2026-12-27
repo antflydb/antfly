@@ -339,7 +339,7 @@ pub fn validate(
         defer alloc.free(path);
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file or stat.size != artifact.size_bytes) return error.AuthSeedArtifactMismatch;
-        const body = try readFileAlloc(io, alloc, path, @intCast(artifact.size_bytes));
+        const body = try readAuthFile(alloc, io, path, artifact.size_bytes);
         defer {
             std.crypto.secureZero(u8, body);
             alloc.free(body);
@@ -439,8 +439,27 @@ fn encodeHex(out: []u8, bytes: []const u8) void {
     }
 }
 
-fn readFileAlloc(io: std.Io, alloc: Allocator, path: []const u8, max_bytes: usize) ![]u8 {
-    return try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_bytes));
+/// The descriptor supplies an exact length. Dir.readFileAlloc treats its
+/// limit as exclusive. Read once into the buffer we can wipe, and verify
+/// EOF on the same handle before the digest and frame checks.
+pub fn readAuthFile(alloc: Allocator, io: std.Io, path: []const u8, size_bytes: u64) ![]u8 {
+    if (size_bytes == 0 or size_bytes > max_file_bytes) return error.InvalidAuthSeedArtifact;
+    const size = std.math.cast(usize, size_bytes) orelse return error.InvalidAuthSeedArtifact;
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size != size_bytes) return error.AuthSeedArtifactMismatch;
+    const bytes = try alloc.alloc(u8, size);
+    errdefer {
+        std.crypto.secureZero(u8, bytes);
+        alloc.free(bytes);
+    }
+    var reader = file.reader(io, &.{});
+    if (try reader.interface.readSliceShort(bytes) != size) return error.AuthSeedArtifactMismatch;
+    var extra: [1]u8 = undefined;
+    defer std.crypto.secureZero(u8, &extra);
+    if (try reader.interface.readSliceShort(&extra) != 0) return error.AuthSeedArtifactMismatch;
+    return bytes;
 }
 
 /// The logical projection cannot stand in for its allocator/history artifact,
