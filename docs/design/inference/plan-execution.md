@@ -2244,6 +2244,17 @@ rows differently from one; which one is not yet bisected. On prose the
 drafter's acceptance is low enough that DSpark is slower than greedy
 decoding on any verifier.
 
+Metal, ReleaseFast, ops path eager, same code prompt (28 tokens) and 128
+generated: the DSpark ids equal greedy's (30 passes, 98 / 200 accepted,
+49.0%, 4.27 tokens a pass). Both arms ran while the laptop swapped 10 to
+30 GB (greedy 0.013 tok/s with a 797 s prefill, DSpark 7.03 tok/s), so
+neither is a speed. llama.cpp `draft-dspark` (`--spec-draft-n-max 7`,
+NVFP4 target, BF16 drafter) on the same laptop in the same state: 2.99
+tok/s median of three (1.12 to 4.52), 93 / 237 drafts accepted (39.2%,
+mean length 3.74) on its own 26-token rendering of the prompt, whose
+output differs from ours from the first token (it answers with a code
+block).
+
 References: llama.cpp (`~/ref/llama.cpp`, v1.2.0 build) runs the same
 drafter as `--spec-type draft-dspark` from a GGUF its converter exports
 from `mtp.safetensors` (`convert_hf_to_gguf.py <checkpoint> --dspark
