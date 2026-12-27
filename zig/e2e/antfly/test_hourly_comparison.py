@@ -25,7 +25,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 
 import pytest
 import requests
@@ -1698,7 +1698,7 @@ def test_distribution_separates_batch_size_and_missing_confirmation():
     assert result["120"]["confirmed"]["p99_ms"] == 3
 
 
-def measured_write(write, ids, shift, receipts, *, origin=None):
+def measured_write(write, ids, shift, receipts, *, origin=None, finish=None):
     """Submit once, preserving the first response even if confirmation fails."""
     before = time.monotonic_ns()
     receipt = dict(batch=shift, rows=len(ids))
@@ -1725,7 +1725,7 @@ def measured_write(write, ids, shift, receipts, *, origin=None):
             elapsed_ms=(time.monotonic_ns() - before) // 1000000,
         )
     assert "ack_ns" in receipt
-    receipt["confirmed_ns"] = time.monotonic_ns() - before
+    receipt["confirmed_ns"] = (finish or time.monotonic_ns)() - before
     return None
 
 
@@ -1875,6 +1875,52 @@ def route_rates(counts, elapsed_ns):
     if elapsed_ns <= 0:
         return None
     return {key: count * 1e9 / elapsed_ns for key, count in counts.items()}
+
+
+class ReaderWindow:
+    """Order client starts and the final receipt on the same clock."""
+
+    def __init__(self):
+        self.stop = Event()
+        self.lock = Lock()
+        self.end = None
+
+    def start(self, origin, period):
+        # Take the timestamp after log inspection, which can cross a slot.
+        # Only clock access is serialized. Never hold this lock across a POST.
+        with self.lock:
+            if self.end is not None:
+                return None
+            started = time.monotonic_ns()
+        return started, (started - origin) // period + 1 if period else 0
+
+    def close(self):
+        with self.lock:
+            if self.end is None:
+                self.end = time.monotonic_ns()
+                self.stop.set()
+            return self.end
+
+
+def test_reader_window_uses_dispatch_slot_and_closes_at_final_confirmation(monkeypatch):
+    window = ReaderWindow()
+    ticks = iter((1100, 1200, 1301, 1310))
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(ticks))
+    receipts = []
+
+    def write(ids, shift, ack):
+        ack("committed_pending")
+        # A reader delayed in setup missed slots 1 through 3. Its request
+        # starts before confirmation but finishes after the writer stops.
+        assert window.start(1000, 100) == (1301, 4)
+
+    measured_write(write, range(24), 1, receipts, origin=1000, finish=window.close)
+    assert window.stop.is_set()
+    assert window.close() == 1100 + receipts[0]["confirmed_ns"] == 1310
+    assert window.start(1000, 100) is None
+    assert window.start(1000, 0) is None
+    stream = reader_stream([(1301, 1410, 4, "scan")], 1000, window.end, 100)
+    assert (stream["missed"], stream["issued"], stream["drained"]) == (3, 1, 1)
 
 
 def reader_stream(events, origin, end, period):
@@ -2167,6 +2213,7 @@ class NativePhases:
         self.keep_admission(row)
         if self.slowest is None or elapsed_ns > self.slowest["client_ns"]:
             self.slowest = dict(row, client_ns=elapsed_ns)
+        return elapsed
 
     def keep_admission(self, row):
         if row and (
@@ -2238,11 +2285,11 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
         "query": "secret",
     }
     a, b = NativePhases(), NativePhases()
-    a.observe({"profile": {"execution_stats": row}}, 80_000_000, 2)
+    assert a.observe({"profile": {"execution_stats": row}}, 80_000_000, 2) == 19_999_999
     row.update(measured_calls=1, wave_tail_measured=0, slowest_shard=2)
     row["admission"] = {"elapsed_ns": 1, "alignment_repins": 0}
     b.observe({"profile": {"execution_stats": row}}, 90_000_000, 2)
-    b.observe({}, 99_000_000, 2)
+    assert b.observe({}, 99_000_000, 2) is None
     a.merge(b)
     report = a.report()
     assert report["complete"] == 2 and report["samples"] == 3
@@ -2262,6 +2309,71 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
     for limit in (20, 50, 200, 250):
         assert duration_bin_us(limit * 1_000_000 - 1) < limit * 1_000
         assert duration_bin_us(limit * 1_000_000) == limit * 1_000
+
+
+def admission_by_intent(samples, streams):
+    """Supplement observed admission with a fixed three-normal, one-forced mix."""
+    total = sum(values.total() for values in samples.values())
+    result = {}
+    for kind in ("normal", "forced"):
+        values = samples[kind]
+        count = values.total()
+        issued = sum(s["issued"] for s in streams if s["kind"] == kind)
+        result[kind] = dict(
+            issued=issued,
+            samples=count,
+            sample_share=count / total if total else None,
+            p99_ms=percentile_99_ms(values) / 1e6
+            if count and count == issued
+            else None,
+        )
+
+    # Weight exact nanosecond observations, never already-reduced percentiles.
+    # With N normal and F forced samples the two masses are 3NF and NF.
+    fixed = None
+    if all(result[kind]["p99_ms"] is not None for kind in ("normal", "forced")):
+        normal, forced = samples["normal"], samples["forced"]
+        n, f = normal.total(), forced.total()
+        weighted = Counter({ns: count * 3 * f for ns, count in normal.items()})
+        weighted.update({ns: count * n for ns, count in forced.items()})
+        fixed = percentile_99_ms(weighted) / 1e6
+    result["fixed_3_to_1_p99_ms"] = fixed
+    return result
+
+
+def test_admission_by_intent_weights_exact_samples_and_keeps_nearest_rank():
+    streams = [
+        dict(kind="normal", issued=300),
+        dict(kind="normal", issued=600),
+        dict(kind="forced", issued=100),
+    ]
+    normal = Counter({1_000_123: 900})
+    forced = Counter({3_333_333: 95, 30_000_019: 5})
+    samples = dict(normal=normal, forced=forced)
+    result = admission_by_intent(samples, streams)
+    assert result["normal"] == dict(
+        issued=900, samples=900, sample_share=0.9, p99_ms=1.000123
+    )
+    assert result["forced"] == dict(
+        issued=100, samples=100, sample_share=0.1, p99_ms=30.000019
+    )
+    assert percentile_99_ms(normal + forced) == 3_333_333
+    assert result["fixed_3_to_1_p99_ms"] == 30.000019
+    # Exactly 99% of the weighted observations now end at the lower value.
+    forced.update({3_333_333: 1, 30_000_019: -1})
+    assert admission_by_intent(samples, streams)["fixed_3_to_1_p99_ms"] == 3.333333
+
+
+def test_admission_by_intent_requires_both_intents_and_every_issued_profile():
+    streams = [dict(kind="normal", issued=2), dict(kind="forced", issued=2)]
+    samples = dict(normal=Counter({1: 2}), forced=Counter({3: 1}))
+    result = admission_by_intent(samples, streams)
+    assert result["forced"]["p99_ms"] is None
+    assert result["fixed_3_to_1_p99_ms"] is None
+    samples["forced"].clear()
+    assert admission_by_intent(samples, streams[:1])["fixed_3_to_1_p99_ms"] is None
+    samples["normal"].clear()
+    assert admission_by_intent(samples, [])["normal"]["sample_share"] is None
 
 
 def p99_observations(report):
@@ -2878,7 +2990,8 @@ def test_hourly_comparison(stateful_api):
     ready = Barrier(
         workers + 1, timeout=60, action=lambda: clock.append(time.monotonic_ns())
     )
-    stop = Event()
+    reader_window = ReaderWindow()
+    stop = reader_window.stop
     queries = [hourly_query(hours, "h", 0, True, exact) for exact in (False, True)]
 
     # Balanced replacements leave bucket totals unchanged. Measure a quiet
@@ -2907,6 +3020,7 @@ def test_hourly_comparison(stateful_api):
         exact = index == 3 and reader_mode == "mixed"
         times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
         completions = []
+        admissions = []
         phases = defaultdict(NativePhases)
         with requests.Session() as client:
             client.auth = api.s.auth
@@ -2922,13 +3036,13 @@ def test_hourly_comparison(stateful_api):
                     delay = clock[0] + slot * period - time.monotonic_ns()
                     if stop.wait(max(delay, 0) / 1e9):
                         break
-                    # Skip overdue slots. A stalled reader must never create
-                    # a burst of catch-up traffic against a recovering owner.
-                    slot = (time.monotonic_ns() - clock[0]) // period + 1
                 route = Counter()
                 sample = []
                 offset = data_path.stat().st_size
-                started = time.monotonic_ns()
+                attempt = reader_window.start(clock[0], period)
+                if attempt is None:
+                    break
+                started, slot = attempt
                 try:
                     response = client.post(url, json=queries[exact], timeout=180)
                     status = check_read(
@@ -2955,10 +3069,12 @@ def test_hourly_comparison(stateful_api):
                     (started, finished, slot, key if status == "ok" else None)
                 )
                 if status == "ok":
-                    phases[key].observe(sample[0], elapsed_ns, shards)
+                    admission_ns = phases[key].observe(sample[0], elapsed_ns, shards)
+                    if admission_ns is not None:
+                        admissions.append(admission_ns)
                 times[key][duration_bin_us(elapsed_ns)] += 1
                 outcomes[status] += 1
-        return times, outcomes, routes, completions, phases
+        return times, outcomes, routes, completions, phases, admissions
 
     compiler_overlap = {}
     sampler_ns = []
@@ -3040,7 +3156,12 @@ def test_hourly_comparison(stateful_api):
                 event_start = data_path.stat().st_size if diagnostic else 0
                 count = 120 if i % 2 else 24
                 stopped = measured_write(
-                    write, range(count), i + 1, receipts, origin=clock[0]
+                    write,
+                    range(count),
+                    i + 1,
+                    receipts,
+                    origin=clock[0],
+                    finish=reader_window.close if i + 1 == rounds else None,
                 )
                 if diagnostic and (stopped or receipts[-1]["confirmed_ns"] > 250000000):
                     slow_windows.append((i + 1, event_start, data_path.stat().st_size))
@@ -3055,14 +3176,8 @@ def test_hourly_comparison(stateful_api):
                 if (i + 1) % 10 == 0 and i + 1 < rounds and not will_pause:
                     sampler.offer(i + 1)
         finally:
-            stop.set()
-            # Attribute the end to the last confirmed receipt, excluding
-            # log inspection and work done while stopping the readers.
-            clock.append(
-                clock[0] + receipts[-1]["start_ns"] + receipts[-1]["confirmed_ns"]
-                if receipts and "confirmed_ns" in receipts[-1] and not stopped
-                else time.monotonic_ns()
-            )
+            # Reuse the final confirmation time. Close here on early failure.
+            clock.append(reader_window.close())
         # Do not extend the reader or drain clocks to include the final
         # sample. A late sample cannot act as a pre-stop baseline.
         sampler.join()
@@ -3111,12 +3226,15 @@ def test_hourly_comparison(stateful_api):
     verified = Counter()
     native = NativePhases()
     by_route = defaultdict(NativePhases)
+    admission_samples = dict(normal=Counter(), forced=Counter())
     for i, future in enumerate(futures):
-        times, counts, routes, completions, phases = future.result()
+        times, counts, routes, completions, phases, admissions = future.result()
         kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
+        admission_samples[kind].update(admissions)
         stream = reader_stream(
             completions, clock[0], read_end_ns if isolated else clock[1], period
         )
+        assert stream["started_after_window"] == 0, stream
         streams.append(dict(reader=i, kind=kind, **stream))
         reader_events.append((kind, completions))
         for key, measurements in phases.items():
@@ -3189,6 +3307,7 @@ def test_hourly_comparison(stateful_api):
         latency_bins="lower edges in microseconds, four significant digits",
         native_phases=native.report(),
         native_phases_by_route={k: v.report() for k, v in by_route.items()},
+        admission_by_intent=admission_by_intent(admission_samples, streams),
         reader_period_ns=period,
         data_control_tick_ms=data_control_tick_ms(),
         reader_streams=streams,
