@@ -134,7 +134,7 @@ test "provider registry gateway typed vendor chains preserve HTTP failure policy
         .{ .status = 200, .body = "{\"choices\":[],\"candidates\":[]}" },
         .{ .status = 200, .body = "{", .expected_error = null },
     };
-    for ([_]Provider{ .openai, .openrouter, .ollama, .gemini, .vertex }) |provider| {
+    for ([_]Provider{ .openai, .openrouter, .trustedrouter, .ollama, .gemini, .vertex }) |provider| {
         for (cases) |case| {
             errdefer std.debug.print("typed chain provider={s} status={d} condition={any}\n", .{ @tagName(provider), case.status, case.condition });
             const path = switch (provider) {
@@ -471,6 +471,7 @@ const BackendState = struct {
             .cloudflare => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, cfg.api_key, "CLOUDFLARE_API_TOKEN"),
             .openai => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, cfg.api_key, "OPENAI_API_KEY"),
             .openrouter => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, cfg.api_key, "OPENROUTER_API_KEY"),
+            .trustedrouter => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, cfg.api_key, "TRUSTEDROUTER_API_KEY"),
             .anthropic => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, cfg.api_key, "ANTHROPIC_API_KEY"),
             .gemini => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, cfg.api_key, "GEMINI_API_KEY"),
             else => try common_secrets.SecretValue.initConfig(alloc, cfg.api_key),
@@ -485,7 +486,7 @@ const BackendState = struct {
         state.execution = execution;
         state.request_context = request_context;
         state.provider = switch (cfg.provider) {
-            .cloudflare, .openai, .openrouter, .ollama => blk: {
+            .cloudflare, .openai, .openrouter, .trustedrouter, .ollama => blk: {
                 var provider = openai_provider.Provider.init(alloc, http, state.owned_base_url orelse cfg.url);
                 provider.gateway_id = cfg.gateway_id;
                 break :blk .{ .openai = provider };
@@ -2223,7 +2224,7 @@ test "generating backend tools complete agent conversations across all remote ad
             };
         }
     };
-    for ([_]Provider{ .openai, .openrouter, .ollama, .antfly, .gemini, .vertex }) |provider| {
+    for ([_]Provider{ .openai, .openrouter, .trustedrouter, .ollama, .antfly, .gemini, .vertex }) |provider| {
         const google = provider == .gemini or provider == .vertex;
         const path: []const u8 = switch (provider) {
             .gemini => "/models/m:generateContent",
@@ -2288,7 +2289,7 @@ test "chatgpt disabled factory rejects inference without upstream work" {
     try std.testing.expectError(error.ChatGPTDisabled, executeChainWithOptions(a, &client, &.{.{ .generator = .{ .provider = .chatgpt, .connection_id = "one", .model = "model", .url = "" } }}, .{}, &.{}));
 }
 
-test "generating backend defaults OpenAI and OpenRouter credentials from the store" {
+test "generating backend defaults OpenAI, OpenRouter, and TrustedRouter credentials from the store" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/test-generator-defaults-{d}.json", .{std.Io.Clock.awake.now(io).nanoseconds});
@@ -2306,8 +2307,8 @@ test "generating backend defaults OpenAI and OpenRouter credentials from the sto
             };
         }
     };
-    inline for (.{ Provider.openai, Provider.openrouter }) |provider| {
-        const key = if (provider == .openai) "openai.api_key" else "openrouter.api_key";
+    inline for (.{ Provider.openai, Provider.openrouter, Provider.trustedrouter }) |provider| {
+        const key = @tagName(provider) ++ ".api_key";
         var entry = try store.put(alloc, key, "stored-key");
         defer entry.deinit(alloc);
         var server = try httpx.TestServer.start(alloc, io, &.{.{

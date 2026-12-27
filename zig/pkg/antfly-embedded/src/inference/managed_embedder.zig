@@ -81,6 +81,7 @@ pub const ProviderKind = enum {
     cloudflare,
     openai,
     openrouter,
+    trustedrouter,
     ollama,
     bedrock,
     cohere,
@@ -879,7 +880,7 @@ fn managedEmbeddingCredentialSourceIdentity(
 ) credential_source_identity.CredentialSourceIdentity {
     const Identity = credential_source_identity.CredentialSourceIdentity;
     return switch (entry.provider) {
-        .cloudflare, .openai, .openrouter, .cohere, .gemini, .antfly => credential_source_identity.fromSecretValue(entry.api_key),
+        .cloudflare, .openai, .openrouter, .trustedrouter, .cohere, .gemini, .antfly => credential_source_identity.fromSecretValue(entry.api_key),
         .vertex => Identity.googleAdc(if (entry.credentials_path.len > 0) entry.credentials_path else null),
         // Managed Bedrock currently exposes the process-wide AWS default
         // chain. Profile and web-identity constructors live in the shared
@@ -2501,7 +2502,7 @@ pub const ManagedEmbedder = struct {
             // Reuse model/format ceilings from the actual request executors.
             const max_items: usize = switch (entry.provider) {
                 .cloudflare => 100,
-                .openai, .openrouter, .ollama => 2048, // client invocation ceiling
+                .openai, .openrouter, .trustedrouter, .ollama => 2048, // client invocation ceiling
                 .cohere => provider_defaults.cohere_max_embedding_batch_size,
                 .bedrock => bedrock_provider.maxBatchSizeForFormat(entry.bedrock_request_format),
                 .gemini, .vertex => vertex_provider.maxEmbeddingBatchSize(entry.google_request_format, entry.model, entry.google_batch_size),
@@ -3316,6 +3317,7 @@ pub fn embeddingSemanticProducerJsonAllocWithOptions(
         .cloudflare => try embeddings_types.cloudflare.baseUrl(alloc, embedder_cfg.account_id, if (embedder_cfg.url.len > 0) embedder_cfg.url else null),
         .openai => try resolveOpenAiBaseUrl(alloc, embedder_cfg),
         .openrouter => try resolveOpenRouterBaseUrl(alloc, embedder_cfg),
+        .trustedrouter => try resolveTrustedRouterBaseUrl(alloc, embedder_cfg),
         .ollama => try resolveOllamaBaseUrl(alloc, embedder_cfg),
         .bedrock => try resolveBedrockEndpoint(alloc, embedder_cfg, region),
         .cohere => try resolveCohereBaseUrl(alloc, embedder_cfg),
@@ -4813,7 +4815,7 @@ fn validateCatalogOwnerSemanticIdentity(
         const endpoint = switch (provider) {
             .cloudflare => try embeddings_types.cloudflare.baseUrl(alloc, embedder_cfg.account_id, if (embedder_cfg.url.len > 0) embedder_cfg.url else null),
             .openai, .ollama => try appendPathIfMissing(alloc, embedder_cfg.url, "/v1"),
-            .openrouter => try normalizeOpenRouterBaseUrl(alloc, embedder_cfg.url),
+            .openrouter, .trustedrouter => try normalizeRouterBaseUrl(alloc, embedder_cfg.url),
             .cohere => try appendPathIfMissing(alloc, embedder_cfg.url, "/v2"),
             .gemini, .vertex => try alloc.dupe(u8, std.mem.trimEnd(u8, embedder_cfg.url, "/")),
             .bedrock => try alloc.dupe(u8, embedder_cfg.url),
@@ -5558,6 +5560,7 @@ const EmbeddingConnection = struct {
             .cloudflare => embeddings_types.cloudflare.baseUrl(alloc, cfg.account_id, self.config.url),
             .openai => resolveOpenAiBaseUrl(alloc, cfg),
             .openrouter => resolveOpenRouterBaseUrl(alloc, cfg),
+            .trustedrouter => resolveTrustedRouterBaseUrl(alloc, cfg),
             .ollama => resolveOllamaBaseUrl(alloc, cfg),
             .cohere => resolveCohereBaseUrl(alloc, cfg),
             .gemini => resolveGeminiBaseUrl(alloc, cfg),
@@ -5747,6 +5750,7 @@ fn buildManagedEmbeddingEntry(
         .cloudflare => try embeddings_types.cloudflare.baseUrl(alloc, embedder_cfg.account_id, if (embedder_cfg.url.len > 0) embedder_cfg.url else null),
         .openai => try resolveOpenAiBaseUrl(alloc, embedder_cfg),
         .openrouter => try resolveOpenRouterBaseUrl(alloc, embedder_cfg),
+        .trustedrouter => try resolveTrustedRouterBaseUrl(alloc, embedder_cfg),
         .ollama => try resolveOllamaBaseUrl(alloc, embedder_cfg),
         .bedrock => try resolveBedrockEndpoint(alloc, embedder_cfg, provider_region),
         .cohere => try resolveCohereBaseUrl(alloc, embedder_cfg),
@@ -5779,6 +5783,7 @@ fn buildManagedEmbeddingEntry(
         .cloudflare => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, embedder_cfg.api_key, "CLOUDFLARE_API_TOKEN"),
         .openai => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, embedder_cfg.api_key, "OPENAI_API_KEY"),
         .openrouter => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, embedder_cfg.api_key, "OPENROUTER_API_KEY"),
+        .trustedrouter => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, embedder_cfg.api_key, "TRUSTEDROUTER_API_KEY"),
         .cohere => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, embedder_cfg.api_key, "COHERE_API_KEY"),
         .gemini => try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, embedder_cfg.api_key, "GEMINI_API_KEY"),
         // `base_url` is the endpoint this embedder will call (explicit, catalog
@@ -6058,6 +6063,7 @@ fn resolveDeclaredEmbeddingDimensions(cfg: EmbeddingRecipe) !?u32 {
             .ollama_embedder_config => null,
             .open_ai_embedder_config => |value| value.dimensions,
             .open_router_embedder_config => |value| value.dimensions,
+            .trusted_router_embedder_config => |value| value.dimensions,
             .bedrock_embedder_config => |value| value.dimension orelse value.dimensions,
             .cohere_embedder_config => null,
             .google_embedder_config => |value| value.dimension,
@@ -6471,6 +6477,7 @@ fn parseEmbedderProvider(embedder: embeddings_types.Config) !ProviderKind {
         .cloudflare => .cloudflare,
         .openai => .openai,
         .openrouter => .openrouter,
+        .trustedrouter => .trustedrouter,
         .ollama => .ollama,
         .bedrock => .bedrock,
         .cohere => .cohere,
@@ -6524,6 +6531,7 @@ fn providerRequestsPerMinuteEnv(provider: ProviderKind) [:0]const u8 {
         .cloudflare => "ANTFLY_CLOUDFLARE_EMBED_REQUESTS_PER_MINUTE",
         .openai => "ANTFLY_OPENAI_EMBED_REQUESTS_PER_MINUTE",
         .openrouter => "ANTFLY_OPENROUTER_EMBED_REQUESTS_PER_MINUTE",
+        .trustedrouter => "ANTFLY_TRUSTEDROUTER_EMBED_REQUESTS_PER_MINUTE",
         .ollama => "ANTFLY_OLLAMA_EMBED_REQUESTS_PER_MINUTE",
         .bedrock => "ANTFLY_BEDROCK_EMBED_REQUESTS_PER_MINUTE",
         .cohere => "ANTFLY_COHERE_EMBED_REQUESTS_PER_MINUTE",
@@ -6538,6 +6546,7 @@ fn providerBurstEnv(provider: ProviderKind) [:0]const u8 {
         .cloudflare => "ANTFLY_CLOUDFLARE_EMBED_BURST",
         .openai => "ANTFLY_OPENAI_EMBED_BURST",
         .openrouter => "ANTFLY_OPENROUTER_EMBED_BURST",
+        .trustedrouter => "ANTFLY_TRUSTEDROUTER_EMBED_BURST",
         .ollama => "ANTFLY_OLLAMA_EMBED_BURST",
         .bedrock => "ANTFLY_BEDROCK_EMBED_BURST",
         .cohere => "ANTFLY_COHERE_EMBED_BURST",
@@ -7923,7 +7932,7 @@ fn embedSparseBatchForTask(alloc: std.mem.Allocator, entry: *const ManagedEmbedd
             try validateSparseBatch(embeddings, texts.len);
             return embeddings;
         },
-        .cloudflare, .openai, .openrouter, .ollama, .bedrock, .cohere, .gemini, .vertex => return error.UnsupportedEmbeddingProvider,
+        .cloudflare, .openai, .openrouter, .trustedrouter, .ollama, .bedrock, .cohere, .gemini, .vertex => return error.UnsupportedEmbeddingProvider,
     }
 }
 
@@ -7956,6 +7965,7 @@ pub fn testTextOnlyManagedProvidersRejectMedia() !void {
 pub fn defaultConnectionEmbeddingURL(alloc: std.mem.Allocator, provider_name: []const u8, location: ?[]const u8, region: ?[]const u8) !?[]const u8 {
     if (std.mem.eql(u8, provider_name, "openai")) return try resolveOpenAiBaseUrl(alloc, .{ .provider = .openai });
     if (std.mem.eql(u8, provider_name, "openrouter")) return try resolveOpenRouterBaseUrl(alloc, .{ .provider = .openrouter });
+    if (std.mem.eql(u8, provider_name, "trustedrouter")) return try resolveTrustedRouterBaseUrl(alloc, .{ .provider = .trustedrouter });
     if (std.mem.eql(u8, provider_name, "ollama")) return try resolveOllamaBaseUrl(alloc, .{ .provider = .ollama });
     if (std.mem.eql(u8, provider_name, "cohere")) return try resolveCohereBaseUrl(alloc, .{ .provider = .cohere });
     if (std.mem.eql(u8, provider_name, "gemini")) return try resolveGeminiBaseUrl(alloc, .{ .provider = .gemini });
@@ -7991,10 +8001,21 @@ fn resolveOpenRouterBaseUrl(alloc: std.mem.Allocator, embedder: embeddings_types
         embeddings_types.openrouter_default_url,
     );
     defer alloc.free(raw);
-    return try normalizeOpenRouterBaseUrl(alloc, raw);
+    return try normalizeRouterBaseUrl(alloc, raw);
 }
 
-fn normalizeOpenRouterBaseUrl(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
+fn resolveTrustedRouterBaseUrl(alloc: std.mem.Allocator, embedder: embeddings_types.Config) ![]u8 {
+    const raw = try resolveConfigString(
+        alloc,
+        if (embedder.url.len > 0) embedder.url else null,
+        "TRUSTEDROUTER_BASE_URL",
+        embeddings_types.trustedrouter_default_url,
+    );
+    defer alloc.free(raw);
+    return try normalizeRouterBaseUrl(alloc, raw);
+}
+
+fn normalizeRouterBaseUrl(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
     // Match model discovery: add /v1 only to a bare origin, preserving gateway paths.
     return try appendPathIfMissing(alloc, std.mem.trimEnd(u8, raw, "/"), "/v1");
 }
@@ -8607,7 +8628,7 @@ fn embedBatchWithEntryForTaskOnce(
     );
     switch (entry.provider) {
         .cloudflare => return try embedBatchWithOpenAiCompatiblePacedChunks(alloc, entry, texts, dims, task_type),
-        .openai, .openrouter, .ollama => {
+        .openai, .openrouter, .trustedrouter, .ollama => {
             if (entry.requests_per_minute > 0 and texts.len > entry.burst) {
                 return try embedBatchWithOpenAiCompatiblePacedChunks(alloc, entry, texts, dims, task_type);
             }
@@ -8976,7 +8997,7 @@ fn openAiCompatiblePacedBatchLimit(entry: *const ManagedEmbeddingEntry) ?usize {
     const burst = @max(@as(usize, 1), @as(usize, @intCast(entry.burst)));
     return switch (entry.provider) {
         .cloudflare => if (entry.requests_per_minute > 0) @min(100, burst) else 100,
-        .openai, .openrouter, .ollama => if (entry.requests_per_minute > 0) burst else null,
+        .openai, .openrouter, .trustedrouter, .ollama => if (entry.requests_per_minute > 0) burst else null,
         else => null,
     };
 }
@@ -10648,6 +10669,22 @@ test "managed embedder openrouter defaults and credential identity stay separate
     const openai = ManagedEmbedder{ .alloc = alloc, .entries = (&openai_entry)[0..1] };
     const openai_key = try openai.queryCacheKey("custom", .principal, "alice", "same query");
     try std.testing.expect(!std.mem.eql(u8, &router_key, &openai_key));
+}
+
+test "managed embedder trustedrouter has its own endpoint, credential, and quota identity" {
+    const alloc = std.testing.allocator;
+    var managed = try ManagedEmbedder.initFromIndexesJson(alloc,
+        \\{"router":{"type":"embeddings","field":"body","dimension":3,"embedder":{"provider":"trustedrouter","model":"openai/text-embedding-3-small"}},"custom":{"type":"embeddings","field":"body","dimension":3,"embedder":{"provider":"trustedrouter","model":"openai/text-embedding-3-small","url":"https://gateway.example/v1/","api_key":"${secret:team.router}"}}}
+    );
+    defer managed.deinit();
+    const router = managed.findQueryEntry("router") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ProviderKind.trustedrouter, router.provider);
+    try std.testing.expectEqualStrings("https://api.trustedrouter.com/v1", router.base_url);
+    try std.testing.expectEqualStrings("trustedrouter.api_key", router.api_key.?.provider_default);
+    const custom = managed.findQueryEntry("custom") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("https://gateway.example/v1", custom.base_url);
+    try std.testing.expectEqualStrings("team.router", custom.api_key.?.secret_ref);
+    try std.testing.expectEqual(provider_limits.Provider.trustedrouter, managedEmbeddingEndpointIdentity(custom).provider);
 }
 
 test "managed embedder openrouter probes dimensions and embeds queries and document batches" {
@@ -13722,6 +13759,7 @@ test "managed embedder text batch limits follow provider model and format contra
         .{ .provider = .ollama, .maximum = 2048 },
         .{ .provider = .openai, .maximum = 2048 },
         .{ .provider = .openrouter, .maximum = 2048 },
+        .{ .provider = .trustedrouter, .maximum = 2048 },
         .{ .provider = .cloudflare, .maximum = 100 },
         .{ .provider = .cohere, .maximum = 96 },
         .{ .provider = .bedrock, .maximum = 1 },

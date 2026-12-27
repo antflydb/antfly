@@ -59,6 +59,11 @@ func NewEmbedderConfig(config any) (*EmbedderConfig, error) {
 		if err := modelConfig.FromOpenRouterEmbedderConfig(v); err != nil {
 			return nil, fmt.Errorf("from openrouter embedder config: %w", err)
 		}
+	case TrustedRouterEmbedderConfig:
+		provider = EmbedderProviderTrustedrouter
+		if err := modelConfig.FromTrustedRouterEmbedderConfig(v); err != nil {
+			return nil, fmt.Errorf("from trustedrouter embedder config: %w", err)
+		}
 	case BedrockEmbedderConfig:
 		provider = EmbedderProviderBedrock
 		if err := modelConfig.FromBedrockEmbedderConfig(v); err != nil {

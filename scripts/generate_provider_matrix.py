@@ -103,6 +103,7 @@ PAGES: dict[str, tuple[str, str]] = {
     "pioneer": ("Pioneer", "pioneer"),
     "serper": ("Serper", "web-search"),
     "tavily": ("Tavily", "web-search"),
+    "trustedrouter": ("TrustedRouter", "trustedrouter"),
     "vertex": ("Google Vertex AI", "google"),
     "you": ("You.com", "web-search"),
 }

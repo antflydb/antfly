@@ -203,6 +203,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   vertex: "Google Cloud Vertex AI",
   cohere: "Cohere",
   openrouter: "OpenRouter",
+  trustedrouter: "TrustedRouter",
   bedrock: "AWS Bedrock",
   mock: "Mock",
   postgres: "PostgreSQL",

@@ -175,7 +175,7 @@ pub fn summaryConfig(a: std.mem.Allocator, base: g.GeneratorConfig, output: usiz
     // These adapters expose JSON-schema output. Other providers receive the
     // same JSON instructions and pass the identical strict parser/validator.
     cfg.response_format_json = switch (cfg.provider) {
-        .antfly, .openai, .openrouter, .ollama, .anthropic, .bedrock => try std.fmt.allocPrint(a, "{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"antfly_context_memory\",\"strict\":true,\"schema\":{s}}}}}", .{summary_schema}),
+        .antfly, .openai, .openrouter, .trustedrouter, .ollama, .anthropic, .bedrock => try std.fmt.allocPrint(a, "{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"antfly_context_memory\",\"strict\":true,\"schema\":{s}}}}}", .{summary_schema}),
         else => null,
     };
     return cfg;
@@ -292,7 +292,7 @@ test "context adapter dispatches independent native schema and remote prompted J
         .{ .role = .assistant, .content = .{ .text = "continue" } },
     };
     const destination = g.GeneratorConfig{ .provider = .openai, .model = "main", .url = "https://example.invalid", .max_tokens = 100 };
-    inline for (.{ g.Provider.antfly, .anthropic, .gemini, .bedrock, .apple, .chatgpt, .vertex, .cloudflare, .ollama, .openrouter, .mock, .openai }) |provider| {
+    inline for (.{ g.Provider.antfly, .anthropic, .gemini, .bedrock, .apple, .chatgpt, .vertex, .cloudflare, .ollama, .openrouter, .trustedrouter, .mock, .openai }) |provider| {
         var fake = FakeRunner{ .expected_provider = provider };
         const result = try prepare(a, &fake, .{ .context_window_tokens = 3000, .target_input_tokens = 2000, .reserved_output_tokens = 1000, .summarizer_context_window_tokens = 16000, .summarizer = .{ .provider = provider, .model = "summary", .url = "" } }, &.{.{ .generator = destination }}, &source, .{}, .{});
         try std.testing.expectEqual(@as(usize, 1), fake.calls);

@@ -135,6 +135,10 @@ describe("artifact embedding index configuration", () => {
     expect(config.embedder?.provider).toBe("openrouter");
   });
 
+  it("offers TrustedRouter for managed embedding indexes", () => {
+    expect(indexEmbedderProviders).toContain("trustedrouter");
+  });
+
   it("builds a full-text index over multiple artifact streams", () => {
     expect(
       artifactFullTextIndexConfig("document_text", "document_text_v1", "document_chunks_v1")

@@ -152,6 +152,7 @@ describe("Secrets", () => {
       "Add Anthropic key",
       "Add Gemini key",
       "Add OpenRouter key",
+      "Add TrustedRouter key",
     ]);
     const anthropic = items[0]?.closest("a") ?? items[0]?.querySelector("a");
     expect(anthropic?.getAttribute("href")).toBe("/secrets/new?provider=anthropic.api_key");

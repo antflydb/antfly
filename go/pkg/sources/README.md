@@ -328,7 +328,7 @@ Use a trusted secret manager or a protected file. Never pass a key in argv.
     antfly generators create reasoning --provider openai --model gpt-4.1 --api-key-ref openai.api_key
     grepaf --source docs --ask 'Why was this chosen?' --answer --generator reasoning
 
-For openai, anthropic, gemini and openrouter, the reference must be the
+For openai, anthropic, gemini, openrouter and trustedrouter, the reference must be the
 provider name followed by .api_key. Standalone sends the key to the native
 database secret store, which must be writable. On read-only mounts provision
 the reference through the operator. The agent gets a secret reference.

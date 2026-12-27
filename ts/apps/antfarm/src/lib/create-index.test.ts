@@ -90,6 +90,7 @@ describe("indexEmbedderConfigFromForm", () => {
   it.each([
     { provider: "ollama", model: "nomic-embed-text", url: "http://localhost:11434" },
     { provider: "openai", model: "text-embedding-3-small", api_key: "test-key" },
+    { provider: "trustedrouter", model: "openai/text-embedding-3-small", api_key: "test-key" },
     { provider: "bedrock", model: "amazon.titan-embed-text-v2:0", region: "us-east-1" },
     { provider: "antfly", model: "all-MiniLM-L6-v2" },
   ])("preserves the existing $provider configuration", (config) => {

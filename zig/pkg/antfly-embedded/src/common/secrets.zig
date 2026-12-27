@@ -2245,7 +2245,7 @@ test "bearer auth header cache provider defaults use canonical secrets and obser
     defer deleteFile(path) catch {};
     var store = try FileStore.init(alloc, path);
     defer store.deinit();
-    inline for (.{ "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "COHERE_API_KEY", "ANTFLY_INFERENCE_API_KEY" }) |env_name| {
+    inline for (.{ "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TRUSTEDROUTER_API_KEY", "GEMINI_API_KEY", "COHERE_API_KEY", "ANTFLY_INFERENCE_API_KEY" }) |env_name| {
         var value = try SecretValue.initConfigOrProviderDefault(alloc, null, env_name);
         defer value.deinit(alloc);
         const expected_env = envValueOwned(alloc, env_name);

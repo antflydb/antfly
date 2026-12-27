@@ -3573,6 +3573,7 @@ fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8, visual: bool) 
     const vision_adapter = visual and (std.mem.eql(u8, provider.string, "anthropic") or
         std.mem.eql(u8, provider.string, "bedrock") or
         std.mem.eql(u8, provider.string, "openrouter") or
+        std.mem.eql(u8, provider.string, "trustedrouter") or
         std.mem.eql(u8, provider.string, "cloudflare"));
     if (!known_provider and !vision_adapter) return error.InvalidDocumentExtractionConfig;
     if (object.get("max_tokens")) |value| {

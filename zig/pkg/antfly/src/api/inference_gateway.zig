@@ -1672,7 +1672,7 @@ fn defaultVendorGenerationURL(arena: std.mem.Allocator, provider_name: []const u
     const library = @import("antfly_generating");
     const provider = std.meta.stringToEnum(library.Provider, provider_name) orelse return null;
     return switch (provider) {
-        .openai, .anthropic, .openrouter, .gemini, .ollama, .vertex => library.defaultUrl(provider),
+        .openai, .anthropic, .openrouter, .trustedrouter, .gemini, .ollama, .vertex => library.defaultUrl(provider),
         .bedrock => blk: {
             const env = @import("antfly_platform").env;
             const defaults = @import("antfly_inference_provider_defaults");
@@ -1828,7 +1828,7 @@ fn prepareGeneration(a: std.mem.Allocator, cfg: generating.GeneratorConfig, requ
 
 fn generationAdapterSupportsImages(provider: generating.Provider) bool {
     return switch (provider) {
-        .cloudflare, .openai, .openrouter, .ollama, .antfly, .gemini, .vertex, .bedrock, .anthropic => true,
+        .cloudflare, .openai, .openrouter, .trustedrouter, .ollama, .antfly, .gemini, .vertex, .bedrock, .anthropic => true,
         .apple, .mock, .chatgpt => false,
     };
 }
@@ -1862,7 +1862,7 @@ test "httpx inference gateway image admission is independent of streaming and mo
     const request = try std.json.parseFromSliceLeaky(Json, a,
         \\{"model":"generators/vision","messages":[{"role":"user","content":[{"type":"text","text":"Compare the character sheets"},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,aW1hZ2U="}}]}]}
     , .{});
-    for ([_]generating.Provider{ .gemini, .vertex, .openai, .openrouter, .ollama, .antfly, .bedrock }) |provider| {
+    for ([_]generating.Provider{ .gemini, .vertex, .openai, .openrouter, .trustedrouter, .ollama, .antfly, .bedrock }) |provider| {
         const prepared = try prepareGeneration(a, .{ .provider = provider, .model = "new-vision-model", .url = "https://fixture" }, request, "chat/completions");
         try std.testing.expect(prepared.requirements.images);
         try std.testing.expectEqualStrings("data:image/jpeg;base64,aW1hZ2U=", prepared.messages[0].content.?.parts[1].image_url.url);
@@ -1904,7 +1904,7 @@ fn executeChain(server: anytype, ctx: *httpx.Context, a: std.mem.Allocator, requ
         if (binding.target == .configured) _ = try managedGeneratorTarget(named, cfg, .generate);
         const prepared = try prepareGeneration(p, cfg, candidate, options.operation orelse "generate");
         try named.capabilities(binding.target).require(prepared.requirements);
-        if (cfg.provider != .cloudflare and cfg.provider != .openai and cfg.provider != .openrouter and cfg.provider != .ollama and cfg.provider != .antfly and cfg.provider != .gemini and cfg.provider != .vertex and cfg.provider != .bedrock and cfg.provider != .anthropic) return error.UnsupportedInferenceFeature;
+        if (cfg.provider != .cloudflare and cfg.provider != .openai and cfg.provider != .openrouter and cfg.provider != .trustedrouter and cfg.provider != .ollama and cfg.provider != .antfly and cfg.provider != .gemini and cfg.provider != .vertex and cfg.provider != .bedrock and cfg.provider != .anthropic) return error.UnsupportedInferenceFeature;
     }
     const previous_deadline = ctx.application_deadline_ns;
     const previous_clock = ctx.application_deadline_io;

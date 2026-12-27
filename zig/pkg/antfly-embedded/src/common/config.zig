@@ -3077,7 +3077,7 @@ fn parseInferenceConnectionConfig(alloc: std.mem.Allocator, value: std.json.Valu
         if (cfg.url) |url| {
             if (!validInferenceURL(url)) return error.InvalidConfig;
         } else if (std.mem.eql(u8, cfg.provider, "antfly")) return error.InvalidConfig;
-        const supported = [_][]const u8{ "antfly", "openai", "anthropic", "openrouter", "ollama", "cohere", "gemini", "vertex", "bedrock", "cloudflare", "jev", "elevenlabs", "pioneer" };
+        const supported = [_][]const u8{ "antfly", "openai", "anthropic", "openrouter", "trustedrouter", "ollama", "cohere", "gemini", "vertex", "bedrock", "cloudflare", "jev", "elevenlabs", "pioneer" };
         for (supported) |provider| {
             if (std.mem.eql(u8, cfg.provider, provider)) break;
         } else return error.InvalidConfig;

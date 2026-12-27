@@ -216,3 +216,27 @@ def test_openrouter_index_configuration_round_trips() -> None:
     parsed = CreateEmbeddingsIndexRequest.from_dict(body)
     assert isinstance(parsed.embedder, OpenRouterEmbedderConfig)
     assert parsed.to_dict() == body
+
+
+def test_trustedrouter_index_configuration_round_trips() -> None:
+    from antfly.client_generated.models.create_embeddings_index_request import (
+        CreateEmbeddingsIndexRequest,
+    )
+    from antfly.client_generated.models.trusted_router_embedder_config import (
+        TrustedRouterEmbedderConfig,
+    )
+
+    body = {
+        "type": "embeddings",
+        "field": "body",
+        "embedder": {
+            "provider": "trustedrouter",
+            "model": "openai/text-embedding-3-small",
+            "url": "https://gateway.example/v1",
+            "api_key": "${secret:team.router}",
+            "dimensions": 3,
+        },
+    }
+    parsed = CreateEmbeddingsIndexRequest.from_dict(body)
+    assert isinstance(parsed.embedder, TrustedRouterEmbedderConfig)
+    assert parsed.to_dict() == body

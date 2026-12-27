@@ -19,7 +19,7 @@ info:
     - **Managed Enrichments**: Per-index producers that materialize generated artifacts before indexing; kinds are `chunk`, `embedding`, and `asset`
     - **Asset Producers**: Summaries, extraction, transcription, document extraction, and decisions are produced as `asset` artifacts that chunk and embedding enrichments can consume
     - **Chunking**: Configured on the index or enrichment; the default `fixed` chunker splits by token count, and each document is chunked at most once per write
-    - **Embedding Providers**: Antfly Inference, Ollama, OpenAI, OpenRouter, AWS Bedrock, Google Gemini/Vertex AI, and Cohere
+    - **Embedding Providers**: Antfly Inference, Ollama, OpenAI, OpenRouter, TrustedRouter, AWS Bedrock, Google Gemini/Vertex AI, and Cohere
 
     ## Agents
     - **Retrieval Agent**: Streaming retrieval-augmented generation over Server-Sent Events (`POST /agents/retrieval`)
@@ -3325,6 +3325,7 @@ components:
         - ollama
         - openai
         - openrouter
+        - trustedrouter
         - bedrock
         - cohere
         - anthropic
