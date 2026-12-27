@@ -67,10 +67,14 @@ with `--dependency-manifest`. For each required scope, check
 `recovery_transport.matched_generations` against the inventory. Match
 `inventory_sha256` and `audit_sha256` to the scope's inventory and audit.
 Each `recoveries` row links the restore report and archive to the principal,
-object revision, request and TLS route by digest. The manifest scope's
-`recovery_transport_sha256` commits to the complete receipt. Recollect
-missing, conflicting or expired evidence. Only `verified_clear` allows
-retirement to proceed.
+object revision, request and TLS route by digest. The route digest includes
+the observed signature and downgrade controls when supplied. Across all
+scopes, a pinned ML-DSA public key must have the same parameter set in
+server, mutual TLS client and active issuer roles. Within one deployment
+and run, each named instance must also have a consistent build digest.
+The manifest scope's `recovery_transport_sha256` commits to the complete
+receipt. Recollect missing, conflicting or expired evidence. Only
+`verified_clear` allows retirement to proceed.
 
 Offline fixtures exercise reconciliation. Hosted GCP qualification requires
 an approved isolated restore with the deployed identity and route. A GET

@@ -162,20 +162,36 @@ def _hops(data, plan=False):
     return result
 
 
-def _check_signature_keys(hops):
-    """Bind authenticated key observations after checking all independent pins."""
-    signatures = {}
+def identity_bindings(verified):
+    """Reconcile TLS identities within a plan and across independent fleet scopes."""
+    bindings = {}
 
     def bind(spki, signature, name):
         # The DER key identifies the ML-DSA parameter set regardless of
         # service or role. Other keys can support several TLS schemes.
-        previous = signatures.setdefault(spki, signature)
-        if previous != signature and (
-            previous in _MLDSA_SIGNATURES or signature in _MLDSA_SIGNATURES
-        ):
+        key = ("recovery_tls_spki", spki)
+        family = signature if signature in _MLDSA_SIGNATURES else "other"
+        if bindings.setdefault(key, family) != family:
             raise ValueError(f"conflicting ML-DSA signatures for pinned SPKI on {name}")
 
-    for row in hops:
+    for row in verified["verified_hops"]:
+        # A process can be both client and server. Its build may change
+        # between drills, whereas the key's parameter set never changes.
+        for side in ("client", "server"):
+            instance = row.get(side + "_instance_id")
+            build = row.get(side + "_build_sha256")
+            if instance and build:
+                key = (
+                    "recovery_tls_build",
+                    verified["deployment"],
+                    verified["run_id"],
+                    row[side],
+                    instance,
+                )
+                if bindings.setdefault(key, build) != build:
+                    raise ValueError(
+                        f"conflicting builds for {side}_instance_id on {row['id']}"
+                    )
         if "server_spki_sha256" in row and "server_signature" in row:
             bind(row["server_spki_sha256"], row["server_signature"], row["id"])
         if "mutual_tls" in row:
@@ -184,9 +200,10 @@ def _check_signature_keys(hops):
         # A rejected issuer control makes no positive signature claim.
         if "issuer_rotation" in row and row.get("chain_mldsa87") is True:
             bind(row["issuer_rotation"]["active_spki_sha256"], "ML-DSA-87", row["id"])
+    return bindings
 
 
-def _verified_endpoints(hop, row, instances):
+def _verified_endpoints(hop, row):
     """A shared authority may serve several binaries, leaf keys and protocols."""
     pins = {}
     for field in _DIGESTS:
@@ -226,11 +243,6 @@ def _verified_endpoints(hop, row, instances):
         if not _text(instance) or row.get(field) != instance:
             raise ValueError(f"unverified {field} for {hop['id']}")
         pins[field] = instance
-        side = field.removesuffix("_instance_id")
-        build = pins.get(side + "_build_sha256")
-        key = hop[side], instance
-        if build and instances.setdefault(key, build) != build:
-            raise ValueError(f"conflicting builds for {field} on {hop['id']}")
     return pins
 
 
@@ -450,7 +462,6 @@ def verify(plan, evidence, now=None):
         raise ValueError("expected a positive maximum evidence age")
     now = datetime.now(UTC) if now is None else now
     connections = set()
-    instances = {}
     route_starts = {}
     verified = []
     for name, hop in pinned.items():
@@ -468,15 +479,21 @@ def verify(plan, evidence, now=None):
             raise ValueError(f"stale or future evidence for {name}")
         # A weaker minimum can omit the stricter controls, but evidence
         # supplied for this hop must still describe a consistent experiment.
+        controls = {}
         for control in (
             "mlkem768_rejected",
             "chain_mldsa87",
             "classical_signature_rejected",
         ):
-            if control in row and type(row[control]) is not bool:
+            if control not in row:
+                continue
+            if type(row[control]) is not bool:
                 raise ValueError(f"invalid {control} observation for {name}")
-        if "server_signature" in row and not _text(row["server_signature"]):
-            raise ValueError(f"invalid server_signature observation for {name}")
+            controls[control] = row[control]
+        if "server_signature" in row:
+            if not _text(row["server_signature"]):
+                raise ValueError(f"invalid server_signature observation for {name}")
+            controls["server_signature"] = row["server_signature"]
         # The normalized collector can also report a signature when only
         # key exchange is pinned. Do not accept contradictory controls.
         if (
@@ -520,26 +537,29 @@ def verify(plan, evidence, now=None):
                 "policy": policy,
                 "observed_at": row["observed_at"],
                 "key_exchange": group,
+                **controls,
                 **cipher,
-                **_verified_endpoints(hop, row, instances),
+                **_verified_endpoints(hop, row),
                 **_mutual_tls(hop, row),
                 **_issuer_rotation(hop, row, observed),
             }
         )
         if probe := hop.get("probe_id"):
             route_starts[probe] = max(route_starts.get(probe, observed), observed)
-    _check_signature_keys(actual.values())
-    # Build and instance pins have now been validated on both plan and observation.
-    proxies = string_set(plan.get("proxies", []))
-    _check_paths(pinned.values(), proxies)
-    requests = _service_requests(plan, pinned, actual, proxies, route_starts, now)
-    return {
+    result = {
         "version": 1,
         "deployment": plan["deployment"],
         "run_id": plan["run_id"],
         "verified_hops": verified,
-        **({"verified_requests": requests} if requests else {}),
     }
+    identity_bindings(result)
+    # Build and instance pins have now been validated on both plan and observation.
+    proxies = string_set(plan.get("proxies", []))
+    _check_paths(pinned.values(), proxies)
+    requests = _service_requests(plan, pinned, actual, proxies, route_starts, now)
+    if requests:
+        result["verified_requests"] = requests
+    return result
 
 
 def _read_input(pins):

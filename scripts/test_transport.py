@@ -15,6 +15,7 @@
 
 """Qualification checks for trusted, normalized TLS collector evidence."""
 
+import hashlib
 import json
 import sys
 from datetime import UTC, datetime
@@ -985,7 +986,18 @@ def test_offline_recovery_requests_bind_terminating_proxy_legs(recovery_routes):
     ]
 
 
-@pytest.mark.parametrize("change", ["ingress", "service", "time"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ingress",
+        "service",
+        "time",
+        "server_signature",
+        "chain_mldsa87",
+        "classical_signature_rejected",
+        "mlkem768_rejected",
+    ],
+)
 def test_archive_route_receipt_keeps_both_tls_legs_and_the_service_observation(
     recovery_routes, change
 ):
@@ -1005,12 +1017,146 @@ def test_archive_route_receipt_keeps_both_tls_legs_and_the_service_observation(
         origin["key_exchange"] = "SecP384r1MLKEM1024"
     elif change == "service":
         terminal["connection_id"] = "another-service-connection"
-    else:
+    elif change == "time":
         terminal["server_request"]["observed_at"] = "2026-12-17T11:59:21Z"
+    else:
+        origin[change] = "ML-DSA-87" if change == "server_signature" else False
     after = digests()
     assert {key for key in before if before[key] != after[key]} == {
         "storage.googleapis.com"
     }
+
+
+@pytest.mark.parametrize(
+    "claim,conflict",
+    [
+        ("compatible", False),
+        ("leaf", True),
+        ("mutual_tls", True),
+        ("issuer_rotation", True),
+        ("no_chain_claim", False),
+        ("different_key", False),
+        ("instance", True),
+        ("independent_deployment", False),
+        ("later_build", False),
+        ("later_signature", True),
+    ],
+)
+def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
+    tmp_path, rotation, mutual_tls, claim, conflict
+):
+    import verify_key_retirement_evidence as fleet
+    from recovery import cloudtrail, gcs_transport
+    from recovery.authority import pin_file
+    from test_verify_aws_storage_encryption import s3_transport_fixture
+    from test_verify_gcs_backup_recovery import gcs_transport_documents
+
+    # The independently approved routes have distinct archives, request
+    # IDs and principals. Only their TLS identity claims can conflict.
+    when = "2026-12-17T11:59:10Z"
+    scope = dict(deployment="offline", run_id="restore-1")
+    reports, results = {}, {}
+
+    def check(provider, verifier, report, plan, events, records=None):
+        def pin(label, doc):
+            path = tmp_path / f"{provider}-{label}.json"
+            path.write_text(json.dumps(doc))
+            return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+        config = dict(
+            deployment=plan["deployment"],
+            run_id=plan["run_id"],
+            inventory_sha256="1" * 64,
+            audit_sha256="2" * 64,
+        )
+        config["plan"], config["plan_sha256"] = pin("plan", plan)
+        config["evidence"], config["evidence_sha256"] = pin("events", events)
+        if records:
+            path, digest = pin("trail", dict(Records=records))
+            config["cloudtrail"] = [dict(path=path, sha256=digest)]
+        scan = fleet.FleetEvidence([])
+        _, report["report_sha256"] = pin("report", report)
+        proof = verifier(config, [report], pin_file, NOW, scan.envelope_bindings)
+        assert proof["matched_generations"] == 1
+        assert "client_instance_id" not in json.dumps(proof)
+        reports[provider] = (dict(audit=provider), report, scan)
+        results[provider] = dict(status=fleet.CLEAR, recovery_transport=proof)
+
+    key = (
+        mutual_tls[0]["hops"][1]["mutual_tls"]["client_spki_sha256"]
+        if claim == "mutual_tls"
+        else rotation[0]["hops"][1]["issuer_rotation"]["active_spki_sha256"]
+    )
+    interval = dict(started_at=when, completed_at=when)
+    first = dict(scope, run_id="earlier") if claim.startswith("later") else scope
+    if claim == "independent_deployment":
+        first = dict(scope, deployment="other")
+    gcs = dict(
+        environment="gcs",
+        bucket="backups",
+        object="g",
+        generation="7",
+        **interval,
+        archive=dict(sha256="3" * 64, size_bytes=100),
+        media_request=dict(
+            **first, **interval, request_id_sha256=gcs_transport.request_digest("media")
+        ),
+    )
+    plan, events = gcs_transport_documents(
+        first, when, "storage.googleapis.com:443", "gs://backups/g#7", "media"
+    )
+    for doc in (plan, events):
+        doc["hops"][0].update(
+            server_spki_sha256=key,
+            client="cli",
+            client_instance_id="restore",
+            client_build_sha256="4" * 64,
+        )
+    events["hops"][0]["server_signature"] = (
+        "ML-DSA-87" if claim == "compatible" else "ML-DSA-65"
+    )
+    check(fleet.GCS, gcs_transport.verify, gcs, plan, events)
+
+    s3 = dict(
+        audit="s3-restore",
+        status="verified",
+        environment="s3",
+        **interval,
+        bucket="backups",
+        region="us-west-2",
+        bucket_owner="123456789012",
+        object_key="a",
+        version="v8",
+        verified_recovery_bytes=200,
+        recovery_principal="arn:aws:sts::123456789012:assumed-role/recovery/job",
+        recovery_role_id="AROAEXAMPLERECOVERY",
+        archive=dict(sha256="5" * 64, size_bytes=200),
+        media_request=dict(**scope, **interval),
+    )
+    fixture = s3_transport_fixture(s3, "s3://backups/a?versionId=v8")
+    plan, events = fixture["plan"], fixture["evidence"]
+    for index, doc in enumerate((plan, events)):
+        hop = doc["hops"][0]
+        if claim in ("instance", "later_build", "independent_deployment"):
+            hop.update(client_instance_id="restore", client_build_sha256="6" * 64)
+        elif claim == "mutual_tls":
+            hop["mutual_tls"] = mutual_tls[index]["hops"][1]["mutual_tls"]
+        elif claim in ("issuer_rotation", "no_chain_claim"):
+            hop["issuer_rotation"] = rotation[index]["hops"][1]["issuer_rotation"]
+            if index:
+                hop["chain_mldsa87"] = claim == "issuer_rotation"
+        else:
+            hop["server_spki_sha256"] = "7" * 64 if claim == "different_key" else key
+            if index:
+                hop["server_signature"] = "ML-DSA-87"
+    check(fleet.S3, cloudtrail.verify_s3_recovery, s3, plan, events, fixture["records"])
+
+    status = fleet.fleet_status(["retiring"], reports, results)
+    expected = fleet.UNVERIFIED if conflict else fleet.CLEAR
+    assert status["keys"][0]["status"] == expected
+    for row in results.values():
+        assert row["status"] == expected
+        assert ("recovery_transport" in row) is not conflict
 
 
 @pytest.mark.parametrize("leg", ["origin", "proxy", "terminal"])

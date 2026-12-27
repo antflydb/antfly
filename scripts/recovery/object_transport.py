@@ -201,7 +201,9 @@ def receipt(config, plan, verified, matches, now, bindings):
     oldest = min(hop["observed_at"] for hop in verified["verified_hops"])
     routes = route_digests(verified)
     recoveries = []
-    pending = []
+    # Identity claims can cross providers and plans even when the
+    # downloads share no request IDs or archive bytes.
+    pending = list(transport.identity_bindings(verified).items())
     for request, report, event_sha256 in matches:
         row = recovery_record(routes, request, report, event_sha256)
         recoveries.append(row)
