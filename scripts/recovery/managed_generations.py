@@ -21,6 +21,7 @@ import re
 import stat
 import struct
 from pathlib import Path
+from typing import NamedTuple
 
 from recovery.evidence import file_generation, hash_generation, validate_data_root
 from recovery.key_dependency import (
@@ -35,6 +36,20 @@ from recovery.replica_directories import MANAGED_GENERATION_DIRS as GENERATION_D
 
 class ManagedCoverageError(ValueError):
     """Stable refusal reason shared by local collection and mounted replay."""
+
+
+class SelectorCut(NamedTuple):
+    index: int
+    term: int
+    manifest_sha256: str
+    rotation_sequence: int | None
+
+
+class _SelectorTarget(NamedTuple):
+    voter: Path
+    cohort: str
+    file_id: str
+    cut: SelectorCut
 
 
 GROUP = re.compile(r"group-([1-9][0-9]{0,19})")
@@ -53,7 +68,14 @@ OWNER_LOCKS = {
 }
 SELECTOR = "raft_cohort_selection"
 CAPTURE = "raft_rotation_capture"
-SELECTOR_FIELDS = ("index", "term", "manifest_sha256", "rotation_sequence")
+SELECTOR_FIELDS = SelectorCut._fields
+CURRENT_SELECTOR = "cohort-selection.afse"
+VERIFIED_STATUSES = {
+    "verified",
+    "requires_key",
+    "verified_other_key",
+    "uses_retiring_archive_cipher",
+}
 
 
 def node_group(path):
@@ -135,6 +157,10 @@ def check_voter_binding(item, path):
 
 def managed_snapshot_owners(root, items, base, receipts, snapshot_files):
     """Only a verified ordinary-state aggregate can own managed snapshots."""
+    # A fleet replay has the independent inventory and native receipts, but
+    # need not have access to the volume. Reconcile its selectors there too.
+    if snapshot_files is None:
+        _check_recorded_selectors(root, items, base, receipts)
     covered = set()
     envelopes = {}
     directories = set()
@@ -149,13 +175,7 @@ def managed_snapshot_owners(root, items, base, receipts, snapshot_files):
         state = receipts.get(item["ref"], {}) if receipts is not None else {}
         desc = {"cohort": None, "scope": None, **item["descriptor"]}
         if (
-            state.get("status")
-            not in (
-                "verified",
-                "requires_key",
-                "verified_other_key",
-                "uses_retiring_archive_cipher",
-            )
+            state.get("status") not in VERIFIED_STATUSES
             or state.get("format") != ORDINARY_STATE_FORMAT
             or state.get("expected_sha256") != item["sha256"]
             or state.get("descriptor") != desc
@@ -198,7 +218,26 @@ def managed_snapshot_owners(root, items, base, receipts, snapshot_files):
 
 
 def selector_name(name):
-    return name == "cohort-selection.afse" or name.startswith("cohort-previous-")
+    return name == CURRENT_SELECTOR or name.startswith("cohort-previous-")
+
+
+def selector_cut(row, *, required):
+    """Detached copies can omit a cut. A canonical selector must bind it all."""
+    if not required and not any(key in row for key in SELECTOR_FIELDS):
+        return None
+    if any(key not in row for key in SELECTOR_FIELDS):
+        raise ManagedCoverageError("managed_selector_identity_mismatch")
+    cut = SelectorCut(*(row[key] for key in SELECTOR_FIELDS))
+    numbers = (cut.index, cut.term)
+    if cut.rotation_sequence is not None:
+        numbers += (cut.rotation_sequence,)
+    if (
+        any(type(n) is not int or not 0 < n < 2**64 for n in numbers)
+        or not isinstance(cut.manifest_sha256, str)
+        or not re.fullmatch("[0-9a-f]{64}", cut.manifest_sha256)
+    ):
+        raise ManagedCoverageError("managed_selector_identity_mismatch")
+    return cut
 
 
 def track_managed_member(path):
@@ -274,7 +313,7 @@ def register(receipts, path, item, audit):
         if not selector_name(path.name) or not node_group(path.parent):
             return
         binding = {key: item[key] for key in ("group", "cohort", "file_id")}
-        binding.update((key, audit.get(key)) for key in ("phase", *SELECTOR_FIELDS))
+        binding.update(phase=audit.get("phase"), cut=selector_cut(audit, required=True))
     else:
         binding = item.get("descriptor", {})
     receipt = (fmt, binding)
@@ -324,7 +363,15 @@ def _generation(path, descriptor, generations):
             raise ManagedCoverageError("managed_generation_identity_mismatch")
         _manifest(path, generations, match[2])
         return None
-    if group != node_group(parent.parent):
+    target = _selection_target(path, descriptor)
+    _manifest(path, generations, target.cut.manifest_sha256)
+    return target
+
+
+def _selection_target(path, descriptor):
+    """Join a selector to the physical path implied by its authenticated cut."""
+    parent = path.parent
+    if descriptor["group"] != node_group(parent.parent):
         raise ManagedCoverageError("managed_generation_identity_mismatch")
     cut = descriptor["base_cut"]
     index, term, donor = cut["index"], cut["term"], cut["donor"]
@@ -336,23 +383,75 @@ def _generation(path, descriptor, generations):
     )
     if not match:
         raise ManagedCoverageError("managed_generation_identity_mismatch")
-    _manifest(path, generations, match[match.lastindex])
     rotation = int(match[1]) if match.lastindex == 2 else None
-    return (
+    return _SelectorTarget(
         parent.parent,
         descriptor["cohort"],
         descriptor["file_id"],
-        index,
-        term,
-        match[match.lastindex],
-        rotation,
+        SelectorCut(index, term, match[match.lastindex], rotation),
     )
+
+
+def _check_recorded_selectors(root, items, base, receipts):
+    records = {}
+    for item in items:
+        fmt = item["format"]
+        if fmt not in (SELECTOR, PHYSICAL_FORMAT) or "disposition" in item:
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        if not path.is_relative_to(root):
+            continue
+        if fmt == SELECTOR:
+            if not selector_name(path.name) or not node_group(path.parent):
+                continue
+        elif path.parent.name not in ("cohort-recovery", "cohort-rotation"):
+            continue
+        audit = (receipts or {}).get(item["ref"], {})
+        if audit.get("status") not in VERIFIED_STATUSES:
+            raise ManagedCoverageError("unverified_managed_generation")
+        register(records, path, item, audit)
+    selectors, selected = {}, set()
+    for path, (fmt, binding) in records.items():
+        if fmt == SELECTOR:
+            selectors[path] = binding
+        else:
+            selected.add(_selection_target(path, binding))
+    _check_selectors(selectors, selected)
+
+
+def _check_selectors(selectors, selected):
+    for path, pin in selectors.items():
+        old = PREVIOUS.fullmatch(path.name)
+        if pin["group"] != node_group(path.parent) or (
+            path.name != CURRENT_SELECTOR and (not old or old[1] != pin["cohort"])
+        ):
+            raise ManagedCoverageError("managed_selector_identity_mismatch")
+        if pin["phase"] != "selected":
+            raise ManagedCoverageError("managed_selector_fenced")
+        target = _SelectorTarget(path.parent, pin["cohort"], pin["file_id"], pin["cut"])
+        if target not in selected:
+            raise ManagedCoverageError("missing_managed_selector_target")
+
+    # A crash between retainSelector and publication leaves the same valid
+    # old marker at both names. Only an advancing successor proves cutover.
+    for path, pin in selectors.items():
+        if path.name == CURRENT_SELECTOR:
+            continue
+        current = selectors.get(path.with_name(CURRENT_SELECTOR))
+        if (
+            not current
+            or current["cohort"] == pin["cohort"]
+            or current["file_id"] == pin["file_id"]
+            or current["cut"].index <= pin["cut"].index
+            or current["cut"].term < pin["cut"].term
+        ):
+            raise ManagedCoverageError("managed_selector_publication_incomplete")
 
 
 def check_managed_generations(generations, receipts):
     """Apply identical coverage rules to a stopped source and a mounted restore."""
     selected = set()
-    targets = set()
+    selectors = {}
     for path, version in generations.items():
         parent = path.parent
         name = path.name
@@ -397,35 +496,9 @@ def check_managed_generations(generations, receipts):
             _required(
                 receipts, path, MANAGED_PRIMARY_FORMAT, "unverified_managed_primary"
             )
-        elif selector_name(name) and (group := node_group(parent)):
-            pin = _required(receipts, path, SELECTOR, "unverified_managed_selector")
-            old = PREVIOUS.fullmatch(name)
-            if pin["group"] != group or (
-                name != "cohort-selection.afse" and (not old or old[1] != pin["cohort"])
-            ):
-                raise ManagedCoverageError("managed_selector_identity_mismatch")
-            if pin["phase"] != "selected":
-                raise ManagedCoverageError("managed_selector_fenced")
-            if old and parent / "cohort-selection.afse" not in generations:
-                raise ManagedCoverageError("managed_selector_publication_incomplete")
-            sequence = pin["rotation_sequence"]
-            if (
-                any(
-                    type(pin[key]) is not int or not 0 < pin[key] < 2**64
-                    for key in ("index", "term")
-                )
-                or sequence is not None
-                and (type(sequence) is not int or not 0 < sequence < 2**64)
-                or not isinstance(pin["manifest_sha256"], str)
-            ):
-                raise ManagedCoverageError("managed_selector_identity_mismatch")
-            targets.add(
-                (
-                    parent,
-                    pin["cohort"],
-                    pin["file_id"],
-                    *(pin[key] for key in SELECTOR_FIELDS),
-                )
+        elif selector_name(name) and node_group(parent):
+            selectors[path] = _required(
+                receipts, path, SELECTOR, "unverified_managed_selector"
             )
         elif name.startswith(".cohort-selection") and node_group(parent):
             if name != ".cohort-selection.lock":
@@ -438,8 +511,7 @@ def check_managed_generations(generations, receipts):
                 require_idle(path, version)
         elif owner_lock(path):
             require_idle(path, version)
-    if targets - selected:
-        raise ManagedCoverageError("missing_managed_selector_target")
+    _check_selectors(selectors, selected)
 
 
 def check_directory(generations, base, members, by_ref):

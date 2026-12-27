@@ -241,7 +241,7 @@ class Retained:
         self.rows[ref] = dict(status="verified", **receipt)
         return self.items[-1]
 
-    def generation(self, role, index, cohort="ca" * 32, file_id="ab" * 16):
+    def generation(self, role, index, cohort="ca" * 32, file_id="ab" * 16, *, term=2):
         manifest = f"sealed-{index}".encode()
         seal = hashlib.sha256(manifest).hexdigest()
         ordinary = role == "ordinary"
@@ -252,7 +252,7 @@ class Retained:
         elif ordinary:
             root = self.node
         else:
-            root = self.node / f"cohort-recovery/cut-{index}-2-5-{seal}"
+            root = self.node / f"cohort-recovery/cut-{index}-{term}-5-{seal}"
         files = {
             "raft-log/state-wal/directory.key": b"wal",
             "managed-apply/data-apply-store/directory.key": b"sentinel",
@@ -263,7 +263,7 @@ class Retained:
         if not ordinary:
             files.update({"cohort.manifest": manifest, "primary.aflite": b"private"})
             descriptor.update(
-                base_cut=dict(index=index, term=2, donor=5),
+                base_cut=dict(index=index, term=term, donor=5),
                 cohort=cohort,
                 file_id=file_id,
             )
@@ -301,7 +301,7 @@ class Retained:
                 dict(
                     phase="selected",
                     index=index,
-                    term=2,
+                    term=term,
                     manifest_sha256=seal,
                     rotation_sequence=None,
                 ),
@@ -557,6 +557,96 @@ def test_managed_generation_rotated_predecessor_and_active_target(tmp_path):
     selector["rotation_sequence"] = 1
     with pytest.raises(ValueError, match="missing_managed_selector_target"):
         retained.verify(False)
+
+
+def _check_selector_recovery(retained, mode):
+    if mode == "inventory":
+        # Fleet replay has only the pinned inventory and CLI receipts. It
+        # must reach the same decision without opening the stopped volume.
+        return collector.raft_snapshot_members(
+            retained.root, retained.items, retained.root, receipts=retained.rows
+        )
+    return retained.verify(mode == "mounted")
+
+
+@pytest.mark.parametrize("mode", ["stopped", "mounted", "inventory"])
+def test_interrupted_managed_selector_publication_blocks_retirement(tmp_path, mode):
+    retained = Retained(tmp_path)
+    retained.generation("previous", 4)
+    previous = retained.items[-1]
+    retained.generation("current", 7, cohort="ef" * 32, file_id="ba" * 16)
+    current = retained.items[-1]
+    path = retained.root / current["path"]
+    successor = path.read_bytes(), current.copy(), retained.rows[current["ref"]]
+
+    # retainSelector has durably saved the prior marker and both encrypted
+    # generations exist. A crash precedes publication of the new selector.
+    path.write_bytes((retained.root / previous["path"]).read_bytes())
+    for key in ("sha256", "cohort", "file_id"):
+        current[key] = previous[key]
+    retained.rows[current["ref"]] = retained.rows[previous["ref"]].copy()
+    with pytest.raises(ValueError, match="managed_selector_publication_incomplete"):
+        _check_selector_recovery(retained, mode)
+
+    # A retry must publish a distinct, later owner without discarding the
+    # retained predecessor or prematurely crediting a staged generation.
+    path.write_bytes(successor[0])
+    current.update(successor[1])
+    retained.rows[current["ref"]] = successor[2]
+    _check_selector_recovery(retained, mode)
+
+
+@pytest.mark.parametrize("mode", ["stopped", "mounted", "inventory"])
+@pytest.mark.parametrize(
+    "fault", ["older_cut", "older_term", "same_file", "same_cohort"]
+)
+def test_managed_selector_requires_successor_of_every_retained_cut(
+    tmp_path, mode, fault
+):
+    retained = Retained(tmp_path)
+    retained.generation("previous", 6)
+    retained.generation("previous", 3, cohort="14" * 32, file_id="53" * 16)
+    retained.generation(
+        "current",
+        5 if fault == "older_cut" else 7,
+        cohort=("ca" if fault == "same_cohort" else "ef") * 32,
+        file_id=("ab" if fault == "same_file" else "ba") * 16,
+        term=1 if fault == "older_term" else 2,
+    )
+    with pytest.raises(ValueError, match="managed_selector_publication_incomplete"):
+        _check_selector_recovery(retained, mode)
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("fenced", "managed_selector_fenced"),
+        ("missing_sequence", "managed_selector_identity_mismatch"),
+        ("rotated", "missing_managed_selector_target"),
+        ("destroyed", "missing_managed_selector_target"),
+        ("unverified", "unverified_managed_generation"),
+    ],
+)
+def test_retirement_replays_the_selected_generation_offline(tmp_path, fault, reason):
+    retained = Retained(tmp_path)
+    _, item = retained.generation("current", 7)
+    selector = retained.rows[retained.items[-1]["ref"]]
+    # A different location's audit must be replayable without its mount.
+    retained.node.rename(tmp_path / "offline")
+    _check_selector_recovery(retained, "inventory")
+    if fault == "fenced":
+        selector["phase"] = "fenced"
+    elif fault == "missing_sequence":
+        del selector["rotation_sequence"]
+    elif fault == "rotated":
+        selector["rotation_sequence"] = 1
+    elif fault == "destroyed":
+        item["disposition"] = "destroyed"
+        retained.rows[item["ref"]]["status"] = "destruction_confirmed"
+    else:
+        retained.rows[item["ref"]]["status"] = "unverified"
+    with pytest.raises(ValueError, match=reason):
+        _check_selector_recovery(retained, "inventory")
 
 
 @pytest.mark.parametrize(

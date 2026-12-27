@@ -4088,6 +4088,7 @@ def test_same_lite_file_requires_one_key_and_identity(inventories, tmp_path, fie
         ("raft_physical_generation", "stream_envelope"),
         ("raft_ordinary_state", "stream_envelope"),
         ("raft_cohort_selection", "phase"),
+        ("raft_cohort_selection", "selector_cut"),
         ("raft_rotation_capture", "sequence"),
         ("raft_managed_primary", "role"),
         ("raft_managed_primary", "envelope_cipher"),
@@ -4189,6 +4190,10 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         )
         if fmt == "raft_cohort_selection":
             row["phase"] = "selected"
+            if change == "selector_cut":
+                row.update(
+                    index=3, term=2, manifest_sha256="ba" * 32, rotation_sequence=1
+                )
         if fmt in evidence.RAFT_DIRECTORY_FORMATS and change.endswith("_ciphers"):
             row.update(
                 files=32,
@@ -4311,6 +4316,8 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         row[change][counter] += 1
     elif change == "phase":
         row["phase"] = "fenced"
+    elif change == "selector_cut":
+        row["rotation_sequence"] = 2
     elif change == "sequence":
         row["sequence"] = item["sequence"] = 2
     elif change == "dependency":

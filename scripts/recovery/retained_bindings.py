@@ -46,6 +46,7 @@ from .key_dependency import (
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
 )
+from .managed_generations import SELECTOR, selector_cut
 from .manifest_trust import policy_binding, trust_pin
 from .retained_inventory import (
     ARTIFACT_ROOTS,
@@ -335,7 +336,7 @@ def raft_binding(copy):
         }
     else:
         identity = {field: copy[field] for field in RAFT_ARTIFACT_FIELDS[fmt]}
-        if fmt == "raft_cohort_selection":
+        if fmt == SELECTOR:
             identity["phase"] = copy["phase"]
         wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
     return fmt, identity, wrappers
@@ -551,6 +552,11 @@ def local_copy_bindings(copy):
     if fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS:
         digest = copy["expected_sha256"]
         yield digest, raft_binding(copy)
+        if fmt == SELECTOR:
+            # The same authenticated marker cannot select different physical
+            # generations on independent recovery mounts or archived mirrors.
+            if cut := selector_cut(copy, required=False):
+                yield ("raft_selector_cut", digest), cut
         if fmt in RAFT_DIRECTORY_FORMATS:
             for name in (*RAFT_DIRECTORY_SCANS, "files"):
                 if name in copy:
