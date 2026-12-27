@@ -3933,7 +3933,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const artifact_store = donor.server.snapshot_store.?;
     const mislabelled = try peer.checkpointManifest(a, fetch.group_id, fetch.from, meta, ciphertext.len, snapshot_transfer.digest(ciphertext));
     try std.testing.expectEqual(cohort_offer.generation, mislabelled.id);
-    try artifact_store.vtable.begin_chunked_snapshot.?(artifact_store.ptr, mislabelled.manifest, &cohort_id);
+    try artifact_store.vtable.begin_chunked_snapshot.?(artifact_store.ptr, mislabelled.manifest, &cohort_id, .signed_cohort);
     try artifact_store.vtable.put_snapshot_chunk.?(artifact_store.ptr, &cohort_id, mislabelled.id, 0, ciphertext);
     var misplaced = try artifact_store.vtable.commit_chunked_snapshot.?(artifact_store.ptr, a, &cohort_id, mislabelled.id, false);
     defer if (misplaced) |*value| value.deinit(a);

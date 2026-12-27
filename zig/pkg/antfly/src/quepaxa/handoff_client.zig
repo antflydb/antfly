@@ -15,6 +15,7 @@
 
 //! Read a sealed predecessor from an old replica using a receiver-specific key.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const http = @import("antfly_local_sources").common_http_http_common;
 const operation = @import("antfly_local_sources").api_operation;
 
@@ -75,7 +76,7 @@ pub const SnapshotResume = struct {
         std.mem.writeInt(u64, encoded[72..80], state.total, .little);
         std.mem.writeInt(u64, encoded[80..88], state.offset, .little);
         std.crypto.hash.Blake3.hash(encoded[0..88], encoded[88..], .{});
-        var marker = try self.dir.createFileAtomic(io, self.name, .{ .replace = true });
+        var marker = try self.dir.createFileAtomic(io, self.name, .{ .permissions = snapshot_files.permissions, .replace = true });
         defer marker.deinit(io);
         try marker.file.writeStreamingAll(io, &encoded);
         try marker.file.sync(io);
@@ -788,15 +789,22 @@ test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
     }
     const progress = SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 11);
     {
-        const file = try tmp.dir.createFile(io, "partial", .{ .read = true });
+        const file = try snapshot_files.create(io, tmp.dir, "partial", .preserve);
         defer file.close(io);
         try std.testing.expectError(error.HandoffUnavailable, client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
         try std.testing.expectEqual(@as(u64, 16), (try progress.load(io)).?.offset);
         try std.testing.expect(try SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 12).load(io) == null);
         try std.testing.expect(try SnapshotResume.learner(tmp.dir, "marker", @splat(9), 11).load(io) == null);
+        if (@import("builtin").os.tag != .windows) {
+            try std.testing.expect((try file.stat(io)).permissions.toMode() & 0o077 == 0);
+            try std.testing.expect((try tmp.dir.statFile(io, "marker", .{})).permissions.toMode() & 0o077 == 0);
+            try file.setPermissions(io, .fromMode(0o644));
+        }
     }
-    const file = try tmp.dir.openFile(io, "partial", .{ .mode = .read_write });
+    const file = try snapshot_files.create(io, tmp.dir, "partial", .preserve);
     defer file.close(io);
+    if (@import("builtin").os.tag != .windows)
+        try std.testing.expect((try file.stat(io)).permissions.toMode() & 0o077 == 0);
     try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
     try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
     try std.testing.expectEqual(@as(usize, 3), donor.calls);

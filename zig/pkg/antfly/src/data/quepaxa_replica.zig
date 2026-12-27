@@ -16,6 +16,7 @@
 //! Local lifecycle of a table voter. The data server owns the listener,
 //! placement authority, and the shared application and storage owners.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../common/http/mod.zig");
@@ -369,7 +370,7 @@ pub fn Replica(comptime voters: usize) type {
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 if (image) |encoded|
                     try file.writeStreamingAll(io, encoded)
@@ -582,7 +583,7 @@ pub fn Replica(comptime voters: usize) type {
             const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
             defer pin.deinit();
             const dir = self.genesis.dir;
-            const file = try dir.createFile(io, learner_source_partial, .{ .read = true });
+            const file = try snapshot_files.create(io, dir, learner_source_partial, .replace);
             defer file.close(io);
             defer dir.deleteFile(io, learner_source_partial) catch {};
             try pin.writeFile(io, file, self.peer.config.key, staged_snapshot_limit);
@@ -617,7 +618,7 @@ pub fn Replica(comptime voters: usize) type {
             defer a.free(marker);
             const digest = try plan.digest();
             const progress = @import("../quepaxa/handoff_client.zig").SnapshotResume.learner(dir, marker, digest, index);
-            const file = try dir.createFile(io, partial, .{ .read = true, .truncate = false });
+            const file = try snapshot_files.create(io, dir, partial, .preserve);
             defer file.close(io);
             if (!try donor.resumeLearnerSnapshot(a, io, file, index, digest, progress))
                 return error.ApplicationSnapshotUnavailable;
@@ -699,7 +700,7 @@ pub fn Replica(comptime voters: usize) type {
             stage.rewrite = try pinned.prepare(a, &stage.journal, Peer.archiveCompaction(anchor, key));
             errdefer stage.rewrite.deinit();
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 switch (image) {
                     .pinned => |pin| try pin.writeRetainedFile(io, file, key, staged_snapshot_limit, &stage.rewrite.log),
@@ -807,7 +808,7 @@ pub fn Replica(comptime voters: usize) type {
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 if (!try donor.history.downloadSnapshot(a, io, file)) return error.ApplicationSnapshotUnavailable;
                 try file.sync(io);
@@ -1342,7 +1343,7 @@ pub fn Replica(comptime voters: usize) type {
             }
             try self.genesis.finish(&self.log, &self.checkpoint);
             if (admission_dir) |dir| {
-                const file = try dir.createFile(io, marker, .{ .truncate = false });
+                const file = try snapshot_files.create(io, dir, marker, .preserve);
                 defer file.close(io);
                 try file.sync(io);
                 try fs.syncDirectoryHandlePortable(io, dir);
@@ -1468,12 +1469,13 @@ pub fn Replica(comptime voters: usize) type {
                 try self.native_policy.requireSource(io, source, name);
                 // Copy to a private inode so damage to a retired archive
                 // cannot modify this voter's recovery package.
-                std.Io.Dir.copyFile(source, name, self.genesis.dir, name, io, .{ .replace = false }) catch |err| switch (err) {
+                std.Io.Dir.copyFile(source, name, self.genesis.dir, name, io, .{ .permissions = snapshot_files.permissions, .replace = false }) catch |err| switch (err) {
                     error.PathAlreadyExists => {},
                     else => return err,
                 };
                 const file = try self.genesis.dir.openFile(io, name, .{ .follow_symlinks = false });
                 defer file.close(io);
+                _ = try snapshot_files.stagingSize(io, file);
                 try file.sync(io);
                 try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, self.genesis.dir);
                 return Peer.archiveCompaction(anchor, peer.key);
@@ -1525,7 +1527,7 @@ pub fn Replica(comptime voters: usize) type {
             if (!required and (donor.history_epoch == null or input.retained != null or input.retained_root != null))
                 return null;
             const progress = try self.successorSnapshotProgress(input);
-            const file = try dir.createFile(io, staged_snapshot_partial, .{ .read = true, .truncate = input.application_snapshot != null });
+            const file = try snapshot_files.create(io, dir, staged_snapshot_partial, if (input.application_snapshot != null) .replace else .preserve);
             defer file.close(io);
             if (input.application_snapshot) |provided| {
                 try progress.clear(io);
@@ -1711,7 +1713,7 @@ pub fn Replica(comptime voters: usize) type {
                 if (!try checkpoint.canRestoreSnapshot()) return false;
             }
             const progress = try self.successorSnapshotProgress(input);
-            const file = try dir.createFile(io, staged_snapshot_partial, .{ .read = true, .truncate = false });
+            const file = try snapshot_files.create(io, dir, staged_snapshot_partial, .preserve);
             defer file.close(io);
             const downloaded = donor.resumeApplicationSnapshot(a, io, file, input.cut.index, progress) catch |err| switch (err) {
                 error.HandoffUnavailable, error.UnknownPeer, error.ConnectionRefused, error.Timeout => return false,

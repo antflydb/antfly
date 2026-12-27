@@ -17,6 +17,7 @@
 //! Each output must tolerate replay at the same group, original epoch and
 //! index. The directory and every output form one application recovery unit.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const builtin = @import("builtin");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const raft = @import("raft_engine");
@@ -131,7 +132,7 @@ pub const CheckpointedApply = struct {
                     return error.PathAlreadyExists;
                 } else |err| if (err != error.FileNotFound) return err;
                 const format: results_mod.JournalFormat = if (obs.compact_tags == null) .legacy else .compact;
-                const file = try dir.createFile(io, results_mod.Results.filenameFor(format), .{ .read = true, .truncate = false });
+                const file = try snapshot_files.create(io, dir, results_mod.Results.filenameFor(format), .preserve);
                 self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application, .base_index = base_index, .format = format };
                 if (try file.length(io) != 0) return error.ExistingApplicationResults;
                 try file.sync(io);
@@ -577,7 +578,8 @@ pub const CheckpointedApply = struct {
         }
         if (results.archive != null) return error.WrongApplicationHistory;
         const length = try results.prefixBytes(try std.math.add(u64, index, @intFromBool(self.resume_result)));
-        if (try results.file.length(self.io) == length) reuse: {
+        const stat = try results.file.stat(self.io);
+        if (stat.size == length and snapshot_files.canLink(stat)) reuse: {
             try results.file.sync(self.io);
             const name = results_mod.Results.filenameFor(results.format);
             std.Io.Dir.hardLink(self.dir, name, target, name, self.io, .{}) catch |err| switch (err) {
@@ -603,7 +605,7 @@ pub const CheckpointedApply = struct {
     }
 
     fn copyJournalRange(self: *const CheckpointedApply, target: std.Io.Dir, source: std.Io.File, name: []const u8, start: usize, end: usize, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
-        var file = try target.createFileAtomic(self.io, name, .{ .replace = true });
+        var file = try target.createFileAtomic(self.io, name, .{ .permissions = snapshot_files.permissions, .replace = true });
         defer file.deinit(self.io);
         var buffer: [16 * 1024]u8 = undefined;
         var offset = start;
@@ -753,7 +755,7 @@ pub const CheckpointedApply = struct {
     /// per digest. The attester still checks which plan the WAL sealed.
     pub fn recordVerifiedRaftReturnImage(self: *const CheckpointedApply, plan_digest: [32]u8) !void {
         const name = returnImageRecordName(plan_digest);
-        var atomic = try self.dir.createFileAtomic(self.io, &name, .{ .replace = false });
+        var atomic = try self.dir.createFileAtomic(self.io, &name, .{ .permissions = snapshot_files.permissions, .replace = false });
         defer atomic.deinit(self.io);
         try atomic.file.writeStreamingAll(self.io, &plan_digest);
         try atomic.file.sync(self.io);
@@ -806,7 +808,7 @@ pub const CheckpointedApply = struct {
         }
         const digest_at = bytes.len - 32;
         std.crypto.hash.Blake3.hash(bytes[0..digest_at], bytes[digest_at..][0..32], .{});
-        var atomic = try self.dir.createFileAtomic(self.io, filename, .{ .replace = replace });
+        var atomic = try self.dir.createFileAtomic(self.io, filename, .{ .permissions = snapshot_files.permissions, .replace = replace });
         defer atomic.deinit(self.io);
         try atomic.file.writeStreamingAll(self.io, bytes);
         try atomic.file.sync(self.io);

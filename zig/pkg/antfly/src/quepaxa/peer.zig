@@ -17,6 +17,7 @@
 //! recorder mutations share a serialization boundary. Outbound socket work
 //! runs after releasing it, including when a peer calls back concurrently.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const http = @import("antfly_local_sources").common_http_http_common;
 const replicated = @import("../common/replicated_write.zig");
 const route = @import("router.zig").peer_route;
@@ -539,7 +540,7 @@ pub fn Peer(comptime Log: type) type {
             const pin = (try self.handoffSnapshotPin(a, req, limit)) orelse return null;
             defer pin.deinit();
 
-            const file = try dir.createFile(self.io, archive_partial, .{ .read = true });
+            const file = try snapshot_files.create(self.io, dir, archive_partial, .replace);
             errdefer file.close(self.io);
             defer dir.deleteFile(self.io, archive_partial) catch {};
             pin.writeFile(self.io, file, self.config.key, limit) catch |err| switch (err) {

@@ -48,6 +48,10 @@ pub const BatchHandler = struct {
 };
 
 pub const SnapshotStore = struct {
+    /// Selected by the producer or verified peer admission. Never infer
+    /// required protection from bytes supplied by a chunk writer.
+    pub const Payload = enum { ordinary, protected_native, signed_cohort };
+
     ptr: *anyopaque,
     vtable: *const VTable,
 
@@ -55,7 +59,7 @@ pub const SnapshotStore = struct {
         put_snapshot: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator, snapshot_id: []const u8, body: []const u8) anyerror!void,
         get_snapshot: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator, snapshot_id: []const u8) anyerror![]u8,
         release_snapshot: ?*const fn (ptr: *anyopaque, snapshot_id: []const u8) anyerror!void = null,
-        begin_chunked_snapshot: ?*const fn (ptr: *anyopaque, manifest: snapshot_transfer.Manifest, snapshot_id: []const u8) anyerror!void = null,
+        begin_chunked_snapshot: ?*const fn (ptr: *anyopaque, manifest: snapshot_transfer.Manifest, snapshot_id: []const u8, payload: Payload) anyerror!void = null,
         put_snapshot_chunk: ?*const fn (ptr: *anyopaque, snapshot_id: []const u8, generation: snapshot_transfer.Generation, offset: u64, body: []const u8) anyerror!void = null,
         commit_chunked_snapshot: ?*const fn (
             ptr: *anyopaque,
@@ -126,7 +130,7 @@ pub const SnapshotStore = struct {
         }, bytes, hashing.hasher.finalResult());
         const id = managed_peer.cohortArtifactId(published.id);
         try context.ensureActive();
-        try self.vtable.begin_chunked_snapshot.?(self.ptr, published.manifest, &id);
+        try self.vtable.begin_chunked_snapshot.?(self.ptr, published.manifest, &id, .signed_cohort);
         errdefer self.vtable.abort_chunked_snapshot.?(self.ptr, &id, published.id) catch {};
         // Bounded positional writes go directly into the store's unpublished
         // file. A second read also detects changes to either captured inode.
@@ -314,7 +318,7 @@ pub const HttpServer = struct {
         const generation = published.id;
         const size = manifest.data_len;
         if (!std.mem.eql(u8, &transfer.generation, &generation)) return error.ManagedSnapshotPeerRejected;
-        try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, id);
+        try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, id, .protected_native);
         errdefer store.vtable.abort_chunked_snapshot.?(store.ptr, id, generation) catch {};
         const reader = try source.reader(self.alloc, .{});
         defer reader.deinit();
@@ -532,8 +536,9 @@ pub const HttpServer = struct {
                     &generation,
                     &body_generation,
                 )) return error.SnapshotGenerationMismatch;
-                try self.requireManagedGrant(manifest, generation, req.header(managed_peer.grant_header));
-                try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, snapshot_id);
+                const grant = req.header(managed_peer.grant_header);
+                try self.requireManagedGrant(manifest, generation, grant);
+                try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, snapshot_id, if (grant != null) .protected_native else .ordinary);
                 return try self.textResponse(201, "snapshot upload initialized");
             }
             if (std.mem.eql(u8, operation, "chunk") and req.method == .PUT) {
@@ -919,7 +924,7 @@ test "http server advertises isolated snapshot routes only for complete stores" 
         fn get(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8) ![]u8 {
             return try alloc.alloc(u8, 0);
         }
-        fn begin(_: *anyopaque, _: snapshot_transfer.Manifest, _: []const u8) !void {}
+        fn begin(_: *anyopaque, _: snapshot_transfer.Manifest, _: []const u8, _: SnapshotStore.Payload) !void {}
         fn putChunk(_: *anyopaque, _: []const u8, _: snapshot_transfer.Generation, _: u64, _: []const u8) !void {}
         fn commit(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: snapshot_transfer.Generation, _: bool) !?raft_engine.core.types.Snapshot {
             return null;

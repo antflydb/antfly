@@ -24,6 +24,8 @@ const common = @import("http_common.zig");
 const http_server = @import("http_server.zig");
 const routes = @import("routes.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
+const mapped_fetch = builtin.os.tag != .windows and builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
 const managed_peer = @import("managed_snapshot_peer.zig");
 const CheckpointOffer = @import("managed_cohort.zig").CheckpointOffer;
 const cohort_snapshot = @import("../../data/storage/managed_apply_snapshot.zig");
@@ -1391,6 +1393,7 @@ pub const HttpSnapshotTransport = struct {
             identity_headers,
             encoded_generation,
             transfer_chunk_size,
+            grant != null,
             deadline_ns,
             cancellation,
         );
@@ -1418,6 +1421,7 @@ pub const HttpSnapshotTransport = struct {
         identity_headers: []const common.RequestHeader,
         encoded_generation: [snapshot_transfer.generation_hex_len]u8,
         chunk_size: usize,
+        protected_native: bool,
         deadline_ns: u64,
         cancellation: *common.RequestCancellation,
     ) !void {
@@ -1455,38 +1459,36 @@ pub const HttpSnapshotTransport = struct {
                 while (!ctx.failed.load(.acquire)) {
                     const offset = ctx.next_offset.fetchAdd(ctx.chunk_size, .monotonic);
                     if (offset >= ctx.req.snapshot.data.len) return;
-                    const end = @min(ctx.req.snapshot.data.len, offset + ctx.chunk_size);
-                    var offset_buf: [32]u8 = undefined;
-                    const encoded_offset = std.fmt.bufPrint(&offset_buf, "{d}", .{offset}) catch |err| {
-                        ctx.recordFailure(err);
-                        return;
-                    };
-                    var headers: [8]common.RequestHeader = undefined;
-                    const count = appendTransferHeaders(
-                        &headers,
-                        ctx.identity_headers,
-                        &ctx.generation,
-                        "chunk",
-                        encoded_offset,
-                        null,
-                    );
-                    ctx.transport.executeExpectedSuccessWithAllocator(std.heap.page_allocator, .{
-                        .method = .PUT,
-                        .uri = ctx.uri,
-                        .headers = headers[0..count],
-                        .source_node_id = if (ctx.req.from == 0) null else ctx.req.from,
-                        .content_type = "application/x-antflydb-raft-snapshot-chunk-v2",
-                        .body = ctx.req.snapshot.data[offset..end],
-                        .timeout_ms = ctx.transport.requestTimeoutUntil(ctx.deadline_ns) catch |err| {
-                            ctx.recordFailure(err);
-                            return;
-                        },
-                        .cancellation = ctx.cancellation,
-                    }) catch |err| {
+                    ctx.send(offset) catch |err| {
                         ctx.recordFailure(err);
                         return;
                     };
                 }
+            }
+
+            fn send(ctx: *@This(), offset: usize) !void {
+                const end = @min(ctx.req.snapshot.data.len, offset + ctx.chunk_size);
+                var offset_buf: [32]u8 = undefined;
+                const encoded_offset = try std.fmt.bufPrint(&offset_buf, "{d}", .{offset});
+                var headers: [8]common.RequestHeader = undefined;
+                const count = appendTransferHeaders(
+                    &headers,
+                    ctx.identity_headers,
+                    &ctx.generation,
+                    "chunk",
+                    encoded_offset,
+                    null,
+                );
+                try ctx.transport.executeExpectedSuccessWithAllocator(std.heap.page_allocator, .{
+                    .method = .PUT,
+                    .uri = ctx.uri,
+                    .headers = headers[0..count],
+                    .source_node_id = if (ctx.req.from == 0) null else ctx.req.from,
+                    .content_type = "application/x-antflydb-raft-snapshot-chunk-v2",
+                    .body = ctx.req.snapshot.data[offset..end],
+                    .timeout_ms = try ctx.transport.requestTimeoutUntil(ctx.deadline_ns),
+                    .cancellation = ctx.cancellation,
+                });
             }
         };
         var ctx = Context{
@@ -1502,6 +1504,12 @@ pub const HttpSnapshotTransport = struct {
         if (worker_count == 1) {
             Context.run(&ctx);
         } else {
+            if (protected_native) {
+                // The receiver admits the cipher header before it stages
+                // out-of-order body bytes. Keep the rest of the fan-out.
+                try ctx.send(0);
+                ctx.next_offset.store(chunk_size, .monotonic);
+            }
             var group: std.Io.Group = .init;
             for (0..worker_count) |_| group.async(self.artifact_io, Context.run, .{&ctx});
             group.await(self.artifact_io) catch |err| ctx.recordFailure(err);
@@ -1897,29 +1905,34 @@ pub const HttpSnapshotTransport = struct {
             },
         );
         defer self.alloc.free(staging_path);
+        // Every worker, the digest check, and the eventual mapping use the
+        // same exclusively created inode. Positional writes are disjoint and
+        // all workers are joined before this owner closes the descriptor.
+        const staging = try snapshot_files.create(file_io, .cwd(), staging_path, .exclusive);
         var staging_exists = true;
         defer if (staging_exists) std.Io.Dir.cwd().deleteFile(file_io, staging_path) catch {};
-        {
-            var staging = try fs_paths.createFilePortable(file_io, staging_path, .{ .truncate = true });
-            defer staging.close(file_io);
-            try staging.setLength(file_io, data_len);
+        var staging_open = true;
+        defer if (staging_open) staging.close(file_io);
+        if (comptime mapped_fetch) {
+            // Even a process crash cannot leave a named partial payload.
+            try std.Io.Dir.cwd().deleteFile(file_io, staging_path);
+            staging_exists = false;
+            try fs_paths.syncDirPortable(file_io, self.cfg.root_dir);
         }
+        try staging.setLength(file_io, data_len);
 
         try self.fetchSnapshotChunksToFile(
             fetch_uri,
             encoded_generation,
             chunk_size,
             data_len,
-            staging_path,
+            staging,
             grant,
             file_io,
             deadline_ns,
             cancellation,
         );
 
-        var staging = try std.Io.Dir.cwd().openFile(file_io, staging_path, .{ .mode = .read_write });
-        var staging_open = true;
-        defer if (staging_open) staging.close(file_io);
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var hash_buffer: [256 * 1024]u8 = undefined;
         var hash_offset: u64 = 0;
@@ -1937,9 +1950,7 @@ pub const HttpSnapshotTransport = struct {
         try staging.sync(file_io);
 
         var snapshot: raft_engine.core.types.Snapshot = .{};
-        if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and
-            builtin.os.tag != .freestanding)
-        {
+        if (comptime mapped_fetch) {
             const mapped = try std.posix.mmap(
                 null,
                 data_len,
@@ -1952,12 +1963,6 @@ pub const HttpSnapshotTransport = struct {
             std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
             staging.close(file_io);
             staging_open = false;
-            // POSIX keeps the verified inode alive through the mapping. Finish
-            // every fallible namespace operation before transferring mapping
-            // ownership into Snapshot, leaving no post-transfer error window.
-            try std.Io.Dir.cwd().deleteFile(file_io, staging_path);
-            try fs_paths.syncDirPortable(file_io, self.cfg.root_dir);
-            staging_exists = false;
             const owner = try self.alloc.create(MappedFetchOwner);
             errdefer self.alloc.destroy(owner);
             self.staging_budget.retain();
@@ -1987,11 +1992,11 @@ pub const HttpSnapshotTransport = struct {
             if (read != data_len) return error.SnapshotArtifactTruncated;
             staging.close(file_io);
             staging_open = false;
+            try std.Io.Dir.cwd().deleteFile(file_io, staging_path);
+            staging_exists = false;
+            try fs_paths.syncDirPortable(file_io, self.cfg.root_dir);
+            return snapshot;
         }
-        try std.Io.Dir.cwd().deleteFile(file_io, staging_path);
-        try fs_paths.syncDirPortable(file_io, self.cfg.root_dir);
-        staging_exists = false;
-        return snapshot;
     }
 
     fn fetchSnapshotChunksToFile(
@@ -2000,7 +2005,7 @@ pub const HttpSnapshotTransport = struct {
         encoded_generation: [snapshot_transfer.generation_hex_len]u8,
         chunk_size: usize,
         data_len: usize,
-        staging_path: []const u8,
+        staging: std.Io.File,
         grant: ?[]const u8,
         file_io: std.Io,
         deadline_ns: u64,
@@ -2017,7 +2022,7 @@ pub const HttpSnapshotTransport = struct {
             generation: [snapshot_transfer.generation_hex_len]u8,
             chunk_size: usize,
             data_len: usize,
-            path: []const u8,
+            file: std.Io.File,
             grant: ?[]const u8,
             file_io: std.Io,
             deadline_ns: u64,
@@ -2038,11 +2043,6 @@ pub const HttpSnapshotTransport = struct {
             }
 
             fn run(ctx: *@This()) void {
-                var file = std.Io.Dir.cwd().openFile(ctx.file_io, ctx.path, .{ .mode = .read_write }) catch |err| {
-                    ctx.recordFailure(err);
-                    return;
-                };
-                defer file.close(ctx.file_io);
                 while (!ctx.failed.load(.acquire)) {
                     const offset = ctx.next_offset.fetchAdd(ctx.chunk_size, .monotonic);
                     if (offset >= ctx.data_len) return;
@@ -2091,7 +2091,7 @@ pub const HttpSnapshotTransport = struct {
                         ctx.recordFailure(error.InvalidSnapshotChunkResponse);
                         return;
                     }
-                    file.writePositionalAll(ctx.file_io, response.body, offset) catch |err| {
+                    ctx.file.writePositionalAll(ctx.file_io, response.body, offset) catch |err| {
                         ctx.recordFailure(err);
                         return;
                     };
@@ -2104,7 +2104,7 @@ pub const HttpSnapshotTransport = struct {
             .generation = encoded_generation,
             .chunk_size = chunk_size,
             .data_len = data_len,
-            .path = staging_path,
+            .file = staging,
             .grant = grant,
             .file_io = file_io,
             .deadline_ns = deadline_ns,
@@ -3069,6 +3069,7 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
     const Executor = struct {
         manifest: []const u8,
         payload: []const u8,
+        root: []const u8,
         in_flight: std.atomic.Value(usize) = .init(0),
         peak_in_flight: std.atomic.Value(usize) = .init(0),
         first_wave_ready: std.Io.Event = .unset,
@@ -3123,6 +3124,16 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
                 });
                 const offset = try std.fmt.parseUnsigned(usize, req.header("x-antfly-raft-snapshot-offset") orelse return error.MissingOffset, 10);
                 const length = try std.fmt.parseUnsigned(usize, req.header("x-antfly-raft-snapshot-chunk-length") orelse return error.MissingLength, 10);
+                if (offset == 0 and mapped_fetch) {
+                    // This request is still in flight. No worker should need
+                    // a named scratch file, even before digest verification.
+                    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, self.root, .{ .iterate = true });
+                    defer dir.close(std.testing.io);
+                    var entries = dir.iterate();
+                    while (try entries.next(std.testing.io)) |entry| {
+                        try std.testing.expect(!std.mem.startsWith(u8, entry.name, snapshot_fetch_staging_prefix));
+                    }
+                }
                 if (offset > self.payload.len or length > self.payload.len - offset)
                     return error.InvalidRange;
                 return .{
@@ -3149,7 +3160,7 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
             input_snapshot: raft_engine.core.types.Snapshot,
         ) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try std.testing.expect(input_snapshot.shared_data != null);
+            if (comptime mapped_fetch) try std.testing.expect(input_snapshot.shared_data != null);
             try std.testing.expectEqualSlices(u8, self.expected, input_snapshot.data);
             self.owned_snapshot = input_snapshot;
             self.received = true;
@@ -3160,7 +3171,7 @@ test "v2 fetch uses bounded parallel artifact-backed transfer" {
     defer tmp.cleanup();
     const root_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/snapshot-fetch", .{tmp.sub_path});
     defer std.testing.allocator.free(root_dir);
-    var executor = Executor{ .manifest = encoded_manifest, .payload = payload };
+    var executor = Executor{ .manifest = encoded_manifest, .payload = payload, .root = root_dir };
     var receiver = Receiver{ .expected = payload };
     var transport = try HttpSnapshotTransport.init(std.testing.allocator, .{
         .root_dir = root_dir,

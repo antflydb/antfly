@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const builtin = @import("builtin");
 const platform_sync = @import("antfly_platform").sync;
 const platform_time = @import("antfly_platform").time;
@@ -21,6 +22,17 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const http_server = @import("../transport/http_server.zig");
 const snapshot_transfer = @import("../transport/snapshot_transfer.zig");
+const managed_peer = @import("../transport/managed_snapshot_peer.zig");
+const encrypted_backup = @import("antfly_local_sources").storage_encrypted_backup;
+const Payload = http_server.SnapshotStore.Payload;
+
+// Local file framing, outside the signed wire manifest. The ordinary
+// length encoding is unchanged. Resumed writes inherit the grant's choice
+// without consulting the metadata quorum for each parallel chunk.
+const protected_bit: u32 = 1 << 31;
+comptime {
+    if (snapshot_transfer.max_manifest_bytes >= protected_bit) @compileError("snapshot manifest can overlap its protection flag");
+}
 const raft_engine = @import("raft_engine");
 
 const MappedSnapshotOwner = struct {
@@ -81,6 +93,8 @@ pub const FileSnapshotStore = struct {
         generation: snapshot_transfer.Generation,
         data_offset: u64,
         data_len: u64,
+        protected_native: bool,
+        prefix_ready: bool,
     };
 
     alloc: std.mem.Allocator,
@@ -245,7 +259,7 @@ pub const FileSnapshotStore = struct {
             std.Io.Dir.cwd().deleteFile(io_ctx, staging_path) catch {};
             self.rollbackArtifactReservation(reservation);
         };
-        var file = try fs_paths.createFilePortable(io_ctx, staging_path, .{ .truncate = true });
+        var file = try snapshot_files.create(io_ctx, .cwd(), staging_path, .replace);
         var file_open = true;
         errdefer if (file_open) file.close(io_ctx);
         errdefer std.Io.Dir.cwd().deleteFile(io_ctx, staging_path) catch {};
@@ -327,16 +341,21 @@ pub const FileSnapshotStore = struct {
         ptr: *anyopaque,
         manifest: snapshot_transfer.Manifest,
         snapshot_id: []const u8,
+        payload: Payload,
     ) !void {
         const self: *FileSnapshotStore = @ptrCast(@alignCast(ptr));
         try validateSnapshotId(snapshot_id);
+        if (managed_peer.isCohortArtifact(snapshot_id) != (payload == .signed_cohort) or
+            (payload == .ordinary and managed_peer.reservesArtifactId(snapshot_id)) or
+            (payload == .protected_native and manifest.data_len < encrypted_backup.cipher_prefix_bytes))
+            return error.ManagedSnapshotPeerRejected;
         if (manifest.data_len > self.cfg.max_snapshot_bytes) return error.SnapshotTooLarge;
         const encoded = try snapshot_transfer.encode(self.alloc, manifest);
         defer self.alloc.free(encoded);
         const total_len = std.math.add(u64, @sizeOf(u32) + encoded.len, manifest.data_len) catch
             return error.SnapshotTooLarge;
         self.maybeRunArtifactMaintenance();
-        return self.beginChunkedSnapshotLocked(snapshot_id, encoded, total_len) catch |err| switch (err) {
+        return self.beginChunkedSnapshotLocked(snapshot_id, encoded, total_len, payload == .protected_native) catch |err| switch (err) {
             error.SnapshotArtifactPressure => {
                 self.requestArtifactMaintenance();
                 return err;
@@ -350,6 +369,7 @@ pub const FileSnapshotStore = struct {
         snapshot_id: []const u8,
         encoded: []const u8,
         total_len: u64,
+        protected_native: bool,
     ) !void {
         const lock = self.uploadLock(snapshot_id);
         platform_sync.lockYielding(lock);
@@ -365,20 +385,20 @@ pub const FileSnapshotStore = struct {
         // conditionally abort/release the old generation first. This prevents
         // a delayed begin from rolling a newer upload back to an older
         // manifest after all later chunk requests have been fenced.
-        if (self.readEncodedManifest(self.alloc, path)) |existing| {
+        if (self.readEncodedManifestForPolicy(self.alloc, path, protected_native)) |existing| {
             defer self.alloc.free(existing);
             if (std.mem.eql(u8, existing, encoded)) {
-                var existing_file = try std.Io.Dir.cwd().openFile(io(self), path, .{});
+                const existing_file = try std.Io.Dir.cwd().openFile(io(self), path, .{ .follow_symlinks = false });
                 defer existing_file.close(io(self));
                 // A crash can publish the header before setLength completes.
                 // Only a fully shaped sparse artifact is resumable.
-                if (try existing_file.length(io(self)) == total_len) return;
+                if (try snapshot_files.stagingSize(io(self), existing_file) == total_len) return;
             } else return error.SnapshotGenerationMismatch;
         } else |err| switch (err) {
             error.FileNotFound, error.InvalidSnapshotManifest => {},
             else => return err,
         }
-        if (self.readEncodedManifest(self.alloc, committed_path)) |existing| {
+        if (self.readEncodedManifestForPolicy(self.alloc, committed_path, protected_native)) |existing| {
             defer self.alloc.free(existing);
             if (!std.mem.eql(u8, existing, encoded))
                 return error.SnapshotGenerationMismatch;
@@ -401,10 +421,11 @@ pub const FileSnapshotStore = struct {
             self.rollbackArtifactReservation(reservation);
         };
 
-        var file = try fs_paths.createFilePortable(io(self), path, .{ .truncate = true });
+        var file = try snapshot_files.create(io(self), .cwd(), path, .replace);
         defer file.close(io(self));
         var encoded_len: [@sizeOf(u32)]u8 = undefined;
-        std.mem.writeInt(u32, &encoded_len, @intCast(encoded.len), .little);
+        const flag: u32 = if (protected_native) protected_bit else 0;
+        std.mem.writeInt(u32, &encoded_len, @as(u32, @intCast(encoded.len)) | flag, .little);
         try file.writePositionalAll(io(self), &encoded_len, 0);
         try file.writePositionalAll(io(self), encoded, encoded_len.len);
         try file.setLength(io(self), total_len);
@@ -430,7 +451,7 @@ pub const FileSnapshotStore = struct {
         const path = try self.transferPath(snapshot_id, ".v2.part");
         defer self.alloc.free(path);
         var committed = false;
-        var file = std.Io.Dir.cwd().openFile(io(self), path, .{ .mode = .read_write }) catch |err| switch (err) {
+        var file = std.Io.Dir.cwd().openFile(io(self), path, .{ .mode = .read_write, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 const committed_path = try self.transferPath(snapshot_id, ".v2");
                 defer self.alloc.free(committed_path);
@@ -440,10 +461,20 @@ pub const FileSnapshotStore = struct {
             else => return err,
         };
         defer file.close(io(self));
-        const header = try self.readArtifactHeader(&file);
+        const header = try self.readArtifactHeader(&file, !committed);
         try requireGeneration(generation, header.generation);
         if (offset > header.data_len or body.len > header.data_len - offset)
             return error.InvalidSnapshotChunkRange;
+        if (header.protected_native) {
+            // The first put must supply the complete cipher discriminator.
+            // A retry cannot split, patch, or downgrade it. Later chunks
+            // may arrive out of order once this gate has passed. Full
+            // authentication still belongs to commit and installation.
+            if (offset == 0) {
+                if (!managed_peer.protected(body)) return error.ManagedSnapshotPeerRejected;
+            } else if (offset < encrypted_backup.cipher_prefix_bytes or !header.prefix_ready)
+                return error.ManagedSnapshotPeerRejected;
+        }
         if (committed) {
             // Committed generations are immutable. An identical chunk is an
             // idempotent retry; a different byte proves the caller is not
@@ -494,12 +525,14 @@ pub const FileSnapshotStore = struct {
         var manifest = identified.manifest;
         errdefer manifest.deinit(alloc);
         const artifact_path = if (publish) staging_path else committed_path;
-        const data_offset = try self.dataOffset(artifact_path);
-        var file = try std.Io.Dir.cwd().openFile(io(self), artifact_path, .{ .mode = .read_write });
+        var file = try std.Io.Dir.cwd().openFile(io(self), artifact_path, .{ .mode = .read_write, .follow_symlinks = false });
         var file_open = true;
         defer if (file_open) file.close(io(self));
-        if (try file.length(io(self)) != data_offset + manifest.data_len)
-            return error.SnapshotArtifactSizeMismatch;
+        const header = try self.readArtifactHeader(&file, publish);
+        try requireGeneration(generation, header.generation);
+        if (header.protected_native and !header.prefix_ready) return error.ManagedSnapshotPeerRejected;
+        if (header.data_len != manifest.data_len) return error.SnapshotArtifactSizeMismatch;
+        const data_offset = header.data_offset;
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var buffer: [256 * 1024]u8 = undefined;
         var read_offset: u64 = 0;
@@ -639,7 +672,7 @@ pub const FileSnapshotStore = struct {
         defer self.alloc.free(path);
         var file = try std.Io.Dir.cwd().openFile(io(self), path, .{});
         defer file.close(io(self));
-        const header = try self.readArtifactHeader(&file);
+        const header = try self.readArtifactHeader(&file, false);
         try requireGeneration(generation, header.generation);
         try self.renewFetchLease(snapshot_id, generation);
         if (offset >= header.data_len) return try alloc.dupe(u8, &.{});
@@ -1046,26 +1079,31 @@ pub const FileSnapshotStore = struct {
     /// and a fixed amount of I/O. Chunk requests do not need to allocate or
     /// decode the full manifest; begin/commit remain the validation points for
     /// its checksum and semantic fields.
-    fn readArtifactHeader(self: *FileSnapshotStore, file: *std.Io.File) !ArtifactHeader {
+    fn readArtifactHeader(self: *FileSnapshotStore, file: *std.Io.File, staging: bool) !ArtifactHeader {
         var encoded_len: [@sizeOf(u32)]u8 = undefined;
         if (try file.readPositionalAll(io(self), &encoded_len, 0) != encoded_len.len)
             return error.InvalidSnapshotManifest;
-        const manifest_len: u64 = std.mem.readInt(u32, &encoded_len, .little);
+        const length_word = std.mem.readInt(u32, &encoded_len, .little);
+        const protected_native = length_word & protected_bit != 0;
+        const manifest_len: u64 = length_word & ~protected_bit;
         if (manifest_len < snapshot_transfer.digest_len or
             manifest_len > snapshot_transfer.max_manifest_bytes)
             return error.InvalidSnapshotManifest;
         const data_offset = std.math.add(u64, encoded_len.len, manifest_len) catch
             return error.InvalidSnapshotManifest;
-        const file_len = try file.length(io(self));
+        const file_len = if (staging) try snapshot_files.stagingSize(io(self), file.*) else try file.length(io(self));
         if (file_len < data_offset) return error.InvalidSnapshotManifest;
-        var generation: snapshot_transfer.Generation = undefined;
         const generation_offset = data_offset - snapshot_transfer.digest_len;
-        if (try file.readPositionalAll(io(self), &generation, generation_offset) != generation.len)
+        var tail: [snapshot_transfer.digest_len + encrypted_backup.cipher_prefix_bytes]u8 = undefined;
+        const wanted = if (protected_native) tail.len else snapshot_transfer.digest_len;
+        if (try file.readPositionalAll(io(self), tail[0..wanted], generation_offset) != wanted)
             return error.InvalidSnapshotManifest;
         return .{
-            .generation = generation,
+            .generation = tail[0..snapshot_transfer.digest_len].*,
             .data_offset = data_offset,
             .data_len = file_len - data_offset,
+            .protected_native = protected_native,
+            .prefix_ready = protected_native and managed_peer.protected(tail[snapshot_transfer.digest_len..]),
         };
     }
 
@@ -1078,24 +1116,25 @@ pub const FileSnapshotStore = struct {
     }
 
     fn readEncodedManifest(self: *FileSnapshotStore, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+        return self.readEncodedManifestForPolicy(alloc, path, null);
+    }
+
+    fn readEncodedManifestForPolicy(self: *FileSnapshotStore, alloc: std.mem.Allocator, path: []const u8, expected: ?bool) ![]u8 {
         var file = try std.Io.Dir.cwd().openFile(io(self), path, .{});
         defer file.close(io(self));
         var encoded_len: [@sizeOf(u32)]u8 = undefined;
         if (try file.readPositionalAll(io(self), &encoded_len, 0) != encoded_len.len)
             return error.InvalidSnapshotManifest;
-        const len: usize = std.mem.readInt(u32, &encoded_len, .little);
+        const length_word = std.mem.readInt(u32, &encoded_len, .little);
+        if (expected) |required| if ((length_word & protected_bit != 0) != required)
+            return error.ManagedSnapshotPeerRejected;
+        const len: usize = length_word & ~protected_bit;
         if (len == 0 or len > snapshot_transfer.max_manifest_bytes) return error.InvalidSnapshotManifest;
         const encoded = try alloc.alloc(u8, len);
         errdefer alloc.free(encoded);
         if (try file.readPositionalAll(io(self), encoded, encoded_len.len) != len)
             return error.InvalidSnapshotManifest;
         return encoded;
-    }
-
-    fn dataOffset(self: *FileSnapshotStore, path: []const u8) !u64 {
-        const encoded = try self.readEncodedManifest(self.alloc, path);
-        defer self.alloc.free(encoded);
-        return @sizeOf(u32) + encoded.len;
     }
 
     fn transferPath(self: *const FileSnapshotStore, snapshot_id: []const u8, suffix: []const u8) ![]u8 {
@@ -1284,6 +1323,9 @@ test "file snapshot store persists snapshot bodies" {
     defer store.deinit();
 
     try store.store().putSnapshot(std.testing.allocator, "snap-1", "snapshot-body");
+    const published = try store.snapshotPath("snap-1");
+    defer std.testing.allocator.free(published);
+    try std.testing.expect(snapshot_files.canLink(try std.Io.Dir.cwd().statFile(store.io(), published, .{})));
     const body = try store.store().getSnapshot(std.testing.allocator, "snap-1");
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("snapshot-body", body);
@@ -1473,10 +1515,10 @@ test "chunked quota pressure reclaims a colliding expired artifact off the reque
     const maintenance_runs = store.artifactUsageSnapshot().maintenance_runs;
     try std.testing.expectError(
         error.SnapshotArtifactPressure,
-        iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, replacement_id),
+        iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, replacement_id, .ordinary),
     );
     try waitForArtifactMaintenance(&store, maintenance_runs);
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, replacement_id);
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, replacement_id, .ordinary);
 
     const usage = store.artifactUsageSnapshot();
     try std.testing.expectEqual(@as(usize, 1), usage.durable_count);
@@ -1485,6 +1527,69 @@ test "chunked quota pressure reclaims a colliding expired artifact off the reque
         error.FileNotFound,
         iface.getSnapshot(std.testing.allocator, expired_id),
     );
+}
+
+test "file snapshot store requires protected prefix before staging parallel live chunks across restart" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/protected-transfer", .{tmp.sub_path});
+    defer a.free(root);
+    var voters = [_]u64{ 1, 2 };
+    const prefix = encrypted_backup.magic ++ "\x02\x00";
+    const body = prefix ++ "opaque-contents";
+    const manifest: snapshot_transfer.Manifest = .{
+        .group_id = 91,
+        .from = 1,
+        .to = 2,
+        .request_term = 4,
+        .metadata = .{ .index = 12, .term = 3, .conf_state = .{ .voters = &voters } },
+        .data_len = body.len,
+        .digest = snapshot_transfer.digest(body),
+    };
+    const id = "protected-live";
+    const generation = try testManifestGeneration(manifest);
+    {
+        var store = try FileSnapshotStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        const iface = store.store();
+        const begin = iface.vtable.begin_chunked_snapshot.?;
+        const put = iface.vtable.put_snapshot_chunk.?;
+        try begin(iface.ptr, manifest, id, .protected_native);
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, begin(iface.ptr, manifest, id, .ordinary));
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, put(iface.ptr, id, generation, prefix.len, "plaintext"));
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, put(iface.ptr, id, generation, 0, "plaintext-contents"));
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, put(iface.ptr, id, generation, 0, encrypted_backup.magic));
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, put(iface.ptr, id, generation, 0, encrypted_backup.magic ++ "\xff\xff"));
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, iface.vtable.commit_chunked_snapshot.?(iface.ptr, a, id, generation, false));
+        const path = try store.transferPath(id, ".v2.part");
+        defer a.free(path);
+        var file = try std.Io.Dir.cwd().openFile(store.io(), path, .{});
+        defer file.close(store.io());
+        const header = try store.readArtifactHeader(&file, true);
+        var staged: [body.len]u8 = undefined;
+        try std.testing.expectEqual(staged.len, try file.readPositionalAll(store.io(), &staged, header.data_offset));
+        try std.testing.expectEqualSlices(u8, &@as([body.len]u8, @splat(0)), &staged);
+        try put(iface.ptr, id, generation, 0, prefix);
+    }
+    var reopened = try FileSnapshotStore.init(a, .{ .root_dir = root });
+    defer reopened.deinit();
+    const iface = reopened.store();
+    const begin = iface.vtable.begin_chunked_snapshot.?;
+    const put = iface.vtable.put_snapshot_chunk.?;
+    try begin(iface.ptr, manifest, id, .protected_native);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, put(iface.ptr, id, generation, 1, "patch"));
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, put(iface.ptr, id, generation, 0, "plaintext-contents"));
+    const split = prefix.len + 5;
+    try put(iface.ptr, id, generation, split, body[split..]);
+    try put(iface.ptr, id, generation, prefix.len, body[prefix.len..split]);
+    try std.testing.expect((try iface.vtable.commit_chunked_snapshot.?(iface.ptr, a, id, generation, false)) == null);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, begin(iface.ptr, manifest, id, .ordinary));
+    try begin(iface.ptr, manifest, id, .protected_native);
+    try put(iface.ptr, id, generation, 0, prefix);
+    const read = try iface.vtable.get_snapshot_chunk.?(iface.ptr, a, id, generation, 0, body.len);
+    defer a.free(read);
+    try std.testing.expectEqualSlices(u8, body, read);
 }
 
 test "file snapshot store resumes chunks and atomically verifies commit" {
@@ -1510,10 +1615,21 @@ test "file snapshot store resumes chunks and atomically verifies commit" {
     };
     const iface = store.store();
     const generation = try testManifestGeneration(manifest);
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "snap-v2");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "snap-v2", .ordinary);
     try iface.vtable.put_snapshot_chunk.?(iface.ptr, "snap-v2", generation, 0, body[0..4]);
-    // Idempotent begin retains already-published chunks for retry/resume.
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "snap-v2");
+    // Idempotent begin retains verified bytes but repairs permissions on
+    // partial files left by older binaries before continuing the transfer.
+    const staging = try store.transferPath("snap-v2", ".v2.part");
+    defer std.testing.allocator.free(staging);
+    if (builtin.os.tag != .windows) {
+        const partial = try std.Io.Dir.cwd().openFile(store.io(), staging, .{});
+        defer partial.close(store.io());
+        try std.testing.expect((try partial.stat(store.io())).permissions.toMode() & 0o077 == 0);
+        try partial.setPermissions(store.io(), .fromMode(0o644));
+    }
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "snap-v2", .ordinary);
+    if (builtin.os.tag != .windows)
+        try std.testing.expect((try std.Io.Dir.cwd().statFile(store.io(), staging, .{})).permissions.toMode() & 0o077 == 0);
     try iface.vtable.put_snapshot_chunk.?(iface.ptr, "snap-v2", generation, 4, body[4..8]);
     try iface.vtable.put_snapshot_chunk.?(iface.ptr, "snap-v2", generation, 8, body[8..12]);
     try iface.vtable.put_snapshot_chunk.?(iface.ptr, "snap-v2", generation, 12, body[12..]);
@@ -1535,10 +1651,10 @@ test "file snapshot store resumes chunks and atomically verifies commit" {
     const replacement_generation = try testManifestGeneration(replacement);
     try std.testing.expectError(
         error.SnapshotGenerationMismatch,
-        iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "snap-v2"),
+        iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "snap-v2", .ordinary),
     );
     try iface.vtable.release_chunked_snapshot.?(iface.ptr, "snap-v2", generation);
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "snap-v2");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "snap-v2", .ordinary);
     var upload_manifest = try iface.vtable.get_snapshot_upload_manifest.?(
         iface.ptr,
         std.testing.allocator,
@@ -1644,7 +1760,7 @@ test "committed chunked snapshot protocol retry reuses one artifact quota" {
     const iface = store.store();
     const generation = try testManifestGeneration(manifest);
 
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "retry");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "retry", .ordinary);
     try iface.vtable.put_snapshot_chunk.?(iface.ptr, "retry", generation, 0, body);
     try std.testing.expect((try iface.vtable.commit_chunked_snapshot.?(
         iface.ptr,
@@ -1658,7 +1774,7 @@ test "committed chunked snapshot protocol retry reuses one artifact quota" {
     // Simulate loss of the commit response: the sender repeats the complete
     // protocol, including chunks, under a quota that cannot hold staging and
     // committed copies simultaneously.
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "retry");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "retry", .ordinary);
     try iface.vtable.put_snapshot_chunk.?(iface.ptr, "retry", generation, 0, body);
     try std.testing.expectError(
         error.SnapshotGenerationMismatch,
@@ -1704,17 +1820,17 @@ test "chunked snapshot generations fence stale upload and release requests" {
     const replacement_generation = try testManifestGeneration(replacement);
     const iface = store.store();
 
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, first, "reused-id");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, first, "reused-id", .ordinary);
     try std.testing.expectError(
         error.SnapshotGenerationMismatch,
-        iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "reused-id"),
+        iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "reused-id", .ordinary),
     );
     try iface.vtable.abort_chunked_snapshot.?(
         iface.ptr,
         "reused-id",
         first_generation,
     );
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "reused-id");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, replacement, "reused-id", .ordinary);
     try std.testing.expectError(
         error.SnapshotGenerationMismatch,
         iface.vtable.put_snapshot_chunk.?(
@@ -1805,7 +1921,7 @@ test "active chunked fetch lease fences committed artifact expiry" {
     };
     const iface = store.store();
     const generation = try testManifestGeneration(manifest);
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "leased");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "leased", .ordinary);
     try iface.vtable.put_snapshot_chunk.?(iface.ptr, "leased", generation, 0, body);
     try std.testing.expect((try iface.vtable.commit_chunked_snapshot.?(
         iface.ptr,
@@ -1878,7 +1994,7 @@ test "file snapshot store enforces logical artifact quota before sparse allocati
     const iface = store.store();
     try std.testing.expectError(
         error.SnapshotArtifactTooLarge,
-        iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "over-quota"),
+        iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "over-quota", .ordinary),
     );
     try std.testing.expectEqual(@as(usize, 0), (try store.artifactUsage()).count);
 }
@@ -1901,7 +2017,7 @@ test "file snapshot store expires abandoned staging artifacts" {
         .digest = snapshot_transfer.digest(body),
     };
     const iface = store.store();
-    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "abandoned");
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "abandoned", .ordinary);
     store.cfg.artifact_policy.staging_ttl_ns = std.time.ns_per_ms;
     try store.io().sleep(.fromMilliseconds(2), .awake);
     try store.cleanupExpiredArtifacts();

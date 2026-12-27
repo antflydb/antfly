@@ -16,6 +16,7 @@
 //! The result journal records each completed command, including rejections.
 //! The separately synced checkpoint determines its published prefix.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const raft = @import("raft_engine");
 const membership = @import("quepaxa").membership;
 const PrefixProof = membership.PrefixProof;
@@ -555,7 +556,7 @@ pub const Results = struct {
         var input_buffer: [64 * 1024]u8 = undefined;
         var input = source.reader(io, &input_buffer);
         try input.seekTo(position);
-        const file = try dir.createFile(io, Archive.filename, .{ .exclusive = true });
+        const file = try snapshot_files.create(io, dir, Archive.filename, .exclusive);
         defer file.close(io);
         writeArchive(log, index, io, file, &input.interface, len, encoding, observer, .sparse_prefix) catch |err|
             return journalReadError(input, err);
@@ -564,7 +565,7 @@ pub const Results = struct {
     /// Build the archive before publishing the restored cursor. On recovery,
     /// a pending claim can replace an archive left by the same snapshot.
     pub fn installSnapshotArchive(self: *Results, dir: std.Io.Dir, log: anytype, index: u64, bytes: []const u8, encoding: SnapshotEncoding) !void {
-        var atomic = try dir.createFileAtomic(self.io, Archive.filename, .{ .replace = true });
+        var atomic = try dir.createFileAtomic(self.io, Archive.filename, .{ .permissions = snapshot_files.permissions, .replace = true });
         defer atomic.deinit(self.io);
         var input = std.Io.Reader.fixed(bytes);
         try writeArchive(log, index, self.io, atomic.file, &input, bytes.len, encoding, self.observer, .sparse_prefix);
@@ -832,15 +833,7 @@ pub const Results = struct {
         }
 
         pub fn reuse(io: std.Io, source: std.Io.Dir, target: std.Io.Dir) !void {
-            std.Io.Dir.hardLink(source, Archive.filename, target, Archive.filename, io, .{}) catch |err| switch (err) {
-                error.AccessDenied, error.PermissionDenied, error.OperationUnsupported, error.CrossDevice, error.LinkQuotaExceeded => {
-                    try std.Io.Dir.copyFile(source, Archive.filename, target, Archive.filename, io, .{ .replace = false });
-                    const copy = try target.openFile(io, Archive.filename, .{ .follow_symlinks = false });
-                    defer copy.close(io);
-                    try copy.sync(io);
-                },
-                else => return err,
-            };
+            try snapshot_files.retain(io, source, Archive.filename, target, Archive.filename);
         }
 
         const SparseCodes = struct {
@@ -1487,9 +1480,13 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try dir.dir.createDir(io, "reused", .default_dir);
     const reused_dir = try dir.dir.openDir(io, "reused", .{});
     defer reused_dir.close(io);
+    try std.testing.expect(snapshot_files.canLink(try archive.file.stat(io)));
+    if (@import("builtin").os.tag != .windows) try archive.file.setPermissions(io, .fromMode(0o644));
     try Results.Archive.reuse(io, dir.dir, reused_dir);
     const reused = try Results.Archive.open(io, reused_dir, log);
     defer reused.file.close(io);
+    try std.testing.expect(snapshot_files.canLink(try reused.file.stat(io)));
+    if (@import("builtin").os.tag != .windows) try std.testing.expect(!snapshot_files.canLink(try archive.file.stat(io)));
     const retained = try reused.read(io, 7, 8, 4, 7, try log.prefixHash(7), tags);
     try std.testing.expectEqualSlices(u8, original[512..768], &retained);
     try dir.dir.createDir(io, "legacy-archive", .default_dir);

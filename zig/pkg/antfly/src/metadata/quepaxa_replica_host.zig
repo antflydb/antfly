@@ -15,6 +15,7 @@
 
 //! Owns the storage and peer registration of one QuePaxa metadata replica.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../common/http/mod.zig");
@@ -376,7 +377,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const dir = try generation.openDir(io, root_dir);
             defer if (!installed) dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 var owner: [128]u8 = undefined;
                 try captured.?.writeGeneration(self.a, io, file, cfg.epoch, signing_key, Log.PeerProtocol.max_handoff_snapshot_bytes, try metadata_snapshot.protection(&owner, cfg));
@@ -492,7 +493,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const dir = try generation.openDir(io, root_dir);
             defer if (!installed) dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 var transfer = donor.history.transfer;
                 if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
@@ -577,7 +578,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer if (!publishing) root_dir.deleteTree(io, &generation.name()) catch {};
             const dir = try generation.openDir(io, root_dir);
             defer dir.close(io);
-            const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+            const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
             defer file.close(io);
             if (donor) |source| {
                 var transfer = source.history.transfer;

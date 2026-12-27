@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -116,7 +117,7 @@ pub const RetentionTarget = struct {
         var file = try std.Io.Dir.cwd().openFile(self.io, path, .{});
         errdefer file.close(self.io);
         try checkPinnedShape(file, self.io, receipt, config != null);
-        var copy = mode == .copy;
+        var copy = mode == .copy or !snapshot_files.canLink(try file.stat(self.io));
         if (!copy) std.Io.Dir.hardLink(.cwd(), path, .cwd(), self.path, self.io, .{}) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             // Multiple local disks and filesystems without hard links use one
@@ -171,7 +172,7 @@ pub const RetentionTarget = struct {
         // name. It is never a published retention reference or source receipt.
         const temporary = try std.fmt.allocPrint(self.alloc, "{s}/state-{d}-{d}.snap.tmp-{d}", .{ base, expected.identity.index, expected.identity.term, try temporaryId(self.io) });
         defer self.alloc.free(temporary);
-        var copied = try std.Io.Dir.cwd().createFile(self.io, temporary, .{ .exclusive = true });
+        var copied = try snapshot_files.create(self.io, std.Io.Dir.cwd(), temporary, .exclusive);
         var copied_open = true;
         defer std.Io.Dir.cwd().deleteFile(self.io, temporary) catch {};
         defer if (copied_open) copied.close(self.io);
@@ -503,7 +504,7 @@ pub fn writeArtifact(
     const manifest = if (comptime @hasDecl(Source, "applicationManifest")) source.applicationManifest() else "";
     if (manifest.len > max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
     const published = blk: {
-        const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .exclusive = true });
+        const file = try snapshot_files.create(io, std.Io.Dir.cwd(), tmp_path, .exclusive);
         defer file.close(io);
         tmp_owned = true;
         const receipt = if (keyring) |config|
@@ -1103,6 +1104,36 @@ test "raft node retention finishes after replica deletion and publishes bounded 
         try releaseRetained(a, io, destination, retained);
         try std.Io.Dir.cwd().deleteTree(io, source);
     }
+}
+
+test "raft node retention privately copies a permissive donor without changing the source" {
+    if (@import("builtin").os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fs.path.join(a, &.{ root, "group-7" });
+    defer a.free(source);
+    const destination = try std.fs.path.join(a, &.{ root, "node-retention" });
+    defer a.free(destination);
+    const receipt = try writeWithReceipt(a, io, source, 5, 2, "earlier snapshot");
+    const path = try pathAlloc(a, source, 5, 2);
+    defer a.free(path);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    try std.testing.expect(snapshot_files.canLink(try file.stat(io)));
+    try file.setPermissions(io, .fromMode(0o644));
+    var target = try RetentionTarget.init(a, io, destination, @splat(7));
+    defer target.deinit();
+    try target.pin(source, receipt, .automatic);
+    try std.testing.expect(target.copy_required);
+    var retained = try target.finish(a);
+    defer retained.deinit(a);
+    try std.testing.expectEqual(receipt.digest, retained.digest);
+    try std.testing.expect(snapshot_files.canLink(try target.file.?.stat(io)));
+    try std.testing.expect(!snapshot_files.canLink(try file.stat(io)));
 }
 
 test "raft copied retention rejects corrupt source bytes and leaves no published partial image" {

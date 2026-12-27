@@ -15,6 +15,7 @@
 
 //! Durable read-only donors retained when a sealed table voter retires.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const qp = @import("quepaxa");
 const replicas = @import("quepaxa_replica.zig");
@@ -667,7 +668,7 @@ pub fn Archive(comptime Replica: type) type {
             }
             const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{ .emit_null_optional_fields = false });
             defer a.free(encoded);
-            const file = try dir.createFile(io, manifest_name, .{ .exclusive = true });
+            const file = try snapshot_files.create(io, dir, manifest_name, .exclusive);
             defer file.close(io);
             try file.writeStreamingAll(io, encoded);
             try file.sync(io);
@@ -682,7 +683,7 @@ pub fn Archive(comptime Replica: type) type {
                 error.FileNotFound => return false,
                 else => return err,
             };
-            std.Io.Dir.hardLink(source, name, destination, Peer.archive_name, io, .{}) catch |err| switch (err) {
+            snapshot_files.retain(io, source, name, destination, Peer.archive_name) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
             };
@@ -700,7 +701,7 @@ pub fn Archive(comptime Replica: type) type {
                 .pinned => |pin| pin orelse return,
             };
             const scratch_name = Peer.archive_name ++ ".partial";
-            const file = try destination.createFile(io, scratch_name, .{ .read = true, .exclusive = true });
+            const file = try snapshot_files.create(io, destination, scratch_name, .exclusive);
             defer file.close(io);
             defer destination.deleteFile(io, scratch_name) catch {};
             pin.writeFile(io, file, peer.config.key, limit) catch |err| switch (err) {
