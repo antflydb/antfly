@@ -43,6 +43,27 @@ def _enrollment(root):
     return address.encode(), json.dumps(identity, separators=(",", ":")).encode()
 
 
+def _activation(
+    *,
+    group=21,
+    version=336,
+    owner=b"0123456789abcdef0123456789abcdef",
+    members=3,
+    fingerprint=5,
+):
+    return (
+        b"\0\0__metadata__:topology_activation_v1:" + str(group).encode(),
+        json.dumps(
+            {
+                "version": version,
+                "incarnation": owner.decode(),
+                "member_count": members,
+                "membership_fingerprint": [fingerprint] * 32,
+            }
+        ).encode(),
+    )
+
+
 def _checkpoint(rows, *, flags=None):
     if flags is None:
         flags = int(any(key.endswith(b":native-restore-mldsa87") for key, _ in rows))
@@ -392,6 +413,10 @@ def test_checkpoint_verifier_archive_requires_matching_policy_rows(storage, tmp_
             ]
         )
     saved = tmp_path / "historical.afver"
+    invalid = [(flags, [_activation(version=372), *rows]) for flags, rows in invalid]
+    for (flag, floor), minimum in zip(floors, (340, 355, 356, 372), strict=True):
+        invalid.append((flag, [floor]))
+        invalid.append((flag, [_activation(version=minimum - 1), floor]))
     for flags, policy in invalid:
         # Even an independently pinned digest cannot override the policy.
         data = _checkpoint([*records, *policy], flags=flags)
@@ -407,7 +432,7 @@ def test_checkpoint_verifier_archive_requires_matching_policy_rows(storage, tmp_
         storage(source, recovered, digest, archive=saved, reject=True)
 
     flags = 1 + sum(flag for flag, _ in floors)
-    policy = [marker, *(row for _, row in floors)]
+    policy = [_activation(version=372), marker, *(row for _, row in floors)]
     original = _checkpoint([*records, *policy], flags=flags)
     pin = hashlib.sha256(original).hexdigest()
     source.write_bytes(original)
@@ -455,7 +480,7 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
     archive = tmp_path / "archive"
     recovered = tmp_path / "recovered"
     old = tmp_path / "old.afver"
-    for policy in (
+    invalid = (
         [floor(1, owner=foreign)],
         [floor(1, revision=0)],
         [floor(1), floor(1)],
@@ -471,6 +496,17 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
         [(approval(1, 7)[0], b"short"), intent(1)],
         [(prefix + b"floor:garbage", b"x"), floor(2)],
         [(prefix + b"rollout:bad", b"x"), intent(2)],
+    )
+    for policy in (
+        [floor(1)],
+        [_activation(group=22), floor(1)],
+        [_activation(version=335), floor(1)],
+        [_activation(owner=foreign), intent(1)],
+        [_activation(members=0), intent(1)],
+        [_activation(fingerprint=0), floor(1)],
+        [_activation(), _activation(), floor(1)],
+        [(_activation()[0], b"x" * 1025), intent(1)],
+        *([_activation(), *rows] for rows in invalid),
     ):
         data = _checkpoint([*records, *policy], flags=8)
         pin = hashlib.sha256(data).hexdigest()
@@ -482,7 +518,15 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
 
     # A committed group and a partially approved cohort for a different
     # group can share one checkpoint. The public archive never owns either.
-    policy = [floor(1), floor(3), approval(2, 4), approval(2, 6), intent(2), intent(4)]
+    policy = [
+        _activation(),
+        floor(1),
+        floor(3),
+        approval(2, 4),
+        approval(2, 6),
+        intent(2),
+        intent(4),
+    ]
     data = _checkpoint([*records, *policy], flags=8)
     pin = hashlib.sha256(data).hexdigest()
     source.write_bytes(data)

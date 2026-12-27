@@ -837,7 +837,7 @@ pub const Activation = struct {
     }
 };
 
-fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
+pub fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     if (raw.len > max_activation_bytes) return error.InvalidProofActivation;
     const parsed = std.json.parseFromSlice(Activation, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
