@@ -36,6 +36,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 
@@ -381,6 +382,11 @@ func (c *AntflyClient) ReplaceArtifactModel(ctx context.Context, tableName, arti
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusOK {
+		// The no-job response is an empty JSON object. Read through EOF
+		// to allow connection reuse, with a cap for unexpected responses.
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)); err != nil {
+			return nil, fmt.Errorf("reading artifact replacement response: %w", err)
+		}
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusAccepted {
