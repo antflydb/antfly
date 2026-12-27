@@ -1175,7 +1175,7 @@ pub fn renderKernel(comptime att: Attention, comptime lang: Lang) []const u8 {
                 .warp_rows => renderMatrixWarpRows(att, d),
             },
         };
-        return preamble(att, d) ++ if (d.cu()) cudaStaticLoops(body) else body;
+        return preamble(att, d) ++ if (d.cu()) cudaStaticLoops(body, att.schedule == .matrix_tile) else body;
     }
 }
 
@@ -1186,7 +1186,13 @@ pub fn renderKernel(comptime att: Attention, comptime lang: Lang) []const u8 {
 /// `for (unsigned int t = sg; t < N; t += W)` runs N / W times for every
 /// warp: one iteration becomes a block binding `t = sg`, more become an
 /// unrolled fixed-trip loop. Arithmetic and its order are unchanged.
-pub fn cudaStaticLoops(comptime src: []const u8) []const u8 {
+///
+/// With `block_strided`, a loop `for (unsigned int x = tid; x < N; x += T)`
+/// whose stride T is the block's thread count and divides N runs N / T times
+/// for every thread: it becomes a fully unrolled fixed-trip loop
+/// (`x = tid + pass * T`), so the tile's loads issue together. Matrix-tile
+/// schedules stride every such loop by their thread count.
+pub fn cudaStaticLoops(comptime src: []const u8, comptime block_strided: bool) []const u8 {
     comptime {
         @setEvalBranchQuota(20_000_000);
         var out: []const u8 = "";
@@ -1195,7 +1201,7 @@ pub fn cudaStaticLoops(comptime src: []const u8) []const u8 {
         while (it.next()) |line| {
             if (!first) out = out ++ "\n";
             first = false;
-            out = out ++ staticLoopLine(line);
+            out = out ++ staticLoopLine(line, block_strided);
         }
         return out;
     }
@@ -1206,7 +1212,7 @@ fn literalU(comptime text: []const u8) ?u32 {
     return std.fmt.parseInt(u32, text[0 .. text.len - 1], 10) catch null;
 }
 
-fn staticLoopLine(comptime line: []const u8) []const u8 {
+fn staticLoopLine(comptime line: []const u8, comptime block_strided: bool) []const u8 {
     const trimmed = std.mem.trimStart(u8, line, " ");
     const indent = line[0 .. line.len - trimmed.len];
     const head = "for (unsigned int ";
@@ -1222,6 +1228,16 @@ fn staticLoopLine(comptime line: []const u8) []const u8 {
     const semi2 = std.mem.indexOfScalarPos(u8, rest, cond_at, ';') orelse return line;
     const bound = literalU(rest[cond_at..semi2]) orelse return line;
     if (literalU(start) != null) return indent ++ "#pragma unroll\n" ++ line;
+    // `for (unsigned int x = tid; x < N; x += T) {` (thread-strided tiles)
+    if (block_strided and std.mem.eql(u8, start, "tid")) {
+        const tid_step = " " ++ name ++ " += ";
+        if (!std.mem.startsWith(u8, rest[semi2 + 1 ..], tid_step)) return line;
+        const at = semi2 + 1 + tid_step.len;
+        const end = std.mem.indexOfPos(u8, rest, at, ") {") orelse return line;
+        const threads = literalU(rest[at..end]) orelse return line;
+        if (bound % threads != 0) return line;
+        return indent ++ "#pragma unroll\n" ++ indent ++ fmt("for (unsigned int {s}_pass = 0u; {s}_pass < {d}u; ++{s}_pass) {{ const unsigned int {s} = tid + {s}_pass * {d}u;", .{ name, name, bound / threads, name, name, name, threads }) ++ rest[end + 3 ..];
+    }
     // `for (unsigned int t = sg; t < N; t += W) {`
     if (!std.mem.eql(u8, start, "sg")) return line;
     const step_prefix = " " ++ name ++ " += ";

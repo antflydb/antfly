@@ -19081,7 +19081,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 2048u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 16u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 32u + col, v_at = (b * p.tk + key) * p.ld_v + g * 32u + col;
@@ -19222,7 +19223,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d32
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 2048u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 16u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 32u, col = i % 32u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 32u + col, v_at = ((b * p.heads + g) * p.tk + key) * 32u + col;
@@ -19371,7 +19373,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 4096u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 32u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
@@ -19520,7 +19523,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d64
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 4096u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 32u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 64u + col, v_at = ((b * p.heads + g) * p.tk + key) * 64u + col;
@@ -19673,7 +19677,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 5120u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 72u + col, v_at = (b * p.tk + key) * p.ld_v + g * 72u + col;
@@ -19826,7 +19831,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d72
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 5120u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 72u + col, v_at = ((b * p.heads + g) * p.tk + key) * 72u + col;
@@ -19991,7 +19997,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 8192u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 64u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 128u + col, v_at = (b * p.tk + key) * p.ld_v + g * 128u + col;
@@ -20156,7 +20163,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 8192u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 64u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 128u, col = i % 128u, key = key0 + row;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 128u + col, v_at = ((b * p.heads + g) * p.tk + key) * 128u + col;
@@ -20309,7 +20317,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 5120u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 72u + col, v_at = (b * p.tk + key) * p.ld_v + g * 72u + col;
@@ -20462,7 +20471,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d7
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 5120u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 40u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 80u, col = i % 80u, key = key0 + row;
             const bool ok = key < k_len && col < 72u && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 72u + col, v_at = ((b * p.heads + g) * p.tk + key) * 72u + col;
@@ -20588,7 +20598,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
     float *maximum = (float *)(antfly_attention_smem + 43520);
     float *denominator = (float *)(antfly_attention_smem + 43648);
     float *alpha = (float *)(antfly_attention_smem + 43776);
-    for (unsigned int x = tid; x < 2048u; x += 256u) {
+    #pragma unroll
+    for (unsigned int x_pass = 0u; x_pass < 8u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
         const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
         qt[row * 72u + c] = __float2half_rn(qi < q_len ? q[(b * p.tq + qi) * p.ld_q + h * 64u + c] : 0.0f);
         output[x] = 0.0f;
@@ -20603,7 +20614,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
         if (first + 32u + p.window < tile_end) tile_end = first + 32u + p.window;
     }
     for (unsigned int key_start = tile_begin; key_start < tile_end; key_start += 64u) {
-        for (unsigned int x = tid; x < 4096u; x += 256u) {
+        #pragma unroll
+        for (unsigned int x_pass = 0u; x_pass < 16u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
             const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + c, v_at = (b * p.tk + key) * p.ld_v + g * 64u + c;
@@ -20675,7 +20687,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
         }
         __syncthreads();
     }
-    for (unsigned int x = tid; x < 2048u; x += 256u) {
+    #pragma unroll
+    for (unsigned int x_pass = 0u; x_pass < 8u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
         const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
         if (qi < q_len) out[(b * p.tq + qi) * p.ld_o + h * 64u + c] = (denominator[row] > 0.0f ? (output[x] / denominator[row]) : 0.0f);
     }
@@ -20717,7 +20730,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
     float *maximum = (float *)(antfly_attention_smem + 45568);
     float *denominator = (float *)(antfly_attention_smem + 45824);
     float *alpha = (float *)(antfly_attention_smem + 46080);
-    for (unsigned int x = tid; x < 4096u; x += 256u) {
+    #pragma unroll
+    for (unsigned int x_pass = 0u; x_pass < 16u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
         const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
         qt[row * 72u + c] = __float2half_rn(qi < q_len ? q[(b * p.tq + qi) * p.ld_q + h * 64u + c] : 0.0f);
     }
@@ -20734,7 +20748,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
         if (first + 64u + p.window < tile_end) tile_end = first + 64u + p.window;
     }
     for (unsigned int key_start = tile_begin; key_start < tile_end; key_start += 64u) {
-        for (unsigned int x = tid; x < 4096u; x += 256u) {
+        #pragma unroll
+        for (unsigned int x_pass = 0u; x_pass < 16u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
             const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + c, v_at = (b * p.tk + key) * p.ld_v + g * 64u + c;
@@ -20832,14 +20847,16 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_window_tiles_
     }
     nvcuda::wmma::store_matrix_sync(scratch + (sg / 4u) * 1088u + (sg % 4u) * 16u, output[0], 68, nvcuda::wmma::mem_row_major);
     __syncthreads();
-    for (unsigned int x = tid; x < 2048u; x += 256u) {
+    #pragma unroll
+    for (unsigned int x_pass = 0u; x_pass < 8u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
         const unsigned int row = 0u + x / 64u, c = x % 64u, qi = start + row;
         if (qi < q_len) out[(b * p.tq + qi) * p.ld_o + h * 64u + c] = (denominator[row] > 0.0f ? (scratch[(x / 64u) * 68u + c] / denominator[row]) : 0.0f);
     }
     __syncthreads();
     nvcuda::wmma::store_matrix_sync(scratch + (sg / 4u) * 1088u + (sg % 4u) * 16u, output[1], 68, nvcuda::wmma::mem_row_major);
     __syncthreads();
-    for (unsigned int x = tid; x < 2048u; x += 256u) {
+    #pragma unroll
+    for (unsigned int x_pass = 0u; x_pass < 8u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
         const unsigned int row = 32u + x / 64u, c = x % 64u, qi = start + row;
         if (qi < q_len) out[(b * p.tq + qi) * p.ld_o + h * 64u + c] = (denominator[row] > 0.0f ? (scratch[(x / 64u) * 68u + c] / denominator[row]) : 0.0f);
     }
@@ -20880,7 +20897,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_register_tile
     float *maximum = (float *)(antfly_attention_smem + 36864);
     float *denominator = (float *)(antfly_attention_smem + 37120);
     float *alpha = (float *)(antfly_attention_smem + 37376);
-    for (unsigned int x = tid; x < 4096u; x += 256u) {
+    #pragma unroll
+    for (unsigned int x_pass = 0u; x_pass < 16u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
         const unsigned int row = x / 64u, c = x % 64u, qi = start + row;
         qt[row * 72u + c] = __float2half_rn(qi < q_len ? q[(b * p.tq + qi) * p.ld_q + h * 64u + c] : 0.0f);
     }
@@ -20890,7 +20908,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_register_tile
     unsigned int tile_begin = 0u;
     unsigned int tile_end = k_len;
     for (unsigned int key_start = tile_begin; key_start < tile_end; key_start += 64u) {
-        for (unsigned int x = tid; x < 4096u; x += 256u) {
+        #pragma unroll
+        for (unsigned int x_pass = 0u; x_pass < 16u; ++x_pass) { const unsigned int x = tid + x_pass * 256u;
             const unsigned int n = x / 64u, c = x % 64u, key = key_start + n;
             const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
             const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + c, v_at = (b * p.tk + key) * p.ld_v + g * 64u + c;
@@ -22179,7 +22198,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f1
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 1024u; i += 128u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 8u; ++i_pass) { const unsigned int i = tid + i_pass * 128u;
             const unsigned int row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
             const bool ok = key < k_len;
             float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -22350,7 +22370,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f1
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 1024u; i += 256u) {
+        #pragma unroll
+        for (unsigned int i_pass = 0u; i_pass < 4u; ++i_pass) { const unsigned int i = tid + i_pass * 256u;
             const unsigned int row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
             const bool ok = key < k_len;
             float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
