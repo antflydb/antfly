@@ -819,6 +819,59 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             self.invalidateCache();
         }
 
+        /// An older catalog depends on a data-side trigger. Never treat the
+        /// gateway observation itself as authority for a reset.
+        pub const PressureHints = struct {
+            after: ?@import("../metadata/changefeed_control.zig").Id = null,
+            due_ms: u64 = 0,
+
+            pub fn step(
+                self: *@This(),
+                remote: *RemoteMetadataSource,
+                status: antfly.public_api.http_server.StatusSource,
+                roots: anytype,
+                local: anytype,
+                alloc: std.mem.Allocator,
+                now: u64,
+                request: antfly.public_api.operation.RequestContext,
+            ) !void {
+                if (status.supports(.changefeed_pressure)) {
+                    self.* = .{};
+                    return;
+                }
+                const leadership = local orelse return;
+                const metadata = status.changefeeds orelse return;
+                const feeds = @import("../api/changefeed_public.zig");
+                const monotonic_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
+                if (monotonic_ms < self.due_ms) return;
+                self.due_ms = monotonic_ms +| 5_000;
+                const pressure_page = remote.scanChangefeedMaintenance(alloc, .{
+                    .now = now,
+                    .after = self.after,
+                    .pressure = true,
+                }, request) catch |err| switch (err) {
+                    error.InvalidChangefeed, error.UnexpectedHttpStatus, error.DeadlineExceeded => return,
+                    else => return err,
+                };
+                for (pressure_page.items()) |id| {
+                    try request.ensureActive();
+                    feeds.probeNativeFeedPressure(metadata, roots, leadership, alloc, id, request) catch |err| switch (err) {
+                        error.ChangefeedConflict,
+                        error.ChangefeedResynchronizationRequired,
+                        error.InvalidHistoryAdmission,
+                        error.GroupLeaderUnavailable,
+                        error.ReadUnavailable,
+                        error.StorageReadTemporarilyUnavailable,
+                        => {},
+                        else => return err,
+                    };
+                    self.after = id;
+                }
+                self.after = pressure_page.next;
+                if (pressure_page.next != null) self.due_ms = monotonic_ms +| 1_000;
+            }
+        };
+
         const CatalogObservation = struct {
             source: *RemoteMetadataSource,
             context: antfly.public_api.operation.RequestContext,

@@ -997,6 +997,15 @@ fn AdapterFor(comptime Group: type) type {
                 return cut;
             }
 
+            /// Read off-lock, then validate the grant's physical route at the
+            /// exact certified prefix used by each conditional submission.
+            pub fn resetChangefeedPressure(self: *@This(), state: changefeed_control.State, write: changefeed_control.Write, now: u64, request: operation.RequestContext) !void {
+                const observation = try @import("catalog_pressure.zig").observe(self, catalogSource(self.group), try self.catalogReplicaTransport(), self.alloc, state, now, request) orelse return;
+                self.pressure_guard = .{ .state = state, .observation = observation };
+                defer self.pressure_guard = null;
+                try retryUnapplied(self, request, changefeed_control.mutateOnService, .{ self.alloc, write, request });
+            }
+
             pub fn proposeChangefeedControl(self: *@This(), _: std.mem.Allocator, state: changefeed_control.State, mutation: changefeed_control.Mutation, command: []const u8, _: operation.RequestContext) !Catalog.CommittedReceipt {
                 // Only the catalog worker can turn observed pressure into a
                 // reset. An RPC reporting stale pressure carries no proof.
@@ -1508,37 +1517,6 @@ fn AdapterFor(comptime Group: type) type {
         fn scanChangefeeds(raw: *anyopaque, a: std.mem.Allocator, query: changefeed_metadata.ScanRequest, request: operation.RequestContext) !changefeed_control.MaintenanceScan {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return changefeed_metadata.ScanPort.fromService(&session).scan(a, query, request);
-        }
-
-        fn probePressureForFeed(session: *CatalogMutation, credentials: @import("../api/internal_service_auth.zig").Config, id: changefeed_control.Id, now: u64) !void {
-            const a = session.alloc;
-            const request = session.request;
-            const bytes = try session.group.store.getChangefeedControl(a, session.metadata_group_id, id);
-            defer a.free(bytes);
-            var parsed = try changefeed_control.parse(a, bytes);
-            defer parsed.deinit();
-            const state = parsed.value;
-            if (!state.needsPressureProbe(now)) return;
-            if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
-
-            const source = catalogSource(session.group);
-            var admin_view = try adminSnapshotAtCut(session.group, request, null);
-            defer source.freeAdminSnapshot(&admin_view);
-            var peers: changefeed_pressure.PeerSource = .{ .snapshot = &admin_view, .credentials = credentials, .transport = session.group.peer.transport };
-            const observation = try changefeed_pressure.probe(source, .{ .ptr = &peers, .read_fn = changefeed_pressure.PeerSource.read }, &peers, a, state, now, request) orelse return;
-            session.pressure_guard = .{ .state = state, .observation = observation };
-            defer session.pressure_guard = null;
-            const definition = state.definition.?;
-            const write: changefeed_control.Write = .{
-                .id = id,
-                .authority = state.authority,
-                .owner = definition.owner,
-                .authorization = definition.authorization,
-                .expected_revision = state.revision,
-                .expected_epoch = state.epoch,
-                .mutation = .{ .reset = .quota },
-            };
-            try retryUnapplied(session, request, changefeed_control.mutateOnService, .{ a, write, request });
         }
 
         const ExtensionPublisher = struct {
@@ -2261,7 +2239,10 @@ pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenan
         .ptr = group,
         .io = group.peer.io,
         .stop = stop,
-        .transport = group.replica_transport != null,
+        .transport = if (group.replica_transport) |replica|
+            @import("catalog_capabilities.zig").peerMaintenanceReady(replica.secret, replica.issuer)
+        else
+            false,
         .prefix = .{
             .prepare_source = Recovery.prepareSource,
             .activate_decoders = Recovery.activateDecoders,
@@ -2471,43 +2452,6 @@ pub fn reconcilePublication(
     var worker = makeIndexWorker(group, owner, credentials, .{ .deadline_ns = deadline, .cancellation = cancellation, .index_publication_authority = true });
     var schema_host = catalogWorkerSource(group, owner, .{ .deadline_ns = deadline, .cancellation = cancellation, .schema_validation_authority = true });
     return scheduler.step(group.peer.io, group.peer.alloc, owner.group, resources, &schema_host, &worker, &worker);
-}
-
-/// Poll one page of candidates. Recheck the observed physical route at the
-/// fenced catalog prefix used to publish a pressure reset.
-pub fn probeChangefeedPressure(
-    group: anytype,
-    owner: WorkToken,
-    credentials: @import("../api/internal_service_auth.zig").Config,
-    now: u64,
-    after: ?changefeed_control.Id,
-    request: operation.RequestContext,
-) !?changefeed_control.Id {
-    const Adapter = AdapterFor(@TypeOf(group.*));
-    var session = Adapter.CatalogMutation.init(group, request);
-    session.catalog_worker = owner;
-    try session.ensureLinearizableReadWithContext(request);
-    const page = try group.store.scanChangefeedCandidates(session.alloc, session.metadata_group_id, now, after, true);
-    var visited = after;
-    for (page.items()) |id| {
-        request.ensureActive() catch |err| switch (err) {
-            error.DeadlineExceeded => return visited,
-            else => return err,
-        };
-        Adapter.probePressureForFeed(&session, credentials, id, now) catch |err| switch (err) {
-            error.ChangefeedConflict,
-            error.ChangefeedResynchronizationRequired,
-            error.HistoryResynchronizationRequired,
-            error.HistoryConsumerConflict,
-            error.MetadataMutationNotApplied,
-            error.TopologyChanged,
-            => {},
-            error.DeadlineExceeded => return visited,
-            else => return err,
-        };
-        visited = id;
-    }
-    return page.next;
 }
 
 pub fn syncExtensionPackageStore(group: anytype, io: std.Io, root_path: []const u8) !usize {

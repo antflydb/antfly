@@ -200,7 +200,11 @@ pub const Application = struct {
         }
         errdefer if (self.session_store) |store| store.destroy(a);
         try options.workers.install(&cfg, self.session_store != null);
-        const status = options.status.forHostedSessions(cfg.sql_catalog_session_authority);
+        var status = options.status.forHostedSessions(cfg.sql_catalog_session_authority);
+        status.enabled_catalog_features = capabilities.forPeerMaintenance(
+            status.enabled_catalog_features,
+            capabilities.peerMaintenanceReady(cfg.internal_service_secret, cfg.internal_service_issuer),
+        );
         self.features = capabilities.advertised(status);
         cfg.restore_validation = .{
             .status = status,

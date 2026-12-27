@@ -12562,30 +12562,24 @@ pub const MetadataHttpService = struct {
         try syncRestoreProgressBatch(self, sync);
     }
 
+    /// The proposal path also accepts hints from older data gateways.
+    /// Both trigger the same proof immediately before fenced admission.
+    pub fn resetChangefeedPressure(self: *MetadataHttpService, _: changefeed_maintenance.State, write: changefeed_maintenance.Write, _: u64, request: api_operation.RequestContext) !void {
+        return changefeed_maintenance.mutateOnService(self, self.alloc, write, request);
+    }
+
     pub fn proposeChangefeedControl(self: *MetadataHttpService, a: std.mem.Allocator, state: changefeed_maintenance.State, mutation: changefeed_maintenance.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
         var context = request;
         // A data worker's quota report is a hint. A leader transfer, grant
         // release or route replacement may have invalidated the observation.
         // Enrollment errors and pgwire slot limits have separate semantics.
         if (state.requiresPressureProof(mutation)) {
-            const pressure = @import("../api/changefeed_pressure.zig");
             const owner = try self.acquireCatalogWork(request);
             if (request.metadata_work) |original| if (!std.meta.eql(owner, original)) return error.NotLeader;
             context.metadata_work = owner;
             const now = platform_time.realtimeNs() / std.time.ns_per_s;
-            if (!state.needsPressureProbe(now)) return error.ChangefeedConflict;
             const source = api_table_catalog.CatalogSource.fromMetadataHttpService(self);
-            var snapshot = try self.adminSnapshot();
-            defer self.freeAdminSnapshot(&snapshot);
-            var peers: pressure.PeerSource = .{
-                .snapshot = &snapshot,
-                .credentials = .{
-                    .secret = self.internal_service_secret orelse return error.Unauthorized,
-                    .issuer = self.internal_service_issuer orelse return error.Unauthorized,
-                },
-                .transport = self.raft.host.http_host.request_executor,
-            };
-            const observation = try pressure.probe(source, .{ .ptr = &peers, .read_fn = pressure.PeerSource.read }, &peers, a, state, now, context) orelse return error.ChangefeedConflict;
+            const observation = try @import("catalog_pressure.zig").observe(self, source, self.catalogReplicaTransport(), a, state, now, context) orelse return error.ChangefeedConflict;
             try observation.validate(source, a, state, context);
         }
         return proposeCatalogWithContext(self, context, .{ .apply_changefeed_control = command });

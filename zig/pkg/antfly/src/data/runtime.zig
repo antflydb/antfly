@@ -9988,8 +9988,7 @@ pub const DataServer = struct {
     background_jobs_shutdown: std.atomic.Value(bool) = .init(false),
     changefeed_maintenance_active: std.atomic.Value(bool) = .init(false),
     changefeed_maintenance_after: ?@import("../metadata/changefeed_control.zig").Id = null,
-    changefeed_pressure_after: ?@import("../metadata/changefeed_control.zig").Id = null,
-    changefeed_pressure_due_ms: u64 = 0,
+    changefeed_pressure_hints: RemoteMetadataSource.Catalog.PressureHints = .{},
     changefeed_maintenance_due_ms: std.atomic.Value(u64) = .init(0),
     // Preparation may own up to 16 MiB per transaction. Bound concurrency as
     // well as queued observation bytes, independent of local shard count.
@@ -44882,7 +44881,8 @@ pub const DataServer = struct {
     fn runChangefeedMaintenanceJob(ptr: *anyopaque) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const remote = self.remote_metadata orelse return;
-        const metadata = remote.statusSource().changefeeds orelse return;
+        const catalog = remote.statusSource();
+        const metadata = catalog.changefeeds orelse return;
         const io = self.dataRaftIo() orelse return;
         const request: antfly.public_api.operation.RequestContext = .{
             .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
@@ -44917,34 +44917,7 @@ pub const DataServer = struct {
             };
         }
         self.changefeed_maintenance_after = page.next;
-        const leadership = self.group_leadership_source orelse return;
-        const monotonic_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
-        if (monotonic_ms < self.changefeed_pressure_due_ms) return;
-        self.changefeed_pressure_due_ms = monotonic_ms +| 5_000;
-        const pressure_page = remote.scanChangefeedMaintenance(self.alloc, .{
-            .now = now,
-            .after = self.changefeed_pressure_after,
-            .pressure = true,
-        }, request) catch |err| switch (err) {
-            error.InvalidChangefeed, error.UnexpectedHttpStatus, error.DeadlineExceeded => return,
-            else => return err,
-        };
-        for (pressure_page.items()) |id| {
-            try request.ensureActive();
-            feeds.probeNativeFeedPressure(metadata, self.historyRootsSource(), leadership, self.alloc, id, request) catch |err| switch (err) {
-                error.ChangefeedConflict,
-                error.ChangefeedResynchronizationRequired,
-                error.InvalidHistoryAdmission,
-                error.GroupLeaderUnavailable,
-                error.ReadUnavailable,
-                error.StorageReadTemporarilyUnavailable,
-                => {},
-                else => return err,
-            };
-            self.changefeed_pressure_after = id;
-        }
-        self.changefeed_pressure_after = pressure_page.next;
-        if (pressure_page.next != null) self.changefeed_pressure_due_ms = monotonic_ms +| 1_000;
+        try self.changefeed_pressure_hints.step(remote, catalog, self.historyRootsSource(), self.group_leadership_source, self.alloc, now, request);
     }
 
     fn requestAutoBulkFinishBackground(self: *DataServer) !void {
@@ -76880,6 +76853,7 @@ fn consumerTests() type {
             const features = antfly.metadata_api.catalog_capabilities;
             try std.testing.expectEqual(features.legacy, features.advertised(status));
             try std.testing.expect(!status.supports(.object_tables));
+            try std.testing.expect(!status.supports(.changefeed_pressure));
             try std.testing.expect(status.supports(.sql_command_ownership));
             var executor = Executor{};
             var client = antfly.metadata_http_client.MetadataHttpClient.init(std.testing.allocator, executor.executor());
@@ -76903,6 +76877,7 @@ fn consumerTests() type {
             );
             try std.testing.expectEqual(features.hosted(false), features.advertised(status));
             try std.testing.expect(status.supports(.object_tables));
+            try std.testing.expect(status.supports(.changefeed_pressure));
             try std.testing.expect(!status.supports(.sql_command_ownership));
             executor.advertised = antfly.metadata_api.catalog_capabilities.hosted(true);
             try std.testing.expectEqual(@as(usize, 2), executor.calls);
@@ -76915,6 +76890,7 @@ fn consumerTests() type {
 
             source.noteRoutingProtocolUnsupported(0);
             try std.testing.expectEqual(features.legacy & features.hosted(false), features.advertised(status));
+            try std.testing.expect(!status.supports(.changefeed_pressure));
             try std.testing.expect(!status.supports(.sql_command_ownership));
             try std.testing.expectEqual(
                 RemoteMetadataSource.RoutingProtocol.legacy_v1,
@@ -76941,6 +76917,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u32, 0), features.advertised(status));
             try std.testing.expect(!status.supports(.sql_command_ownership));
             try std.testing.expect(!status.supports(.object_tables));
+            try std.testing.expect(!status.supports(.changefeed_pressure));
             try std.testing.expectEqual(@as(usize, 4), executor.calls);
         }
 

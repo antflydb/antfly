@@ -39,14 +39,28 @@ pub const Lane = enum {
     control,
     sql,
     provisioning,
+    pressure,
     certification,
     publication,
     subscriptions,
     backups,
 
+    /// A mixed queue can still run its local jobs without transport.
+    fn needsTransport(comptime self: Lane) bool {
+        var populated = false;
+        for (@typeInfo(Workflow).@"enum".field_names) |name| {
+            const requirements = @field(Workflow, name).policy();
+            if (requirements.lane != self) continue;
+            populated = true;
+            if (!requirements.requires_transport) return false;
+        }
+        if (!populated) @compileError("maintenance queue is missing its workflow");
+        return true;
+    }
+
     fn needsApi(self: Lane) bool {
         return switch (self) {
-            .control, .sql, .provisioning, .certification => false,
+            .control, .sql, .provisioning, .pressure, .certification => false,
             .publication, .subscriptions, .backups => true,
         };
     }
@@ -54,6 +68,7 @@ pub const Lane = enum {
 pub const Workflow = enum {
     canceled_restore,
     changefeed_expiry,
+    changefeed_pressure,
     sql_notifications,
     abandoned_namespace,
     scope_retirement,
@@ -77,6 +92,7 @@ pub const Workflow = enum {
         return switch (self) {
             .canceled_restore => .{ .lane = .control, .timeout_ms = 2000, .requires_transport = true },
             .changefeed_expiry => .{ .lane = .control, .timeout_ms = 250 },
+            .changefeed_pressure => .{ .lane = .pressure, .timeout_ms = 5000, .requires_transport = true, .interval_ms = 1000 },
             .sql_notifications, .abandoned_namespace => .{ .lane = .sql, .timeout_ms = 250 },
             .scope_retirement => .{ .lane = .sql, .timeout_ms = 1000 },
             .managed_enrollment => .{ .lane = .provisioning, .timeout_ms = 15000, .requires_transport = true },
@@ -100,7 +116,7 @@ pub const Workflow = enum {
                 request.setting_admin = true;
                 request.principal = .{ .kind = .internal, .subject = "canceled-native-restore-cleanup" };
             },
-            .changefeed_expiry => request.principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
+            .changefeed_expiry, .changefeed_pressure => request.principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
             .managed_enrollment, .sql_notifications, .logical_publication, .subscription_apply, .backup_cohort => request.setting_admin = true,
             .prepared_source, .publication_decoders, .resolver_namespace, .schema_migration => {
                 request.principal = .{ .kind = .internal, .subject = "catalog-recovery" };
@@ -116,6 +132,10 @@ pub const Workflow = enum {
 
     fn deferred(self: Workflow, err: anyerror) bool {
         if (self == .managed_enrollment and lifecycle.enrollmentDeferred(err)) return true;
+        if (self == .changefeed_pressure) switch (err) {
+            error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.GroupLeaderUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable => return true,
+            else => {},
+        };
         if (self.policy().lane.needsApi()) switch (err) {
             error.LogicalCaptureControlChanged, error.LogicalCaptureControlMissing, error.GroupLeaderUnavailable, error.TableNotFound, error.ExternalTransactionDecisionChanged, error.QuorumUnavailable, error.PrefixChanged => return true,
             else => {},
@@ -202,6 +222,7 @@ fn State(comptime lane: Lane) type {
         .control => ControlState,
         .sql => SqlState,
         .provisioning => Sweep,
+        .pressure => @import("catalog_pressure.zig").Scan,
         .publication, .subscriptions, .backups => struct {},
         .certification => CertificationState,
     };
@@ -293,6 +314,9 @@ pub fn Host(comptime Session: type) type {
                 .canceled_restore => {
                     progress.cleanup.continue_scan = false;
                     try progress.cleanup.run(svc, request);
+                },
+                .changefeed_pressure => {
+                    try progress.step(svc, platform_time.realtimeNs() / std.time.ns_per_s, platform_time.monotonicNs(), request);
                 },
                 .changefeed_expiry => {
                     const now = platform_time.realtimeNs() / std.time.ns_per_s;
@@ -481,6 +505,7 @@ pub fn Background(comptime Driver: type) type {
         next_ns: u64 = 0,
         sql: Queue(.sql) = .{},
         provisioning: Queue(.provisioning) = .{},
+        pressure: Queue(.pressure) = .{},
         publication: Queue(.publication) = .{},
         subscriptions: Queue(.subscriptions) = .{},
         backups: Queue(.backups) = .{},
@@ -492,7 +517,7 @@ pub fn Background(comptime Driver: type) type {
                 scheduled: Scheduled(lane) = .{},
 
                 fn submit(self: *@This(), driver: Driver, jobs: anytype, owner_id: u64, admission: *Admission) !void {
-                    if (lane == .provisioning and !driver.transport) return;
+                    if ((comptime lane.needsTransport()) and !driver.transport) return;
                     if (lane.needsApi() and driver.recovery == null) return;
                     if (lane == .certification and driver.prefix == null) return;
                     if (!try self.scheduled.reserve(driver, admission)) return;
@@ -631,26 +656,20 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         // An indeterminate step cannot replay within the same tick or
         // starve independent cleanup that follows it.
         fixture.transient = true;
-        try fixture.exercise(.control);
-        try fixture.exercise(.sql);
-        try fixture.exercise(.provisioning);
-        try fixture.exercise(.publication);
-        try fixture.exercise(.subscriptions);
-        try fixture.exercise(.backups);
-        if (certifies) try fixture.exercise(.certification);
+        inline for (@typeInfo(Lane).@"enum".field_names) |name| {
+            const lane = @field(Lane, name);
+            if (lane != .certification or certifies) try fixture.exercise(lane);
+        }
         inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
             const job = @field(Workflow, name);
             try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane == .certification) 0 else 1), fixture.calls[i]);
         }
         fixture.transient = false;
         fixture.transport = false;
-        if (certifies) try fixture.exercise(.certification);
-        try fixture.exercise(.control);
-        try fixture.exercise(.sql);
-        try fixture.exercise(.provisioning);
-        try fixture.exercise(.publication);
-        try fixture.exercise(.subscriptions);
-        try fixture.exercise(.backups);
+        inline for (@typeInfo(Lane).@"enum".field_names) |name| {
+            const lane = @field(Lane, name);
+            if (lane != .certification or certifies) try fixture.exercise(lane);
+        }
         inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
             const job = @field(Workflow, name);
             try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane == .certification) 0 else if (job.policy().requires_transport) 1 else 2), fixture.calls[i]);
@@ -722,7 +741,19 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         fixture.recovery = null;
         jobs.submissions = 0;
         tasks.tick(&fixture, &jobs, 9, 5 * std.time.ns_per_s);
-        try std.testing.expectEqual(@as(usize, if (certifies) 3 else 2), jobs.submissions);
+        inline for (@typeInfo(Lane).@"enum".field_names) |name| {
+            const lane = @field(Lane, name);
+            if (comptime lane == .control) continue;
+            const expected = !lane.needsApi() and (lane != .certification or certifies);
+            try std.testing.expectEqual(expected, @field(tasks, name).scheduled.busy.load(.acquire));
+        }
+        try jobs.drain(false);
+        fixture.transport = false;
+        tasks.tick(&fixture, &jobs, 9, 6 * std.time.ns_per_s);
+        try std.testing.expect(!tasks.provisioning.scheduled.busy.load(.acquire));
+        try std.testing.expect(!tasks.pressure.scheduled.busy.load(.acquire));
+        try std.testing.expect(tasks.sql.scheduled.busy.load(.acquire));
+        try std.testing.expectEqual(certifies, tasks.certification.scheduled.busy.load(.acquire));
         try jobs.drain(false);
     }
 }

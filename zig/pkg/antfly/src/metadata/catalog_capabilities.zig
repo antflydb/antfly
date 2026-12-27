@@ -34,6 +34,7 @@ pub const Feature = enum(u5) {
     resolver_authority = 12,
     tracks_sql_submission = 13,
     published_native_inventory = 14,
+    changefeed_pressure = 15,
 };
 
 pub fn fieldName(comptime feature: Feature) []const u8 {
@@ -63,6 +64,16 @@ pub fn advertised(source: anytype) u32 {
 
 pub fn hosted(command_ownership: bool) u32 {
     return if (command_ownership) all else all & ~bit(.sql_command_ownership);
+}
+
+/// A gateway may stop sending pressure hints only when every member
+/// advertises a worker with the credentials needed to probe data voters.
+pub fn forPeerMaintenance(bits: u32, enabled: bool) u32 {
+    return if (enabled) bits else bits & ~bit(.changefeed_pressure);
+}
+
+pub fn peerMaintenanceReady(secret: ?[]const u8, issuer: ?[]const u8) bool {
+    return (secret orelse return false).len != 0 and (issuer orelse return false).len != 0;
 }
 
 /// Previously released metadata servers advertised the routing version
@@ -194,9 +205,16 @@ pub fn common(endpoints: anytype) u32 {
 test "catalog capabilities intersect peers, honor session ownership, and ignore unknown wire bits" {
     var peers: [2]Peer = @splat(.{});
     try std.testing.expectEqual(legacy, common(&peers));
+    try std.testing.expect(!peerMaintenanceReady(null, "metadata"));
+    try std.testing.expect(!peerMaintenanceReady("key", ""));
+    try std.testing.expect(peerMaintenanceReady("key", "metadata"));
+    try std.testing.expectEqual(@as(u32, 0), legacy & bit(.changefeed_pressure));
     peers[0].catalog_features = hosted(true);
     try std.testing.expectEqual(legacy, common(&peers));
+    peers[1].catalog_features = forPeerMaintenance(hosted(true), false);
+    try std.testing.expectEqual(@as(u32, 0), common(&peers) & bit(.changefeed_pressure));
     peers[1].catalog_features = hosted(false) | 0x80000000;
+    try std.testing.expect(common(&peers) & bit(.changefeed_pressure) != 0);
     try std.testing.expectEqual(hosted(false), common(&peers));
     try std.testing.expectEqual(@as(u32, 0), common(&peers) & bit(.sql_command_ownership));
     peers[1].catalog_features = hosted(true);

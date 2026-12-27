@@ -2627,6 +2627,7 @@ pub const StatusSource = struct {
         acquire_join_planning: ?*const fn (*anyopaque, table_router.RouteBudget) anyerror!?*join_planning.Generation = null,
         tracks_sql_submission: bool = false,
         supports_published_native_inventory: bool = false,
+        supports_changefeed_pressure: bool = false,
         system_catalog: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 = null,
 
         privacy_mutation: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, ?[]const u8, bool, api_operation.RequestContext) anyerror!@import("privacy.zig").Response = null,
@@ -3484,7 +3485,8 @@ pub const StatusSource = struct {
         var methods = makeServiceVTable(T);
         if (@hasDecl(T, "CatalogForwarding")) T.CatalogForwarding.bind(&methods);
         const contract = metadata_api.catalog_capabilities;
-        return contract.bind(VTable, if (T == metadata_service.MetadataService) .service else .hosted, contract.all, methods);
+        const local = T == metadata_service.MetadataService;
+        return contract.bind(VTable, if (local) .service else .hosted, contract.forPeerMaintenance(contract.all, !local), methods);
     }
 
     pub fn fromCatalogSession(

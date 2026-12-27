@@ -107,6 +107,13 @@ and dependencies. A saturated queue or a lost reply leaves the next pass
 to read durable progress. Control and lease renewal run independently of
 remote provisioning and recovery.
 
+[Changefeed pressure recovery](catalog_pressure.zig) runs on its own queue.
+The assigned catalog worker scans bounded pages. A candidate needs a fresh
+signed observation from the serving data replica before a reset. The same
+deadline and assignment cover the probe and the conditional write. Gateways
+retain the data-side trigger until all configured metadata peers advertise
+the recovery worker. Triggers carry no permission to change a grant.
+
 The [API recovery driver](../api/catalog_recovery.zig) advances logical
 publication, subscription apply and backup cohorts in separate queues. It
 passes the queue's cancellation, deadline and work token to the API kernel.

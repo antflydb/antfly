@@ -221,7 +221,8 @@ pub fn Server(comptime voters: usize) type {
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
             try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
             if (application) |app| self.admin.native_recovery = app.native_recovery;
-            self.admin.catalog_features = if (application) |app| app.catalog_features else @import("catalog_capabilities.zig").hosted(false);
+            const features = @import("catalog_capabilities.zig");
+            self.admin.catalog_features = if (application) |app| app.catalog_features else features.forPeerMaintenance(features.hosted(false), false);
             self.admin.pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog);
             self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
             try self.admin.registerCatalogRoutes(&self.http_server);
@@ -432,42 +433,6 @@ pub fn Server(comptime voters: usize) type {
         }
 
         const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
-
-        pub fn runChangefeedPressure(self: *Self, io: std.Io) void {
-            const catalog = &self.host.voter.catalog;
-            var after: ?@import("changefeed_control.zig").Id = null;
-            var assignment: ?WorkToken = null;
-            var last_error: ?anyerror = null;
-            while (!self.stopping.load(.acquire)) {
-                if (catalog.acquireWork()) |owner| {
-                    if (assignment == null or !std.meta.eql(assignment.?, owner)) {
-                        after = null;
-                        assignment = owner;
-                    }
-                    const request: @import("antfly_local_sources").api_operation.RequestContext = .{
-                        .cancellation = .fromAtomic(&self.stopping),
-                        .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s,
-                        .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
-                    };
-                    if (catalog_http.probeChangefeedPressure(catalog, owner, self.service_auth.primary, time.realtimeNs() / std.time.ns_per_s, after, request)) |next| {
-                        after = next;
-                        last_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => return,
-                        error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable, error.NotLeader => {},
-                        else => {
-                            if (last_error == null or last_error.? != err)
-                                std.log.warn("QuePaxa changefeed pressure probe deferred err={s}", .{@errorName(err)});
-                            last_error = err;
-                        },
-                    }
-                } else |err| switch (err) {
-                    error.Canceled, error.Cancelled => return,
-                    else => {},
-                }
-                std.Io.sleep(io, .fromSeconds(if (after == null) 5 else 1), .awake) catch return;
-            }
-        }
 
         pub fn runSplitReconciliation(self: *Self, io: std.Io, allocation: @import("reconciler.zig").Reconciler.Config) void {
             const splitting = @import("quepaxa_split_reconciliation.zig");

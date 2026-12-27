@@ -1520,7 +1520,7 @@ pub const MetadataHttpServer = struct {
     /// timeout while still honoring any shorter ingress or forwarded budget.
     const max_routing_request_budget_ms: u64 = 5_000;
 
-    catalog_features: u32 = metadata_api.catalog_capabilities.hosted(true),
+    catalog_features: u32 = metadata_api.catalog_capabilities.forPeerMaintenance(metadata_api.catalog_capabilities.hosted(true), false),
     alloc: std.mem.Allocator = std.heap.page_allocator,
     transfers: snapshot_transfer.Transfers = .{},
     native_recovery: ?@import("query_population_job.zig").Port = null,

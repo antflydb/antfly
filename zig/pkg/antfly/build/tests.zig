@@ -5168,7 +5168,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog negotiation ignores",
             "metadata public api server carries auth",
             "metadata server joins the admin listener",
-            "catalog maintenance schedules",
+            "catalog maintenance ",
             "catalog publication preserves",
             "metadata service status reflects reconcile lease ownership",
             "catalog client binds",

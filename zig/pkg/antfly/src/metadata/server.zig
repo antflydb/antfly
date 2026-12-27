@@ -468,7 +468,7 @@ pub const MetadataServer = struct {
                 });
             }
         };
-        if (self.owned_admin_mux != null or self.managedEnrollmentEnabled()) {
+        if (self.owned_admin_mux != null or self.peerMaintenanceEnabled()) {
             const runtime = try self.svc.ensureBackendRuntime();
             if (runtime.threaded_jobs != null and runtime.io() != null) {
                 self.restore_supervisor_stop.store(false, .release);
@@ -668,10 +668,8 @@ pub const MetadataServer = struct {
         }
     }
 
-    fn managedEnrollmentEnabled(self: *MetadataServer) bool {
-        const secret = self.svc.internal_service_secret orelse return false;
-        const issuer = self.svc.internal_service_issuer orelse return false;
-        return secret.len != 0 and issuer.len != 0;
+    fn peerMaintenanceEnabled(self: *MetadataServer) bool {
+        return @import("catalog_capabilities.zig").peerMaintenanceReady(self.svc.internal_service_secret, self.svc.internal_service_issuer);
     }
 
     fn catalogMaintenanceHost(self: *MetadataServer) catalog_maintenance.Host(service.MetadataHttpService) {
@@ -679,7 +677,7 @@ pub const MetadataServer = struct {
             .ptr = self.svc,
             .io = self.svc.raft.host.http_host.host.deps.io,
             .recovery = if (self.application) |app| app.recovery() else null,
-            .transport = self.managedEnrollmentEnabled(),
+            .transport = self.peerMaintenanceEnabled(),
             .stop = &self.restore_supervisor_stop,
         };
     }
@@ -2243,11 +2241,11 @@ test "metadata public api server carries auth and restore configuration" {
     defer server.deinit();
 
     const capabilities = @import("catalog_capabilities.zig");
-    try std.testing.expectEqual(capabilities.hosted(true), server.application.?.features);
+    try std.testing.expectEqual(capabilities.forPeerMaintenance(capabilities.hosted(true), false), server.application.?.features);
     try std.testing.expectEqual(server.application.?.features, capabilities.advertised(server.owned_public_http_server.?.source));
     const external = server.owned_public_http_server.?.source.forHostedSessions(false);
-    try std.testing.expectEqual(capabilities.hosted(false), capabilities.advertised(external));
-    try std.testing.expectEqual(capabilities.hosted(false), capabilities.advertised(external.forHostedSessions(true)));
+    try std.testing.expectEqual(capabilities.forPeerMaintenance(capabilities.hosted(false), false), capabilities.advertised(external));
+    try std.testing.expectEqual(capabilities.forPeerMaintenance(capabilities.hosted(false), false), capabilities.advertised(external.forHostedSessions(true)));
     try std.testing.expect(server.owned_public_http_server.?.source.supports(.sql_command_ownership));
     // This follower may route ordinary calls. It has no authority to
     // delegate the paused worker's publication or to refresh its token.
