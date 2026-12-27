@@ -304,18 +304,67 @@ pub const PortableSeed = struct {
     entries: []const PortableSeedEntry,
 };
 
+// Namespace names are static. Keep both base64 strings in one allocation so
+// capture never owns a partially initialized row, even on allocation failure.
 const OwnedPortableSeedEntry = struct {
-    namespace: []u8,
-    key_base64: []u8,
-    value_base64: []u8,
+    namespace: []const u8,
+    encoded: []u8,
+    key_len: usize,
 
-    pub fn deinit(self: *@This(), alloc: Allocator) void {
-        alloc.free(self.namespace);
-        alloc.free(self.key_base64);
-        alloc.free(self.value_base64);
+    fn init(alloc: Allocator, namespace: []const u8, key: []const u8, value: []const u8) !@This() {
+        const encoder = std.base64.standard.Encoder;
+        const key_len = encoder.calcSize(key.len);
+        const size = try std.math.add(usize, key_len, encoder.calcSize(value.len));
+        const encoded = try alloc.alloc(u8, size);
+        _ = encoder.encode(encoded[0..key_len], key);
+        _ = encoder.encode(encoded[key_len..], value);
+        return .{ .namespace = namespace, .encoded = encoded, .key_len = key_len };
+    }
+
+    fn deinit(self: *@This(), alloc: Allocator) void {
+        std.crypto.secureZero(u8, self.encoded);
+        alloc.free(self.encoded);
         self.* = undefined;
     }
+
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try stream.write(PortableSeedEntry{
+            .namespace = self.namespace,
+            .key_base64 = self.encoded[0..self.key_len],
+            .value_base64 = self.encoded[self.key_len..],
+        });
+    }
 };
+
+fn serializeSeed(alloc: Allocator, generation: []const u8, entries: []const OwnedPortableSeedEntry) ![]u8 {
+    // Size only the framing. Static namespace names and standard base64 need
+    // no JSON escaping. A fixed writer avoids abandoned copies of credentials
+    // when a growing JSON buffer would otherwise reallocate.
+    var scratch: [256]u8 = undefined;
+    var counter = std.Io.Writer.Discarding.init(&scratch);
+    try std.json.Stringify.value(PortableSeed{ .generation = generation, .entries = &.{} }, .{}, &counter.writer);
+    var size = std.math.cast(usize, counter.fullCount()) orelse return error.Overflow;
+    counter = std.Io.Writer.Discarding.init(&scratch);
+    try std.json.Stringify.value(PortableSeedEntry{ .namespace = "", .key_base64 = "", .value_base64 = "" }, .{}, &counter.writer);
+    const framing: usize = @intCast(counter.fullCount());
+    for (entries, 0..) |entry, i| {
+        size = try std.math.add(usize, size, framing + entry.namespace.len + @as(usize, @intFromBool(i != 0)));
+        size = try std.math.add(usize, size, entry.encoded.len);
+    }
+    const result = try alloc.alloc(u8, size);
+    errdefer {
+        std.crypto.secureZero(u8, result);
+        alloc.free(result);
+    }
+    var writer = std.Io.Writer.fixed(result);
+    try std.json.Stringify.value(.{
+        .format_version = portable_seed_format_version,
+        .generation = generation,
+        .entries = entries,
+    }, .{}, &writer);
+    if (writer.end != size) return error.InvalidPortableAuthSeedSize;
+    return result;
+}
 
 fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.NamespaceStore, policies: *backend_erased.NamespaceStore, generation: []const u8) ![]u8 {
     if (generation.len == 0) return error.InvalidPortableAuthSeedGeneration;
@@ -340,11 +389,8 @@ fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.Namespa
             if (std.mem.startsWith(u8, entry.key, "userpass:") and !portable_seed_contract.validPassword(entry.value))
                 return error.UserDeletionPending;
             try identities.observe(item.namespace.name.?, entry.key, entry.value);
-            try entries.append(alloc, .{
-                .namespace = try alloc.dupe(u8, item.namespace.name.?),
-                .key_base64 = try encodeBase64(alloc, entry.key),
-                .value_base64 = try encodeBase64(alloc, entry.value),
-            });
+            try entries.ensureUnusedCapacity(alloc, 1);
+            entries.appendAssumeCapacity(try OwnedPortableSeedEntry.init(alloc, item.namespace.name.?, entry.key, entry.value));
         }
     }
     try identities.finish();
@@ -352,13 +398,10 @@ fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.Namespa
         fn lessThan(_: void, left: OwnedPortableSeedEntry, right: OwnedPortableSeedEntry) bool {
             const ns = std.mem.order(u8, left.namespace, right.namespace);
             if (ns != .eq) return ns == .lt;
-            return std.mem.order(u8, left.key_base64, right.key_base64) == .lt;
+            return std.mem.order(u8, left.encoded[0..left.key_len], right.encoded[0..right.key_len]) == .lt;
         }
     }.lessThan);
-    return try std.json.Stringify.valueAlloc(alloc, PortableSeed{
-        .generation = generation,
-        .entries = @ptrCast(entries.items),
-    }, .{});
+    return serializeSeed(alloc, generation, entries.items);
 }
 
 pub fn materializePortableSeedToPath(
@@ -850,6 +893,34 @@ test "storage-backed user store and casbin adapter persist usermgr state" {
         std.testing.allocator.free(replaced_users);
     }
     try std.testing.expectEqual(replacement.instance_id, replaced_users[0].instance_id);
+}
+
+test "usermgr.portable auth seed capture releases partial rows and preserves canonical JSON" {
+    const Case = struct {
+        fn run(alloc: Allocator) !void {
+            const generation = "seed-\"\n" ++ @as([400]u8, @splat(120));
+            var first = try OwnedPortableSeedEntry.init(alloc, casbin_namespace.name.?, "a", "");
+            defer first.deinit(alloc);
+            var second = try OwnedPortableSeedEntry.init(alloc, users_namespace.name.?, "ab", "\xfb\xff");
+            defer second.deinit(alloc);
+            const rows = [_]OwnedPortableSeedEntry{ first, second };
+            const expected = [_]PortableSeedEntry{
+                .{ .namespace = casbin_namespace.name.?, .key_base64 = "YQ==", .value_base64 = "" },
+                .{ .namespace = users_namespace.name.?, .key_base64 = "YWI=", .value_base64 = "+/8=" },
+            };
+            for (0..rows.len + 1) |n| {
+                const actual = try serializeSeed(alloc, generation, rows[0..n]);
+                defer alloc.free(actual);
+                const canonical = try std.json.Stringify.valueAlloc(std.testing.allocator, PortableSeed{
+                    .generation = generation,
+                    .entries = expected[0..n],
+                }, .{});
+                defer std.testing.allocator.free(canonical);
+                try std.testing.expectEqualStrings(canonical, actual);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "portable auth seed preserves credentials policies roles filters and api keys" {

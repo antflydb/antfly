@@ -142,7 +142,7 @@ pub fn writeAuthArtifact(alloc: Allocator, io: std.Io, output: *std.Io.Writer, k
     try sealer.finish();
 }
 
-fn openAuthArtifact(alloc: Allocator, keyring: []const u8, generation: []const u8, body: []const u8) ![]u8 {
+fn openAuthArtifact(alloc: Allocator, keyring: []const u8, generation: []const u8, body: []u8) ![]u8 {
     var executor = std.Io.Threaded.init(alloc, .{});
     defer executor.deinit();
     var keys = Keyring{ .alloc = alloc, .io = executor.io(), .path = keyring };
@@ -157,14 +157,13 @@ fn openAuthArtifact(alloc: Allocator, keyring: []const u8, generation: []const u
     if (opener.manifest.bytes.len != 8) return error.InvalidAuthSeedArtifact;
     const length = std.mem.readInt(u64, opener.manifest.bytes[0..8], .little);
     if (length == 0 or length > body.len) return error.InvalidAuthSeedArtifact;
-    const clear = try alloc.alloc(u8, @intCast(length));
-    errdefer {
-        std.crypto.secureZero(u8, clear);
-        alloc.free(clear);
-    }
+    // Opener authenticates into its own frame buffer. Compact cleartext
+    // only over consumed ciphertext, never into the unread suffix.
+    const clear = body[0..@intCast(length)];
     var pos: usize = 0;
+    errdefer std.crypto.secureZero(u8, clear[0..pos]);
     while (try opener.nextFrame()) |frame| {
-        if (frame.len > clear.len - pos) return error.InvalidAuthSeedArtifact;
+        if (frame.len > clear.len - pos or pos + frame.len > input.seek) return error.InvalidAuthSeedArtifact;
         @memcpy(clear[pos..][0..frame.len], frame);
         pos += frame.len;
     }
@@ -350,28 +349,26 @@ pub fn validate(
     }
 }
 
-// Check the exact buffer consumed on each read, including the later read
-// during installation. A valid generation alone does not identify the bytes.
-pub fn parseAuthArtifact(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []const u8) !auth_seed.Validated {
+/// Consumes the mutable file contents in place. Keep the allocation alive
+/// and unchanged until seed.deinit(). Each read, including installation,
+/// must match the descriptor before any encrypted frames are opened.
+pub fn parseAuthArtifact(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []u8) !auth_seed.Validated {
     return parseAuthWithKeyring(alloc, generation, artifact, body, authKeyring());
 }
 
-pub fn parseAuthWithKeyring(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []const u8, keyring: ?[]const u8) !auth_seed.Validated {
+pub fn parseAuthWithKeyring(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []u8, keyring: ?[]const u8) !auth_seed.Validated {
     if (!std.mem.eql(u8, artifact.path, authPath(keyring)) or body.len != artifact.size_bytes) return error.AuthSeedArtifactMismatch;
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(body, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
     if (!std.mem.eql(u8, &hex, artifact.sha256)) return error.SeedLogicalDigestMismatch;
     const clear = if (keyring) |path| try openAuthArtifact(alloc, path, generation, body) else null;
-    errdefer if (clear) |bytes| {
-        std.crypto.secureZero(u8, bytes);
-        alloc.free(bytes);
-    };
+    errdefer if (clear) |bytes| std.crypto.secureZero(u8, bytes);
     var result = auth_seed.parse(alloc, generation, clear orelse body) catch |err| switch (err) {
         error.AuthSeedGenerationMismatch => return err,
         else => return error.InvalidAuthSeedArtifact,
     };
-    if (clear) |bytes| result.decrypted = .{ .alloc = alloc, .bytes = bytes };
+    result.decrypted = clear;
     return result;
 }
 

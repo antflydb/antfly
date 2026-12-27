@@ -3619,6 +3619,15 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertNotIn("writeStreamingAll(io,auth_json)", capture)
         bound = function_flow(topology, "parseAuthWithKeyring")
         self.assertLess(
+            bound.index("Sha256.hash(body,"), bound.index("openAuthArtifact(")
+        )
+        opening = function_flow(topology, "openAuthArtifact")
+        self.assertNotIn("alloc.alloc(", opening)
+        self.assertIn("errdeferstd.crypto.secureZero(u8,clear[0..pos])", opening)
+        self.assertLess(
+            opening.index("pos+frame.len>input.seek"), opening.index("@memcpy(")
+        )
+        self.assertLess(
             bound.index("openAuthArtifact("), bound.index("auth_seed.parse(")
         )
         self.assertLess(
@@ -3630,6 +3639,10 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             function_flow(contract, "parse"),
         )
         capture = function_flow(adapter, "exportPortableSeedFromStores")
+        self.assertIn("serializeSeed(alloc,generation,entries.items)", capture)
+        serialization = function_flow(adapter, "serializeSeed")
+        self.assertIn("std.Io.Writer.fixed(result)", serialization)
+        self.assertIn("std.crypto.secureZero(u8,result)", serialization)
         self.assertLess(
             capture.index("identities.observe("), capture.index("identities.finish()")
         )

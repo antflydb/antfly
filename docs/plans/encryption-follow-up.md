@@ -2136,3 +2136,24 @@ returned zero response bytes. The drill included the Go SDK, psql,
 mutual authentication and issuer overlap, drain and retirement. These
 are loopback observations with a previously built server. They leave
 same-package and deployed transport qualification outstanding.
+
+### Standby credential capture and restore memory
+
+Capture borrows the two static namespace names and keeps each sorted
+row's encoded key and value in one allocation. A fixed-size JSON writer
+avoids copying credentials into discarded growth buffers. Allocation
+failure tests compare empty, single and multiple rows with the canonical
+serializer, including escaped generation strings and padded base64.
+
+The encrypted reader checks the file digest before opening the stream.
+It copies authenticated frames into the consumed prefix of the same
+file buffer and wipes that prefix on failure or release. Installation
+still requires an encrypted destination. A multi-frame test with 600,000
+bytes of JSON padding verifies buffer reuse, successful installation,
+terminal authentication failure and cleanup. This removes a second
+full-size cleartext allocation. Restore still retains one complete file
+and parsed records, and capture still sorts all rows in memory.
+
+Stripped Debug on macOS arm64 passed 87 user manager, storage and
+auth directory tests with no reported leaks. All 198 architecture
+checks passed. Peak RSS remains unmeasured.

@@ -246,9 +246,14 @@ test "auth directory protection survives seed installation and rejects unprotect
     const topology = @import("hot_standby/seed_topology.zig");
     const sealed = try std.fs.path.join(a, &.{ root, "seed.afe" });
     defer a.free(sealed);
-    try topology.writeAuthFile(a, io, sealed, path, "seed", body);
+    // Span multiple authenticated frames, including a partial final one.
+    const padded = try a.alloc(u8, body.len + 600_000);
+    defer a.free(padded);
+    @memset(padded, ' ');
+    @memcpy(padded[padded.len - body.len ..], body);
+    try topology.writeAuthFile(a, io, sealed, path, "seed", padded);
     try std.testing.expectError(error.PathAlreadyExists, topology.writeAuthFile(a, io, sealed, null, "seed", body));
-    const wire = try tmp.dir.readFileAlloc(io, "seed.afe", a, .limited(16384));
+    const wire = try tmp.dir.readFileAlloc(io, "seed.afe", a, .limited(padded.len + 16384));
     defer a.free(wire);
     try std.testing.expect(std.mem.indexOf(u8, wire, "usermgr_users") == null);
     var digest: [32]u8 = undefined;
@@ -263,11 +268,19 @@ test "auth directory protection survives seed installation and rejects unprotect
     try std.testing.expectEqualStrings(&hex, evidence.value.object.get("sha256").?.string);
     try std.testing.expectEqualStrings("a", evidence.value.object.get("wrapping_key_id").?.string);
     try std.testing.expectEqualStrings("antfly/standby/auth-seed/v1", evidence.value.object.get("key_dependency").?.object.get("scope").?.string);
-    const seed = try topology.parseAuthWithKeyring(a, "seed", artifact, wire, path);
-    defer seed.deinit();
-    if (Protection.keyringPath(null) == null)
-        try std.testing.expectError(error.MissingAuthDirectoryKeyring, seed.install(a, lsm.BackendHandle, db));
-    try seed.installWithKeyring(a, lsm.BackendHandle, db, path);
+    const working = try a.dupe(u8, wire);
+    defer a.free(working);
+    {
+        const seed = try topology.parseAuthWithKeyring(a, "seed", artifact, working, path);
+        defer seed.deinit();
+        try std.testing.expect(seed.decrypted.?.ptr == working.ptr);
+        try std.testing.expectEqualSlices(u8, padded, working[0..padded.len]);
+        if (Protection.keyringPath(null) == null)
+            try std.testing.expectError(error.MissingAuthDirectoryKeyring, seed.install(a, lsm.BackendHandle, db));
+        try seed.installWithKeyring(a, lsm.BackendHandle, db, path);
+        try std.testing.expectError(error.AuthSeedTargetNotEmpty, seed.installWithKeyring(a, lsm.BackendHandle, db, path));
+    }
+    try std.testing.expect(std.mem.allEqual(u8, working[0..padded.len], 0));
     if (topology.parseAuthWithKeyring(a, "different", artifact, wire, path)) |unexpected| {
         unexpected.deinit();
         return error.ExpectedGenerationBinding;
@@ -280,6 +293,7 @@ test "auth directory protection survives seed installation and rejects unprotect
     var damaged = artifact;
     damaged.sha256 = &modified;
     try std.testing.expectError(error.InvalidEncryptedBackup, topology.parseAuthWithKeyring(a, "seed", damaged, wire, path));
+    try std.testing.expect(std.mem.allEqual(u8, wire[0..padded.len], 0));
     const report = try verify(a, io, db, path);
     defer a.free(report);
     const decoded = try std.json.parseFromSlice(std.json.Value, a, report, .{});
@@ -287,7 +301,6 @@ test "auth directory protection survives seed installation and rejects unprotect
     try std.testing.expectEqual(1, decoded.value.object.get("user_records").?.integer);
     try std.testing.expectEqual(1, decoded.value.object.get("policy_records").?.integer);
     try std.testing.expectError(error.LsmProtectionModeMismatch, Protection.open(a, io, db, null, true));
-    try std.testing.expectError(error.AuthSeedTargetNotEmpty, seed.installWithKeyring(a, lsm.BackendHandle, db, path));
     var protection = try Protection.init(a, io, db, path);
     defer protection.deinit();
     var backend = try lsm.BackendHandle.open(a, db, .{ .directory_key = protection.key() });

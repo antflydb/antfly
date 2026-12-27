@@ -256,15 +256,12 @@ pub const PortableAuthSeed = struct {
 // paths use this object so validation and installation consume the same rows.
 pub const Validated = struct {
     parsed: std.json.Parsed(PortableAuthSeed),
-    // Encrypted captures own the verified cleartext borrowed by parsed.
-    decrypted: ?struct { alloc: std.mem.Allocator, bytes: []u8 } = null,
+    // Decrypted prefix of the caller's file buffer, borrowed until deinit.
+    decrypted: ?[]u8 = null,
 
     pub fn deinit(self: Validated) void {
         self.parsed.deinit();
-        if (self.decrypted) |owned| {
-            std.crypto.secureZero(u8, owned.bytes);
-            owned.alloc.free(owned.bytes);
-        }
+        if (self.decrypted) |bytes| std.crypto.secureZero(u8, bytes);
     }
 
     pub fn install(self: Validated, alloc: std.mem.Allocator, comptime Backend: type, target: []const u8) !void {
