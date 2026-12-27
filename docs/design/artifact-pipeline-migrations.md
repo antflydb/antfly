@@ -59,6 +59,14 @@ binding. To enforce a uniform model across a release, use the separate
 generation and alias procedure below. Embedding spaces still require their
 own index migration.
 
+Upgrade API servers, shard replicas and hot standbys before the first
+replacement. Raft checks that every member can read artifact effect
+protocol 29 when installing the catalog. The batch protocol
+version alone cannot establish that capability. Wait for the rolling
+upgrade to finish before retrying a blocked installation. Standalone
+servers enforcing continuous HA reject model PATCH requests, including
+those without replay.
+
 ### Choosing existing work
 
 `reprocess` is an instruction on the change request. It is consumed once
