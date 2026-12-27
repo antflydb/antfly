@@ -1046,14 +1046,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const relation_command_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = relation_test_mod,
-        .filters = &.{ "system catalog relation", "incoming FK directory maintenance wire" },
+        .filters = &.{"metadata.relation_reconciliation_command.test."},
     });
     b.step("system-catalog-reconciliation-command-test", "Verify bounded catalog control framing and decoder/activation floors")
         .dependOn(&b.addRunArtifact(relation_command_tests).step);
     const relation_worker_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = relation_test_mod,
-        .filters = &.{ "relation reconciliation worker", "relation publication preparation", "relation publication proof pool" },
+        .filters = &.{"metadata.relation_reconciliation_worker.test."},
     });
     b.step("system-catalog-reconciliation-worker-test", "Verify bounded publication preparation and capability-preserving coordinator scheduling")
         .dependOn(&b.addRunArtifact(relation_worker_tests).step);
