@@ -183,7 +183,13 @@ the signed store evidence against the placement before accepting progress.
 The [schema and index scheduler](catalog_publication.zig) and the recovery
 driver discard their scan positions when the assignment changes, including a
 return to the same node. [Restore dispatch](restore_dispatch.zig) opens the
-job store for the current assignment before polling. Restore staging carries
+job store for the current assignment before polling. The host records the
+progress generation before each poll and checks it again after resetting
+the wake event. An apply during the poll triggers another observation.
+A QuePaxa worker checks the entire local assignment before polling again.
+Progress never extends the interval between ownership checks.
+
+Restore staging carries
 the worker assignment through shared dispatch. The same assignment guards
 the read and the conditional proposal, including after a lost reply.
 [SQL population and native recovery](../api/catalog_population.zig)

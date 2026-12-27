@@ -23,6 +23,111 @@ const maintenance = @import("catalog_maintenance.zig");
 const population = @import("query_population_job.zig");
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
 
+const storage = @import("storage/mod.zig");
+
+/// One consumer per hosted catalog. The generation is also observed by
+/// the API's durable queue. Never poll, acquire authority or allocate from
+/// the projection callback, which runs under the apply store lock.
+pub const Progress = struct {
+    generation: std.atomic.Value(u64) = .init(1),
+    event: std.Io.Event = .unset,
+
+    pub fn observe(self: *Progress, io: std.Io, signal: storage.apply_store.ProjectionSignal) void {
+        if (!signal.wakesRestoreWorker()) return;
+        _ = self.generation.fetchAdd(1, .release);
+        self.event.set(io);
+    }
+
+    pub fn interrupt(self: *Progress, io: std.Io) void {
+        self.event.set(io);
+    }
+
+    /// Capture observed before polling. Reset before comparing so a
+    /// notification racing the end of the poll cannot disappear. An
+    /// expired interval always yields to the host's periodic obligations.
+    pub fn wait(
+        self: *Progress,
+        io: std.Io,
+        stop: *const std.atomic.Value(bool),
+        observed: u64,
+        remaining_ns: u64,
+    ) enum { changed, elapsed, stopped } {
+        self.event.reset();
+        if (stop.load(.acquire)) return .stopped;
+        io.checkCancel() catch return .stopped;
+        if (remaining_ns == 0) return .elapsed;
+        if (self.generation.load(.acquire) != observed) return .changed;
+        self.event.waitTimeout(io, .{ .duration = .{
+            .raw = .fromNanoseconds(@intCast(remaining_ns)),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => return .elapsed,
+            error.Canceled => return .stopped,
+        };
+        return if (stop.load(.acquire)) .stopped else .changed;
+    }
+
+    /// Between ownership checks, local apply may wake the same assignment.
+    /// A hint never installs a new owner. Yield to the host to acquire one
+    /// through its normal authority check, even on a handback to this node.
+    pub fn pollAssigned(
+        self: *Progress,
+        io: std.Io,
+        stop: *const std.atomic.Value(bool),
+        owner: Token,
+        refresh_at: u64,
+        group: anytype,
+        worker: anytype,
+    ) void {
+        while (!stop.load(.acquire)) {
+            const observed = self.generation.load(.acquire);
+            worker.update(worker.ptr, owner, stop);
+            const remaining = refresh_at -| @import("antfly_platform").time.monotonicNs();
+            switch (self.wait(io, stop, observed, remaining)) {
+                .elapsed, .stopped => return,
+                .changed => {
+                    if (std.meta.eql(@as(?Token, owner), group.localWork())) continue;
+                    worker.update(worker.ptr, null, stop);
+                    return;
+                },
+            }
+        }
+    }
+};
+
+/// Hosts without an existing projection observer attach this listener
+/// for the same lifetime as their public application.
+pub const Listener = struct {
+    progress: Progress = .{},
+    io: std.Io,
+    registration: storage.apply_store.LifecycleListenerRegistration = undefined,
+
+    pub fn attach(self: *Listener, store: *storage.ApplyStore) !void {
+        self.registration = try store.addLifecycleListeners(
+            .{ .ptr = self, .vtable = &.{ .on_projection_signal = observe } },
+            .{ .ptr = self, .vtable = &.{ .matches_key = noKeys, .on_committed_key = unusedKey } },
+        );
+    }
+
+    pub fn detach(self: *Listener, store: *storage.ApplyStore) void {
+        // Synchronous removal drains any callbacks before the runtime is freed.
+        if (!store.removeLifecycleListeners(self.registration)) unreachable;
+    }
+
+    fn observe(ptr: *anyopaque, signal: storage.apply_store.ProjectionSignal) void {
+        const self: *Listener = @ptrCast(@alignCast(ptr));
+        self.progress.observe(self.io, signal);
+    }
+
+    fn noKeys(_: *anyopaque, _: storage.apply_store.CommittedKeySignal) bool {
+        return false;
+    }
+
+    fn unusedKey(_: *anyopaque, _: storage.apply_store.CommittedKeySignal) void {
+        unreachable;
+    }
+};
+
 /// Synchronize only the copy. No callers hold this lock over an RPC, an
 /// authority read or a wait for an old dispatcher to stop.
 pub const Assignment = struct {
@@ -277,5 +382,63 @@ test "catalog restore dispatch proves native authority at the read cut and never
         try std.testing.expectEqual(5, host.captures);
         try std.testing.expectEqual(5, host.decoder);
         try std.testing.expectEqual(6, host.reads);
+    }
+}
+
+test "catalog restore progress cannot lose a racing apply or postpone an expired ownership check" {
+    const io = std.testing.io;
+    var progress: Progress = .{};
+    var stop = std.atomic.Value(bool).init(false);
+    const observed = progress.generation.load(.acquire);
+    progress.observe(io, .{ .kind = .store, .metadata_group_id = 1, .store_reports_changed = false });
+    progress.observe(io, .{ .kind = .table, .metadata_group_id = 1 });
+    try std.testing.expectEqual(observed, progress.generation.load(.acquire));
+    try std.testing.expect(!progress.event.isSet());
+
+    // Both signals arrive during execution, before the waiter resets.
+    progress.observe(io, .{ .kind = .restore_job, .metadata_group_id = 1 });
+    progress.observe(io, .{ .kind = .restore_progress, .metadata_group_id = 1 });
+    try std.testing.expect(progress.event.isSet());
+    try std.testing.expectEqual(.changed, progress.wait(io, &stop, observed, std.time.ns_per_s));
+    const latest = progress.generation.load(.acquire);
+    try std.testing.expectEqual(observed + 2, latest);
+    try std.testing.expectEqual(.elapsed, progress.wait(io, &stop, latest, std.time.ns_per_ms));
+    progress.observe(io, .{ .kind = .schema_progress, .metadata_group_id = 1 });
+    try std.testing.expectEqual(.elapsed, progress.wait(io, &stop, latest, 0));
+    stop.store(true, .release);
+    progress.interrupt(io);
+    try std.testing.expectEqual(.stopped, progress.wait(io, &stop, latest, std.time.ns_per_s));
+    try std.testing.expectEqual(latest + 1, progress.generation.load(.acquire));
+}
+
+test "catalog restore progress suspends an original assignment after same-node handback" {
+    const Host = struct {
+        progress: Progress = .{},
+        current: Token,
+        polls: usize = 0,
+        suspended: usize = 0,
+
+        pub fn localWork(self: *@This()) ?Token {
+            return self.current;
+        }
+
+        fn update(self: *@This(), token: ?Token, _: *const std.atomic.Value(bool)) void {
+            if (token == null) {
+                self.suspended += 1;
+                return;
+            }
+            self.polls += 1;
+            if (self.polls == 2) self.current.generation += 2;
+            if (self.polls <= 2)
+                self.progress.observe(std.testing.io, .{ .kind = .restore_job, .metadata_group_id = 9 });
+        }
+    };
+    inline for (.{ .raft, .quepaxa }) |engine| {
+        var host: Host = .{ .current = .{ .engine = engine, .group = 9, .node = 3, .generation = 7, .incarnation = @splat(2) } };
+        var stop = std.atomic.Value(bool).init(false);
+        const refresh_at = @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s;
+        host.progress.pollAssigned(std.testing.io, &stop, host.current, refresh_at, &host, .{ .ptr = &host, .update = Host.update });
+        try std.testing.expectEqual(2, host.polls);
+        try std.testing.expectEqual(1, host.suspended);
     }
 }

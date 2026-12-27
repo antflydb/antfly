@@ -10654,8 +10654,7 @@ pub const MetadataHttpService = struct {
     local_data_owner: bool,
     reallocation_protocol_peers: []const ReallocationProtocolPeer,
     store_status_ticks: usize,
-    restore_owner_progress_generation: std.atomic.Value(u64) = .init(1),
-    restore_owner_progress_event: std.Io.Event = .unset,
+    restore_progress: @import("restore_dispatch.zig").Progress = .{},
     projection_epoch: std.atomic.Value(u64) = .init(1),
     catalog_epoch: std.atomic.Value(u64) = .init(1),
     projected_core_epoch: std.atomic.Value(u64) = .init(1),
@@ -11073,10 +11072,7 @@ pub const MetadataHttpService = struct {
     fn metadataHttpServiceProjectionSignal(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.ProjectionSignal) void {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
         self.core_projection_changes.mark(signal);
-        if (signal.wakesRestoreWorker()) {
-            _ = self.restore_owner_progress_generation.fetchAdd(1, .release);
-            self.restore_owner_progress_event.set(self.raft.host.http_host.host.deps.io);
-        }
+        self.restore_progress.observe(self.raft.host.http_host.host.deps.io, signal);
         if (projectionSignalChangesCatalog(signal.kind)) {
             _ = self.catalog_epoch.fetchAdd(1, .release);
         }

@@ -5216,6 +5216,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api session maintenance skips revoked",
             "catalog restore dispatch recovers after a failed wake",
             "catalog restore dispatch proves native authority",
+            "catalog restore progress cannot lose",
+            "catalog restore progress suspends an original assignment",
             "catalog CDC schedule separates shutdown",
             "catalog CDC schedule resumes separate scans",
             "catalog CDC schedule checks assignment and cancellation",

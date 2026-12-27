@@ -293,7 +293,7 @@ pub const MetadataServer = struct {
                     .capture = captureCatalogWork,
                     .restore_current = metadataRestoreLeadershipIsCurrent,
                     .restore_capture = captureRestoreWork,
-                }, &svc.restore_owner_progress_generation, null),
+                }, &svc.restore_progress.generation, null),
                 .catalog = catalog,
                 .data_router = data_router,
                 .session_router = metadataSessionRouter(svc),
@@ -637,7 +637,7 @@ pub const MetadataServer = struct {
         const io = runtime.io() orelse return error.AsyncRestoreUnavailable;
         var poller: restore_dispatch.Poller = .{};
         while (!self.restore_supervisor_stop.load(.acquire)) {
-            const observed_progress = self.svc.restore_owner_progress_generation.load(.acquire);
+            const observed_progress = self.svc.restore_progress.generation.load(.acquire);
             const now = @import("antfly_platform").time.monotonicNs();
             self.maintenance.tick(self.catalogMaintenanceHost(), runtime.durable_jobs, self.restore_supervisor_owner_id, now);
             if (self.owned_admin_mux) |mux| {
@@ -646,16 +646,8 @@ pub const MetadataServer = struct {
                 catalog_maintenance.scheduleSessions(api);
             }
             if (self.restore_supervisor_stop.load(.acquire)) return;
-            // Register before checking the generation, so a receipt racing
-            // reset cannot be lost. Periodic reconciliation covers restarts
-            // and notifications that never reached this metadata replica.
-            self.svc.restore_owner_progress_event.reset();
-            if (self.restore_supervisor_stop.load(.acquire)) return;
-            if (self.svc.restore_owner_progress_generation.load(.acquire) != observed_progress) continue;
-            self.svc.restore_owner_progress_event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } }) catch |err| switch (err) {
-                error.Timeout => {},
-                error.Canceled => return,
-            };
+            if (self.svc.restore_progress.wait(io, &self.restore_supervisor_stop, observed_progress, 250 * std.time.ns_per_ms) == .stopped)
+                return;
         }
     }
 
@@ -678,7 +670,7 @@ pub const MetadataServer = struct {
     fn stopRestoreSupervisor(self: *MetadataServer) void {
         self.restore_supervisor_stop.store(true, .release);
         if (self.restore_supervisor_owner_id != 0) {
-            self.svc.restore_owner_progress_event.set(self.svc.raft.host.http_host.host.deps.io);
+            self.svc.restore_progress.interrupt(self.svc.raft.host.http_host.host.deps.io);
             if (self.svc.backend_runtime) |runtime| runtime.durable_jobs.closeOwner(self.restore_supervisor_owner_id);
         }
         self.restore_supervisor_owner_id = 0;

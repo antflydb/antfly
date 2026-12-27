@@ -72,6 +72,7 @@ pub const HostedPort = struct {
     ptr: *anyopaque,
     register: *const fn (*anyopaque, *httpx.Server) anyerror!void,
     update: *const fn (*anyopaque, ?WorkToken, *const std.atomic.Value(bool)) void,
+    restore_progress: *@import("restore_dispatch.zig").Progress,
     available: *const fn (*anyopaque) bool,
     require_current: *const fn (*anyopaque) anyerror!void,
 };
@@ -244,6 +245,7 @@ pub fn Server(comptime voters: usize) type {
             // round while the supervisor is joining the group.
             self.ready.store(false, .release);
             self.stopping.store(true, .release);
+            if (self.application) |app| app.restore_progress.interrupt(self.host.voter.catalog.peer.io);
         }
 
         pub fn runCatalogCheckpointMaintenance(self: *Self, io: std.Io, root: []const u8, key: [32]u8) void {
@@ -350,7 +352,7 @@ pub fn Server(comptime voters: usize) type {
                     last_error = err;
                     break :owner null;
                 };
-                if (self.application) |worker| worker.update(worker.ptr, owner, &self.stopping);
+
                 if (owner) |token| {
                     if (assignment == null or !std.meta.eql(assignment.?, token)) {
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
@@ -359,6 +361,14 @@ pub fn Server(comptime voters: usize) type {
                 } else if (assignment) |previous| {
                     std.log.info("QuePaxa metadata work suspended generation={d}", .{previous.generation});
                     assignment = null;
+                }
+                if (self.application) |worker| {
+                    if (owner) |held| {
+                        const refresh_at = time.monotonicNs() +| std.time.ns_per_s;
+                        worker.restore_progress.pollAssigned(io, &self.stopping, held, refresh_at, &self.host.voter.catalog, worker);
+                        continue;
+                    }
+                    worker.update(worker.ptr, null, &self.stopping);
                 }
                 std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
             }

@@ -43,11 +43,11 @@ pub fn Runtime(comptime Group: type) type {
         issuers: router_mod.CatalogBackedGroupRouter,
         peers: []const Peer,
         app: *hosted_catalog.Application,
-        dispatch: restore_jobs.Dispatch = .{},
+        dispatch: restore_dispatch.Dispatch = .{},
         catalog_owner: restore_dispatch.Assignment = .{},
         poller: restore_dispatch.Poller = .{},
         attached: bool = false,
-        progress: restore_jobs.Progress = .{},
+        listener: restore_dispatch.Listener,
 
         pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig, peers: []const Peer, payloads: *const @import("cdc_payload_store.zig").Binding) !*Self {
             const self = try alloc.create(Self);
@@ -56,6 +56,7 @@ pub fn Runtime(comptime Group: type) type {
             self.* = .{
                 .alloc = alloc,
                 .group = group,
+                .listener = .{ .io = group.peer.io },
                 .executor = undefined,
                 .backend_runtime = try backend.BackendRuntimeHandle.init(alloc, .{}),
                 // This process reaches every storage owner through its data endpoint.
@@ -73,8 +74,8 @@ pub fn Runtime(comptime Group: type) type {
             const executor = self.executor.executor();
             var cfg = base;
             cfg.deployment_mode = .distributed;
-            try self.progress.attach(group.store);
-            errdefer self.progress.detach(group.store);
+            try self.listener.attach(group.store);
+            errdefer self.listener.detach(group.store);
             cfg.stage_independent_table_restores = true;
             self.app = try hosted_catalog.Application.create(alloc, cfg, .{
                 .group = group.peer.log.config.group,
@@ -86,7 +87,7 @@ pub fn Runtime(comptime Group: type) type {
                     .capture = captureCatalogWork,
                     .restore_current = isCurrent,
                     .restore_capture = capture,
-                }, &self.progress.generation, &self.dispatch.ready),
+                }, &self.listener.progress.generation, &self.dispatch.ready),
                 .catalog = catalog,
                 .data_router = router,
                 .session_router = self.issuers.withNodeResolver(issuerUri),
@@ -110,7 +111,7 @@ pub fn Runtime(comptime Group: type) type {
             self.dispatch.suspendWork();
             self.group.query_population_jobs = null;
             self.app.drain();
-            self.progress.detach(self.group.store);
+            self.listener.detach(self.group.store);
             self.executor.deinit();
             self.backend_runtime.deinit();
             self.app.destroy();
@@ -157,6 +158,7 @@ pub fn Runtime(comptime Group: type) type {
                 .secret_store = self.app.writes.secret_store,
                 .register = register,
                 .update = update,
+                .restore_progress = &self.listener.progress,
                 .available = available,
                 .require_current = requireCurrent,
             };
