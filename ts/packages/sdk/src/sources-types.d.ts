@@ -32,6 +32,7 @@ export interface Capabilities {
   knowledge_versions?: Array<number>;
   knowledge_audience?: string;
   revision_preconditions?: boolean;
+  federated_search?: boolean;
 }
 
 export interface SourceIdentity {
@@ -90,6 +91,7 @@ export interface Error {
 }
 
 export interface Permissions {
+  mode?: string;
   public: boolean;
   readers: Array<string>;
 }
@@ -215,7 +217,7 @@ export interface ProcessingJobRequest {
 
 export interface KnowledgeDeclaration {
   version: 1;
-  mode: "instance_one_audience";
+  mode: "instance_one_audience" | "private_source_tables" | "shared_domain_tables";
   audience: string;
   entities?: Array<EntityBinding>;
   graphs?: Array<GraphBinding>;
@@ -277,4 +279,93 @@ export interface SubstringSchemaPlan {
   full_text_rebuild_candidates?: Array<string>;
   if_match?: string;
   schema?: Record<string, unknown>;
+}
+
+export interface RankedSource {
+  id: string;
+  name: string;
+  provider: string;
+  mode: string;
+  status: string;
+  methods?: Array<string>;
+  filters?: Array<string>;
+  last_sync?: number;
+}
+
+export interface RankedCatalog {
+  revision: string;
+  data: Array<RankedSource>;
+  next_cursor?: string;
+}
+
+export interface RankedRequest {
+  sources: Array<string>;
+  text: string;
+  revision: string;
+  limit?: number;
+  allow_live?: boolean;
+  require_snapshot?: boolean;
+  method?: string;
+  filters?: Record<string, unknown>;
+  task?: string;
+  threshold?: number;
+  decider?: string;
+  generator?: string;
+}
+
+export interface RankedHit {
+  source_id: string;
+  activity_at?: string;
+  item_id: string;
+  title: string;
+  uri?: string;
+  snippet?: string;
+  probability?: number;
+}
+
+export interface RankedOutcome {
+  source_id: string;
+  status: string;
+  observed_at: number;
+  method?: string;
+  consistency?: string;
+  truncated?: boolean;
+  retry_after?: number;
+}
+
+export interface RankedResponse {
+  hits: Array<RankedHit>;
+  outcomes: Array<RankedOutcome>;
+  partial: boolean;
+  truncated: boolean;
+  answer?: string;
+  answer_status?: string;
+}
+
+export interface SourceModel {
+  provider: string;
+  model: string;
+  api_key_ref?: string;
+}
+
+export interface InferenceSettings {
+  generators: Record<string, unknown>;
+  deciders: Record<string, unknown>;
+  decider?: string;
+  generator?: string;
+  threshold?: number;
+  allow_live_inference?: boolean;
+}
+
+export interface InferenceChange {
+  action: string;
+  name?: string;
+  provider?: string;
+  model?: string;
+  api_key_ref?: string;
+  decider?: string;
+  generator?: string;
+  threshold?: number;
+  allow_live_inference?: boolean;
+  value?: string;
 }

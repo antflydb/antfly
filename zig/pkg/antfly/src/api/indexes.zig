@@ -379,7 +379,7 @@ pub fn addEnrichmentToTableIndexesJson(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
-    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null, false);
     alloc.free(admitted.enrichment_json);
     return admitted.indexes_json;
 }
@@ -395,6 +395,7 @@ pub fn addEnrichmentWithProviderBinding(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
     binding: ?@import("httpx").EquivalentRoute,
+    create_only: bool,
 ) !AdmittedEnrichment {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
@@ -409,6 +410,18 @@ pub fn addEnrichmentWithProviderBinding(
         else => return error.InvalidTableIndexMetadata,
     };
     if (config.value != .object) return error.InvalidExtensionEnrichment;
+    // Check the exact snapshot used as the expected value for catalog CAS.
+    // Inline declarations and table-level declarations share a namespace.
+    if (create_only) {
+        var entries = root.iterator();
+        while (entries.next()) |entry| {
+            const value = entry.value_ptr.*;
+            const definitions = if (value == .object) value.object.get("enrichments") else if (std.mem.eql(u8, entry.key_ptr.*, "enrichments")) value else null;
+            if (definitions) |items| if (items == .array) {
+                for (items.array.items) |item| if (enrichmentValueNameEquals(item, enrichment_name)) return error.ArtifactAlreadyExists;
+            };
+        }
+    }
     try validateEmbeddingCardinality(root, enrichment_name, config.value);
     try @import("enrichment_catalog_update.zig").inheritProducer(config.arena.allocator(), root, enrichment_name, &config.value);
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
@@ -563,7 +576,7 @@ pub fn encodeArtifactEnrichmentList(
     const scratch = arena.allocator();
     const parsed = try std.json.parseFromSlice(std.json.Value, scratch, encoded, .{});
     const artifacts = parsed.value.object.getPtr("artifacts").?;
-    for (artifacts.array.items) |*artifact| {
+    for (artifacts.array.items, enrichments[0..unique_len]) |*artifact, config| {
         if (artifact.object.get("chunker_json")) |legacy| {
             if (legacy == .string and legacy.string.len > 0) {
                 const chunker = std.json.parseFromSlice(std.json.Value, scratch, legacy.string, .{}) catch null;
@@ -578,6 +591,8 @@ pub fn encodeArtifactEnrichmentList(
         try appendPublicConfigValue(scratch, &public, artifact.*, null, .enrichment);
         var projected = try std.json.parseFromSlice(std.json.Value, scratch, public.items, .{});
         _ = projected.value.object.orderedRemove("chunker_json");
+        if (try @import("ocr_policy.zig").describe(scratch, config.producer_json)) |policy|
+            try projected.value.object.put(scratch, "ocr_policy", policy);
         artifact.* = projected.value;
     }
     return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
@@ -2320,6 +2335,7 @@ const AggregatedIndexStatus = struct {
     backfill_active: bool = false,
     backfill_progress: f64 = 0.0,
     dense_vector_projection_pending: bool = false,
+    dense_posting_frontier: @FieldType(db_mod.types.DBIndexStats, "dense_posting_frontier") = null,
     dense_native_storage_phase: db_mod.types.DenseNativeStoragePhase = .legacy,
     enrichment_failed: bool = false,
     repair_degraded: bool = false,
@@ -2360,6 +2376,7 @@ const AggregatedIndexStatus = struct {
     // All observed physical consumers retain their own checkpoint fence;
     // shard-wide producer telemetry cannot establish this proof.
     scoped_checkpoint_complete: bool = true,
+    full_text_admission_blocked: bool = false,
     catch_up_active: bool = false,
     catch_up_phase: db_mod.types.DenseCatchUpStats.Phase = .idle,
     catch_up_applied_sequence: u64 = 0,
@@ -2943,6 +2960,8 @@ fn aggregateIndexStatusIndexed(
             continue;
         }
         materialization_count += 1;
+        // Source sequences are shard-local. Do not add unrelated clocks.
+        aggregate.dense_posting_frontier = if (materialization_count == 1) item.dense_posting_frontier else null;
         aggregate.dense_native_storage_phase = if (materialization_count == 1)
             item.dense_native_storage_phase
         else
@@ -2972,8 +2991,9 @@ fn aggregateIndexStatusIndexed(
                 aggregate.embedding_activity.merge(runtime.group_id, item.embedding_activity);
             }
         }
+        aggregate.full_text_admission_blocked = aggregate.full_text_admission_blocked or fullTextAdmissionBlocked(public_item);
         aggregate.scoped_checkpoint_complete = aggregate.scoped_checkpoint_complete and
-            std.mem.eql(u8, public_item.projection_checkpoint_status, "clean");
+            consumerCheckpointComplete(public_item);
         aggregate.replay_applied_sequence += public_item.replay_applied_sequence;
         aggregate.replay_target_sequence += public_item.replay_target_sequence;
         for (public_item.source_replay) |source| accumulateSourceReplayStatus(&aggregate, source);
@@ -3061,6 +3081,7 @@ fn aggregateIndexStatusIndexed(
     // shard has no phase proof, so the distributed view must not inherit a
     // more advanced phase from the shards that happened to answer.
     if (@as(u64, @intCast(materialization_count)) != aggregate.expected_group_count) {
+        aggregate.dense_posting_frontier = null;
         aggregate.dense_native_storage_phase = .legacy;
     }
     // The public publication target is a whole-index proof. A sum over only
@@ -3104,11 +3125,22 @@ fn coverageIdentityMatches(item: anytype, expected_generation: u64, expected_con
     return true;
 }
 
+fn fullTextAdmissionBlocked(item: anytype) bool {
+    const Item = @TypeOf(item);
+    if (@hasField(Item, "full_text_admission_blocked")) return item.full_text_admission_blocked;
+    return @hasField(Item, "index_lifecycle_work_class") and item.kind == .full_text and
+        item.index_lifecycle_work_class == .initial_build and !item.serving_snapshot_ready;
+}
+
 /// Physical checkpoint completion is independent of materialization counts
 /// and producer telemetry. Aggregates carry the conjunction of their shards.
 fn consumerCheckpointComplete(item: anytype) bool {
     const Item = @TypeOf(item);
     if (@hasField(Item, "projection_checkpoint_status") and !std.mem.eql(u8, item.projection_checkpoint_status, "clean")) return false;
+    // Initial materialization deliberately has no public repair status.
+    // Only the resident admission bit can distinguish a published checkpoint
+    // retained during receipt replay from a gated catalog generation.
+    if (fullTextAdmissionBlocked(item)) return false;
     if (@hasField(Item, "scoped_checkpoint_complete") and !item.scoped_checkpoint_complete) return false;
     return true;
 }
@@ -4389,6 +4421,27 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         try appendIntValue(alloc, out, replay_applied_sequence);
         try out.appendSlice(alloc, ",\"dense_replay_target_sequence\":");
         try appendIntValue(alloc, out, replay_target_sequence);
+        if (item.dense_posting_frontier) |frontier| {
+            try out.appendSlice(alloc, ",\"dense_posting_frontier\":{\"durable\":");
+            try appendIntValue(alloc, out, frontier.durable);
+            try out.appendSlice(alloc, ",\"applied\":");
+            try appendIntValue(alloc, out, frontier.applied);
+            try out.appendSlice(alloc, ",\"searchable\":");
+            if (frontier.searchable) |seq| try appendIntValue(alloc, out, seq) else try out.appendSlice(alloc, "null");
+            try out.appendSlice(alloc, ",\"consolidated\":");
+            if (frontier.consolidated) |seq| try appendIntValue(alloc, out, seq) else try out.appendSlice(alloc, "null");
+            if (frontier.layout) |layout| {
+                try out.appendSlice(alloc, ",\"layout\":");
+                try out.print(alloc, "{{\"segments\":{},\"overlay_depth\":{},\"debt_leaves\":{},\"debt_chunks\":{},\"debt_runs\":{}", .{ layout.segments, layout.overlay_depth, layout.debt_leaves, layout.debt_chunks, layout.debt_runs });
+                if (layout.checkpoint_generation) |generation| {
+                    if (layout.scan_verified) |verified| {
+                        try out.print(alloc, ",\"checkpoint_generation\":{},\"scan_verified\":{}", .{ generation, verified });
+                    }
+                }
+                try out.append(alloc, '}');
+            }
+            try out.appendSlice(alloc, "}");
+        }
         try out.appendSlice(alloc, ",\"dense_publish_pending\":");
         try out.appendSlice(alloc, if (catch_up_active or replay_catch_up_required or artifact_publish_pending or vector_projection_pending) "true" else "false");
         try out.appendSlice(alloc, ",\"dense_vector_projection_pending\":");
@@ -4645,7 +4698,7 @@ fn appendIndexReadinessStatus(
     // revoke an already admitted immutable snapshot. Load/repair failures have
     // their own active-generation fence; enrichment uses the exact serving
     // snapshot proof so threshold waits can still consume published results.
-    const full_text_serviceable = index_type == .full_text and
+    const full_text_serviceable = index_type == .full_text and !fullTextAdmissionBlocked(item) and
         (active_generation_serviceable or
             (observation.observation_available and consumerCheckpointComplete(item) and
                 !repair_blocks_queryable));
@@ -4662,7 +4715,7 @@ fn appendIndexReadinessStatus(
     const coverage_pending = index_type == .embeddings and embeddings_coverage_policy != .external and
         !source_coverage_complete;
     const sources_complete = observation.sources_complete;
-    const stale_generation_serviceable = active_generation_serviceable and incarnation_current and
+    const stale_generation_serviceable = active_generation_serviceable and incarnation_current and !fullTextAdmissionBlocked(item) and
         if (@hasField(Item, "repair_observation_count") and @hasField(Item, "expected_group_count"))
             item.expected_group_count > 0 and item.repair_observation_count == item.expected_group_count
         else
@@ -5439,6 +5492,44 @@ fn consumerTests() type {
                     try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}},\"sources\":[{\"artifact\":\"pages\",\"complete\":false}]}", encoded.items);
                 }
             }
+            // Receipt replay and the first catalog build share the scheduler.
+            // Only the resident search gate can distinguish their serving states.
+            var replay = item;
+            replay.backfill_active = true;
+            replay.index_lifecycle_work_class = .initial_build;
+            replay.source_replay = &.{};
+            for ([_]bool{ false, true }) |admitted| {
+                replay.serving_snapshot_ready = admitted;
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, replay, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+                try ant_json.testing.expectSubsetJsonText(a, if (admitted)
+                    \\{"milestones":{"queryable":{"reached":true},"complete":{"reached":false}}}
+                else
+                    \\{"milestones":{"queryable":{"reached":false,"blockers":["publication"]},"complete":{"reached":false}}}
+                , encoded.items);
+                var left = [_]db_mod.types.DBIndexStats{replay};
+                var right = [_]db_mod.types.DBIndexStats{item};
+                const runtimes = [_]runtime_status.LocalTableRuntimeStatus{
+                    .{ .group_id = 1, .metadata = metadata, .stats = .{ .index_count = 1, .indexes = &left } },
+                    .{ .group_id = 2, .metadata = metadata, .stats = .{ .index_count = 1, .indexes = &right } },
+                };
+                const aggregate = aggregateIndexStatusIndexed(&runtimes, "text", &.{ 1, 2 }, 7, 41, null) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(admitted, consumerCheckpointComplete(aggregate));
+
+                // A serviceable shadow repair on another shard cannot
+                // override an initial generation still closed here.
+                right[0].index_lifecycle_work_class = .repair;
+                right[0].index_repair_status = .rebuilding;
+                right[0].index_repair_active_generation_serviceable = true;
+                const mixed = aggregateIndexStatusIndexed(&runtimes, "text", &.{ 1, 2 }, 7, 41, null) orelse return error.TestUnexpectedResult;
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, mixed, 2, .strict, false, 7, 41, .{}, null, null, null, .{}, null, true);
+                try ant_json.testing.expectSubsetJsonText(a, if (admitted)
+                    \\{"milestones":{"queryable":{"reached":true}}}
+                else
+                    \\{"milestones":{"queryable":{"reached":false}}}
+                , encoded.items);
+            }
             // Even a failed producer supervisor cannot revoke a readable
             // full-text checkpoint. It does keep source completion failed.
             encoded.clearRetainingCapacity();
@@ -5844,6 +5935,7 @@ fn consumerTests() type {
                 .name = "visual",
                 .kind = .dense_vector,
                 .dense_native_storage_phase = .native_authoritative,
+                .dense_posting_frontier = .{ .durable = 8, .applied = 8, .searchable = 8, .consolidated = 5, .layout = .{ .segments = 3, .overlay_depth = 1, .debt_leaves = 7, .debt_chunks = 23, .debt_runs = 25, .checkpoint_generation = 19, .scan_verified = false } },
             }};
             var indexes_b = [_]db_mod.types.DBIndexStats{.{
                 .name = "visual",
@@ -5855,12 +5947,15 @@ fn consumerTests() type {
                 .{ .group_id = 2, .metadata = .{ .source = .remote_store, .freshness = .fresh }, .stats = .{ .index_count = 1, .indexes = indexes_b[0..] } },
             };
 
+            const single = aggregateIndexStatus(runtimes[0..1], "visual", &.{1}, 0) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(5, single.dense_posting_frontier.?.consolidated.?);
             const aggregate = aggregateIndexStatus(&runtimes, "visual", &.{ 1, 2 }, 0) orelse
                 return error.TestUnexpectedResult;
             try std.testing.expectEqual(
                 db_mod.types.DenseNativeStoragePhase.native_building,
                 aggregate.dense_native_storage_phase,
             );
+            try std.testing.expect(aggregate.dense_posting_frontier == null);
             const missing_shard = aggregateIndexStatus(&runtimes, "visual", &.{ 1, 2, 3 }, 0) orelse
                 return error.TestUnexpectedResult;
             try std.testing.expectEqual(
@@ -5870,6 +5965,27 @@ fn consumerTests() type {
 
             var encoded = std.ArrayListUnmanaged(u8).empty;
             defer encoded.deinit(std.testing.allocator);
+            try appendSingleIndexRuntimeStatus(
+                std.testing.allocator,
+                &encoded,
+                .embeddings,
+                single,
+                0,
+                .external,
+                false,
+                0,
+                0,
+                .{},
+                null,
+                null,
+                null,
+                .{},
+                null,
+                true,
+            );
+            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"debt_chunks\":23") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"checkpoint_generation\":19,\"scan_verified\":false}") != null);
+            encoded.clearRetainingCapacity();
             try appendSingleIndexRuntimeStatus(
                 std.testing.allocator,
                 &encoded,
@@ -5888,6 +6004,7 @@ fn consumerTests() type {
                 null,
                 true,
             );
+            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"dense_posting_frontier\"") == null);
             try std.testing.expect(std.mem.indexOf(
                 u8,
                 encoded.items,
@@ -8780,7 +8897,7 @@ fn consumerTests() type {
             const new = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ pinned ++ "\"}}}}";
             const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
             defer a.free(replacement);
-            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
+            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"), false);
             defer a.free(result.indexes_json);
             defer a.free(result.enrichment_json);
             var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});

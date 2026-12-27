@@ -167,7 +167,7 @@ fn cacheBatch(allocator: Allocator, model: *decoder.Decoder, loss: *Loss, exampl
     const first = inputs.len - example.targets.len;
     const targets = example.targets;
     const fast = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
-    const chunk: u32 = @intCast(@min(inputs.len, decoder.preferredPrefillRows(inputs.len, fast)));
+    const chunk: u32 = @intCast(@min(inputs.len, decoder.trainingPrefillRows(inputs.len, fast)));
     const width = model.text.hidden_size;
     const row_bytes = @as(usize, width) * 2;
 
@@ -176,12 +176,13 @@ fn cacheBatch(allocator: Allocator, model: *decoder.Decoder, loss: *Loss, exampl
     defer req.deinit() catch @panic("unable to drain CUDA feature capture");
     req.use_dense = fast;
     req.use_native_prefill = chunk >= decoder.native_prefill_min_rows;
+    req.training_prefill_prefix = true;
     try req.appendTokens(inputs[0..first]);
     var features = try cuda.DeviceBuffer.alloc(ctx, targets.len * row_bytes);
     defer features.free(ctx);
     var offset: usize = 0;
     while (offset < targets.len) {
-        const count = @min(targets.len - offset, decoder.prefillRowsAtPosition(req.position(), chunk));
+        const count = @min(targets.len - offset, decoder.trainingRowsAtPosition(req.position(), chunk));
         const dest = try features.borrowRange(offset * row_bytes, count * row_bytes);
         try req.appendTrainingFeatures(inputs[first + offset ..][0..count], dest);
         offset += count;

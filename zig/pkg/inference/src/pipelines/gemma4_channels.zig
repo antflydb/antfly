@@ -70,11 +70,28 @@ pub const Projection = struct {
                     continue;
                 },
                 .header => {
-                    // Incomplete and unknown channel headers stay private.
-                    if (i >= self.thought_header.len or token != self.thought_header[i]) {
+                    // <channel|> may close the channel before the header is
+                    // complete: `<|channel>thought<channel|>` drops the
+                    // newline and opens the answer like the full header.
+                    // A header that leaves the expected tokens otherwise
+                    // starts private thought content, which <channel|>
+                    // closes as usual.
+                    // The header begins at the first token, the opening
+                    // <|channel> itself.
+                    if (i < self.thought_header.len and token == self.thought_header[i]) {
+                        if (i + 1 == self.thought_header.len) {
+                            self.thought_start = i + 1;
+                            self.stage = .thought;
+                        }
+                    } else if (token == self.channel_end) {
+                        self.thought_start = i;
+                        self.thought_end = i;
+                        self.public_start = i + 1;
+                        self.stage = .public;
+                    } else if (token == self.channel_start or token == self.turn_end) {
                         self.stage = .closed;
-                    } else if (i + 1 == self.thought_header.len) {
-                        self.thought_start = i + 1;
+                    } else {
+                        self.thought_start = i;
                         self.stage = .thought;
                     }
                 },
@@ -89,7 +106,13 @@ pub const Projection = struct {
                     }
                 },
                 .public => {
-                    if (token == self.channel_start or token == self.channel_end or token == self.turn_end) {
+                    // A repeated <channel|> right after the one that closed
+                    // the thought closes nothing: block diffusion can commit
+                    // the same token at adjacent positions
+                    // (`<|channel>thought<channel|><channel|>The ...`).
+                    if (token == self.channel_end and self.public_start == i) {
+                        self.public_start = i + 1;
+                    } else if (token == self.channel_start or token == self.channel_end or token == self.turn_end) {
                         self.public_end = i;
                         self.stage = .closed;
                     }
@@ -118,7 +141,18 @@ test "canonical Gemma4 projection preserves public answers and hides thoughts ac
         .{ .tokens = &.{ 100, 101, 102, 103, 7, 104 }, .answer = &.{7}, .thought = &.{} },
         .{ .tokens = &.{ 9, 10, 103, 7, 104 }, .answer = &.{7}, .thought = &.{ 9, 10 }, .private = true },
         .{ .tokens = &.{ 100, 101 }, .answer = &.{}, .thought = &.{} },
-        .{ .tokens = &.{ 100, 199, 102, 9, 103, 7 }, .answer = &.{}, .thought = &.{} },
+        // An unknown header stays private until <channel|> closes it.
+        .{ .tokens = &.{ 100, 199, 102, 9, 103, 7 }, .answer = &.{7}, .thought = &.{ 199, 102, 9 } },
+        // `<|channel>thought<channel|><channel|>` without the newline and
+        // with the close committed twice opens the answer: DiffusionGemma's
+        // served ids at 119,630 prompt tokens were 100, 45518, 101, 101, 818
+        // (vLLM's text there also lacks the newline).
+        .{ .tokens = &.{ 100, 101, 103, 103, 7, 8, 104 }, .answer = &.{ 7, 8 }, .thought = &.{} },
+        .{ .tokens = &.{ 100, 101, 102, 103, 103, 7 }, .answer = &.{7}, .thought = &.{} },
+        .{ .tokens = &.{ 7, 103, 8 }, .answer = &.{7}, .thought = &.{} },
+        .{ .tokens = &.{ 100, 101, 103, 7, 8, 104 }, .answer = &.{ 7, 8 }, .thought = &.{} },
+        .{ .tokens = &.{ 100, 103, 7 }, .answer = &.{7}, .thought = &.{} },
+        .{ .tokens = &.{ 100, 101, 104, 7 }, .answer = &.{}, .thought = &.{} },
         .{ .tokens = &.{ 100, 101, 102, 9, 10 }, .answer = &.{}, .thought = &.{ 9, 10 } },
         .{ .tokens = &.{ 7, 100, 101, 102, 9, 103, 8 }, .answer = &.{7}, .thought = &.{} },
     };

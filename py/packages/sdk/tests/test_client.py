@@ -574,6 +574,22 @@ class TestAntflyClient:
         assert hit.field_sort == ["2026-01-01T00:00:00Z", "doc:2"]
 
     @patch("antfly.client.Client")
+    def test_query_forwards_index_distance_bounds(self, mock_client_class: MagicMock) -> None:
+        mock_httpx = MagicMock()
+        configure_response(mock_httpx, 200, {"responses": []})
+        mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
+        bounds = {"frames": {"max_distance": 0.0}}
+        client = AntflyClient(base_url="http://localhost:8080")
+        client.query(
+            table="docs", semantic_search="headshot", indexes=["frames"], index_distance_bounds=bounds
+        )
+        assert mock_httpx.stream.call_args.kwargs["json"] == {
+            "indexes": ["frames"],
+            "semantic_search": "headshot",
+            "index_distance_bounds": bounds,
+        }
+
+    @patch("antfly.client.Client")
     def test_query_forwards_named_full_text_index(self, mock_client_class: MagicMock) -> None:
         mock_httpx = MagicMock()
         configure_response(mock_httpx, 200, {"responses": []})

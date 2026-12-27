@@ -3098,6 +3098,20 @@ test "opaque storage owner performs coarse batch and query on one live DB" {
     );
 }
 
+test "linked storage checkpoint relay pins context until fenced detach" {
+    const Sink = struct {
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var context: client.Context = .{};
+    try context.ensure();
+    defer context.deinit();
+    var target: u8 = 0;
+    try context.attachCheckpointRelay(&target, Sink.wake);
+    defer context.detachCheckpointRelay(&target);
+    try std.testing.expectEqual(abi.Status.busy, abi.antfly_storage_context_destroy(context.handle));
+    try std.testing.expectEqual(abi.Status.busy, abi.antfly_storage_context_checkpoint_relay(context.handle, &target, Sink.wake));
+}
+
 test "linked storage context stops optional maintenance for its own live owners" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

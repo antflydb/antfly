@@ -213,6 +213,51 @@ describe("Search", () => {
     expect(screen.getByText("A semantic search has no offset.")).toBeTruthy();
   });
 
+  it("previews and sends the cosine cutoff of only the selected index", async () => {
+    const server = fakeTablesServer({
+      docs: {
+        ...DOCS,
+        indexes: { ...DOCS.indexes, frames: { type: "embeddings", distance_metric: "cosine" } },
+      },
+    });
+    renderConsole(
+      ROUTES,
+      "/tables/docs/search?q=water&index=by_meaning&index=frames&threshold=frames:0.7"
+    );
+    await screen.findByRole("list", { name: "Results" });
+    expect((screen.getByLabelText("Similarity above for frames") as HTMLInputElement).value).toBe(
+      "0.7"
+    );
+    expect(screen.getByText(/Cosine distance below 0.3/)).toBeTruthy();
+    expect(searches(server)[0]).toMatchObject({
+      index_distance_bounds: { frames: { max_distance: 0.3 } },
+    });
+  });
+
+  it("keeps an invalid distance in the form until corrected instead of exporting an unbounded request", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=water&index=by_meaning&threshold=by_meaning:-1");
+    const input = await screen.findByLabelText("Distance below for by_meaning");
+    const edit = screen.getByRole("switch", { name: "Edit as JSON" });
+    fireEvent.click(edit);
+    expect(screen.queryByLabelText("Search request as JSON")).toBeNull();
+    expect(searches(server)).toHaveLength(0);
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(edit);
+    const editor = screen.getByLabelText("Search request as JSON") as HTMLTextAreaElement;
+    expect(JSON.parse(editor.value).index_distance_bounds).toEqual({
+      by_meaning: { max_distance: 0 },
+    });
+  });
+
+  it("does not run a saved threshold if its dense index is gone", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?q=water&index=gone&threshold=gone:0.7");
+    await ready();
+    expect(screen.getByText(/threshold for gone requires a dense index/i)).toBeTruthy();
+    expect(searches(server)).toHaveLength(0);
+  });
+
   it("says a table has no vector index", async () => {
     fakeTablesServer({ docs: { ...DOCS, indexes: { full_text_index_v1: { type: "full_text" } } } });
     renderConsole(ROUTES, "/tables/docs/search");
@@ -622,6 +667,33 @@ describe("Search", () => {
     fireEvent.click(within(order).getByRole("button", { name: "Sort by field title" }));
     expect((within(order).getByLabelText("Field") as HTMLInputElement).value).toBe("title");
     expect(within(order).queryByRole("button", { name: "Sort by field title" })).toBeNull();
+  });
+
+  it("shows all contributions for the same page hit from one dense index", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    const contributions = [
+      { position: 1, rank: 1, score: 0.85, contribution: 0.25 },
+      { position: 1, rank: 2, score: 0.75, contribution: 0.15 },
+    ];
+    const result = {
+      hits: { total: { value: 1, relation: "exact" }, hits: [{ _id: "doc-a", _score: 0.4 }] },
+      profile: { dense_indexes: { by_meaning: { page_hits: 1, contributions } } },
+    };
+    server.override(({ method, path }) =>
+      method === "POST" && path.endsWith("/tables/docs/query")
+        ? { status: 200, body: { responses: [result] } }
+        : undefined
+    );
+    const errors = vi.spyOn(console, "error");
+    try {
+      renderConsole(ROUTES, "/tables/docs/search?q=river&index=by_meaning&trace=1");
+      const scores = await screen.findByRole("table", { name: "Vector scores before reranking" });
+      expect(within(scores).getAllByText("doc-a")).toHaveLength(2);
+      expect(within(scores).getAllByText("by_meaning")).toHaveLength(2);
+      expect(errors.mock.calls.flat().join(" ")).not.toMatch(/same key/i);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it("shows the trace under the documents", async () => {

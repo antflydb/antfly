@@ -787,7 +787,7 @@ pub fn createGemma4CudaQualificationSession(allocator: std.mem.Allocator, model_
         const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
         const compute = self.backend_data.cuda.compute;
         const cfg = getGptConfig(session) orelse return error.WrongArchitecture;
-        if (compute.gemma4.dense_qualified and @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(cfg) and
+        if (compute.gemma4.dense_qualified and @import("../ops/cuda/families/gemma4/ple_host.zig").e4bConfig(cfg) and
             compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1)
             try compute.configureGemma4Projector(.qualification);
     }
@@ -1900,6 +1900,28 @@ fn publishMetalProviderOutsideExecution(session: Session, arch: *ArchSession, co
     try effective.check();
 }
 
+/// A BERT's attention takes the F32 TensorOps row schedule by default
+/// (docs/design/inference/plan-execution.md, "BERT against the references");
+/// `ANTFLY_METAL_BERT_TENSOR_ATTENTION=0` restores the generic one-query
+/// kernel.
+fn bertTensorAttention(self: *const ArchSession) bool {
+    if (self.arch_config != .bert) return false;
+    return bertTensorAttentionEnabled(platform.env.getenv("ANTFLY_METAL_BERT_TENSOR_ATTENTION"));
+}
+
+fn bertTensorAttentionEnabled(setting: ?[]const u8) bool {
+    const value = setting orelse return true;
+    return !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
+}
+
+test "BERT's Metal attention takes the TensorOps rows unless the variable turns them off" {
+    try std.testing.expect(bertTensorAttentionEnabled(null));
+    try std.testing.expect(bertTensorAttentionEnabled("1"));
+    try std.testing.expect(!bertTensorAttentionEnabled("0"));
+    try std.testing.expect(!bertTensorAttentionEnabled("false"));
+    try std.testing.expect(!bertTensorAttentionEnabled("OFF"));
+}
+
 fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocator, run_budget: ?*runtime.tier.memory.RunBudget) !ops.ComputeBackend {
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
     const deferred_attention = usesQwen35TunedMetalGeometry(self);
@@ -1912,11 +1934,24 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         .force_f32_dense_weights = self.memorilla_profile != null,
         .shared_bf16_matrices = self.memorilla_metal_bf16,
         .encoder_rms_norm = self.arch_config == .embedding_gemma2,
+        // Whisper's encoder attention (1500 rows, 6 to 20 heads of 64): the
+        // packed kernel gives the same transcripts as the query-tile one.
+        .packed_tensor_attention = self.arch_config == .whisper,
+        // Opt-in: BERT's attention (head width 64 or 32, masked or not) on
+        // the F32 TensorOps row schedule. Reference-validated, not
+        // bit-identical to the default one-query kernel (its online softmax
+        // sums keys in another order), so off unless asked for.
+        .f32_tensor_attention = bertTensorAttention(self),
+        .f32_tensor_attention_masks = bertTensorAttention(self),
         .deferred_attention = deferred_attention,
         .projection_fusions = deferred_attention,
         // Gemma 4's text decoders give the same tokens under the parallel
         // row-norm reduce (E2B, E4B, A4B checked) and run faster with it.
         .parallel_row_norms = self.arch_config == .gpt and self.arch_config.gpt.gemma4_channel_protocol and !self.arch_config.gpt.gemma4_mtp_assistant,
+        // E2B's and E4B's greedy steps screen their Q6_K head through a
+        // Q4_0 copy (216 and 360 MB): 0.2 and 0.4 ms a token. Long prompts
+        // go without it (`holdGreedyHeadScreen`).
+        .greedy_head_screen = self.arch_config == .gpt and @import("decoder_prefill.zig").metalGreedyHeadScreenByDefault(self.arch_config.gpt),
     });
 }
 
@@ -2982,10 +3017,10 @@ const ArchSession = struct {
     memorilla_metal_bf16: bool = false,
     memorilla_metal_q4: bool = false,
     diagnostics: @import("diagnostics.zig").Diagnostics = .{},
-    /// Recorded plans shared by this model's planned requests, made by the
-    /// first one (`planGuides`).
-    plan_guides: ?*plan_mod.Guides = null,
-    plan_guides_lock: std.atomic.Mutex = .unlocked,
+    /// Plans kept between this model's planned requests and the call
+    /// sequences they share, made by the first one (`planCache`).
+    plan_cache: ?*plan_mod.Cache = null,
+    plan_cache_lock: std.atomic.Mutex = .unlocked,
     /// A planned forward needed an entry plans cannot represent: this
     /// model's requests run eagerly from then on.
     plans_unsupported: std.atomic.Value(bool) = .init(false),
@@ -3023,6 +3058,9 @@ const ArchSession = struct {
     else {},
     budget_floor: runtime.tier.memory.Limits = .{},
     generation_workspace: ?runtime.tier.memory.ReservedGenerationWorkspace = null,
+    /// What the Metal runtime keeps allocated between runs; see
+    /// `measureRetainedRunWorkspace`.
+    retained_run_workspace: runtime.tier.memory.RetainedRunWorkspace = .{},
     shared_cache_budget_floor: runtime.tier.cache.Budget = .{},
     backend_data: BackendData,
     /// One Metal compute shared by cooperative (planned-batch) requests: a
@@ -4615,7 +4653,7 @@ fn residentEncoderForward(self: *ArchSession, cb: *const ops.ComputeBackend, all
 /// output detached back to `cb`. Null when the forward needs an entry plans
 /// cannot represent: this model's requests run eagerly from then on.
 fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, bert_inputs: BertRunInputs, inputs: []const Tensor, control: ?InferenceExecutionControl) !?ops.CT {
-    const guides = try planGuides(self);
+    const cache = try planCache(self);
     const Forward = struct {
         session: *ArchSession,
         allocator: std.mem.Allocator,
@@ -4627,7 +4665,7 @@ fn plannedResidentEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .bert_inputs = bert_inputs, .control = control };
-    if (try plan_mod.runDetached(allocator, cb.*, guides, planKey(self, inputs), planRegions(self), Forward, forward)) |hidden| return hidden;
+    if (try plan_mod.runDetached(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |hidden| return hidden;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
@@ -5657,6 +5695,9 @@ pub const WhisperNativeDecoder = struct {
     fn stepWithImpl(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput) !whisper_arch.StepResult {
         if (self.encoded_position_pending) return error.FrameAlreadyActive;
         if (self.cb.backend.execution_control) |control| try control.check();
+        // Set on the backend itself, so a planned step's ops see it at flush.
+        const norm_scope = whisper_arch.beginDecoderHostNormScope(&self.cb.backend);
+        defer whisper_arch.endDecoderHostNormScope(norm_scope);
         const workspace: ?usize = if (self.cache.positions == 0 and tokens.len > 1) budget: {
             const base = if (self.base_permit) |*permit| permit else break :budget null;
             if (base.lease == null) break :budget null;
@@ -5676,6 +5717,10 @@ pub const WhisperNativeDecoder = struct {
     /// A failed planned step wrote only the rows a rerun writes again.
     fn plannedStep(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput, workspace: ?usize) !?whisper_arch.StepResult {
         if (self.plan_off) return null;
+        // A plan forward reads the logits row back. Where the device can
+        // choose the token and embed it for the next step, a single greedy
+        // step runs eagerly instead: its statistics start pipelined decoding.
+        if (output == .stats and tokens.len == 1 and self.cache.positions != 0 and self.deviceTokenSteps()) return null;
         const plan = self.plan orelse made: {
             if (!plan_mod.requested() or !self.cache.preallocated() or self.cache.native_program != null) {
                 if (plan_mod.stats_requested()) std.log.info("whisper plan: off (requested {}, preallocated {}, dense program {})", .{ plan_mod.requested(), self.cache.preallocated(), self.cache.native_program != null });
@@ -5706,6 +5751,15 @@ pub const WhisperNativeDecoder = struct {
             return err;
         };
         return result;
+    }
+
+    /// Whether a decode step can leave its token on the device: the cache
+    /// never reallocates, the backend chooses from the logits row, and the
+    /// token table is one the device-token lookup reads.
+    fn deviceTokenSteps(self: *const WhisperNativeDecoder) bool {
+        const backend = &self.cb.backend;
+        return self.cache.preallocated() and backend.vtable.regions.token_selection.encodeLogitsStats != null and
+            backend.embeddingDeviceTokenTable(self.cache.weights.embed, self.config.d_model);
     }
 
     fn retireCompletedInitial(self: *WhisperNativeDecoder) void {
@@ -5788,6 +5842,20 @@ pub const WhisperNativeDecoder = struct {
 
     pub fn positions(self: *const WhisperNativeDecoder) usize {
         return self.cache.positions;
+    }
+
+    /// Keep the first `kept` cached rows and decode again from there: the
+    /// next step's tokens start at position `kept`. A preallocated cache
+    /// holds its rows in place, so the rows past `kept` are overwritten as
+    /// they are decoded and nothing is prepared or released. False when the
+    /// cache grows by concatenation, holds fewer rows, or would be empty (an
+    /// empty cache decodes its prompt in one pass the decoder may already
+    /// have retired).
+    pub fn rewind(self: *WhisperNativeDecoder, kept: usize) bool {
+        if (kept == 0 or kept > self.cache.positions or !self.cache.preallocated()) return false;
+        self.drain();
+        self.cache.positions = kept;
+        return true;
     }
 
     pub fn deinit(self: *WhisperNativeDecoder) void {
@@ -6302,6 +6370,7 @@ fn prepareColdNativeWhisperWithInitial(session: Session, allocator: std.mem.Allo
     return prepareColdWhisperPhases(session, allocator, control, config, geometry, base, encoder, initial_rows) catch |err| switch (err) {
         error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => retry: {
             if (initial_rows == null) return err;
+            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: initial rows={d} declined by admission ({s})\n", .{ initial_rows.?, @errorName(err) });
             const cold = (try prepareColdWhisperPhases(session, allocator, control, config, geometry, base, encoder, null)) orelse return null;
             cold.initial_admission_declined = true;
             break :retry cold;
@@ -6462,6 +6531,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     }
     try self.program.?.schedule.setHostWorkspaceAllocator(allocator);
     trace.mark("cold.initial_phase");
+    if (trace.enabled) std.debug.print("whisper_setup: initial rows={?d} source={} prepared={}\n", .{ initial_rows, initial_source != null, self.program.?.initial != null });
     var requirements = @import("prepared_storage_admission.zig").Builder{ .allocator = metadata.allocator() };
     defer requirements.deinit();
     if (session.run_admission) |policy| {
@@ -7585,6 +7655,9 @@ pub fn releaseCoordinatedMetalComputeBackend(session: Session) void {
     if (session.vtable != &arch_vtable) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (self.cooperative_metal_users != 0) self.cooperative_metal_users -= 1;
+    // The caller holds the step lane and the shared compute holds the
+    // provider, so this request's device work is over and no other runs.
+    if (self.cooperative_metal != null) if (metalRetainedRunWorkspace(self)) |held| self.retained_run_workspace.record(held);
 }
 
 /// A request-built compute needs the shared provider the cooperative compute
@@ -8047,7 +8120,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     if (comptime !build_options.enable_metal) return;
     if (session.backend() != .metal) return;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (owner.arch_config != .whisper or !whisper_arch.metalPackedPrefillEnabled(owner.arch_config.whisper)) return;
+    if (owner.arch_config != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
     const policy = session.run_admission orelse return;
     const model = session.model_lifetime orelse return;
     const pin = model.retainAdmissionDomain(policy.controller) orelse return;
@@ -8062,9 +8135,15 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
         _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
     _ = try whisper_arch.prepareModelEncoderSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    // A float16 checkpoint's triples are float16 slots: their pack is made
+    // now, as the encoder's is, and is the three weights' only device copy.
+    for (slots[0..published]) |group| {
+        if (!Metal.linearSlotStoresF32(&receiver.backend, group[0]))
+            _ = Metal.packModelQkvSlots(&receiver.backend, group, config.d_model, config.d_model, config.d_model);
+    }
     const requests = try owner.allocator.alloc(@import("../backends/dense_projection_pack.zig").Request, published);
     defer owner.allocator.free(requests);
-    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
     const count = Metal.collectDecoderQkvPacks(&receiver.backend, config.d_model, slots[0..published], requests) catch |err| switch (err) {
         error.QueueFull, error.UnsupportedDenseSchedule => return,
         else => return err,
@@ -8087,10 +8166,42 @@ fn prepareArchResident(ctx: *anyopaque, published: Session, control: ?InferenceE
     try prepareWhisperPackedProjections(owner_session, control);
 }
 
+/// The buffers the Metal runtime keeps for the next run on this session: the
+/// KV planes and the graph plan slots. Neither is released when a run ends,
+/// and a run that needs no more than they hold allocates nothing. The caller
+/// excludes the session's device work and owns the shared provider.
+fn metalRetainedRunWorkspace(self: *ArchSession) ?runtime.tier.memory.RetainedRunWorkspace.Bytes {
+    if (comptime !build_options.enable_metal) return null;
+    const provider = gpuBackendData(self).shared_metal_native_provider orelse return .{};
+    const stats = metal_runtime.runtimeMemorySnapshot(provider.raw_decode_runtime orelse return .{});
+    const held = runtime.tier.memory.RetainedRunWorkspace.Bytes{
+        .kv_bytes = std.math.cast(usize, stats.attention_span_bytes) orelse return null,
+        .scratch_bytes = std.math.cast(usize, stats.graph_plan_bytes) orelse return null,
+    };
+    if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+        std.log.info("retained_run_workspace backend=metal kv_bytes={d} scratch_bytes={d} runtime_total_bytes={d}", .{ held.kv_bytes, held.scratch_bytes, stats.total_bytes });
+    return held;
+}
+
+/// `RetainedRunWorkspace.Probe` for a run that has closed its own compute:
+/// the provider is free unless a prefetch or reclaim holds it, and then
+/// nothing is measured.
+fn measureRetainedRunWorkspace(ctx: *anyopaque) ?runtime.tier.memory.RetainedRunWorkspace.Bytes {
+    if (comptime !build_options.enable_metal) return null;
+    const self: *ArchSession = @ptrCast(@alignCast(ctx));
+    if (self.backend_type != .metal) return null;
+    const io = self.io orelse return null;
+    const data = gpuBackendData(self);
+    if (!data.shared_metal_native_provider_lock.tryLock()) return null;
+    defer data.shared_metal_native_provider_lock.unlock(io);
+    return metalRetainedRunWorkspace(self);
+}
+
 /// Publish architecture metadata once. Serving can combine this with format
 /// metadata without depending on ArchSession's private implementation identity.
 fn archSessionHandle(impl: *ArchSession) Session {
     impl.model_lifetime.owner = impl;
+    if (impl.backend_type == .metal) impl.retained_run_workspace.probe = .{ .context = impl, .measure = measureRetainedRunWorkspace };
     const encoder = switch (impl.arch_config) {
         .bert, .modern_bert, .nomic_bert, .embedding_gemma2 => true,
         else => false,
@@ -8114,6 +8225,7 @@ fn archSessionHandle(impl: *ArchSession) Session {
         },
         .ptr = impl,
         .vtable = &arch_vtable,
+        .retained_run_workspace = if (impl.backend_type == .metal) &impl.retained_run_workspace else null,
         .compute_backend_provider = .{ .ptr = impl, .services = &archComputeServices },
         .model_programs = .{ .context = impl, .resolve = resolveArchModelProgram },
         .resident_preparation = .{ .ptr = impl, .prepare = prepareArchResident },
@@ -8949,6 +9061,7 @@ fn runGlideReadout(
     }
 
     const shape = [3]usize{ batch, seq_len, real_tokens };
+    defer finishGlideReadout(cb);
     try prepareGlideReadout(cb, shape);
     const result = try allocator.alloc(Tensor, 1);
     errdefer allocator.free(result);
@@ -9011,6 +9124,7 @@ pub fn glideFeatureRowsWithProjections(session: Session, cb: *ops.ComputeBackend
     }
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     const shape = [3]usize{ rows.len, seq_len, real_tokens };
+    defer finishGlideReadout(cb);
     try prepareGlideReadout(cb, shape);
     return glideReadoutRows(self, cb, a, ids, mask, shape, readout, images, last_ffn_input, projections);
 }
@@ -9018,6 +9132,11 @@ pub fn glideFeatureRowsWithProjections(session: Session, cb: *ops.ComputeBackend
 fn prepareGlideReadout(cb: *ops.ComputeBackend, shape: [3]usize) !void {
     if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
         try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
+}
+
+fn finishGlideReadout(cb: *ops.ComputeBackend) void {
+    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
+        cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
 }
 
 fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, projections: ?*const VisionProjections) ![]f32 {
@@ -9598,25 +9717,55 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         return result;
     }
 
-    if (planEnabled(self)) {
+    if (planEnabledForDispatch(self)) {
         if (try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session)) |result| return result;
     }
     return archDispatch(self, &cb, allocator, inputs, control, debug_cuda_session);
 }
 
-/// Architectures whose request forwards run through a plan made per request
-/// (`plan.runOnce`): they keep no tensor of a request past it and take their
-/// fast paths through backend rewrites (`plan/rewrites.zig`), not regions or
-/// `kind()` branches. Every other architecture runs eagerly.
+/// Architectures whose resident encoder forward (`plannedResidentEncoder`)
+/// runs through a plan by default, per backend: they keep no tensor of a
+/// request past it and take their fast paths through backend rewrites
+/// (`plan/rewrites.zig`), not regions or `kind()` branches. An entry goes on
+/// only when its outputs equal the eager path's and it is not slower warm or
+/// cold on that backend (docs/design/inference/plan-execution.md, "Tier 1
+/// encoders on plans"). Their other forwards (classifier, extractor, raw
+/// hidden states) stay eager unless an environment list names them.
 /// `ANTFLY_INFERENCE_PLAN_ARCHITECTURES` (comma separated) adds architectures
 /// for trials with their regions visible, `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES`
-/// as plan-safe (regions hidden); `ANTFLY_INFERENCE_PLAN=0` turns plans off.
-const plan_safe_architectures = [_][]const u8{};
+/// as plan-safe (regions hidden) for every forward; `ANTFLY_INFERENCE_PLAN=0`
+/// turns plans off.
+const PlanSafeArchitecture = struct { arch: []const u8, backend: BackendType };
+const plan_safe_architectures = [_]PlanSafeArchitecture{
+    // all-MiniLM-L6-v2 on an M4 Max: bit-identical embeddings, 7.1 against
+    // 7.8 ms warm for 32 texts, 3.6 against 3.6 for one, cold even.
+    .{ .arch = "bert", .backend = .metal },
+};
+
+/// On the built-in list for this backend (resident encoder forward only),
+/// and the model is one whose planned forward was measured equal to the
+/// eager one.
+fn planSafeByDefault(self: *const ArchSession) bool {
+    const name = @tagName(self.arch_config);
+    for (plan_safe_architectures) |safe| {
+        if (safe.backend != self.backend_type or !std.mem.eql(u8, safe.arch, name)) continue;
+        return switch (self.arch_config) {
+            // The rewrites take F16 mirrors; a BERT the eager encoder runs
+            // another way (BGE-M3's exact F32, an environment override,
+            // mirrors past their budget) stays eager.
+            .bert => |cfg| bert_arch.metalPlannedSlotsMatchEager(cfg),
+            else => true,
+        };
+    }
+    return false;
+}
+
+fn planSafeListed(self: *const ArchSession) bool {
+    return architectureListed("ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES", @tagName(self.arch_config));
+}
 
 fn planSafe(self: *const ArchSession) bool {
-    const name = @tagName(self.arch_config);
-    for (plan_safe_architectures) |safe| if (std.mem.eql(u8, safe, name)) return true;
-    return architectureListed("ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES", name);
+    return planSafeByDefault(self) or planSafeListed(self);
 }
 
 fn architectureListed(variable: [:0]const u8, name: []const u8) bool {
@@ -9633,21 +9782,30 @@ fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
     return if (planSafe(self)) .hidden else .fallback;
 }
 
+/// Whether the resident encoder forward runs through a plan.
 fn planEnabled(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
     if (planSafe(self)) return true;
     return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
 }
 
-/// This model's recorded plans, shared by its planned requests.
-fn planGuides(self: *ArchSession) !*plan_mod.Guides {
-    platform.sync.lockYielding(&self.plan_guides_lock);
-    defer self.plan_guides_lock.unlock();
-    if (self.plan_guides) |guides| return guides;
-    const guides = try self.allocator.create(plan_mod.Guides);
-    guides.* = .init(self.allocator);
-    self.plan_guides = guides;
-    return guides;
+/// Whether every other forward (`archRunImpl`) runs through a plan: only
+/// when an environment list names the architecture.
+fn planEnabledForDispatch(self: *ArchSession) bool {
+    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
+    if (planSafeListed(self)) return true;
+    return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
+}
+
+/// This model's plans kept between requests, shared by its planned requests.
+fn planCache(self: *ArchSession) !*plan_mod.Cache {
+    platform.sync.lockYielding(&self.plan_cache_lock);
+    defer self.plan_cache_lock.unlock();
+    if (self.plan_cache) |cache| return cache;
+    const cache = try self.allocator.create(plan_mod.Cache);
+    cache.* = .init(self.allocator, .fromEnv());
+    self.plan_cache = cache;
+    return cache;
 }
 
 /// A forward is named by the architecture, the task and its inputs' shapes.
@@ -9666,7 +9824,7 @@ fn planKey(self: *const ArchSession, inputs: []const Tensor) u64 {
 /// Null when the forward needs an entry plans cannot represent: later
 /// requests of this model run eagerly.
 fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const Tensor, control: ?InferenceExecutionControl, debug_cuda_session: bool) !?[]Tensor {
-    const guides = try planGuides(self);
+    const cache = try planCache(self);
     const Forward = struct {
         session: *ArchSession,
         allocator: std.mem.Allocator,
@@ -9684,7 +9842,7 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .inputs = inputs, .control = control, .debug = debug_cuda_session };
-    if (try plan_mod.runOnce(allocator, cb.*, guides, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
+    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
@@ -11306,6 +11464,32 @@ pub fn textInvocationInputs(session: Session) []const TensorInfo {
     return session.inputInfo();
 }
 
+test "a BERT cross-encoder takes token types and a BERT embedder does not" {
+    for ([_]SessionTask{ .classifier, .generic }) |task| {
+        var owner = ArchSession{
+            .allocator = std.testing.allocator,
+            .arch_config = .{ .bert = .{ .type_vocab_size = 2 } },
+            .backend_type = .native,
+            .backend_data = undefined,
+            .task = task,
+        };
+        const session = Session{ .ptr = &owner, .vtable = &arch_vtable };
+        const info = session.inputInfo();
+        if (task == .classifier) {
+            try std.testing.expectEqual(3, info.len);
+            try std.testing.expectEqualStrings("token_type_ids", info[2].name);
+        } else try std.testing.expectEqual(2, info.len);
+    }
+    var single_segment = ArchSession{
+        .allocator = std.testing.allocator,
+        .arch_config = .{ .bert = .{ .type_vocab_size = 1 } },
+        .backend_type = .native,
+        .backend_data = undefined,
+        .task = .classifier,
+    };
+    try std.testing.expectEqual(2, (Session{ .ptr = &single_segment, .vtable = &arch_vtable }).inputInfo().len);
+}
+
 test "native CLIP and CLAP expose separate text invocation and modality discovery inputs" {
     for ([_]ArchConfig{ .{ .clip = .{} }, .{ .clap = .{} } }) |config| {
         var owner = ArchSession{
@@ -11353,12 +11537,18 @@ fn archInputInfo(ptr: *anyopaque) []const TensorInfo {
             .{ .name = "token_type_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
             .{ .name = "pixel_values", .dtype = .f32, .shape = &.{ -1, 3, -1, -1 } },
         },
-        else => &.{
-            .{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
-            .{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } },
-        },
+        // A BERT cross-encoder reads its pair's segments: without the
+        // input the reranking pipeline's token types were dropped and every
+        // pair scored as one segment (ms-marco-MiniLM-L-6-v2 gave 0.030
+        // where its reference gives 0.982).
+        .bert => |cfg| if (self.task == .classifier and cfg.type_vocab_size > 1 and cfg.model_type != .distilbert) &bert_pair_inputs else &text_encoder_inputs,
+        else => &text_encoder_inputs,
     };
 }
+
+const bert_pair_inputs = text_encoder_inputs ++ [_]TensorInfo{
+    .{ .name = "token_type_ids", .dtype = .i64, .shape = &.{ -1, -1 } },
+};
 
 fn archOutputInfo(ptr: *anyopaque) []const TensorInfo {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
@@ -11502,9 +11692,9 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
         },
         .wasm => {},
     }
-    if (self.plan_guides) |guides| {
-        guides.deinit();
-        self.allocator.destroy(guides);
+    if (self.plan_cache) |cache| {
+        cache.deinit();
+        self.allocator.destroy(cache);
     }
     self.allocator.destroy(self);
 }
@@ -23848,7 +24038,7 @@ pub fn createSessionFromManifestWithCudaOptions(
             if (backend == .metal) return resident.Runtime(.metal).load(allocator, manifest);
         }
         if (comptime build_options.enable_cuda) {
-            if (backend == .cuda) return resident.Runtime(.cuda).loadWithHostAdmission(allocator, manifest, cuda_options.plane_host_admission, cuda_options.bf16_host_funded);
+            if (backend == .cuda) return resident.Runtime(.cuda).loadWithHostAdmission(allocator, manifest, cuda_options.plane_host_admission, cuda_options.bf16_host_funded, cuda_options.allow_automatic_plan);
         }
         return error.UnsupportedBackend;
     }

@@ -856,7 +856,7 @@ pub fn configDiarization(cfg: Config) ?Diarization {
 fn dupeDiarization(alloc: Allocator, d: Diarization) !Diarization {
     const model = try dupOpt(alloc, d.model);
     errdefer freeOpt(alloc, model);
-    return .{ .model = model, .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers };
+    return .{ .model = model, .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
 }
 
 fn freeDiarization(alloc: Allocator, value: ?Diarization) void {
@@ -870,7 +870,7 @@ pub const ReadDiarization = @typeInfo(@FieldType(inference_api.AudioReadOptions,
 
 pub fn readDiarization(value: ?Diarization) ?ReadDiarization {
     const d = value orelse return null;
-    return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+    return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
 }
 
 pub fn requestDefaults(cfg: Config) RequestDefaults {
@@ -1236,6 +1236,7 @@ pub fn readResponseJsonAlloc(a: Allocator, model: []const u8, cfg: Config, respo
             .segments = .fromNullable(if (alignment) segments.items else null),
             .speakers = .fromNullable(if (options.diarization != null) speakers.items else null),
             .speakers_saturated = .fromNullable(if (options.diarization != null) response.speakers_saturated else null),
+            .speakers_dropped = .fromNullable(if (options.diarization != null) response.speakers_dropped else null),
         } },
     }};
     return std.json.Stringify.valueAlloc(a, inference_api.ReadResponse{ .object = "list", .model = model, .data = &items, .usage = null }, .{});
@@ -1277,6 +1278,7 @@ pub fn fromReadObjectAlloc(alloc: Allocator, first: inference_api.types.ReadObje
         .text = try alloc.dupe(u8, first.text),
         .duration_ms = if (metadata) |value| value.duration_ms else null,
         .speakers_saturated = if (metadata) |value| value.speakers_saturated.valueOrNull() else null,
+        .speakers_dropped = if (metadata) |value| value.speakers_dropped.valueOrNull() else null,
     };
     errdefer deinitResponse(alloc, &response);
     response.status = try dupOpt(alloc, first.status);

@@ -65,6 +65,7 @@ pub const MetadataStatus = struct {
     /// process's current codec during a rolling upgrade.
     runtime_status_protocol_ready_version: u16 = 0,
     runtime_status_graph_relation_drops_supported: bool = false,
+    runtime_status_index_capacity_supported: bool = false,
     /// Highest dense-native storage protocol durably activated by the
     /// metadata state machine after every table-serving store advertised it.
     /// Once non-zero, legacy table stores can no longer be admitted.
@@ -172,6 +173,8 @@ pub const MetadataStatus = struct {
     active_backfills: usize = 0,
     placement_upserts: usize = 0,
     placement_removals: usize = 0,
+    /// Local standalone observation. Remote stores report placement separately.
+    local_manifest_unreadable: bool = false,
     repair_placement_groups: usize = 0,
     rebalance_placement_groups: usize = 0,
 };

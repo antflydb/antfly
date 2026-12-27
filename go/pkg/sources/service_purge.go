@@ -35,7 +35,7 @@ type sourcePurges struct {
 func (s *Service) purgePath() string { return filepath.Join(s.directory, "purges.json") }
 func (s *Service) readPurges() (sourcePurges, error) {
 	queue := sourcePurges{Version: 1}
-	err := loadJSON(s.purgePath(), &queue, 1<<20)
+	err := loadJSON(s.purgePath(), &queue, MaxProfileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return queue, nil
 	}
@@ -81,7 +81,7 @@ func (s *Service) queuePurge(source Source) error {
 		}
 	}
 	queue.Sources = append(queue.Sources, source)
-	return writeJSON(s.purgePath(), queue, 1<<20)
+	return writeJSON(s.purgePath(), queue, MaxProfileBytes)
 }
 func (s *Service) purgeSources(ctx context.Context, profile Profile) error {
 	runner := Runner{StateDir: s.runnerPath()}
@@ -148,7 +148,7 @@ func (s *Service) commitPurgeCompletion(queue sourcePurges, completed int, remov
 		}
 	}
 	next.Sources = kept
-	if err := writeJSON(s.profilePath(), next, 1<<20); err != nil {
+	if err := writeJSON(s.profilePath(), next, MaxProfileBytes); err != nil {
 		return err
 	}
 	s.profile = next
@@ -160,7 +160,7 @@ func (s *Service) commitPurgeCompletion(queue sourcePurges, completed int, remov
 		}
 	}
 	queue.Sources = retained
-	return writeJSON(s.purgePath(), queue, 1<<20)
+	return writeJSON(s.purgePath(), queue, MaxProfileBytes)
 }
 
 // Validate durable identity before issuing any destructive database operation.

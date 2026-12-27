@@ -28,6 +28,7 @@ import (
 )
 
 type Permissions struct {
+	Mode    string   `json:"mode,omitempty"`
 	Public  bool     `json:"public"`
 	Readers []string `json:"readers"`
 }

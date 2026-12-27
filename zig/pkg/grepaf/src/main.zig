@@ -18,6 +18,8 @@ const grep = @import("grepaf");
 const help =
     \\Usage: grepaf [OPTIONS] PATTERN [PATH ...]
     \\       grepaf --ask QUESTION --model MODEL [OPTIONS] [PATH ...]
+    \\       grepaf source add NAME URL | source list | source remove NAME
+    \\       grepaf --source NAME [--json] PATTERN
     \\       grepaf --source NAME --ask QUESTION [--answer] [--allow-live]
     \\       grepaf workspace serve [DISCOVERY OPTIONS] [PATH ...]
     \\
@@ -68,6 +70,8 @@ const help =
     \\      --all-artifacts       Search every configured text/artifact stream
     \\      --source-principal ID Additional local reader identity (repeatable)
     \\      --catalog FILE Portable source profile
+    \\      source add NAME URL    Register a public /grep.json for --source NAME
+    \\      source list | source remove NAME  Manage public registrations
     \\      sources                 List connected sources (also --json)
     \\      doctor                  Check the connection and source readiness
     \\      --search TEXT        Ranked top results from selected sources (requires a source service)
@@ -78,6 +82,7 @@ const help =
     \\      --table NAME         Select a configured table (repeatable)
     \\      --table-filter JSON  Server-side structured filter
     \\      --require-complete  Reject incomplete artifact coverage before searching
+    \\      --allow-incomplete  Use match exit status for stable partial coverage
     \\      --max-index-documents N  Exact scan document budget (default 100000)
     \\      --decision-batch-wait-ms N  Cross-file gather window (default 1ms; 0 disables)
     \\      --max-spill-bytes N     Ranked/inventory scratch cap (default 1GiB)
@@ -187,6 +192,10 @@ fn run(init: std.process.Init) !u8 {
         try setup.installSkill(persistent, init.io, init.environ_map, args.items[1..]);
         return 0;
     }
+    if (args.items.len > 1 and std.mem.eql(u8, args.items[0], "source") and (std.mem.eql(u8, args.items[1], "add") or std.mem.eql(u8, args.items[1], "list") or std.mem.eql(u8, args.items[1], "remove"))) {
+        try setup.publicCommand(persistent, init.io, init.environ_map, args.items[1..]);
+        return 0;
+    }
     const doctor = args.items.len > 0 and std.mem.eql(u8, args.items[0], "decision-doctor");
     if (doctor) {
         _ = args.orderedRemove(0);
@@ -195,7 +204,7 @@ fn run(init: std.process.Init) !u8 {
     var o = grep.Options{};
     defer o.deinit(a);
     try setup.load(persistent, init.io, init.environ_map, &o);
-    o.table_token = init.environ_map.get("GREPAF_TABLE_TOKEN");
+    const table_token = init.environ_map.get("GREPAF_TABLE_TOKEN");
     if (init.environ_map.get("GREPAF_TABLE_CONFIG")) |path| o.table_config = path;
     if (init.environ_map.get("GREPAF_PROVIDER")) |provider| try o.selectProvider(provider);
     if (init.environ_map.get("GREPAF_MODEL")) |model| o.model = model;
@@ -231,6 +240,12 @@ fn run(init: std.process.Init) !u8 {
     } else try configured.appendSlice(a, args.items);
     try o.parse(a, configured.items);
     if (workspace_service and o.indexed()) return error.UnsupportedIndexedWorkspace;
+    // Resolve credential-free public sources before applying ambient table auth.
+    try setup.resolvePublic(persistent, init.io, init.environ_map, &o);
+    if (o.table_config_json == null) {
+        if (o.use_profile and table_token != null) return error.ConflictingSourceOptions;
+        o.table_token = table_token;
+    }
     var source_session: ?grep.connection.Session = null;
     defer if (source_session) |*session| session.deinit();
     const catalog_output = grep.catalog.Output.fromOptions(&o);

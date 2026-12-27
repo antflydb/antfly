@@ -62,6 +62,11 @@ pub const State = struct {
     vision_byte_welford: bool = false,
     stream_mapped_upload: bool = false,
     attention: @import("attention.zig").Module = .{},
+    /// Unmasked flash attention for square segments (no N^2 workspace, no
+    /// cuDNN). `ANTFLY_GLIDE_CUDA_FLASH_ATTENTION=0` leaves them to the flash
+    /// graph and the dense tiles.
+    flash: @import("../../../unmasked_gqa_flash.zig").Module = .{},
+    square_flash: bool = true,
     delta: @import("delta.zig").Module = .{},
     activation: @import("activation.zig").Module = .{},
     request_shape: ?[3]usize = null,
@@ -159,10 +164,14 @@ pub fn gateUpWorkspaceBytes(qualified: bool, rows: usize, hidden: usize, interme
         0;
 }
 
+/// The tiled FFN works a row tile at a time; its bound is the Qwen3.5
+/// backbones' 262,144 positions, not the scratch.
+pub const max_ffn_rows: usize = 262144;
+
 pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
     if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
         platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_TILED_FFN") or
-        request.activation != .silu or request.rows == 0 or request.rows > 40000 or
+        request.activation != .silu or request.rows == 0 or request.rows > max_ffn_rows or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
     const rows = request.rows;
     const hidden = request.hidden_size;
@@ -374,6 +383,38 @@ fn glideDenseLayout(heads: usize, kv_heads: usize, keys: usize, queries: usize, 
     return result;
 }
 
+/// One square segment (every query row sees every key of it) through the
+/// unmasked flash kernel: the segment's keys and values are rounded once to
+/// F16 rows, the query inside the kernel. False leaves the segment to the
+/// flash graph and the dense tiles.
+fn squareSegmentFlashAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, request: *const ops.SegmentAttentionGrouped, row: usize, key_start: usize, keys: usize) !bool {
+    const flash = @import("../../../unmasked_gqa_flash.zig");
+    const a = request.visibility;
+    if (!self.glide.square_flash or !platform.env.getenvBoolDefault("ANTFLY_GLIDE_CUDA_FLASH_ATTENTION", true) or
+        !flash.supported(self.ctx.info.compute_major, self.ctx.info.driver_version, a.num_heads, request.num_kv_heads, a.head_dim)) return false;
+    const q_stride = a.num_heads * 256 * 4;
+    const kv_width = request.num_kv_heads * 256;
+    const kv_count = try checkedMul(keys, kv_width);
+    var halves: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    defer for (&halves) |*buffer| releaseDeviceBuffer(self, buffer);
+    for (&halves, [_]CT{ k, v }) |*buffer, source| {
+        buffer.* = try allocOperationScratch(self, try checkedMul(kv_count, @sizeOf(u16)));
+        try self.kernels.launchF32ToF16(&self.ctx, buffer.*, try tensorFromCt(source).buffer.borrowRange(key_start * kv_width * 4, kv_count * 4), kv_count);
+    }
+    return self.glide.flash.run(&self.ctx, .{
+        .out = try tensorFromCt(output).buffer.borrowRange(row * q_stride, keys * q_stride),
+        .q = try tensorFromCt(q).buffer.borrowRange(row * q_stride, keys * q_stride),
+        .k = halves[0],
+        .v = halves[1],
+        .rows = keys,
+        .keys = keys,
+        .heads = a.num_heads,
+        .kv_heads = request.num_kv_heads,
+        .dim = 256,
+        .scale = request.score_scale,
+    });
+}
+
 fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, request: *const ops.SegmentAttentionGrouped) !bool {
     if (self.cublaslt == null or self.strict_f32_weights or platform.env.getenvBool("ANTFLY_GLIDE_CUDA_NO_DENSE_ATTENTION")) return false;
     const a = request.visibility;
@@ -386,8 +427,12 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
         if (ranges[0] == ranges[1] or ranges[2] != ranges[3] or ranges[4] != ranges[5]) return false;
         var end = row + 1;
         while (end < a.queries and std.mem.eql(u32, ranges, a.ranges[end * 6 ..][0..6])) : (end += 1) {}
-        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, ranges[1] - ranges[0], end - row, request.workspace_limit_bytes, allow_group)) orelse return false;
-        if (layout.per_group) try self.lighton.activation.init(&self.ctx);
+        const keys = ranges[1] - ranges[0];
+        // Square segments past the dense tiles' budget can still take the
+        // flash graph below; a decline there falls back to the tiled kernel.
+        if (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes, allow_group)) |layout| {
+            if (layout.per_group) try self.lighton.activation.init(&self.ctx);
+        } else if (end - row != keys or keys < 2048) return false;
         row = end;
     }
     row = 0;
@@ -402,6 +447,15 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
         if (end - row == keys and keys >= 2048) {
             const q_stride = a.num_heads * 256 * 4;
             const kv_stride = request.num_kv_heads * 256 * 4;
+            if (try squareSegmentFlashAttention(self, q, k, v, output, request, row, ranges[0], keys)) {
+                row = end;
+                continue;
+            }
+            // The flash graph's F16 copies of Q, K, V and its output grow with
+            // the segment, never with its square: they are half the F32
+            // tensors this call already holds. Admit them past the fixed
+            // dense-tile budget; the run budget still bounds the allocation.
+            const staging_limit = @max(request.workspace_limit_bytes, try checkedMul(keys, 2 * q_stride + 2 * kv_stride));
             if (try cuda_compute.tryDenseGroupedSdpa(self, .{
                 .batch = 1,
                 .sequence = keys,
@@ -414,12 +468,13 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
                 try tensorFromCt(q).buffer.borrowRange(row * q_stride, keys * q_stride),
                 try tensorFromCt(k).buffer.borrowRange(ranges[0] * kv_stride, keys * kv_stride),
                 try tensorFromCt(v).buffer.borrowRange(ranges[0] * kv_stride, keys * kv_stride),
-            }, try tensorFromCt(output).buffer.borrowRange(row * q_stride, keys * q_stride), request.workspace_limit_bytes)) {
+            }, try tensorFromCt(output).buffer.borrowRange(row * q_stride, keys * q_stride), staging_limit)) {
                 row = end;
                 continue;
             }
         }
-        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes, allow_group)).?;
+        // The tiled kernel rewrites every row, including any already written.
+        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes, allow_group)) orelse return false;
         var arena = try allocOperationScratch(self, layout.total);
         defer releaseDeviceBuffer(self, &arena);
         var buffers: [6]buffer_mod.DeviceBuffer = undefined;
@@ -542,6 +597,89 @@ pub fn glideSegmentAttentionGrouped(ctx: *anyopaque, q: CT, k: CT, v: CT, reques
     self.stats.launch_other += 1;
     if (request.control) |control| try control.check();
     return output;
+}
+
+test "GLiDE CUDA square segments take the unmasked flash kernel within F16 rounding of an F64 oracle" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    if (!@import("../../../unmasked_gqa_flash.zig").supported(compute.ctx.info.compute_major, compute.ctx.info.driver_version, 16, 4, 256)) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    // A short segment the dense tiles take, then a square segment past a
+    // 64-row tile and a 32-key tile, at Decider's sixteen heads on four.
+    const heads = 16;
+    const kv_heads = 4;
+    const short = 37;
+    const rows = short + 2131;
+    const q = try a.alloc(f32, rows * heads * 256);
+    defer a.free(q);
+    const k = try a.alloc(f32, rows * kv_heads * 256);
+    defer a.free(k);
+    const v = try a.alloc(f32, rows * kv_heads * 256);
+    defer a.free(v);
+    var prng = std.Random.DefaultPrng.init(2131);
+    const random = prng.random();
+    for (q) |*x| x.* = random.floatNorm(f32);
+    for (k, v) |*x, *y| {
+        x.* = @as(f32, @floatCast(@as(f16, @floatCast(random.floatNorm(f32)))));
+        y.* = @as(f32, @floatCast(@as(f16, @floatCast(random.floatNorm(f32)))));
+    }
+    const ranges = try a.alloc(u32, rows * 6);
+    defer a.free(ranges);
+    const positions = try a.alloc(i32, rows);
+    defer a.free(positions);
+    for (0..rows) |row| {
+        ranges[row * 6 ..][0..6].* = if (row < short) .{ 0, short, 0, 0, 0, 0 } else .{ short, rows, 0, 0, 0, 0 };
+        positions[row] = @intCast(if (row < short) row else row - short);
+    }
+    const qc = try cb.fromFloat32Shape(q, &.{ rows, heads * 256 });
+    defer cb.free(qc);
+    const kc = try cb.fromFloat32Shape(k, &.{ rows, kv_heads * 256 });
+    defer cb.free(kc);
+    const vc = try cb.fromFloat32Shape(v, &.{ rows, kv_heads * 256 });
+    defer cb.free(vc);
+    const request = ops.SegmentAttentionGrouped{
+        .visibility = .{ .ranges = ranges, .query_positions = positions, .key_positions = positions, .queries = rows, .keys = rows, .num_heads = heads, .head_dim = 256 },
+        .num_kv_heads = kv_heads,
+        .score_scale = 1.0 / 16.0,
+    };
+    const calls = compute.glide.flash.calls;
+    const output = (try glideSegmentAttentionGrouped(&compute, qc, kc, vc, &request)).?;
+    defer cb.free(output);
+    try std.testing.expectEqual(calls + 1, compute.glide.flash.calls);
+    const actual = try cb.toFloat32(output, a);
+    defer a.free(actual);
+    const scores = try a.alloc(f64, rows);
+    defer a.free(scores);
+    var worst: f64 = 0;
+    for ([_]usize{ 0, short - 1, short, short + 1, short + 63, short + 64, short + 1000, rows - 2, rows - 1 }) |row| {
+        const begin: usize = if (row < short) 0 else short;
+        const end: usize = if (row < short) short else rows;
+        for (0..heads) |head| {
+            const kv_head = head / (heads / kv_heads);
+            var maximum: f64 = -std.math.inf(f64);
+            for (begin..end) |key| {
+                var dot: f64 = 0;
+                for (0..256) |d| dot += @as(f64, q[(row * heads + head) * 256 + d]) * @as(f64, k[(key * kv_heads + kv_head) * 256 + d]);
+                scores[key] = dot / 16.0;
+                maximum = @max(maximum, scores[key]);
+            }
+            var denominator: f64 = 0;
+            for (begin..end) |key| {
+                scores[key] = @exp(scores[key] - maximum);
+                denominator += scores[key];
+            }
+            for (0..256) |d| {
+                var numerator: f64 = 0;
+                for (begin..end) |key| numerator += scores[key] * @as(f64, v[(key * kv_heads + kv_head) * 256 + d]);
+                worst = @max(worst, @abs(numerator / denominator - @as(f64, actual[(row * heads + head) * 256 + d])));
+            }
+        }
+    }
+    // F16 queries and tile probabilities: 3.8e-5 at 2,048 keys standalone.
+    try std.testing.expect(worst < 5e-4);
 }
 
 test "GLiDE CUDA shared projection staging matches independent projections" {
@@ -740,6 +878,66 @@ test "GLiDE CUDA compact attention preserves KV groups and query tile tails" {
     try checkCompactAttention(&compute, 2051);
     try checkCompactAttention(&compute, 4095);
     try checkCompactAttention(&compute, 8193);
+}
+
+test "GLiDE CUDA dense GQA past 8,192 keys takes the cuDNN flash graph" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    if (compute.cublaslt == null or compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
+    // The unmasked flash kernel takes square segments first; this checks the
+    // vendor graph behind it.
+    compute.glide.square_flash = false;
+    const cb = compute.computeBackend();
+    // Decider fell to the tiled kernel here: 4.5x the publisher's graph at 38,912 tokens.
+    const n = 16384;
+    const heads = 16;
+    const ranges = try a.alloc(u32, n * 6);
+    defer a.free(ranges);
+    const pos = try a.alloc(i32, n);
+    defer a.free(pos);
+    for (0..n) |i| {
+        @memcpy(ranges[i * 6 ..][0..6], &[_]u32{ 0, n, 0, 0, 0, 0 });
+        pos[i] = @intCast(i);
+    }
+    // Zero queries weigh every key equally: each head returns its KV group's mean value.
+    const values = try a.alloc(f32, n * 4 * 256);
+    defer a.free(values);
+    for (values, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i / 256 % 4 + 1)) / 4 + (if (i / (4 * 256) % 2 == 0) @as(f32, 0.5) else -0.5);
+    const v = try cb.fromFloat32Shape(values, &.{ n, 4 * 256 });
+    defer cb.free(v);
+    @memset(values, 0);
+    const k = try cb.fromFloat32Shape(values, &.{ n, 4 * 256 });
+    defer cb.free(k);
+    const zeros = try a.alloc(f32, n * heads * 256);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    const q = try cb.fromFloat32Shape(zeros, &.{ n, heads * 256 });
+    defer cb.free(q);
+    const req = ops.SegmentAttentionGrouped{ .visibility = .{
+        .ranges = ranges,
+        .query_positions = pos,
+        .key_positions = pos,
+        .queries = n,
+        .keys = n,
+        .num_heads = heads,
+        .head_dim = 256,
+    }, .num_kv_heads = 4, .score_scale = 0.0625 };
+    const before = compute.stats.launch_attention;
+    const result = (try glideSegmentAttentionGrouped(&compute, q, k, v, &req)).?;
+    defer cb.free(result);
+    // Without a cuDNN 9 library the tiled kernels serve every length.
+    if (compute.embedding_gemma2.cudnn == null) return error.SkipZigTest;
+    std.debug.print("GLiDE long dense GQA cuDNN stats {any}\n", .{compute.embedding_gemma2.cudnn.?.stats_});
+    try std.testing.expectEqual(before + 1, compute.stats.launch_attention);
+    const actual = try cb.toFloat32(result, a);
+    defer a.free(actual);
+    for (actual, 0..) |got, i| {
+        const group: f32 = @floatFromInt(i / 256 % heads / (heads / 4));
+        try std.testing.expectApproxEqAbs((group + 1) / 4, got, 2e-3);
+    }
 }
 
 test "GLiDE CUDA packed dense GQA keeps segments separate under both workspace limits" {

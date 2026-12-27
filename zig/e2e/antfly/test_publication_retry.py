@@ -247,6 +247,29 @@ def test_invalid_retry_budget_is_rejected(publication_client, field, value):
         api.build_table("docs", **{field: value})
 
 
+def test_index_creation_retries_explicit_nonapplication_after_delay(publication_client):
+    from helpers import create_index_with_retry
+
+    _, clock = publication_client
+    rejected = response(
+        503, "1", '{"error":"metadata_mutation_not_applied","retryable":true}'
+    )
+    rejected.headers["X-Antfly-Raft-Mutation-Outcome"] = "not-applied-v1"
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body.copy()))
+        if len(calls) == 1:
+            raise requests.HTTPError(response=rejected)
+        return {"created": True}
+
+    spec = {"type": "full_text"}
+    result = create_index_with_retry(SimpleNamespace(post=post), "docs", "words", spec)
+    assert result == {"created": True}
+    assert calls == [("/tables/docs/indexes/words", spec)] * 2
+    assert clock.sleeps == [1.0]
+
+
 def test_index_creation_retries_only_uncommitted_catalog_cas(publication_client):
     from helpers import create_index_with_retry
 
@@ -281,6 +304,22 @@ def test_index_creation_retries_only_uncommitted_catalog_cas(publication_client)
         (409, '{"error":"metadata_mutation_outcome_unknown","retryable":true}', None),
         (409, '{"error":"table_mutation_conflict","retryable":true}', "unknown-v1"),
         (503, '{"error":"table_mutation_conflict","retryable":true}', None),
+        (503, '{"error":"metadata_mutation_not_applied","retryable":true}', None),
+        (
+            503,
+            '{"error":"metadata_mutation_not_applied","retryable":true}',
+            "unknown-v1",
+        ),
+        (
+            503,
+            '{"error":"metadata_mutation_not_applied","retryable":false}',
+            "not-applied-v1",
+        ),
+        (
+            503,
+            '{"error":"metadata_mutation_outcome_unknown","retryable":true}',
+            "not-applied-v1",
+        ),
         (409, "[]", None),
         (409, "not json", None),
     ],

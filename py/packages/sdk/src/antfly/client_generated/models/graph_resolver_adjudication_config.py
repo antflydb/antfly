@@ -31,7 +31,9 @@ class GraphResolverAdjudicationConfig:
             template (str): Bounded interpolation of m.text, m.surface_form, m.canonical_text, m.label, m.description,
                 c.canonical_name, c.label and c.description. Missing descriptions render empty text, allowing name-only
                 decisions.
-            question (ChoiceDecisionQuestion):
+            question (ChoiceDecisionQuestion): GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R],
+                [DESCRIPTION], [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and
+                descriptions. Input text is unrestricted.
             accept (GraphResolverAdjudicationAcceptance):
             reject (GraphResolverAdjudicationAcceptance | Unset):
             on_failure (GraphResolverAdjudicationConfigOnFailure | Unset): Failure or budget fallback. REVIEW remains

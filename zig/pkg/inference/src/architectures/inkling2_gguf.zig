@@ -57,19 +57,7 @@ const TensorView = struct {
     /// lane. The order of the 128 products in the dot reduction is unchanged.
     pub fn metalProjection(self: TensorView, a: std.mem.Allocator, width: usize) ![]const u8 {
         if (self.conversion != .q8_to_bf16) return error.UnsupportedInkling2Checkpoint;
-        if (width % 128 != 0) return self.raw;
-        if (self.raw.len % 136 != 0) return error.InvalidShape;
-        const result = try a.alloc(u8, self.raw.len);
-        var offset: usize = 0;
-        while (offset < result.len) : (offset += 136) {
-            const src = self.raw[offset..][0..136];
-            const dst = result[offset..][0..136];
-            inline for (0..4) |block| {
-                @memcpy(dst[2 * block ..][0..2], src[34 * block ..][0..2]);
-                for (0..32) |lane| dst[8 + 4 * lane + block] = src[34 * block + 2 + lane];
-            }
-        }
-        return result;
+        return interleaveQ8Blocks(a, self.raw, width);
     }
 
     fn materialize(self: TensorView, a: std.mem.Allocator) ![]const u8 {
@@ -814,4 +802,23 @@ test "Inkling GGUF NVFP4 split blocks retain the decoded weights" {
     }
     block_data[0] = 0x80;
     try std.testing.expectError(error.UnsupportedInkling2Checkpoint, splitBlock(&block_data, &values, &scales));
+}
+
+/// Four adjacent GGUF Q8_0 blocks become four scales and one char4 per SIMD
+/// lane (the Metal `interleaved_q8_0` projection layout). The order of the
+/// 128 products in the dot reduction is unchanged.
+pub fn interleaveQ8Blocks(a: std.mem.Allocator, raw: []const u8, width: usize) ![]const u8 {
+    if (width % 128 != 0) return raw;
+    if (raw.len % 136 != 0) return error.InvalidShape;
+    const result = try a.alloc(u8, raw.len);
+    var offset: usize = 0;
+    while (offset < result.len) : (offset += 136) {
+        const src = raw[offset..][0..136];
+        const dst = result[offset..][0..136];
+        inline for (0..4) |block| {
+            @memcpy(dst[2 * block ..][0..2], src[34 * block ..][0..2]);
+            for (0..32) |lane| dst[8 + 4 * lane + block] = src[34 * block + 2 + lane];
+        }
+    }
+    return result;
 }

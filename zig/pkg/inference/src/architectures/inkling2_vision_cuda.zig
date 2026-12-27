@@ -183,7 +183,7 @@ pub const Vision = struct {
             }
             var qkv = [_]u64{ attention.ptr, q.ptr, k.ptr, v.ptr };
             try self.launch(.rotary, token_rows, 1, .{ &qkv[1], &qkv[2], &gx });
-            try self.launch(.attention, token_rows, 4, .{ &qkv[0], &qkv[1], &qkv[2], &qkv[3], &token_rows });
+            try self.launch(.attention, (token_rows + 63) / 64, width / 64, .{ &qkv[0], &qkv[1], &qkv[2], &qkv[3], &token_rows });
             try blas.matmulBf16WeightBiasBf16Out(ctx, update, attention, l[@backingInt(Layer.out)], l[@backingInt(Layer.out_bias)], workspace, token_rows, width, width);
             try self.residual(hidden, update, l[@backingInt(Layer.scale1)], token_rows * width);
             try self.layerNorm(normed, hidden, l[@backingInt(Layer.ln2)], l[@backingInt(Layer.bias2)], token_rows);
@@ -221,6 +221,39 @@ pub const Embeddings = struct {
         self.device.free(ctx);
     }
 };
+
+test "CUDA BF16 bidirectional attention follows the F64 reference across query blocks and key tiles" {
+    var ctx = Context.initDefault() catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
+    defer ctx.deinit();
+    const a = std.testing.allocator;
+    var vision: Vision = .{ .ctx = &ctx };
+    defer vision.deinit();
+    try vision.program.init(&ctx);
+    for (vision_schema.AttentionFixture.row_counts, 0..) |rows, seed| {
+        const fixture = try vision_schema.AttentionFixture.init(a, rows, seed);
+        defer fixture.deinit(a);
+        const bytes = @as(usize, rows) * width * 2;
+        var host = try buffer.HostBuffer.alloc(&ctx, 4 * bytes);
+        defer host.free(&ctx);
+        var backing = try DeviceBuffer.alloc(&ctx, host.len);
+        defer backing.free(&ctx);
+        var planes: [4]DeviceBuffer = undefined;
+        for (&planes, 0..) |*view, index| view.* = .{ .ptr = backing.ptr + index * bytes, .len = bytes, .borrowed = true };
+        for ([_][]const u16{ fixture.q, fixture.k, fixture.v }, 1..) |values, index| @memcpy(host.bytes()[index * bytes ..][0..bytes], std.mem.sliceAsBytes(values));
+        try backing.copyFromHost(&ctx, host.constBytes());
+        var token_rows = rows;
+        var p = [_]u64{ planes[0].ptr, planes[1].ptr, planes[2].ptr, planes[3].ptr };
+        try vision.launch(.attention, (rows + 63) / 64, width / 64, .{ &p[0], &p[1], &p[2], &p[3], &token_rows });
+        try planes[0].copyToHost(&ctx, host.bytes()[0..bytes]);
+        try ctx.synchronize();
+        const actual = try a.alloc(u16, @as(usize, rows) * width);
+        defer a.free(actual);
+        @memcpy(std.mem.sliceAsBytes(actual), host.constBytes()[0..bytes]);
+        const worst = fixture.maxError(actual);
+        std.debug.print("Inkling CUDA attention rows={d}: max error {d:.3} BF16 steps\n", .{ rows, worst });
+        try std.testing.expect(worst <= 1.0);
+    }
+}
 
 test "CUDA BF16 patch norm reads BF16 inputs, scales and biases" {
     var ctx = Context.initDefault() catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);

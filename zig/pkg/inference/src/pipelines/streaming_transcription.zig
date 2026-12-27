@@ -417,7 +417,17 @@ pub const Session = struct {
             for (result.segments) |phrase| {
                 const start = @min(segment_end_ms, segment_start_ms + phrase.start_ms);
                 const end = @min(segment_end_ms, @max(start, segment_start_ms + phrase.end_ms));
-                try self.appendWords(&out, phrase.text, start, end);
+                if (phrase.words.len == 0) {
+                    try self.appendWords(&out, phrase.text, start, end);
+                    continue;
+                }
+                // The recognizer timed these words itself.
+                for (phrase.words) |word| {
+                    const word_start = std.math.clamp(segment_start_ms + word.start_ms, start, end);
+                    const owned = try self.allocator.dupe(u8, phrase.text[word.start..word.end]);
+                    errdefer self.allocator.free(owned);
+                    try out.append(self.allocator, .{ .word = owned, .start_ms = word_start, .end_ms = std.math.clamp(segment_start_ms + word.end_ms, word_start, end) });
+                }
             }
         } else {
             try self.appendWords(&out, text, segment_start_ms, segment_end_ms);

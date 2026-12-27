@@ -2014,7 +2014,8 @@ const RuntimeContext = struct {
             if (token < 0) return error.InvalidModelOutput;
             if (try cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.continuation)) {
                 // Same metadata-only speculative append as the existing
-                // cancel path; B never executes or claims written KV rows.
+                // cancel path. Only B's head may have executed; the step
+                // that consumes this append writes the row again.
                 self.pipelined_kv_advanced_for = request.position + 1;
             } else if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(&self.cb, .submit_pending)) != null) {
                 self.pipelined_decode_armed = true;
@@ -2633,19 +2634,35 @@ fn runtimePrefill(
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
     const decoder_config = runtime_ctx.definition.configuration.value;
+    // A sequence's known size holds for its first chunk; ring-backed slots
+    // ignore it.
     const reserve_prompt_backing = request.kv_backing_capacity_hint > request.seq_len and
-        request.seq_len == request.query_seq_len and !request.allow_swa_ring and
-        request.attention_mode == .paged_prefill and request.prepared_rows == null and
-        request.kv_only and !request.force_host_logits and resident_experts.resident_decode_request and
-        gemma4_runtime.isQualifiedA4bArchitecture(decoder_config);
+        request.attention_mode == .paged_prefill;
     const metal_kv_storage = @import("../backends/metal_kv_storage.zig").MetalKvStorage;
     if (reserve_prompt_backing)
         metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, request.kv_backing_capacity_hint);
     defer if (reserve_prompt_backing)
         metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, 0);
+    if (request.all_row_logits) {
+        // Every row through the same prefill layers (decode context, frame
+        // route and pair kernels); only the head covers all rows.
+        if (request.prepared_rows != null or request.kv_only or request.attention_mode != .paged_prefill) return error.UnsupportedAllRowLogits;
+        const logits = try gpt_arch.forward(&runtime_ctx.cb, allocator, decoder_config, request.input_ids, 1, request.seq_len, &decode_context);
+        runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+        return .{ .logits = logits };
+    }
+    // Visible spans reach only the routed-expert Gemma forward below, whose
+    // sliding-window prefill attention reads them from this runtime.
+    if (request.visible_spans != null and (request.prepared_rows == null or !gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)))
+        return error.UnsupportedPreparedRows;
     if (request.prepared_rows) |rows| {
         if (gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)) {
             const cb = &runtime_ctx.cb;
+            const spans_set = if (request.visible_spans) |spans| cb.decoderRuntimeSetPrefillVisibleSpans(spans) else false;
+            if (request.visible_spans != null and !spans_set) return error.UnsupportedPreparedRows;
+            defer if (spans_set) {
+                _ = cb.decoderRuntimeSetPrefillVisibleSpans(&.{});
+            };
             // The embedding forward consumes its input. Keep the caller's
             // resident slice alive through its existing cleanup boundary.
             const owned = try cb.sliceRows2D(allocator, rows.tensor, 0, rows.rows, rows.width);
@@ -3164,6 +3181,11 @@ test "metal executor only enables split KV policy for mixed local and global Gem
 
     config.ple_hidden_size = 0;
     try std.testing.expect(!config.supportsSplitSwaGlobalKvRing());
+    // The routed-expert layout has no per-layer embeddings and the same
+    // local and global layers.
+    config.gemma4_channel_protocol = true;
+    try std.testing.expect(config.supportsSplitSwaGlobalKvRing());
+    config.gemma4_channel_protocol = false;
     config.ple_hidden_size = 256;
 
     config.sliding_window = 0;

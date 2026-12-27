@@ -17,6 +17,11 @@
 //! four outputs, each lane owning every 32nd four-wide input chunk and reusing
 //! it across the four weight rows. The lanes join with `simd_sum`, so the
 //! summation order differs from the serial and tree row kernels.
+//!
+//! The activation entry applies the elementwise activation kernel's
+//! arithmetic (`antfly_apply_activation_scalar`) to each biased sum in the
+//! store, so a projection and the activation that only consumes it are one
+//! dispatch with the same sums.
 
 const program = @import("../../native_program.zig");
 
@@ -24,7 +29,7 @@ const helpers =
     \\inline float4 antfly_dense_weight4(device const float *w) { return float4(*reinterpret_cast<device const packed_float4 *>(w)); }
     \\inline float4 antfly_dense_weight4(device const half *w) { return float4(half4(*reinterpret_cast<device const packed_half4 *>(w))); }
     \\inline float4 antfly_dense_weight4(device const ushort *w) { return as_type<float4>(uint4(ushort4(*reinterpret_cast<device const packed_ushort4 *>(w))) << 16u); }
-    \\template<typename W, uint Rows> __attribute__((always_inline)) inline void antfly_dense_gemv(device const float *x, device const W *w, device const float *bias, device float *y, uint in_dim, uint out_dim, uint group, uint lane) {
+    \\template<typename W, uint Rows, bool Activation = false> __attribute__((always_inline)) inline void antfly_dense_gemv(device const float *x, device const W *w, device const float *bias, device float *y, uint in_dim, uint out_dim, uint group, uint lane, uint activation_kind = 0u) {
     \\    float4 acc[Rows];
     \\    for (uint r = 0u; r < Rows; ++r) acc[r] = float4(0.0f);
     \\    const uint first = group * Rows;
@@ -46,7 +51,7 @@ const helpers =
     \\    for (uint r = 0u; r < Rows; ++r) {
     \\        const uint row = first + r;
     \\        const float total = simd_sum(dot(acc[r], float4(1.0f)));
-    \\        if (lane == 0u && row < out_dim) y[row] = total + bias[row];
+    \\        if (lane == 0u && row < out_dim) y[row] = Activation ? antfly_apply_activation_scalar(total + bias[row], activation_kind) : total + bias[row];
     \\    }
     \\}
     \\// Split-K form for few outputs over long rows: Splits SIMD groups share
@@ -75,12 +80,57 @@ const helpers =
     \\        y[first + lane] = total + bias[first + lane];
     \\    }
     \\}
+    \\// Batched form for a few input rows (a decoder prompt): each SIMD group
+    \\// still owns four outputs, and every weight chunk it loads serves up to
+    \\// Batch input rows, so the weights are read once per Batch rows instead
+    \\// of once per row. Each row keeps the single-row schedule above (the
+    \\// same lane chunks, tail and `simd_sum`), so a row's result is the bits
+    \\// the one-row kernel gives it. Grid: (ceil(out / Rows), ceil(rows / Batch)).
+    \\template<typename W, uint Rows, uint Batch> __attribute__((always_inline)) inline void antfly_dense_gemv_batch(device const float *x, device const W *w, device const float *bias, device float *y, uint rows, uint in_dim, uint out_dim, uint group, uint batch, uint lane) {
+    \\    float4 acc[Batch][Rows];
+    \\    for (uint b = 0u; b < Batch; ++b) for (uint r = 0u; r < Rows; ++r) acc[b][r] = float4(0.0f);
+    \\    const uint first = group * Rows;
+    \\    const uint row0 = batch * Batch;
+    \\    const uint live = min(Batch, rows - row0);
+    \\    const uint whole = in_dim & ~3u;
+    \\    for (uint i = lane * 4u; i < whole; i += 128u) {
+    \\        float4 wv[Rows];
+    \\        for (uint r = 0u; r < Rows; ++r) wv[r] = antfly_dense_weight4(w + min(first + r, out_dim - 1u) * in_dim + i);
+    \\        for (uint b = 0u; b < Batch; ++b) {
+    \\            if (b >= live) break;
+    \\            const float4 v = float4(*reinterpret_cast<device const packed_float4 *>(x + (row0 + b) * in_dim + i));
+    \\            for (uint r = 0u; r < Rows; ++r) acc[b][r] += v * wv[r];
+    \\        }
+    \\    }
+    \\    if (whole + lane < in_dim) {
+    \\        for (uint b = 0u; b < Batch; ++b) {
+    \\            if (b >= live) break;
+    \\            const float v = x[(row0 + b) * in_dim + whole + lane];
+    \\            for (uint r = 0u; r < Rows; ++r) acc[b][r].x += v * antfly_dense_weight(w[min(first + r, out_dim - 1u) * in_dim + whole + lane]);
+    \\        }
+    \\    }
+    \\    for (uint b = 0u; b < Batch; ++b) {
+    \\        if (b >= live) break;
+    \\        for (uint r = 0u; r < Rows; ++r) {
+    \\            const uint col = first + r;
+    \\            const float total = simd_sum(dot(acc[b][r], float4(1.0f)));
+    \\            if (lane == 0u && col < out_dim) y[(row0 + b) * out_dim + col] = total + bias[col];
+    \\        }
+    \\    }
+    \\}
     \\
 ;
 
 const entry =
     \\kernel void {{name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {
     \\    antfly_dense_gemv<{{weight_type}}, 4u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane));
+    \\}
+    \\
+;
+
+const activation_entry =
+    \\kernel void {{name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], constant uint &activation_kind [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {
+    \\    antfly_dense_gemv<{{weight_type}}, 4u, true>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane), activation_kind);
     \\}
     \\
 ;
@@ -93,6 +143,13 @@ const split_entry =
     \\
 ;
 
+const batch_entry =
+    \\kernel void {{name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {
+    \\    antfly_dense_gemv_batch<{{weight_type}}, 4u, 4u>(input, weight, bias, output, p.rows, p.in_dim, p.out_dim, group.x, group.y, uint(lane));
+    \\}
+    \\
+;
+
 pub const source_0 = program.metal(program.join(&.{
     helpers,
     program.render(entry, .{ .name = "antfly_apply_linear_gemv_rows4", .weight_type = "float" }),
@@ -101,4 +158,8 @@ pub const source_0 = program.metal(program.join(&.{
     program.render(split_entry, .{ .name = "antfly_apply_linear_gemv_rows4_split8", .weight_type = "float" }),
     program.render(split_entry, .{ .name = "antfly_apply_linear_f16_gemv_rows4_split8", .weight_type = "half" }),
     program.render(split_entry, .{ .name = "antfly_apply_linear_bf16_gemv_rows4_split8", .weight_type = "ushort" }),
+    program.render(batch_entry, .{ .name = "antfly_apply_linear_gemv_rows4_batch4", .weight_type = "float" }),
+    program.render(batch_entry, .{ .name = "antfly_apply_linear_f16_gemv_rows4_batch4", .weight_type = "half" }),
+    program.render(batch_entry, .{ .name = "antfly_apply_linear_bf16_gemv_rows4_batch4", .weight_type = "ushort" }),
+    program.render(activation_entry, .{ .name = "antfly_apply_linear_f16_gemv_rows4_activation", .weight_type = "half" }),
 }));

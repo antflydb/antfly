@@ -30,15 +30,30 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
+// The server's symbol link is built separately from the stripped C ABI.
+fn nativeLinuxSymbols(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool) bool {
+    return !strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == target.cpu.arch and
+        target.os.tag == .linux and target.abi == .gnu;
+}
+
 pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profile: struct {
     optimize: std.lang.Optimize,
     inference_optimize: std.lang.Optimize,
     strip: bool,
     sanitize_thread: bool = false,
 }, fallback: u64) u64 {
+    if (nativeLinuxSymbols(host, target, profile.optimize, profile.strip)) {
+        if (target.cpu.arch == .x86_64) return @max(fallback, 14 * 1024 * 1024 * 1024);
+        // ARM64 keeps the larger native fast reservation below.
+    }
     if (profile.inference_optimize == .fast and !profile.sanitize_thread and
         Arm64GnuRelease.matches(host, target, profile.optimize, profile.strip))
         return @max(fallback, Arm64GnuRelease.inference);
+    // Apple Silicon to ARM64 Linux musl peaked at 14,183,366,656 bytes.
+    if (host.os.tag == .macos and host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
+        profile.strip and profile.optimize == .fast and profile.inference_optimize == .fast and !profile.sanitize_thread)
+        return @max(fallback, 17 * 1024 * 1024 * 1024);
     // Native x86_64 unstripped Debug peaked at 15,781,371,904 bytes.
     if (!profile.strip and nativeLinuxX86Debug(host, target, profile.optimize)) return @max(fallback, 17 * 1024 * 1024 * 1024);
     if (host.os.tag != .linux or host.cpu.arch != .aarch64 or
@@ -51,6 +66,20 @@ pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, profil
         else => return fallback,
     };
     return @max(fallback, measured_gib * 1024 * 1024 * 1024);
+}
+
+test "Apple Silicon static Linux inference archive reserves measured peak" {
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    const gib = 1024 * 1024 * 1024;
+    const storage_peak = 20_788_314_112;
+    try std.testing.expect(nativeStorageCompileMaxRss(host, target, .fast, true, 16 * gib) >= storage_peak + storage_peak / 4);
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(host, target, .fast, false, 16 * gib));
+    const peak = 14_183_366_656;
+    const claim = nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 12 * gib);
+    try std.testing.expect(claim >= peak + peak / 4);
+    try std.testing.expectEqual(20 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .fast, .strip = true }, 20 * gib));
+    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(host, target, .{ .optimize = .fast, .inference_optimize = .debug, .strip = true }, 12 * gib));
 }
 
 test "native ARM64 GNU release archives use the same defaults for both products" {
@@ -108,6 +137,18 @@ pub fn linuxBaselineCx16(target: std.Target) bool {
 }
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    // The Linux to Darwin release with symbols peaked at 32,173,969,408 bytes.
+    if (!strip and optimize == .fast and host.os.tag == .linux and host.cpu.arch == .x86_64 and
+        target.os.tag == .macos and target.cpu.arch == .aarch64)
+        return @max(fallback, 33 * 1024 * 1024 * 1024);
+    if (nativeLinuxSymbols(host, target, optimize, strip)) {
+        if (target.cpu.arch == .x86_64) return @max(fallback, 19 * 1024 * 1024 * 1024);
+        if (target.cpu.arch == .aarch64) return @max(fallback, 34 * 1024 * 1024 * 1024);
+    }
+    // Stripped Apple Silicon to Linux musl storage reached 20,788,314,112 bytes.
+    if (strip and optimize == .fast and host.os.tag == .macos and host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl)
+        return @max(fallback, 25 * 1024 * 1024 * 1024);
     if (Arm64GnuRelease.matches(host, target, optimize, strip)) return @max(fallback, Arm64GnuRelease.storage);
     // Wolfspider's native ReleaseFast storage provider peaked at 26,524,614,656
     // bytes. Keep the stripped, baseline and cross-target claims independent.
@@ -152,7 +193,8 @@ test "native Linux Debug provider claims cover archive peaks and fit the heavy r
     try std.testing.expect(inference <= 20 * gib);
     try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(linux, linux, .{ .optimize = .debug, .inference_optimize = .debug, .strip = true }, 12 * gib));
     try std.testing.expectEqual(18 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, true, 16 * gib));
-    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(19 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .safe, false, 16 * gib));
     try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, false, 24 * gib));
 }
 
@@ -594,65 +636,6 @@ pub fn addNativeExecutableLinks(b: *std.Build, image: NativeExecutable, object: 
     addLinks(b, image.link, module, &modules, &libraries, null);
 }
 
-pub fn setStripRecursively(module: *std.Build.Module, visited: *std.AutoHashMap(*std.Build.Module, void)) void {
-    const result = visited.getOrPut(module) catch @panic("OOM");
-    if (result.found_existing) return;
-
-    module.strip = true;
-    // Zig test roots otherwise retain error tracing while stripped provider
-    // archives disable it. Io futures contain trace-dependent native state;
-    // make that ABI choice explicit for every participant in this profile.
-    module.error_tracing = false;
-    for (module.import_table.values()) |imported_module| {
-        setStripRecursively(imported_module, visited);
-    }
-}
-
-pub fn isStrippedArm64LinuxDebug(target: std.Target, optimize: ?std.lang.Optimize, strip: bool) bool {
-    return target.cpu.arch == .aarch64 and target.os.tag == .linux and target.abi == .gnu and optimize == .debug and strip;
-}
-
-test "stripped ARM64 Linux Debug settings apply only to the GNU Debug target" {
-    const arm = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
-    try std.testing.expect(isStrippedArm64LinuxDebug(arm, .debug, true));
-    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .fast, true));
-    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .debug, false));
-    var other = arm;
-    other.abi = .musl;
-    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
-    other = arm;
-    other.cpu.arch = .x86_64;
-    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
-}
-
-/// Shared imports must use the same debug-information profile as every
-/// consumer. LLVM can crash when an unstripped test references declarations
-/// from a module stripped by a production archive in the same build graph.
-pub fn stripBuildGraph(b: *std.Build) void {
-    var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
-    defer steps.deinit();
-    var modules = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
-    defer modules.deinit();
-    for (b.top_level_steps.values()) |root| stripStep(&root.step, &steps, &modules);
-}
-
-fn stripStep(step: *std.Build.Step, steps: *std.AutoHashMap(*std.Build.Step, void), modules: *std.AutoHashMap(*std.Build.Module, void)) void {
-    if ((steps.getOrPut(step) catch @panic("OOM")).found_existing) return;
-    if (step.cast(std.Build.Step.Compile)) |artifact| {
-        setStripRecursively(artifact.root_module, modules);
-        // Public API and CAPI test objects exceed AArch64 branch range in a
-        // single text section. The final ELF link can thunk between sections.
-        if (artifact.kind == .test_obj) {
-            const target = (artifact.root_module.resolved_target orelse step.owner.graph.host).result;
-            if (isStrippedArm64LinuxDebug(target, artifact.root_module.optimize, true)) artifact.link_function_sections = true;
-        }
-        // Library dependencies are added by Build.Serialize after build()
-        // returns. Follow the authored links now so their roots receive the
-        // same profile as the consumer rather than retaining debug tracing.
-        for (artifact.root_module.getGraph().modules) |module| {
-            for (module.link_objects.items) |link| if (link == .other_step)
-                stripStep(&link.other_step.step, steps, modules);
-        }
-    }
-    for (step.dependencies.items) |dependency| stripStep(dependency, steps, modules);
-}
+const strip_policy = @import("antfly_platform").strip_policy;
+pub const setStripRecursively = strip_policy.setStripRecursively;
+pub const isStrippedArm64LinuxDebug = strip_policy.isStrippedArm64LinuxDebug;

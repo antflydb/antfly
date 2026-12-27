@@ -2,8 +2,8 @@
   "abi_version": 2,
   "architecture": "arm64",
   "schema_version": 1,
-  "sdk_version": "27.0",
-  "sha256": "496b066b7ddb963ab714661b9904be2ed40c982ae08185d78d2d3693949ba1bb",
-  "source_commit": "efcb964314bb9184ed8a4611cdd2404fc2c549b2",
+  "sdk_version": "27.2",
+  "sha256": "37c58845c2f736cd744d213060b8bc72b972842edd2f44914efefe5f6b9ff0e2",
+  "source_commit": "6d467218c9a2cff0c3990f9918388c6b80a36b10",
   "source_sha256": "fc7c5628c191c676bca01de3f08a43f351466c49e4541bac74394f1bfafedd9d"
 }

@@ -305,6 +305,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const MutationWriteBuffers = struct {
             alloc: Allocator,
             use_preprepared_rows: bool,
+            // All receipt and document revision writes borrow the same
+            // sequence through staging and the durability wait.
+            source_revision: [8]u8 = undefined,
             store_writes: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty,
             owned_store_keys: std.ArrayListUnmanaged([]u8) = .empty,
             owned_store_values: std.ArrayListUnmanaged([]u8) = .empty,
@@ -322,7 +325,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             identity_visibility_deletes: std.ArrayListUnmanaged([]u8) = .empty,
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
-            vector_store_field_names: [][]u8 = &.{},
+
+            fn stageCoverage(
+                buffers: *@This(),
+                core: anytype,
+                outcomes: []const execution_resources.PrecomputedCoverageOutcome,
+            ) !index_manager_mod.IndexManager.LocalCoverageGuard {
+                return appendPrecomputedCoverageOutcomeMutations(
+                    buffers.alloc,
+                    core.store,
+                    core.index_manager,
+                    outcomes,
+                    &buffers.source_revision,
+                    &buffers.store_writes,
+                    &buffers.delete_keys,
+                    &buffers.owned_store_keys,
+                    &buffers.owned_store_values,
+                );
+            }
 
             noinline fn deinit(buffers: *@This()) void {
                 for (buffers.identity_visibility_deletes.items) |key| buffers.alloc.free(key);
@@ -369,9 +389,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
                 buffers.timestamp_writes.deinit(buffers.alloc);
-
-                for (buffers.vector_store_field_names) |field| buffers.alloc.free(field);
-                if (buffers.vector_store_field_names.len > 0) buffers.alloc.free(buffers.vector_store_field_names);
 
                 for (buffers.owned_store_values.items) |value| buffers.alloc.free(value);
                 buffers.owned_store_values.deinit(buffers.alloc);
@@ -478,6 +495,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (S.ownerField(self, "enrichment_runtime").*) |runtime| runtime.notifySequence(replay_sequence);
                 self.notifyResolverReplayRuntimes(replay_sequence);
             };
+            if (S.ownerField(self, "core").*.index_manager.resource_manager) |manager| {
+                // Soft delay before apply admission only. Never wait for a
+                // replay frontier after committing the caller's primary WAL.
+                if (manager.storage_io.enabled and opts.checked_native_atomic == null and
+                    opts.transaction_resolution == null and !opts.bypass_replication_write_gate and
+                    S.ownerField(self, "executor").*.backlogThrottleTargetSequence() != null)
+                {
+                    sleepNs(manager.storage_io.ingestDelayNs());
+                    if (opts.preparation_context) |context| try context.check();
+                }
+            }
             var replication_mutation = if (opts.checked_native_atomic) |checked| moved: {
                 const owned = checked.replication_owner.*;
                 checked.replication_owner.* = null;
@@ -970,7 +998,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 preparation_alloc,
                                 effective_req,
                                 extracted_rows,
-                                preparation.write_plan.?.plan().*,
+                                preparation.write_plan.?.plan(),
                             );
                         }
                     }
@@ -995,7 +1023,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             extracted_rows,
                             generatedPrecomputeMode(req),
                             opts.force_generated_artifact_names,
-                            opts.force_only_incomplete_assets,
+                            opts.extraction_selection,
                             &preparation.generated_plan.?,
                             generated_memo,
                         );
@@ -1010,10 +1038,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
             };
-            // A policy-bearing mutation must not fall back to a producer path
-            // that has no relational postimages to authorize (for example an
-            // unsupported metadata-key mutation).
+            // Documents use the normalized JSON image. Relational mutations
+            // must supply the prepared physical row to the policy gate.
             if (opts.row_policy_principal != null and preparation.rows == null and
+                (request_schema_view == null or request_schema_view.?.storageMode() != .document) and
                 (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or effective_req.graph_writes.len != 0 or effective_req.graph_deletes.len != 0))
                 return error.RowPolicyMutationUnsupported;
             // Document-mode tables have no `PreparedRelationalWrite`/write-plan
@@ -1093,7 +1121,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         extracted_rows[0..extracted_rows_initialized],
                         generatedPrecomputeMode(effective_req),
                         opts.force_generated_artifact_names,
-                        opts.force_only_incomplete_assets,
+                        opts.extraction_selection,
                         null,
                         generated_memo,
                     );
@@ -1171,7 +1199,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
                 if (preparation.write_plan == null) preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
                 if (preparation.generated == null and preparation.document_generated == null)
-                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &.{}, false, null, generated_memo);
+                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &.{}, .all, null, generated_memo);
                 try capturePreparedEnrichments(self, capture, effective_req, preparation.write_plan.?.plan(), if (preparation.generated) |*generated| generated else &preparation.document_generated.?);
                 errdefer if (capture.json) |json| {
                     capture.alloc.free(json);
@@ -1679,7 +1707,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
 
             if (opts.row_policy_principal) |principal| {
-                const policy_schema_view = if (use_preprepared_rows)
+                const policy_schema_view = if (use_preprepared_rows or relationalColumns(self) == null)
                     request_schema_view orelse return error.RowPolicyCatalogChanged
                 else
                     apply_schema_view orelse return error.RowPolicyCatalogChanged;
@@ -1896,10 +1924,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = copied_key, .value = existing });
             };
             const vector_field_names_start_ns = monotonicTimeNs();
-            write_buffers.vector_store_field_names = if (relationalColumns(self) == null)
-                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldNamesAlloc(S.ownerField(self, "alloc").*)
+            const vector_fields: *const mapper.TopLevelFieldSet = if (effective_req.writes.len != 0 and relationalColumns(self) == null)
+                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldsForApply()
             else
-                &.{};
+                &.empty;
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_vector_field_names_ns, vector_field_names_start_ns);
 
             if (req.graph_endpoint_cleanup and !req.graph_endpoint_cleanup_planned) {
@@ -2237,7 +2265,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     } else try strippedStoredDocumentValueAlloc(
                         S.ownerField(self, "alloc").*,
                         cleaned,
-                        write_buffers.vector_store_field_names,
+                        vector_fields,
                         &write_buffers.owned_store_values,
                     );
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_strip_store_value_ns, strip_store_value_start_ns);
@@ -2828,7 +2856,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         extracted[0..extracted_initialized],
                         generatedPrecomputeMode(effective_req),
                         opts.force_generated_artifact_names,
-                        opts.force_only_incomplete_assets,
+                        opts.extraction_selection,
                         null,
                         generated_memo,
                     );
@@ -3721,6 +3749,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // responsible only for requests retained in generated_enrichment_refs.
             // Local producer receipts are fenced by the latest primary mutation,
             // not by the immutable document identity. Stamp in the primary batch.
+            std.mem.writeInt(u64, &write_buffers.source_revision, sequence, .little);
             if (S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets() and !try orderedCoverageActive(S.ownerField(self, "core").*.store)) {
                 const readiness = @import("artifact_producer_readiness.zig");
                 for (write_buffers.identity_upsert_keys.items, write_buffers.identity_upsert_write_indexes.items) |document, write_index| {
@@ -3731,13 +3760,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         S.ownerField(self, "alloc").*.free(key);
                         return err;
                     };
-                    const value = try S.ownerField(self, "alloc").*.alloc(u8, 8);
-                    write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, value) catch |err| {
-                        S.ownerField(self, "alloc").*.free(value);
-                        return err;
-                    };
-                    std.mem.writeInt(u64, value[0..8], sequence, .little);
-                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = value });
+                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = &write_buffers.source_revision });
                 }
                 for (effective_req.deletes) |document| {
                     const key = try readiness.localPrimaryRevisionKeyAlloc(S.ownerField(self, "alloc").*, document);
@@ -3748,21 +3771,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
                 }
             }
-            var local_coverage_guard = if (precomputed_generated.coverage_outcomes.len != 0)
-                S.ownerField(self, "core").*.index_manager.lockLocalCoverage()
-            else
-                index_manager_mod.IndexManager.LocalCoverageGuard{};
-            defer local_coverage_guard.release();
-            try appendPrecomputedCoverageOutcomeMutations(
-                S.ownerField(self, "alloc").*,
-                S.ownerField(self, "core").*.store,
-                S.ownerField(self, "core").*.index_manager,
-                precomputed_generated.coverage_outcomes,
-                sequence,
-                &write_buffers.store_writes,
-                &write_buffers.owned_store_keys,
-                &write_buffers.owned_store_values,
-            );
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.extra_store_writes);
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, native_atomic_effects.writes);
             if (opts.outcome_marker_write) |marker| try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, marker);
@@ -3822,6 +3830,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .apply => {},
                     }
                 }
+                var preview_guard = try write_buffers.stageCoverage(S.ownerField(self, "core").*, precomputed_generated.coverage_outcomes);
+                defer preview_guard.release();
                 const source = try S.ownerField(self, "core").*.store.previewDagSourceImage(
                     preview.scratch,
                     resolution.txn_id,
@@ -4768,7 +4778,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (commit_participants.len != 0) commit_participants.participant() else null;
             const commit_participant = if (generated_acceptance) |*acceptance| acceptance.participant() else if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null;
 
-            if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             // What a replacement runtime must still match for this write to
             // finish there (`ReplacementContinuation`), taken while its
             // admission owns the catalog and before it commits, so nothing
@@ -4783,6 +4792,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 test_before_primary_commit = null;
                 try hook.run(hook.ptr);
             };
+            // Background publication owns its index guard before it updates
+            // counters. Finish all catalog and index preparation before taking
+            // that same coverage lock, and hold it through physical staging.
+            var local_coverage_guard = try write_buffers.stageCoverage(S.ownerField(self, "core").*, precomputed_generated.coverage_outcomes);
+            defer local_coverage_guard.release();
+            if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             // WS3: staged, not yet durable. The primary write is applied and
             // enqueued for the native store's group commit here, under the
             // apply lock (sequence assignment/validation above stays under
@@ -4805,6 +4820,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try effect_budget.checkpoint(write_buffers.store_writes.items, write_buffers.delete_keys.items);
                 if (replay_append) |entry| try effect_budget.reserve(entry.payload.len, 1);
             }
+            const snapshot_manager = S.ownerField(self, "core").*.index_manager;
+            const check_append = if (snapshot_manager.resource_manager) |resources| resources.dense_append_snapshot else false;
+            const append_proven = if (check_append) proof: {
+                // Check the exact identity transition under ordered apply, not
+                // the request verb. An upsert can replace a previous vector.
+                const n = effective_req.writes.len;
+                const inserts = append_derived_replay and
+                    opts.transaction_resolution == null and opts.group_source_command == null and
+                    req.merge_checkpoint == null and req.merge_page == null and effective_req.merge_artifacts.len == 0 and
+                    effective_req.graph_writes.len == 0 and effective_req.graph_deletes.len == 0 and
+                    effective_req.deletes.len == 0 and effective_req.transforms.len == 0 and
+                    deleted_artifact_keys.len == 0 and precomputed_generated.artifact_writes.len == 0 and
+                    precomputed_generated.artifact_delete_keys.len == 0 and
+                    n != 0 and n == write_buffers.identity_upsert_keys.items.len and
+                    n == write_buffers.explicit_embedding_artifact_writes.items.len and
+                    identityUpsertStoreWritesAreNew(write_buffers.identity_upsert_write_indexes.items, overwritten_flags) and
+                    pending_identity_visibility_summary != null and
+                    pending_identity_visibility_summary.?.tombstone_ordinals == 0 and
+                    pending_identity_visibility_summary.?.live_ordinals -| identity_live_before == n;
+                if (!inserts) break :proof false;
+                const probe = batchProbe(&batch_probe, self) catch break :proof false;
+                break :proof freshEmbeddingArtifacts(probe, write_buffers.identity_upsert_keys.items, write_buffers.explicit_embedding_artifact_writes.items) catch false;
+            } else false;
             types.write_stall_trace.phase(stall_batch, "primary_submit");
             const primary_submit_started_ns = if (profile != null) monotonicTimeNs() else 0;
             const transaction_applied = if (opts.transaction_resolution) |resolution| blk: {
@@ -4890,6 +4928,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
             types.write_stall_trace.phase(stall_batch, "primary_submitted");
+            if (check_append) {
+                snapshot_manager.dense_append_window.record(sequence, snapshot_manager.writePlanGeneration(), transaction_applied.applied and append_proven);
+            }
             if (profile) |active_profile| {
                 active_profile.store_prepare_ns += primary_submit_started_ns -| store_write_start_ns;
                 recordProfileNs(profile, &active_profile.primary_submit_ns, primary_submit_started_ns);
@@ -5538,11 +5579,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (principal.access != .write or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
                 req.merge_artifacts.len != 0 or req.online_source != null or req.restore_staging != null)
                 return error.RowPolicyAuthenticationRequired;
-            if (req.writes.len != 0 and (prepared_rows == null or prepared_rows.?.len != req.writes.len))
+            if (schema_view.storageMode() == .relational and req.writes.len != 0 and (prepared_rows == null or prepared_rows.?.len != req.writes.len))
                 return error.RowPolicyMutationUnsupported;
             const bundle = if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             const schema = schema_view.tableSchema().*;
-            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal);
+            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal, bundle.parsed.value.records);
             defer requirements.deinit(S.ownerField(self, "alloc").*);
             const select_check = if (requirements.needsSelect()) try bundle.captureEvaluationAtSchemaView(S.ownerField(self, "alloc").*, schema_view, principal, .select) else null;
             defer if (select_check) |evaluation| evaluation.deinit();
@@ -5574,6 +5615,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => null,
                     else => return err,
                 };
+                if (schema.storage_mode == .document) {
+                    if (old_bytes != null and requirement.isInsert() or old_bytes == null and requirement.isUpdate()) return error.RowPolicyDenied;
+                    try row_policy_bundle_mod.requireDocumentMutation(old_bytes, write.value, insert_check, update_old, update_new, delete_old, if (requirement.requiresSelect()) select_check else null);
+                    continue;
+                }
                 if (old_bytes) |bytes| {
                     if (requirement.isInsert()) return error.RowPolicyDenied;
                     var physical = try row_policy_bundle_mod.PhysicalRow.init(S.ownerField(self, "core").*, schema_view, bytes);
@@ -5599,6 +5645,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => continue,
                     else => return err,
                 };
+                if (schema.storage_mode == .document) {
+                    try row_policy_bundle_mod.requireDocumentMutation(bytes, null, insert_check, update_old, update_new, delete_old, if (requirement.requiresSelect()) select_check else null);
+                    continue;
+                }
                 var physical = try row_policy_bundle_mod.PhysicalRow.init(S.ownerField(self, "core").*, schema_view, bytes);
                 defer physical.deinit();
                 const old = physical.row;
@@ -5784,12 +5834,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const encoded_receipt = expected.encode();
             var receipt_key_buf: [128]u8 = undefined;
             const receipt_key = try expected.key(&receipt_key_buf);
-            var txn = try S.ownerField(self, "core").*.store.beginWriteTxn();
-            errdefer txn.abort();
-            try txn.put(receipt_key, &encoded_receipt);
-            try txn.put(table_catalog_mod.key, catalog_bytes.slice());
-            try txn.delete(row_policy_bundle_mod.pending_key);
-            try txn.commit();
+            // Limit abort cleanup to the lifetime of the write transaction.
+            // A subsequent publication failure must never abort a committed txn.
+            {
+                var txn = try S.ownerField(self, "core").*.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(receipt_key, &encoded_receipt);
+                try txn.put(table_catalog_mod.key, catalog_bytes.slice());
+                try txn.delete(row_policy_bundle_mod.pending_key);
+                try txn.commit();
+            }
             S.ownerField(self, "core").*.table_catalog = next;
             if (next.row_policy_phase != .preparing) {
                 if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*old| old.deinit();
@@ -5935,6 +5989,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const validator = (view orelse return false).validator() orelse return false;
             return (if (validator.schema.unique_constraints) |constraints| constraints.value.len != 0 else false) or
                 (if (validator.schema.foreign_keys) |constraints| constraints.value.len != 0 else false);
+        }
+
+        // A document can acquire its first identity after an artifact-only
+        // write. Prove each supplied vector is new in the pre-submit view.
+        // Probe physical references in bounded batches without loading payloads.
+        fn freshEmbeddingArtifacts(probe: *docstore_mod.DocStore.Txn, docs: []const []const u8, writes: []const types.BatchWrite) !bool {
+            if (docs.len != writes.len) return false;
+            var keys: [128][]const u8 = undefined;
+            var values: [128]?[]const u8 = undefined;
+            var start: usize = 0;
+            while (start < writes.len) {
+                const n = @min(keys.len, writes.len - start);
+                for (writes[start..][0..n], docs[start..][0..n], 0..) |write, doc, idx| {
+                    const parsed = try internal_keys.parseEmbeddingArtifactKeyView(write.key) orelse return false;
+                    if (!std.mem.eql(u8, parsed.doc_key, doc)) return false;
+                    keys[idx] = write.key;
+                }
+                std.mem.sort([]const u8, keys[0..n], {}, struct {
+                    fn less(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.lessThan(u8, a, b);
+                    }
+                }.less);
+                try probe.getManySortedPhysical(keys[0..n], values[0..n]);
+                for (values[0..n]) |value| if (value != null) return false;
+                start += n;
+            }
+            return true;
         }
 
         pub fn identityUpsertStoreWritesAreNew(write_indexes: []const usize, overwritten_flags: []const bool) bool {

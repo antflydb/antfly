@@ -2193,6 +2193,10 @@ pub const Session = struct {
     /// Borrowed from the session owner, backed by its retained model lease.
     /// Copies share one ledger so concurrent requests cannot reuse the credit.
     generation_workspace: ?*memory.ReservedGenerationWorkspace = null,
+    /// Borrowed from the session owner. What the backend keeps allocated
+    /// between runs and reuses, so admission does not take it from the host
+    /// a second time. Copies share one ledger.
+    retained_run_workspace: ?*memory.RetainedRunWorkspace = null,
     output_geometry: ?SequenceOutputGeometry = null,
     cached_decoder_geometry: ?CachedDecoderGeometry = null,
     /// Trusted synchronous request view; never written into the loaded model.
@@ -2243,6 +2247,13 @@ pub const Session = struct {
     }
     pub fn leaveExecutionCohort(_: Session, gate: ?*std.atomic.Mutex, waiter: *@import("../runtime/embedding_scheduler.zig").Scheduler.Waiter) void {
         if (waiter.owner != null) @import("../runtime/embedding_scheduler.zig").Scheduler.leave(waiter) else if (gate) |lock| lock.unlock();
+    }
+
+    /// Record what the backend holds for the next run. Call when a run's
+    /// device work is over, before releasing the lock that excludes other
+    /// device work on this session.
+    pub fn publishRetainedRunWorkspace(self: Session) void {
+        if (self.retained_run_workspace) |workspace| workspace.publish();
     }
 
     /// Stable planning capacity, shared by all copies of this session. Live

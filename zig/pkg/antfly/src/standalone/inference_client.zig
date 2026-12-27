@@ -424,11 +424,10 @@ fn cloneReaderResults(alloc: std.mem.Allocator, parsed: []const readers.Result) 
         var owned = readers.Result{
             .text = try alloc.dupe(u8, result.text),
             .fields_json = null,
-            .regions_json = null,
         };
         errdefer readers.deinitResult(alloc, &owned);
         owned.fields_json = if (result.fields_json) |value| try alloc.dupe(u8, value) else null;
-        owned.regions_json = if (result.regions_json) |value| try alloc.dupe(u8, value) else null;
+        owned.regions = try readers.cloneRegions(alloc, result.regions);
         results[i] = owned;
         initialized += 1;
     }
@@ -504,6 +503,7 @@ fn cloneTranscriptionResponse(
         .language = null,
         .duration_ms = response.duration_ms,
         .speakers_saturated = response.speakers_saturated,
+        .speakers_dropped = response.speakers_dropped,
         .segments = null,
         .speakers = null,
     };
@@ -878,7 +878,7 @@ test "media ABI clones consumer-owned result identities" {
     const source_results = [_]readers.Result{.{
         .text = "caption",
         .fields_json = "{\"kind\":\"chart\"}",
-        .regions_json = "[]",
+        .regions = &.{.{ .text = "line", .confidence = 0.9 }},
     }};
     const reader_results = try cloneReaderResults(std.testing.allocator, &source_results);
     defer {

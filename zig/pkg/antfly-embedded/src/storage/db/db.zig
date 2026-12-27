@@ -213,9 +213,9 @@ fn copyContextDependencyHints(alloc: Allocator, source: *docstore_mod.DocStore, 
     var plan = context_dependency_store.Plan.init(alloc);
     defer plan.deinit();
     if (try context_dependency_store.copyHintsForRange(alloc, reader.reader(), &plan, lower, upper) == 0) return;
-    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.items.len);
+    const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.count());
     defer alloc.free(writes);
-    for (plan.puts.items, writes) |e, *w| w.* = .{ .key = e.key, .value = e.value };
+    for (plan.puts.keys(), plan.puts.values(), writes) |key, value, *w| w.* = .{ .key = key, .value = value };
     try dest.putBatch(writes, &.{});
 }
 
@@ -291,7 +291,7 @@ pub fn copyContextMergeState(alloc: Allocator, donor: *docstore_mod.DocStore, re
     defer reader.deinit();
     var plan = context_dependency_store.Plan.init(a);
     _ = try context_dependency_store.copyHintsForRange(a, reader.reader(), &plan, byte_range.start, byte_range.end);
-    for (plan.puts.items) |e| try writes.append(a, .{ .key = e.key, .value = e.value });
+    for (plan.puts.keys(), plan.puts.values()) |key, value| try writes.append(a, .{ .key = key, .value = value });
     const rebuild_intents = context_dependency_store.familyPrefix(@import("enrichment/context_dependency_command.zig").rebuild_family);
     for ([_][]const u8{ &rebuild_intents, context_dependency_db.pending_prefix }) |prefix| {
         for (try donor.scanPrefix(a, prefix)) |row| try writes.append(a, .{ .key = row.key, .value = row.value });
@@ -3311,7 +3311,8 @@ test "db corrupt table catalog open releases native reclaimers" {
     const options: OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false };
     var db = try DB.open(std.testing.allocator, directory.path(), options);
     const invalid: table_catalog_mod.Catalog = .{ .mode_initialized = true, .storage_mode = .document, .row_policy_phase = .active, .row_policy_generation = 1, .row_policy_catalog_epoch = 1 };
-    const encoded = invalid.encode();
+    var encoded = invalid.encode();
+    encoded[49] = 0;
     db.core.table_catalog = invalid;
     try db.core.store.put(table_catalog_mod.key, &encoded);
     db.close();
@@ -3387,7 +3388,7 @@ const GraphReplacementProgress = struct { job: index_manager_mod.GraphReplacemen
 
 var next_query_schema_identity: std.atomic.Value(u64) = .init(1);
 
-const RetiredContextReader = struct { reader: *@import("context_source_db_reader.zig").RemoteReader, table_id: []u8 };
+const context_reader_mod = @import("context_source_db_reader.zig");
 
 pub const DB = struct {
     /// Content-only proof for this physical owner and immutable catalog cut.
@@ -3435,6 +3436,7 @@ pub const DB = struct {
     closed: bool = false,
     close_workers_drained: bool = false,
     stable_address: bool = false,
+    opening: bool = false,
     graph_cleanup_owner: @import("graph_cleanup_owner.zig").Owner = .{},
     group_source_owner: @import("group_source_owner.zig").Owner = .{},
     /// Borrowed from the native connection owner; stable across DB refreshes.
@@ -3488,12 +3490,12 @@ pub const DB = struct {
     resolver_workers_enabled: bool,
     secret_store: ?*common_secrets.FileStore,
     remote_content: ?*const scraping.RemoteContentConfig,
-    /// Immutable identity of this DB's table for context-source dependencies
-    /// (empty for a standalone single-table DB). Set by multi-table hosts.
-    context_source_table_id: []const u8 = "",
-    /// Host reader serving foreign table identities for context sources.
-    /// Without one, only this table's own documents can be context.
-    context_source_host_reader: ?@import("enrichment/context_resolution.zig").Reader = null,
+    /// The installed routing callbacks and table identity are pinned by
+    /// each runtime that uses them. Replacements are serialized by apply.
+    context_reader: ?*context_reader_mod.Installed = null,
+    /// Concurrent commits may both request background repair. Only one
+    /// owner scans or advances the persisted cursors at a time.
+    context_scan_mutex: std.atomic.Mutex = .unlocked,
     /// Host delivery of change notices to foreign dependent tables.
     context_notice_dispatcher: ?context_dependency_db.Dispatcher = null,
     /// Set when a replicated inbox append applied; cleared once drained.
@@ -3501,14 +3503,7 @@ pub const DB = struct {
     /// Durable rebuild intents may await journaling (always assumed after
     /// open, until a drain finds none).
     context_rebuild_intents_pending: std.atomic.Value(bool) = .init(true),
-    /// Distributed hosts: reader over the host's routed read source.
-    context_remote_reader: ?*@import("context_source_db_reader.zig").RemoteReader = null,
     context_topology_source: ?@import("context_host_json.zig").Topology = null,
-    context_remote_table_id: ?[]u8 = null,
-    /// Readers superseded by a re-install. Enrichment workers started before
-    /// it may still hold `reader()` of one (its own_table_id included), so
-    /// they stay valid until close; re-installs are rare.
-    context_retired_readers: std.ArrayListUnmanaged(RetiredContextReader) = .empty,
     enrichment_owner: EnrichmentOwner = .{},
     query_recovery_owner: DetachedEnrichmentRuntime = .{},
     // Keep one reconstruction service owner when live producers are removed.
@@ -4345,11 +4340,20 @@ pub const DB = struct {
     /// Low-level value-returning open. A returned value may move before its
     /// owner installs it, so this function cannot safely launch workers that
     /// retain `self`. Long-lived public owners should use `openOwned`; internal
-    /// containers must call `startQuarantineRetryWorkerIfNeeded` only after
+    /// containers must call `startResidentBackgroundWorkersIfNeeded` only after
     /// installing the value at its final address.
     pub fn open(alloc: Allocator, path: []const u8, requested_opts: OpenOptions) !DB {
         if (comptime storage_engine.enabled) return storage_engine.call("open", .{ alloc, path, requested_opts });
-        return blk: {
+        var db: DB = undefined;
+        try openInto(&db, alloc, path, requested_opts);
+        return db;
+    }
+
+    // Keep the large success value out of every error return in Debug.
+    // Opening a cold dense index runs on the same bounded HTTP worker stack.
+    // Publish the completed DB only after all fallible setup has succeeded.
+    fn openInto(destination: *DB, alloc: Allocator, path: []const u8, requested_opts: OpenOptions) !void {
+        destination.* = blk: {
             var opts = requested_opts;
             // Provider interfaces are move-only. Keep them in the mutable
             // options until a runtime has adopted them so partial opens have
@@ -4564,9 +4568,8 @@ pub const DB = struct {
             var opened_primary = try openPrimaryStore(alloc, path, core_opts);
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
-                var failed_primary = opened_primary;
-                failed_primary.store.close();
-                failed_primary.owner.close(alloc);
+                opened_primary.store.close();
+                opened_primary.owner.close(alloc);
             };
             // Process-owned row durability is a property of the physical
             // catalog, not a caller-selected WAL switch. Never reinterpret an
@@ -4745,6 +4748,7 @@ pub const DB = struct {
                 path, @tagName(local_execution.row_policy_gate.currentPhase()), monotonicTimeNs(),
             });
             var db = DB{
+                .opening = true,
                 .local_execution = local_execution,
                 .owned_sql_preparation_authority = sql_authority,
                 .owned_row_policy_authority_secret = policy_secret,
@@ -5204,6 +5208,7 @@ pub const DB = struct {
                         break :blk_cleanup false;
                     };
             }
+            db.opening = false;
             break :blk db;
         };
     }
@@ -6049,20 +6054,6 @@ pub const DB = struct {
         if (self.closed and !self.close_workers_drained) return;
         if (!self.closed) {
             self.closed = true;
-            if (self.context_remote_reader) |remote| {
-                remote.deinit();
-                self.alloc.destroy(remote);
-            }
-            self.context_remote_reader = null;
-            if (self.context_remote_table_id) |id| self.alloc.free(id);
-            self.context_remote_table_id = null;
-            for (self.context_retired_readers.items) |retired| {
-                retired.reader.deinit();
-                self.alloc.destroy(retired.reader);
-                self.alloc.free(retired.table_id);
-            }
-            self.context_retired_readers.deinit(self.alloc);
-            self.context_retired_readers = .empty;
             self.native_index_build_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
             self.schema_audit_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
             self.restore_decoder_cache.deinit(self.backend_runtime.filesystemIo() orelse std.Options.debug_io);
@@ -6092,6 +6083,7 @@ pub const DB = struct {
     pub fn startResidentBackgroundWorkersIfNeeded(self: *DB) void {
         if (comptime storage_engine.enabled) return storage_engine.call("startResidentBackgroundWorkersIfNeeded", .{self}) catch unreachable;
         self.stable_address = true;
+        self.bindContextOwner();
         // TTL callbacks retain only stable context, never this movable wrapper.
         // The resident probe observes their atomic outbox notification.
         if (self.local_execution.replication_async_effect_mirror != null) self.publication_recovery.watch(self.publicationOutboxRecoveryPort());
@@ -6615,9 +6607,18 @@ pub const DB = struct {
         runtime_cfg.root_incarnation = self.root_incarnation;
         if (runtime_cfg.secret_store == null) runtime_cfg.secret_store = self.secret_store;
         if (runtime_cfg.remote_content == null) runtime_cfg.remote_content = self.remote_content;
-        self.core.index_manager.context_drain = .{ .ptr = self, .drain_fn = drainContextHook };
-        if (runtime_cfg.context_source_reader == null) runtime_cfg.context_source_reader = self.context_source_host_reader orelse
-            @import("context_source_db_reader.zig").ownTable(DB, self, self.context_source_table_id);
+        self.bindContextOwner();
+        var pinned_reader: ?*context_reader_mod.Installed = null;
+        defer if (pinned_reader) |reader| reader.release();
+        if (runtime_cfg.context_source_reader == null) {
+            self.core.lockApplyShared();
+            defer self.core.unlockApplyShared();
+            if (self.context_reader) |reader| pinned_reader = reader.retain();
+            runtime_cfg.context_source_reader = if (pinned_reader) |reader|
+                reader.reader
+            else
+                context_reader_mod.ownTable(DB, &self.core.index_manager.context_owner, "");
+        }
         if (runtime_cfg.resource_manager == null) runtime_cfg.resource_manager = self.core.index_manager.resource_manager;
         if (runtime_cfg.io == null) runtime_cfg.io = self.backend_runtime.inferenceIo();
         runtime_cfg.relational_base_rows = relationalColumns(self) != null;
@@ -6664,6 +6665,8 @@ pub const DB = struct {
             .commit = commitArtifactUnitTurnFromEnrichment,
         });
         errdefer bundle.deinit(self.runtime_alloc);
+        bundle.lifetime.?.context_reader = pinned_reader;
+        pinned_reader = null;
         if (!runtime_cfg.recovery_only) try mergeEnrichmentTerminalFailureEnvelope(resources.store, bundle.runtime.?);
         return bundle;
     }
@@ -6860,6 +6863,12 @@ pub const DB = struct {
         });
         const runtime = self.promotion_owner_bundle.runtime.?;
         runtime.catalog = self.core.index_manager;
+        if (self.secret_store) |store| {
+            if (self.owned_row_policy_authority_issuer) |issuer| {
+                if (self.owned_row_policy_authority_secret) |secret|
+                    runtime.destination_access = .{ .store = store, .issuer = issuer, .secret = secret };
+            }
+        }
         self.promotion_runtime = runtime;
         self.async_context.promotion_runtime = runtime;
         // Patch the resolution stage's append context so journaling a resolution
@@ -7055,6 +7064,7 @@ pub const DB = struct {
 
     pub fn startOptionalRuntimes(self: *DB) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("startOptionalRuntimes", .{self});
+        if (!self.stable_address) self.bindContextOwner();
         try self.startResolverReplayRuntimesIfConfigured();
         if (self.enrichment_runtime) |runtime| {
             try runtime.start();
@@ -7168,13 +7178,16 @@ pub const DB = struct {
         self.embedding_activity.clear(self.alloc);
     }
 
-    fn traceClose(comptime phase: []const u8) void {
-        if (builtin.is_test and types.write_stall_trace.enabled())
-            std.log.info("antfly_close phase={s} at_ns={d}", .{ phase, monotonicTimeNs() });
+    fn traceClose(id: u64, comptime phase: []const u8) void {
+        if (id != 0) std.log.info("antfly_close phase={s} at_ns={d} close_id={d}", .{ phase, monotonicTimeNs(), id });
     }
 
     fn deinitWrapperState(self: *DB, executor_ready: bool, close_failure: ?*?anyerror) void {
-        traceClose("begin");
+        // IDs belong to individual attempts. A failed fallible close may
+        // be retried on the same DB, and other owners can drain in parallel.
+        const close_id = if (openProfileEnabled() or (builtin.is_test and types.write_stall_trace.enabled())) types.write_stall_trace.nextId() else 0;
+        traceClose(close_id, "begin");
+        defer traceClose(close_id, "end");
         if (!self.close_workers_drained) {
             if (self.last_run_until_idle_no_progress) |*diagnostic| diagnostic.deinit(self.alloc);
             self.last_run_until_idle_no_progress = null;
@@ -7189,9 +7202,11 @@ pub const DB = struct {
             // ordinary interval. Best-effort: close must proceed even if this
             // fails (the DB is going away either way; the next open recomputes
             // status from progress and catalog).
+            traceClose(close_id, "applied_flush");
             if (executor_ready) self.flushAppliedSequencesForIdle() catch |err| {
                 std.log.warn("close-time applied-sequence flush failed err={s}", .{@errorName(err)});
             };
+            traceClose(close_id, "query_stop");
             self.native_query_warming.stop(self.backend_runtime);
             self.native_query_cleanup.stop(self.backend_runtime);
             if (comptime builtin.os.tag != .freestanding) {
@@ -7201,16 +7216,18 @@ pub const DB = struct {
                     self.native_query_collector = null;
                 }
             }
+            traceClose(close_id, "schema_stop");
             self.local_execution.schema_reconcile.stop();
-            traceClose("repair_stop");
+            traceClose(close_id, "repair_stop");
             self.stopArtifactRepairMetadataWorker();
-            traceClose("repair_stopped");
+            traceClose(close_id, "repair_stopped");
             self.clearGraphReplacementManager();
             self.artifact_producer_scheduler.deinit(self.alloc);
             self.stopPortableActivationRetryWorker();
             self.stopQuarantineRetryWorker();
             self.group_source_owner.stop(self.backend_runtime.io());
             self.stopGraphEndpointCleanupWorker();
+            traceClose(close_id, "transaction_stop");
             self.transaction_owner.deinitRuntime(self.runtime_alloc);
             self.transaction_runtime = null;
             self.local_execution.source_publication.stop(self.backend_runtime.io() orelse std.Options.debug_io);
@@ -7224,9 +7241,9 @@ pub const DB = struct {
             // optional runtimes or index state have started tearing down.
             self.setQueryVisibilityHook(null);
             self.async_context.background_closing.store(true, .release);
-            traceClose("projection_stop");
+            traceClose(close_id, "projection_stop");
             stopNativeProjectionMaintenance(self.async_context);
-            traceClose("projection_stopped");
+            traceClose(close_id, "projection_stopped");
             self.document_authority_repairs.deinit(self.alloc);
             self.async_context.enrichment_desired_running.store(false, .release);
             if (self.algebraic_hll_owner_id != 0) {
@@ -7234,11 +7251,12 @@ pub const DB = struct {
                 self.algebraic_hll_owner_id = 0;
             }
             self.publication_recovery.deinit();
+            traceClose(close_id, "repair_cleanup_drain");
             self.backend_runtime.durable_jobs.closeOwner(self.repair_cleanup_owner_id);
-            traceClose("primary_drain");
+            traceClose(close_id, "primary_drain");
             if (self.core.primary_store_owner.lsmBackend()) |primary| primary.stopOptionalMerges();
             self.backend_runtime.durable_jobs.closeOwner(self.backend_owner_id);
-            traceClose("primary_drained");
+            traceClose(close_id, "primary_drained");
             self.clearLiveDocSetCache();
             self.clearNonVisibleDocSetCache();
             self.clearEmbeddingActivityCache();
@@ -7255,6 +7273,7 @@ pub const DB = struct {
             if (self.async_context.query_recovery_factory) |factory| factory.release(factory.ptr);
             self.async_context.query_recovery_factory = null;
             self.async_context.query_recovery_runtime = null;
+            traceClose(close_id, "recovery_stop");
             self.query_recovery_owner.deinit(self.runtime_alloc);
             self.enrichment_owner.deinit(self.runtime_alloc);
             publishEnrichmentOwner(self);
@@ -7289,6 +7308,7 @@ pub const DB = struct {
             // see `lite close: final durability sync failed` below for the same
             // tolerance later in this function.
             // A read-only open has nothing queued and its store refuses sync.
+            traceClose(close_id, "pre_executor_sync");
             if (executor_ready and !openModeRequiresReadOnlyBackends(self.open_mode)) self.core.syncStore(true) catch |err| {
                 std.log.warn("close-time store sync before executor shutdown failed err={s}", .{@errorName(err)});
             };
@@ -7298,11 +7318,13 @@ pub const DB = struct {
             // publishers first can otherwise strand shutdown behind a predicate
             // that is not closed until later in this function. Drain the merge
             // worker too because its tasks borrow inline index generations.
+            traceClose(close_id, "executor_signal");
             if (executor_ready) self.executor.beginShutdown();
+            traceClose(close_id, "text_merge_stop");
             if (self.text_merge_runtime) |runtime| _ = runtime.stop();
-            traceClose("executor_deinit");
+            traceClose(close_id, "executor_deinit");
             if (executor_ready) self.executor.deinit(self.runtime_alloc);
-            traceClose("executor_stopped");
+            traceClose(close_id, "executor_stopped");
             self.runtime_alloc.destroy(self.executor);
             self.async_context.text_merge_runtime = null;
             self.text_merge_owner.deinit(self.runtime_alloc);
@@ -7318,15 +7340,15 @@ pub const DB = struct {
                 // human-facing lifecycle/status view once at graceful shutdown;
                 // a failure cannot invalidate the authoritative posting WAL and
                 // will be repaired from it on the next open.
-                traceClose("status_save");
+                traceClose(close_id, "status_save");
                 self.saveAllLiveIndexStatusSnapshots(self.alloc) catch |err| {
                     std.log.warn("index status snapshot persistence deferred during close err={s}", .{@errorName(err)});
                 };
-                traceClose("status_sync");
+                traceClose(close_id, "status_sync");
                 self.core.syncStore(true) catch |err| {
                     std.log.warn("index status snapshot sync deferred during close err={s}", .{@errorName(err)});
                 };
-                traceClose("status_synced");
+                traceClose(close_id, "status_synced");
             }
             // Async capture leases are capabilities owned by the live index
             // manager. The executor is stopped above, so no worker can install a
@@ -7338,9 +7360,12 @@ pub const DB = struct {
             // A bounded source mark owns a read transaction on core's backend.
             // Workers are stopped; release it before core destroys that backend.
             if (self.local_execution.source_vectors.load(.acquire)) |source| source.cancelMarking();
+            if (self.context_reader) |reader| reader.release();
+            self.context_reader = null;
             self.close_workers_drained = true;
         }
         if (close_failure) |failure| {
+            traceClose(close_id, "fallible_sync");
             self.core.index_manager.syncAll(true) catch |err| {
                 if (failure.* == null) failure.* = err;
             };
@@ -7362,10 +7387,11 @@ pub const DB = struct {
             if (failure.* != null) return;
         }
         const core = self.core;
-        traceClose("core_deinit");
+        traceClose(close_id, "core_deinit");
         core.deinit();
-        traceClose("core_stopped");
+        traceClose(close_id, "core_stopped");
         self.alloc.destroy(core);
+        traceClose(close_id, "source_close");
         if (self.local_execution.source_vectors.load(.acquire)) |source| {
             source.deinit();
             self.alloc.destroy(source);
@@ -7387,6 +7413,7 @@ pub const DB = struct {
         self.retained_remote_query_lease = null;
         if (self.local_execution.native_query_reuse) |*hint| hint.deinit();
         self.local_execution.native_query_reuse = null;
+        traceClose(close_id, "backend_close");
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
         if (self.owned_resource_manager) |manager| {
             manager.deinit(self.alloc);
@@ -7678,6 +7705,11 @@ pub const DB = struct {
     pub fn nextLsmMaintenanceWakeDelayNsBestEffort(self: *DB) ?u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("nextLsmMaintenanceWakeDelayNsBestEffort", .{self}) catch @panic("incompatible storage owner");
         var delay_ns = self.core.primary_store_owner.nextLsmMaintenanceWakeDelayNsBestEffort();
+        if (self.core.index_manager.resource_manager) |manager| {
+            if (manager.nextTrimDelayNs()) |candidate| {
+                delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
+            }
+        }
         if (self.core.index_manager.nextLsmMaintenanceWakeDelayNsBestEffort()) |candidate| {
             delay_ns = if (delay_ns) |current| @min(current, candidate) else candidate;
         }
@@ -8071,6 +8103,7 @@ pub const DB = struct {
         };
         const cancellation: ?types.CancellationToken = if (manager) |m| .fromAtomic(&m.physical_maintenance_stopping) else null;
         if (cancellation) |token| try token.check();
+        if (manager) |m| _ = m.trimAfterIngest();
         var replication_mutation = if (self.replicationMutationBarrier()) |barrier|
             if (cancellation) |token| try barrier.acquireSharedChecked(Stop{ .token = token }) else barrier.acquireShared()
         else
@@ -8124,6 +8157,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("runLsmMaintenanceStepBestEffort", .{self});
         if (self.core.index_manager.resource_manager) |manager| {
             if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+            _ = manager.trimAfterIngest();
         }
         // Use the same debt and due-work signals as the admitted path. Idle
         // polls must not advance the replay revision seen by hybrid readers.
@@ -8301,7 +8335,12 @@ pub const DB = struct {
         const alloc = std.testing.allocator;
         var directory = try TestDirectory.init("db");
         defer directory.cleanup();
+        // Drain obsolete files synchronously so their retention timer cannot
+        // become due between the idle check and the L0-only assertions.
+        var options = db_config.primary_lsm_options_default;
+        options.obsolete_retention_ns = 0;
         var db = try DB.open(alloc, directory.path(), .{
+            .primary_backend = .{ .lsm = options },
             .start_optional_runtimes = false,
             .start_index_workers = false,
             .executor = .{ .backend = .manual },
@@ -10009,31 +10048,77 @@ pub const DB = struct {
     /// marker commit atomically on every replica. Receipt publication is a
     /// separate owner-local completion after old leases drain; no metadata ACK
     /// is available until that completion is durable.
-    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !row_policy_bundle_mod.Receipt {
+    fn readRowPolicyReceiptLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
         var key_buf: [128]u8 = undefined;
         const key = try expected.key(&key_buf);
-        const bytes = self.core.store.get(self.alloc, key) catch return error.InvalidRowPolicyReceipt;
+        const bytes = self.core.store.get(self.alloc, key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
         defer self.alloc.free(bytes);
         const stored = try row_policy_bundle_mod.Receipt.decode(bytes);
-        var publication = expected;
-        publication.applied_term = stored.applied_term;
-        publication.applied_index = stored.applied_index;
-        if (stored.applied_index < expected.applied_index or !std.meta.eql(publication, stored)) return error.InvalidRowPolicyReceipt;
+        if (!stored.covers(expected)) return error.InvalidRowPolicyReceipt;
         return stored;
     }
 
-    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt) !?row_policy_bundle_mod.Receipt {
-        const receipt = self.readRowPolicyReceiptLocked(expected) catch |err| switch (err) {
-            error.InvalidRowPolicyReceipt => null,
+    // A voter can receive a newer policy before being asked for a local
+    // receipt. Preserve the displaced intent in a separate namespace. It
+    // proves exact replay only and can never authorize a serving ACK.
+    fn displacedPolicyKey(buf: *[128]u8, prior: row_policy_bundle_mod.Receipt) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:row_policy_displaced:{d}:{s}", .{ prior.generation, @tagName(prior.phase) });
+    }
+
+    fn rememberDisplacedPolicy(txn: *docstore_mod.DocStore.Txn, pending: ?row_policy_bundle_mod.Receipt) !void {
+        const prior = pending orelse return;
+        var key: [128]u8 = undefined;
+        const value = prior.encode();
+        try txn.put(try displacedPolicyKey(&key, prior), &value);
+    }
+
+    fn readRowPolicyApplyResultLocked(self: *DB, expected: row_policy_bundle_mod.Receipt, replay_snapshot: @import("../../system_catalog/policies.zig").InstallSnapshot) !?row_policy_bundle_mod.Receipt {
+        if (try self.readRowPolicyReceiptLocked(expected)) |stored| return stored;
+        const pending = try self.pendingRowPolicyReceipt();
+        if (pending) |intent| if (intent.covers(expected)) return null;
+        var key_buf: [128]u8 = undefined;
+        const displaced = self.core.store.get(self.alloc, try displacedPolicyKey(&key_buf, expected)) catch |err| switch (err) {
+            error.NotFound => null,
             else => return err,
         };
-        if (receipt) |stored| return stored;
-        const pending = (try self.pendingRowPolicyReceipt()) orelse return error.InvalidRowPolicyReceipt;
-        var publication = expected;
-        publication.applied_term = pending.applied_term;
-        publication.applied_index = pending.applied_index;
-        if (pending.applied_index < expected.applied_index or !std.meta.eql(pending, publication)) return error.RowPolicyCatalogChanged;
-        return null;
+        if (displaced) |bytes| {
+            defer self.alloc.free(bytes);
+            const prior = try row_policy_bundle_mod.Receipt.decode(bytes);
+            if (!prior.covers(expected)) return error.InvalidRowPolicyReceipt;
+            return null;
+        }
+
+        // A lagging replica can apply a later phase without ever issuing a
+        // local ACK for the earlier one. After restart the Raft replay can
+        // start before that transition. Require evidence of the identical
+        // publication at a strictly later index and return no earlier ACK.
+        // Never advance the gate, replace the current intent or infer an
+        // authorization from the ordered high-water mark alone.
+        var next = expected;
+        var bundle = replay_snapshot;
+        while (true) {
+            next.phase = switch (next.phase) {
+                .pending_install => .serving_install,
+                .serving_install => .active,
+                .pending_disable => .serving_disable,
+                .serving_disable => .disabled,
+                .active, .disabled => break,
+            };
+            bundle.phase = next.phase;
+            const bytes = try std.json.Stringify.valueAlloc(self.alloc, bundle, .{});
+            defer self.alloc.free(bytes);
+            std.crypto.hash.sha2.Sha256.hash(bytes, &next.bundle_digest, .{});
+            if (pending) |intent| if (intent.applied_index > expected.applied_index and intent.covers(next)) return null;
+            if (try self.readRowPolicyReceiptLocked(next)) |prior| {
+                if (prior.applied_index <= expected.applied_index) return error.InvalidRowPolicyReceipt;
+                return null;
+            }
+        }
+        if (pending != null) return error.RowPolicyCatalogChanged;
+        return error.InvalidRowPolicyReceipt;
     }
 
     pub const pendingRowPolicyReceipt = local_mutation.pendingRowPolicyReceipt;
@@ -10246,7 +10331,7 @@ pub const DB = struct {
         };
         if (already_applied) {
             lockApply(self);
-            const already = self.readRowPolicyApplyResultLocked(expected_receipt) catch |err| {
+            const already = self.readRowPolicyApplyResultLocked(expected_receipt, header) catch |err| {
                 self.core.unlockApply();
                 return err;
             };
@@ -10263,7 +10348,7 @@ pub const DB = struct {
             .already_applied => true,
             .apply => false,
         }) {
-            const already = try self.readRowPolicyApplyResultLocked(expected_receipt);
+            const already = try self.readRowPolicyApplyResultLocked(expected_receipt, header);
             self.core.unlockApply();
             apply_held = false;
             if (replication_lsn) |lsn| try self.recordReplicationApplied(lsn);
@@ -10356,6 +10441,17 @@ pub const DB = struct {
         diagnostic_stage = "descriptor";
         const previous = self.core.table_catalog;
         const publication = installed.parsed.value;
+        if (previous.restore_policy_required) {
+            const staging = @import("restore_staging.zig");
+            const raw = try self.core.store.get(self.alloc, staging.key);
+            defer self.alloc.free(raw);
+            var restored = try staging.Progress.decode(self.alloc, raw);
+            defer restored.deinit();
+            const required = restored.value.required_row_policy orelse return error.RowPolicyCatalogChanged;
+            if (restored.value.phase != .published or (phase != .pending_install and phase != .serving_install) or
+                !std.mem.eql(u8, &required, &try @import("../../system_catalog/policies.zig").restoreDigest(self.alloc, publication)))
+                return error.RowPolicyCatalogChanged;
+        }
         const current_range = self.core.byteRange();
         const actual_descriptor_digest = try (@import("../../system_catalog/policies.zig").OwnerDescriptor{
             .table_id = self.core.identity_namespace.table_id,
@@ -10370,7 +10466,7 @@ pub const DB = struct {
         if (!std.mem.eql(u8, &actual_descriptor_digest, &request.expected_descriptor_digest))
             return error.RowPolicyCatalogChanged;
         const expected_current_version = if (pair_schemas) |pair| pair.before.version else publication.schema_version;
-        if (previous.storage_mode != .relational or previous.active_schema_version != expected_current_version or
+        if (previous.storage_mode != current_schema.storage_mode or previous.active_schema_version != expected_current_version or
             publication.policy_generation < previous.row_policy_generation or
             (publication.policy_generation == previous.row_policy_generation and !stage_with_serving and
                 previous.row_policy_phase != .preparing))
@@ -10453,6 +10549,7 @@ pub const DB = struct {
                 var txn = try self.core.store.beginWriteTxn();
                 errdefer txn.abort();
                 try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
+                try rememberDisplacedPolicy(&txn, prior_pending);
                 try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
                 try txn.put(receipt.key, receipt.value);
                 var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
@@ -10469,6 +10566,7 @@ pub const DB = struct {
         next.row_policy_generation = publication.policy_generation;
         next.row_policy_catalog_epoch = publication.catalog_epoch;
         next.row_policy_phase = .preparing;
+        if (phase == .serving_install) next.restore_policy_required = false;
         next.generation +|= 1;
         const catalog_bytes = try next.encodeDurable();
         const encoded_pending = expected_receipt.encode();
@@ -10479,6 +10577,7 @@ pub const DB = struct {
             try txn.put(row_policy_bundle_mod.key, bundle_bytes);
             if (pending_phase) try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
             if (phase == .serving_install or phase == .serving_disable) try txn.delete(row_policy_bundle_mod.candidate_key);
+            try rememberDisplacedPolicy(&txn, prior_pending);
             try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
             try txn.put(table_catalog_mod.key, catalog_bytes.slice());
             try txn.put(receipt.key, receipt.value);
@@ -13175,6 +13274,7 @@ pub const DB = struct {
     pub fn batchInternal(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions) anyerror!void {
         if (req.logical_publication_control != null or req.logical_publication_gc != null) return error.OrderedApplyRequired;
         if (comptime storage_engine.enabled) return storage_engine.call("batchInternal", .{ self, req, profile, opts });
+        if (!self.stable_address) self.bindContextOwner();
         const profile_span = write_stage_profile.begin(.write);
         defer profile_span.end();
         if (self.text_merge_runtime) |runtime| runtime.mergeAtCapBeforeWrite();
@@ -13568,6 +13668,11 @@ pub const DB = struct {
         try @import("../range_protection.zig").validateRequest(req);
         const graph_cleanup_maintenance = req.graph_endpoint_cleanup or req.activate_range_tracking;
         const sql_drop_control = if (req.relational_topology) |command| command.sql_drop_control else false;
+        // Only a replicated, effect-free freeze/release may cross the gate.
+        // The immutable image is exported separately under its exact seal.
+        const backup_control = (opts.ordered_apply_receipt != null or opts.replication_applied_lsn_marker != null) and
+            if (req.relational_topology) |command| command.fence.role == .backup_snapshot else false;
+        if (backup_control) try @import("relational/integrity/topology_contract.zig").validateBackupControlBatch(req);
         if (sql_drop_control) {
             try @import("relational/integrity/topology_contract.zig").validateSqlDropBatch(req);
             if (!trusted_replay and opts.native_fk_generation_entry == null and !opts.native_fk_generation_control) return error.InvalidControlReceiptPosition;
@@ -13619,7 +13724,7 @@ pub const DB = struct {
         // which deliberately bypasses ordinary user-row admission.
         if (self.local_execution.row_policy_gate.currentPhase() != .disabled and !graph_cleanup_maintenance and
             (req.online_source != null or req.restore_staging != null or
-                (req.relational_topology != null and !sql_drop_control) or req.split_transition != null or
+                (req.relational_topology != null and !sql_drop_control and !backup_control) or req.split_transition != null or
                 req.split_checkpoint != null or req.split_replication != null or
                 req.merge_source_transition != null or req.merge_checkpoint != null or
                 req.merge_replication != null or req.merge_page != null or
@@ -14781,7 +14886,7 @@ pub const DB = struct {
 
     /// Table identity recorded in context-source lineage and subscriptions.
     pub fn contextSourceTableId(self: *const DB) []const u8 {
-        return self.context_source_table_id;
+        return self.core.index_manager.context_table_id;
     }
 
     /// Install the host's context-dependency topology: this table's immutable
@@ -14797,7 +14902,11 @@ pub const DB = struct {
         reader: ?@import("enrichment/context_resolution.zig").Reader,
         dispatcher: ?context_dependency_db.Dispatcher,
     ) !void {
-        try self.installContextDependencyHostInMemory(table_id, inbound, reader, dispatcher);
+        try self.installContextDependencyHostInMemory(table_id, inbound, reader, null, dispatcher);
+        try self.persistContextDependencyHost(table_id, inbound);
+    }
+
+    fn persistContextDependencyHost(self: *DB, table_id: []const u8, inbound: []const @import("enrichment/context_notices.zig").DeclaredConfig) !void {
         // Persist the topology so a reopened source table stages notices for
         // dependents in tables the host has not opened yet. A read-only
         // handle, or an unchanged topology, writes nothing.
@@ -14817,15 +14926,43 @@ pub const DB = struct {
         table_id: []const u8,
         inbound: []const @import("enrichment/context_notices.zig").DeclaredConfig,
         reader: ?@import("enrichment/context_resolution.zig").Reader,
+        source: ?context_reader_mod.ReadSource,
         dispatcher: ?context_dependency_db.Dispatcher,
     ) !void {
         self.core.lockApply();
         defer self.core.unlockApply();
+        const next = try self.prepareContextReaderLocked(table_id, reader, source);
+        errdefer next.release();
         try self.core.index_manager.setContextDependencyHost(table_id, inbound);
-        self.context_source_table_id = self.core.index_manager.context_table_id;
-        self.context_source_host_reader = reader;
+        self.installContextReaderLocked(next, dispatcher);
+    }
+
+    fn prepareContextReaderLocked(
+        self: *DB,
+        table_id: []const u8,
+        reader: ?@import("enrichment/context_resolution.zig").Reader,
+        source: ?context_reader_mod.ReadSource,
+    ) !*context_reader_mod.Installed {
+        const base = reader orelse context_reader_mod.ownTable(DB, &self.core.index_manager.context_owner, table_id);
+        if (self.context_reader) |current| {
+            if (std.mem.eql(u8, current.table_id, table_id) and std.mem.eql(u8, current.reader.own_table_id, base.own_table_id)) {
+                if (source) |route| {
+                    if (current.remote) |remote| if (std.meta.eql(remote.source, route)) return current.retain();
+                } else if (current.remote == null) {
+                    var comparable = base;
+                    comparable.own_table_id = current.reader.own_table_id;
+                    if (std.meta.eql(current.reader, comparable)) return current.retain();
+                }
+            }
+        }
+        return context_reader_mod.Installed.create(self.runtime_alloc, table_id, base, source);
+    }
+
+    fn installContextReaderLocked(self: *DB, next: *context_reader_mod.Installed, dispatcher: ?context_dependency_db.Dispatcher) void {
+        if (self.context_reader) |old| old.release();
+        self.context_reader = next;
         self.context_notice_dispatcher = dispatcher;
-        self.core.index_manager.context_drain = .{ .ptr = self, .drain_fn = drainContextHook };
+        self.bindContextOwner();
     }
 
     const context_dependency_host_key = "\x00\x00__metadata__:context_dependency:host";
@@ -14848,44 +14985,18 @@ pub const DB = struct {
 
     pub fn installContextHost(self: *DB, config: ContextHostConfig) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("installContextHost", .{ self, config });
-        var reader: ?@import("enrichment/context_resolution.zig").Reader = null;
-        if (config.read_source) |source| {
-            const Remote = @import("context_source_db_reader.zig").RemoteReader;
-            const unchanged = if (self.context_remote_reader) |existing|
-                existing.source.ptr == source.ptr and std.mem.eql(u8, existing.own_table_id, config.table_id)
-            else
-                false;
-            if (unchanged) {
-                // Same source and identity: keep the installed reader (and
-                // its scan continuations) rather than rebuilding it under
-                // workers that hold it.
-                reader = self.context_remote_reader.?.reader();
-            } else {
-                // Never mutate or free an installed reader in place: build a
-                // new one and retire the old until close. Every allocation
-                // happens before anything is swapped in.
-                const own_table_id = try self.alloc.dupe(u8, config.table_id);
-                errdefer self.alloc.free(own_table_id);
-                const remote = try self.alloc.create(Remote);
-                errdefer self.alloc.destroy(remote);
-                remote.* = .{ .source = source, .own_table_id = own_table_id, .cursor_alloc = self.alloc };
-                if (self.context_remote_reader) |old_reader| {
-                    try self.context_retired_readers.append(self.alloc, .{ .reader = old_reader, .table_id = self.context_remote_table_id.? });
-                }
-                self.context_remote_reader = remote;
-                self.context_remote_table_id = own_table_id;
-                reader = remote.reader();
-            }
-        }
         if (config.replication != null) {
-            // Topology is replicated state: restore what was committed and
-            // never write it locally.
-            self.context_source_host_reader = reader;
-            self.context_notice_dispatcher = config.dispatcher;
-            self.context_topology_source = config.topology;
+            // The installed route is supplied by the host. Inbound topology
+            // is replicated and must only be restored from committed state.
+            {
+                self.core.lockApply();
+                defer self.core.unlockApply();
+                const next = try self.prepareContextReaderLocked(config.table_id, null, config.read_source);
+                self.installContextReaderLocked(next, config.dispatcher);
+                self.context_topology_source = config.topology;
+            }
             self.setContextReplication(config.replication);
             try self.reloadContextTopology();
-            self.core.index_manager.context_drain = .{ .ptr = self, .drain_fn = drainContextHook };
             // Recover rebuilds whose plan committed before a crash. A failure
             // keeps the intents; the next applied command retries.
             if (!openModeRequiresReadOnlyBackends(self.open_mode)) self.drainContextRebuildIntents() catch |err| {
@@ -14893,7 +15004,8 @@ pub const DB = struct {
             };
             return;
         }
-        try self.setContextDependencyHost(config.table_id, config.inbound, reader, config.dispatcher);
+        try self.installContextDependencyHostInMemory(config.table_id, config.inbound, null, config.read_source, config.dispatcher);
+        try self.persistContextDependencyHost(config.table_id, config.inbound);
         self.setContextReplication(config.replication);
         // Recover rebuilds a local plan committed as intents before a crash.
         if (!openModeRequiresReadOnlyBackends(self.open_mode)) self.drainContextRebuildIntents() catch |err| {
@@ -14923,7 +15035,6 @@ pub const DB = struct {
         self.core.lockApply();
         defer self.core.unlockApply();
         try self.core.index_manager.setContextDependencyHost(parsed.value.table_id, parsed.value.inbound);
-        self.context_source_table_id = self.core.index_manager.context_table_id;
     }
 
     /// Leader: fetch the host topology and propose it when it changed. Newly
@@ -14955,11 +15066,11 @@ pub const DB = struct {
             previous: []const @import("enrichment/context_notices.zig").DeclaredConfig,
             fn run(p: *anyopaque, a: Allocator, reader: context_dependency_store.Reader, plan: *context_dependency_store.Plan) anyerror!void {
                 const pass: *@This() = @ptrCast(@alignCast(p));
-                _ = reader;
                 try plan.put(context_dependency_host_key, pass.encoded);
                 const notices = @import("enrichment/context_notices.zig");
-                var ordinal: u32 = 0x7000_0000;
-                const sequence = pass.db.core.nextDerivedSequence();
+                const lane = context_dependency_db.MaintenanceOutbox.topology;
+                var ordinal: u32 = @backingInt(lane);
+                const sequence = try lane.reserve(a, reader, plan, pass.db.core.nextDerivedSequence());
                 for (pass.topology.inbound) |d| {
                     const known = for (pass.previous) |old| {
                         if (std.mem.eql(u8, old.dependent_table_id, d.dependent_table_id) and std.mem.eql(u8, old.artifact, d.artifact) and std.mem.eql(u8, old.stored_json, d.stored_json)) break true;
@@ -15000,12 +15111,12 @@ pub const DB = struct {
         self.core.lockApply();
         defer self.core.unlockApply();
         self.core.index_manager.context_replication = replication;
-        self.core.index_manager.context_committer = if (replication != null) .{ .ptr = self, .commit_fn = commitContextPlanHook } else null;
+        self.core.index_manager.context_committer = if (replication != null) .{ .ptr = self.core, .commit_fn = commitContextPlanHook } else null;
     }
 
     fn commitContextPlanHook(ptr: *anyopaque, alloc: Allocator, planner: context_dependency_db.Planner) anyerror!void {
-        const self: *DB = @ptrCast(@alignCast(ptr));
-        return context_dependency_db.planAndCommit(alloc, self.core.store, self.core.index_manager, planner);
+        const core: *db_core.DBCore = @ptrCast(@alignCast(ptr));
+        return context_dependency_db.planAndCommit(alloc, core.store, core.index_manager, planner);
     }
 
     fn signalContextInbox(self: *DB) void {
@@ -15102,7 +15213,7 @@ pub const DB = struct {
         defer parsed.deinit();
         // Restoring reinstalls what is already stored: never write, so a
         // read-only handle can open a table with context topology.
-        try self.installContextDependencyHostInMemory(parsed.value.table_id, parsed.value.inbound, reader, dispatcher);
+        try self.installContextDependencyHostInMemory(parsed.value.table_id, parsed.value.inbound, reader, null, dispatcher);
         return true;
     }
 
@@ -15195,9 +15306,10 @@ pub const DB = struct {
     /// owners call this only on the active leader.
     pub fn drainContextNoticeOutbox(self: *DB, limit: usize) !context_dependency_db.DrainResult {
         var result = context_dependency_db.DrainResult{};
-        const entries = try context_dependency_db.readOutbox(self.alloc, self.core.store, if (limit == 0) 256 else limit);
+        const max_entries = if (limit == 0) 256 else limit;
+        const entries = try context_dependency_db.readOutbox(self.alloc, self.core.store, max_entries);
         defer @import("enrichment/context_notices.zig").freeOutbox(self.alloc, entries);
-        result.remaining = limit != 0 and entries.len == limit;
+        result.remaining = entries.len == max_entries;
         var local = std.ArrayListUnmanaged([]const u8).empty;
         defer local.deinit(self.alloc);
         var local_indices = std.ArrayListUnmanaged(usize).empty;
@@ -15207,7 +15319,13 @@ pub const DB = struct {
         // Replicated tables span groups: even own-table dependents may live in
         // another group, so every notice goes through the dispatcher (which
         // delivers to every group of the dependent table, this one included).
-        const replicated = self.core.index_manager.context_replication != null;
+        const replicated, const dispatcher_snapshot, const pinned_reader = blk: {
+            self.core.lockApplyShared();
+            defer self.core.unlockApplyShared();
+            break :blk .{ self.core.index_manager.context_replication != null, self.context_notice_dispatcher, if (self.context_reader) |reader| reader.retain() else null };
+        };
+        defer if (pinned_reader) |reader| reader.release();
+        const table_id = if (pinned_reader) |reader| reader.table_id else "";
         var ack_tokens: [][]const u8 = &.{};
         defer {
             for (ack_tokens) |t| self.alloc.free(t);
@@ -15219,19 +15337,20 @@ pub const DB = struct {
             for (entries, values) |entry, *v| v.* = entry.value;
             ack_tokens = try context_dependency_db.ackTokensAlloc(self.alloc, self.core.store, values);
         }
+        const deferred_delivery = if (replicated) context_dependency_db.active_collector else null;
         for (entries, 0..) |entry, entry_index| {
-            if (!replicated and try context_dependency_db.isLocalNotice(self.alloc, entry.value, self.context_source_table_id)) {
+            if (!replicated and try context_dependency_db.isLocalNotice(self.alloc, entry.value, table_id)) {
                 try local.append(self.alloc, entry.value);
                 try local_indices.append(self.alloc, entry_index);
                 continue;
             }
-            const dispatcher = self.context_notice_dispatcher orelse {
+            const dispatcher = dispatcher_snapshot orelse {
                 result.remaining = true;
                 continue;
             };
             const dependent = try context_dependency_db.dependentOf(self.alloc, entry.value);
             defer self.alloc.free(dependent);
-            if (context_dependency_db.active_collector) |collector| {
+            if (deferred_delivery) |collector| {
                 // Deferred: the host delivers, then acknowledges by content.
                 try collector.addDelivery(dependent, entry.value, ack_tokens[entry_index]);
                 result.delivered += 1;
@@ -15270,48 +15389,73 @@ pub const DB = struct {
         return result;
     }
 
-    fn drainContextHook(ptr: *anyopaque) void {
-        const self: *DB = @ptrCast(@alignCast(ptr));
+    /// DB.open returns a movable value. Publish its address only on
+    /// installation or when a standalone owner starts using it in place.
+    /// Workers launched during open must defer reads until then.
+    fn bindContextOwner(self: *DB) void {
+        if (self.opening) return;
+        const owner = &self.core.index_manager.context_owner;
+        if (owner.load(.monotonic) != @as(*anyopaque, self)) owner.store(self, .release);
+    }
+
+    fn drainGeneratedContextNotices(manager: *index_manager_mod.IndexManager) void {
+        const self: *DB = @ptrCast(@alignCast(manager.context_owner.load(.acquire) orelse return));
         self.drainContextNoticeOutboxBestEffort();
     }
 
+    /// Reconcile and backfill use the same exclusive cursor. Finish a
+    /// page after the row or byte target, admitting one large row so every
+    /// non-empty page can advance. Only our visitor may signal a page end.
+    const ContextPage = struct {
+        alloc: Allocator,
+        rows: std.ArrayListUnmanaged(@import("enrichment/context_notices.zig").RowChange) = .empty,
+        limit: u32,
+        bytes: usize = 0,
+        full: bool = false,
+
+        fn visit(raw: ?*anyopaque, entry: types.ScanVisitEntry) !void {
+            const page: *ContextPage = @ptrCast(@alignCast(raw.?));
+            const doc = entry.document_json orelse return;
+            try page.rows.append(page.alloc, .{ .key = try page.alloc.dupe(u8, entry.id), .next = try page.alloc.dupe(u8, doc) });
+            page.bytes +|= entry.id.len +| doc.len;
+            if (page.rows.items.len >= page.limit or page.bytes >= @import("enrichment/context_sources.zig").max_max_bytes) {
+                page.full = true;
+                return error.Canceled;
+            }
+        }
+
+        fn scan(db: *DB, scan_view: *docstore_mod.DocStore.Txn, arena: *std.heap.ArenaAllocator, from: []const u8, page_rows: u32) !ContextPage {
+            var page = ContextPage{ .alloc = arena.allocator(), .limit = if (page_rows == 0) 256 else page_rows };
+            db.scanVisitNative(db.alloc, from, "", .{ .include_documents = true, .resume_from_key = from.len != 0 }, .{ .context = &page, .visit = visit }, null, scan_view) catch |err| switch (err) {
+                error.Canceled => if (!page.full) return err,
+                else => return err,
+            };
+            return page;
+        }
+    };
+
     /// One bounded reconcile page while generated-record markers remain.
     pub fn advanceContextReconcile(self: *DB, page_rows: u32) !bool {
-        if (try context_dependency_db.settleReconciledMarkers(self.alloc, self.core.store)) return true;
-        const cursor = try context_dependency_db.reconcileCursorAlloc(self.alloc, self.core.store);
-        defer if (cursor) |value| self.alloc.free(value);
-        const Collect = struct {
-            alloc: Allocator,
-            rows: std.ArrayListUnmanaged(@import("enrichment/context_notices.zig").RowChange) = .empty,
-            limit: u32,
-            fn visit(raw: ?*anyopaque, entry: types.ScanVisitEntry) !void {
-                const c: *@This() = @ptrCast(@alignCast(raw.?));
-                const doc = entry.document_json orelse return;
-                const key = try c.alloc.dupe(u8, entry.id);
-                errdefer c.alloc.free(key);
-                try c.rows.append(c.alloc, .{ .key = key, .next = try c.alloc.dupe(u8, doc) });
-                if (c.rows.items.len >= c.limit) return error.Canceled;
-            }
-        };
-        var collect = Collect{ .alloc = self.alloc, .limit = if (page_rows == 0) 256 else page_rows };
-        defer {
-            for (collect.rows.items) |r| {
-                self.alloc.free(r.key);
-                if (r.next) |v| self.alloc.free(v);
-            }
-            collect.rows.deinit(self.alloc);
-        }
-        const from = cursor orelse "";
-        self.scanVisit(self.alloc, from, "", .{ .include_documents = true, .resume_from_key = from.len != 0 }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
-            error.Canceled => {},
-            else => return err,
-        };
+        if (!self.context_scan_mutex.tryLock()) return false;
+        defer self.context_scan_mutex.unlock();
+        var markers = try context_dependency_db.PendingMarkers.capture(self.alloc, self.core.store);
+        defer markers.deinit(self.alloc);
+        if (markers.keys.items.len == 0) return true;
+        if (markers.settled) return self.clearReconciledMarkers(&markers);
+        var specs = try context_dependency_db.captureSources(self.alloc, self.core.index_manager, self.core.apply_mutex);
+        defer specs.deinit();
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var scan_view = try self.core.store.beginReadTxn();
+        defer scan_view.abort();
+        const collect = try ContextPage.scan(self, &scan_view, &arena, markers.cursor orelse "", page_rows);
         // A replicated page is one bounded command; retry a shorter prefix
         // when the read set or effects do not fit.
         var rows = collect.rows.items;
         while (true) {
-            const done = rows.len == collect.rows.items.len and rows.len < collect.limit;
-            context_dependency_db.reconcilePage(self.alloc, self.core.store, self.core.index_manager, self.core.nextDerivedSequence(), rows, done) catch |err| switch (err) {
+            const done = rows.len == collect.rows.items.len and !collect.full;
+            context_dependency_db.reconcilePage(self.alloc, self.core.store, self.core.index_manager, &specs, self.core.nextDerivedSequence(), .{ .snapshot = &scan_view, .rows = rows }, done, &markers) catch |err| switch (err) {
+                error.ContextDependencyConflict => return false,
                 error.ContextBudgetExceeded => {
                     if (rows.len <= 1) return err;
                     rows = rows[0 .. rows.len / 2];
@@ -15319,8 +15463,17 @@ pub const DB = struct {
                 },
                 else => return err,
             };
-            return done;
+            // Deferred proposals have not applied yet. Their settlement
+            // record is checked when the next maintenance pass opens.
+            if (!done or context_dependency_db.active_collector != null) return false;
+            return self.clearReconciledMarkers(&markers);
         }
+    }
+
+    fn clearReconciledMarkers(self: *DB, markers: *const context_dependency_db.PendingMarkers) !bool {
+        if (markers.follower_value != null) self.core.lockApplyShared();
+        defer if (markers.follower_value != null) self.core.unlockApplyShared();
+        return markers.clear(self.alloc, self.core.store);
     }
 
     fn drainContextNoticeOutboxBestEffort(self: *DB) void {
@@ -15351,67 +15504,46 @@ pub const DB = struct {
         }
     }
 
-    const context_shadow_cursor_key = "\x00\x00__metadata__:context_dependency:shadows_cursor";
-
-    /// Advance the persisted shadow backfill by one page. Returns true when
-    /// shadows are complete for the current dependent field set.
+    /// Advance the persisted shadow backfill by one page. Snapshot the
+    /// declarations once for both cursor admission and page publication.
     pub fn advanceContextShadowBackfill(self: *DB, page_rows: u32) !bool {
-        {
-            var reader = try context_dependency_db.StoreReader.init(self.core.store);
-            defer reader.deinit();
-            if (try context_dependency_db.shadowsCompleteForCurrent(self.alloc, reader.reader(), self.core.index_manager)) return true;
-        }
-        const cursor = try self.core.getStoreValue(self.alloc, context_shadow_cursor_key);
-        defer if (cursor) |value| self.alloc.free(value);
-        const page = try self.backfillContextShadows(cursor orelse "", page_rows);
-        defer if (page.next_key) |key| self.alloc.free(key);
-        // Replicated owners commit the cursor with the page.
-        if (self.core.index_manager.context_replication != null) return page.done;
-        if (page.next_key) |key| {
-            try self.core.store.put(context_shadow_cursor_key, key);
-        } else {
-            try self.core.store.putBatch(&.{}, &.{context_shadow_cursor_key});
-        }
+        if (!self.context_scan_mutex.tryLock()) return false;
+        defer self.context_scan_mutex.unlock();
+        var specs = try context_dependency_db.captureSources(self.alloc, self.core.index_manager, self.core.apply_mutex);
+        defer specs.deinit();
+        const cursor = try context_dependency_db.shadowResumeAlloc(self.alloc, self.core.store, &specs) orelse return true;
+        defer self.alloc.free(cursor);
+        const page = self.backfillContextPage(&specs, cursor, page_rows, true) catch |err| switch (err) {
+            error.ContextDependencyConflict => return false,
+            else => return err,
+        };
         return page.done;
     }
+
+    const ShadowPage = struct { done: bool, next_key: ?[]u8 };
 
     /// Cover existing rows with shadows after a dependent declaration was
     /// added, one page per call. Returns true when the table is complete; until
     /// then writes to uncovered rows notify spec-wide (safe over-invalidation).
-    pub fn backfillContextShadows(self: *DB, resume_after: []const u8, page_rows: u32) !struct { done: bool, next_key: ?[]u8 } {
-        const Collect = struct {
-            alloc: Allocator,
-            rows: std.ArrayListUnmanaged(@import("enrichment/context_notices.zig").RowChange) = .empty,
-            limit: u32,
-            fn visit(raw: ?*anyopaque, entry: types.ScanVisitEntry) !void {
-                const c: *@This() = @ptrCast(@alignCast(raw.?));
-                const doc = entry.document_json orelse return;
-                const key = try c.alloc.dupe(u8, entry.id);
-                errdefer c.alloc.free(key);
-                try c.rows.append(c.alloc, .{ .key = key, .next = try c.alloc.dupe(u8, doc) });
-                if (c.rows.items.len >= c.limit) return error.Canceled;
-            }
-        };
-        var collect = Collect{ .alloc = self.alloc, .limit = if (page_rows == 0) 256 else page_rows };
-        defer {
-            for (collect.rows.items) |r| {
-                self.alloc.free(r.key);
-                if (r.next) |v| self.alloc.free(v);
-            }
-            collect.rows.deinit(self.alloc);
-        }
-        self.scanVisit(self.alloc, resume_after, "", .{ .include_documents = true, .resume_from_key = resume_after.len != 0 }, .{ .context = &collect, .visit = Collect.visit }) catch |err| switch (err) {
-            error.Canceled => {},
-            else => return err,
-        };
+    pub fn backfillContextShadows(self: *DB, resume_after: []const u8, page_rows: u32) !ShadowPage {
+        var specs = try context_dependency_db.captureSources(self.alloc, self.core.index_manager, self.core.apply_mutex);
+        defer specs.deinit();
+        return self.backfillContextPage(&specs, resume_after, page_rows, false);
+    }
+
+    fn backfillContextPage(self: *DB, specs: *const @import("enrichment/context_notices.zig").SourceSpecs, resume_after: []const u8, page_rows: u32, automatic: bool) !ShadowPage {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var scan_view = try self.core.store.beginReadTxn();
+        defer scan_view.abort();
+        const collect = try ContextPage.scan(self, &scan_view, &arena, resume_after, page_rows);
         const replicated = self.core.index_manager.context_replication != null;
         // A replicated page is one bounded command; a page whose read set or
         // effects do not fit is retried on a shorter prefix of its rows.
         var rows = collect.rows.items;
         while (true) {
-            const done = rows.len == collect.rows.items.len and rows.len < collect.limit;
-            const next_cursor: ?[]const u8 = if (done or rows.len == 0) null else rows[rows.len - 1].key;
-            _ = context_dependency_db.backfillShadowPageWithCursor(self.alloc, self.core.store, self.core.index_manager, rows, if (replicated) context_shadow_cursor_key else null, if (replicated) next_cursor else null, done) catch |err| switch (err) {
+            const done = rows.len == collect.rows.items.len and !collect.full;
+            _ = context_dependency_db.backfillShadowPage(self.alloc, self.core.store, self.core.index_manager, specs, .{ .snapshot = &scan_view, .rows = rows }, automatic or replicated, done) catch |err| switch (err) {
                 error.ContextBudgetExceeded => {
                     if (rows.len <= 1) return err;
                     rows = rows[0 .. rows.len / 2];
@@ -15419,7 +15551,7 @@ pub const DB = struct {
                 },
                 else => return err,
             };
-            if (done) return .{ .done = true, .next_key = null };
+            if (done or automatic) return .{ .done = done, .next_key = null };
             return .{ .done = false, .next_key = try self.alloc.dupe(u8, rows[rows.len - 1].key) };
         }
     }
@@ -15801,7 +15933,7 @@ pub const DB = struct {
         defer alloc.free(key);
         const raw = (try self.core.getStoreValue(alloc, key)) orelse return null;
         defer alloc.free(raw);
-        const target = try intent.generation(raw);
+        const target = try intent.extractionGeneration(raw);
         const matches_config = blk: {
             self.core.index_manager.catalog_mutex.lockShared();
             defer self.core.index_manager.catalog_mutex.unlockShared();
@@ -16066,7 +16198,7 @@ pub const DB = struct {
     ) !types.DocumentArtifactReprocessAcceptance {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactAcceptance", .{ self, alloc, doc_key, artifact_name });
         var sequence: u64 = 0;
-        const handled = try self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, false, false, &sequence);
+        const handled = try self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, false, .all, &sequence);
         return .{ .handled = handled, .accepted_sequence = if (sequence != 0) sequence else null };
     }
 
@@ -16078,7 +16210,7 @@ pub const DB = struct {
         wait_for_completion: bool,
         only_incomplete: bool,
     ) !bool {
-        return self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, wait_for_completion, only_incomplete, null);
+        return self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, wait_for_completion, if (only_incomplete) .incomplete else .all, null);
     }
 
     fn reprocessDocumentArtifactWithSequence(
@@ -16087,9 +16219,10 @@ pub const DB = struct {
         doc_key: []const u8,
         requested_name: []const u8,
         wait_for_completion: bool,
-        only_incomplete: bool,
+        selection: execution_resources.ExtractionSelection,
         sequence_out: ?*u64,
     ) !bool {
+        const only_incomplete = selection == .incomplete or selection == .needs_review or selection == .page_digests;
         const source_alias = try self.resolutionSourceAlloc(alloc, requested_name);
         defer if (source_alias) |source| alloc.free(source);
         const artifact_name = source_alias orelse requested_name;
@@ -16105,10 +16238,19 @@ pub const DB = struct {
         // A missing producer definition means this artifact cannot currently be
         // regenerated. A missing source document is a distinct, actionable
         // repair outcome and must reach the repair API as `missing_source_docs`.
-        const value = try self.get(alloc, doc_key) orelse return error.NotFound;
-        defer alloc.free(value);
-
-        const writes = [_]types.BatchWrite{.{ .key = doc_key, .value = value }};
+        // A reprocess rewrites the row. Fence all selections, including
+        // managed repairs, against updates that reuse a TTL timestamp.
+        var observed = (try self.getDocument(alloc, doc_key, .{
+            .include_primary_digest = true,
+            .include_json_null_fields = true,
+        })) orelse return error.NotFound;
+        defer observed.deinit(alloc);
+        const predicates: []const types.TransactionVersionPredicate = &.{.{ .key = doc_key, .expected_version = observed.version orelse return error.EnrichmentSourceChanged, .expected_content_digest = observed.expected_content_digest orelse return error.EnrichmentSourceChanged }};
+        const writes = [_]types.BatchWrite{.{
+            .key = doc_key,
+            .value = observed.json,
+            .json_null_fields = observed.json_null_fields,
+        }};
         const force_artifacts = [_][]const u8{artifact_name};
         var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
         defer producer.deinit(alloc);
@@ -16121,11 +16263,12 @@ pub const DB = struct {
         const deferred = !wait_for_completion and self.enrichment_runtime != null and producer.type == .document_extraction;
         try self.batchInternal(.{
             .writes = &writes,
+            .predicates = predicates,
             .sync_level = if (deferred) .write else .full_index,
         }, null, .{
             .wait_for_sync_level = wait_for_completion,
             .force_generated_artifact_names = &force_artifacts,
-            .force_only_incomplete_assets = only_incomplete,
+            .extraction_selection = selection,
             .reprocess_sequence_out = sequence_out,
         });
         return true;
@@ -18020,15 +18163,26 @@ pub const DB = struct {
         var cfg = (try self.getEnrichment(alloc, kind, issue.artifact_name)) orelse return false;
         defer cfg.deinit(alloc);
         const document = if (issue.parent_doc_key.len != 0) issue.parent_doc_key else issue.doc_key;
-        const value = try self.get(alloc, document) orelse return error.NotFound;
-        defer alloc.free(value);
+        var observed = (try self.getDocument(alloc, document, .{
+            .include_primary_digest = true,
+            .include_json_null_fields = true,
+        })) orelse return error.NotFound;
+        defer observed.deinit(alloc);
+        const predicates: []const types.TransactionVersionPredicate = &.{.{ .key = document, .expected_version = observed.version orelse return error.EnrichmentSourceChanged, .expected_content_digest = observed.expected_content_digest orelse return error.EnrichmentSourceChanged }};
+        const writes = [_]types.BatchWrite{.{
+            .key = document,
+            .value = observed.json,
+            .json_null_fields = observed.json_null_fields,
+        }};
         var visibility = execution_resources.BatchVisibilityCompletion{};
         defer visibility.deinit(self.alloc);
         try self.batchInternal(.{
-            .writes = &.{.{ .key = document, .value = value }},
+            .writes = &writes,
+            .predicates = predicates,
             .sync_level = .write,
         }, null, .{
             .force_generated_artifact_names = &.{issue.artifact_name},
+            .extraction_selection = if (kind == .asset and issue.reason == .enrichment_failed) .repair else .all,
             .visibility_completion = &visibility,
         });
         const sequence = visibility.sequence orelse return error.InvalidArgument;
@@ -18058,7 +18212,7 @@ pub const DB = struct {
     ) !bool {
         return switch (issue.artifact_kind) {
             .embedding => try self.reprocessEmbeddingArtifactIssue(alloc, issue, true),
-            .asset => try self.reprocessDocumentArtifactWithCompletionWait(alloc, if (issue.parent_doc_key.len > 0) issue.parent_doc_key else issue.doc_key, issue.artifact_name, true, false),
+            .asset => try self.reprocessDocumentArtifactWithSequence(alloc, if (issue.parent_doc_key.len > 0) issue.parent_doc_key else issue.doc_key, issue.artifact_name, true, if (issue.reason == .enrichment_failed) .repair else .all, null),
             .chunk => try self.reprocessChunkArtifactIssue(alloc, issue),
             .graph, .full_text, .algebraic => false,
         };
@@ -18497,7 +18651,7 @@ pub const DB = struct {
         const intent = state.entries.items[entry_index].intent;
         var unavailable = indexRepairIntentBlocksService(intent);
         const pinned_generation_proved_serviceable = unavailable and
-            try self.managedAdmissionGenerationIsQueryable(alloc, intent);
+            (try self.receiptReplayTextQueryable(alloc, intent) or try self.managedAdmissionGenerationIsQueryable(alloc, intent));
         if (pinned_generation_proved_serviceable) {
             unavailable = false;
         }
@@ -18521,6 +18675,46 @@ pub const DB = struct {
             index_name,
             repairAdmissionVersion(intent, intent.revision, intent.control_revision),
         );
+    }
+
+    /// Missing producer receipts are completion debt on an already published
+    /// projection. This proof cannot retire the source cursor or certify
+    /// completion. Keep the canonical worker advancing until receipts settle.
+    fn receiptReplayTextQueryable(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
+        if (intent.kind != .full_text or intent.work_class != .initial_build or
+            intent.trigger != .replay_artifact_unavailable or intent.source_replay_state == .not_required or
+            !initialBuildCanRetireBeforeActivation(intent) or intent.root_generation != self.core.root_generation or
+            intent.group_id != self.localRepairGroupId()) return false;
+        const manager = self.core.index_manager;
+        const name = intent.index_name;
+        const text = manager.textIndexEntry(name) orelse return false;
+        if (types.indexConfigHash(text.config) != intent.config_hash or manager.loadFailure(name) != null or
+            (text.source_artifact_names.len == 0 and text.chunk_name == null)) return false;
+        if (intent.candidate_relative_path) |candidate| {
+            if (try manager.isRepairCandidateActive(name, candidate)) return false;
+        }
+        // The replay target can advance past this snapshot on every source
+        // page. Require a real committed cut, independent of that moving tip.
+        var rebuilding = try manager.rebuildState(.full_text, text.rebuild_root_path, text.config).loadWithIo(alloc, manager.checkpointIo());
+        defer rebuilding.deinit(alloc);
+        if (rebuilding != .absent) return false;
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        const checkpoint = apply_state.loadProjectionCheckpointTxn(&read, name) catch |err| switch (err) {
+            error.InvalidDerivedApplyState => return false,
+            else => return err,
+        };
+        if (checkpoint.status != .clean or checkpoint.config_hash != intent.config_hash or
+            checkpoint.applied_sequence == 0) return false;
+        const key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, name);
+        defer alloc.free(key);
+        // The persisted applied sequence can come from this same checkpoint.
+        // Independently bound it by the committed journal, including after
+        // truncation, before allowing the resident generation to serve.
+        if (checkpoint.applied_sequence > try self.core.store.lastReplaySequenceFromTxn(&read, 0)) return false;
+        if (try @import("artifact_publication.zig").authority(&read) != null) return false;
+        _ = read.get(key) catch |err| if (err == error.NotFound) return true else return err;
+        return false;
     }
 
     /// Bind a completion/query proof to this replica's initial materialization.
@@ -18601,8 +18795,17 @@ pub const DB = struct {
             (intent.trigger != .replay_artifact_unavailable and intent.trigger != .catalog_admission) or
             intent.source_replay_state == .pending or !initialBuildCanRetireBeforeActivation(intent) or
             intent.root_generation != self.core.root_generation or intent.group_id != self.localRepairGroupId()) return false;
+        // An existing chunk or unit can predate the new consumer. Reusing its
+        // fingerprint settles the producer without emitting a text upsert.
+        // A current journal cursor and complete producer counts therefore
+        // cannot certify a newly admitted text projection. Its bounded
+        // snapshot and catch-up owner must publish the initial generation.
+        if (intent.kind == .full_text and intent.trigger == .catalog_admission) return false;
         var minimum_replay = intent.target_sequence;
-        if (intent.trigger == .replay_artifact_unavailable and intent.source_replay_state != .complete) return false;
+        if (intent.trigger == .replay_artifact_unavailable) {
+            if (intent.source_replay_state != .complete) return false;
+            if (intent.kind == .full_text and !try self.receiptReplayTextQueryable(alloc, intent)) return false;
+        }
         if (intent.trigger == .catalog_admission) {
             const key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, intent.index_name);
             defer alloc.free(key);
@@ -18619,9 +18822,8 @@ pub const DB = struct {
         if (types.indexConfigHash(cfg.*) != intent.config_hash or self.core.index_manager.loadFailure(intent.index_name) != null) return false;
         const checkpoint = try self.core.loadProjectionCheckpoint(alloc, intent.index_name);
         const applied = try self.managedIndexAppliedSequence(alloc, intent.index_name);
-        const target = @max(minimum_replay, try self.projectionStatsTargetSequence(alloc, cfg.*, applied));
         if (checkpoint.status != .clean or checkpoint.config_hash != intent.config_hash or
-            applied < target or checkpoint.applied_sequence < target) return false;
+            applied < minimum_replay or checkpoint.applied_sequence < minimum_replay) return false;
         const generation = self.core.index_manager.coverageGenerationForIndex(intent.index_name) orelse return false;
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
@@ -18634,6 +18836,11 @@ pub const DB = struct {
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         if (try @import("artifact_publication.zig").authority(&read) != null) return false;
+        // Derive the selected frontier and counts from one cut, using the
+        // same source list. Older journals may lack the per-source revision.
+        const target = try replay_source_mod.artifactTargetAtCut(alloc, &read, sources, applied, null) orelse
+            try self.probeDerivedReplayTargetSequence(alloc, self.core.replaySource(), .{ .name = intent.index_name, .kind = intent.kind }, applied);
+        if (applied < target or checkpoint.applied_sequence < target) return false;
         for (sources) |source| {
             const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, intent.index_name, source, plan.plan());
             defer alloc.free(scope);
@@ -18642,7 +18849,7 @@ pub const DB = struct {
             if (counts.produced == null or counts.skipped == null or counts.terminal_failed != 0 or
                 counts.produced.? +| counts.skipped.? != total) return false;
         }
-        return true;
+        return plan.generation() == self.core.index_manager.writePlanGeneration();
     }
 
     /// A `.catalog_admission` repair intent whose durable marker disposition
@@ -18722,12 +18929,9 @@ pub const DB = struct {
     ) !void {
         if (!self.start_index_workers or self.executor.appliedSequence(intent.index_name) != null) return;
 
-        const configs = try self.core.listIndexes(alloc);
-        defer types.freeIndexConfigs(alloc, configs);
-        const cfg = for (configs) |candidate| {
-            if (std.mem.eql(u8, candidate.name, intent.index_name)) break candidate;
-        } else return error.IndexNotFound;
-        if (cfg.kind != intent.kind or types.indexConfigHash(cfg) != intent.config_hash) {
+        // Callers hold apply or a catalog read lease across this check.
+        const cfg = self.core.index_manager.get(intent.index_name) orelse return error.IndexNotFound;
+        if (cfg.kind != intent.kind or types.indexConfigHash(cfg.*) != intent.config_hash) {
             return error.IndexConfigMismatch;
         }
 
@@ -21842,17 +22046,61 @@ pub const DB = struct {
         );
     }
 
-    fn retireServiceableInitialBuild(self: *DB, alloc: Allocator, repair_id: u128, intent: index_repair_state.IndexRepairIntent) !bool {
-        if (!try self.managedAdmissionGenerationIsServiceable(alloc, intent)) return false;
-        try self.ensureManagedAdmissionCanonicalWorker(alloc, intent);
-        if (intent.kind == .full_text) {
-            const text = self.core.textIndexEntry(intent.index_name) orelse return error.IndexNotFound;
-            try self.core.index_manager.rebuildState(.full_text, text.rebuild_root_path, text.config).clearWithIo(self.core.index_manager.checkpointIo());
+    fn retireServiceableInitialBuild(self: *DB, alloc: Allocator, repair_id: u128, intent: index_repair_state.IndexRepairIntent) !?IndexRepairAdvanceResult {
+        {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            if (!try self.managedAdmissionGenerationIsServiceable(alloc, intent)) return null;
+            try self.ensureManagedAdmissionCanonicalWorker(alloc, intent);
+            // A receipt proof already requires absence of a rebuild cursor.
+            // Never clear one that appeared after that observation.
+            if (intent.kind == .full_text and intent.trigger != .replay_artifact_unavailable) {
+                const text = self.core.textIndexEntry(intent.index_name) orelse return error.IndexNotFound;
+                try self.core.index_manager.rebuildState(.full_text, text.rebuild_root_path, text.config).clearWithIo(self.core.index_manager.checkpointIo());
+            }
         }
         if (intent.candidate_relative_path != null) {
             try self.discardInactiveIndexRepairCandidate(alloc, repair_id);
         }
         try self.removeIndexRepairIntentAndPin(alloc, repair_id);
+        return .{ .repair_id = repair_id, .attempted = true, .repaired = true };
+    }
+
+    fn restoreMissingReceiptCounts(self: *DB, alloc: Allocator, index: []const u8, generation: u64, deadline: ?u64) !?bool {
+        const readiness = @import("artifact_producer_readiness.zig");
+        const manager = self.core.index_manager;
+        var pin = try manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+        defer arena.deinit();
+        const a = arena.allocator();
+        const sources, const epoch = blk: {
+            manager.catalog_mutex.lockShared();
+            defer manager.catalog_mutex.unlockShared();
+            if (pin.generation() != generation or manager.writePlanGeneration() != generation) return error.EnrichmentSourceChanged;
+            break :blk .{ try manager.artifactSourceNamesForIndexAlloc(a, index), manager.coverageGenerationForIndex(index) orelse return error.IndexNotFound };
+        };
+        const store = self.core.store;
+        const page = blk: {
+            var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
+            for (sources) |name| {
+                const scope = try readiness.localScopeAlloc(a, index, name, pin.plan());
+                if (try readiness.OutcomeCounts.scan(a, &read, scope, epoch, deadline)) |pending| break :blk pending;
+            }
+            return null;
+        };
+        var guard = manager.lockLocalCoverage();
+        defer guard.release();
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        if (generation != manager.writePlanGeneration() or try @import("artifact_publication.zig").authority(&txn) != null) return error.EnrichmentSourceChanged;
+        if (!try page.stage(&txn)) {
+            txn.abort();
+            return false;
+        }
+        try txn.commit();
         return true;
     }
 
@@ -21877,10 +22125,14 @@ pub const DB = struct {
         }
 
         if (effective_options.replica_local_only) {
-            const config = self.core.index_manager.get(entry.intent.index_name);
-            if (entry.intent.source_replay_state != .not_required or config == null or
-                !try index_manager_mod.isReplicaLocalIndex(alloc, config.?.*) or effective_options.activation_check == null)
-            {
+            const local = blk: {
+                if (entry.intent.source_replay_state != .not_required) break :blk false;
+                var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+                defer lease.release();
+                const config = self.core.index_manager.get(entry.intent.index_name) orelse break :blk false;
+                break :blk try index_manager_mod.isReplicaLocalIndex(alloc, config.*);
+            };
+            if (!local or effective_options.activation_check == null) {
                 result.deferred = true;
                 return result;
             }
@@ -21997,13 +22249,23 @@ pub const DB = struct {
             entry.intent.revision +|= 1;
         }
 
-        const cfg_ptr = self.core.index_manager.get(entry.intent.index_name) orelse {
-            try self.recordIndexRepairAttemptFailure(alloc, repair_id, "index_configuration_missing", true);
-            result.terminal = true;
-            return result;
+        // The repair lease serializes one name. Unrelated structural writes
+        // can move every inline entry. Copy only for phases that need the
+        // configuration after the pin is dropped, never for a source page.
+        const source_page = entry.intent.phase == .detected and entry.intent.source_replay_state == .pending;
+        var owned_config: ?types.IndexConfig = null;
+        defer if (owned_config) |*config| config.deinit(alloc);
+        const config_error: ?[]const u8 = blk: {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            const current = self.core.index_manager.get(entry.intent.index_name) orelse break :blk "index_configuration_missing";
+            if (current.kind != entry.intent.kind or types.indexConfigHash(current.*) != entry.intent.config_hash)
+                break :blk "index_configuration_changed";
+            if (!source_page and !effective_options.source_replay_only) owned_config = try types.IndexConfig.clone(alloc, current.*);
+            break :blk null;
         };
-        if (cfg_ptr.kind != entry.intent.kind or types.indexConfigHash(cfg_ptr.*) != entry.intent.config_hash) {
-            try self.recordIndexRepairAttemptFailure(alloc, repair_id, "index_configuration_changed", true);
+        if (config_error) |reason| {
+            try self.recordIndexRepairAttemptFailure(alloc, repair_id, reason, true);
             result.terminal = true;
             return result;
         }
@@ -22015,16 +22277,25 @@ pub const DB = struct {
             return result;
         }
 
-        if (entry.intent.phase == .detected and entry.intent.source_replay_state == .pending) {
+        if (source_page) {
             // Managed DDL installs the generator for future writes under the
             // synchronous structural fence, but existing-row discovery belongs
             // to this durable bounded owner. Append one primary-store page,
             // then publish its cursor. A crash before the cursor repeats an
             // idempotent page; a crash after it can never skip source rows.
-            const artifact_names = try self.core.index_manager.artifactProducerNamesForIndexAlloc(
-                alloc,
-                entry.intent.index_name,
-            );
+            const scoped = entry.intent.kind == .full_text or entry.intent.kind == .graph;
+            const generation = self.core.index_manager.writePlanGeneration();
+            const receipts = scoped and entry.intent.work_class == .initial_build and entry.intent.trigger == .replay_artifact_unavailable;
+            const deadline: ?u64 = if (effective_options.source_replay_only) self.graphReplacementWorkNow() +| 25 * std.time.ns_per_ms else null;
+            if (receipts and entry.intent.source_replay_resume_key == null) {
+                if (try self.restoreMissingReceiptCounts(alloc, entry.intent.index_name, generation, deadline)) |advanced| {
+                    result.attempted = true;
+                    result.checkpoint_advanced = advanced;
+                    result.deferred = true;
+                    return result;
+                }
+            }
+            const artifact_names = try self.replayProducerNamesForIndexAlloc(alloc, entry.intent.index_name);
             defer {
                 for (artifact_names) |name| alloc.free(name);
                 alloc.free(artifact_names);
@@ -22036,8 +22307,11 @@ pub const DB = struct {
                 entry.intent.source_replay_resume_key,
                 128,
                 .{
-                    .deadline_ns = if (effective_options.source_replay_only) self.graphReplacementWorkNow() +| 25 * std.time.ns_per_ms else null,
+                    .deadline_ns = deadline,
                     .min_records_before_deadline = if (effective_options.source_replay_only) 1 else 0,
+                    .catalog_generation = generation,
+                    .select_producers = scoped,
+                    .receipt_index = if (receipts) entry.intent.index_name else null,
                 },
             );
             defer page.deinit(alloc);
@@ -22138,13 +22412,12 @@ pub const DB = struct {
         }
 
         if (effective_options.source_replay_only) {
-            if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) {
-                result.attempted = true;
-                result.repaired = true;
-            } else result.deferred = true;
+            if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
+            result.deferred = true;
             return result;
         }
 
+        const repair_cfg = owned_config.?;
         // A managed admission can become queryable before its exact physical
         // cardinality is known. Publish that identity proof before either
         // queryability exit below: the snapshot is ordered with foreground
@@ -22153,7 +22426,7 @@ pub const DB = struct {
         // index forever because no subsequent path owned counter bootstrap.
         self.ensureDenseArtifactTargetCounterForRepair(
             alloc,
-            cfg_ptr.*,
+            repair_cfg,
             repair_id,
             effective_options.cancel_check,
         ) catch |err| switch (err) {
@@ -22186,11 +22459,7 @@ pub const DB = struct {
         // runtime while this managed admission is already complete. Letting
         // unrelated producer work win here keeps a healthy durable intent at
         // the head of a one-slot repair queue forever.
-        if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) {
-            result.attempted = true;
-            result.repaired = true;
-            return result;
-        }
+        if (try self.retireServiceableInitialBuild(alloc, repair_id, entry.intent)) |outcome| return outcome;
 
         // Progressive admission has already published a trustworthy canonical
         // generation. Keep serving and advancing that generation instead of
@@ -22198,8 +22467,16 @@ pub const DB = struct {
         // admission regress from queryable_partial back to fail-closed. The
         // durable intent remains pending and the stronger proof above retires
         // it once coverage and replay converge.
-        if (try self.managedAdmissionGenerationIsQueryable(alloc, entry.intent)) {
-            const observed_sequence = try self.managedIndexAppliedSequence(alloc, entry.intent.index_name);
+        const serving_sequence: ?u64 = blk: {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            if (try self.managedAdmissionGenerationIsQueryable(alloc, entry.intent) or
+                (entry.intent.phase == .detected and entry.intent.source_replay_state == .complete and
+                    try self.receiptReplayTextQueryable(alloc, entry.intent)))
+                break :blk try self.managedIndexAppliedSequence(alloc, entry.intent.index_name);
+            break :blk null;
+        };
+        if (serving_sequence) |observed_sequence| {
             // Selection's slow-audit grant is authority for one exact durable
             // revision, not for the whole owned turn. Claim it with a durable
             // CAS immediately before using the queryable shortcut. Besides
@@ -22215,6 +22492,8 @@ pub const DB = struct {
             // evidence of damaged artifacts. A certified partial generation
             // must continue through its canonical worker even when provider
             // failures or new writes keep source coverage incomplete.
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
             try self.ensureManagedAdmissionCanonicalWorker(alloc, entry.intent);
             if (!try self.deferIndexRepairUntilTargetOrAudit(
                 alloc,
@@ -22249,6 +22528,8 @@ pub const DB = struct {
                     // not yet been reached; after that, the bounded audit owns
                     // coverage completion, including terminal/skipped output
                     // which produces no index watermark edge.
+                    var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+                    defer lease.release();
                     const observed_sequence = try self.managedIndexAppliedSequence(alloc, entry.intent.index_name);
                     if (!try self.deferIndexRepairUntilTargetOrAudit(
                         alloc,
@@ -22278,7 +22559,7 @@ pub const DB = struct {
         // but creating an apparently valid empty candidate from missing source
         // metadata is still unsafe. Full per-artifact validation remains part
         // of the shadow build.
-        self.validateIndexRepairSourcePreflight(alloc, cfg_ptr.*) catch |err| {
+        self.validateIndexRepairSourcePreflight(alloc, repair_cfg) catch |err| {
             const err_name = if (err == error.RepairSourceCoverageIncomplete)
                 "dense_artifact_coverage_missing"
             else
@@ -22289,8 +22570,14 @@ pub const DB = struct {
             return result;
         };
 
-        const active_index_bytes = self.core.index_manager.activeIndexStorageBytes(entry.intent.index_name) catch 0;
-        const source_estimate = self.artifactBackedDenseRepairEstimate(alloc, cfg_ptr.*) catch 0;
+        // A directory walk can be long. Only the inline algebraic owner
+        // needs a catalog pin. The repair lease already protects this root.
+        const active_index_bytes = if (repair_cfg.kind == .algebraic) blk: {
+            var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
+            defer lease.release();
+            break :blk self.core.index_manager.activeIndexStorageBytes(repair_cfg.name) catch 0;
+        } else self.core.index_manager.activeIndexDirectoryBytes(repair_cfg.name) catch 0;
+        const source_estimate = self.artifactBackedDenseRepairEstimate(alloc, repair_cfg) catch 0;
         var estimated_candidate_bytes = @max(
             entry.intent.estimated_candidate_bytes,
             @max(options.estimated_candidate_bytes, @max(active_index_bytes, source_estimate)),
@@ -22444,7 +22731,7 @@ pub const DB = struct {
                 // A shadow rebuild consumes stored embedding artifacts and
                 // cannot repair one missing below its snapshot floor. Re-arm
                 // the managed producer from primary documents first.
-                const artifact_names = try index_manager_mod.denseConfigArtifactNamesAlloc(alloc, cfg_ptr.*);
+                const artifact_names = try index_manager_mod.denseConfigArtifactNamesAlloc(alloc, repair_cfg);
                 defer {
                     for (artifact_names) |name| alloc.free(name);
                     alloc.free(artifact_names);
@@ -23882,6 +24169,8 @@ pub const DB = struct {
         }
 
         var shadow_backends = self.index_backends;
+        // Private repair shares foreground pressure and buffer accounting.
+        if (cfg.kind == .full_text) shadow_backends.resource_manager = self.core.index_manager.resource_manager;
         // The parent catalog capability floor authorizes creation of this
         // private candidate. It must become independently authoritative before
         // the checksummed manifest and active pointer can publish it.
@@ -23919,6 +24208,9 @@ pub const DB = struct {
         // Individual row decodes pin the immutable epoch named by that row.
         shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.source_payload_store = self.core.index_manager.source_payload_store;
+        if (cfg.kind == .full_text) if (self.text_merge_runtime) |runtime| {
+            shadow_manager.text_repair_segment_limit = runtime.config.repairSegmentLimit();
+        };
         shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.setIo(self.backend_runtime.io());
         shadow_manager.registerReplacementIndex(self.core.store, cfg) catch |err| {
@@ -24128,7 +24420,9 @@ pub const DB = struct {
                                 .replace_last_error = true,
                             });
                             candidate_reopenable = durable_repair_id != null;
-                            return ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt -| persisted_build_reprocessed), durable_repair_id, build_resume_key, slice.resume_key.?);
+                            var result = ShadowIndexReplacementResult.snapshotYield(@intCast(slice.rebuilt -| persisted_build_reprocessed), durable_repair_id, build_resume_key, cursor);
+                            if (durable_repair_id != null and slice.merge_progress) result.checkpoint_advanced = true;
+                            return result;
                         }
                         break :count_blk slice.rebuilt;
                     },
@@ -24250,7 +24544,8 @@ pub const DB = struct {
                 .replace_last_error = true,
             });
             candidate_reopenable = durable_repair_id != null;
-            return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
+            const advanced = yield_progress.checkpoint_advanced or initial_catch_up.merge_progress or converged_sequence > persisted_candidate_sequence;
+            return .{ .checkpoint_advanced = durable_repair_id != null and advanced, .reprocessed = reprocessed_this_pass, .yielded = true };
         }
         // A generation manifest is a promise that the candidate is
         // independently recoverable. Snapshot construction can legitimately
@@ -24340,7 +24635,8 @@ pub const DB = struct {
                     .replace_last_error = true,
                 });
                 candidate_reopenable = durable_repair_id != null;
-                return .{ .checkpoint_advanced = durable_repair_id != null, .reprocessed = reprocessed_this_pass, .yielded = true };
+                const advanced = yield_progress.checkpoint_advanced or convergence_catch_up.merge_progress or converged_sequence > persisted_candidate_sequence;
+                return .{ .checkpoint_advanced = durable_repair_id != null and advanced, .reprocessed = reprocessed_this_pass, .yielded = true };
             }
             try finalizeShadowNativePostingGeneration(
                 &shadow_manager,
@@ -24379,6 +24675,19 @@ pub const DB = struct {
         )) {
             return error.RepairActivationBudgetExhausted;
         }
+        // Never publish a private backlog to the live producer gate. Existing
+        // readers and writers can continue while the candidate pays it down.
+        if (cfg.kind == .full_text) switch (try shadow_manager.drainTextRepairSegments(cfg.name, effective_options, .handoff)) {
+            .ready => {},
+            .progressed => return .{ .checkpoint_advanced = true, .reprocessed = reprocessed_this_pass, .yielded = true },
+            .deferred => {
+                // A busy merge budget is neither a failed build nor evidence
+                // of progress. Retain the candidate without a hot retry loop.
+                if (durable_repair_id == null) return error.ResourceBudgetExceeded;
+                yield_progress.yielded = true;
+                return yield_progress.*;
+            },
+        };
         // Flatten outside the reader/apply pause. Final fenced replay below is
         // deliberately allowed to remain as a small committed WAL tail: a
         // whole-corpus rewrite inside the activation budget would make repair
@@ -24501,6 +24810,10 @@ pub const DB = struct {
         std.debug.assert(!activation_catch_up.yielded);
         const reached_target = activation_catch_up.applied_sequence;
         if (reached_target < final_target) return error.ShadowIndexCatchUpIncomplete;
+        // Final fenced replay may add segments. Re-enter preparation rather
+        // than merging under the activation barrier.
+        if (cfg.kind == .full_text and shadow_manager.textActiveSegmentCountSnapshot(cfg.name) > shadow_manager.text_repair_segment_limit)
+            return error.RepairActivationBudgetExhausted;
         // Catch-up cannot repair a write which never entered the replay log.
         // Recheck the original snapshot's persisted source guard under the
         // activation writer fence, before publishing any candidate pointer.
@@ -24721,6 +25034,7 @@ pub const DB = struct {
     const ShadowCatchUpResult = struct {
         applied_sequence: u64,
         yielded: bool = false,
+        merge_progress: bool = false,
     };
 
     fn catchUpShadowReplacementUntil(
@@ -24764,6 +25078,16 @@ pub const DB = struct {
         var applied = try apply_state.loadAppliedSequence(alloc, self.core.store, index_ref.name);
         while (applied < target_sequence) {
             try checkArtifactRepairCancelled(options);
+            // Replay defers ordinary compaction too. Bound the private
+            // backlog even when writes keep the target moving across turns.
+            // Fenced replay has its own deadline and post-replay check.
+            if (cooperative and index_ref.kind == .full_text) {
+                switch (try shadow_manager.drainTextRepairSegments(index_ref.name, options, .replay)) {
+                    .ready => {},
+                    .progressed => return .{ .applied_sequence = applied, .yielded = true, .merge_progress = true },
+                    .deferred => return .{ .applied_sequence = applied, .yielded = true },
+                }
+            }
             if (index_ref.kind == .algebraic) {
                 if (options.capacity_check) |check| {
                     try check.current(try shadow_manager.activeIndexStorageBytes(index_ref.name));
@@ -25203,6 +25527,9 @@ pub const DB = struct {
         req: types.DocumentArtifactTableReprocessRequest,
     ) !types.DocumentArtifactTableReprocessResult {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactRange", .{ self, alloc, requested_name, req });
+        if (req.exact and (req.from_key.len == 0 or !std.mem.eql(u8, req.from_key, req.to_key) or req.resume_from_key or req.shard_cursors.len != 0 or req.limit != 1 or @import("../../privacy/document.zig").isArtifactName(requested_name))) return error.InvalidArgument;
+        // Reject invalid previews before dispatching any catalog activation.
+        if (req.selection != .all and @import("../../privacy/document.zig").isArtifactName(requested_name)) return error.InvalidArgument;
         if (@import("../../privacy/document.zig").isArtifactName(requested_name) and try self.maintenanceRequiresOrderedApply()) {
             var catalog = try self.artifactInventoryCommand(alloc);
             defer catalog.catalogs.deinit(alloc);
@@ -25231,11 +25558,30 @@ pub const DB = struct {
             (try self.getEnrichment(alloc, .embedding, artifact_name)) orelse return error.NotFound;
         defer cfg.deinit(alloc);
 
-        if (req.selection == .incomplete) {
+        if (req.reasons.len != 0 and req.selection != .needs_review and req.selection != .preview_review) return error.InvalidArgument;
+        if (req.selection != .all) {
+            if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return error.InvalidArgument;
             if (cfg.kind != .asset) return error.InvalidArgument;
             var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
             defer producer.deinit(alloc);
             if (producer.type != .document_extraction) return error.InvalidArgument;
+        }
+        // Older replicas interpret an unknown selective receipt as
+        // incomplete-only work. Fence the whole group before acceptance.
+        if (req.selection == .page_digests and try self.maintenanceRequiresOrderedApply()) {
+            const inventory = @import("artifact_inventory.zig");
+            const floor = inventory.content_aware_ocr_protocol;
+            var desired = try self.artifactInventoryDesired(alloc, floor);
+            defer desired.command.catalogs.deinit(alloc);
+            if (!desired.activatable or desired.command.binding.effect_protocol < floor) {
+                const dispatcher = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactPublicationPending;
+                if (desired.command.binding.effect_protocol >= floor) {
+                    const proposal = try @import("artifact_catalog_proposal.zig").encode(alloc, desired.command);
+                    defer alloc.free(proposal);
+                    try dispatcher.submit(desired.command.namespace, proposal);
+                }
+                return error.ArtifactPublicationPending;
+            }
         }
         var effective_req = req;
         if (req.shard_cursors.len > 0) {
@@ -25247,6 +25593,7 @@ pub const DB = struct {
                 .resume_from_key = true,
                 .to_key = req.to_key,
                 .selection = req.selection,
+                .reasons = req.reasons,
                 .limit = if (cursor.limit != 0) cursor.limit else req.limit,
             };
         }
@@ -25256,7 +25603,8 @@ pub const DB = struct {
         if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return self.reprocessPrivacyRange(alloc, artifact_name, effective_req);
         const scan_limit = if (limit == std.math.maxInt(u32)) limit else limit + 1;
         var scanned = try self.scan(alloc, effective_req.from_key, effective_req.to_key, .{
-            .include_documents = true,
+            .inclusive_from = effective_req.exact,
+            .include_documents = false,
             .limit = scan_limit,
             .resume_from_key = effective_req.resume_from_key,
         });
@@ -25273,9 +25621,52 @@ pub const DB = struct {
         };
         errdefer result.deinit(alloc);
 
-        const process_len = @min(scanned.documents.len, @as(usize, @intCast(limit)));
-        for (scanned.documents[0..process_len]) |doc| {
+        const process_len = @min(scanned.hashes.len, @as(usize, @intCast(limit)));
+        const review = effective_req.selection == .needs_review or effective_req.selection == .preview_review;
+        const review_mask = types.ReviewReason.mask(effective_req.reasons);
+        if (effective_req.selection == .preview_review) result.review_preview = .{};
+        for (scanned.hashes[0..process_len]) |doc| {
             result.scanned += 1;
+            if (review or effective_req.selection == .page_digests) {
+                const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
+                defer alloc.free(key);
+                const manifest = (try self.core.getStoreValue(alloc, key)) orelse {
+                    if (result.review_preview) |*preview| preview.unknown_documents += 1;
+                    result.skipped += 1;
+                    continue;
+                };
+                defer alloc.free(manifest);
+                const published = @import("enrichment/document_extraction_completion.zig").snapshot(alloc, manifest) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        result.failed += 1;
+                        try appendArtifactReprocessFailure(alloc, &failures, doc.id, err);
+                        continue;
+                    },
+                };
+                if (effective_req.selection == .page_digests) {
+                    if (!published.canRepairDigests()) {
+                        result.failed += 1;
+                        try appendArtifactReprocessFailure(alloc, &failures, doc.id, error.OcrResumeRequiresFullReprocess);
+                        continue;
+                    }
+                } else {
+                    const selected = published.quality.selected(review_mask);
+                    if (selected == 0 or !published.complete() or published.pdf_sha256 == null or published.review_pages == 0 or (published.retained_ocr orelse 0) < published.review_pages) {
+                        if (result.review_preview) |*preview| if (!published.quality_known) {
+                            preview.unknown_documents += 1;
+                        };
+                        result.skipped += 1;
+                        continue;
+                    }
+                    if (result.review_preview) |*preview| {
+                        preview.documents += 1;
+                        preview.pages += selected;
+                        preview.reused_ocr_pages += @intCast(published.retained_ocr.? - selected);
+                        continue;
+                    }
+                }
+            }
             if (effective_req.selection == .incomplete) {
                 // Select against published coverage, not repair counters or
                 // merge convergence: a converged PDF can contain failed pages.
@@ -25297,7 +25688,7 @@ pub const DB = struct {
                     }
                 }
             }
-            const handled = self.reprocessDocumentArtifactWithCompletionWait(alloc, doc.id, artifact_name, false, effective_req.selection == .incomplete) catch |err| switch (err) {
+            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else if (effective_req.selection == .page_digests) .page_digests else .all, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     result.failed += 1;
@@ -25312,8 +25703,8 @@ pub const DB = struct {
             }
         }
 
-        if (scanned.documents.len > process_len and process_len > 0) {
-            result.next_key = try alloc.dupe(u8, scanned.documents[process_len - 1].id);
+        if (scanned.hashes.len > process_len and process_len > 0) {
+            result.next_key = try alloc.dupe(u8, scanned.hashes[process_len - 1].id);
         }
         result.failures = try failures.toOwnedSlice(alloc);
         return result;
@@ -25818,8 +26209,8 @@ pub const DB = struct {
     /// Called under the serialized apply lock, after transform coalescing and
     /// optimistic schema validation but before any primary/index side effect.
     /// A single read snapshot observes the old image for each affected key;
-    /// new images reuse the already prepared AROW bytes. Both sides are
-    /// evaluated on typed ordinals, not reconstructed JSON projections.
+    /// new images use the prepared AROW or normalized primary JSON.
+    /// Both sides are evaluated before projection or mutation.
     pub const enforceRowPolicyMutationLocked = local_mutation.enforceRowPolicyMutationLocked;
 
     fn enforceRowPolicyIntentsLocked(
@@ -25836,7 +26227,7 @@ pub const DB = struct {
         if (principal.access != .write) return error.RowPolicyAuthenticationRequired;
         const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
         const schema = schema_view.tableSchema().*;
-        var requirements = try row_policy_bundle_mod.MutationRequirements.init(self.alloc, input_predicates, principal);
+        var requirements = try row_policy_bundle_mod.MutationRequirements.init(self.alloc, input_predicates, principal, bundle.parsed.value.records);
         defer requirements.deinit(self.alloc);
         const select_check = if (requirements.needsSelect()) try bundle.captureEvaluationAtSchemaView(self.alloc, schema_view, principal, .select) else null;
         defer if (select_check) |evaluation| evaluation.deinit();
@@ -25851,6 +26242,7 @@ pub const DB = struct {
         var probe = try self.core.store.beginProbeTxn();
         defer probe.abort();
         var primary_keys: std.StringHashMapUnmanaged(void) = .empty;
+        if (schema.storage_mode == .document and graph_sources.len != 0) return error.RowPolicyMutationUnsupported;
         if (graph_sources.len != 0) for (intents) |intent| {
             if (!isMetadataKey(intent.key)) try primary_keys.put(scratch, intent.key, {});
         };
@@ -25881,7 +26273,10 @@ pub const DB = struct {
             });
         }
         for (intents) |intent| {
-            if (@import("graph_transaction_effects.zig").isEffect(intent.key)) continue;
+            if (@import("graph_transaction_effects.zig").isEffect(intent.key)) {
+                if (schema.storage_mode == .document) return error.RowPolicyMutationUnsupported;
+                continue;
+            }
             if (isMetadataKey(intent.key)) return error.RowPolicyMutationUnsupported;
             const requirement = try requirements.forKey(intent.key);
             if ((intent.value == null and (requirement.isInsert() or requirement.isUpdate())) or
@@ -25892,6 +26287,11 @@ pub const DB = struct {
                 error.NotFound => null,
                 else => return err,
             };
+            if (schema.storage_mode == .document) {
+                if (old_bytes != null and requirement.isInsert() or old_bytes == null and requirement.isUpdate()) return error.RowPolicyDenied;
+                try row_policy_bundle_mod.requireDocumentMutation(old_bytes, intent.value, insert_check, update_old, update_new, delete_old, if (requirement.requiresSelect()) select_check else null);
+                continue;
+            }
             if (old_bytes) |bytes| {
                 if (requirement.isInsert()) return error.RowPolicyDenied;
                 var physical = try row_policy_bundle_mod.PhysicalRow.init(self.core, schema_view, bytes);
@@ -26153,12 +26553,30 @@ pub const DB = struct {
         if (opts.relational_integrity_catalog) return self.lookupRelationalIntegrityCatalog(alloc);
         if (opts.relational_integrity_action) return self.lookupRelationalIntegrityAction(alloc, key);
         if (opts.relational_integrity_jobs_json.len != 0) return self.lookupRelationalIntegrityJobs(alloc, opts.relational_integrity_jobs_json, opts);
-        var probe = if (opts.include_primary_digest)
+        // Derived-field loaders scan companion keys. Pin their snapshot before reading the primary.
+        const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
+        var probe = if (special.any())
+            try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient)
+        else if (opts.include_primary_digest or opts.credential_filter_json.len != 0)
             try self.core.store.beginReadTxn()
         else
             try self.core.store.beginProbeTxn();
         defer probe.abort();
+        if (special.any() or opts.credential_filter_json.len != 0)
+            return self.lookupVersionedSnapshot(alloc, key, opts, &probe);
         return self.lookupPrimarySnapshot(alloc, key, opts, &probe);
+    }
+
+    // A null version makes the API read the timestamp again after this
+    // snapshot closes. Keep the response version with its projected bytes.
+    fn lookupVersionedSnapshot(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions, probe: *docstore_mod.DocStore.Txn) !?types.LookupResult {
+        var result = (try self.lookupPrimarySnapshot(alloc, key, opts, probe)) orelse return null;
+        errdefer result.deinit(alloc);
+        if (result.version == null) {
+            result.version = if (internal_keys.isInternalUserKey(key)) 0 else try lookupSnapshotTimestamp(alloc, key, probe);
+            try checkLookupOptionsActive(opts);
+        }
+        return result;
     }
 
     fn lookupPrimarySnapshot(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions, probe: *@import("../docstore.zig").DocStore.Txn) !?types.LookupResult {
@@ -26212,11 +26630,7 @@ pub const DB = struct {
         const page = if (stored_primary == null) try virtualPdfPageUnit(self, alloc, probe, store_key, if (protected) policy else null) else null;
         defer if (page) |bytes| alloc.free(bytes);
         const raw = stored_primary orelse page orelse return null;
-        if (protected) {
-            if (opts.include_primary_digest) return error.PrivacyUnsupportedMutation;
-            const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
-            if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
-        }
+        if (protected and opts.include_primary_digest) return error.PrivacyUnsupportedMutation;
         const safe_raw = if (page != null) raw else if (protected and internal_keys.isInternalUserKey(key)) try privacy.projectArtifact(privacy_arena.allocator(), policy.?, store_key, probe) else if (protected) privacy.project(privacy_arena.allocator(), policy.?, key, raw, probe) catch |err| {
             if (privacy.pending(err)) return null;
             return err;
@@ -26254,14 +26668,18 @@ pub const DB = struct {
                 );
         } else null;
         if (verified_principal) |*principal| {
-            const row = ordinal_row orelse return error.RowPolicyCatalogChanged;
             const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             if (principal.value.purpose != .integrity) {
                 const logical = schema_view orelse return error.RowPolicyCatalogChanged;
                 var evaluation = try bundle.captureReadEvaluationAtSchemaView(alloc, logical, &principal.value);
                 defer evaluation.deinit();
-                if (!try evaluation.permits(row)) return null;
-            }
+                if (ordinal_row) |row| {
+                    if (!try evaluation.permits(row)) return null;
+                } else {
+                    if (internal_keys.isInternalUserKey(key) or page != null) return error.RowPolicyUnsupported;
+                    if (!try evaluation.permitsDocument(raw)) return null;
+                }
+            } else if (ordinal_row == null) return error.RowPolicyUnsupported;
             try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         }
         if (!internal_keys.isInternalUserKey(key)) {
@@ -26279,6 +26697,20 @@ pub const DB = struct {
             ordinalProjectionFields(opts.fields, opts.include_all_fields)
         else
             null;
+        // Reuse the logical row for filtering and projection. An unfiltered
+        // ordinal projection still reads just the requested columns.
+        const filtered = opts.credential_filter_json.len != 0;
+        const materialized = if (ordinal_row != null and (filtered or direct_fields == null))
+            try ordinal_row.?.reconstructValueAlloc(alloc)
+        else
+            null;
+        defer if (materialized) |bytes| alloc.free(bytes);
+        const logical_document = materialized orelse safe_raw;
+        if (filtered) {
+            if (!try db_query_graph.storedDocMatchesPatternFilter(alloc, key, logical_document, opts.credential_filter_json)) return null;
+            try checkLookupOptionsActive(opts);
+        }
+        if (protected and db_query_projection.buildLookupFieldSelectionPlan(opts).special.any()) return error.PrivacyUnsupportedProjection;
         const stored = if (direct_fields) |fields| blk: {
             const row = ordinal_row.?;
             if (prepared) |plans| break :blk try (try plans.forRow(row, fields)).projectWithOutputPolicy(alloc, output, row, opts.output_exact);
@@ -26291,25 +26723,9 @@ pub const DB = struct {
             defer projection.deinit();
             break :blk try projection.projectWithOutputPolicy(alloc, output, row, opts.output_exact);
         } else blk: {
-            if (opts.fields.len == 0 and opts.include_all_fields) {
-                if (ordinal_row) |row| {
-                    const bytes = try row.reconstructValueAlloc(alloc);
-                    defer alloc.free(bytes);
-                    break :blk try output.dupe(u8, bytes);
-                }
-                break :blk try output.dupe(u8, safe_raw);
-            }
-            const materialized = if (ordinal_row) |row| try row.reconstructValueAlloc(alloc) else null;
-            defer if (materialized) |bytes| alloc.free(bytes);
-            break :blk try db_query_projection.projectLookupStoredBytesWithPlanAndOutput(alloc, output, key, materialized orelse safe_raw, opts, .{
-                .ctx = self,
-                .load_chunks = loadChunkFieldValueCallback,
-                .load_embeddings = loadEmbeddingFieldValueCallback,
-                .open_embeddings = openEmbeddingStreamCallback,
-                .load_embeddings_compact = loadEmbeddingFieldsCallback,
-                .load_artifacts = loadArtifactFieldValueCallback,
-                .load_seed_view = loadSeedViewCallback,
-            }, if (prepared) |plans| try plans.getPlain() else null);
+            if (opts.fields.len == 0 and opts.include_all_fields) break :blk try output.dupe(u8, logical_document);
+            var projection: read_projection.TransactionProjectionContext = .{ .source = .{ .core = self.core }, .read_txn = probe };
+            break :blk try db_query_projection.projectLookupStoredBytesWithPlanAndOutput(alloc, output, key, logical_document, opts, projection.loader(), if (prepared) |plans| try plans.getPlain() else null);
         };
         errdefer output.free(stored);
         try checkLookupOptionsActive(opts);
@@ -26319,9 +26735,12 @@ pub const DB = struct {
             var primary_digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(raw, &primary_digest, .{});
             digest = primary_digest;
-            if (version == null) {
-                version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
-            }
+        }
+        // Return the version from the same authorized snapshot. Otherwise
+        // the public lookup adapter falls back to a second, raw getTimestamp
+        // request after releasing the policy lease.
+        if (version == null and (opts.include_primary_digest or verified_principal != null)) {
+            version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
         }
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         const json_null_fields = if (opts.include_json_null_fields)
@@ -27338,14 +27757,28 @@ pub const DB = struct {
         return try self.snapshotInternal(id, true, cancellation, null, expected, false, null);
     }
 
+    fn restorePolicyDigest(self: *const DB, alloc: Allocator) !?[32]u8 {
+        switch (self.core.table_catalog.row_policy_phase) {
+            .disabled => return null,
+            .preparing => return error.RowPolicyCatalogChanged,
+            .active => {
+                const bundle = &(self.local_execution.row_policy_bundle orelse return error.RowPolicyCatalogChanged);
+                if (!bundle.matchesCatalog(self.core.table_catalog)) return error.RowPolicyCatalogChanged;
+                return try @import("../../system_catalog/policies.zig").restoreDigest(alloc, bundle.parsed.value);
+            },
+        }
+    }
+
     /// Seal an exact common-cut owner generation durably. No corpus copy or
     /// hashing is performed while the write fence is held.
     pub fn sealBackupCohort(self: *DB, id: []const u8, expected: @import("relational/integrity/topology.zig").Fence, cancellation: types.CancellationToken) !@import("native_backup_seal.zig").Handle {
         if (comptime storage_engine.enabled) return storage_engine.call("sealBackupCohort", .{ self, id, expected, cancellation });
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRaw();
-        defer row_policy_lease.release();
-        try validateSnapshotId(id);
         if (expected.role != .backup_snapshot or !expected.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
+        defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
+        try validateSnapshotId(id);
         const seal = @import("native_backup_seal.zig");
         const name = try seal.nameAlloc(self.alloc, expected);
         defer self.alloc.free(name);
@@ -27358,11 +27791,13 @@ pub const DB = struct {
 
     pub fn exportBackupCohort(self: *DB, handle: @import("native_backup_seal.zig").Handle, id: []const u8, cancellation: types.CancellationToken) !u64 {
         if (comptime storage_engine.enabled) return storage_engine.call("exportBackupCohort", .{ self, handle, id, cancellation });
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        if (handle.fence.role != .backup_snapshot or !handle.fence.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
         defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
         const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &row_policy_lease };
         const output_cancellation = checkpoint.token();
-        if (!handle.fence.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
         try validateSnapshotId(id);
         try lockAtomicWithCancellation(&self.snapshot_publication_mutex, cancellation);
         defer self.snapshot_publication_mutex.unlock();
@@ -27406,8 +27841,11 @@ pub const DB = struct {
             portable_backup.freeSourceGenerationAdmissionSummary(summary.alloc, entries);
             summary.output.* = null;
         };
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        if (handle.fence.role != .backup_snapshot or !handle.fence.namespace.eql(self.core.identity_namespace)) return error.InvalidTopologyFence;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterBackupRead();
         defer row_policy_lease.release();
+        if (row_policy_lease.read_phase == .active and self.local_execution.row_policy_authority_secret == null)
+            return error.RowPolicyAuthorityUnavailable;
         const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &row_policy_lease };
         const output_cancellation = checkpoint.token();
         if (options.source_certificate) |certificate| certificate.output.* = null;
@@ -27428,6 +27866,10 @@ pub const DB = struct {
         if (try snapshotPathExists(io, tombstone)) return error.BackupSealReleased;
         var opened = try seal.open(self.alloc, io, root, handle);
         defer opened.deinit();
+        const policy_digest = opened.parsed.value.primary.row_policy_digest;
+        if (policy_digest != null and (self.local_execution.row_policy_authority_secret == null or
+            options.capture != .full or options.source_copy != null or options.source_certificate != null))
+            return error.RowPolicyAuthenticationRequired;
         for (opened.parsed.value.files) |file| {
             try cancellation.check();
             const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, file.path });
@@ -27437,7 +27879,7 @@ pub const DB = struct {
         }
         var export_options = options;
         export_options.cancellation = output_cancellation;
-        export_options.cohort = .{ .seal = handle, .namespace = handle.fence.namespace };
+        export_options.cohort = .{ .seal = handle, .namespace = handle.fence.namespace, .row_policy_digest = policy_digest };
         if (std.mem.eql(u8, opened.parsed.value.primary.artifact_format, "antfly-lsm-checkpoint")) {
             const primary = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, db_core.primary_lsm_checkpoint_directory_name });
             defer self.alloc.free(primary);
@@ -28481,6 +28923,7 @@ pub const DB = struct {
         // fenced. Its corpus-sized serialization happens only after writers
         // resume and therefore does not extend write unavailability.
         const query_reuse_digest = if (query_cut != null and selected_indexes == null) try self.nativeQueryReuseDigestLocked(self.alloc) else null;
+        const backup_policy = if (backup_seal_only) try self.restorePolicyDigest(self.alloc) else null;
         const primary_origin: ?@import("native_backup_origin.zig").Origin = if (self.root_incarnation == 0) null else blk: {
             var origin_read = try self.core.store.beginProbeTxn();
             defer origin_read.abort();
@@ -28653,6 +29096,7 @@ pub const DB = struct {
                 .artifact_version = primary_snapshot.artifactVersion(),
                 .source_backend = @tagName(self.primary_backend),
                 .origin = primary_origin,
+                .row_policy_digest = backup_policy,
             }, projections[0..projection_count], cancellation);
             try publishSnapshotStaging(io, snapshot_parent, staging_root, snapshot_root);
             published = true;
@@ -29399,6 +29843,9 @@ pub const DB = struct {
         purpose: RestorePurpose,
     ) !void {
         try cancellation.check();
+        if (native_manifest) |manifest| {
+            if (manifest.primary.row_policy_digest != null and purpose == .historical_table) return error.RowPolicyAuthenticationRequired;
+        }
         const shared_io = restore_io orelse if (opts.backend_runtime) |runtime| runtime.filesystemIo() else null;
         const identity_io = if (restore_identity != null)
             shared_io orelse return error.BackendRuntimeIoUnavailable
@@ -29787,7 +30234,11 @@ pub const DB = struct {
         try restoreSnapshotStoreTo(alloc, snapshot_root, path, source_opts, null, io, cancellation, if (native_generation) |*manifest| manifest.value() else null, .{ .identity_preserving = expected_namespace });
         source_opts.open_mode = .query_readonly;
         source_opts.primary_only_readonly = true;
-        return try DB.open(alloc, path, source_opts);
+        var decoder = try DB.open(alloc, path, source_opts);
+        errdefer decoder.close();
+        const expected = if (native_generation) |*manifest| manifest.value().primary.row_policy_digest else null;
+        if (!std.meta.eql(expected, try decoder.restorePolicyDigest(alloc))) return error.RowPolicyCatalogChanged;
+        return decoder;
     }
 
     pub fn restoreSnapshotToDeferredRuntimeRepair(
@@ -39785,6 +40236,26 @@ pub const DB = struct {
         return self.local_execution.row_policy_gate.enterVerifiedPrincipal(&principal.value, now_seconds);
     }
 
+    /// Called with the admission lease held. A pinned graph snapshot cannot
+    /// confer its old authority to a new reader, even at the same schema.
+    pub fn captureDocumentPolicy(self: *DB, a: Allocator, schema: ?schema_registry_mod.SchemaView, opts: types.ScanOptions, cut: ?*CypherPinnedSnapshot) !?*row_policy_bundle_mod.ReadEvaluation {
+        if (cut) |pinned| {
+            const gate = &self.local_execution.row_policy_gate;
+            if (gate.currentPhase() != pinned.row_policy_phase or
+                gate.generation.load(.acquire) != pinned.row_policy_generation or
+                gate.catalog_epoch.load(.acquire) != pinned.row_policy_catalog_epoch) return error.RowPolicyCatalogChanged;
+        }
+        if (opts.row_policy_principal_proof.len == 0) return null;
+        const view = schema orelse return error.RowPolicyCatalogChanged;
+        if (view.storageMode() != .document or opts.privacy_status or opts.privacy_original) return error.RowPolicyUnsupported;
+        const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+        var principal = try self.verifyRowPolicyPrincipal(a, opts.row_policy_principal_proof, opts.row_policy_database, .read, now);
+        defer principal.deinit();
+        if (principal.value.purpose != .ordinary) return error.RowPolicyAuthenticationRequired;
+        const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+        return try bundle.captureReadEvaluationAtSchemaView(a, view, &principal.value);
+    }
+
     /// Apply the retained owner policy to a staged SQL postimage. The caller
     /// cannot use a storage lookup: this row may not exist in the captured cut.
     pub fn permitsCypherDocument(self: *DB, alloc: Allocator, document: std.json.Value, json_null_fields: []const []const u8, proof: []const u8, database: []const u8) !bool {
@@ -39802,6 +40273,7 @@ pub const DB = struct {
         const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
         var evaluation = try bundle.captureReadEvaluation(alloc, view.tableSchema().*, &principal.value);
         defer evaluation.deinit();
+        if (view.storageMode() == .document) return evaluation.permitsDocumentValue(alloc, document);
         const scalar = @import("../../sql/scalar.zig");
         const columns = view.tableSchema().relational_columns;
         const cells = try alloc.alloc(scalar.Datum, columns.len);
@@ -40877,7 +41349,15 @@ pub const DB = struct {
                 // intent below; that owner pages source-document replay after
                 // the write-capability barrier is released, so DDL remains
                 // O(groups) rather than O(corpus).
-                const refs = try self.replayGeneratedEnrichmentsFromStoredDocs(self.alloc);
+                const refs = if (cfg.kind == .full_text or cfg.kind == .graph) blk: {
+                    const generation = self.core.index_manager.writePlanGeneration();
+                    const path = try self.replayProducerNamesForIndexAlloc(self.alloc, cfg.name);
+                    defer {
+                        for (path) |name| self.alloc.free(name);
+                        self.alloc.free(path);
+                    }
+                    break :blk (try self.appendGeneratedEnrichmentsFromStoredDocs(self.alloc, path, false, generation)).generated_ref_count;
+                } else try self.replayGeneratedEnrichmentsFromStoredDocs(self.alloc);
                 if (refs == 0) {
                     const target_sequence = self.core.nextDerivedSequence();
                     try self.core.saveAppliedSequence(cfg.name, target_sequence);
@@ -41538,12 +42018,15 @@ pub const DB = struct {
                 try std.base64.standard.Decoder.decode(bytes, encoded);
                 break :blk bytes;
             } else null;
+            const producer_generation = self.core.index_manager.writePlanGeneration();
             const producers = try self.graphReplacementProducerNamesAlloc(a, job);
             var page = if (producers.len == 0)
                 GeneratedEnrichmentReplayPageResult{ .complete = true }
             else blk: {
                 try self.ensureGraphReplacementEnrichmentRuntime();
                 break :blk try self.appendGeneratedEnrichmentsFromStoredDocsPage(a, producers, true, producer_resume, 32, .{
+                    .catalog_generation = producer_generation,
+                    .select_producers = true,
                     .deadline_ns = @min(deadline orelse std.math.maxInt(u64), self.graphReplacementWorkNow() +| 100 * std.time.ns_per_ms),
                 });
             };
@@ -42523,6 +43006,7 @@ pub const DB = struct {
     ) !usize {
         if (std.mem.eql(u8, old_key, new_key)) return 0;
         if (new_key.len == 0) return error.InvalidGraphEdgeArtifact;
+        try @import("resolver_domain.zig").requireRedirect(old_key, new_key);
         var policy = try self.local_execution.row_policy_gate.enterRaw();
         defer policy.release();
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
@@ -44132,6 +44616,7 @@ pub const DB = struct {
         deadline_ns: ?u64,
     ) !void {
         if (sequence == 0) return;
+        if (!self.stable_address) self.bindContextOwner();
         if (self.enrichment_runtime) |runtime| {
             if (!self.local_execution.optional_runtime_workers_enabled) {
                 if (deadline_ns == null and cancellation.ptr == null) {
@@ -45348,7 +45833,7 @@ pub const DB = struct {
             if (!item.dispatch_complete and plan.plan().generated_templates.len != 0) {
                 const requests = try dispatch.prepare(plan.plan().generated_templates, item.next_template, item.document, &refs);
                 var ctx = self.batchContext();
-                _ = try appendDerivedBatchRecordContextWithWork(&ctx, .{ .generated_enrichment_refs = requests.items }, false, .{
+                _ = try appendDerivedBatchRecordContextWithWork(&ctx, .{ .generated_enrichment_refs = requests.items }, .{
                     .authority = page.authority,
                     .item = item,
                     .plan_generation = plan.generation(),
@@ -45365,7 +45850,7 @@ pub const DB = struct {
                 const required: RequiredProducerDispatch = .{ .authority = page.authority, .item = item, .plan_generation = plan.generation(), .page = requests.progress, .retry_round = round.number };
                 if (requests.items.len != 0) {
                     var ctx = self.batchContext();
-                    _ = try appendDerivedBatchRecordContextWithWork(&ctx, .{ .generated_enrichment_refs = requests.items }, false, required);
+                    _ = try appendDerivedBatchRecordContextWithWork(&ctx, .{ .generated_enrichment_refs = requests.items }, required);
                 } else {
                     // No empty replay record for an already accepted page.
                     // This advances scheduling only, not completion credit.
@@ -45419,7 +45904,9 @@ pub const DB = struct {
         }
         const parent = plan.plan().generated_templates[ordinal];
         const wake: enrichment_types.GeneratedEnrichmentRef = .{ .kind = parent.kind, .index_name = parent.index_name, .artifact_name = parent.artifact_name, .embedding_name = parent.embedding_name, .doc_key = admission.page.document };
-        const sequence = try appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .generated_enrichment_refs = (&wake)[0..1] }, false, null, .{ .admission = admission, .root = self.root_incarnation, .plan_generation = plan.generation() });
+        const sequence = try appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .generated_enrichment_refs = (&wake)[0..1] }, .{
+            .unit_work = .{ .admission = admission, .root = self.root_incarnation, .plan_generation = plan.generation() },
+        });
         self.executor.notifySequence(sequence);
         if (self.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
         return sequence;
@@ -45905,6 +46392,7 @@ pub const DB = struct {
     }
 
     fn runUntilIdleWithReplayDrainOptions(self: *DB, options: ReplayDrainOptions) !void {
+        if (!self.stable_address) self.bindContextOwner();
         _ = try self.retryPortableRuntimeActivationIfNeeded();
         // A managed-admission materialization can be left pending by
         // `recoverCommittedIndexAdmission` when an index's activation commit
@@ -48609,17 +49097,14 @@ pub const DB = struct {
     }
 
     const StoredGeneratedReplayBatch = struct {
-        writes: []types.BatchWrite = &.{},
+        documents: [][]const u8 = &.{},
         extracted: []mapper.ExtractedWrite = &.{},
         next_lower: ?[]u8 = null,
         complete: bool = true,
 
         pub fn deinit(self: *@This(), alloc: Allocator) void {
-            for (self.writes) |write| {
-                alloc.free(@constCast(write.key));
-                alloc.free(@constCast(write.value));
-            }
-            if (self.writes.len > 0) alloc.free(self.writes);
+            for (self.documents) |document| alloc.free(document);
+            if (self.documents.len > 0) alloc.free(self.documents);
             for (self.extracted) |*item| item.deinit(alloc);
             if (self.extracted.len > 0) alloc.free(self.extracted);
             if (self.next_lower) |buf| alloc.free(buf);
@@ -48628,12 +49113,21 @@ pub const DB = struct {
     };
 
     const GeneratedEnrichmentReplayScanOptions = struct {
+        // Capture before resolving the producer names. A catalog change
+        // while scanning must not pair an old path with newer templates.
+        catalog_generation: ?u64 = null,
+        select_producers: bool = false,
+        receipt_index: ?[]const u8 = null,
         // Source recovery must advance a physical key even when a cold read
         // consumes its soft time slice before the first visitor is called.
         min_records_before_deadline: usize = 0,
         max_records: usize = 4096,
         max_bytes: usize = 4 * 1024 * 1024,
         deadline_ns: ?u64 = null,
+
+        fn keysOnly(self: @This()) bool {
+            return self.select_producers or self.receipt_index != null;
+        }
     };
 
     fn collectStoredGeneratedReplayBatch(
@@ -48654,22 +49148,18 @@ pub const DB = struct {
             records: usize = 0,
             bytes: usize = 0,
             yielded: bool = false,
-            writes: std.ArrayListUnmanaged(types.BatchWrite) = .empty,
+            documents: std.ArrayListUnmanaged([]const u8) = .empty,
             extracted: std.ArrayListUnmanaged(mapper.ExtractedWrite) = .empty,
             last_store_key: std.ArrayList(u8) = .empty,
 
             fn deinitPartial(state: *@This()) void {
-                for (state.writes.items) |write| {
-                    state.alloc.free(@constCast(write.key));
-                    state.alloc.free(@constCast(write.value));
-                }
-                state.writes.deinit(state.alloc);
+                for (state.documents.items) |document| state.alloc.free(document);
+                state.documents.deinit(state.alloc);
                 for (state.extracted.items) |*item| item.deinit(state.alloc);
                 state.extracted.deinit(state.alloc);
             }
 
-            fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-                const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            fn scanEntry(state: *@This(), key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
                 if (state.options.deadline_ns) |end| if (state.records >= state.options.min_records_before_deadline and state.database.graphReplacementWorkNow() >= end) {
                     state.yielded = true;
                     return .stop;
@@ -48681,27 +49171,67 @@ pub const DB = struct {
                 // rows. Empty document pages still make durable progress.
                 state.last_store_key.clearRetainingCapacity();
                 try state.last_store_key.appendSlice(state.alloc, key);
-                if (state.writes.items.len >= state.limit or state.records >= state.options.max_records or state.bytes >= state.options.max_bytes) {
+                if (state.documents.items.len >= state.limit or state.records >= state.options.max_records or state.bytes >= state.options.max_bytes) {
                     state.yielded = true;
                     return .stop;
                 }
                 return .@"continue";
             }
 
+            // Vector replay needs source values, but no replay needs an
+            // artifact payload. Never follow external references. Seek past
+            // each owner's tail, including resumes from older scanners.
+            fn scan(state: *@This(), start: []const u8, exclusive: bool, end: []const u8) !void {
+                var txn = try state.database.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+                defer txn.abort();
+                var cursor = if (state.options.keysOnly())
+                    try txn.openPhysicalKeyCursorAdapter()
+                else
+                    try txn.openPhysicalCursorAdapter();
+                defer cursor.close();
+                cursor.setUpperBound(end);
+                var successor = std.ArrayList(u8).empty;
+                defer successor.deinit(state.alloc);
+                var row = try cursor.seekAtOrAfter(start);
+                while (row) |entry| {
+                    if (std.mem.order(u8, entry.key, end) != .lt) break;
+                    if (!exclusive or !std.mem.eql(u8, entry.key, start)) {
+                        if (try state.scanEntry(entry.key, if (state.options.keysOnly()) "" else entry.value) == .stop) break;
+                    }
+                    // A TTL can precede the relational primary. Only skip
+                    // once the key is beyond both supported row kinds.
+                    const term = internal_keys.findComponentTerminator(entry.key, 1) orelse {
+                        row = try cursor.next();
+                        continue;
+                    };
+                    row = if (entry.key.len > term + 2 and entry.key[term + 2] > internal_keys.relational_row_kind)
+                        try cursor.seekAtOrAfter(try internal_keys.documentPrefixSuccessor(state.alloc, &successor, entry.key))
+                    else
+                        try cursor.next();
+                }
+            }
+
             fn appendDocument(state: *@This(), key: []const u8, value: []const u8) !void {
                 const raw_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.alloc, key)) orelse return;
                 errdefer state.alloc.free(raw_key);
-                const raw_value = try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value);
-                errdefer state.alloc.free(raw_value);
+                if (state.options.keysOnly()) {
+                    try state.documents.append(state.alloc, raw_key);
+                    return;
+                }
+                // The mapper owns its logical JSON. Borrow ordinary documents
+                // directly and release a decoded relational row at this visit.
+                const decoded = if (internal_keys.isRelationalRowKey(key))
+                    try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value)
+                else
+                    null;
+                defer if (decoded) |bytes| state.alloc.free(bytes);
+                const raw_value = decoded orelse value;
                 state.bytes +|= raw_value.len;
                 var extracted = try mapper.extractWrite(state.alloc, raw_key, raw_value);
                 errdefer extracted.deinit(state.alloc);
-                try state.writes.ensureUnusedCapacity(state.alloc, 1);
+                try state.documents.ensureUnusedCapacity(state.alloc, 1);
                 try state.extracted.ensureUnusedCapacity(state.alloc, 1);
-                state.writes.appendAssumeCapacity(.{
-                    .key = raw_key,
-                    .value = raw_value,
-                });
+                state.documents.appendAssumeCapacity(raw_key);
                 state.extracted.appendAssumeCapacity(extracted);
             }
         };
@@ -48712,23 +49242,19 @@ pub const DB = struct {
         const upper = (try internal_keys.documentRangeUpperAlloc(alloc, "")) orelse return error.InvalidArgument;
         defer alloc.free(upper);
         // Old persisted cursors may already have crossed the document domain.
-        if (std.mem.order(u8, lower, upper) == .lt)
-            try self.core.store.scanWithContext(lower, upper, .{ .lower_exclusive = lower_exclusive }, &state, ScanState.scanEntry);
+        if (std.mem.order(u8, lower, upper) == .lt) try state.scan(lower, lower_exclusive, upper);
 
         var next_lower: ?[]u8 = null;
         if (state.last_store_key.items.len > 0) next_lower = try state.last_store_key.toOwnedSlice(alloc);
         errdefer if (next_lower) |key| alloc.free(key);
-        const writes = try state.writes.toOwnedSlice(alloc);
+        const documents = try state.documents.toOwnedSlice(alloc);
         errdefer {
-            for (writes) |write| {
-                alloc.free(@constCast(write.key));
-                alloc.free(@constCast(write.value));
-            }
-            alloc.free(writes);
+            for (documents) |document| alloc.free(document);
+            alloc.free(documents);
         }
 
         return .{
-            .writes = writes,
+            .documents = documents,
             .extracted = try state.extracted.toOwnedSlice(alloc),
             .next_lower = next_lower,
             .complete = !state.yielded,
@@ -48753,6 +49279,201 @@ pub const DB = struct {
         }
     };
 
+    fn replayProducerNamesForIndexAlloc(self: *DB, a: Allocator, index: []const u8) ![][]u8 {
+        const manager = self.core.index_manager;
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        return manager.artifactProducerNamesForIndexAlloc(a, index);
+    }
+
+    const ProducerOrdinals = std.StringHashMapUnmanaged(usize);
+
+    /// Pin one recipe and read cut per bounded page, never across journal
+    /// publication or inference. Ordinary catalog builds still need all rows.
+    fn receiptReplayRows(self: *DB, alloc: Allocator, a: Allocator, index: []const u8, documents: []const []const u8, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, ordinals: *const ProducerOrdinals) ![][]bool {
+        const manager = self.core.index_manager;
+        const readiness = @import("artifact_producer_readiness.zig");
+        const generation, const sources, const paths = blk: {
+            manager.catalog_mutex.lockShared();
+            defer manager.catalog_mutex.unlockShared();
+            if (manager.writePlanGeneration() != plan.generation) return error.EnrichmentSourceChanged;
+            const sources = try manager.artifactSourceNamesForIndexAlloc(a, index);
+            if (sources.len == 0) return error.ArtifactCatalogDrift;
+            const paths = try a.alloc([]const []const u8, sources.len);
+            for (sources, paths) |source, *path| path.* = try manager.artifactProducerNamesForArtifactsAlloc(a, &.{source});
+            break :blk .{ manager.coverageGenerationForIndex(index) orelse return error.IndexNotFound, sources, paths };
+        };
+        const prefixes = try a.alloc([]const u8, sources.len);
+        const selected = try a.alloc([]const usize, sources.len);
+        var longest: usize = 0;
+        for (sources, paths, prefixes, selected) |source, path, *prefix, *outputs| {
+            const scope = try readiness.localScopeAllocWithBudget(a, index, source, plan, null);
+            prefix.* = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(a, scope, generation);
+            longest = @max(longest, prefix.len);
+            // Resolve the transitive path once. Missing sources may share
+            // prerequisites and repeat on every document in the page.
+            const ids = try a.alloc(usize, path.len);
+            var count: usize = 0;
+            for (path) |name| {
+                ids[count] = ordinals.get(name) orelse continue;
+                count += 1;
+            }
+            outputs.* = ids[0..count];
+        }
+        const rows = try a.alloc([]bool, documents.len);
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        if (try @import("artifact_publication.zig").authority(&read) != null) return error.ArtifactCatalogDrift;
+        const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+        const revision = readiness.local_receipt_revision_prefix;
+        var key = std.ArrayList(u8).empty;
+        defer key.deinit(scratch);
+        for (documents, rows) |document, *row| {
+            row.* = &.{};
+            var proof = readiness.LocalReceiptCheck{ .document = document };
+            // All scopes end in the same escaped document. Write it once
+            // and right-align each prefix in a single reusable buffer.
+            const offset = revision.len + longest;
+            try key.resize(scratch, offset + internal_keys.encodedComponentLen(document));
+            _ = internal_keys.encodeComponent(key.items[offset..], document);
+            for (prefixes, selected) |prefix, ids| {
+                if (ids.len == 0) continue;
+                const revision_key = key.items[longest - prefix.len ..];
+                const marker = revision_key[revision.len..];
+                @memcpy(marker[0..prefix.len], prefix);
+                if (read.get(marker)) |raw| {
+                    _ = std.meta.stringToEnum(DerivedCoverageOutcome, raw) orelse return error.InvalidDerivedCoverageOutcome;
+                    @memcpy(revision_key[0..revision.len], revision);
+                    if (try proof.current(scratch, &read, revision_key)) continue;
+                } else |err| if (err != error.NotFound) return err;
+                if (row.len == 0) {
+                    row.* = try a.alloc(bool, ordinals.count());
+                    @memset(row.*, false);
+                }
+                for (ids) |id| row.*[id] = true;
+            }
+        }
+        return rows;
+    }
+
+    /// All replay records borrow the row keys and one immutable catalog
+    /// through synchronous encoding. Only ordinary replay needs vector fields.
+    fn appendStoredReplayBatch(
+        self: *DB,
+        alloc: Allocator,
+        stored: StoredGeneratedReplayBatch,
+        names: []const []const u8,
+        skip_terminally_covered: bool,
+        options: GeneratedEnrichmentReplayScanOptions,
+    ) !GeneratedEnrichmentReplayAppendResult {
+        const manager = self.core.index_manager;
+        if (options.catalog_generation) |generation| if (manager.writePlanGeneration() != generation) return error.EnrichmentSourceChanged;
+        if (stored.documents.len == 0) return .{};
+        var page = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+        defer page.deinit();
+        const a = page.allocator();
+        var pin = try manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        const view = pin.plan();
+        if (options.catalog_generation) |generation| if (view.generation != generation) return error.EnrichmentSourceChanged;
+        const scoped = options.keysOnly();
+        var ordinals = ProducerOrdinals.empty;
+        if (scoped) {
+            try ordinals.ensureTotalCapacity(a, @intCast(names.len));
+            for (names) |name| {
+                const id = ordinals.count();
+                const slot = ordinals.getOrPutAssumeCapacity(name);
+                if (!slot.found_existing) slot.value_ptr.* = id;
+            }
+        }
+        const recovery = if (options.receipt_index) |index| try self.receiptReplayRows(alloc, a, index, stored.documents, view, &ordinals) else null;
+        const Ref = enrichment_types.GeneratedEnrichmentRef;
+        const Output = struct {
+            ordinal: usize,
+            producer: usize = 0,
+            ref: Ref,
+            markers: []const []const u8 = &.{},
+        };
+        var outputs = std.ArrayListUnmanaged(Output).empty;
+        // Resolve each selected output and its vector generations once per
+        // page. Nothing borrowed from the mutable catalog enters a store read.
+        for (view.generated_templates, 0..) |template, ordinal| {
+            const output = enrichment_types.generatedOutputName(template);
+            const producer = if (scoped) ordinals.get(output) orelse continue else 0;
+            if (scoped) {
+                if (template.kind == .asset) {
+                    const plan = if (view.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+                    for (names) |name| {
+                        const child = plan.unit_children.get(name) orelse continue;
+                        if (!std.mem.eql(u8, plan.nodes[child].upstream, output)) continue;
+                        try outputs.append(a, .{ .ordinal = ordinal, .producer = ordinals.get(name).?, .ref = .{ .kind = .chunk_text, .index_name = name, .artifact_name = name, .doc_key = "" } });
+                    }
+                }
+            } else if (!generatedRequestMatchesForcedArtifact(names, template)) continue;
+            try outputs.append(a, .{ .ordinal = ordinal, .producer = producer, .ref = .{
+                .kind = template.kind,
+                .index_name = template.index_name,
+                .artifact_name = template.artifact_name,
+                .embedding_name = template.embedding_name,
+                .doc_key = "",
+            } });
+        }
+        const probe = !scoped and skip_terminally_covered;
+        if (probe) {
+            manager.catalog_mutex.lockShared();
+            defer manager.catalog_mutex.unlockShared();
+            if (manager.writePlanGeneration() != view.generation) return error.EnrichmentSourceChanged;
+            for (outputs.items) |*output| {
+                const template = view.generated_templates[output.ordinal];
+                const indexes = switch (template.kind) {
+                    .dense_embedding, .sparse_embedding => template.consumer_indexes,
+                    .chunk_text, .asset => try manager.vectorIndexesDependingOnArtifact(a, requestArtifactName(template)),
+                };
+                const markers = try a.alloc([]const u8, indexes.len);
+                for (indexes, markers) |index, *prefix| {
+                    const generation = manager.coverageGenerationForIndex(index) orelse return error.EnrichmentSourceChanged;
+                    prefix.* = try internal_keys.derivedCoverageOutcomeMarkerPrefixAlloc(a, index, generation);
+                }
+                output.markers = markers;
+            }
+        }
+        var refs = std.ArrayListUnmanaged(Ref).empty;
+        {
+            var read = if (probe) try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
+            defer if (read) |*txn| txn.abort();
+            const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+            var supplied = std.ArrayListUnmanaged([]const u8).empty;
+            defer supplied.deinit(scratch);
+            var key = std.ArrayList(u8).empty;
+            for (stored.documents, 0..) |document, i| {
+                if (recovery) |rows| if (rows[i].len == 0) continue;
+                const raw = if (scoped) null else (try stored.extracted[i].logicalJson()) orelse continue;
+                const row = if (raw) |json| try view.storedReplayInputs(scratch, json, &stored.extracted[i], null, &supplied) else null;
+                for (outputs.items) |output| {
+                    if (recovery) |rows| if (!rows[i][output.producer]) continue;
+                    const template = view.generated_templates[output.ordinal];
+                    if (!enrichment_types.appliesToDocument(template, document)) continue;
+                    if (row) |input| {
+                        if (!view.generatedTemplateRequired(input, output.ordinal)) continue;
+                        if (try @import("artifact_seeds.zig").pendingMappingUnsatisfied(scratch, template.seed_mapping_json, raw.?)) continue;
+                        if (output.markers.len != 0 and try replayMarkersPresent(a, &read.?, &key, output.markers, document)) continue;
+                    }
+                    var ref = output.ref;
+                    ref.doc_key = document;
+                    try refs.append(a, ref);
+                }
+            }
+        }
+        if (view.generation != manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
+        if (refs.items.len == 0) return .{};
+        const payload = try change_journal_mod.prepareProducerReplay(&page, refs.items, if (scoped) .{ .producers = options.receipt_index } else .document);
+        var ctx = self.batchContext();
+        const sequence = try appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .generated_enrichment_refs = refs.items }, .{
+            .replay = .{ .manager = manager, .generation = view.generation, .payload = payload },
+        });
+        return .{ .generated_ref_count = refs.items.len, .target_sequence = sequence };
+    }
+
     fn appendGeneratedEnrichmentsFromStoredDocsPage(
         self: *DB,
         alloc: Allocator,
@@ -48771,15 +49492,9 @@ pub const DB = struct {
         var replay_batch = try self.collectStoredGeneratedReplayBatch(alloc, lower, resume_key != null, limit, options);
         defer replay_batch.deinit(alloc);
 
-        var pending_batch = derived_types.DerivedBatch{};
-        defer derived_types.deinitDerivedBatch(self.alloc, &pending_batch);
-        try appendGeneratedEnrichments(self, &pending_batch, .{
-            .writes = replay_batch.writes,
-            .sync_level = .write,
-        }, replay_batch.extracted, force_generated_artifact_names, skip_terminally_covered);
-        var target_sequence: u64 = 0;
-        if (pending_batch.generated_enrichment_refs.len != 0) {
-            target_sequence = try appendDerivedBatchRecord(self, pending_batch);
+        const appended = try self.appendStoredReplayBatch(alloc, replay_batch, force_generated_artifact_names, skip_terminally_covered, options);
+        const target_sequence = appended.target_sequence;
+        if (target_sequence != 0) {
             self.executor.notifySequence(target_sequence);
             if (self.enrichment_runtime) |runtime| runtime.notifySequence(target_sequence);
             self.notifyResolverReplayRuntimes(target_sequence);
@@ -48794,9 +49509,9 @@ pub const DB = struct {
             break :blk key;
         };
         return .{
-            .generated_ref_count = pending_batch.generated_enrichment_refs.len,
+            .generated_ref_count = appended.generated_ref_count,
             .target_sequence = target_sequence,
-            .documents_scanned = replay_batch.writes.len,
+            .documents_scanned = replay_batch.documents.len,
             .next_resume_key = next_resume_key,
             .complete = complete,
         };
@@ -48807,6 +49522,7 @@ pub const DB = struct {
         alloc: Allocator,
         force_generated_artifact_names: []const []const u8,
         skip_terminally_covered: bool,
+        scope_generation: ?u64,
     ) !GeneratedEnrichmentReplayAppendResult {
         if (self.enrichment_runtime == null) return .{};
 
@@ -48817,38 +49533,34 @@ pub const DB = struct {
         defer alloc.free(lower);
         var lower_exclusive = false;
 
+        const generation = scope_generation orelse self.core.index_manager.writePlanGeneration();
         var generated_ref_count: usize = 0;
         var latest_sequence: u64 = 0;
+        // Earlier pages remain durable if the catalog changes mid-scan.
+        defer if (latest_sequence != 0) {
+            self.executor.notifySequence(latest_sequence);
+            if (self.enrichment_runtime) |runtime| runtime.notifySequence(latest_sequence);
+            self.notifyResolverReplayRuntimes(latest_sequence);
+        };
         while (true) {
-            var replay_batch = try self.collectStoredGeneratedReplayBatch(alloc, lower, lower_exclusive, chunk_size, .{
-                .max_records = std.math.maxInt(usize),
-                .max_bytes = std.math.maxInt(usize),
-            });
+            const options = GeneratedEnrichmentReplayScanOptions{
+                .catalog_generation = generation,
+                .select_producers = scope_generation != null,
+            };
+            var replay_batch = try self.collectStoredGeneratedReplayBatch(alloc, lower, lower_exclusive, chunk_size, options);
             defer replay_batch.deinit(alloc);
-            if (replay_batch.writes.len == 0) break;
+            const appended = try self.appendStoredReplayBatch(alloc, replay_batch, force_generated_artifact_names, skip_terminally_covered, options);
+            generated_ref_count += appended.generated_ref_count;
+            if (appended.target_sequence != 0) latest_sequence = appended.target_sequence;
 
-            var pending_batch = derived_types.DerivedBatch{};
-            defer derived_types.deinitDerivedBatch(self.alloc, &pending_batch);
-            try appendGeneratedEnrichments(self, &pending_batch, .{
-                .writes = replay_batch.writes,
-                .sync_level = .write,
-            }, replay_batch.extracted, force_generated_artifact_names, skip_terminally_covered);
-            if (pending_batch.generated_enrichment_refs.len != 0) {
-                generated_ref_count += pending_batch.generated_enrichment_refs.len;
-                const sequence = try appendDerivedBatchRecord(self, pending_batch);
-                latest_sequence = @max(latest_sequence, sequence);
-            }
-
-            const next_lower = replay_batch.next_lower orelse break;
+            // An artifact-only page can exhaust either bound. Stop only
+            // when the physical scan reaches the end of the document range.
+            if (replay_batch.complete) break;
+            const next_lower = replay_batch.next_lower orelse return error.InvalidInternalUserKey;
             replay_batch.next_lower = null;
             alloc.free(lower);
             lower = next_lower;
             lower_exclusive = true;
-        }
-        if (latest_sequence != 0) {
-            self.executor.notifySequence(latest_sequence);
-            if (self.enrichment_runtime) |runtime| runtime.notifySequence(latest_sequence);
-            self.notifyResolverReplayRuntimes(latest_sequence);
         }
         return .{
             .generated_ref_count = generated_ref_count,
@@ -48858,7 +49570,7 @@ pub const DB = struct {
 
     pub fn replayGeneratedEnrichmentsFromStoredDocs(self: *DB, alloc: Allocator) !usize {
         if (comptime storage_engine.enabled) return storage_engine.call("replayGeneratedEnrichmentsFromStoredDocs", .{ self, alloc });
-        return (try self.appendGeneratedEnrichmentsFromStoredDocs(alloc, &.{}, true)).generated_ref_count;
+        return (try self.appendGeneratedEnrichmentsFromStoredDocs(alloc, &.{}, true, null)).generated_ref_count;
     }
 
     pub fn reprocessGeneratedEnrichmentFromStoredDocs(
@@ -48877,9 +49589,9 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("reprocessGeneratedEnrichmentFromStoredDocsWithProgress", .{ self, alloc, artifact_name });
         if (artifact_name) |name| {
             const force_artifacts = [_][]const u8{name};
-            return try self.appendGeneratedEnrichmentsFromStoredDocs(alloc, &force_artifacts, false);
+            return try self.appendGeneratedEnrichmentsFromStoredDocs(alloc, &force_artifacts, false, null);
         }
-        return try self.appendGeneratedEnrichmentsFromStoredDocs(alloc, &.{}, false);
+        return try self.appendGeneratedEnrichmentsFromStoredDocs(alloc, &.{}, false, null);
     }
 
     fn waitForSyncLevel(self: *DB, sync_level: types.SyncLevel, sequence: u64, sync_targets: ManagedSyncTargets) !void {
@@ -49516,6 +50228,13 @@ pub const DB = struct {
             // but is neither corruption nor degraded service.
             item.backfill_active = intent.phase != .terminal;
             item.repair_degraded = false;
+            if (item.kind == .full_text) {
+                // Recheck after the versioned proof publication. A concurrent
+                // fence or a newer repair revision can reject the proof.
+                item.serving_snapshot_ready = generation_installed and
+                    self.observeResidentIndexAdmission(alloc, item.name, durable) == .admitted;
+                item.index_repair_active_generation_serviceable = item.serving_snapshot_ready;
+            }
         } else switch (intent.trigger) {
             .incomplete_bulk_publish,
             .text_projection_upgrade,
@@ -49965,6 +50684,33 @@ pub const DB = struct {
             null;
     }
 
+    // A fresh stats capture bypasses the cached lifecycle overlay. Sample
+    // the native generation in both paths, after replay, repair and serving
+    // admission are known, while still inside the same shared apply guard.
+    fn samplePostingFrontierLocked(self: *DB, item: *types.DBIndexStats) void {
+        item.dense_posting_frontier = null;
+        if (item.kind != .dense_vector or item.load_error != null) return;
+        const entry = self.core.denseIndex(item.name) orelse return;
+        const frontier = entry.index.postingFrontier() orelse return;
+        const can_serve = item.serving_snapshot_ready and !item.dense_vector_projection_pending and
+            !item.repair_degraded and frontier.applied == item.replay_applied_sequence;
+        item.dense_posting_frontier = .{
+            .durable = frontier.durable,
+            .applied = frontier.applied,
+            .searchable = if (can_serve) frontier.searchable else null,
+            .consolidated = frontier.consolidated,
+            .layout = .{
+                .segments = frontier.segments,
+                .overlay_depth = frontier.overlay_depth,
+                .debt_leaves = frontier.debt.leaves,
+                .debt_chunks = frontier.debt.chunks,
+                .debt_runs = frontier.debt.runs,
+                .checkpoint_generation = frontier.checkpoint_generation,
+                .scan_verified = if (frontier.checkpoint_generation != null) frontier.scan_verified else null,
+            },
+        };
+    }
+
     fn overlayRuntimeStatusLifecycleFromSnapshot(self: *DB, runtime_stats: *types.DBStats) void {
         for (runtime_stats.indexes) |*item| {
             const dense_catch_up = denseCatchUpAffectsIndex(item.*, runtime_stats.async_indexing.dense_catch_up);
@@ -50014,22 +50760,27 @@ pub const DB = struct {
                 if (!item.backfill_active and item.replay_target_sequence > 0) item.backfill_progress = 1.0;
             }
             normalizeReplayStatusFromDurableCheckpoint(item);
-            if (item.kind == .dense_vector and
-                self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(item.name) and
-                !self.core.index_manager.vectorBlockReadyForDenseIndexAtSequence(
-                    item.name,
-                    item.replay_applied_sequence,
-                    dense_vector_active_count,
-                ))
-            {
+            // Refresh both transitions under the apply guard. A cached
+            // pending bit must not outlive a live generation certificate.
+            // Keep existing blockers if the resident index disappeared.
+            if (item.kind == .dense_vector and self.core.denseIndex(item.name) != null) {
+                item.dense_vector_projection_pending =
+                    self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(item.name) and
+                    !self.core.index_manager.vectorBlockReadyForDenseIndexAtSequence(
+                        item.name,
+                        item.replay_applied_sequence,
+                        dense_vector_active_count,
+                    );
+            }
+            if (item.kind == .dense_vector and item.dense_vector_projection_pending) {
                 // When the native exact-vector projection is enabled it is
                 // part of query readiness, not best-effort maintenance. Apply
                 // this after replay normalization so it cannot be overwritten
                 // by an otherwise-clean durable generation.
                 item.backfill_active = true;
                 item.backfill_progress = @min(item.backfill_progress, 0.999);
-                item.dense_vector_projection_pending = true;
             }
+            item.dense_posting_frontier = null;
             for (item.source_replay) |*source| {
                 source.published_sequence = @max(source.published_sequence, item.replay_applied_sequence);
                 source.target_sequence = @max(source.target_sequence, source.published_sequence);
@@ -50189,7 +50940,7 @@ pub const DB = struct {
                     }
                 },
             }
-            if (item.kind == .dense_vector or item.kind == .sparse_vector) {
+            if (item.kind == .full_text or item.kind == .dense_vector or item.kind == .sparse_vector) {
                 // Live cardinality and cached readiness are not one observation.
                 // A shadow may now be installed but still gated by validation.
                 // Refresh durable lifecycle and the query gate with the counts.
@@ -50199,7 +50950,15 @@ pub const DB = struct {
                     self.async_context.index_repair_state_corrupt.load(.acquire),
                     item,
                 );
-                item.serving_snapshot_ready = self.vectorServingSnapshotReady(stats_alloc, item, if (repairs) |*state| state else null);
+                if (item.kind == .full_text) {
+                    if (item.index_lifecycle_work_class == .initial_build) {
+                        const cfg = self.core.index_manager.get(item.name) orelse return error.IndexNotFound;
+                        item.serving_snapshot_ready = try self.requiredSqlIndexReadyForReport(stats_alloc, cfg.*, item.serving_snapshot_ready);
+                    }
+                } else {
+                    item.serving_snapshot_ready = self.vectorServingSnapshotReady(stats_alloc, item, if (repairs) |*state| state else null);
+                    self.samplePostingFrontierLocked(item);
+                }
             }
             for (item.source_replay) |*source| {
                 source.target_sequence = try self.artifactSourceTargetSequence(
@@ -51535,6 +52294,10 @@ pub const DB = struct {
         if (next.phase == .canceled) return error.RestoreStagingCanceled;
         if (next.phase == .reserved) return error.RestoreStagingInProgress;
         if (next.phase != .importing) return .{ .arena = arena, .phase = next.phase, .batch = null };
+        const required = try source.restorePolicyDigest(owned);
+        if (next.required_row_policy != null and !std.meta.eql(next.required_row_policy, required))
+            return error.RestoreStagingScopeChanged;
+        next.required_row_policy = required;
         if (!next.source_generation_proofs_complete) {
             const portable = @import("../portable_backup.zig");
             var bootstrap = (try self.readRestoreStagingBootstrap(alloc)) orelse return error.RestoreSourceProofMissing;
@@ -51943,10 +52706,36 @@ pub const DB = struct {
                 try @import("relational/integrity/activation.zig").requireReady(&txn, catalog);
             }
         }
+        // Bind the target watermark after all imported revisions have been
+        // installed. A restored grant must be reissued above this boundary.
+        if (phase == .validated and next.scope.rewrite == null and next.scope.population == null and
+            self.core.table_catalog.storage_mode == .document and next.rows != 0)
+        {
+            const floor_bytes = txn.get(ttl_mod.document_version_watermark_key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (floor_bytes) |bytes| {
+                if (bytes.len != 8) return error.InvalidTimestamp;
+                next.restored_document_version = std.mem.readInt(u64, bytes[0..8], .little);
+            }
+        }
         next.phase = phase;
         const encoded = try next.encode(alloc);
         defer alloc.free(encoded);
         try txn.put(staging.key, encoded);
+        // Publish the receipt and block raw access in the same durable step.
+        // No source authority or apply counters cross the identity boundary.
+        const quarantine = phase == .published and next.required_row_policy != null;
+        var catalog_after = self.core.table_catalog;
+        if (quarantine) {
+            if (catalog_after.row_policy_phase != .disabled) return error.RowPolicyCatalogChanged;
+            catalog_after.row_policy_phase = .preparing;
+            catalog_after.restore_policy_required = true;
+            catalog_after.generation +|= 1;
+            const bytes = try catalog_after.encodeDurable();
+            try txn.put(table_catalog_mod.key, bytes.slice());
+        }
         try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
         if (replication_lsn) |lsn| {
             var buffer: [replication_applied_lsn_value_len]u8 = undefined;
@@ -51960,6 +52749,10 @@ pub const DB = struct {
         }
         try txn.commit();
         txn_open = false;
+        if (quarantine) {
+            try self.local_execution.row_policy_gate.beginPreparing(.disabled);
+            self.core.table_catalog = catalog_after;
+        }
         self.local_execution.restore_staging_required.store(next.phase != .published, .release);
         self.local_execution.materialized_view_read_only.store(next.phase == .published and if (next.scope.population) |capture| capture.materialized_view_id != null else false, .release);
         try self.core.store.sync(true);
@@ -52234,20 +53027,20 @@ pub const DB = struct {
         return identity_stats;
     }
 
-    fn requiredSqlIndexReadyForReport(self: *DB, alloc: Allocator, cfg: types.IndexConfig) !bool {
-        if (cfg.coverage_generation == 0) return false;
-        const config_hash = cfg.coverage_config_fingerprint orelse return false;
-        var view = self.core.acquireSchemaView() orelse return false;
+    fn requiredSqlIndexReadyForReport(self: *DB, alloc: Allocator, cfg: types.IndexConfig, ordinary: bool) !bool {
+        var view = self.core.acquireSchemaView() orelse return ordinary;
         defer view.release();
-        const validator = view.validator() orelse return false;
-        const declarations = validator.schema.sql_view_requirements orelse return false;
+        const validator = view.validator() orelse return ordinary;
+        const declarations = validator.schema.sql_view_requirements orelse return ordinary;
         const declared = for (declarations.value) |declaration| {
             for (declaration.required_indexes) |name| {
                 if (std.mem.eql(u8, name, cfg.name)) break;
             } else continue;
             break true;
         } else false;
-        if (!declared) return false;
+        if (!declared) return ordinary;
+        if (cfg.coverage_generation == 0) return false;
+        const config_hash = cfg.coverage_config_fingerprint orelse return false;
 
         self.failIfIndexQuarantined(cfg.name) catch return false;
         const guard = @import("../../common/sql_view_index_requirement.zig").Requirement{
@@ -52450,7 +53243,7 @@ pub const DB = struct {
             var serving_observed = false;
             switch (cfg.kind) {
                 .full_text => {
-                    item.serving_snapshot_ready = try self.requiredSqlIndexReadyForReport(alloc, cfg);
+                    item.serving_snapshot_ready = try self.requiredSqlIndexReadyForReport(alloc, cfg, item.serving_snapshot_ready);
                     if (self.core.textIndex(cfg.name)) |entry| {
                         const text_snapshot = entry.acquireSnapshot();
                         defer text_snapshot.release();
@@ -52572,6 +53365,7 @@ pub const DB = struct {
             // runtimes. A quarantined index has no worker that can make that
             // progress, so its terminal load state must take precedence.
             if (item.load_error != null) applyTerminalLoadFailureStatus(&item);
+            self.samplePostingFrontierLocked(&item);
             any_index_repair_degraded = any_index_repair_degraded or item.repair_degraded;
             if (trace) |t| t.next("stamp");
             self.stampIndexObservation(cfg, &item, if (durable_index_repairs) |*state| state else null, serving_observed);
@@ -52729,7 +53523,7 @@ pub const DB = struct {
             item.repair_degraded = item.repair_degraded or !index_repair_summary.ready or item.repair_issue_count != 0;
             switch (cfg.kind) {
                 .full_text => {
-                    item.serving_snapshot_ready = try self.requiredSqlIndexReadyForReport(alloc, cfg);
+                    item.serving_snapshot_ready = try self.requiredSqlIndexReadyForReport(alloc, cfg, item.serving_snapshot_ready);
                     if (self.core.textIndex(cfg.name)) |entry| {
                         item.doc_count = entry.snapshot().liveDocCount();
                         indexed_doc_count = @max(indexed_doc_count orelse 0, item.doc_count);
@@ -52832,6 +53626,16 @@ pub const DB = struct {
                 );
             }
             if (item.load_error != null) applyTerminalLoadFailureStatus(&item);
+            if (item.kind == .dense_vector and item.load_error == null and
+                self.core.index_manager.vectorBlockProjectionRequiredForDenseIndex(item.name))
+            {
+                item.dense_vector_projection_pending = !self.core.index_manager.vectorBlockReadyForDenseIndexAtSequence(
+                    item.name,
+                    item.replay_applied_sequence,
+                    item.doc_count,
+                );
+            }
+            self.samplePostingFrontierLocked(&item);
             any_index_repair_degraded = any_index_repair_degraded or item.repair_degraded;
             index_stats[index_count] = item;
             index_count += 1;
@@ -53326,7 +54130,7 @@ pub const DB = struct {
         };
 
         var state = CountState{ .doc_count = &doc_count };
-        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{}, &state, CountState.scanEntry);
+        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{ .keys_only = true }, &state, CountState.scanEntry);
         return doc_count;
     }
 
@@ -53490,7 +54294,7 @@ pub const DB = struct {
             .doc_ids = &doc_ids,
             .coverage = &coverage,
         };
-        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{}, &scan_state, ScanState.scanEntry);
+        try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{ .keys_only = true }, &scan_state, ScanState.scanEntry);
 
         var txn = try self.core.store.beginProbeTxn();
         defer txn.abort();
@@ -53572,8 +54376,8 @@ pub const DB = struct {
                     // A retained terminal failure is known producer debt, not
                     // missing migration evidence. Its repair/retry owner keeps
                     // readiness unhealthy without reinvoking it on every open.
-                    complete = complete and counts.produced != null and counts.skipped != null and
-                        counts.produced.? +| counts.skipped.? +| (counts.terminal_failed orelse 0) == primary_doc_count.?;
+                    complete = complete and counts.produced != null and counts.skipped != null and counts.terminal_failed != null and
+                        counts.produced.? +| counts.skipped.? +| counts.terminal_failed.? == primary_doc_count.?;
                 }
                 if (complete) continue;
                 const cfg = self.core.index_manager.get(index_ref.name) orelse continue;
@@ -53834,23 +54638,33 @@ pub const DB = struct {
         if (statement == null) try self.checkNativeRestoreServing();
         if (statement) |cut| if (!cut.document) return error.PreparedGenerationChanged;
         if (opts.relational_query_json.len > 1024 * 1024) return error.InvalidRelationalRowsRequest;
-        if (opts.relational_query) |input| {
+        var parsed_query: ?std.json.Parsed(types.RelationalRowQuery) = null;
+        defer if (parsed_query) |*value| value.deinit();
+        const request = opts.relational_query orelse if (opts.relational_query_json.len != 0) parsed: {
+            parsed_query = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{});
+            break :parsed parsed_query.?.value;
+        } else null;
+        const vector = if (request) |input| input.tenant_vector else null;
+        if (request) |input| {
             if (input.text_filter) |text| {
-                if (opts.required_sql_indexes.len != 0) return error.UnsupportedSqlExecution;
-                if (statement != null) return error.SqlStatementSnapshotRequired;
-                return self.openDocumentTextReadSession(alloc, from_key, to_key, opts, text);
-            }
-        } else if (opts.relational_query_json.len != 0) {
-            var parsed = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{});
-            defer parsed.deinit();
-            if (parsed.value.text_filter) |text| {
-                if (opts.required_sql_indexes.len != 0) return error.UnsupportedSqlExecution;
+                if (opts.required_sql_indexes.len != 0 or vector != null) return error.UnsupportedSqlExecution;
                 if (statement != null) return error.SqlStatementSnapshotRequired;
                 return self.openDocumentTextReadSession(alloc, from_key, to_key, opts, text);
             }
         }
+        if (vector != null and (statement != null or opts.row_policy_principal_proof.len == 0 or
+            opts.include_range_proofs or opts.sql_document_preimage or !opts.exclusive_to)) return error.UnsupportedSqlExecution;
         try self.maybeFinalizePendingRowPolicyPublication();
-        var row_policy_lease = if (statement) |cut| blk: {
+        var verified_principal: ?std.json.Parsed(row_policy_authority_mod.Payload) = null;
+        defer if (verified_principal) |*proof| proof.deinit();
+        var row_policy_lease = if (opts.row_policy_principal_proof.len != 0) bound: {
+            const now_seconds: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            verified_principal = try self.verifyRowPolicyPrincipal(alloc, opts.row_policy_principal_proof, opts.row_policy_database, .read, now_seconds);
+            const proof = &verified_principal.?.value;
+            if (statement) |cut| if (cut.row_policy_phase != .active or cut.row_policy_generation != proof.policy_generation or
+                cut.row_policy_catalog_epoch != proof.catalog_epoch) return error.RowPolicyCatalogChanged;
+            break :bound try self.local_execution.row_policy_gate.enterVerifiedPrincipal(proof, now_seconds);
+        } else if (statement) |cut| blk: {
             if (cut.row_policy_phase != .disabled) return error.RowPolicyAuthenticationRequired;
             const lease = if (cut.row_policy_lease) |*active| active else return error.RowPolicyAuthenticationRequired;
             break :blk lease.clone();
@@ -53878,12 +54692,70 @@ pub const DB = struct {
             for (opts.required_sql_indexes) |guard| try self.failIfIndexQuarantined(guard.name);
             required = try @import("required_sql_indexes.zig").capture(self.core, alloc, &txn, opts.required_sql_indexes);
         }
+        // Capture the full native vector bundle at the same apply fence
+        // as the primary transaction. No append-lag or raw-read fallback.
+        var dense_catalog = false;
+        defer if (dense_catalog) self.endPublishedDenseSearch();
+        var captured: ?index_manager_mod.IndexManager.DenseReadSnapshot = null;
+        defer if (captured) |*pinned_vector| pinned_vector.deinit();
+        if (vector) |v| {
+            if (v.index.len == 0 or v.index.len > 256 or v.k == 0 or v.k > 4095 or
+                v.vector.len == 0 or v.vector.len > 1024) return error.InvalidRelationalRowsRequest;
+            for (v.vector) |value| if (!std.math.isFinite(value)) return error.InvalidRelationalRowsRequest;
+            if (!self.beginPublishedDenseSearch()) return error.IndexRebuilding;
+            dense_catalog = true;
+            const entry = (try denseIndexCallback(self, v.index)) orelse return error.IndexNotFound;
+            if (!entry.managed_direct_field or entry.metric != .cosine or entry.memberBacked() or entry.embedding_names.len != 0 or entry.index.leann != null or
+                entry.dims != v.vector.len or !std.mem.eql(u8, entry.field_name, "embedding")) return error.UnsupportedSqlExecution;
+            const summary = self.core.identity_visibility.summary orelse return error.IndexRebuilding;
+            if (!doc_identity.allVisibleFromSummary(summary, try self.currentIdentityReadGeneration())) return error.IndexRebuilding;
+            const sequence = self.core.nextDerivedSequence();
+            if (try self.core.loadAppliedSequence(alloc, v.index) < sequence) return error.IndexRebuilding;
+            captured = (try self.core.index_manager.captureDenseReadSnapshotForSearch(entry, sequence, true, .exact)) orelse return error.IndexRebuilding;
+        }
         const now = if (statement) |cut| cut.read_at_ns else currentTimeNs();
         self.core.unlockApplyShared();
         locked = false;
         owns_txn = false;
         const session = try DocumentReadSession.openSnapshot(alloc, self.core.store, txn, schema, .{ .start = start, .end = end }, from_key, to_key, opts, now);
         errdefer session.deinit();
+        if (verified_principal) |*proof| {
+            const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+            session.policy = try bundle.captureReadEvaluationAtSchemaView(alloc, schema orelse return error.RowPolicyCatalogChanged, &proof.value);
+        }
+        if (vector) |v| {
+            const tenant = verified_principal.?.value.tenant_id orelse return error.Forbidden;
+            const owner = session.arena.allocator();
+            const bounds = try row_policy_authority_mod.tenant_scope.Range.init(owner, tenant, null);
+            if (std.mem.order(u8, from_key, bounds.from) == .lt or to_key.len == 0 or
+                std.mem.order(u8, to_key, bounds.to) == .gt) return error.Forbidden;
+            const pinned_vector = &captured.?;
+            pinned_vector.activate();
+            defer pinned_vector.deactivate();
+            var results = try self.core.index_manager.searchDenseEntryWithRequest(pinned_vector.entry, .{
+                .query = v.vector,
+                .k = v.k,
+                .filter_prefix = bounds.from,
+                .cancellation = if (opts.cancellation) |token| if (token.ptr != null and token.is_cancelled_fn != null)
+                    .{ .ptr = token.ptr.?, .is_cancelled_fn = token.is_cancelled_fn.? }
+                else
+                    null else null,
+                .deadline_ns = opts.execution_deadline_ns,
+            });
+            defer results.deinit();
+            const hits = results.getHits();
+            if (hits.len > v.k) return error.InvalidSqlBackendResponse;
+            const keys = try owner.alloc([]const u8, hits.len);
+            for (keys, hits) |*key, hit| {
+                const doc = (try pinned_vector.lookupScopedDocKey(hit.vector_id)) orelse return error.IndexRebuilding;
+                defer self.core.index_manager.alloc.free(doc);
+                if (!std.mem.startsWith(u8, doc, bounds.from) or
+                    (try pinned_vector.lookupScopedVectorId(doc)) != hit.vector_id) return error.IndexRebuilding;
+                key.* = try owner.dupe(u8, doc);
+            }
+            session.vector_keys = keys;
+            session.vector_digest = v.digest();
+        }
         session.required_indexes = required;
         required = null;
         try self.initializeDocumentReadSessionPrivacy(session, opts);
@@ -53900,14 +54772,26 @@ pub const DB = struct {
             // This optimization owns primary-document postings only. Protected
             // artifact candidates need a genuine mapping to the owning primary;
             // redacting hydrated rows cannot authorize private postings matches.
-            if (session.text != null) return error.UnsupportedSqlExecution;
+            if (session.text != null or session.vector_keys != null) return error.UnsupportedSqlExecution;
         };
     }
 
     fn openDocumentTextReadSession(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, text: types.RelationalRowQuery.TextFilter) !*DocumentReadSession {
         const Owner = @import("text_rows.zig").Owner;
         try self.maybeFinalizePendingRowPolicyPublication();
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        var verified: ?std.json.Parsed(row_policy_authority_mod.Payload) = null;
+        defer if (verified) |*proof| proof.deinit();
+        var row_policy_lease = if (opts.row_policy_principal_proof.len != 0) scoped: {
+            const now_seconds: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            verified = try self.verifyRowPolicyPrincipal(alloc, opts.row_policy_principal_proof, opts.row_policy_database, .read, now_seconds);
+            const tenant = verified.?.value.tenant_id orelse return error.RowPolicyAuthenticationRequired;
+            var bounds_arena = std.heap.ArenaAllocator.init(alloc);
+            defer bounds_arena.deinit();
+            const bounds = try row_policy_authority_mod.tenant_scope.Range.init(bounds_arena.allocator(), tenant, null);
+            if (!opts.exclusive_to or std.mem.order(u8, from_key, bounds.from) == .lt or to_key.len == 0 or
+                std.mem.order(u8, to_key, bounds.to) == .gt) return error.Forbidden;
+            break :scoped try self.local_execution.row_policy_gate.enterVerifiedPrincipal(&verified.?.value, now_seconds);
+        } else try self.local_execution.row_policy_gate.enterRawRead();
         errdefer row_policy_lease.release();
         const owner = try Owner.init(alloc, text);
         var owns_owner = true;
@@ -53977,6 +54861,10 @@ pub const DB = struct {
             const session = try DocumentReadSession.openTextSnapshot(alloc, self.core.store, txn, schema, .{ .start = start_key, .end = end_key }, from_key, to_key, opts, now, owner);
             owns_owner = false;
             errdefer session.deinit();
+            if (verified) |*proof| {
+                const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+                session.policy = try bundle.captureReadEvaluationAtSchemaView(alloc, schema orelse return error.RowPolicyCatalogChanged, &proof.value);
+            }
             try self.initializeDocumentReadSessionPrivacy(session, opts);
             session.row_policy_lease = row_policy_lease;
             session.preparation_runtime = if (self.backend_runtime.io()) |io| .{ .io = io } else null;
@@ -54212,7 +55100,7 @@ pub const DB = struct {
     fn scanRelationalRowsVisit(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, visitor: types.ScanVisitor) !void {
         const session = try self.openRelationalReadSession(alloc, from_key, to_key, opts);
         defer session.deinit();
-        const reader = &session.reader;
+        const schema_version = session.schemaVersion();
         const limit = if (opts.limit == 0) @as(u32, 128) else opts.limit;
         var delivered: usize = 0;
         var remaining_bytes: usize = 16 * 1024 * 1024;
@@ -54221,7 +55109,7 @@ pub const DB = struct {
             if (opts.cancellation) |cancellation| if (cancellation.isCancelled()) return error.Canceled;
             if (opts.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
             if (remaining_bytes == 0) return error.RelationalRowResultTooLarge;
-            var page = try reader.nextPage(alloc, self.backend_runtime.io(), .{ .rows = @min(128, limit - delivered), .output_bytes = remaining_bytes });
+            var page = try session.nextPage(alloc, self.backend_runtime.io(), .{ .rows = @min(128, limit - delivered), .output_bytes = remaining_bytes });
             defer page.deinit();
             for (page.rows) |row| {
                 try session.checkpoint();
@@ -54230,7 +55118,7 @@ pub const DB = struct {
                     .id = row.key,
                     .hash = row.version,
                     .content_hash = if (opts.include_content_hashes) row.semantic_hash else null,
-                    .relational_schema_version = reader.active.version(),
+                    .relational_schema_version = schema_version,
                     .relational_cursor = row.cursor,
                     .json_null_fields = row.json_null_fields,
                     .document_json = if (opts.include_documents) row.json else null,
@@ -54285,7 +55173,12 @@ pub const DB = struct {
             if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
         }
         if (cut == null and opts.isRelational()) return self.scanRelationalRowsVisit(alloc, from_key, to_key, opts, visitor);
-        var row_policy_lease = if (cut != null) try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database) else try self.local_execution.row_policy_gate.enterRaw();
+        // A recovered voter may have applied the serving decision without
+        // seeing a receipt probe. Finish it before admitting a new signed
+        // scan, just as for lookups. Retained snapshots keep their old cut.
+        if (cut == null and document_cut == null and opts.row_policy_principal_proof.len != 0)
+            try self.maybeFinalizePendingRowPolicyPublication();
+        var row_policy_lease = if (cut != null or opts.row_policy_principal_proof.len != 0) try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database) else try self.local_execution.row_policy_gate.enterRaw();
         defer row_policy_lease.release();
         const projection_plan = db_query_projection.buildLookupFieldSelectionPlan(.{
             .fields = opts.fields,
@@ -54312,6 +55205,8 @@ pub const DB = struct {
         const ttl_duration_ns = if (schema_view) |view| view.visibilityTtlDurationNs() else 0;
         const scan_now_ns = if (cut) |pinned| pinned.now else if (ttl_duration_ns == 0) 0 else currentTimeNs();
 
+        const evaluation = try self.captureDocumentPolicy(alloc, schema_view, opts, cut);
+        defer if (evaluation) |check| check.deinit();
         const borrowed_range = if (cut) |pinned| pinned.byte_range else self.core.byteRange();
         const range_start = try alloc.dupe(u8, borrowed_range.start);
         defer alloc.free(range_start);
@@ -54406,6 +55301,7 @@ pub const DB = struct {
             stream_plan: ?*const @import("document_query.zig").SpanProjectionPlan,
             read_txn: *docstore_mod.DocStore.Txn,
             projection_context: *TransactionProjectionContext,
+            document_policy: ?*row_policy_bundle_mod.ReadEvaluation,
             privacy_policy: ?privacy.PolicySnapshot,
             privacy_status_published: bool,
             // Reuse independently reclaimable row scratch even when the
@@ -54548,6 +55444,7 @@ pub const DB = struct {
                 }
                 // Optional owner progress precedes TTL and row-filter rejection.
                 // Ordinary scans have no callback and keep their page contract.
+                if (state.document_policy) |check| if (!try check.permitsDocument(stored_value)) return .@"continue";
                 try state.visitor.reportProgress(1);
                 if (state.opts.cypher_node_keys_only and !DB.cypherDocumentKeyAllowed(raw_key)) return .@"continue";
                 const privacy_row_arena = &state.privacy_row_arena;
@@ -54721,6 +55618,7 @@ pub const DB = struct {
             .stream_plan = if (stream_plan) |*plan| plan else null,
             .read_txn = &read_txn,
             .projection_context = &projection_context,
+            .document_policy = evaluation,
             .privacy_policy = policy,
             .privacy_status_published = privacy_status_published,
             .privacy_row_arena = .init(@import("antfly_platform").allocator.reclaimingScratch(alloc)),
@@ -54748,7 +55646,10 @@ pub const DB = struct {
             &read_txn,
             resume_lower orelse lower,
             if (upper) |buf| buf else "",
-            .{},
+            // The visitor consumes only primary rows. Leave interleaved
+            // external artifacts as references. Explicit embedding projections
+            // resolve the document's own prefix through the same read txn.
+            .{ .physical_payloads = true },
             &state,
             ScanState.scanEntry,
         );
@@ -54852,15 +55753,11 @@ pub const DB = struct {
             result.request.identity_read_generation = captured.request.identity_read_generation;
             return result;
         };
-        const access_start = platform_time.monotonicNs();
-        const search_access = self.beginDenseSearchAccess(req);
-        const access_ns = platform_time.monotonicNs() - access_start;
-        defer self.endDenseSearchAccess(search_access);
-        var external_work = DenseExternalWork.init(self, search_access, accounting);
-        external_work.activate();
-        defer external_work.deinit();
-        try self.enforcePortableRuntimeGate();
-        const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
+        var read = try SearchReadTransaction.beginGuarded(self, alloc, req, accounting, false, true);
+        read.activate();
+        defer read.deinit();
+        const snapshot_req = read.guarded.request;
+        const access_ns = read.guarded.wait_ns;
         var dense_profile: db_query_search.DenseSearchProfile = .{};
         const result = try self.searchLockedWithExecutionContextImpl(alloc, snapshot_req, .{}, true, &dense_profile);
         dense_profile.db_access_wait_ns = access_ns;
@@ -55061,13 +55958,10 @@ pub const DB = struct {
         try @import("privacy_read.zig").requireExpected(privacy_arena.allocator(), req.privacy_policy_version, privacy_policy);
         const protected = privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor;
         if (protected or (req.doc_value_aggregations_json.len != 0 and req.include_stored)) {
-            try self.lockApplySharedForPortableRuntime();
-            defer self.core.unlockApplyShared();
-            _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
-            var external_work = DenseExternalWork.init(self, .apply_shared, accounting);
-            external_work.activate();
-            defer external_work.deinit();
-            const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
+            var read = try SearchReadTransaction.beginGuarded(self, alloc, req, accounting, true, false);
+            read.activate();
+            defer read.deinit();
+            const snapshot_req = read.guarded.request;
             const Locked = struct {
                 db: *DB,
                 ctx: types.ExecutionContext,
@@ -55090,23 +55984,14 @@ pub const DB = struct {
         }
         const bench_profile = benchQueryProfileEnabled();
         const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        var generation_ns: u64 = 0;
-        var lock_wait_ns: u64 = 0;
         var locked_search_ns: u64 = 0;
-        const lock_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        const search_access = self.beginDenseSearchAccess(req);
-        if (bench_profile) lock_wait_ns = platform_time.monotonicNs() - lock_start_ns;
-        defer self.endDenseSearchAccess(search_access);
-        var external_work = DenseExternalWork.init(self, search_access, accounting);
-        external_work.activate();
-        defer external_work.deinit();
-        // beginDenseSearchAccess either owns apply-shared or a catalog lease
-        // drained by portable activation. Validate only after that ownership is
-        // established so publication cannot slip between the check and use.
-        try self.enforcePortableRuntimeGate();
-        const generation_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
-        if (bench_profile) generation_ns = platform_time.monotonicNs() - generation_start_ns;
+        var txn = try SearchReadTransaction.beginGuarded(self, alloc, req, accounting, false, bench_profile);
+        txn.activate();
+        defer txn.deinit();
+        const search_access = txn.guarded.work.access;
+        const lock_wait_ns = txn.guarded.wait_ns;
+        const generation_ns = txn.guarded.generation_ns;
+        const snapshot_req = txn.guarded.request;
         const search_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
         const result = try self.searchLockedWithExecutionContext(alloc, snapshot_req, exec_ctx);
         if (bench_profile) {
@@ -56086,11 +56971,11 @@ pub const DB = struct {
         };
         var result = try self.searchDenseInternal(alloc, sub_req, .{ .vector = vector, .k = limit }, false);
         defer result.deinit();
-        // Strictly more hits than the index's own active-vector count can
-        // only mean the count moved under an inconsistent read, not that the
-        // exact range scan needs a larger window; growth during the same
-        // read is impossible under the lock this runs behind.
-        if (result.hits.len > active_count) return error.GraphWorkBudgetExceeded;
+        // A grouped search can return a short, inexact page when its
+        // candidate budget is exhausted. A partial membership set would
+        // also admit false positives under must_not.
+        if (result.total_hits_relation != .exact or result.hits.len > active_count)
+            return error.GraphWorkBudgetExceeded;
         const out = try alloc.alloc([]const u8, result.hits.len);
         for (result.hits, 0..) |hit, i| out[i] = try alloc.dupe(u8, hit.id);
         return out;
@@ -56103,7 +56988,8 @@ pub const DB = struct {
         const options = req.highlight orelse return;
         // Deferred unit grouping carries a private revision envelope in
         // `_source`, not the document.
-        if (req.defer_hierarchy_child_hydration) return;
+        const passages = types.projectsPassageText(req);
+        if (req.defer_hierarchy_child_hydration and !passages) return;
         if (result.hits.len == 0) return;
 
         if (req.full_text == null and req.full_text_queries.len == 0) return;
@@ -56114,7 +57000,7 @@ pub const DB = struct {
         const needs_full_documents = !req.include_stored or (!req.include_all_fields and !req.defer_stored_projection);
         var sources: ?[]?[]u8 = null;
         defer if (sources) |items| freeOptionalOwnedBytes(alloc, items);
-        if (needs_full_documents) {
+        if (needs_full_documents and !req.defer_hierarchy_child_hydration) {
             const keys = try alloc.alloc([]const u8, result.hits.len);
             defer alloc.free(keys);
             for (result.hits, keys) |hit, *key| key.* = hit.id;
@@ -56166,12 +57052,19 @@ pub const DB = struct {
             });
         }
         if (indexed_queries.items.len == 0) return;
-        try db_query_search.attachHighlightsWithIndexQueries(
+        if (passages) {
+            try db_query_search.attachPassageHighlights(alloc, options, indexed_queries.items, result.hits, req.cancellation orelse .none);
+        }
+        // Only the parent is a private revision envelope. Matching children
+        // have already been materialized on the expansion shard.
+        if (req.defer_hierarchy_child_hydration) return;
+        try db_query_search.attachHighlightsWithIndexQueriesControlled(
             alloc,
             options,
             indexed_queries.items,
             result.hits,
             sources,
+            req.cancellation orelse .none,
         );
     }
 
@@ -56884,6 +57777,7 @@ pub const DB = struct {
         // manifests and read unit payloads later for the selected page.
         for (if (cut) |pinned| pinned.hierarchy_enrichments else self.core.index_manager.enrichments.items, 0..) |entry, entry_index| {
             if (entry_index % hierarchy_navigation_cancel_stride == 0) try checkHierarchyNavigationCancelled(req);
+            if (navigation.unit_artifact_name) |name| if (!std.mem.eql(u8, name, entry.name)) continue;
             if (entry.kind != .asset) continue;
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, entry.producer_json);
             defer producer_cfg.deinit(alloc);
@@ -57283,12 +58177,19 @@ pub const DB = struct {
             HybridComponents.ownerAllocatorCanOverlap(self.alloc) and
             (HybridComponents.Budget.reusableHeadroom(alloc) orelse 0) >= HybridComponents.workspace_bytes;
         const io = if (can_overlap and reusable) exec_ctx.io orelse self.backend_runtime.io() else null;
-        const revisions = if (io != null) HybridComponents.quietRevisions(self, null) else null;
+        const detach = if (self.async_context.resource_manager) |manager|
+            manager.hybrid_query_snapshot and has_text and has_dense and dense_profile_sink == null and
+                req.graph_queries.len == 0 and req.aggregations_json.len == 0 and !req.count_only and
+                !requestHasLogicalValues(req) and !openModeRequiresReadOnlyBackends(self.open_mode)
+        else
+            false;
+        const revisions = if (io != null or detach) HybridComponents.quietRevisions(self, null) else null;
         const probe = if (builtin.is_test) test_hybrid_probe else null;
         const sources = if (revisions != null) HybridComponents.resolveSources(self, alloc, req, probe) else null;
         const profile_hybrid = has_text and has_dense and benchQueryProfileEnabled();
         var hybrid: HybridComponents = .{
             .db = self,
+            .detach = detach,
             .io = if (sources != null) io else null,
             .sources = sources orelse .{},
             .probe = probe,
@@ -57422,6 +58323,7 @@ pub const DB = struct {
         profile: bool,
         probe: ?*HybridTestProbe,
         component_alloc: scheduler.LockedAllocator,
+        detach: bool = false,
         launched: bool = false,
         accepted_batch: bool = false,
         retry_reason: ?anyerror = null,
@@ -57559,14 +58461,79 @@ pub const DB = struct {
             }
         };
 
+        /// Materialize the lexical arm before releasing apply. No lexical
+        /// worker or cursor may still be borrowing the mutable catalog.
+        /// The dense arm then owns the same immutable bundle used by a
+        /// standalone query. On a changed cut, restart the entire statement
+        /// once, including its filters, rather than reusing stale operands.
+        fn runPinned(self: *@This(), a: Allocator, components: []const db_query_search.ComposedComponent) !?db_query_search.ComposedComponentBatch {
+            const work = active_dense_external_work orelse return null;
+            if (work.db != self.db or work.access != .apply_shared or work.catalog or work.accounting.retries != 0 or
+                self.sources.text == null or self.sources.dense == null or components[0].query != .text) return null;
+            const dense = components[1];
+            var request = dense.request;
+            if (request.document_authority_mode != .none or request.include_stored or request.dense_queries.len > 1 or
+                request.full_text_queries.len > 1 or request.resolved_doc_filter != null or request.resolved_text_doc_filter != null) return null;
+            // These fields belong to the caller's fusion step. Do not relax
+            // the dense snapshot allow-list for any component-local option.
+            // The lexical coordinator installs a callback-local value
+            // budget even for requests without logical value predicates.
+            // Nothing from that mutable scope belongs to the ANN reader.
+            request.value_search_work = null;
+            request.merge_config = null;
+            request.dense_queries = &.{};
+            request.full_text_queries = &.{};
+            request.dense = dense.query.dense;
+            if (snapshotDenseRequestBlocker(request) != null) return null;
+            const text_start = platform_time.monotonicNs();
+            var read: SearchReadTransaction = .{ .pinned = (try self.db.beginSearchRead(a, request, false, true)) orelse return null };
+            var active = false;
+            defer if (active) read.deinit() else read.pinned.deinit();
+            const pin = &read.pinned;
+            if (pin.snapshot.entry != self.sources.dense.?) return null;
+            var lexical = try self.db.searchTextQuery(a, components[0].request, components[0].query.text);
+            var transferred = false;
+            defer if (!transferred) lexical.deinit();
+            if (!self.cutMatches("lexical")) return error.HybridReadCutChanged;
+            const start = platform_time.monotonicNs();
+            const version = self.db.core.index_manager.write_plan_generation.load(.acquire);
+            var executor: DenseSnapshotExecutor = .{ .db = self.db, .snapshot = &pin.snapshot, .schema_view = pin.schema_view, .identity_generation = pin.request.identity_read_generation.? };
+            read.activate();
+            active = true;
+            self.db.core.unlockApplyShared();
+            const outcome = detached: {
+                defer self.db.core.lockApplyShared();
+                if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
+                break :detached db_query_search.searchDense(a, pin.scope.req, dense.query.dense, executor.executor());
+            };
+            if (version != self.db.core.index_manager.write_plan_generation.load(.acquire) or !self.cutMatches("dense")) {
+                if (outcome) |value| {
+                    var abandoned = value;
+                    abandoned.deinit();
+                } else |_| {}
+                return error.QueryReadRetry;
+            }
+            const result = outcome catch |err| switch (err) {
+                error.DenseSnapshotNeedsPrimary, error.IncompletePublishedSnapshot => return error.HybridSerialRetry,
+                else => return err,
+            };
+            transferred = true;
+            self.accepted_batch = true;
+            return .{ .alloc = a, .pair = .{
+                .results = .{ lexical, result },
+                .execution_ns = .{ start -| text_start, platform_time.monotonicNs() -| start },
+            } };
+        }
+
         fn run(raw: ?*anyopaque, a: Allocator, components: []const db_query_search.ComposedComponent) !?db_query_search.ComposedComponentBatch {
             const self: *HybridComponents = @ptrCast(@alignCast(raw.?));
-            const io = self.io orelse return null;
             if (components.len != 2 or components[1].query != .dense) return null;
             if (components[0].query != .text and components[0].query != .default_text) return null;
             const dense = components[1];
             try db_query_search.checkSearchRequestDeadline(dense.request);
 
+            if (self.detach) if (try self.runPinned(a, components)) |combined| return combined;
+            const io = self.io orelse return null;
             var lexical: Lexical = .{ .owner = self, .component = components[0] };
             const admission = if (self.probe) |probe| &probe.scheduler else scheduler.global();
             var task = admission.submit(io, workspace_bytes, Lexical.run, .{&lexical}) orelse return null;
@@ -58281,6 +59248,8 @@ pub const DB = struct {
         const start_ns = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .search, platform_time.monotonicNs() -| start_ns);
         const result = try db_query_search.searchTextQuery(alloc, execution_req, text_query, .{
+            .storage_manager = self.async_context.resource_manager,
+            .storage_io = self.backend_runtime.io(),
             .worker_stop = worker_stop,
             // Native artifact IDs are binary storage keys. Public sort/cursor
             // identity must be projected before comparing and selecting a page.
@@ -59636,8 +60605,8 @@ pub const DB = struct {
             .profiled = .{ .result = captured.result, .profile = captured.dense_profile.? },
         };
         const search_access = self.beginDenseSearchAccess(req);
-        defer self.endDenseSearchAccess(search_access);
         var external_work = DenseExternalWork.init(self, search_access, accounting);
+        defer external_work.endGuardedSearchAccess();
         external_work.activate();
         defer external_work.deinit();
         // Publication can begin after the optimistic retry above. Validate
@@ -60527,8 +61496,23 @@ pub const DB = struct {
             if (!RelationalProjectionPlan.supports(req.fields, req.include_all_fields)) return "special_fields";
         }
         if (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query)) return "query";
+        // Membership predicates need the guarded graph/vector rewrite
+        // before ordinary filter lowering can interpret the request.
+        if (membershipPredicateMayBePresent(req)) return "membership_predicate";
         // Default-deny future request fields.
         var remaining = req;
+        // Shard and HTTP decode attach parse-once views of these same
+        // predicates. Only normalize the comparison copy. All actual
+        // filters still have to lower completely while apply is held.
+        remaining.parsed_filter = null;
+        remaining.parsed_exclusion = null;
+        remaining.parsed_filters = null;
+        // Plain HTTP searches default to member results. They have the
+        // same row identity as parent results on a document-only index.
+        // beginSearchRead rejects chunk, page and multi-source indexes
+        // under apply before capture. Preserve the actual request mode.
+        if (req.return_mode == .member and req.document_authority_mode == .none)
+            remaining.return_mode = .parent;
         // Retained HTTP requests explicitly bind the unprotected serving
         // version. Never normalize a real policy digest (including ASCII 0).
         if (req.privacy_policy_version) |version| {
@@ -60583,6 +61567,13 @@ pub const DB = struct {
         fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
             return from(ctx).snapshot.lookupScopedVectorId(document);
         }
+        // Snapshot admission proved all documents visible at this generation.
+        // Do not reopen the live identity store after releasing apply-shared.
+        fn hitOrdinals(ctx: ?*anyopaque, alloc: Allocator, ids: []const []const u8, generation: ?u64) anyerror![]?doc_set.DocOrdinal {
+            const self = from(ctx);
+            if (generation != self.identity_generation) return error.DenseSnapshotNeedsPrimary;
+            return doc_identity.lookupOrdinalsTxnAlloc(alloc, try self.snapshot.documentReadTxn(), ids);
+        }
         fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
             return from(ctx).snapshot.lookupOrdinalMembers(alloc, ordinals);
         }
@@ -60635,7 +61626,7 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
         }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
+            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .lookup_doc_ordinals = hitOrdinals, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
 
@@ -60646,78 +61637,195 @@ pub const DB = struct {
         return null;
     }
 
-    pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
-        if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
+    /// Owned by the statement, including fusion, hydration and authority
+    /// checks. Use a detached bundle when all input lifetimes are proven.
+    /// Other shapes keep native admission and provider retry accounting.
+    const SearchReadTransaction = union(enum) {
+        pinned: DetachedSearchRead,
+        guarded: struct {
+            work: DenseExternalWork,
+            request: types.SearchRequest,
+            wait_ns: u64,
+            generation_ns: u64,
+        },
+
+        fn beginGuarded(db: *DB, alloc: Allocator, req: types.SearchRequest, accounting: *QueryRecoveryAccounting, force_shared: bool, profile: bool) !SearchReadTransaction {
+            const start = if (profile) platform_time.monotonicNs() else 0;
+            const access = if (force_shared) access: {
+                try db.lockApplySharedForPortableRuntime();
+                break :access DenseSearchAccess.apply_shared;
+            } else db.beginDenseSearchAccess(req);
+            errdefer db.endDenseSearchAccess(access);
+            const wait = if (profile) platform_time.monotonicNs() -| start else 0;
+            try db.enforcePortableRuntimeGate();
+            if (force_shared) _ = try @import("privacy_read.zig").requirePublished(db, alloc, req);
+            const before_generation = if (profile) platform_time.monotonicNs() else 0;
+            const request = try db.searchRequestAtCurrentIdentityGeneration(req);
+            return .{ .guarded = .{
+                .work = DenseExternalWork.init(db, access, accounting),
+                .request = request,
+                .wait_ns = wait,
+                .generation_ns = if (profile) platform_time.monotonicNs() -| before_generation else 0,
+            } };
+        }
+
+        // activate and deinit must use the same stack address.
+        fn activate(read: *@This()) void {
+            switch (read.*) {
+                .pinned => |*pin| pin.snapshot.activate(),
+                .guarded => |*guard| guard.work.activate(),
+            }
+        }
+
+        fn deinit(read: *@This()) void {
+            switch (read.*) {
+                .pinned => |*pin| {
+                    pin.snapshot.deactivate();
+                    pin.deinit();
+                },
+                .guarded => |*guard| {
+                    guard.work.deinit();
+                    guard.work.endGuardedSearchAccess();
+                },
+            }
+            read.* = undefined;
+        }
+    };
+
+    /// One statement owns its catalog lease, primary read transaction,
+    /// ANN and exact-vector readers, lowered text/field predicates and schema.
+    /// Acquire under shared apply. Activate only at the final address.
+    const DetachedSearchRead = struct {
+        db: *DB,
+        snapshot: index_manager_mod.IndexManager.DenseReadSnapshot,
+        scope: AlgebraicDocFilterRequest,
+        request: types.SearchRequest,
+        schema_view: ?schema_registry_mod.SchemaView,
+        metric_name: []const u8,
+        admission_started: u64,
+        admitted: u64,
+
+        fn decline(reason: []const u8) ?DetachedSearchRead {
+            _ = declineDenseSnapshot(reason);
+            return null;
+        }
+
+        fn deinit(read: *DetachedSearchRead) void {
+            if (read.schema_view) |*view| view.release();
+            read.scope.deinit();
+            read.snapshot.deinit();
+            read.db.endPublishedDenseSearch();
+        }
+    };
+
+    fn beginSearchRead(self: *DB, alloc: Allocator, req: types.SearchRequest, include_profile: bool, already_guarded: bool) !?DetachedSearchRead {
         // Only the frozen filter experiment requires the owner-bound
         // selection in searchRequestWithAlgebraicDocFilterAlloc. Snapshot
         // lowering consumes the predicate before that binding can run.
-        if (builtin.is_test and db_query_search.passage_filter != null) return declineDenseSnapshot("frozen_filter_fixture");
+        if (builtin.is_test and db_query_search.passage_filter != null) return DetachedSearchRead.decline("frozen_filter_fixture");
         const manager = self.async_context.resource_manager orelse return null;
         const structured_scope = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.doc_filter_bindings.len != 0;
         const document_scope = req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0;
-        if (!manager.dense_query_snapshot and !(manager.dense_scoped_query_snapshot and (structured_scope or document_scope))) return null;
+        const allow_append = manager.dense_append_snapshot and !already_guarded and
+            !structured_scope and !document_scope and !req.filter_doc_ids_positive and
+            req.filter_ids.len == 0 and req.exclude_ids.len == 0 and
+            !req.include_stored and req.document_authority_mode == .none;
+        if (!already_guarded and !allow_append and !manager.dense_query_snapshot and !(manager.dense_scoped_query_snapshot and (structured_scope or document_scope))) return null;
         if (snapshotDenseRequestBlocker(req)) |field| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot blocking_field={s}", .{field});
-            return declineDenseSnapshot("request");
+            return DetachedSearchRead.decline("request");
         }
         const admission_started = if (include_profile) platform_time.monotonicNs() else 0;
-        lockApplyShared(self);
-        var apply_held = true;
-        defer if (apply_held) self.core.unlockApplyShared();
-        if (!self.beginPublishedDenseSearch()) return declineDenseSnapshot("catalog");
-        defer self.endPublishedDenseSearch();
+        if (!already_guarded) lockApplyShared(self);
+        var transferred = false;
+        defer if (!already_guarded) self.core.unlockApplyShared();
+        if (!self.beginPublishedDenseSearch()) return DetachedSearchRead.decline("catalog");
+        defer if (!transferred) self.endPublishedDenseSearch();
         // Bind the actual policy under the same catalog lease as the index.
         // A zero transport version alone never proves eligibility.
         var privacy_arena = std.heap.ArenaAllocator.init(alloc);
         defer privacy_arena.deinit();
         const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
-        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return declineDenseSnapshot("privacy_policy");
+        try @import("privacy_read.zig").requireExpected(privacy_arena.allocator(), req.privacy_policy_version, privacy_policy);
+        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) return DetachedSearchRead.decline("privacy_policy");
         const admitted = if (include_profile) platform_time.monotonicNs() else 0;
         // Publication can close admission while this query waits for apply.
         // Recheck under the same fence as the ordinary dense search path.
         try self.enforcePortableRuntimeGate();
-        if (ttlDurationNs(self) != 0) return declineDenseSnapshot("ttl");
+        if (ttlDurationNs(self) != 0) return DetachedSearchRead.decline("ttl");
         const entry = (try denseIndexCallback(self, req.index_name)) orelse return error.IndexNotFound;
-        if (entry.memberBacked() or entry.embedding_names.len != 0) return declineDenseSnapshot("result_shape");
+        if (entry.memberBacked() or entry.embedding_names.len != 0) return DetachedSearchRead.decline("result_shape");
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
-        const summary = self.core.identity_visibility.summary orelse return declineDenseSnapshot("identity_summary");
-        if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return declineDenseSnapshot("visibility");
+        const summary = self.core.identity_visibility.summary orelse return DetachedSearchRead.decline("identity_summary");
+        if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return DetachedSearchRead.decline("visibility");
         const pin_primary = req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none;
-        var captured = (try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, self.core.nextDerivedSequence(), pin_primary)) orelse return declineDenseSnapshot("generation_bundle");
-        defer captured.deinit();
+        var captured = (try self.core.index_manager.captureDenseReadSnapshotForSearch(
+            entry,
+            self.core.nextDerivedSequence(),
+            pin_primary,
+            if (!allow_append) .exact else if (manager.dense_query_snapshot) .either else .append_only,
+        )) orelse return DetachedSearchRead.decline("generation_bundle");
+        defer if (!transferred) captured.deinit();
         // Resolve indexed policy/field predicates against this catalog and
         // primary cut. Only fully lowered, owned operands may cross unlock.
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
-        defer scope.deinit();
+        defer if (!transferred) scope.deinit();
         if (structured_scope) {
             if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
-                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
-                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
+                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return DetachedSearchRead.decline("filter_lifecycle");
+                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return DetachedSearchRead.decline("filter_residual");
             } else {
                 // Ordinary tables lower structured predicates through the text
                 // index. Resolve both sides under apply, retaining only owned
                 // document sets. Named bindings require the algebraic planner.
                 if (snapshot_req.doc_filter_bindings.len != 0 or snapshot_req.require_algebraic_filter_resolution)
-                    return declineDenseSnapshot("filter_index");
-                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return declineDenseSnapshot("filter_residual");
+                    return DetachedSearchRead.decline("filter_index");
+                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return DetachedSearchRead.decline("filter_residual");
             }
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
-                return declineDenseSnapshot("filter_residual");
+                return DetachedSearchRead.decline("filter_residual");
         }
+        scope.req.parsed_filter = null;
+        scope.req.parsed_exclusion = null;
+        scope.req.parsed_filters = null;
         try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
         var schema_view = if (req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
-        defer if (schema_view) |*view| view.release();
-        // Every mutable input is now captured; index lifetime remains protected
-        // by the catalog lease until result metadata is fully materialized.
-        self.core.unlockApplyShared();
-        apply_held = false;
+        defer if (!transferred) if (schema_view) |*view| view.release();
+        transferred = true;
+        return .{
+            .db = self,
+            .snapshot = captured,
+            .scope = scope,
+            .request = snapshot_req,
+            .schema_view = schema_view,
+            .metric_name = entry.config.name,
+            .admission_started = admission_started,
+            .admitted = admitted,
+        };
+    }
+
+    // Report only a completed detached search, never an attempted capture
+    // which subsequently fell back to guarded execution.
+    fn reportAppendSnapshot(captured: *index_manager_mod.IndexManager.DenseReadSnapshot) void {
+        if (captured.append_lag != 0 and !captured.entry.append_snapshot_reported.swap(true, .monotonic))
+            std.log.info("dense append snapshot lag={} at_ns={}", .{ captured.append_lag, platform_time.monotonicNs() });
+    }
+
+    pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
+        if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
+        var txn: SearchReadTransaction = .{ .pinned = (try self.beginSearchRead(alloc, req, include_profile, false)) orelse return null };
+        const read = &txn.pinned;
+        const captured = &read.snapshot;
+        const snapshot_req = read.request;
+        const scope = &read.scope;
+        const schema_view = read.schema_view;
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
-        captured.activate();
-        defer captured.deactivate();
-        var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
+        txn.activate();
+        defer txn.deinit();
+        var context: DenseSnapshotExecutor = .{ .db = self, .schema_view = schema_view, .snapshot = captured, .identity_generation = snapshot_req.identity_read_generation.? };
         if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot captured=1 source_sequence={d} native_only={}", .{ captured.ann.sourceSequence(), captured.source.snapshot_native_only });
-        const metric_name = entry.config.name;
+        const metric_name = read.metric_name;
         const started = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .vector, platform_time.monotonicNs() -| started);
         if (include_profile) {
@@ -60740,10 +61848,11 @@ pub const DB = struct {
                     else => return err,
                 };
             }
-            result.profile.db_access_wait_ns = admitted -| admission_started;
-            result.profile.request_prepare_ns = started -| admitted;
+            result.profile.db_access_wait_ns = read.admitted -| read.admission_started;
+            result.profile.request_prepare_ns = started -| read.admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
             result.profile.search_route = if (captured.source.snapshot_native_only) "hbc_snapshot_native" else "hbc_snapshot";
+            reportAppendSnapshot(captured);
             return .{ .request = snapshot_req, .result = result.result, .dense_profile = result.profile };
         }
         var result = db_query_search.searchDense(alloc, scope.req, dense, context.executor()) catch |err| switch (err) {
@@ -60762,6 +61871,7 @@ pub const DB = struct {
                 },
                 else => return err,
             };
+        reportAppendSnapshot(captured);
         return .{ .request = snapshot_req, .result = result, .dense_profile = null };
     }
 
@@ -60814,8 +61924,32 @@ pub const DB = struct {
         catalog_generation: u64 = 0,
         changed: bool = false,
 
+        // Track each contiguous apply lease separately. Inference drops
+        // the lease and cannot be counted as a shared reader during that gap.
+        shared_started: u64,
+
         fn init(db: *DB, access: DenseSearchAccess, accounting: *QueryRecoveryAccounting) @This() {
-            return .{ .db = db, .access = access, .accounting = accounting };
+            return .{
+                .db = db,
+                .access = access,
+                .accounting = accounting,
+                .shared_started = if (access == .apply_shared) db.core.apply_mutex.sharedTraceStart() else 0,
+            };
+        }
+
+        fn releaseSearchReader(self: *@This()) void {
+            if (self.shared_started != 0) {
+                self.db.core.apply_mutex.unlockSharedTraced(self.shared_started, @src());
+                self.shared_started = 0;
+            } else self.db.core.unlockApplyShared();
+        }
+
+        // Query leases own their final release separately.
+        fn endGuardedSearchAccess(self: *@This()) void {
+            switch (self.access) {
+                .published => self.db.endPublishedDenseSearch(),
+                .apply_shared => self.releaseSearchReader(),
+            }
         }
 
         fn activate(self: *@This()) void {
@@ -60864,7 +61998,7 @@ pub const DB = struct {
             if (self.access == .apply_shared) {
                 if (!self.db.beginPublishedDenseSearch()) return error.IndexRebuilding;
                 self.catalog = true;
-                self.db.core.unlockApplyShared();
+                self.releaseSearchReader();
             }
         }
 
@@ -60872,6 +62006,7 @@ pub const DB = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.catalog) {
                 self.db.core.lockApplyShared();
+                self.shared_started = self.db.core.apply_mutex.sharedTraceStart();
                 self.db.endPublishedDenseSearch();
                 self.catalog = false;
             }
@@ -64472,6 +65607,10 @@ fn loadStoredSearchDocumentsManyAt(
         defer if (ranges.supported) grouping.end();
         const previous = trace.begin(read_keys.len);
         defer trace.end(previous);
+        // Bound only the primary batch. Projection and user-visible
+        // materialization cannot hold a device permit.
+        var permit = try resource_manager_mod.StorageIo.acquireFor(self.async_context.resource_manager, resource_manager_mod.StorageIo.current, self.backend_runtime.io());
+        defer permit.release();
         try txn.getManySorted(read_keys, read_values);
     }
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
@@ -65218,17 +66357,18 @@ test "db computeEnrichments inline chunk embedding cleanup pages across embeddin
         for (chunk_deletes.items) |key| alloc.free(key);
         chunk_deletes.deinit(alloc);
     }
-    try appendStaleChunkArtifactDeleteKeys(alloc, &db, "doc:a", "chunks", &.{retained_chunk}, &chunk_deletes);
+    var pending = execution_resources.PendingChunkDeleteIndex{};
+    defer pending.deinit(alloc);
+    const desired = &[_]chunker_mod.Chunk{.{ .chunk_id = 269 }};
+    try appendStaleChunkArtifactDeleteKeys(alloc, &db, "doc:a", "chunks", desired, &pending, &chunk_deletes);
+    // Replanning the same document leaves exactly one copy of each key.
+    try appendStaleChunkArtifactDeleteKeys(alloc, &db, "doc:a", "chunks", desired, &pending, &chunk_deletes);
     try std.testing.expectEqual(@as(usize, 269), chunk_deletes.items.len);
     try std.testing.expect(!sliceContainsKey(chunk_deletes.items, retained_chunk));
     try std.testing.expect(!sliceContainsKey(chunk_deletes.items, stale_sparse_key));
 }
 
 const appendStalePrecomputedChunkEmbeddingDeletes = local_mutation.appendStalePrecomputedChunkEmbeddingDeletes;
-
-const chunkArtifactKeysForChunksAlloc = local_mutation.chunkArtifactKeysForChunksAlloc;
-
-const freeChunkArtifactKeys = local_mutation.freeChunkArtifactKeys;
 
 fn containsKey(keys: []const []u8, target: []const u8) bool {
     for (keys) |key| {
@@ -65747,8 +66887,6 @@ const DocumentExtractionUnitDescriptor = execution_resources.DocumentExtractionU
 
 const DocumentExtractionPreviousState = execution_resources.DocumentExtractionPreviousState;
 
-const DocumentExtractionRangeRoute = execution_resources.DocumentExtractionRangeRoute;
-
 const loadDocumentExtractionPreviousState = local_mutation.loadDocumentExtractionPreviousState;
 
 const loadDocumentExtractionPreviousStateFromJson = local_mutation.loadDocumentExtractionPreviousStateFromJson;
@@ -65765,20 +66903,12 @@ const appendInlineFullTextDocument = local_mutation.appendInlineFullTextDocument
 
 const appendFullTextDeleteDocument = local_mutation.appendFullTextDeleteDocument;
 
-const fullTextTargetRefsAlloc = local_mutation.fullTextTargetRefsAlloc;
-
-const appendDocumentUnitStoredFullTextDocuments = local_mutation.appendDocumentUnitStoredFullTextDocuments;
-
-const appendDocumentUnitStoredChunkFullTextDocuments = local_mutation.appendDocumentUnitStoredChunkFullTextDocuments;
-
 const storeKeyExists = local_mutation.storeKeyExists;
 
 /// A unit may skip its local writes only when every chunk the current chunk
 /// enrichments would produce is already stored byte-for-byte. Key existence
 /// alone is not enough: after a chunker config change the old chunk ids can
 /// still exist while holding the previous configuration's text.
-const documentUnitCanSkipLocalWrites = local_mutation.documentUnitCanSkipLocalWrites;
-
 const documentUnitChunkEmbeddingArtifactsPresent = local_mutation.documentUnitChunkEmbeddingArtifactsPresent;
 
 /// One provider-embedding enrichment (a `kind == .embedding` entry) consuming
@@ -65811,8 +66941,6 @@ const appendChunkToPendingSparseChunkEmbedding = local_mutation.appendChunkToPen
 const flushPendingSparseChunkEmbedding = local_mutation.flushPendingSparseChunkEmbedding;
 
 const appendDocumentUnitChunkWrites = local_mutation.appendDocumentUnitChunkWrites;
-
-const buildDocumentUnitChunkPayloadAlloc = local_mutation.buildDocumentUnitChunkPayloadAlloc;
 
 const documentExtractionUnitFingerprintAlloc = local_mutation.documentExtractionUnitFingerprintAlloc;
 
@@ -65856,8 +66984,6 @@ fn documentExtractionStateHasNavigationMetadata(alloc: Allocator, state: []const
         parsed.value.object.get("navigation_block_size") != null;
 }
 
-const documentExtractionStateNavigationBlockCount = local_mutation.documentExtractionStateNavigationBlockCount;
-
 const documentExtractionStateFingerprintMatches = local_mutation.documentExtractionStateFingerprintMatches;
 
 const documentExtractionStateUnitKeysAlloc = local_mutation.documentExtractionStateUnitKeysAlloc;
@@ -65889,8 +67015,6 @@ fn documentExtractionUnitKeyStillPresent(
 
 const documentUnitPayloadAlloc = local_mutation.documentUnitPayloadAlloc;
 
-const documentUnitConfidence = local_mutation.documentUnitConfidence;
-
 const document_extraction_range_target_children = 256;
 const document_extraction_range_target_text_bytes = 1024 * 1024;
 
@@ -65902,12 +67026,6 @@ fn documentExtractionRangeCount(key_count: usize) usize {
 const documentExtractionUnitRangeCount = local_mutation.documentExtractionUnitRangeCount;
 
 const documentExtractionUnitRangeIndex = local_mutation.documentExtractionUnitRangeIndex;
-
-const documentExtractionRangeIdAlloc = local_mutation.documentExtractionRangeIdAlloc;
-
-const documentExtractionKeyIndex = local_mutation.documentExtractionKeyIndex;
-
-const documentExtractionManifestGeneration = local_mutation.documentExtractionManifestGeneration;
 
 const jsonObjectStringDup = document_child_range_manifest.jsonObjectStringDup;
 const jsonObjectOptionalStringDup = document_child_range_manifest.jsonObjectOptionalStringDup;
@@ -66056,6 +67174,7 @@ fn documentArtifactManifestFromJsonAlloc(
         .unsupported_reason = unsupported_reason,
         .unit_count = try jsonObjectUsize(object, "unit_count"),
         .chunk_count = try jsonObjectUsize(object, "chunk_count"),
+        .quality_counts = if (object.get("quality_counts")) |v| try std.json.parseFromValueLeaky(types.QualitySummary, alloc, v, .{ .ignore_unknown_fields = true }) else null,
         .ocr_attempted_count = (try jsonObjectOptionalUsize(object, "ocr_attempted_count")) orelse 0,
         .ocr_selected_count = (try jsonObjectOptionalUsize(object, "ocr_selected_count")) orelse 0,
         .ocr_retained_embedded_count = (try jsonObjectOptionalUsize(object, "ocr_retained_embedded_count")) orelse 0,
@@ -66073,8 +67192,6 @@ fn documentArtifactManifestFromJsonAlloc(
         .last_error_message = last_error_message,
     };
 }
-
-const documentExtractionManifestHasLastError = local_mutation.documentExtractionManifestHasLastError;
 
 const appendJsonFieldName = local_mutation.appendJsonFieldName;
 
@@ -66097,20 +67214,6 @@ const appendDocumentExtractionKeyRanges = local_mutation.appendDocumentExtractio
 const documentExtractionSplitBoundary = local_mutation.documentExtractionSplitBoundary;
 
 const documentExtractionRangeEnd = local_mutation.documentExtractionRangeEnd;
-
-const findDocumentArtifactChildRange = local_mutation.findDocumentArtifactChildRange;
-
-const documentExtractionRangeRoute = local_mutation.documentExtractionRangeRoute;
-
-const countKeysNotIn = local_mutation.countKeysNotIn;
-
-const unitDescriptorFingerprintMatches = local_mutation.unitDescriptorFingerprintMatches;
-
-const countUnitDescriptorsByFingerprintMatch = local_mutation.countUnitDescriptorsByFingerprintMatch;
-
-const appendDocumentExtractionUnitMergeOperation = local_mutation.appendDocumentExtractionUnitMergeOperation;
-
-const appendDocumentExtractionMergeOperation = local_mutation.appendDocumentExtractionMergeOperation;
 
 const documentExtractionManifestPayloadAlloc = local_mutation.documentExtractionManifestPayloadAlloc;
 
@@ -68338,91 +69441,18 @@ const appendOwnedConstBytes = local_mutation.appendOwnedConstBytes;
 
 const buildDerivedBatch = local_mutation.buildDerivedBatch;
 
-fn appendGeneratedEnrichments(
-    self: *DB,
-    batch: *derived_types.DerivedBatch,
-    req: types.BatchRequest,
-    extracted: []const mapper.ExtractedWrite,
-    force_generated_artifact_names: []const []const u8,
-    skip_terminally_covered: bool,
-) !void {
-    var planned = std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRef).empty;
-    errdefer {
-        for (planned.items) |request| enrichment_types.freeGeneratedRef(self.alloc, request);
-        planned.deinit(self.alloc);
-    }
-
-    for (req.writes, 0..) |write, i| {
-        const cleaned = (try extracted[i].logicalJson()) orelse continue;
-        var explicit_dense = std.ArrayListUnmanaged(types.EnrichmentDenseEmbeddingWrite).empty;
-        defer {
-            for (explicit_dense.items) |*embedding| embedding.deinit(self.alloc);
-            explicit_dense.deinit(self.alloc);
-        }
-        for (extracted[i].dense_embeddings) |embedding| {
-            try appendClonedExplicitDenseEmbedding(
-                self.alloc,
-                &explicit_dense,
-                embedding.index_name,
-                embedding.doc_key,
-                embedding.vector,
-            );
-        }
-        var explicit_sparse = std.ArrayListUnmanaged(types.EnrichmentSparseEmbeddingWrite).empty;
-        defer {
-            for (explicit_sparse.items) |*embedding| embedding.deinit(self.alloc);
-            explicit_sparse.deinit(self.alloc);
-        }
-        for (extracted[i].sparse_embeddings) |embedding| {
-            try appendClonedExplicitSparseEmbedding(
-                self.alloc,
-                &explicit_sparse,
-                embedding.index_name,
-                embedding.doc_key,
-                embedding.indices,
-                embedding.values,
-            );
-        }
-        const generated = try self.core.planGeneratedEnrichments(
-            self.alloc,
-            write.key,
-            cleaned,
-            explicit_dense.items,
-            explicit_sparse.items,
-        );
-        defer enrichment_types.deinitGeneratedRequests(self.alloc, generated);
-        for (generated) |request| {
-            if (!generatedRequestMatchesForcedArtifact(force_generated_artifact_names, request)) continue;
-            if (skip_terminally_covered and try generatedRequestHasTerminalCoverage(self, request)) continue;
-            try appendGeneratedEnrichmentRef(self.alloc, &planned, request);
-        }
-    }
-
-    batch.generated_enrichment_refs = try planned.toOwnedSlice(self.alloc);
-}
-
-fn generatedRequestHasTerminalCoverage(self: *DB, request: enrichment_types.GeneratedEnrichmentRequest) !bool {
-    const index_names = switch (request.kind) {
-        .dense_embedding => try self.core.index_manager.denseIndexesForEmbedding(self.alloc, requestEmbeddingName(request), request.expected_dims),
-        .sparse_embedding => try self.core.index_manager.sparseIndexesForEmbedding(self.alloc, requestEmbeddingName(request)),
-        .chunk_text => try self.core.index_manager.vectorIndexesForChunk(self.alloc, requestArtifactName(request)),
-        .asset => try self.core.index_manager.vectorIndexesDependingOnArtifact(self.alloc, requestArtifactName(request)),
-    };
-    defer {
-        for (index_names) |index_name| self.alloc.free(index_name);
-        self.alloc.free(index_names);
-    }
-    if (index_names.len == 0) return false;
-
-    for (index_names) |index_name| {
-        const generation = self.core.index_manager.coverageGenerationForIndex(index_name) orelse return false;
-        const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(self.alloc, index_name, generation, request.doc_key);
-        defer self.alloc.free(marker_key);
-        const outcome = self.core.store.get(self.alloc, marker_key) catch |err| switch (err) {
-            error.NotFound => return false,
-            else => return err,
-        };
-        defer self.alloc.free(outcome);
+fn replayMarkersPresent(
+    a: Allocator,
+    read: *docstore_mod.DocStore.Txn,
+    key: *std.ArrayList(u8),
+    markers: []const []const u8,
+    document: []const u8,
+) !bool {
+    for (markers) |prefix| {
+        try key.resize(a, prefix.len + internal_keys.encodedComponentLen(document));
+        @memcpy(key.items[0..prefix.len], prefix);
+        _ = internal_keys.encodeComponent(key.items[prefix.len..], document);
+        const outcome = read.get(key.items) catch |err| if (err == error.NotFound) return false else return err;
         if (std.meta.stringToEnum(DerivedCoverageOutcome, outcome) == null) return error.InvalidDerivedCoverageOutcome;
     }
     return true;
@@ -69565,7 +70595,7 @@ fn appendDerivedBatchRecordContext(ctx: *const BatchExecutionContext, batch: der
 }
 
 fn appendDerivedBatchRecordContextWithProducerFence(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool) !u64 {
-    return appendDerivedBatchRecordContextWithWork(ctx, batch, producer, null);
+    return appendDerivedBatchRecordContextWithAdmissions(ctx, batch, .{ .ordinary = producer });
 }
 
 const RequiredProducerDispatch = struct {
@@ -69576,8 +70606,8 @@ const RequiredProducerDispatch = struct {
     retry_round: ?u64 = null,
 };
 
-fn appendDerivedBatchRecordContextWithWork(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool, work: ?RequiredProducerDispatch) !u64 {
-    return appendDerivedBatchRecordContextWithAdmissions(ctx, batch, producer, work, null);
+fn appendDerivedBatchRecordContextWithWork(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, work: RequiredProducerDispatch) !u64 {
+    return appendDerivedBatchRecordContextWithAdmissions(ctx, batch, .{ .work = work });
 }
 
 const RequiredUnitProducerDispatch = struct {
@@ -69596,27 +70626,39 @@ fn requireProducerRequestsOnly(batch: derived_types.DerivedBatch) !void {
     }
 }
 
-fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, producer: bool, work: ?RequiredProducerDispatch, unit_work: ?RequiredUnitProducerDispatch) !u64 {
+const ReplayAdmission = union(enum) {
+    // Whether the ordinary append requires a mutable producer.
+    ordinary: bool,
+    work: RequiredProducerDispatch,
+    unit_work: RequiredUnitProducerDispatch,
+    // Borrowed until synchronous publication returns. A detached reader
+    // and its live writer can have different process-local generations.
+    // The publication port verifies the live catalog against its snapshot.
+    replay: struct {
+        manager: *const index_manager_mod.IndexManager,
+        generation: u64,
+        payload: []u8,
+    },
+};
+
+fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, admission: ReplayAdmission) !u64 {
     if (ctx.async_context) |async_ctx| if (async_ctx.replay_publication) |port| {
         const Request = struct {
             batch: derived_types.DerivedBatch,
-            producer: bool,
-            work: ?RequiredProducerDispatch,
-            unit_work: ?RequiredUnitProducerDispatch,
+            admission: ReplayAdmission,
             fn apply(ptr: *anyopaque, live: *anyopaque) anyerror!u64 {
                 const request: *@This() = @ptrCast(@alignCast(ptr));
                 const database: *DB = @ptrCast(@alignCast(live));
                 var current = database.batchContext();
-                return appendDerivedBatchRecordContextWithAdmissions(&current, request.batch, request.producer, request.work, request.unit_work);
+                return appendDerivedBatchRecordContextWithAdmissions(&current, request.batch, request.admission);
             }
         };
-        var request: Request = .{ .batch = batch, .producer = producer, .work = work, .unit_work = unit_work };
+        var request: Request = .{ .batch = batch, .admission = admission };
         return port.publish(port.ptr, batch, &.{}, null, &request, Request.apply);
     };
-    if (work != null and unit_work != null) return error.InvalidBatchRequest;
-    // Generated artifacts and edges can be context inputs: record the intent
-    // durably before the record so a crash before staging is reconciled.
-    const context_token = try context_dependency_db.markGeneratedPending(ctx.alloc, ctx.store, ctx.index_manager, batch);
+    const work = if (admission == .work) admission.work else null;
+    const unit_work = if (admission == .unit_work) admission.unit_work else null;
+    const replay = if (admission == .replay) admission.replay else null;
     var sync_targets = try collectManagedSyncTargets(ctx.alloc, ctx.index_manager, batch);
     defer sync_targets.deinit(ctx.alloc);
     var replication_mutation = acquireReplicationMutationSharedContext(ctx);
@@ -69627,18 +70669,23 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     try lockApplyForPortableRuntimeContext(ctx);
     var apply_mutex_held = true;
     errdefer if (apply_mutex_held) ctx.apply_mutex.unlockExclusive();
-    if (producer) try requireArtifactProducerMutableContext(ctx);
+    if (admission == .ordinary and admission.ordinary) try requireArtifactProducerMutableContext(ctx);
+    if (replay) |page| if (page.manager.writePlanGeneration() != page.generation) return error.EnrichmentSourceChanged;
     if (work) |required| if (ctx.index_manager.writePlanGeneration() != required.plan_generation) return error.EnrichmentSourceChanged;
     if (unit_work) |required| if (ctx.index_manager.writePlanGeneration() != required.plan_generation) return error.EnrichmentSourceChanged;
-    if (work != null or unit_work != null) try requireProducerRequestsOnly(batch);
+    if (admission != .ordinary) try requireProducerRequestsOnly(batch);
     if (unit_work) |required| {
         if (required.admission.jobs.len == 0 or batch.generated_enrichment_refs.len != 1 or
             !std.mem.eql(u8, batch.generated_enrichment_refs[0].doc_key, required.admission.page.document)) return error.InvalidBatchRequest;
     }
     try enforceReplicationWriteGateContext(ctx);
     const sequence = ctx.store.reserveNextReplaySequence(1);
-    const payload = try encodeChangeRecordPayload(ctx, batch, sequence);
-    defer ctx.alloc.free(payload);
+    const marker = context_dependency_db.GeneratedMarker.prepare(ctx.store, ctx.index_manager, sequence, batch);
+    const payload = if (replay) |page| blk: {
+        try change_journal_mod.finalizePreparedRecordSequence(page.payload, sequence);
+        break :blk page.payload;
+    } else try encodeChangeRecordPayload(ctx, batch, sequence);
+    defer if (replay == null) ctx.alloc.free(payload);
     var backlog_admission = try ctx.executor.admitBacklogBytes(@intCast(payload.len));
     defer backlog_admission.cancel();
     if (work) |required| {
@@ -69671,7 +70718,7 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
         };
         var guard: Guard = .{ .required = required };
         _ = try ctx.store.putBatchWithPromotionsReplayAndBuiltWrite(ctx.io, &.{}, &.{}, &.{}, .{ .sequence = sequence, .payload = payload }, null, .{ .ptr = &guard, .validate = Guard.validate });
-    } else try appendReplayWithArtifactSourceRevisionsContext(ctx, payload, sequence, batch);
+    } else try appendReplayWithArtifactSourceRevisionsContext(ctx, payload, sequence, batch, if (marker) |*m| m.write() else null);
     ctx.executor.commitBacklogAdmission(sequence, &backlog_admission);
     var deferred_replication_gates = ReplicationDeferredCommitGates.begin(replicationTransitionMutexFromContext(ctx));
     defer deferred_replication_gates.releaseTransition();
@@ -69689,12 +70736,12 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
         // durable; queue admission alone never credits producer completion.
         if (ctx.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
     }
-    if (context_token != null) {
-        context_dependency_db.stageGenerated(ctx.alloc, ctx.store, ctx.index_manager, sequence, batch, context_token) catch |err| {
+    if (marker) |*m| if (!m.follower) {
+        context_dependency_db.stageGenerated(ctx.alloc, ctx.store, ctx.index_manager, ctx.apply_mutex, sequence, batch, &m.key) catch |err| {
             std.log.warn("context artifact notices deferred to reconcile: {s}", .{@errorName(err)});
         };
-        if (ctx.index_manager.context_drain) |hook| hook.drain_fn(hook.ptr);
-    }
+        DB.drainGeneratedContextNotices(ctx.index_manager);
+    };
     return sequence;
 }
 
@@ -69814,7 +70861,7 @@ fn appendReplicatedDerivedEffectContext(ctx: *const BatchExecutionContext, chang
     return sequence;
 }
 
-fn appendReplayWithArtifactSourceRevisionsContext(ctx: *const BatchExecutionContext, payload: []const u8, sequence: u64, batch: derived_types.DerivedBatch) !void {
+fn appendReplayWithArtifactSourceRevisionsContext(ctx: *const BatchExecutionContext, payload: []const u8, sequence: u64, batch: derived_types.DerivedBatch, marker: ?docstore_mod.KVPair) !void {
     const requests = batch.generated_enrichment_refs;
     var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
     defer writes.deinit(ctx.alloc);
@@ -69854,6 +70901,7 @@ fn appendReplayWithArtifactSourceRevisionsContext(ctx: *const BatchExecutionCont
         };
         try writes.append(ctx.alloc, .{ .key = selected, .value = &floor });
     }
+    if (marker) |write| try writes.append(ctx.alloc, write);
     try ctx.store.putBatchWithReplay(
         ctx.io,
         writes.items,
@@ -71887,6 +72935,9 @@ fn appendGeneratedBatchFromEnrichment(
 ) !enrichment_runtime_mod.GeneratedRecordCommit {
     const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.read_only) return error.ReadOnly;
+    if (batch.local_chunks != null and (source_guards.len != 1 or source_guards[0].local_chunks == null or
+        batch.changed_artifact_keys.len == 0 or artifact_promotions.len != 0 or artifact_delete_keys.len != 0))
+        return error.InvalidGeneratedSourceGuard;
     if (artifact_promotions.len == 0 and artifact_delete_keys.len == 0 and source_guards.len == 0 and fence == null)
         return .{ .sequence = try appendDerivedBatchFromEnrichment(ctx_ptr, batch) };
 
@@ -71896,12 +72947,11 @@ fn appendGeneratedBatchFromEnrichment(
     try enforceReplicationWriteGateContext(&batch_ctx);
     var snapshot_replay = try acquireSnapshotReplayContext(&batch_ctx);
     defer if (snapshot_replay) |*lease| lease.release();
-    const replay_deleted_keys = try concatKeyViews(batch_ctx.alloc, batch.deleted_keys, artifact_delete_keys);
-    defer batch_ctx.alloc.free(replay_deleted_keys);
     var replay_batch = batch;
-    replay_batch.deleted_keys = replay_deleted_keys;
-    const context_token = try context_dependency_db.markGeneratedPending(batch_ctx.alloc, batch_ctx.store, batch_ctx.index_manager, replay_batch);
-    var sync_targets = try collectManagedSyncTargets(batch_ctx.alloc, batch_ctx.index_manager, replay_batch);
+    if (artifact_delete_keys.len != 0)
+        replay_batch.deleted_keys = try concatKeyViews(batch_ctx.alloc, batch.deleted_keys, artifact_delete_keys);
+    defer if (artifact_delete_keys.len != 0) batch_ctx.alloc.free(replay_batch.deleted_keys);
+    var sync_targets = try collectManagedSyncTargetsWithGeneratedSource(batch_ctx.alloc, batch_ctx.index_manager, replay_batch, if (batch.local_chunks != null) false else null);
     defer sync_targets.deinit(batch_ctx.alloc);
 
     var staged_key_set = std.StringHashMapUnmanaged(void).empty;
@@ -71985,6 +73035,13 @@ fn appendGeneratedBatchFromEnrichment(
         );
     }
 
+    if (batch.local_chunks) |chunks| {
+        // No asset source markers or vector promotions for standalone
+        // chunk rows. Keep the physical batch in the guarded replay commit.
+        try store_writes.ensureUnusedCapacity(batch_ctx.alloc, chunks.writes.len + 1);
+        try store_delete_keys.appendSlice(batch_ctx.alloc, chunks.deletes);
+    }
+
     try lockApplyForPortableRuntimeContext(&batch_ctx);
     var apply_mutex_held = true;
     errdefer if (apply_mutex_held) batch_ctx.apply_mutex.unlockExclusive();
@@ -71998,7 +73055,20 @@ fn appendGeneratedBatchFromEnrichment(
     try requireArtifactProducerMutableContext(&batch_ctx);
     try enforceReplicationWriteGateContext(&batch_ctx);
     const sequence = batch_ctx.store.reserveNextReplaySequence(1);
-    const payload = try encodeChangeRecordPayload(&batch_ctx, replay_batch, sequence);
+    // Prepared ordinals are unique and disjoint from the retired rows.
+    // Encode their borrowed keys directly. A generated text deletion must
+    // survive restart without withdrawing independently served embeddings.
+    const payload = if (batch.local_chunks) |chunks|
+        try change_journal_mod.encodeRecord(batch_ctx.alloc, .{
+            .sequence = sequence,
+            .target_hints = &.{ .full_text, .graph },
+            .changed_doc_keys = chunks.text_keys,
+            .deleted_doc_keys = batch.deleted_keys,
+            .overwritten_doc_keys = batch.overwritten_doc_keys,
+            .changed_artifact_keys = batch.changed_artifact_keys,
+        })
+    else
+        try encodeChangeRecordPayload(&batch_ctx, replay_batch, sequence);
     defer batch_ctx.alloc.free(payload);
     var owned_counter_keys = std.ArrayListUnmanaged([]u8).empty;
     defer {
@@ -72010,17 +73080,25 @@ fn appendGeneratedBatchFromEnrichment(
         for (owned_counter_values.items) |value| batch_ctx.alloc.free(value);
         owned_counter_values.deinit(batch_ctx.alloc);
     }
-    try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, store_delete_keys.items, store_promotions, batch.changed_artifact_keys, &owned_counter_keys, &owned_counter_values);
-    try DB.appendDenseArtifactCounterMutationsWithPromotions(
-        batch_ctx.alloc,
-        batch_ctx.store,
-        batch_ctx.index_manager,
-        &store_writes,
-        store_delete_keys.items,
-        artifact_promotions,
-        &owned_counter_keys,
-        &owned_counter_values,
-    );
+    if (batch.local_chunks) |chunks| {
+        // Members and retirements name a single producer. Stage its one
+        // revision before appending the borrowed rows so the apply lock
+        // covers neither an ordinal scan nor dense-counter decoding.
+        try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, &.{}, &.{}, batch.changed_artifact_keys[0..1], &owned_counter_keys, &owned_counter_values);
+        store_writes.appendSliceAssumeCapacity(chunks.writes);
+    } else {
+        try appendSourceRevisionWritesForEffects(batch_ctx.alloc, sequence, &store_writes, store_delete_keys.items, store_promotions, batch.changed_artifact_keys, &owned_counter_keys, &owned_counter_values);
+        try DB.appendDenseArtifactCounterMutationsWithPromotions(
+            batch_ctx.alloc,
+            batch_ctx.store,
+            batch_ctx.index_manager,
+            &store_writes,
+            store_delete_keys.items,
+            artifact_promotions,
+            &owned_counter_keys,
+            &owned_counter_values,
+        );
+    }
     const SplitDeltaBuilder = struct {
         timestamp: u64,
         writes: []const docstore_mod.KVPair,
@@ -72114,6 +73192,11 @@ fn appendGeneratedBatchFromEnrichment(
     const append_split_delta = shouldAppendSplitDeltaForContext(&batch_ctx);
     var split_delta_reservation: ?resource_manager_mod.Reservation = null;
     defer if (split_delta_reservation) |*reservation| reservation.release();
+    // The local intent shares the generated write. It is not a user
+    // mutation and must stay out of the split delta.
+    const split_write_count = store_writes.items.len;
+    const marker = context_dependency_db.GeneratedMarker.prepare(batch_ctx.store, batch_ctx.index_manager, sequence, replay_batch);
+    if (marker) |*m| try store_writes.append(batch_ctx.alloc, m.write());
     var split_delta_builder: SplitDeltaBuilder = undefined;
     var publication_guard: PublicationGuard = undefined;
     const transactional_guard: ?docstore_mod.DocStore.TransactionalGuard = if (fence != null or source_guards.len > 0) blk: {
@@ -72128,7 +73211,7 @@ fn appendGeneratedBatchFromEnrichment(
         };
         split_delta_builder = .{
             .timestamp = currentTimeNs(),
-            .writes = store_writes.items,
+            .writes = store_writes.items[0..split_write_count],
             .deletes = store_delete_keys.items,
             .promotions = store_promotions,
             .resource_manager = batch_ctx.index_manager.resource_manager,
@@ -72171,12 +73254,12 @@ fn appendGeneratedBatchFromEnrichment(
     DB.notifyQueryVisibilityTargetAdvancedScopedContext(&batch_ctx, sequence, sync_targets);
     releaseReplicationMutationShared(&replication_mutation);
     try deferred_replication_gates.waitForDurabilityAndAuthority(batch_ctx.replication_write_gate);
-    if (context_token != null) {
-        context_dependency_db.stageGenerated(batch_ctx.alloc, batch_ctx.store, batch_ctx.index_manager, sequence, replay_batch, context_token) catch |err| {
+    if (marker) |*m| if (!m.follower) {
+        context_dependency_db.stageGenerated(batch_ctx.alloc, batch_ctx.store, batch_ctx.index_manager, batch_ctx.apply_mutex, sequence, replay_batch, &m.key) catch |err| {
             std.log.warn("context artifact notices deferred to reconcile: {s}", .{@errorName(err)});
         };
-        if (batch_ctx.index_manager.context_drain) |hook| hook.drain_fn(hook.ptr);
-    }
+        DB.drainGeneratedContextNotices(batch_ctx.index_manager);
+    };
     notifyResolverReplayRuntimesForCatalog(ctx.index_manager, ctx.resolution_runtime, ctx.promotion_runtime, sequence);
     if (ctx.executor.hasWorkers()) {
         ctx.executor.forceSequence(sequence);
@@ -73220,8 +74303,6 @@ test "db derived coverage snapshot stays coherent across atomic creation and tra
 }
 
 const scanDerivedCoverageOutcomeFromStore = local_mutation.scanDerivedCoverageOutcomeFromStore;
-
-const derivedCoverageOutcomeCounterValueForStore = local_mutation.derivedCoverageOutcomeCounterValueForStore;
 
 const DerivedCoverageOutcome = execution_resources.DerivedCoverageOutcome;
 
@@ -74331,7 +75412,7 @@ fn beginDerivedCatchUpWindow(ctx_ptr: *anyopaque, index_ref: index_manager_mod.M
     defer index_apply_guard.unlock();
     const capture = try resources.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(
         index_ref.name,
-        .{ .borrow_active_source = true },
+        .{ .borrow_active_source = true, .replay_window = true },
     );
     replay_ctx.dense_capture_lease = capture;
     errdefer if (capture) |lease| if (lease.ownsLifecycle()) {
@@ -74407,7 +75488,7 @@ fn beginDerivedCatchUpWindowContext(ctx_ptr: *anyopaque, index_ref: index_manage
     defer index_apply_guard.unlock();
     const capture = try replay_ctx.batch.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(
         index_ref.name,
-        .{ .borrow_active_source = true },
+        .{ .borrow_active_source = true, .replay_window = true },
     );
     replay_ctx.dense_capture_lease = capture;
     errdefer if (capture) |lease| if (lease.ownsLifecycle()) {
@@ -76925,7 +78006,7 @@ fn beginDensePostingCaptureAndStreamingReplaySessionForAsyncCatchUp(
     var index_apply_guard = try ctx.index_manager.lockManagedIndexApply(index_ref);
     defer index_apply_guard.unlock();
     if (session_started != null) apply_ready = monotonicTimeNs();
-    const capture = try ctx.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(index_ref.name, .{});
+    const capture = try ctx.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(index_ref.name, .{ .replay_window = true });
     const index_incarnation = if (capture) |lease|
         lease.index_incarnation
     else
@@ -77621,6 +78702,13 @@ fn denseArtifactTargetCountForIndexContext(ctx: *AsyncContext, index_name: []con
     return state.count;
 }
 
+// Primary rebuilds read document bodies and fetch any missing field by
+// exact key from the same snapshot. Resolving interleaved side rows here
+// would read every external payload, including those for unrelated indexes.
+fn rebuildScanOptions(exclusive: bool, source: enum { primary, artifacts }) docstore_mod.DocStore.ScanOptions {
+    return .{ .lower_exclusive = exclusive, .physical_payloads = source == .primary };
+}
+
 fn scanStoreForRebuildContext(
     ctx: *AsyncContext,
     lower: []const u8,
@@ -77713,7 +78801,7 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
             ctx,
             lower,
             upper,
-            .{ .lower_exclusive = lower_exclusive },
+            rebuildScanOptions(lower_exclusive, .primary),
             &state,
             ScanState.scanEntry,
         );
@@ -77958,7 +79046,7 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     };
     defer state.deinit();
 
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .lower_exclusive = resume_key != null }, &state, ScanState.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", rebuildScanOptions(resume_key != null, .primary), &state, ScanState.scanEntry);
     if (state.writes.items.len != 0 or state.artifact_writes.items.len != 0) try state.flush();
 
     try finishDenseRepairSessionContext(ctx, index_name, resumable, source_read);
@@ -78014,7 +79102,7 @@ fn countDirectFieldVectorsAtCut(ctx: *AsyncContext, entry: *const index_manager_
     const lower = try documentRangeLowerAlloc(ctx.alloc, "");
     defer ctx.alloc.free(lower);
     var count = Count{ .ctx = ctx, .entry = entry, .source_read = source_read };
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{}, &count, Count.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .physical_payloads = true }, &count, Count.scanEntry);
     return count.rows;
 }
 
@@ -78210,7 +79298,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
     };
     defer state.deinit();
 
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .lower_exclusive = resume_key != null }, &state, ScanState.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", rebuildScanOptions(resume_key != null, .artifacts), &state, ScanState.scanEntry);
     if (state.writes.items.len > 0) try state.flush();
 
     try finishDenseRepairSessionContext(ctx, index_name, resumable, source_read);
@@ -78443,7 +79531,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
     };
     defer state.deinit();
 
-    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{ .lower_exclusive = resume_key != null }, &state, ScanState.scanEntry);
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", rebuildScanOptions(resume_key != null, if (state.direct) .primary else .artifacts), &state, ScanState.scanEntry);
     if (state.writes.items.len > 0) try state.flush();
     try index_entry.index.syncReplayState();
     const next_key = state.resume_key;
@@ -91314,11 +92402,11 @@ test "db index catalog barrier disables published dense fast path" {
     try std.testing.expect(db.beginPublishedDenseSearch());
     db.endPublishedDenseSearch();
 
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // A competing writer must not acquire ownership or clear the first
     // writer's closed bit.
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     try std.testing.expect(!db.beginPublishedDenseSearch());
     // Native snapshot pinning holds this barrier too. Completion-only
     // publication must defer instead of retiring files under the capture.
@@ -91338,7 +92426,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
     defer db.close();
 
     try std.testing.expect(db.beginPublishedDenseSearch());
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_ms));
     try std.testing.expect(!db.indexCatalogBarrierActive());
     try std.testing.expectEqual(@as(u32, 1), db.publishedDenseSearchCount());
     try std.testing.expect(db.beginPublishedDenseSearch());
@@ -91347,7 +92435,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
 
     db.core.lockApplyExclusive();
     defer db.core.unlockApplyExclusive();
-    try std.testing.expect(!db.lockApplyUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.lockApplyUntil(db.repairPacingNowNs() + std.time.ns_per_ms));
 }
 
 test "db index catalog barrier canceled acquisition preserves reader pins and releases structural ownership" {
@@ -91773,6 +92861,35 @@ test "db query capture retains settled terminal repair debt without acknowledgin
     // Capturing reads must neither clear the debt nor turn a later write
     // visibility acknowledgement into success.
     try std.testing.expectError(error.EnrichmentWorkerFailed, runtime.catchUpUntilForDrain(sequence));
+}
+
+test "db guarded search traces separate reader leases across inference" {
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(std.testing.allocator, std.mem.span(path), .{ .start_optional_runtimes = false });
+    defer db.close();
+
+    var accounting: DB.QueryRecoveryAccounting = .{};
+    const mutex = db.core.apply_mutex;
+    db.core.lockApplyShared();
+    var work = DB.DenseExternalWork.init(&db, .apply_shared, &accounting);
+    {
+        defer work.endGuardedSearchAccess();
+        try std.testing.expectEqual(types.write_stall_trace.enabled(), work.shared_started != 0);
+        try DB.DenseExternalWork.beforeInference(&work);
+        {
+            defer DB.DenseExternalWork.afterInference(&work);
+            try std.testing.expectEqual(@as(u64, 0), work.shared_started);
+            try std.testing.expect(mutex.tryLockExclusive());
+            mutex.unlockExclusive();
+        }
+        try std.testing.expectEqual(types.write_stall_trace.enabled(), work.shared_started != 0);
+        try std.testing.expect(!mutex.tryLockExclusive());
+    }
+    try std.testing.expect(mutex.tryLockExclusive());
+    mutex.unlockExclusive();
 }
 
 test "db published dense admission cannot overflow into catalog closure" {
@@ -102398,6 +103515,8 @@ test "db document extraction asset materializes unit artifacts from data url" {
         for (backfill_deletes.items) |key| alloc.free(@constCast(key));
         backfill_deletes.deinit(alloc);
     }
+    const legacy_header = try @import("enrichment/document_extraction_completion.zig").ChunkReceipt.read(alloc, legacy_state);
+    defer legacy_header.deinit();
     try appendDocumentExtractionNavigationBackfill(
         alloc,
         &db,
@@ -102405,6 +103524,7 @@ test "db document extraction asset materializes unit artifacts from data url" {
         "document_units_v1",
         "6c1146dc037bb3ca77d4248754322b14697b236ddaddf5203b13ab97f133fb78",
         legacy_state,
+        legacy_header.value,
         (try documentUnitHierarchyManifestInfo(alloc, manifest)).published_generation.?,
         &backfill_writes,
         &backfill_deletes,
@@ -102431,6 +103551,16 @@ test "db document extraction asset materializes unit artifacts from data url" {
     // predates all navigation metadata. Current-format state must never be
     // traversed through that fallback during a partial publication.
     try db.core.store.delete(navigation_summary_key);
+    // An unrelated producer's partial publication must not poison a scoped read.
+    var absent = try db.search(alloc, .{
+        .hierarchy_children = .{ .parent_id = "doc:a", .unit_artifact_name = "other" },
+        .return_mode = .unit,
+        .order_by = &navigation_order,
+        .limit = 20,
+        .include_all_fields = false,
+    });
+    defer absent.deinit();
+    try std.testing.expectEqual(@as(usize, 0), absent.hits.len);
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, db.search(alloc, .{
         .hierarchy_children = .{ .parent_id = "doc:a" },
         .return_mode = .unit,
@@ -102448,7 +103578,7 @@ test "db document extraction asset materializes unit artifacts from data url" {
         .include_all_fields = false,
     }));
     var navigation = try db.search(alloc, .{
-        .hierarchy_children = .{ .parent_id = "doc:a" },
+        .hierarchy_children = .{ .parent_id = "doc:a", .unit_artifact_name = "document_units_v1" },
         .return_mode = .unit,
         .order_by = &navigation_order,
         .limit = 20,
@@ -104262,6 +105392,9 @@ test "db document extraction manifest classifies unit fingerprint keeps" {
         .{ .key = "unit:b", .fingerprint = "old-fingerprint" },
     };
 
+    var operations = try @import("document_extraction_merge.zig").Operations.classify(alloc, &desired_descriptors, &previous_descriptors);
+    try operations.retire(alloc, .unit, &previous_unit_keys, &unit_keys, null);
+    try operations.retire(alloc, .chunk, &previous_chunk_keys, &chunk_keys, null);
     const manifest = try documentExtractionManifestPayloadAlloc(
         alloc,
         "doc:a",
@@ -104270,12 +105403,9 @@ test "db document extraction manifest classifies unit fingerprint keeps" {
         "source-fingerprint",
         extraction,
         &unit_keys,
-        &desired_descriptors,
+        operations,
         &chunk_keys,
         &.{},
-        &previous_unit_keys,
-        &previous_descriptors,
-        &previous_chunk_keys,
         2,
         1,
         2,
@@ -105617,6 +106747,16 @@ test "db document extraction manifest inspection and reprocess API" {
         .sync_level = .full_index,
     });
 
+    for ([_][]const u8{ "doc:a", "doc:a0", "doc:b" }, [_]usize{ 1, 0, 1 }) |key, expected| {
+        var selected = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .incomplete, .exact = true, .from_key = key, .to_key = key, .limit = 1 });
+        defer selected.deinit(alloc);
+        try std.testing.expectEqual(expected, selected.scanned);
+        try std.testing.expectEqual(expected, selected.skipped);
+        try std.testing.expectEqual(0, selected.reprocessed);
+        try std.testing.expect(selected.next_key == null);
+    }
+    try std.testing.expectError(error.InvalidArgument, db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .exact = true, .from_key = "doc:a", .to_key = "doc:b", .limit = 1 }));
+
     var range_first = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .limit = 1 });
     defer range_first.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), range_first.scanned);
@@ -105649,6 +106789,11 @@ test "db document extraction manifest inspection and reprocess API" {
     producer.execution = .{ .max_output_tokens_per_item = 8192 };
     try std.testing.expectEqual(semantic_hash, types.enrichmentConfigHash(producer));
     _ = try db.upsertEnrichment(producer);
+    var preview = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .preview_review });
+    defer preview.deinit(alloc);
+    try std.testing.expectEqual(0, preview.reprocessed);
+    try std.testing.expectEqual(0, preview.review_preview.?.pages);
+    try std.testing.expect(preview.scanned > 0);
     var incomplete = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .incomplete });
     defer incomplete.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), incomplete.skipped);
@@ -105665,6 +106810,31 @@ test "db document extraction manifest inspection and reprocess API" {
     defer concurrent.deinit(alloc);
     try std.testing.expectEqual(kept.generation, concurrent.generation);
 
+    // A legacy intent without its receipt cannot prove success. A managed
+    // repair needs a fresh publication even when the manifest is complete.
+    try db.core.store.delete(receipt_key);
+    var legacy = (try db.getDocumentArtifactManifest(alloc, "doc:a", "document_units_v1")).?;
+    defer legacy.deinit(alloc);
+    try std.testing.expect(legacy.reprocess.?.status == .unverified);
+    const repair_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "document_units_v1");
+    defer alloc.free(repair_key);
+    try recordArtifactRepairIssueContextDetailed(db.async_context, .asset, "dv_document_chunks", "doc:a", "", "", "document_units_v1", "", "document_units_v1", repair_key, null, 1, .enrichment_failed, 1, "ReadOutputTruncated");
+    var issues = try db.listArtifactRepairIssuesPage(alloc, .{ .index_name = "dv_document_chunks" });
+    defer issues.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), issues.issues.len);
+    const fence = try db.artifactRepairCompletionKeyForIssueAlloc(alloc, issues.issues[0]);
+    defer alloc.free(fence);
+    try std.testing.expect(try db.enqueueArtifactIssueRepair(alloc, issues.issues[0], fence, 99));
+    const receipt = try db.core.store.get(alloc, receipt_key);
+    defer alloc.free(receipt);
+    try std.testing.expect(intent.incompleteOnly(receipt));
+    try db.runUntilIdle();
+    var republished = (try db.getDocumentArtifactManifest(alloc, "doc:a", "document_units_v1")).?;
+    defer republished.deinit(alloc);
+    try std.testing.expect(republished.reprocess.?.status == .published);
+    try std.testing.expect(republished.reprocess.?.accepted_sequence.? > concurrent.reprocess.?.accepted_sequence.?);
+    try std.testing.expectEqual(legacy.generation + 1, republished.generation);
+
     // Publication convergence alone does not make a truncated page complete.
     const partial_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:b", "asset", "document_units_v1");
     defer alloc.free(partial_key);
@@ -105674,6 +106844,25 @@ test "db document extraction manifest inspection and reprocess API" {
     const partial_bytes = try std.json.Stringify.valueAlloc(alloc, partial.value, .{});
     defer alloc.free(partial_bytes);
     try db.core.store.put(partial_key, partial_bytes);
+    // A shadow extraction on the same row must not retry or replace
+    // the partially published serving producer.
+    try db.addEnrichment(.{
+        .name = "document_units_v2",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:b", "document_units_v2", false, true));
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:b", "document_units_v2", false, true));
+    try db.runUntilIdle();
+    var shadow = (try db.getDocumentArtifactManifest(alloc, "doc:b", "document_units_v2")).?;
+    defer shadow.deinit(alloc);
+    try std.testing.expectEqual(.published, shadow.reprocess.?.status);
+    const preserved = try db.core.store.get(alloc, partial_key);
+    defer alloc.free(preserved);
+    try std.testing.expectEqualStrings(partial_bytes, preserved);
+
     var retry = try db.reprocessDocumentArtifactRange(alloc, "document_units_v1", .{ .selection = .incomplete });
     defer retry.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), retry.skipped);
@@ -105691,6 +106880,13 @@ test "db document extraction manifest inspection and reprocess API" {
     try std.testing.expectEqual(@as(usize, 1), corrupt.failed);
     try std.testing.expectEqual(@as(usize, 1), corrupt.skipped);
     try std.testing.expectEqualStrings("InvalidDocumentExtractionManifest", corrupt.failures[0].error_code);
+
+    // A targeted retry cannot hide the preceding ordinary insert.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:new", .value = "{\"url\":\"data:text/plain;base64,ZGVsdGEgZXBzaWxvbg==\"}" }}, .sync_level = .write });
+    try std.testing.expect(try db.reprocessDocumentArtifactWithCompletionWait(alloc, "doc:new", "document_units_v2", false, true));
+    try db.runUntilIdle();
+    var inserted = (try db.getDocumentArtifactManifest(alloc, "doc:new", "document_units_v1")) orelse return error.TestUnexpectedResult;
+    defer inserted.deinit(alloc);
 }
 
 test "db generic artifact repair queue reprocesses document asset artifacts" {
@@ -108538,7 +109734,7 @@ test "db document extraction skips stable unit local rewrites while replaying fu
     defer extracted[0].deinit(alloc);
     var precomputed = try prepareGeneratedEnrichments(&db, alloc, .{
         .writes = &.{.{ .key = "doc:a", .value = second_value }},
-    }, &extracted, .all, &.{}, false, null, null);
+    }, &extracted, .all, &.{}, .all, null, null);
     defer precomputed.deinit(alloc);
 
     const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:a", "document_units_v1", "document:000001");
@@ -133542,6 +134738,1438 @@ test "source recovery scheduler rotates source jobs within one table" {
     try std.testing.expect(two.inspected <= DB.index_repair_inspections_per_execution_slot);
 }
 
+test "producer readiness local receipt migration isolates page and chunk admissions across restart" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const options = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    };
+    const ids = blk: {
+        var db = try DB.open(alloc, tmp.path(), options);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+        try db.runUntilIdle();
+        for ([_][]const u8{ "document_units_captions_v1", "document_units_v3" }) |name| {
+            try db.addEnrichment(.{ .name = name, .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+                \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+            });
+        }
+        try db.addEnrichment(.{ .name = "document_chunks_v3", .kind = .chunk, .field = "text", .source_artifact_name = "document_units_v3", .full_text_index = true, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+        const pages = (try db.admitManagedIndex(.{ .name = "document_units_text_v3", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"document_units_v3\"}]}" })) orelse return error.NoCatalogRepair;
+        const chunks = (try db.admitManagedIndex(.{ .name = "document_text_v3", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"document_chunks_v3\"}]}" })) orelse return error.NoCatalogRepair;
+        // Commit both selections before a worker can observe them. Reopen must
+        // recover the union from the journal without replaying sibling producers.
+        for ([_]u128{ pages, chunks }) |id| {
+            const step = try db.advanceIndexRepairIntent(alloc, id, .{});
+            try std.testing.expectEqual(@as(u64, 1), step.documents_reprocessed);
+        }
+        break :blk [_]u128{ pages, chunks };
+    };
+    var db = try DB.open(alloc, tmp.path(), options);
+    defer db.close();
+    try db.runUntilIdle();
+    for (ids) |id| {
+        // Even a current producer receipt does not certify that pre-admission
+        // text was projected. Only generation repair may open this gate.
+        var admission = try db.loadIndexRepairEntryById(alloc, id);
+        defer admission.deinit(alloc);
+        try std.testing.expect(!try db.managedAdmissionGenerationIsServiceable(alloc, admission.intent));
+        for (0..32) |_| {
+            if ((try db.advanceIndexRepairIntent(alloc, id, repair_completion_test_options)).repaired) break;
+            try db.runUntilIdle();
+        } else return error.RepairDidNotFinish;
+    }
+    for ([_][]const u8{ "document_units_text_v3", "document_text_v3" }, 0..) |index, i| {
+        var result = try db.search(alloc, .{ .index_name = index, .full_text = .{ .match = .{ .field = "text", .text = "silver" } }, .return_mode = if (i == 0) .member else .chunk, .limit = 10 });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    }
+    const sibling = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc", "asset", "document_units_captions_v1");
+    defer alloc.free(sibling);
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, sibling));
+    // Ordinary source mutations must still run the complete producer plan.
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"url\":\"data:text/plain,gold%20submarine\",\"version\":\"2\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const generated = try db.core.store.get(alloc, sibling);
+    defer alloc.free(generated);
+}
+
+test "producer readiness local receipt migration adds only the requested chunks to retained units" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+        ,
+    });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const state_key = try assetStateKeyAlloc(a, "early", "units");
+    defer a.free(state_key);
+    const before = try db.core.store.get(a, state_key);
+    defer a.free(before);
+    const Keys = struct { unit_keys: []const []const u8, chunk_keys: []const []const u8 };
+    var prior = try std.json.parseFromSlice(Keys, a, before, .{ .ignore_unknown_fields = true });
+    defer prior.deinit();
+    try std.testing.expectEqual(@as(usize, 1), prior.value.unit_keys.len);
+    try std.testing.expectEqual(@as(usize, 0), prior.value.chunk_keys.len);
+    const page = try db.core.store.get(a, prior.value.unit_keys[0]);
+    defer a.free(page);
+    for ([_][]const u8{ "first", "second", "unrelated" }) |name|
+        try db.addEnrichment(.{ .name = name, .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+    for ([_][]const u8{ "first", "second" }, [_][]const u8{ "one", "two" }, 1..) |child, index, count| {
+        const config = try std.json.Stringify.valueAlloc(a, .{ .field = "text", .sources = .{.{ .artifact = child }} }, .{});
+        defer a.free(config);
+        const id = (try db.admitManagedIndex(.{ .name = index, .kind = .full_text, .config_json = config })) orelse return error.NoCatalogRepair;
+        for (0..32) |_| {
+            if ((try db.advanceIndexRepairIntent(a, id, repair_completion_test_options)).repaired) break;
+            try db.runUntilIdle();
+        } else return error.RepairDidNotFinish;
+        var hits = try db.search(a, .{ .index_name = index, .full_text = .{ .match = .{ .field = "text", .text = "silver" } }, .return_mode = .chunk, .limit = 10 });
+        defer hits.deinit();
+        try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
+        const current = try db.core.store.get(a, state_key);
+        defer a.free(current);
+        var state = try std.json.parseFromSlice(Keys, a, current, .{ .ignore_unknown_fields = true });
+        defer state.deinit();
+        try std.testing.expectEqual(count, state.value.chunk_keys.len);
+        for (state.value.chunk_keys, 0..) |key, i| {
+            try std.testing.expect(internal_keys.matchesChunkArtifactName(key, if (i == 0) "first" else "second"));
+        }
+        const retained = try db.core.store.get(a, prior.value.unit_keys[0]);
+        defer a.free(retained);
+        try std.testing.expectEqualStrings(page, retained);
+    }
+
+    // A full write can inherit a parked scan for this document. Its source
+    // fingerprint may still match when a new producer needs the same page.
+    // Simulate a legacy sidecar that needs navigation metadata regenerated.
+    {
+        const state = try db.core.store.get(a, state_key);
+        defer a.free(state);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, state, .{});
+        defer parsed.deinit();
+        for ([_][]const u8{ "navigation_digest", "navigation_block_size", "navigation_block_count" }) |field|
+            try std.testing.expect(parsed.value.object.orderedRemove(field));
+        const legacy = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        defer a.free(legacy);
+        try db.core.store.put(state_key, legacy);
+    }
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\",\"note\":\"edited\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "early", "unrelated"));
+
+    const Probe = struct {
+        calls: usize = 0,
+        fn fail(raw: *anyopaque, _: Allocator, _: []const u8, _: @import("inference_chunker").Input, _: chunking_types_mod.Config, _: @import("antfly_inference_execution_context").RequestContext) ![]@import("inference_chunker").Chunk {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return error.BadUnitInput;
+        }
+    };
+    var probe = Probe{};
+    const prior_state = try db.core.store.get(a, state_key);
+    defer a.free(prior_state);
+    try db.addEnrichment(.{ .name = "broken", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"model\":\"fixed\",\"store_chunks\":true}" });
+    const repair = (try db.admitManagedIndex(.{ .name = "third", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"broken\"}]}" })) orelse return error.NoCatalogRepair;
+    const runtime = db.enrichment_runtime.?;
+    const prior_provider = runtime.config.chunk_provider;
+    runtime.config.chunk_provider = .{ .ptr = &probe, .boundary_dispatch = @import("../../chunking/provider.zig").CallbackBoundary.local_dispatch, .chunk_input_with_context_callback = @ptrCast(&Probe.fail) };
+    defer runtime.config.chunk_provider = prior_provider;
+    _ = try db.advanceIndexRepairIntent(a, repair, .{});
+    try std.testing.expectError(error.EnrichmentWorkerFailed, db.runUntilIdle());
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    const after = try db.core.store.get(a, state_key);
+    defer a.free(after);
+    try std.testing.expectEqualStrings(prior_state, after);
+    var failed = try db.listIndexEnrichmentFailures(a, "third");
+    defer failed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), failed.issues.len);
+    try std.testing.expectEqualStrings("BadUnitInput", failed.issues[0].generation_error);
+    for ([_][]const u8{ "pages", "one", "two" }) |healthy| {
+        var issues = try db.listIndexEnrichmentFailures(a, healthy);
+        defer issues.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), issues.issues.len);
+    }
+}
+
+test "producer readiness local receipt migration bounds foreground navigation by the unit inventory" {
+    const state =
+        \\{"unit_keys":["one"],"chunk_keys":[],"navigation_block_count":4294967295}
+    ;
+    try std.testing.expectError(error.InvalidDocumentExtractionState, loadDocumentExtractionPreviousStateFromJson(std.testing.allocator, state));
+}
+
+test "producer readiness local receipt migration fences a chunker replacement at publication" {
+    const a = std.testing.allocator;
+    const E = enrichment_runtime_mod;
+    const Swap = struct {
+        db: *DB,
+        before: bool,
+        previous: E.GeneratedRecordWriter,
+        ctx: *anyopaque,
+        fired: bool = false,
+        rejected: bool = false,
+        fn change(self: *@This()) !void {
+            _ = try self.db.upsertEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0,\"min_chars\":16}}" });
+        }
+        fn write(ptr: *anyopaque, batch: derived_types.DerivedBatch, promotions: []const E.GeneratedArtifactPromotion, deletes: []const []const u8, guards: []const E.GeneratedSourceGuard, fence: ?E.GeneratedWriteFence) !E.GeneratedRecordCommit {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.fired or promotions.len == 0) return self.previous(self.ctx, batch, promotions, deletes, guards, fence);
+            self.fired = true;
+            if (self.before) try self.change();
+            const result = self.previous(self.ctx, batch, promotions, deletes, guards, fence) catch |err| {
+                self.rejected = err == error.EnrichmentSourceChanged;
+                return err;
+            };
+            if (!self.before) try self.change();
+            return result;
+        }
+    };
+    for ([_]bool{ false, true }) |before| {
+        var directory = try TestDirectory.init("db");
+        defer directory.cleanup();
+        var db = try DB.open(a, directory.path(), .{
+            .start_index_workers = false,
+            .start_optional_runtime_workers = false,
+            .ttl_cleanup = .{ .enabled = false },
+            .enrichment = .{ .enable_without_producers = true },
+        });
+        defer db.close();
+        try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+            \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+        });
+        try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+        try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+        try db.runUntilIdle();
+        try db.addEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+        const job = (try db.admitManagedIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"late\"}]}" })) orelse return error.NoCatalogRepair;
+        _ = try db.advanceIndexRepairIntent(a, job, .{});
+        const runtime = db.enrichment_runtime.?;
+        var swap = Swap{ .db = &db, .before = before, .previous = runtime.write_fn, .ctx = runtime.write_ctx };
+        runtime.write_fn = Swap.write;
+        runtime.write_ctx = &swap;
+        defer {
+            runtime.write_fn = swap.previous;
+            runtime.write_ctx = swap.ctx;
+        }
+        db.runUntilIdle() catch |err| switch (err) {
+            error.EnrichmentSourceChanged, error.EnrichmentWorkerFailed => {},
+            else => return err,
+        };
+        if (!swap.fired) return error.DidNotReachWriter;
+        if (before) {
+            if (!swap.rejected) return error.PublishedSupersededRecipe;
+            try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "late"));
+        } else {
+            var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer plan.release();
+            const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(a, "text", "late", plan.plan());
+            defer a.free(scope);
+            const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, scope, db.core.index_manager.coverageGenerationForIndex("text").?, "early");
+            defer a.free(marker);
+            const value = try db.core.getStoreValue(a, marker);
+            defer if (value) |bytes| a.free(bytes);
+            if (value) |bytes| if (std.mem.eql(u8, "produced", bytes)) return error.CreditedReplacementRecipe;
+        }
+    }
+}
+
+test "producer readiness local receipt migration full-index writes settle new children of retained units" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try db.addEnrichment(.{ .name = "late", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\",\"note\":\"second\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "early", "late"));
+}
+
+test "producer readiness local receipt migration remembers an empty inline chunk result" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const Probe = struct {
+        calls: usize = 0,
+        fn empty(raw: *anyopaque, a_: Allocator, _: []const u8, _: @import("inference_chunker").Input, _: chunking_types_mod.Config, _: @import("antfly_inference_execution_context").RequestContext) ![]@import("inference_chunker").Chunk {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return a_.alloc(@import("inference_chunker").Chunk, 0);
+        }
+    };
+    var probe = Probe{};
+    const runtime = db.enrichment_runtime.?;
+    const previous = runtime.config.chunk_provider;
+    runtime.config.chunk_provider = .{ .ptr = &probe, .boundary_dispatch = @import("../../chunking/provider.zig").CallbackBoundary.local_dispatch, .chunk_input_with_context_callback = @ptrCast(&Probe.empty) };
+    defer runtime.config.chunk_provider = previous;
+    try db.addEnrichment(.{ .name = "filtered", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"model\":\"fixed\",\"store_chunks\":true}" });
+    for ([_][]const u8{ "first", "second" }) |note| {
+        const value = try std.json.Stringify.valueAlloc(a, .{ .url = "data:text/plain,scrap", .version = "1", .mime = "text/plain", .note = note }, .{});
+        defer a.free(value);
+        try db.batch(.{ .writes = &.{.{ .key = "early", .value = value }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "filtered"));
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    }
+}
+
+test "producer readiness local receipt migration rejects retained chunks under a changed recipe" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    var chunk = types.EnrichmentConfig{ .name = "pieces", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" };
+    try db.addEnrichment(chunk);
+    try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"pieces\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "short", .value = "{\"url\":\"data:text/plain,scrap\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), try testChunkArtifactCount(a, &db, "short", "pieces"));
+    const state_key = try assetStateKeyAlloc(a, "short", "units");
+    defer a.free(state_key);
+    const before = try db.core.store.get(a, state_key);
+    defer a.free(before);
+    chunk.chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0,\"min_chars\":16}}";
+    _ = try db.upsertEnrichment(chunk);
+    try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+    const id = (try db.indexRepairIdForIndex(a, "text")).?;
+    _ = try db.advanceIndexRepairIntent(a, id, .{});
+    try std.testing.expectError(error.EnrichmentWorkerFailed, db.runUntilIdle());
+    const after = try db.core.store.get(a, state_key);
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    var issues = try db.listIndexEnrichmentFailures(a, "text");
+    defer issues.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), issues.issues.len);
+    try std.testing.expectEqualStrings("ExtractionReprocessRequired", issues.issues[0].generation_error);
+    var healthy = try db.listIndexEnrichmentFailures(a, "pages");
+    defer healthy.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), healthy.issues.len);
+    try std.testing.expect(try db.reprocessDocumentArtifact(a, "short", "units"));
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "short", "pieces"));
+}
+
+fn removeTestExtractionReceipts(db: *DB, docs: []const []const u8) ![]u8 {
+    const alloc = std.testing.allocator;
+    const readiness = @import("artifact_producer_readiness.zig");
+    var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    const scope = try readiness.localScopeAlloc(alloc, "text", "units", plan.plan());
+    defer alloc.free(scope);
+    const generation = db.core.index_manager.coverageGenerationForIndex("text").?;
+    const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, generation, "produced");
+    errdefer alloc.free(count);
+    for (docs) |key| {
+        const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, scope, generation, key);
+        defer alloc.free(marker);
+        const revision = try readiness.localReceiptRevisionKeyAlloc(alloc, marker);
+        defer alloc.free(revision);
+        try db.core.store.delete(marker);
+        try db.core.store.delete(revision);
+    }
+    try db.core.store.delete(count);
+    return count;
+}
+
+test "producer readiness local receipt migration evaluates only local extraction template branches" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        calls: usize = 0,
+        fn render(ptr: ?*anyopaque, a: Allocator, _: []const u8, _: []const u8, _: template_remote.RenderConfig) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.calls += 1;
+            return a.dupe(u8, "data:text/plain,silver%20submarine");
+        }
+    };
+    var probe = Probe{};
+    template_remote.setHostRenderer(.{ .ctx = &probe, .render_json_to_text = Probe.render });
+    defer template_remote.setHostRenderer(null);
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .template = "{{#if remote}}{{remoteText url=remote}}{{else}}{{{url}}}{{/if}}",
+        .content_type = "application/json",
+        .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+        ,
+    });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "remote", .value = "{\"remote\":\"https://example.test/source\",\"version\":\"1\",\"mime\":\"text/plain\"}" },
+        .{ .key = "local", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" },
+    }, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try std.testing.expect(probe.calls > 0);
+    probe.calls = 0;
+    const count = try removeTestExtractionReceipts(&db, &.{ "local", "remote" });
+    defer alloc.free(count);
+    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(alloc, &.{"units"}, true, null, 128, .{ .receipt_index = "text" });
+    defer page.deinit(alloc);
+    const result = db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expectError(error.EnrichmentWorkerFailed, result);
+    var issues = try db.listIndexEnrichmentFailures(alloc, "text");
+    defer issues.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), issues.issues.len);
+    try std.testing.expectEqualStrings("remote", issues.issues[0].doc_key);
+    try std.testing.expectEqualStrings("ExtractionReprocessRequired", issues.issues[0].generation_error);
+    const produced = try db.core.store.get(alloc, count);
+    defer alloc.free(produced);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, produced[0..8], .little));
+}
+
+test "producer readiness local receipt migration protects unverified extraction and reuses a bound manifest" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var remote_content = scraping.RemoteContentConfig{ .security = .{ .max_download_size_bytes = 16 } };
+    var db = try DB.open(alloc, directory.path(), .{
+        .remote_content = &remote_content,
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "units",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json =
+        \\{"type":"document_extraction","config":{"checksum_algorithm":"sha256","source":{"version_field":"version","content_type_field":"mime","checksum_field":"checksum"}}}
+        ,
+    });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    try db.addIndex(.{ .name = "healthy", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
+    const row = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}";
+    const docs = [_][]const u8{ "verified", "legacy", "absent", "empty", "malformed", "sidecar", "count", "summary", "checksum", "oversize" };
+    var writes: [docs.len]types.BatchWrite = undefined;
+    for (docs, &writes) |doc, *write| write.* = .{ .key = doc, .value = row };
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const count = try removeTestExtractionReceipts(&db, &docs);
+    defer alloc.free(count);
+    const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "legacy", "asset", "units");
+    defer alloc.free(key);
+    const old = try db.core.store.get(alloc, key);
+    defer alloc.free(old);
+    // A nullable error field is absence of an error. The completion
+    // proof and the final coverage writer must make the same decision.
+    const verified = try internal_keys.artifactNamedPrefixAlloc(alloc, "verified", "asset", "units");
+    defer alloc.free(verified);
+    const clean = try db.core.store.get(alloc, verified);
+    defer alloc.free(clean);
+    const nullable = try std.mem.concat(alloc, u8, &.{ "{\"last_error\":null,", clean[1..] });
+    defer alloc.free(nullable);
+    try db.core.store.put(verified, nullable);
+    // A matching sidecar alone must not legitimize an older publication.
+    const prefix = "\"source_fingerprint\":\"";
+    const pos = (std.mem.indexOf(u8, old, prefix) orelse return error.MissingManifestFingerprint) + prefix.len;
+    old[pos] = if (old[pos] == 'a') 'b' else 'a';
+    try db.core.store.put(key, old);
+    // Simulate restored rows whose source is no longer available, without
+    // adding an ordinary mutation wake that would authorize deletion.
+    for ([_][]const u8{ "absent", "empty", "checksum", "oversize" }, [_][]const u8{
+        "{}",
+        "{\"url\":\"\"}",
+        "{\"url\":\"data:text/plain,silver%20submarine\",\"checksum\":\"invalid\"}",
+        "{\"url\":\"data:text/plain,silver%20submarine%20extended\"}",
+    }) |doc, raw| {
+        const primary = try internal_keys.documentKeyAlloc(alloc, doc);
+        defer alloc.free(primary);
+        try db.core.store.put(primary, raw);
+    }
+    const broken = try internal_keys.artifactNamedPrefixAlloc(alloc, "malformed", "asset", "units");
+    defer alloc.free(broken);
+    try db.core.store.put(broken, "{");
+    // A matching source fingerprint is insufficient when the sidecar lost
+    // its units. Normal navigation repair would replace the published
+    // summary with an empty one and delete its block.
+    const state_key = try assetStateKeyAlloc(alloc, "sidecar", "units");
+    defer alloc.free(state_key);
+    const state = try db.core.store.get(alloc, state_key);
+    defer alloc.free(state);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, state, .{});
+    defer parsed.deinit();
+    for ([_][]const u8{ "unit_keys", "unit_descriptors", "navigation_digest" }) |field|
+        try std.testing.expect(parsed.value.object.orderedRemove(field));
+    const damaged = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+    defer alloc.free(damaged);
+    try db.core.store.put(state_key, damaged);
+    const block_key = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, "sidecar", "units", 0);
+    defer alloc.free(block_key);
+    const block = try db.core.store.get(alloc, block_key);
+    defer alloc.free(block);
+    // Reject either inconsistent count, even when both lengths fit in
+    // the same navigation block.
+    const count_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "count", "asset", "units");
+    defer alloc.free(count_key);
+    const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, "summary", "units");
+    defer alloc.free(summary_key);
+    for ([_][]const u8{ count_key, summary_key }) |bad_key| {
+        const mismatched = try db.core.store.get(alloc, bad_key);
+        defer alloc.free(mismatched);
+        const unit_count = "\"unit_count\":1";
+        const offset = std.mem.indexOf(u8, mismatched, unit_count) orelse return error.MissingUnitCount;
+        mismatched[offset + unit_count.len - 1] = '2';
+        try db.core.store.put(bad_key, mismatched);
+    }
+    try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(alloc));
+    const id = (try db.indexRepairIdForIndex(alloc, "text")).?;
+    _ = try db.advanceIndexRepairIntent(alloc, id, .{});
+    // Strict drain reports terminal debt. Other rows and ordinary search
+    // must still progress on the durable publication.
+    try std.testing.expectError(error.EnrichmentWorkerFailed, db.runUntilIdle());
+    const after = try db.core.store.get(alloc, key);
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(old, after);
+    const retained_state = try db.core.store.get(alloc, state_key);
+    defer alloc.free(retained_state);
+    try std.testing.expectEqualStrings(damaged, retained_state);
+    const retained_block = try db.core.store.get(alloc, block_key);
+    defer alloc.free(retained_block);
+    try std.testing.expectEqualStrings(block, retained_block);
+    var issues = try db.listIndexEnrichmentFailures(alloc, "text");
+    defer issues.deinit(alloc);
+    try std.testing.expectEqual(docs.len - 1, issues.issues.len);
+    for (issues.issues) |issue| try std.testing.expectEqualStrings("ExtractionReprocessRequired", issue.generation_error);
+    for ([_][]const u8{ "absent", "empty", "malformed", "checksum", "oversize" }) |doc| {
+        const manifest = try internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", "units");
+        defer alloc.free(manifest);
+        const retained = try db.core.store.get(alloc, manifest);
+        defer alloc.free(retained);
+        try std.testing.expect(retained.len > 0);
+    }
+    var healthy = try db.listIndexEnrichmentFailures(alloc, "healthy");
+    defer healthy.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), healthy.issues.len);
+    _ = try db.advanceIndexRepairIntent(alloc, id, .{});
+    var held = try db.loadIndexRepairEntryById(alloc, id);
+    defer held.deinit(alloc);
+    try std.testing.expect(held.intent.candidate_relative_path == null and held.intent.phase == .detected);
+    var search = try db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "silver" } }, .return_mode = .member, .limit = 10 });
+    defer search.deinit();
+    try std.testing.expectEqual(docs.len, search.hits.len);
+    const produced = try db.core.store.get(alloc, count);
+    defer alloc.free(produced);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, produced[0..8], .little));
+}
+
+test "producer readiness local receipt migration reads bounded keys across artifact tails" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("scoped-keys");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const names = [_][]const u8{ "a", "a\x00", "a\x00\xff", "ab", "z" };
+    // A primary and a packed relational row can have adjacent escaped
+    // owner prefixes. Discovery needs neither payload nor a schema view.
+    var write = try db.core.store.beginWriteTxn();
+    var committed = false;
+    defer if (!committed) write.abort();
+    for (names, 0..) |name, i| {
+        const key = if (i == 2) try internal_keys.relationalRowKeyAlloc(a, name) else try internal_keys.documentKeyAlloc(a, name);
+        defer a.free(key);
+        try write.put(key, if (i == 2) "packed" else "{\"large\":\"" ++ @as([4096]u8, @splat('x')) ++ "\"}");
+        if (i == 2) {
+            const ttl = try internal_keys.ttlKeyAlloc(a, name);
+            defer a.free(ttl);
+            try write.put(ttl, &std.mem.toBytes(@as(u64, 1)));
+        }
+        for (0..16) |number| {
+            const child = try internal_keys.chunkArtifactKeyAlloc(a, name, "chunks", @intCast(number));
+            defer a.free(child);
+            try write.put(child, "{}");
+        }
+    }
+    try write.commit();
+    committed = true;
+    const lower = try db.core.documentRangeLowerAlloc("");
+    defer db.core.alloc.free(lower);
+    var all = try db.collectStoredGeneratedReplayBatch(a, lower, false, 128, .{ .select_producers = true, .catalog_generation = db.core.index_manager.writePlanGeneration(), .max_records = 16, .max_bytes = 512 });
+    defer all.deinit(a);
+    try std.testing.expect(all.complete);
+    try std.testing.expectEqual(names.len, all.documents.len);
+    try std.testing.expectEqual(@as(usize, 0), all.extracted.len);
+    for (all.documents, names) |document, name| try std.testing.expectEqualStrings(name, document);
+    // An older durable cursor may stop on any child. Even one-record
+    // quanta must cross a large tail without dropping the next owner.
+    var continuation = try internal_keys.chunkArtifactKeyAlloc(a, names[0], "chunks", 3);
+    defer a.free(continuation);
+    var found: usize = 1;
+    for (0..16) |_| {
+        var page = try db.collectStoredGeneratedReplayBatch(a, continuation, true, 128, .{ .receipt_index = "text", .max_records = 1 });
+        defer page.deinit(a);
+        for (page.documents) |document| {
+            try std.testing.expect(found < names.len);
+            try std.testing.expectEqualStrings(names[found], document);
+            found += 1;
+        }
+        if (page.complete) break;
+        const next = page.next_lower orelse return error.MissingCursor;
+        try std.testing.expect(std.mem.lessThan(u8, continuation, next));
+        a.free(continuation);
+        continuation = next;
+        page.next_lower = null;
+    } else return error.ReplayDidNotConverge;
+    try std.testing.expectEqual(names.len, found);
+}
+
+test "producer readiness local receipt migration leaves unselected chunk and embedding coverage pending" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("scoped-pages");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "early", .value = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    const store = db.core.store;
+    try manager.addEnrichment(store, .{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"version","content_type_field":"mime"}}}
+    });
+    try manager.addEnrichment(store, .{ .name = "pieces", .kind = .chunk, .field = "text", .source_artifact_name = "units", .chunk_size = 128, .chunker_json = "{\"provider\":\"antfly\",\"store_chunks\":true,\"text\":{\"target_tokens\":128,\"overlap_tokens\":0}}" });
+    try manager.addEnrichment(store, .{ .name = "vectors", .kind = .embedding, .field = "text", .source_artifact_name = "pieces", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"model\"}" });
+    try manager.addAllNoBackfill(store, &.{
+        .{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"vectors\"}]}" },
+        .{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" },
+        .{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"pieces\"}]}" },
+    });
+    // The page consumer runs first. A zero chunk count here says nothing
+    // about the chunks that a later admission will generate from this page.
+    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"units"}, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration() });
+    defer page.deinit(a);
+    try std.testing.expect(page.target_sequence != 0);
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), try testChunkArtifactCount(a, &db, "early", "pieces"));
+    for ([_][]const u8{ "pages", "semantic", "text" }, 0..) |name, i| {
+        const key = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, name, manager.coverageGenerationForIndex(name).?, "early");
+        defer a.free(key);
+        const value = try db.core.getStoreValue(a, key);
+        defer if (value) |bytes| a.free(bytes);
+        if (i == 0) {
+            try std.testing.expectEqualStrings("produced", value orelse return error.MissingPageCoverage);
+        } else if (value != null) return error.UnselectedConsumerCovered;
+    }
+}
+
+test "producer readiness local receipt migration allows background publication through foreground index preparation" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("coverage-order");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "copy", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "earlier", .value = "{\"body\":\"gold\"}" }}, .sync_level = .write });
+    const gen = db.core.index_manager.coverageGenerationForIndex("text").?;
+    const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, "text", gen, "produced");
+    defer a.free(count);
+    const prior = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, "text", gen, "earlier");
+    defer a.free(prior);
+    const Worker = struct {
+        database: *DB,
+        marker: []const u8,
+        counter: []const u8,
+        ran: bool = false,
+
+        fn publish(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // Workers can own the very index guard foreground preparation
+            // needs. Probe the lock order without blocking the test.
+            const manager = self.database.core.index_manager;
+            if (!manager.local_coverage_mutex.tryLock()) return error.CoverageLockedDuringIndexPreparation;
+            defer manager.local_coverage_mutex.unlock();
+            var txn = try self.database.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            var bytes: [8]u8 = undefined;
+            try txn.put(self.marker, "produced");
+            try txn.put(self.counter, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, 1));
+            try txn.commit();
+            self.ran = true;
+        }
+    };
+    var worker = Worker{ .database = &db, .marker = prior, .counter = count };
+    const hooks = @import("mutation_commit.zig");
+    hooks.test_before_primary_commit = .{ .ptr = &worker, .run = Worker.publish };
+    defer hooks.test_before_primary_commit = null;
+    try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"body\":\"silver\"}" }}, .sync_level = .full_index });
+    try std.testing.expect(worker.ran);
+    const total = try db.core.store.get(a, count);
+    defer a.free(total);
+    try std.testing.expectEqual(@as(u64, 2), try internal_keys.decodeDerivedCoverageOutcomeCount(total));
+}
+
+test "producer readiness local receipt migration binds vector replay to its catalog until append" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("vector-page");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    const generated = "generated\x00row";
+    const direct = "direct";
+    const covered = "covered";
+    try db.batch(.{ .writes = &.{
+        .{ .key = generated, .value = "{\"body\":\"silver submarine\"}" },
+        .{ .key = direct, .value = "{\"body\":\"explicit\",\"dense\":[1,0],\"sparse\":{\"indices\":[1],\"values\":[2]}}" },
+        .{ .key = covered, .value = "{\"body\":\"present\"}" },
+    }, .sync_level = .write });
+    const manager = db.core.index_manager;
+    try manager.addAllNoBackfill(db.core.store, &.{
+        .{ .name = "semantic", .kind = .dense_vector, .config_json =
+        \\{"field":"dense","dims":2,"generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"body_dense"}}
+        },
+        .{ .name = "lexical", .kind = .sparse_vector, .config_json =
+        \\{"field":"sparse","generator":{"kind":"sparse_embedding","source_field":"body","embedding_name":"body_sparse"}}
+        },
+    });
+    for ([_][]const u8{ "semantic", "lexical" }) |index| {
+        const key = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, index, manager.coverageGenerationForIndex(index).?, covered);
+        defer a.free(key);
+        try db.core.store.put(key, "produced");
+    }
+
+    // Replace the catalog between the terminal probes and the actual writer.
+    // No stale journal record or completed cursor may escape this turn.
+    const Swap = struct {
+        fn publish(ptr: *anyopaque, batch: derived_types.DerivedBatch, _: []const []const u8, _: ?@import("replay_read_set.zig").View, request: *anyopaque, apply: *const fn (*anyopaque, *anyopaque) anyerror!u64) !u64 {
+            const target: *DB = @ptrCast(@alignCast(ptr));
+            target.async_context.replay_publication = null;
+            try std.testing.expectEqual(@as(usize, 2), batch.generated_enrichment_refs.len);
+            for (batch.generated_enrichment_refs) |ref| try std.testing.expectEqualStrings("generated\x00row", ref.doc_key);
+            target.core.index_manager.invalidateWritePlanSnapshot();
+            return apply(request, target);
+        }
+    };
+    db.async_context.replay_publication = .{ .ptr = &db, .publish = Swap.publish };
+    defer db.async_context.replay_publication = null;
+    const before = db.core.nextDerivedSequence();
+    var stale = db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{}, true, null, 128, .{});
+    defer if (stale) |*page| page.deinit(a) else |_| {};
+    try std.testing.expectError(error.EnrichmentSourceChanged, stale);
+    try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+
+    var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{}, true, null, 128, .{});
+    defer page.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), page.generated_ref_count);
+    const source = db.core.batchExecutionResources().replay_source;
+    const groups = try source.collectEnrichmentDocumentGroups(a, page.target_sequence - 1);
+    defer @import("derived/replay_source.zig").freePendingDocumentGroups(a, groups);
+    try std.testing.expectEqual(@as(usize, 1), groups.len);
+    try std.testing.expectEqualStrings(generated, groups[0].doc_key);
+    try std.testing.expect(groups[0].producers == null);
+    var forced = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, &.{"body_sparse"}, false, null, 128, .{});
+    defer forced.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), forced.generated_ref_count);
+
+    // A whole physical page can consist of artifact-only owners. The
+    // synchronous caller must continue to the primary documents beyond it.
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const defaults = DB.GeneratedEnrichmentReplayScanOptions{};
+        for (0..defaults.max_records) |i| {
+            var buf: [32]u8 = undefined;
+            const owner = try std.fmt.bufPrint(&buf, "a-{d}", .{i});
+            const key = try internal_keys.artifactNamedPrefixAlloc(a, owner, "asset", "old");
+            defer a.free(key);
+            try txn.put(key, "{}");
+        }
+        try txn.commit();
+    }
+    try std.testing.expectEqual(@as(usize, 2), try db.reprocessGeneratedEnrichmentFromStoredDocs(a, "body_sparse"));
+
+    // An unsatisfied input mapping still withholds its producer.
+    try manager.addEnrichment(db.core.store, .{
+        .name = "waiting",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        .seed_json = "{\"field\":\"legacy_summary\",\"format\":\"text\",\"on_missing\":\"pending\"}",
+    });
+    try std.testing.expectEqual(@as(usize, 0), try db.reprocessGeneratedEnrichmentFromStoredDocs(a, "waiting"));
+}
+
+test "producer readiness local receipt migration keeps foreground chunks available to label replay" {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_chunk_manifest.zig");
+    var directory = try TestDirectory.init("foreground-labels");
+    defer directory.cleanup();
+    var embedder = CountingDenseEmbedder{};
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .dense_embedder = embedder.interface() },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "clips", .kind = .chunk, .field = "body", .chunk_size = 8 });
+    try db.addEnrichment(.{ .name = "vectors", .kind = .embedding, .field = "body", .source_artifact_name = "clips", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"vectors\"}" });
+    try db.addEnrichment(.{ .name = "labels", .kind = .asset, .source_artifact_name = "vectors", .producer_json = "{\"type\":\"vector_labels\",\"config\":{\"labels\":[{\"label\":\"speech\"}]}}" });
+    try db.addIndex(.{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"vectors\"}]}" });
+    try db.addIndex(.{ .name = "words", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"clips\"}]}" });
+    const member = try internal_keys.chunkArtifactKeyAlloc(a, "doc", "clips", 0);
+    defer a.free(member);
+    const manifest = try inventory.keyAlloc(a, "doc", "clips");
+    defer a.free(manifest);
+    const label_key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "labels");
+    defer a.free(label_key);
+    const first = "{\"body\":\"hello\"}";
+    for ([_][]const u8{ first, "{}" }, 0..) |row, i| {
+        var req = types.BatchRequest{ .writes = &.{.{ .key = "doc", .value = row }}, .sync_level = .write, .commit_requires = .direct_enrichments };
+        const packet = try db.prepareDirectEnrichments(a, req);
+        defer a.free(packet);
+        req.prepared_enrichments_json = packet;
+        try db.batch(req);
+        var set = inventory.Builder.init();
+        if (i == 0) {
+            const payload = try db.core.store.get(a, member);
+            defer a.free(payload);
+            try set.append(0, payload);
+        } else try std.testing.expectError(error.NotFound, db.core.store.get(a, member));
+        const encoded = try db.core.store.get(a, manifest);
+        defer a.free(encoded);
+        try std.testing.expectEqualDeep(set.finish(), try inventory.Manifest.decode(encoded));
+        try db.enrichment_runtime.?.catchUpUntilForDrain(db.core.nextDerivedSequence());
+        const labels = try db.core.store.get(a, label_key);
+        defer a.free(labels);
+        const expected = if (i == 0) "\"parent_count\":1" else "\"parent_count\":0";
+        try std.testing.expect(std.mem.indexOf(u8, labels, expected) != null);
+    }
+
+    // Synchronous preparation cannot read a vector set as an asset. Leave
+    // the consumer queued for the committed inventory and keep old labels.
+    var extracted = [_]mapper.ExtractedWrite{try mapper.extractWrite(a, "doc", first)};
+    defer extracted[0].deinit(a);
+    var prepared = try prepareGeneratedEnrichments(&db, a, .{
+        .writes = &.{.{ .key = "doc", .value = first }},
+    }, &extracted, .all, &.{}, .all, null, null);
+    defer prepared.deinit(a);
+    for (prepared.artifact_delete_keys) |key| if (std.mem.eql(u8, key, label_key)) return error.DeletedLabelBeforeReplay;
+    for (prepared.generated_enrichment_refs) |ref| {
+        if (ref.kind == .asset and std.mem.eql(u8, ref.artifact_name, "labels")) return;
+    }
+    return error.MissingLabelReplay;
+}
+
+test "producer readiness local receipt migration follows vector labels without waking a sibling embedding" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("scoped-labels");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "old", .value = "{\"body\":\"silver submarine\"}" }}, .sync_level = .write });
+    const manager = db.core.index_manager;
+    const store = db.core.store;
+    try manager.addEnrichment(store, .{ .name = "clips", .kind = .chunk, .field = "body", .chunk_size = 16 });
+    for ([_][]const u8{ "vectors", "sibling" }) |name| {
+        try manager.addEnrichment(store, .{ .name = name, .kind = .embedding, .field = "text", .source_artifact_name = "clips", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"model\"}" });
+    }
+    const labels = types.EnrichmentConfig{ .name = "labels", .kind = .asset, .source_artifact_name = "vectors", .producer_json = "{\"type\":\"vector_labels\",\"config\":{\"labels\":[{\"label\":\"speech\"}]}}" };
+    try manager.addEnrichment(store, labels);
+    try manager.addAllNoBackfill(store, &.{
+        .{ .name = "semantic", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"sources\":[{\"artifact\":\"vectors\"},{\"artifact\":\"sibling\"}]}" },
+        .{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"text\",\"sources\":[{\"artifact\":\"labels\"}]}" },
+    });
+    const generation = manager.writePlanGeneration();
+    const names = try db.replayProducerNamesForIndexAlloc(a, "text");
+    defer {
+        for (names) |name| a.free(name);
+        a.free(names);
+    }
+    const source = db.core.batchExecutionResources().replay_source;
+    for ([_]?[]const u8{ null, "text" }) |owner| {
+        var page = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .select_producers = true, .catalog_generation = generation, .receipt_index = owner });
+        defer page.deinit(a);
+        try std.testing.expect(page.target_sequence != 0);
+        const groups = try source.collectEnrichmentDocumentGroups(a, page.target_sequence - 1);
+        defer @import("derived/replay_source.zig").freePendingDocumentGroups(a, groups);
+        try std.testing.expectEqual(@as(usize, 1), groups.len);
+        for ([_][]const u8{ "clips", "vectors", "labels" }) |required| {
+            try std.testing.expect(groups[0].includesProducer(required));
+            try std.testing.expectEqual(owner != null, groups[0].receiptConsumers(required) != null);
+        }
+        try std.testing.expect(!groups[0].includesProducer("sibling"));
+    }
+
+    // Replace the upstream while the journal append is waiting for the
+    // writer. Advancing this cursor would leave the labels with no input.
+    const Swap = struct {
+        target: *DB,
+        config: types.EnrichmentConfig,
+
+        fn publish(ptr: *anyopaque, _: derived_types.DerivedBatch, _: []const []const u8, _: ?@import("replay_read_set.zig").View, request: *anyopaque, apply: *const fn (*anyopaque, *anyopaque) anyerror!u64) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.target.async_context.replay_publication = null;
+            _ = try self.target.upsertEnrichment(self.config);
+            return apply(request, self.target);
+        }
+    };
+    var swap = Swap{ .target = &db, .config = labels };
+    swap.config.source_artifact_name = "sibling";
+    db.async_context.replay_publication = .{ .ptr = &swap, .publish = Swap.publish };
+    defer db.async_context.replay_publication = null;
+    const before = db.core.nextDerivedSequence();
+    var stale = db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .select_producers = true, .catalog_generation = generation });
+    defer if (stale) |*page| page.deinit(a) else |_| {};
+    try std.testing.expectError(error.EnrichmentSourceChanged, stale);
+    try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+
+    // A retry must also reject the names resolved before the scan.
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.appendGeneratedEnrichmentsFromStoredDocsPage(a, names, true, null, 128, .{ .select_producers = true, .catalog_generation = generation }));
+    try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+    const current = manager.writePlanGeneration();
+    const refreshed = try db.replayProducerNamesForIndexAlloc(a, "text");
+    defer {
+        for (refreshed) |name| a.free(name);
+        a.free(refreshed);
+    }
+    var retried = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .select_producers = true, .catalog_generation = current });
+    defer retried.deinit(a);
+    try std.testing.expect(retried.target_sequence != 0);
+    const groups = try source.collectEnrichmentDocumentGroups(a, retried.target_sequence - 1);
+    defer @import("derived/replay_source.zig").freePendingDocumentGroups(a, groups);
+    try std.testing.expectEqual(@as(usize, 1), groups.len);
+    try std.testing.expect(groups[0].includesProducer("sibling"));
+    try std.testing.expect(!groups[0].includesProducer("vectors"));
+
+    const readiness = @import("artifact_producer_readiness.zig");
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const old = try readiness.localScopeAlloc(a, "text", "labels", pin.plan());
+    defer a.free(old);
+    const gen = manager.coverageGenerationForIndex("text").?;
+    const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(a, old, gen, "old");
+    defer a.free(marker);
+    const stamp = try readiness.localReceiptRevisionKeyAlloc(a, marker);
+    defer a.free(stamp);
+    var bytes: [8]u8 = undefined;
+    try store.put(marker, "produced");
+    try store.put(stamp, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, retried.target_sequence));
+
+    // Replacing a different embedding over the same chunks cannot
+    // invalidate labels that have already been accepted.
+    _ = try db.upsertEnrichment(.{ .name = "vectors", .kind = .embedding, .field = "text", .source_artifact_name = "clips", .expected_dims = 2, .producer_json = "{\"provider\":\"antfly\",\"model\":\"other\"}" });
+    var unchanged = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration(), .receipt_index = "text" });
+    defer unchanged.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), unchanged.generated_ref_count);
+
+    // A named embedding reads "text" on each chunk. Its own request
+    // does not identify the primary field that produced those chunks.
+    _ = try db.upsertEnrichment(.{ .name = "clips", .kind = .chunk, .field = "alternate", .chunk_size = 16 });
+    var changed = try db.appendGeneratedEnrichmentsFromStoredDocsPage(a, refreshed, true, null, 128, .{ .select_producers = true, .catalog_generation = manager.writePlanGeneration(), .receipt_index = "text" });
+    defer changed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), changed.generated_ref_count);
+    var latest = try manager.acquireWritePlanSnapshot();
+    defer latest.release();
+    const updated = try readiness.localScopeAlloc(a, "text", "labels", latest.plan());
+    defer a.free(updated);
+    try std.testing.expect(!std.mem.eql(u8, old, updated));
+    var budget: @import("artifact_scan_budget.zig").Budget = .{};
+    const checked = try readiness.localScopeAllocWithBudget(a, "text", "labels", latest.plan(), &budget);
+    defer a.free(checked);
+    try std.testing.expectEqualStrings(updated, checked);
+    const template = for (latest.plan().generated_templates) |request| {
+        if (std.mem.eql(u8, request.artifact_name, "labels")) break request;
+    } else return error.TestUnexpectedResult;
+    const targets = try latest.plan().local_coverage.targetsFor(latest.plan(), template);
+    try std.testing.expectEqualStrings(updated, targets[0].scope.?);
+}
+
+test "producer readiness local receipt migration only schedules missing rows and their producer path" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    for ([_][]const u8{ "copied", "settled", "unrelated" }) |name|
+        try db.addEnrichment(.{ .name = name, .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    const cfg = types.IndexConfig{
+        .name = "text",
+        .kind = .full_text,
+        .config_json =
+        \\{"sources":[{"artifact":"copied"},{"artifact":"settled"}]}
+        ,
+    };
+    try db.addIndex(cfg);
+    try db.batch(.{ .writes = &.{
+        .{ .key = "current", .value = "{\"body\":\"silver submarine\"}" },
+        .{ .key = "missing", .value = "{\"body\":\"gold submarine\"}" },
+    }, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const readiness = @import("artifact_producer_readiness.zig");
+    var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    const scope = try readiness.localScopeAlloc(alloc, cfg.name, "copied", plan.plan());
+    defer alloc.free(scope);
+    const generation = db.core.index_manager.coverageGenerationForIndex(cfg.name).?;
+    const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, scope, generation, "missing");
+    defer alloc.free(marker);
+    const revision = try readiness.localReceiptRevisionKeyAlloc(alloc, marker);
+    defer alloc.free(revision);
+    const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, generation, "produced");
+    defer alloc.free(count);
+    try db.core.store.delete(marker);
+    try db.core.store.delete(revision);
+    var bytes: [8]u8 = undefined;
+    try db.core.store.put(count, internal_keys.encodeDerivedCoverageOutcomeCount(&bytes, 1));
+    const sibling = try internal_keys.artifactNamedPrefixAlloc(alloc, "missing", "asset", "unrelated");
+    defer alloc.free(sibling);
+    try db.core.store.delete(sibling);
+
+    const before = db.pendingWorkStats().enrichment.target_sequence;
+    try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(alloc));
+    const id = (try db.indexRepairIdForIndex(alloc, cfg.name)).?;
+    _ = try db.advanceIndexRepairIntent(alloc, id, .{});
+    const groups = try db.core.batchExecutionResources().replay_source.collectEnrichmentDocumentGroups(alloc, before);
+    defer @import("derived/replay_source.zig").freePendingDocumentGroups(alloc, groups);
+    try std.testing.expectEqual(@as(usize, 1), groups.len);
+    try std.testing.expectEqualStrings("missing", groups[0].doc_key);
+    if (!groups[0].includesProducer("copied")) return error.MissingReplayProducer;
+    if (groups[0].includesProducer("settled") or groups[0].includesProducer("unrelated")) return error.UnscopedProducerReplay;
+
+    // Restore a parked ticket using only its durable bytes and the retained
+    // source journal. A wake for another producer must not broaden this one.
+    const retries = @import("enrichment/scoped_retries.zig");
+    var tickets = retries.State{};
+    defer tickets.deinit(alloc);
+    try tickets.park(alloc, groups[0], 100, .{ .fingerprint = 19, .failures = 1 }, null);
+    tickets.scanned_sequence = groups[0].sequence;
+    const encoded = try tickets.encode(alloc);
+    defer alloc.free(encoded);
+    var restored = try retries.State.decode(alloc, encoded);
+    defer restored.deinit(alloc);
+    const due = try restored.due(alloc, 100);
+    defer due.deinit(alloc);
+    try db.core.batchExecutionResources().replay_source.restoreRetrySelections(alloc, due.groups);
+    try std.testing.expectEqual(@as(usize, 1), due.groups.len);
+    try std.testing.expect(due.groups[0].includesProducer("copied"));
+    try std.testing.expect(!due.groups[0].includesProducer("settled"));
+    try std.testing.expect(!due.groups[0].includesProducer("unrelated"));
+    try db.runUntilIdle();
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, sibling));
+    const after_count = try db.core.store.get(alloc, count);
+    defer alloc.free(after_count);
+    try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, after_count[0..8], .little));
+    if (try db.generatedCoverageReplayNeeded(alloc)) return error.ReplayDidNotConverge;
+    // A crash before cursor publication can repeat this page. No new wake
+    // is needed once its document-bound receipts were committed.
+    var repeat = try db.appendGeneratedEnrichmentsFromStoredDocsPage(alloc, &.{"copied"}, true, null, 128, .{ .receipt_index = cfg.name });
+    defer repeat.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), repeat.documents_scanned);
+    try std.testing.expectEqual(@as(usize, 0), repeat.generated_ref_count);
+    try std.testing.expectEqual(@as(u64, 0), repeat.target_sequence);
+}
+
+test "producer readiness local receipt migration restores missing counters across restart without replaying current rows" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("receipt-counts");
+    defer directory.cleanup();
+    const opts = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const id, const count_key, const before = blk: {
+        var db = try DB.open(a, directory.path(), opts);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "copy", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" });
+        var docs: [156]types.BatchWrite = undefined;
+        for (&docs, 0..) |*doc, i| doc.* = .{
+            .key = try std.fmt.allocPrint(scratch, "row-{d:0>3}", .{i}),
+            .value = if (i % 3 == 0) "{}" else "{\"body\":\"silver submarine\"}",
+        };
+        try db.batch(.{ .writes = &docs, .sync_level = .full_index });
+        try db.runUntilIdle();
+        const manager = db.core.index_manager;
+        var pin = try manager.acquireWritePlanSnapshot();
+        defer pin.release();
+        const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(scratch, "text", "copy", pin.plan());
+        const generation = manager.coverageGenerationForIndex("text").?;
+        const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, scope, generation, "produced");
+        const original = try db.core.store.get(scratch, count);
+        try std.testing.expectEqual(@as(u64, 104), try internal_keys.decodeDerivedCoverageOutcomeCount(original));
+        try db.core.store.delete(count);
+        const cut = db.core.nextDerivedSequence();
+        try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+        const repair = (try db.indexRepairIdForIndex(a, "text")).?;
+        const first = try db.advanceIndexRepairIntent(a, repair, .{});
+        try std.testing.expect(first.attempted and first.deferred);
+        try std.testing.expect(try db.generatedCoverageReplayNeeded(a));
+        break :blk .{ repair, count, cut };
+    };
+    var db = try DB.open(a, directory.path(), opts);
+    defer db.close();
+    try drainManagedAdmissionSourceReplayForTest(&db, a, id);
+    try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+    if (try db.generatedCoverageReplayNeeded(a)) return error.MissingReceiptCounts;
+    const restored = try db.core.store.get(scratch, count_key);
+    try std.testing.expectEqual(@as(u64, 104), try internal_keys.decodeDerivedCoverageOutcomeCount(restored));
+    // The idle driver may already have retired the serviceable intent.
+    if (try db.indexRepairIdForIndex(a, "text")) |active| {
+        try std.testing.expectEqual(id, active);
+        const final = try db.advanceIndexRepairIntent(a, active, repair_completion_test_options);
+        try std.testing.expect(final.repaired);
+    }
+    try std.testing.expect(!try db.hasPendingIndexRepairIntents(a));
+
+    // Change a marker from the already counted prefix while the final
+    // page is awaiting publication. The stale page cannot overwrite the
+    // foreground transition, and its durable cursor must be rechecked.
+    const store = db.core.store;
+    try store.delete(count_key);
+    try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+    const pending = (try db.indexRepairIdForIndex(a, "text")).?;
+    _ = try db.advanceIndexRepairIntent(a, pending, .{});
+    const manager = db.core.index_manager;
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const readiness = @import("artifact_producer_readiness.zig");
+    const scope = try readiness.localScopeAlloc(scratch, "text", "copy", pin.plan());
+    const gen = manager.coverageGenerationForIndex("text").?;
+    // A journal append alone changes no marker in this scope. It must
+    // neither restart a long count nor invalidate a pending page.
+    _ = try appendDerivedBatchRecord(&db, .{});
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const stale = (try readiness.OutcomeCounts.scan(scratch, &read, scope, gen, null)).?;
+        if (stale.next != null) return error.RecountRestarted;
+        _ = try appendDerivedBatchRecord(&db, .{});
+        {
+            var check = try store.beginWriteTxn();
+            defer check.abort();
+            if (!try stale.stage(&check)) return error.UnrelatedJournalAppendBlockedRecovery;
+        }
+        try db.batch(.{ .writes = &.{.{ .key = "row-000", .value = "{\"body\":\"gold submarine\"}" }}, .sync_level = .full_index });
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect(!try stale.stage(&txn));
+    }
+    try drainManagedAdmissionSourceReplayForTest(&db, a, pending);
+    const updated = try store.get(scratch, count_key);
+    try std.testing.expectEqual(@as(u64, 105), try internal_keys.decodeDerivedCoverageOutcomeCount(updated));
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+    const progress = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, scope, gen, "receipt_recount_v1");
+    try std.testing.expectError(error.NotFound, store.get(scratch, progress));
+
+    // Lose the entire tuple, then change both sides of the saved cursor.
+    // The earlier prefix includes row-003 but not row-153. Follow with
+    // removal of a counted row and async insertion ahead of the prefix.
+    const skipped = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, scope, gen, "skipped");
+    const failed = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(scratch, scope, gen, "terminal_failed");
+    for ([_][]const u8{ count_key, skipped, failed }) |key| try store.delete(key);
+    try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+    const active = (try db.indexRepairIdForIndex(a, "text")).?;
+    _ = try db.advanceIndexRepairIntent(a, active, .{});
+    const cursor = try store.get(scratch, progress);
+    try db.batch(.{ .writes = &.{
+        .{ .key = "row-003", .value = "{\"body\":\"green\"}" },
+        .{ .key = "row-153", .value = "{\"body\":\"purple\"}" },
+    }, .sync_level = .full_index });
+    const moved = try store.get(scratch, progress);
+    try std.testing.expect(!std.mem.eql(u8, cursor, moved));
+    try std.testing.expectError(error.NotFound, store.get(scratch, count_key));
+    try db.batch(.{ .deletes = &.{"row-001"}, .sync_level = .full_index });
+    try db.batch(.{ .writes = &.{.{ .key = "ahead", .value = "{\"body\":\"blue\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try drainManagedAdmissionSourceReplayForTest(&db, a, active);
+    for ([_][]const u8{ count_key, skipped, failed }, [_]u64{ 107, 49, 0 }) |key, expected| {
+        try std.testing.expectEqual(expected, try internal_keys.decodeDerivedCoverageOutcomeCount(try store.get(scratch, key)));
+    }
+    try std.testing.expectError(error.NotFound, store.get(scratch, progress));
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+}
+
+test "producer readiness local receipt migration detects a missing terminal counter" {
+    try testMissingCounterDuringPublication(true);
+}
+
+test "producer readiness local receipt migration counts earlier rows during a background publication" {
+    try testMissingCounterDuringPublication(false);
+}
+
+fn testMissingCounterDuringPublication(terminal: bool) !void {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("partial-count");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "copy", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" });
+    try db.batch(.{ .writes = &.{.{ .key = "first", .value = "{\"body\":\"silver\"}" }}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const manager = db.core.index_manager;
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(a, "text", "copy", pin.plan());
+    defer a.free(scope);
+    const generation = manager.coverageGenerationForIndex("text").?;
+    const key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(a, scope, generation, if (terminal) "terminal_failed" else "produced");
+    defer a.free(key);
+    const store = db.core.store;
+    try store.delete(key);
+    if (terminal) {
+        if (!try db.generatedCoverageReplayNeeded(a)) return error.MissingTerminalCounterUndetected;
+        try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(a));
+        const id = (try db.indexRepairIdForIndex(a, "text")).?;
+        try drainManagedAdmissionSourceReplayForTest(&db, a, id);
+    } else {
+        // Fail each allocation while the foreground writer prepares
+        // revision, marker and missing counter writes. The batch owns
+        // every successfully transferred key, even on partial failure.
+        const Prepare = struct {
+            fn run(alloc: Allocator, database: *DB, source: []u8) !void {
+                var writes: std.ArrayList(docstore_mod.KVPair) = .empty;
+                defer writes.deinit(alloc);
+                var deletes: std.ArrayList([]const u8) = .empty;
+                defer deletes.deinit(alloc);
+                var keys: std.ArrayList([]u8) = .empty;
+                var values: std.ArrayList([]u8) = .empty;
+                defer for ([_]*std.ArrayList([]u8){ &keys, &values }) |list| {
+                    for (list.items) |item| alloc.free(item);
+                    list.deinit(alloc);
+                };
+                var name = "later".*;
+                var binary = "\x00\xfflater".*;
+                var aggregate = "text".*;
+                var current = "first".*;
+                const outcomes = [_]PrecomputedCoverageOutcome{
+                    .{ .index_name = source, .doc_key = &name, .outcome = .produced },
+                    .{ .index_name = source, .doc_key = &binary, .outcome = .produced },
+                    .{ .index_name = &aggregate, .doc_key = &current, .outcome = .produced },
+                    .{ .index_name = &aggregate, .doc_key = &binary, .outcome = .skipped },
+                };
+                var revision: [8]u8 = undefined;
+                std.mem.writeInt(u64, &revision, 2, .little);
+                var guard = try appendPrecomputedCoverageOutcomeMutations(alloc, database.core.store, database.core.index_manager, &outcomes, &revision, &writes, &deletes, &keys, &values);
+                defer guard.release();
+                try std.testing.expect(guard.manager != null);
+                // One aggregate was current. The other needs a marker and
+                // counter. Both source markers need a revision and share a
+                // single restored count.
+                try std.testing.expectEqual(@as(usize, 7), writes.items.len);
+                const gen = database.core.index_manager.coverageGenerationForIndex("text").?;
+                const skipped = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, &aggregate, gen, &binary);
+                defer alloc.free(skipped);
+                for (writes.items) |pair| {
+                    if (std.mem.eql(u8, pair.key, skipped)) {
+                        try std.testing.expectEqualStrings("skipped", pair.value);
+                        break;
+                    }
+                } else return error.MissingAggregateMarker;
+                for (outcomes[0..2]) |outcome| {
+                    const marker = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, source, gen, outcome.doc_key);
+                    defer alloc.free(marker);
+                    const revision_key = try @import("artifact_producer_readiness.zig").localReceiptRevisionKeyAlloc(alloc, marker);
+                    defer alloc.free(revision_key);
+                    for (writes.items) |pair| {
+                        if (std.mem.eql(u8, pair.key, revision_key)) {
+                            try std.testing.expectEqualSlices(u8, &revision, pair.value);
+                            break;
+                        }
+                    } else return error.MissingRevisionKey;
+                }
+            }
+        };
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Prepare.run, .{ &db, scope });
+        // The background worker can commit new receipts before recovery
+        // starts. The missing count does not imply an empty scope.
+        try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"body\":\"gold\"}" }}, .sync_level = .write });
+        try db.runUntilIdle();
+    }
+    const restored = try store.get(a, key);
+    defer a.free(restored);
+    try std.testing.expectEqual(@as(u64, if (terminal) 0 else 2), try internal_keys.decodeDerivedCoverageOutcomeCount(restored));
+    try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
+}
+
+test "producer readiness local receipt migration serves the published text checkpoint across restart" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    const opts = OpenOptions{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .enable_without_producers = true },
+    };
+    const cfg = types.IndexConfig{
+        .name = "text",
+        .kind = .full_text,
+        .config_json =
+        \\{"sources":[{"artifact":"copied"}]}
+        ,
+    };
+    const id = blk: {
+        var db = try DB.open(alloc, directory.path(), opts);
+        defer db.close();
+        try db.addEnrichment(.{ .name = "copied", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
+        try db.addIndex(cfg);
+        try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"silver submarine\"}" }}, .sync_level = .full_index });
+        try db.runUntilIdle();
+        var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, cfg.name, "copied", plan.plan());
+        defer alloc.free(scope);
+        const gen = db.core.index_manager.coverageGenerationForIndex(cfg.name).?;
+        const count = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, scope, gen, "produced");
+        defer alloc.free(count);
+        try db.core.store.delete(count);
+        try std.testing.expectEqual(@as(usize, 1), try db.ensureGeneratedCoverageRecoveryIntents(alloc));
+        break :blk (try db.indexRepairIdForIndex(alloc, cfg.name)).?;
+    };
+    var db = try DB.open(alloc, directory.path(), opts);
+    defer db.close();
+    var entry = try db.loadIndexRepairEntryById(alloc, id);
+    defer entry.deinit(alloc);
+    const search = types.SearchRequest{ .index_name = cfg.name, .full_text = .{ .match = .{ .field = "body", .text = "silver" } }, .return_mode = .member, .limit = 10 };
+    var stale = entry.intent;
+    stale.config_hash +%= 1;
+    try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, stale));
+    stale = entry.intent;
+    stale.phase = .activating;
+    try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, stale));
+    const checkpoint = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
+    var dirty = checkpoint;
+    dirty.status = .rebuilding;
+    try db.core.saveProjectionCheckpoint(cfg.name, dirty);
+    try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, entry.intent));
+    var future = checkpoint;
+    future.applied_sequence = db.core.nextDerivedSequence() + 1;
+    try db.core.saveProjectionCheckpoint(cfg.name, future);
+    try std.testing.expect(!try db.receiptReplayTextQueryable(alloc, entry.intent));
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, search));
+    try db.core.saveProjectionCheckpoint(cfg.name, checkpoint);
+    // Query first. A status observation must never be required to open admission.
+    var found = try db.search(alloc, search);
+    defer found.deinit();
+    try std.testing.expectEqual(@as(usize, 1), found.hits.len);
+    try std.testing.expect(!try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    const stats = try db.stats(alloc);
+    defer types.freeDBStats(alloc, stats);
+    const item = for (stats.indexes) |item| {
+        if (std.mem.eql(u8, item.name, cfg.name)) break item;
+    } else return error.IndexNotFound;
+    try std.testing.expect(item.backfill_active and item.serving_snapshot_ready);
+    try std.testing.expectEqual(types.IndexLifecycleWorkClass.initial_build, item.index_lifecycle_work_class);
+
+    // Progress can move the producer target beyond the published text cut.
+    try db.updateIndexRepairIntent(alloc, id, .{ .target_sequence = entry.intent.target_sequence + 10, .source_replay_state = .complete });
+    var still_serving = try db.search(alloc, search);
+    defer still_serving.deinit();
+    try std.testing.expectEqual(@as(usize, 1), still_serving.hits.len);
+    try db.updateIndexRepairIntent(alloc, id, .{ .trigger = .catalog_admission });
+    try std.testing.expectError(error.IndexRebuilding, db.search(alloc, search));
+    const blocked = try db.stats(alloc);
+    defer types.freeDBStats(alloc, blocked);
+    for (blocked.indexes) |row| {
+        if (std.mem.eql(u8, row.name, cfg.name)) try std.testing.expect(!row.serving_snapshot_ready);
+    }
+}
+
 test "producer readiness local receipt migration retires only after source and checkpoint proof" {
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("db");
@@ -133567,6 +136195,15 @@ test "producer readiness local receipt migration retires only after source and c
     var entry = try db.loadIndexRepairEntryById(alloc, id);
     defer entry.deinit(alloc);
     try std.testing.expect(try db.localArtifactSourceRecoveryIsServiceable(alloc, entry.intent));
+    // An unrelated structural publication may be moving the inline index
+    // array. The per-index repair lease alone cannot protect those pointers.
+    {
+        try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
+        defer db.endIndexCatalogBarrier();
+        const paused = try db.advanceIndexRepairIntent(alloc, id, .{ .source_replay_only = true });
+        try std.testing.expect(paused.busy and !paused.attempted and !paused.repaired);
+        try std.testing.expectEqual(id, (try db.indexRepairIdForIndex(alloc, cfg.name)).?);
+    }
     // Synchronous publication precedes its replay invalidation turn. The
     // current revision's receipt must survive that turn after an overwrite.
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"gold submarine\"}" }}, .sync_level = .full_index });
@@ -134515,6 +137152,224 @@ test "index repair resumes promptly only for runnable material progress" {
     for ([_]DB.IndexRepairWake{ .parked, .empty, .{ .at_realtime_ms = 2300 } }) |wake| {
         try std.testing.expect(!(Result{ .checkpoint_advanced = true, .wake = wake }).runnableContinuation());
     }
+}
+
+test "db cooperative text repair reserves a live segment at zero low watermark" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-config");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{ .start_index_workers = false });
+    defer db.close();
+    const resources = db.core.batchExecutionResources();
+    const Runtime = text_merge_runtime_mod.TextMergeRuntime;
+    try std.testing.expectError(error.InvalidTextMergeBackpressureConfig, Runtime.init(
+        alloc,
+        resources.index_manager,
+        resources.apply_mutex,
+        db.backend_runtime,
+        .{ .enabled = true, .max_pending_segments = 1 },
+    ));
+    for ([_]u64{ 0, 1, 4, 64, 99 }) |low| {
+        const cfg = text_merge_runtime_mod.Config{ .enabled = true, .max_pending_segments = 64, .resume_pending_segments = low };
+        var runtime = try Runtime.init(alloc, resources.index_manager, resources.apply_mutex, db.backend_runtime, cfg);
+        defer runtime.deinit();
+        try std.testing.expectEqual(@max(1, @min(63, low)), cfg.repairSegmentLimit());
+        try std.testing.expectEqual(@as(usize, 64), cfg.repairSegmentLimit() + runtime.producerSegmentReservationLimit());
+    }
+    const unlimited = text_merge_runtime_mod.Config{ .enabled = true, .max_pending_segments = 0 };
+    try std.testing.expectEqual(std.math.maxInt(usize), unlimited.repairSegmentLimit());
+}
+
+test "db cooperative text repair bounds publication debt before first full index update" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("cooperative-text-pressure");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = true,
+        .text_merge = .{ .enabled = true, .max_pending_segments = 16, .resume_pending_segments = 4 },
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    index_manager_mod.test_text_backfill_batch_size = 1;
+    defer index_manager_mod.test_text_backfill_batch_size = null;
+    var keys: [72][8]u8 = undefined;
+    var writes: [keys.len]types.BatchWrite = undefined;
+    for (&writes, &keys, 0..) |*w, *buf, i| {
+        w.* = .{ .key = try std.fmt.bufPrint(buf, "d{d:0>3}", .{i}), .value = "{\"body\":\"original\"}" };
+    }
+    try db.batch(.{ .writes = &writes, .sync_level = .write });
+    const cfg: types.IndexConfig = .{ .name = "full_text_index_v1", .kind = .full_text, .config_json = "{}" };
+    const repair_id = (try db.admitManagedFullTextIndex(cfg)).?;
+    const Yield = struct {
+        fn requested(ptr: *anyopaque) bool {
+            const pages: *usize = @ptrCast(@alignCast(ptr));
+            pages.* += 1;
+            return pages.* % 12 == 0;
+        }
+    };
+    var pages: usize = 0;
+    var opts = repair_completion_test_options;
+    opts.yield_check = .{ .ptr = &pages, .is_requested = Yield.requested };
+    for (0..32) |_| {
+        const step = try db.advanceIndexRepairIntent(alloc, repair_id, opts);
+        try std.testing.expect(!step.terminal);
+        if (step.repaired) break;
+    } else return error.TestUnexpectedResult;
+    // No worker can hide debt between activation and the first producer.
+    const runtime = db.text_merge_runtime orelse return error.TestUnexpectedResult;
+    const config = runtime.config;
+    const resources = db.core.batchExecutionResources();
+    const active = resources.index_manager.textActiveSegmentCountSnapshot(cfg.name);
+    try std.testing.expect(active > 0);
+    try std.testing.expectEqual(@as(u64, 0), active -| config.resume_pending_segments);
+    {
+        resources.apply_mutex.lockExclusive();
+        defer resources.apply_mutex.unlockExclusive();
+        var permit = try runtime.acquireProducerPermitAssumeApply(cfg.name, runtime.producerSegmentReservationLimit(), 1);
+        permit.release();
+    }
+    try db.batch(.{
+        .writes = &.{.{ .key = "d000", .value = "{\"body\":\"changed\"}" }},
+        .deletes = &.{"d001"},
+        .sync_level = .full_index,
+    });
+    var remaining = try db.search(alloc, .{ .index_name = cfg.name, .limit = keys.len, .full_text = .{ .match = .{ .field = "body", .text = "original" } } });
+    defer remaining.deinit();
+    try std.testing.expectEqual(@as(u32, 70), remaining.total_hits);
+    var hits = try db.search(alloc, .{ .index_name = cfg.name, .full_text = .{ .match = .{ .field = "body", .text = "changed" } } });
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(u32, 1), hits.total_hits);
+    try std.testing.expectEqual(@as(u64, 0), runtime.stats().backpressure_timeouts);
+}
+
+test "db cooperative text repair pauses replay at a durable window when merges cannot run" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-replay");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .open_mode = .writer_no_replay, .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const cfg: types.IndexConfig = .{ .name = "full_text_index_v1", .kind = .full_text, .config_json = "{}" };
+    _ = try db.admitManagedFullTextIndex(cfg);
+    const path = try std.fmt.allocPrint(alloc, "{s}/replacement", .{tmp.path()});
+    defer alloc.free(path);
+    var shadow = try index_manager_mod.IndexManager.initWithOptions(alloc, path, db.index_backends);
+    defer shadow.deinit();
+    shadow.setIo(db.backend_runtime.io());
+    shadow.updateRange(.{ .start = "", .end = "" });
+    try shadow.registerReplacementIndex(db.core.store, cfg);
+    shadow.text_repair_segment_limit = 4;
+    shadow.test_repair_max_inputs = 1;
+    test_index_repair_catch_up_max_records_per_window = 1;
+    defer test_index_repair_catch_up_max_records_per_window = null;
+    const ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = .full_text };
+    try db.saveShadowReplacementAppliedSequence(alloc, &shadow, ref, db.core.nextDerivedSequence());
+    for (0..16) |i| {
+        var buf: [16]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+        try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"body\":\"replayed\"}" }}, .sync_level = .write });
+    }
+    const target = db.core.nextDerivedSequence();
+    var options = repair_completion_test_options;
+    var token: u8 = 0;
+    options.yield_check = .{ .ptr = &token, .is_requested = struct {
+        fn requested(_: *anyopaque) bool {
+            return false;
+        }
+    }.requested };
+    const paused = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    try std.testing.expect(paused.yielded and paused.applied_sequence < target);
+    try std.testing.expect(shadow.test_repair_max_attempt >= 2);
+    const count = shadow.textActiveSegmentCountSnapshot(cfg.name);
+    // Each window creates one segment. Keep a tier while replaying even
+    // though handoff will require a smaller publication.
+    try std.testing.expectEqual(index_manager_mod.default_text_merge_max_segments_per_tier + 1, count);
+    const blocked = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    try std.testing.expect(blocked.yielded);
+    try std.testing.expectEqual(paused.applied_sequence, blocked.applied_sequence);
+    try std.testing.expectEqual(count, shadow.textActiveSegmentCountSnapshot(cfg.name));
+    shadow.test_repair_max_inputs = 2;
+    const resumed = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, target, options, null, 0);
+    try std.testing.expectEqual(target, resumed.applied_sequence);
+    try std.testing.expect(try shadow.drainTextRepairSegments(cfg.name, options, .handoff) == .ready);
+    try std.testing.expect(shadow.textActiveSegmentCountSnapshot(cfg.name) <= shadow.text_repair_segment_limit);
+    try std.testing.expectEqual(@as(u64, 16), shadow.textIndex(cfg.name).?.snapshot().liveDocCount());
+}
+
+test "db cooperative text repair drains a legacy candidate in cancellable steps across reopen" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-handoff");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const opts = OpenOptions{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const name = "ft_legacy";
+    const Stop = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var token: u8 = 0;
+    var denied_width: usize = 0;
+    var interrupted_count: u64 = 0;
+    {
+        // A worker-free owner with the same small segments an older build
+        // can leave at its durable snapshot boundary.
+        var db = try DB.open(alloc, std.mem.span(path), opts);
+        defer db.close();
+        try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+        const manager = db.core.index_manager;
+        for (0..64) |i| {
+            var buf: [16]u8 = undefined;
+            const id = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+            _ = try manager.indexTextKernelDocuments(name, &.{.{
+                .id = id,
+                .stored_data = "{\"body\":\"original\"}",
+                .text_fields = &.{.{ .field_name = "body", .text = "original" }},
+                .doc_ordinal = @intCast(i + 1),
+            }});
+        }
+        manager.text_repair_segment_limit = 4;
+        var repair = repair_completion_test_options;
+        repair.cancel_check = .{ .ptr = &token, .is_requested = Stop.requested };
+        try std.testing.expectError(error.Canceled, manager.drainTextRepairSegments(name, repair, .handoff));
+        try std.testing.expectEqual(@as(u64, 64), manager.textActiveSegmentCountSnapshot(name));
+        repair.cancel_check = null;
+        repair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
+        // Force a failure after reservation. The next owner has to pick
+        // up the reduced width even when this slice ends immediately.
+        manager.test_repair_max_inputs = 2;
+        try std.testing.expect(try manager.drainTextRepairSegments(name, repair, .handoff) == .progressed);
+        try std.testing.expect(manager.test_repair_max_attempt > 2);
+        denied_width = manager.test_repair_max_attempt;
+        interrupted_count = manager.textActiveSegmentCountSnapshot(name);
+        try std.testing.expectEqual(@as(u64, 64), interrupted_count);
+    }
+    var db = try DB.open(alloc, std.mem.span(path), opts);
+    defer db.close();
+    const manager = db.core.index_manager;
+    try std.testing.expectEqual(interrupted_count, manager.textActiveSegmentCountSnapshot(name));
+    // A yield request at the final merge must not send a ready candidate
+    // back through replay. A new write could consume the freed slot again.
+    manager.text_repair_segment_limit = @intCast(interrupted_count - 1);
+    var final_pair = repair_completion_test_options;
+    final_pair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
+    try std.testing.expect(try manager.drainTextRepairSegments(name, final_pair, .handoff) == .ready);
+    manager.text_repair_segment_limit = 4;
+    try std.testing.expect(try manager.drainTextRepairSegments(name, repair_completion_test_options, .handoff) == .ready);
+    try std.testing.expect(manager.test_repair_max_attempt >= 2 and manager.test_repair_max_attempt <= denied_width / 2);
+    try std.testing.expect(manager.textActiveSegmentCountSnapshot(name) <= 4);
+    try std.testing.expectEqual(@as(u64, 64), manager.textIndex(name).?.snapshot().liveDocCount());
 }
 
 test "db full text repair yields resumes after reopen and catches writes behind its cursor" {
@@ -136216,7 +139071,115 @@ test "db removing one repair pin preserves pressure gate for another index" {
     try std.testing.expect(!db.async_context.index_repair_replay_pinned.load(.acquire));
 }
 
+test "append snapshot rejects gaps and catalog changes" {
+    var proof: index_manager_mod.IndexManager.DenseAppendWindow = .{};
+    proof.record(9, 2, true);
+    proof.record(10, 2, true);
+    try std.testing.expect(proof.covers(8, 10, 2));
+    try std.testing.expect(!proof.covers(8, 10, 3));
+    try std.testing.expect(!proof.covers(8, 11, 2));
+    proof.record(12, 2, true);
+    try std.testing.expect(!proof.covers(10, 12, 2));
+    proof.record(13, 3, true);
+    try std.testing.expect(!proof.covers(11, 13, 3));
+    proof.record(14, 3, false);
+    try std.testing.expect(!proof.covers(13, 14, 3));
+}
+
+test "append snapshot frees admission for writes while dense replay lags" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("append-lag");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    resources.dense_append_snapshot = true;
+    var db = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"body\":\"example\",\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .full_index });
+    if (!try db.executor.pauseWorker("vec")) return error.PauseFailed;
+    defer db.executor.resumeWorker("vec");
+    try db.batch(.{ .writes = &.{.{ .key = "new", .value = "{\"body\":\"example\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
+    const req: types.SearchRequest = .{ .index_name = "vec", .include_stored = false, .limit = 1 };
+    const query: types.DenseKnnQuery = .{ .vector = &.{ 0, 1 }, .k = 1 };
+    const target = db.core.nextDerivedSequence();
+    const applied = db.executor.appliedSequence("vec") orelse return error.NotFound;
+    if (applied >= target) return error.BadTarget;
+    const manager = db.core.index_manager;
+    if (!manager.dense_append_window.covers(applied, target, manager.writePlanGeneration())) return error.MissingProof;
+    var filtered = req;
+    filtered.filter_doc_ids = &.{"ready"};
+    try std.testing.expect((try db.trySnapshotDenseSearch(a, filtered, query, true)) == null);
+    const Reader = struct {
+        database: *DB,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        outcome: anyerror!void = undefined,
+        timed_out: bool = false,
+
+        fn pause(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.entered.set(std.testing.io);
+            self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {
+                self.timed_out = true;
+            };
+        }
+        fn run(self: *@This()) void {
+            DB.test_snapshot_before_scoring = .{ .ctx = self, .pause = pause };
+            defer DB.test_snapshot_before_scoring = null;
+            self.outcome = self.check();
+            self.entered.set(std.testing.io);
+        }
+        fn check(self: *@This()) !void {
+            var result = (try self.database.trySnapshotDenseSearch(a, req, query, true)) orelse return error.MissingDenseQueryBundle;
+            defer result.result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.result.hits.len);
+            try std.testing.expectEqualStrings("ready", result.result.hits[0].id);
+        }
+    };
+    var reader = Reader{ .database = &db };
+    const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    {
+        defer thread.join();
+        defer reader.release.set(std.testing.io);
+        try reader.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try db.batch(.{ .writes = &.{.{ .key = "during", .value = "{\"body\":\"during\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
+        const acknowledged = try db.get(a, "during") orelse return error.MissingAcknowledgedWrite;
+        defer a.free(acknowledged);
+        try reader.check();
+    }
+    try reader.outcome;
+    try std.testing.expect(!reader.timed_out);
+    try std.testing.expect(manager.denseIndex("vec").?.append_snapshot_reported.load(.monotonic));
+    try db.batch(.{ .writes = &.{.{ .key = "ready", .value = "{\"body\":\"example\",\"_embeddings\":{\"vec\":[0,-1]}}" }}, .sync_level = .write });
+    if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeUpdate;
+    try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"body\":\"example\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
+    if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeLater;
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), manager.dense_append_window.through);
+    try db.batch(.{ .writes = &.{.{ .key = "orphan", .value = "{\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .write });
+    try std.testing.expectEqual(@as(u64, 0), manager.dense_append_window.through);
+    // The prior artifact-only write created no primary identity. Even a
+    // batch of entirely fresh identities can replace a stored vector.
+    try db.batch(.{ .writes = &.{
+        .{ .key = "fresh", .value = "{\"body\":\"fresh\",\"_embeddings\":{\"vec\":[1,0]}}" },
+        .{ .key = "orphan", .value = "{\"body\":\"now present\",\"_embeddings\":{\"vec\":[0,1]}}" },
+    }, .sync_level = .write });
+    try std.testing.expectEqual(@as(u64, 0), manager.dense_append_window.through);
+    try db.batch(.{ .deletes = &.{"ready"}, .sync_level = .write });
+    if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeDeletion;
+}
+
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
+    try checkScopedReplacementLag("vec", "text");
+}
+
+test "passage replacement distinguishes dense convergence from tenant filter readiness" {
+    // A full text work file can be blocked by disk admission even after
+    // every supplied vector has applied. Hold only that worker here.
+    try checkScopedReplacementLag("text", "vec");
+}
+
+fn checkScopedReplacementLag(lagging: []const u8, advancing: []const u8) !void {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("passage-prior-row");
     defer tmp.cleanup();
@@ -136305,12 +139268,12 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
         defer thread.join();
         defer reader.release.set(std.testing.io);
         try reader.captured.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-        var paused = try db.executor.pauseWorker("vec");
-        defer if (paused) db.executor.resumeWorker("vec");
+        var paused = try db.executor.pauseWorker(lagging);
+        defer if (paused) db.executor.resumeWorker(lagging);
         try std.testing.expect(paused);
         try db.batch(.{ .writes = &.{.{ .key = "first", .value = "{\"page\":\"first\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,1]}}" }}, .sync_level = .write });
         const earlier = db.core.nextDerivedSequence();
-        try db.executor.waitForIndexes(earlier, &.{"text"});
+        try db.executor.waitForIndexes(earlier, &.{advancing});
         try scoped.expectHit(&db, "first", false);
         try scoped.broad(&db, "ready", false);
         try db.batch(.{ .writes = &.{.{ .key = "pending", .value = "{\"page\":\"pending\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
@@ -136318,20 +139281,22 @@ test "passage replacement distinguishes a prior primary acknowledgement from a s
         try std.testing.expect(target > earlier);
         const primary = try db.get(a, "pending") orelse return error.MissingAcknowledgedWrite;
         defer a.free(primary);
-        try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
-        try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) < db.core.nextDerivedSequence());
+        try db.executor.waitForIndexes(target, &.{advancing});
+        try std.testing.expect((db.executor.appliedSequence(advancing) orelse 0) >= target);
+        try std.testing.expect((db.executor.appliedSequence(lagging) orelse 0) < target);
         try scoped.expectHit(&db, "pending", false);
         try std.testing.expectError(error.WrongReplacementWinner, scoped.broad(&db, "pending", false));
         try scoped.broad(&db, "ready", false);
         try scoped.expectHit(&db, "ready", true);
         try scoped.expectHit(&db, "foreign", false);
-        db.executor.resumeWorker("vec");
+        db.executor.resumeWorker(lagging);
         paused = false;
         try waitForDerivedReplayTarget(&db);
         try scoped.expectHit(&db, "first", true);
         try scoped.expectHit(&db, "pending", true);
         try scoped.expectHit(&db, "foreign", false);
         try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) >= target);
+        try std.testing.expect((db.executor.appliedSequence("text") orelse 0) >= target);
         try scoped.broad(&db, "pending", true);
         try std.testing.expectError(error.WrongReplacementWinner, scoped.broad(&db, "ready", false));
     }
@@ -137616,6 +140581,28 @@ test "dense replacement publishes a vector acknowledged after its build snapshot
             self.acknowledged = true;
         }
         fn check(db: *DB) !void {
+            const fresh = try db.runtimeStatusStatsConsistent(a);
+            defer types.freeDBStats(a, fresh);
+            const observed = for (fresh.indexes) |item| {
+                if (std.mem.eql(u8, item.name, "vec")) break item;
+            } else return error.MissingIndexStatus;
+            {
+                lockApplyShared(db);
+                defer db.core.unlockApplyShared();
+                const entry = db.core.denseIndex("vec") orelse return error.MissingDenseIndex;
+                const native = entry.index.postingFrontier() orelse return error.MissingNativeFrontier;
+                const live = observed.dense_posting_frontier orelse return error.MissingFreshFrontier;
+                try std.testing.expectEqual(native.applied, live.applied);
+                try std.testing.expectEqual(native.durable, live.durable);
+                try std.testing.expectEqual(native.consolidated, live.consolidated);
+                try std.testing.expect(native.checkpoint_generation != null);
+                try std.testing.expectEqual(native.checkpoint_generation, live.layout.?.checkpoint_generation);
+                try std.testing.expectEqual(native.scan_verified, live.layout.?.scan_verified.?);
+                var blocked = observed;
+                blocked.dense_vector_projection_pending = true;
+                db.samplePostingFrontierLocked(&blocked);
+                try std.testing.expectEqual(null, blocked.dense_posting_frontier.?.searchable);
+            }
             var doc = (try db.lookup(a, "last", .{ .fields = &.{"title"} })) orelse return error.MissingAcknowledgedWrite;
             defer doc.deinit(a);
             var hits = try db.search(a, .{ .index_name = "vec", .dense = .{ .vector = &.{ 0, 1 }, .k = 1 }, .limit = 1 });
@@ -137629,6 +140616,26 @@ test "dense replacement publishes a vector acknowledged after its build snapshot
         defer db.close();
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}" });
         try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .full_index });
+        {
+            var cached = try db.runtimeStatusStatsConsistent(a);
+            defer types.freeDBStats(a, cached);
+            const status = for (cached.indexes) |*item| {
+                if (std.mem.eql(u8, item.name, "vec")) break item;
+            } else return error.MissingIndexStatus;
+            // Workers are stopped. Publish the exact-vector base explicitly
+            // and refresh a status captured before the certificate existed.
+            status.dense_vector_projection_pending = true;
+            _ = try db.publishVectorBlockBasesAtStableTip();
+            const fresh = try db.runtimeStatusStatsConsistent(a);
+            defer types.freeDBStats(a, fresh);
+            const ready = for (fresh.indexes) |item| {
+                if (std.mem.eql(u8, item.name, "vec")) break item;
+            } else return error.MissingIndexStatus;
+            try std.testing.expect(!ready.dense_vector_projection_pending);
+            try db.overlayRuntimeStatusConsistent(a, &cached);
+            try std.testing.expect(!status.dense_vector_projection_pending);
+            try std.testing.expectEqual(ready.dense_posting_frontier.?.searchable, status.dense_posting_frontier.?.searchable);
+        }
         var interleave = Interleave{};
         db.shadow_index_repair_hook = .{ .ptr = &interleave, .after_snapshot_build = Interleave.afterSnapshot };
         defer db.shadow_index_repair_hook = null;
@@ -139578,7 +142585,7 @@ test "db online vector publication leaves foreground and posting mutation admiss
     try db.runUntilIdle();
     try std.testing.expect(!db.nativeVectorProjectionMaintenanceNeeded());
     try std.testing.expectEqual(@as(u32, 0), db.publishedDenseSearchCount());
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // Structural retirement owns the catalog now. Optional publication must
     // yield before touching an index, rather than waiting under another fence.
@@ -145829,6 +148836,7 @@ test "text merge publication handoff releases index lease before global contenti
     {
         // Force rollback after staging the new writer view, including the
         // retry path which enters with a borrowed per-index lease.
+        @import("antfly_test_error_logs").expectErrorLogs(1);
         var failure = persistent_mod.PersistentIndex.TestMergeCommit{ .fail = true };
         persistent_mod.PersistentIndex.test_merge_commit = &failure;
         defer persistent_mod.PersistentIndex.test_merge_commit = null;
@@ -145955,6 +148963,19 @@ test "db text merge descriptor admission failures retry without quarantine" {
             try std.testing.expectEqual(@as(u64, 0), canceled_stats.failed_merges);
             try std.testing.expectEqual(@as(u64, 0), canceled_stats.quarantined_merges);
             try std.testing.expectEqual(@as(u64, 0), canceled_stats.in_flight_merges);
+        }
+    }
+    // A contended Lite publication must leave its sources eligible for
+    // the next turn, including when the failure arrives at finish.
+    for ([_]anyerror{ error.FileBusy, error.LiteRetirementBacklogExceeded, error.WouldBlock, error.WriterLocked }) |busy| {
+        text_merge_runtime_mod.test_task_failure_error = busy;
+        for ([_]*std.atomic.Value(u32){ &text_merge_runtime_mod.test_execute_admission_failures_remaining, &text_merge_runtime_mod.test_finish_admission_failures_remaining }) |counter| {
+            counter.store(1, .release);
+            try std.testing.expect(!try runtime.runOnce());
+            const busy_stats = runtime.stats();
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.failed_merges);
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.quarantined_merges);
+            try std.testing.expectEqual(@as(u64, 0), busy_stats.in_flight_merges);
         }
     }
     text_merge_runtime_mod.test_task_failure_error = error.PersistentDescriptorAdmissionExhausted;
@@ -147215,6 +150236,63 @@ test "db full_text sync does not require draining scheduled text merges" {
     try db.drainScheduledTextMerges();
     const after = db.pendingWorkStats().text_merge;
     try std.testing.expect(after.pending_segments <= before.pending_segments);
+}
+
+test "db structured lexical filters retain physical document numbers across merge publication" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-field":{"type":"text"}},"tenant":{"type":"string","x-antfly-field":{"type":"keyword"}},"years":{"type":"integer","x-antfly-field":{"type":"number","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    for (0..16) |i| {
+        var buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "doc:{d:0>2}", .{i});
+        const value = switch (i % 3) {
+            1 => "{\"body\":\"harbor\",\"tenant\":\"archive\",\"years\":7}",
+            2 => "{\"body\":\"harbor\",\"tenant\":\"audit\",\"years\":7}",
+            else => "{\"body\":\"harbor\",\"tenant\":\"archive\",\"years\":8}",
+        };
+        try db.batch(.{ .writes = &.{.{ .key = key, .value = value }}, .sync_level = .full_index });
+    }
+    // Replacing the first row leaves a hole in the text index without
+    // introducing a primary tombstone that disables physical filtering.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:00", .value = "{\"body\":\"harbor buoy\",\"tenant\":\"archive\",\"years\":8}" }}, .sync_level = .full_index });
+    const text: types.TextQuery = .{ .match = .{ .field = "body", .text = "harbor" } };
+    var req: types.SearchRequest = .{
+        .index_name = "ft",
+        .limit = 32,
+        .full_text = text,
+        .filter_query_json =
+        \\{"conjuncts":[{"numeric_range":{"field":"years","min":7,"max":7,"inclusive_min":true,"inclusive_max":true}},{"term":{"tenant":"archive"}}]}
+        ,
+        .exclusion_query_json = "{\"term\":{\"tenant\":\"audit\"}}",
+    };
+    var prepared = (try DB.resolveStructuredTextDocFilterForComposedCallback(&db, a, req)) orelse return error.ExpectedNativeTextFilter;
+    defer prepared.deinit(a);
+    const before = (prepared.source orelse return error.ExpectedNativeTextFilter).snapshot;
+    // Stop between the filter and scoring phases. A merge can publish here
+    // without changing the logical contents or the primary read generation.
+    try db.forceCompactTextIndexes();
+    const after = db.core.index_manager.textIndex("ft").?.acquireSnapshot();
+    defer after.release();
+    try std.testing.expect(before != after);
+    req.resolved_text_doc_filter = &prepared;
+    req.filter_query_json = "";
+    req.exclusion_query_json = "";
+    var hits = try db.searchTextQuery(a, req, text);
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(usize, 5), hits.hits.len);
+    var found: u16 = 0;
+    for (hits.hits) |hit| {
+        const n = try std.fmt.parseInt(usize, hit.id["doc:".len..], 10);
+        try std.testing.expectEqual(@as(usize, 1), n % 3);
+        found |= @as(u16, 1) << @intCast(n);
+    }
+    try std.testing.expectEqual(@as(u16, 0b0010_0100_1001_0010), found);
 }
 
 test "db force compacts text index to searchable merge tier" {
@@ -150147,6 +153225,89 @@ test "db ordered artifact inventory chunk projection streams pinned snapshots an
     try std.testing.expect((try loadChunkFieldValueTxn(&db, alloc, "absent", &read)) == null);
 }
 
+test "db lookup includes filtered relational fields from the logical row" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("lookup-relational-filter");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const columns = [_]schema_mod.RelationalColumn{
+        .{ .name = "tenant", .path = "tenant", .column_type = .integer },
+        .{ .name = "id", .path = "id", .column_type = .integer },
+    };
+    try db.setSchema(.{ .version = 1, .storage_mode = .relational, .relational_columns = &columns });
+    try db.batch(.{ .writes = &.{.{ .key = "row", .value = "{\"tenant\":7,\"id\":42}" }} });
+    var baseline = (try db.lookup(alloc, "row", .{})).?;
+    defer baseline.deinit(alloc);
+    var opts: types.LookupOptions = .{ .credential_filter_json = "{\"term\":{\"tenant\":7}}" };
+    var full = (try db.lookup(alloc, "row", opts)).?;
+    defer full.deinit(alloc);
+    try std.testing.expectEqualStrings(baseline.json, full.json);
+    opts.fields = &.{"id"};
+    opts.include_all_fields = false;
+    var selected = (try db.lookup(alloc, "row", opts)).?;
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"id\":42}", selected.json);
+    opts.credential_filter_json = "{\"term\":{\"tenant\":8}}";
+    try std.testing.expect((try db.lookup(alloc, "row", opts)) == null);
+}
+
+test "db lookup includes primary and derived fields from one pinned revision" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("lookup-projection");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{ .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    const key = "doc:a";
+    const chunk = try expectedChunkArtifactKeyAlloc(alloc, key, "parts", 0);
+    defer alloc.free(chunk);
+    const embedding = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, key, "dense");
+    defer alloc.free(embedding);
+
+    try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"revision\":1}" }} });
+    try db.core.store.put(chunk, "{\"body\":\"first\",\"_chunk_id\":0}");
+    try putDenseEmbeddingArtifactForTest(&db, alloc, embedding, null, &.{1});
+    try ttl_mod.writeTimestamp(db.core.store, key, 11);
+    var pinned = try db.core.store.beginReadTxn();
+    defer pinned.abort();
+    try db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"revision\":2}" }} });
+    try db.core.store.put(chunk, "{\"body\":\"second\",\"_chunk_id\":0}");
+    try putDenseEmbeddingArtifactForTest(&db, alloc, embedding, null, &.{2});
+
+    try ttl_mod.writeTimestamp(db.core.store, key, 22);
+    const opts: types.LookupOptions = .{ .fields = &.{ "revision", "_chunks", "_embeddings" }, .include_all_fields = false, .include_primary_digest = true };
+    var restricted = opts;
+    restricted.credential_filter_json = "{\"term\":{\"revision\":1}}";
+    try std.testing.expect((try db.lookup(alloc, key, restricted)) == null);
+    // Ordinary HTTP reads do not request a digest. Their version must still
+    // belong to the revision that passed the filter and supplied the fields.
+    var projected = restricted;
+    projected.include_primary_digest = false;
+    var old = (try db.lookupVersionedSnapshot(alloc, key, projected, &pinned)).?;
+    defer old.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 11), old.version);
+    projected.credential_filter_json = "";
+    var current = (try db.lookup(alloc, key, projected)).?;
+    defer current.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 22), current.version);
+    var filtered = (try db.lookup(alloc, key, .{ .credential_filter_json = "{\"term\":{\"revision\":2}}" })).?;
+    defer filtered.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 22), filtered.version);
+    var first = (try db.lookupPrimarySnapshot(alloc, key, restricted, &pinned)).?;
+    defer first.deinit(alloc);
+    var second = (try db.lookup(alloc, key, opts)).?;
+    defer second.deinit(alloc);
+    try std.testing.expect(!std.mem.eql(u8, &first.expected_content_digest.?, &second.expected_content_digest.?));
+    for ([_][]const u8{ first.json, second.json }, [_]i64{ 1, 2 }, [_][]const u8{ "first", "second" }) |body, revision, expected_chunk| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const fields = parsed.value.object;
+        try std.testing.expectEqual(revision, fields.get("revision").?.integer);
+        try std.testing.expectEqualStrings(expected_chunk, fields.get("_chunks").?.object.get("parts").?.array.items[0].object.get("body").?.string);
+        try expectJsonNumber(fields.get("_embeddings").?.object.get("dense").?.array.items[0], @floatFromInt(revision));
+    }
+}
+
 test "db lookup includes chunk artifacts when _chunks is requested" {
     const alloc = std.testing.allocator;
 
@@ -150513,6 +153674,102 @@ test "db search includes embedding artifacts on hydrated hits when _embeddings i
     try expectJsonNumber(vector[0], 1);
 }
 
+test "primary scan skips external vectors unless explicitly projected" {
+    const artifact_payload = @import("../artifact_payload.zig");
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{ .start_optional_runtimes = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"title\":\"alpha\"}" },
+        .{ .key = "z", .value = "{\"title\":\"omega\"}" },
+    } });
+    const Payload = struct {
+        data: []const u8,
+        resolves: usize = 0,
+        fn retain(_: *anyopaque) void {}
+        fn release(_: *anyopaque) void {}
+        fn prepare(_: *anyopaque, _: []const artifact_payload.Prepared) !void {}
+        fn resolve(raw: *anyopaque, a: Allocator, _: []const u8, _: artifact_payload.Reference) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.resolves += 1;
+            return a.dupe(u8, self.data);
+        }
+    };
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 99, &.{ 1, 0 });
+    defer alloc.free(artifact);
+    var payload = Payload{ .data = artifact };
+    const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "a", "dense");
+    defer alloc.free(key);
+    const reference = try artifact_payload.Reference.forArtifact(key, artifact);
+    const store = db.core.store;
+    try store.put(key, &reference.encode());
+    store.configurePayloadPolicy(.{ .ptr = &payload, .vtable = &.{ .retain = Payload.retain, .release = Payload.release, .prepare = Payload.prepare, .resolve = Payload.resolve } }, false, null);
+    defer store.configurePayloadPolicy(null, false, null);
+
+    // A logical seek without the prefix guard resolves the next external
+    // value even though the requested field is absent.
+    const absent = try internal_keys.artifactNamedPrefixAlloc(alloc, "a", "embedding", "cense");
+    defer alloc.free(absent);
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        var unbounded = try txn.openCursor();
+        defer unbounded.close();
+        const neighbor = (try unbounded.seekAtOrAfter(absent)).?;
+        try std.testing.expectEqualSlices(u8, key, neighbor.key);
+        try std.testing.expectEqual(@as(usize, 1), payload.resolves);
+    }
+    payload.resolves = 0;
+    {
+        var txn = try store.beginReadTxn();
+        defer txn.abort();
+        const Observer = struct {
+            fn visit(_: ?*anyopaque, _: []const u8, _: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+                return .@"continue";
+            }
+        };
+        try store.scanReadTxnWithContext(&txn, absent, "", rebuildScanOptions(true, .primary), null, Observer.visit);
+        try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+        try std.testing.expectEqualSlices(u8, artifact, try txn.get(key));
+        try std.testing.expectEqual(@as(usize, 1), payload.resolves);
+        try store.scanReadTxnWithContext(&txn, absent, "", rebuildScanOptions(true, .artifacts), null, Observer.visit);
+        try std.testing.expectEqual(@as(usize, 2), payload.resolves);
+    }
+    payload.resolves = 0;
+    const missing = try store.scanPrefix(alloc, absent);
+    defer docstore_mod.DocStore.freeResults(alloc, missing);
+    try std.testing.expectEqual(@as(usize, 0), missing.len);
+    const page = try store.scanPrefixPage(alloc, absent, null, 8);
+    defer docstore_mod.DocStore.freeResults(alloc, page);
+    try std.testing.expectEqual(@as(usize, 0), page.len);
+    try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+
+    var docs = try db.scan(alloc, "", "", .{ .include_documents = true, .include_all_fields = false, .fields = &.{"title"} });
+    defer docs.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), docs.documents.len);
+    try std.testing.expectEqualStrings("{\"title\":\"alpha\"}", docs.documents[0].json);
+    try std.testing.expectEqualStrings("{\"title\":\"omega\"}", docs.documents[1].json);
+    try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+
+    try std.testing.expectEqual(@as(u64, 2), try db.scanPrimaryDocCount(db.core.byteRange()));
+    const coverage = try db.scanPrimaryDocIdentityCoverage(db.core.byteRange());
+    try std.testing.expectEqual(@as(u64, 2), coverage.scanned_primary_docs);
+    try std.testing.expectEqual(@as(usize, 0), payload.resolves);
+
+    var projected = try db.scan(alloc, "a", "b", .{ .inclusive_from = true, .include_documents = true, .include_all_fields = false, .fields = &.{"_embeddings"} });
+    defer projected.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), projected.documents.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, projected.documents[0].json, .{});
+    defer parsed.deinit();
+    const vector = parsed.value.object.get("_embeddings").?.object.get("dense").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), vector.len);
+    try std.testing.expectEqual(@as(usize, 1), payload.resolves);
+}
+
 test "db scan includes embedding artifacts when _embeddings is requested" {
     const alloc = std.testing.allocator;
 
@@ -150749,7 +154006,7 @@ test "db lookup hides expired documents when ttl schema is configured" {
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
-    var db = try DB.open(alloc, std.mem.span(path), .{});
+    var db = try DB.open(alloc, std.mem.span(path), .{ .ttl_cleanup = .{ .enabled = false } });
     defer db.close();
 
     try db.setSchema(.{
@@ -150768,6 +154025,13 @@ test "db lookup hides expired documents when ttl schema is configured" {
         .timestamp_ns = now_ns,
     });
 
+    const session = try db.openDocumentReadSession(alloc, "", "", .{ .limit = 2, .relational_query = .{ .fields = &.{} } });
+    defer session.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try session.countRows());
+    var page = try session.next(alloc, 2);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+    try std.testing.expectEqualStrings("doc:new", page.rows[0].id);
     try std.testing.expect((try db.lookup(alloc, "doc:old", .{})) == null);
     var fresh = (try db.lookup(alloc, "doc:new", .{})).?;
     defer fresh.deinit(alloc);
@@ -152545,9 +155809,19 @@ fn printDenseStreamingQualificationDiagnostics(db: *DB, docs_written: usize, mem
 
 test "db dense streaming replay qualification survives full ingest and reopen" {
     if (platform.env.getenv("ANTFLY_RUN_DENSE_STREAMING_QUALIFICATION") == null) return error.SkipZigTest;
-    const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
     const doc_count = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_DOCS", 100_000));
     const batch_docs = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_BATCH_DOCS", 1_000));
+    try qualifyDenseStreaming(doc_count, batch_docs, false);
+}
+
+test "db dense replay subtrees serve new vectors through catch-up and reopen" {
+    // Withhold executor notification while writing to make replay debt
+    // deterministic. This exercises the actual derived worker and capture.
+    try qualifyDenseStreaming(40 * 128, 128, true);
+}
+
+fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool) !void {
+    const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
     const max_rss_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
     const max_working_set_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_WORKING_SET_BYTES", 2 * 1024 * 1024 * 1024);
     var peak_rss_bytes: u64 = 0;
@@ -152557,6 +155831,12 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
+    var initial_ids: [10]u64 = undefined;
+    const request = types.SearchRequest{
+        .index_name = "dense_idx",
+        .query = .{ .dense_knn = .{ .vector = &.{ 3, 5, 7, 11, 13, 17, 19, 23 }, .k = 10 } },
+        .limit = 10,
+    };
     const started_ns = monotonicTimeNs();
     {
         var db = try DB.open(alloc, std.mem.span(path), .{
@@ -152566,11 +155846,23 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
         try db.addIndex(.{
             .name = "dense_idx",
             .kind = .dense_vector,
-            .config_json = "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"external\":true}",
+            .config_json = if (replay_case)
+                "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":32,\"branching_factor\":8}"
+            else
+                "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"external\":true}",
         });
 
+        var bulk_open = false;
+        errdefer if (bulk_open) db.abortDenseAutoBulkIngestSession();
         var first: usize = 0;
         while (first < doc_count) : (first += batch_docs) {
+            if (replay_case and first == batch_docs) {
+                // Seed the ordinary tree first. An empty tree legitimately
+                // uses the existing initial bulk builder, even under debt.
+                try db.executor.waitForAll(db.core.nextDerivedSequence());
+                try db.beginDenseAutoBulkIngestSession();
+                bulk_open = true;
+            }
             const count = @min(batch_docs, doc_count - first);
             const writes = try alloc.alloc(types.BatchWrite, count);
             var initialized: usize = 0;
@@ -152634,6 +155926,11 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
             }
         }
 
+        if (bulk_open) {
+            try db.finishDenseAutoBulkIngestSessionWithOptionsInternal(.{ .compact = false }, false);
+            bulk_open = false;
+            flushDeferredExternalBulkExecutorNotification(db.async_context, db.executor);
+        }
         const target_sequence = db.core.nextDerivedSequence();
         try db.executor.waitForAll(target_sequence);
         const replay_memory = process_memory_mod.pressureSnapshot();
@@ -152652,6 +155949,31 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
         defer types.freeDBStats(alloc, stats);
         try std.testing.expectEqual(@as(u64, @intCast(doc_count)), stats.indexes[0].doc_count);
         try std.testing.expectEqual(target_sequence, stats.indexes[0].replay_applied_sequence);
+        if (replay_case) {
+            const profile = db.core.index_manager.denseWriteProfileByName("dense_idx").?;
+            // Exercise the actual startup default and the operator opt-out.
+            // Neither changes visibility, update, delete or reopen semantics.
+            const enabled = @import("../dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES") orelse true;
+            try std.testing.expectEqual(enabled, db.owned_resource_manager.?.dense_replay_subtrees);
+            try std.testing.expectEqual(enabled, profile.appended_run_count > 0);
+            try std.testing.expectEqual(enabled, profile.appended_run_rows > 0);
+            try std.testing.expect(profile.appended_run_rows < doc_count);
+            // Mutate members of the last coalesced window and allow ordinary
+            // asynchronous replay to catch up before checking the same view.
+            try db.batch(.{
+                .writes = &.{.{ .key = "doc:5119", .value = "{\"_embeddings\":{\"dense_idx\":[-1,0,0,0,0,0,0,0]}}" }},
+                .deletes = &.{"doc:5118"},
+                .sync_level = .write,
+            });
+            try db.executor.waitForAll(db.core.nextDerivedSequence());
+            var current = try db.search(alloc, request);
+            defer current.deinit();
+            try std.testing.expectEqual(initial_ids.len, current.hits.len);
+            for (current.hits, &initial_ids) |hit, *id| {
+                id.* = try std.fmt.parseInt(u64, hit.id["doc:".len..], 10);
+                try std.testing.expect(id.* != 5118);
+            }
+        }
         try db.core.index_manager.syncAll(true);
     }
 
@@ -152664,8 +155986,38 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     try std.testing.expect(reopened.core.index_manager.loadFailure("dense_idx") == null);
     const reopened_stats = try reopened.stats(alloc);
     defer types.freeDBStats(alloc, reopened_stats);
-    try std.testing.expectEqual(@as(u64, @intCast(doc_count)), reopened_stats.indexes[0].doc_count);
+    try std.testing.expectEqual(@as(u64, @intCast(doc_count - @intFromBool(replay_case))), reopened_stats.indexes[0].doc_count);
+    if (replay_case) {
+        const entry = reopened.core.index_manager.denseIndex("dense_idx").?;
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        var restored = try reopened.search(alloc, request);
+        defer restored.deinit();
+        try std.testing.expectEqual(initial_ids.len, restored.hits.len);
+        for (restored.hits, initial_ids) |hit, id| {
+            try std.testing.expectEqual(id, try std.fmt.parseInt(u64, hit.id["doc:".len..], 10));
+        }
+        var updated = try reopened.search(alloc, .{
+            .index_name = "dense_idx",
+            .query = .{ .dense_knn = .{ .vector = &.{ -1, 0, 0, 0, 0, 0, 0, 0 }, .k = 1 } },
+            .filter_prefix = "doc:5119",
+            .limit = 1,
+        });
+        defer updated.deinit();
+        try std.testing.expectEqual(@as(usize, 1), updated.hits.len);
+        try std.testing.expectEqualStrings("doc:5119", updated.hits[0].id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0), updated.hits[0].distance orelse return error.TestUnexpectedResult, 0.00001);
+        var deleted = try reopened.search(alloc, .{
+            .index_name = "dense_idx",
+            .query = request.query,
+            .filter_prefix = "doc:5118",
+            .limit = 1,
+        });
+        defer deleted.deinit();
+        try std.testing.expectEqual(@as(usize, 0), deleted.hits.len);
+    }
+    // Check membership independently of the unfiltered ANN order above.
     var result = try reopened.search(alloc, .{
+        .filter_prefix = if (replay_case) "doc:0" else "",
         .index_name = "dense_idx",
         .query = .{ .dense_knn = .{
             .vector = &.{ 3, 5, 7, 11, 13, 17, 19, 23 },
@@ -161378,6 +164730,81 @@ test "db updateRange constrains index backfill" {
     try std.testing.expectEqual(@as(u32, 2), text_index.snapshot().liveDocCount());
 }
 
+test "db document SQL exact count requires the pinned owner range" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("document-range-count");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    const opts: types.ScanOptions = .{ .limit = 2, .relational_query = .{ .fields = &.{} } };
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } } });
+    const pinned = try db.openDocumentReadSession(a, "", "", opts);
+    defer pinned.deinit();
+    var statement = try db.captureRelationalStatementSnapshot();
+    defer statement.deinit();
+    try db.updateRange(.{ .start = "b", .end = "" });
+    try std.testing.expectEqual(@as(?u64, 2), try pinned.countRows());
+    const current = try db.openDocumentReadSession(a, "", "", opts);
+    defer current.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try current.countRows());
+
+    // A late scan can have the current bounds but the pre-split transaction.
+    const late = try db.openDocumentReadSessionAtSnapshot(a, "", "", opts, &statement);
+    defer late.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try late.countRows());
+    var page = try late.next(a, 2);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+    try std.testing.expectEqualStrings("b", page.rows[0].id);
+}
+
+test "db document SQL exact count uses the pinned unfiltered range only" {
+    const a = std.testing.allocator;
+    const lite = @import("../lite/backend.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/count-rows.aflite", .{tmp.sub_path});
+    defer a.free(path);
+    var handle = try lite.Handle.createWithOptions(a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } });
+    defer handle.deinit();
+    var open_options = OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };
+    try handle.configureDbOpenOptions(&open_options);
+    var db = try DB.open(a, path, open_options);
+    defer db.close();
+    const opts: types.ScanOptions = .{ .limit = 1, .relational_query = .{ .fields = &.{} } };
+    {
+        const empty = try db.openDocumentReadSession(a, "", "", opts);
+        defer empty.deinit();
+        try std.testing.expectEqual(@as(?u64, 0), try empty.countRows());
+    }
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } } });
+    const pinned = try db.openDocumentReadSession(a, "", "", opts);
+    defer pinned.deinit();
+    try db.batch(.{ .deletes = &.{"b"} });
+    try std.testing.expectEqual(@as(?u64, 2), try pinned.countRows());
+    const fresh = try db.openDocumentReadSession(a, "", "", opts);
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try fresh.countRows());
+    const point = try db.openDocumentReadSession(a, "b", "", opts);
+    defer point.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try point.countRows());
+    var filtered = opts;
+    filtered.filter_query_json = "{\"term\":{\"body\":\"absent\"}}";
+    const restricted = try db.openDocumentReadSession(a, "", "", filtered);
+    defer restricted.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try restricted.countRows());
+
+    // A legacy store with documents and no counter must fall back to the
+    // same transaction without consuming its first row.
+    try db.core.store.delete(&internal_keys.range_document_count_key);
+    const legacy = try db.openDocumentReadSession(a, "", "", opts);
+    defer legacy.deinit();
+    try std.testing.expectEqual(@as(?u64, null), try legacy.countRows());
+    var page = try legacy.next(a, 1);
+    defer page.deinit();
+    try std.testing.expectEqualStrings("a", page.rows[0].id);
+}
+
 test "db range cardinality remains exact across mutations and reopen" {
     const alloc = std.testing.allocator;
 
@@ -163012,6 +166439,18 @@ test "query snapshot eligibility declines residual and future request features" 
     try std.testing.expectEqualStrings("graph_index_complete_snapshot", DB.snapshotDenseRequestBlocker(decoded).?);
     decoded.graph_index_complete_snapshot = false;
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.return_mode = .member;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.document_authority_mode = .candidates;
+    decoded.document_authority_group = 1;
+    try std.testing.expectEqualStrings("return_mode", DB.snapshotDenseRequestBlocker(decoded).?);
+    decoded.document_authority_mode = .none;
+    decoded.document_authority_group = 0;
+    for ([_]types.ReturnMode{ .chunk, .unit, .parent_with_chunks, .unit_with_chunks }) |mode| {
+        decoded.return_mode = mode;
+        try std.testing.expectEqualStrings("return_mode", DB.snapshotDenseRequestBlocker(decoded).?);
+    }
+    decoded.return_mode = .parent;
     decoded.privacy_policy_version = @splat('0');
     try std.testing.expectEqualStrings("privacy_policy_version", DB.snapshotDenseRequestBlocker(decoded).?);
     var changed = req;
@@ -163034,6 +166473,24 @@ test "query snapshot eligibility declines residual and future request features" 
     changed = req;
     changed.filter_query_json = "{\"match_all\":{}}";
     try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
+    const alloc = std.testing.allocator;
+    const parsed = try filter_predicate.parseOwned(alloc, changed.filter_query_json);
+    defer filter_predicate.destroyOwned(alloc, parsed);
+    changed.parsed_filter = parsed;
+    changed.exclusion_query_json = "{\"doc_id\":[\"private\"]}";
+    const exclusion = try filter_predicate.parseOwned(alloc, changed.exclusion_query_json);
+    defer filter_predicate.destroyOwned(alloc, exclusion);
+    changed.parsed_exclusion = exclusion;
+    changed.doc_filter_bindings = &.{.{ .name = "visible", .filter_query_json = changed.filter_query_json }};
+    const set = (try filter_predicate.parseOwnedSet(alloc, &.{changed.filter_query_json})).?;
+    defer filter_predicate.destroyOwnedSet(alloc, set);
+    changed.parsed_filters = set;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) == null);
+    changed.authorization_filter_query_json = changed.filter_query_json;
+    try std.testing.expectEqualStrings("authorization_filter_query_json", DB.snapshotDenseRequestBlocker(changed).?);
+    changed.authorization_filter_query_json = "";
+    changed.exclusion_query_json = "{\"reachable\":{}}";
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(changed) != null);
 }
 
 test "db prepared posting refresh rejects index replacement and releases capture ownership" {
@@ -163465,16 +166922,22 @@ test "document write progresses while vector writer waits for WAL capacity" {
         if (checkpoint_error) |err| return err;
         if (vector_error) |err| return err;
         if (document_error) |err| return err;
-        // The first vector attempt reserved a position before deferring
-        // payload admission. The plain writer committed while it waited.
-        // Only the retry publishes the vector, with a fresh sequence.
+        // WAL capacity forces at least one deferral. The nonblocking source
+        // lock may also defer a retry. Account for every reservation and
+        // ensure neither writer published any extra replay entries.
         const after = db.core.nextDerivedSequence();
-        try std.testing.expectEqual(1, vector_profile.deferred_source_reservations);
+        const deferred_count = vector_profile.deferred_source_reservations;
+        try std.testing.expect(deferred_count >= 1);
         try std.testing.expectEqual(0, document_profile.deferred_source_reservations);
+        try std.testing.expectEqual(before + deferred_count + 2, after);
         try std.testing.expectEqual(after, vector_profile.source_sequence);
-        try std.testing.expectEqual(after - 1, document_profile.source_sequence);
-        const report = try PassageReplayInventory.inspect(&db, before, after, &.{after});
-        try std.testing.expectEqual(@as(usize, 1), report.missing);
+        const plain = document_profile.source_sequence;
+        try std.testing.expect(plain > before + 1 and plain < after);
+        const prior = try PassageReplayInventory.inspect(&db, before, plain - 1, &.{});
+        try std.testing.expectEqual(plain - before - 1, prior.missing);
+        const report = try PassageReplayInventory.inspect(&db, plain - 1, after, &.{after});
+        try std.testing.expectEqual(deferred_count, prior.missing + report.missing);
+        try std.testing.expectEqual(@as(usize, 1), report.documents);
         try std.testing.expectEqual(@as(usize, 1), report.other);
         try std.testing.expectEqual(@as(usize, 1), report.foreground);
     }
@@ -164420,7 +167883,15 @@ test "source vector checkpoint serves filtered dense reads and retries snapshot 
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("source-checkpoint-serving");
     defer tmp.cleanup();
+    // Exercise snapshot replacement independent of the build volume's
+    // free-space floor. The capacity-source test covers a denied reservation.
+    var capacity: u8 = 0;
     var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{
+        .capacity_source = .{ .ptr = &capacity, .domain_id = 71, .observe = struct {
+            fn observe(_: *anyopaque) !resource_manager_mod.CapacityObservation {
+                return .{ .available_bytes = 64 << 30, .capacity_bytes = 128 << 30 };
+            }
+        }.observe },
         .table_storage = .{ .dense_embeddings = .vector_store },
         .start_index_workers = false,
         .start_optional_runtimes = false,
@@ -164479,6 +167950,13 @@ test "source vector checkpoint serves filtered dense reads and retries snapshot 
     try store.vtable.prepare(store.ptr, &.{.{ .reference = try PayloadReference.forArtifact("before-refresh", value), .artifact = value }});
     source.requestConsolidation();
     const before = source.currentGeneration();
+    // The stage probe just ran a foreground query. End the quiet windows
+    // explicitly so the maintenance turn reaches the activation fence even
+    // on a fast machine. Active sessions would still defer consolidation.
+    const manager = db.owned_resource_manager.?;
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    manager.foreground_write_quiet_until_ns.store(0, .release);
+    try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
     db.async_context.portable_runtime_activation_pending.store(true, .release);
     defer db.async_context.portable_runtime_activation_pending.store(false, .release);
     try std.testing.expectError(error.PortableRuntimeActivationPending, db.runSourceVectorConsolidation());
@@ -165111,7 +168589,8 @@ test "source vector migration converts legacy ANN generations in both modes" {
                 try std.testing.expectError(error.VectorStoreLifecycleUnsupported, source.startVectorMigration(request));
                 gate.permitted = true;
                 try source.startVectorMigration(request);
-                for (0..256) |_| {
+                const deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s;
+                while (platform_time.monotonicNs() < deadline) {
                     var state = (try vector_migration.load(alloc, source.core.store)).?;
                     defer state.deinit();
                     var result = try source.search(alloc, .{ .index_name = "model", .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 1 }, .limit = 1 });
@@ -166513,7 +169992,7 @@ test "db ordered artifact inventory producer dispatch is durable and never compl
                 var plan = try db.core.index_manager.acquireWritePlanSnapshot();
                 defer plan.release();
                 var ctx = db.batchContext();
-                try std.testing.expectError(error.EnrichmentSourceChanged, appendDerivedBatchRecordContextWithWork(&ctx, .{}, false, .{
+                try std.testing.expectError(error.EnrichmentSourceChanged, appendDerivedBatchRecordContextWithWork(&ctx, .{}, .{
                     .authority = authority,
                     .item = .{ .document = "doc", .position = null, .revision = 1 },
                     .plan_generation = plan.generation() + 1,
@@ -166540,7 +170019,7 @@ test "db ordered artifact inventory producer dispatch is durable and never compl
                 // obligation: the journal and its dispatch marker both abort.
                 try std.testing.expectError(error.EnrichmentSourceChanged, appendDerivedBatchRecordContextWithWork(&ctx, .{
                     .generated_enrichment_refs = &.{.{ .kind = template.kind, .index_name = template.index_name, .artifact_name = template.artifact_name, .embedding_name = template.embedding_name, .doc_key = "doc" }},
-                }, false, .{ .authority = authority, .item = old.items[0], .plan_generation = plan.generation(), .page = .{ .next_template = 1, .complete = true } }));
+                }, .{ .authority = authority, .item = old.items[0], .plan_generation = plan.generation(), .page = .{ .next_template = 1, .complete = true } }));
                 try std.testing.expectEqual(before, db.core.store.lastReplaySequence(0));
             }
             try std.testing.expect(try db.advanceArtifactProducerWorkPage());
@@ -172151,13 +175630,16 @@ test "inline resolver replacement producer pages bound physical records bytes an
     defer db.close();
     try db.addIndex(.{ .name = "old", .kind = .graph, .config_json = "{}" });
     try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{\"relations\":[]}" }, .{ .key = "z", .value = "{\"relations\":[]}" } } });
-    // Artifact rows between primary documents must consume the scan budget.
+    // Include several artifact-only owners. Each consumes scan budget
+    // even when the scanner can seek over all of its remaining children.
     for (0..8) |i| {
         const name = try std.fmt.allocPrint(a, "padding:{d}", .{i});
         defer a.free(name);
-        const key = try internal_keys.artifactNamedPrefixAlloc(a, "m", "asset", name);
-        defer a.free(key);
-        try db.core.store.put(key, "{}");
+        for ([_][]const u8{ "first", "second" }) |child| {
+            const key = try internal_keys.artifactNamedPrefixAlloc(a, name, "asset", child);
+            defer a.free(key);
+            try db.core.store.put(key, "{}");
+        }
     }
     const config = "{\"source\":{\"artifact\":\"relations\",\"format\":\"extraction_relation\"},\"artifact\":{\"name\":\"relations\",\"kind\":\"asset\",\"source\":{\"type\":\"field\",\"value\":\"relations\"},\"content_type\":\"application/json\"}}";
     _ = try db.replaceGraphIndex("old", .{ .name = "new", .kind = .graph, .config_json = config });
@@ -172368,7 +175850,7 @@ test "inline resolver replacement source paging stops before replay and identity
     for (0..32) |_| {
         var batch = try db.collectStoredGeneratedReplayBatch(a, lower, total > 0, 32, .{ .max_records = 2 });
         defer batch.deinit(a);
-        total += batch.writes.len;
+        total += batch.documents.len;
         if (batch.complete) {
             complete = true;
             break;
@@ -172384,7 +175866,7 @@ test "inline resolver replacement source paging stops before replay and identity
     var past = try db.collectStoredGeneratedReplayBatch(a, &.{ internal_keys.replay_namespace, 0x77 }, true, 32, .{});
     defer past.deinit(a);
     try std.testing.expect(past.complete);
-    try std.testing.expectEqual(@as(usize, 0), past.writes.len);
+    try std.testing.expectEqual(@as(usize, 0), past.documents.len);
 }
 
 fn inlineResolverReplacementConfigAlloc(a: Allocator, artifact: []const u8, resolution: []const u8, key_template: []const u8) ![]u8 {
@@ -177655,6 +181137,14 @@ test "privacy delayed SQL reader retains one prepared binding across row and pag
     try addPrivacyAbsentFieldProducer(a, &db, description);
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"ordinal\":1}" }}, .sync_level = .write });
     try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+    {
+        const session = try db.openDocumentReadSession(a, "", "", .{
+            .limit = 1,
+            .relational_query = .{ .fields = &.{}, .schema_version = 1 },
+        });
+        defer session.deinit();
+        try std.testing.expectEqual(@as(?u64, null), try session.countRows());
+    }
     var lease = try db.beginQueryReadLease();
     defer lease.release();
     var budget = inference_work.BoundedInvocationAllocator.init(a, 16 * 1024 * 1024);
@@ -177711,6 +181201,107 @@ test "privacy protected hit hydration bounds row scratch and retains only select
             try std.testing.expect(budget.peak_live_bytes < single_peak + 4 * 1024 * 1024);
         }
         std.debug.print("\nPrivacy projected hydration rows={d} peak_bytes={d}\n", .{ count, budget.peak_live_bytes });
+    }
+}
+
+test "db tenant native candidates bind both primary visibility and the signed tenant range" {
+    const a = std.testing.allocator;
+    const policies = @import("../../system_catalog/policies.zig");
+    var tmp = try TestDirectory.init("tenant-native-read");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    resources.dense_query_snapshot = true;
+    var db = try DB.open(a, tmp.path(), .{
+        .resource_manager = &resources,
+        .identity_namespace = .{ .table_id = 100, .shard_id = 101, .range_id = 101 },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"tenant_id":{"type":"string"},"label":{"type":"string"},"embedding":{"type":"array","items":{"type":"number"}}}}}}}
+    );
+    try db.addIndex(.{ .name = "words", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":2,"metric":"cosine"}
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "t/YQ/QQ", .value =
+        \\{"tenant_id":"a","label":"apple","embedding":[0,1]}
+        },
+        .{ .key = "t/Yg/Qg", .value =
+        \\{"tenant_id":"b","label":"apple","embedding":[1,0]}
+        },
+    }, .sync_level = .full_index });
+    var view = db.core.acquireSchemaView().?;
+    defer view.release();
+    const schema = view.tableSchema().*;
+    const schema_json = try schema_mod.serializeSchema(a, schema);
+    defer a.free(schema_json);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(schema_json, &digest, .{});
+    const guard: policies.Predicate = .{ .instructions = &.{
+        .{ .type = .{ .kind = .string }, .operation = .{ .column = 1 } },
+        .{ .type = .{ .kind = .string }, .operation = .{ .call = .{ .function = .auth_attribute, .args = &.{} } } },
+        .{ .type = .{ .kind = .boolean }, .operation = .{ .binary = .{ .op = .eq, .left = 0, .right = 1 } } },
+    }, .root = 2 };
+    const allow: policies.Predicate = .{ .instructions = &.{.{ .type = .{ .kind = .boolean }, .operation = .{ .literal = .{ .bool = true } } }}, .root = 0 };
+    const record: policies.Record = .{ .id = 1, .generation = 1, .table_id = 100, .schema_version = 1, .schema_digest = digest, .name = "allowed_role", .commands = .{ .select = true, .insert = true, .update = true, .delete = true }, .roles = &.{"allowed"}, .using = allow, .with_check = allow, .document_fields = &.{ "", "tenant_id" } };
+    var boundary = record;
+    boundary.id = 2;
+    boundary.name = "tenant";
+    boundary.permissive = false;
+    boundary.roles = &.{"PUBLIC"};
+    boundary.using = guard;
+    boundary.with_check = guard;
+    const bundle = try std.json.Stringify.valueAlloc(a, policies.InstallSnapshot{ .table_id = 100, .schema_version = 1, .schema_digest = digest, .policy_generation = 1, .catalog_epoch = 1, .phase = .active, .records = &.{ record, boundary }, .settings = &.{} }, .{});
+    defer a.free(bundle);
+    var catalog = (try table_catalog_mod.load(a, db.core.store)).?;
+    catalog.row_policy_phase = .active;
+    catalog.row_policy_generation = 1;
+    catalog.row_policy_catalog_epoch = 1;
+    const catalog_bytes = try catalog.encodeDurable();
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(table_catalog_mod.key, catalog_bytes.slice());
+        try txn.put(row_policy_bundle_mod.key, bundle);
+        try txn.commit();
+    }
+    db.core.table_catalog = catalog;
+    db.local_execution.row_policy_gate = row_policy_gate_mod.Gate.init(catalog);
+    db.local_execution.row_policy_bundle = try row_policy_bundle_mod.Installed.init(a, bundle, 100, schema);
+    const secret = "0123456789abcdef0123456789abcdef";
+    db.local_execution.row_policy_authority_secret = secret;
+    db.local_execution.row_policy_authority_issuer = "native-probe";
+    db.local_execution.row_policy_table_name = "native:100";
+    const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+    const scope: row_policy_authority_mod.Scope = .{ .table_id = 100, .table = "native:100", .database = "main", .policy_generation = 1, .catalog_epoch = 1, .access = .read };
+    const allowed = try row_policy_authority_mod.sign(a, secret, "native-probe", .{ .principal = "alice", .roles = &.{"allowed"}, .tenant_id = "a", .auth_revision = 1 }, scope, now);
+    defer a.free(allowed);
+    const denied = try row_policy_authority_mod.sign(a, secret, "native-probe", .{ .principal = "bob", .roles = &.{}, .tenant_id = "a", .auth_revision = 1 }, scope, now);
+    defer a.free(denied);
+    for ([_]types.RelationalRowQuery{
+        .{ .fields = &.{"label"}, .auto_index = true, .text_filter = .{ .query = "label:apple", .index = "words" } },
+        .{ .fields = &.{"label"}, .auto_index = true, .tenant_vector = .{ .vector = &.{ 1, 0 }, .index = "vec", .k = 1 } },
+    }) |query| {
+        errdefer std.debug.print("tenant native candidate failure vector={}\n", .{query.tenant_vector != null});
+        var opts: types.ScanOptions = .{ .limit = 2, .inclusive_from = true, .exclusive_to = true, .row_policy_database = "main", .row_policy_principal_proof = allowed, .relational_query = query };
+        const session = try db.openDocumentReadSession(a, "t/YQ/", "t/YQ0", opts);
+        defer session.deinit();
+        try std.testing.expect(session.textFilterDigest() != null);
+        var page = try session.next(a, 2);
+        defer page.deinit();
+        try std.testing.expectEqual(1, page.rows.len);
+        try std.testing.expectEqualStrings("t/YQ/QQ", page.rows[0].id);
+        try std.testing.expectError(error.Forbidden, db.openDocumentReadSession(a, "t/Yg/", "t/Yg0", opts));
+        opts.row_policy_principal_proof = denied;
+        const restricted = try db.openDocumentReadSession(a, "t/YQ/", "t/YQ0", opts);
+        defer restricted.deinit();
+        var empty = try restricted.next(a, 2);
+        defer empty.deinit();
+        try std.testing.expectEqual(0, empty.rows.len);
     }
 }
 
@@ -178882,6 +182473,34 @@ test "source semantic media input rejects PDF ancestry on nonempty sources and p
     try std.testing.expectEqual(@as(usize, 1), dense_requests);
 }
 
+test "db lookup includes filtered virtual PDF page fields without a physical primary" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var directory = try TestDirectory.init("virtual-page-filter");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "images", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":3,\"generator\":{\"source_field\":\"url\",\"input\":\"pdf_page_images\",\"artifact_name\":\"pages\",\"embedding_name\":\"visual\"}}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"ordinal\":1}" }}, .sync_level = .write });
+    const page = try internal_keys.documentUnitArtifactKeyAlloc(scratch, "doc", "pages", "page:000001");
+    const vector = try internal_keys.derivedEmbeddingArtifactKeyAlloc(scratch, page, "visual");
+    try putDenseEmbeddingArtifactForTest(&db, scratch, vector, 19, &.{ 1, 2, 3 });
+
+    try std.testing.expect((try db.lookup(scratch, page, .{ .include_primary_digest = true })) == null);
+    var opts: types.LookupOptions = .{ .fields = &.{ "unit_id", "_embeddings" }, .include_all_fields = false, .credential_filter_json = "{\"term\":{\"unit_id\":\"page:000001\"}}" };
+    const visible = (try db.lookup(scratch, page, opts)) orelse return error.MissingVirtualPage;
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, scratch, visible.json, .{});
+    try std.testing.expectEqualStrings("page:000001", value.object.get("unit_id").?.string);
+    var unfiltered = opts;
+    unfiltered.credential_filter_json = "";
+    const baseline = (try db.lookup(scratch, page, unfiltered)) orelse return error.MissingVirtualPage;
+    try std.testing.expectEqualStrings(baseline.json, visible.json);
+    opts.credential_filter_json = "{\"term\":{\"unit_id\":\"page:000002\"}}";
+    try std.testing.expect((try db.lookup(scratch, page, opts)) == null);
+}
+
 test "source semantic media input virtual PDF pages require the physical vector privacy receipt" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -178919,6 +182538,7 @@ test "source semantic media input virtual PDF pages require the physical vector 
         if (index == 1) {
             try std.testing.expect(lookup != null and single != null and batch[0] != null);
             try std.testing.expectEqualStrings(single.?, batch[0].?);
+            try std.testing.expectError(error.PrivacyUnsupportedProjection, db.lookup(scratch, unit, .{ .fields = &.{"_embeddings"}, .include_all_fields = false, .credential_filter_json = "{\"term\":{\"unit_id\":\"page:000001\"}}" }));
             const citation = try std.json.parseFromSliceLeaky(std.json.Value, scratch, single.?, .{});
             try std.testing.expectEqualStrings("page:000001", citation.object.get("unit_id").?.string);
             try std.testing.expectEqual(@as(i64, 1), citation.object.get("provenance").?.object.get("page_number").?.integer);
@@ -179696,6 +183316,412 @@ fn contextSourcesTestCatchUp(db: *DB) !void {
     try db.runDerivedUntil(db.core.nextDerivedSequence());
 }
 
+test "db context sources keep current and retired readers through provider shutdown" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-reader-close");
+    defer tmp.cleanup();
+    const adapter = @import("context_host_json.zig");
+    const Probe = struct {
+        db: *DB,
+        pinned: ?*context_reader_mod.Installed = null,
+        observed: bool = false,
+        fn call(_: *anyopaque, _: Allocator, _: adapter.Op, _: []const u8) ![]u8 {
+            return error.UnexpectedHostCall;
+        }
+        fn produce(_: *anyopaque, _: Allocator, _: asset_producer_mod.Request) ![]u8 {
+            return error.UnexpectedProduce;
+        }
+        fn release(ptr: *anyopaque, _: Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // The provider releases after the last replay pass joins.
+            const current = self.db.context_reader orelse return;
+            const pinned = self.pinned orelse return;
+            self.observed = std.mem.eql(u8, current.reader.own_table_id, "current") and
+                std.mem.eql(u8, pinned.remote.?.own_table_id, "original") and pinned.refs.load(.acquire) == 1;
+        }
+    };
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    var probe = Probe{ .db = &db };
+    var host = adapter.Host{ .call = .{ .ptr = &probe, .call_fn = Probe.call } };
+    {
+        defer db.close();
+        try db.installContextHost(.{ .table_id = "original", .read_source = host.readSource() });
+        var config = enrichment_runtime_mod.Config{ .asset_producer = .{ .ptr = &probe, .vtable = &.{ .produce = Probe.produce, .deinit = Probe.release } } };
+        try db.initOptionalEnrichmentRuntime(&config);
+        probe.pinned = db.context_reader;
+        try db.installContextHost(.{ .table_id = "original", .read_source = host.readSource() });
+        try std.testing.expectEqual(probe.pinned, db.context_reader);
+        for (0..32) |i| {
+            const id = if (i % 2 == 0) "other" else "current";
+            try db.installContextHost(.{ .table_id = id, .read_source = host.readSource() });
+            try std.testing.expectEqual(@as(usize, 1), db.context_reader.?.refs.load(.acquire));
+        }
+        try std.testing.expectEqualStrings("original", db.enrichment_runtime.?.config.context_source_reader.?.own_table_id);
+    }
+    try std.testing.expect(probe.observed);
+}
+
+test "db context sources retain a local table identity across host refresh" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-local-refresh");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setContextDependencyHost("docs", &.{}, null, null);
+    var config = enrichment_runtime_mod.Config{ .enable_without_producers = true };
+    try db.initOptionalEnrichmentRuntime(&config);
+    const reader = db.enrichment_runtime.?.config.context_source_reader.?;
+    try db.setContextDependencyHost("docs", &.{}, null, null);
+    try std.testing.expectEqualStrings("docs", reader.own_table_id);
+    try std.testing.expect((try reader.lookup_fn(reader.ptr, alloc, "docs", "missing")) == null);
+    try db.setContextDependencyHost("other", &.{}, null, null);
+    try std.testing.expectEqualStrings("docs", reader.own_table_id);
+    try std.testing.expectError(error.ContextSourceTableUnavailable, reader.lookup_fn(reader.ptr, alloc, "docs", "missing"));
+}
+
+test "db context sources keep overlapping scans of the same filter independent" {
+    const alloc = std.testing.allocator;
+    const adapter = @import("context_host_json.zig");
+    const ctx = @import("enrichment/context_sources.zig");
+    const resolution = @import("enrichment/context_resolution.zig");
+    const Remote = @import("context_source_db_reader.zig").RemoteReader;
+    const Probe = struct {
+        remote: *Remote,
+        bindings: *const ctx.Bindings,
+        nested: bool = false,
+        resumes: usize = 0,
+
+        fn call(ptr: *anyopaque, a: Allocator, op: adapter.Op, request: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (op) {
+                .scan => {
+                    const resume_page = std.mem.indexOf(u8, request, "\"after\":\"a\"") != null;
+                    if (resume_page) self.resumes += 1;
+                    return adapter.encodePageAlloc(a, &.{.{ .key = @constCast(if (resume_page) "b" else "a"), .value = @constCast("{\"org\":\"o\"}") }}, resume_page);
+                },
+                .artifacts => {
+                    // Interleave a second resolution between the first page
+                    // and its continuation without relying on thread timing.
+                    if (!self.nested) {
+                        self.nested = true;
+                        var nested = try resolution.resolveAlloc(std.testing.allocator, self.remote.reader(), self.bindings, .{ .page_rows = 1 });
+                        defer nested.deinit(std.testing.allocator);
+                        try std.testing.expectEqual(@as(usize, 2), nested.inputs.len);
+                    }
+                    return a.dupe(u8, "{\"label\":\"yes\"}");
+                },
+                .query => return error.UnexpectedOffsetRescan,
+                else => return error.UnexpectedHostCall,
+            }
+        }
+    };
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"q":{"query":{"filter_query":{"field":"org","term":"o"}},"fields":["_artifacts.label"]}}
+    , "");
+    defer config.deinit();
+    var bindings = try ctx.bindAlloc(alloc, &config, .{ .object = .empty });
+    defer bindings.deinit();
+    var remote: Remote = undefined;
+    var probe = Probe{ .remote = &remote, .bindings = &bindings };
+    var host = adapter.Host{ .call = .{ .ptr = &probe, .call_fn = Probe.call } };
+    remote = .{ .source = host.readSource(), .own_table_id = "docs" };
+    var result = try resolution.resolveAlloc(alloc, remote.reader(), &bindings, .{ .page_rows = 1 });
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), result.inputs.len);
+    try std.testing.expectEqual(@as(usize, 2), probe.resumes);
+}
+
+test "db context sources rejected replay cannot leave a generated marker" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-marker-reject");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["_artifacts.classify"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try std.testing.expect(db.core.index_manager.contextReadsGenerated());
+    var ctx = db.batchContext();
+    var payload: [0]u8 = .{};
+    try std.testing.expectError(error.InvalidBatchRequest, appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .changed_artifact_keys = &.{"unexpected"} }, .{
+        .replay = .{ .manager = ctx.index_manager, .generation = ctx.index_manager.writePlanGeneration(), .payload = &payload },
+    }));
+    const pending = try db.core.store.scanPrefix(alloc, context_dependency_db.pending_prefix);
+    defer docstore_mod.DocStore.freeResults(alloc, pending);
+    try std.testing.expectEqual(@as(usize, 0), pending.len);
+}
+
+test "db context sources reconcile only the markers covered by the entire scan" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-marker-generation");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{ .{ .key = "a", .value = "{}" }, .{ .key = "z", .value = "{}" } }, .sync_level = .write });
+    const marker = context_dependency_db.pending_prefix ++ "follower";
+    try db.core.store.put(marker, "one");
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    // A second record may change an already scanned document.
+    try db.core.store.put(marker, "two");
+    try std.testing.expect(!try db.advanceContextReconcile(2));
+    try std.testing.expect(try db.advanceContextReconcile(2));
+    // A later promotion must not reuse the preceding settle record.
+    try db.core.store.put(marker, "three");
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(2));
+    try std.testing.expect((try db.core.getStoreValue(alloc, marker)) == null);
+}
+
+test "db context sources retain each reconcile notice across pages without a foreground commit" {
+    const alloc = std.testing.allocator;
+    const notices = @import("enrichment/context_notices.zig");
+    var tmp = try TestDirectory.init("context-marker-outbox");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"name\":\"first\"}" },
+        .{ .key = "b", .value = "{\"name\":\"second\"}" },
+        .{ .key = "c", .value = "{\"name\":\"third\"}" },
+    }, .sync_level = .write });
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["name"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try db.core.store.put(context_dependency_db.pending_prefix ++ "old", "");
+    // A pre-upgrade cursor has no marker generation and must start over.
+    try db.core.store.put("\x00\x00__metadata__:context_dependency:reconcile_cursor", "b");
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(2));
+    const entries = try context_dependency_db.readOutbox(alloc, db.core.store, 10);
+    defer notices.freeOutbox(alloc, entries);
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    for (entries, [_][]const u8{ "a", "b", "c" }) |entry, key| {
+        var decoded = try notices.decodeNoticeAlloc(alloc, entry.value);
+        defer decoded.deinit();
+        try std.testing.expectEqualStrings(key, decoded.notice.key);
+    }
+}
+
+test "db context sources reconcile interrupted generated adjacency without row changes" {
+    const alloc = std.testing.allocator;
+    const notices = @import("enrichment/context_notices.zig");
+    var tmp = try TestDirectory.init("context-marker-edge");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"linked":{"query":{"graph_queries":{"g":{"index":"kg","traverse":{"include_generated":true}}}},"fields":["title"]},
+        \\ "direct":{"query":{"graph_queries":{"g":{"index":"kg","traverse":{}}}},"fields":["title"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try db.core.store.put(context_dependency_db.pending_prefix ++ "old", "");
+    try std.testing.expect(try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(1));
+    const entries = try context_dependency_db.readOutbox(alloc, db.core.store, 10);
+    defer notices.freeOutbox(alloc, entries);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    var decoded = try notices.decodeNoticeAlloc(alloc, entries[0].value);
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings("linked", decoded.notice.source_name);
+    try std.testing.expect(decoded.notice.all);
+    try std.testing.expectEqual(.edge_changed, decoded.notice.change);
+}
+
+test "db context sources bound each settlement and preserve later markers" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-marker-clear");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const prefix = context_dependency_db.pending_prefix;
+    const follower = prefix ++ "follower";
+    try db.core.store.put(follower, "before");
+    var old = try context_dependency_db.PendingMarkers.capture(alloc, db.core.store);
+    defer old.deinit(alloc);
+    try db.core.store.put(follower, "after");
+    try std.testing.expect(!try db.clearReconciledMarkers(&old));
+    var current = try context_dependency_db.PendingMarkers.capture(alloc, db.core.store);
+    defer current.deinit(alloc);
+    try std.testing.expectEqualStrings("after", current.follower_value.?);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const writes = try arena.allocator().alloc(docstore_mod.KVPair, 257);
+    for (writes, 0..) |*w, i| w.* = .{ .key = try std.fmt.allocPrint(arena.allocator(), prefix ++ "{x:0>16}", .{i}), .value = "" };
+    try db.core.store.putBatch(writes, &.{});
+    try std.testing.expect(!try db.clearReconciledMarkers(&current));
+    try std.testing.expect(!try db.advanceContextReconcile(1));
+    try std.testing.expect(try db.advanceContextReconcile(1));
+    const pending = try db.core.store.scanPrefix(alloc, prefix);
+    defer docstore_mod.DocStore.freeResults(alloc, pending);
+    try std.testing.expectEqual(@as(usize, 0), pending.len);
+}
+
+test "db context sources route local notices by the configured table with an anonymous reader" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-notice-identity");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const reader = context_reader_mod.ownTable(DB, &db.core.index_manager.context_owner, "");
+    try db.setContextDependencyHost("docs", &.{}, reader, null);
+    const notices = @import("enrichment/context_notices.zig");
+    const raw = try notices.encodeNoticeAlloc(alloc, .{
+        .dependent_table_id = "docs",
+        .source_table_id = "docs",
+        .source_name = "org",
+        .artifact = "summary",
+        .spec = @splat(0),
+        .key = "a",
+        .change = .document_changed,
+        .sequence = 1,
+        .refresh = .{},
+    });
+    defer alloc.free(raw);
+    try db.core.store.put(&notices.outboxKey(1, 0), raw);
+    const drained = try db.drainContextNoticeOutbox(1);
+    try std.testing.expectEqual(@as(usize, 1), drained.local);
+}
+
+test "db context sources reject a stale reconcile page without penalizing unrelated writes" {
+    const alloc = std.testing.allocator;
+    const notices = @import("enrichment/context_notices.zig");
+    var tmp = try TestDirectory.init("context-page-snapshot");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["name"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"name\":\"old\"}" }}, .sync_level = .write });
+    var specs = try context_dependency_db.captureSources(alloc, db.core.index_manager, db.core.apply_mutex);
+    defer specs.deinit();
+    var snapshot = try db.core.store.beginReadTxn();
+    defer snapshot.abort();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const page = try DB.ContextPage.scan(&db, &snapshot, &arena, "", 1);
+    try std.testing.expectEqual(@as(usize, 1), page.rows.items.len);
+    var markers = context_dependency_db.PendingMarkers{};
+    defer markers.deinit(alloc);
+    try db.batch(.{ .writes = &.{.{ .key = "b", .value = "{}" }}, .sync_level = .write });
+    try context_dependency_db.reconcilePage(alloc, db.core.store, db.core.index_manager, &specs, db.core.nextDerivedSequence(), .{ .snapshot = &snapshot, .rows = page.rows.items }, false, &markers);
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"name\":\"new\"}" }}, .sync_level = .write });
+    try std.testing.expectError(error.ContextDependencyConflict, context_dependency_db.reconcilePage(alloc, db.core.store, db.core.index_manager, &specs, db.core.nextDerivedSequence(), .{ .snapshot = &snapshot, .rows = page.rows.items }, true, &markers));
+    const key = try notices.shadowKeyAlloc(alloc, "a");
+    defer alloc.free(key);
+    const shadow = (try db.core.getStoreValue(alloc, key)) orelse return error.MissingShadow;
+    defer alloc.free(shadow);
+    try std.testing.expectEqualStrings("{\"name\":\"new\"}", shadow[32..]);
+}
+
+test "db context sources fence deferred backfills against deletes of uncovered documents" {
+    const alloc = std.testing.allocator;
+    const command_mod = @import("enrichment/context_dependency_command.zig");
+    var tmp = try TestDirectory.init("context-deferred-fence");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"name\":\"old\"}" }}, .sync_level = .write });
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["name"]}}
+    );
+    defer alloc.free(declaration);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = declaration }}, null, null);
+    var pair = ContextReplicaPair{ .leader = &db, .follower = &db };
+    db.setContextReplication(.{ .ptr = &pair, .propose_fn = ContextReplicaPair.propose, .is_owner_fn = ContextReplicaPair.isLeader });
+    var collector = context_dependency_db.Collector{ .alloc = alloc };
+    defer collector.deinit();
+    {
+        context_dependency_db.active_collector = &collector;
+        defer context_dependency_db.active_collector = null;
+        _ = try db.advanceContextShadowBackfill(2);
+    }
+    try std.testing.expectEqual(@as(usize, 1), collector.commands.items.len);
+    var proposal = try std.json.parseFromSlice(command_mod.Command, alloc, collector.commands.items[0], .{});
+    defer proposal.deinit();
+    try db.batch(.{ .deletes = &.{"a"}, .sync_level = .write });
+    var batch = try db.core.store.beginWriteBatch();
+    defer batch.abort();
+    var txn = batch.asTxn();
+    try std.testing.expectEqual(.conflict, try command_mod.applyTxn(alloc, &txn, proposal.value));
+}
+
+test "db context sources restart a parked shadow page after a field change" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-shadow-generation");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"first\":1,\"second\":2}" },
+        .{ .key = "z", .value = "{\"first\":3,\"second\":4}" },
+    }, .sync_level = .write });
+    const key = try @import("enrichment/context_notices.zig").shadowKeyAlloc(alloc, "a");
+    defer alloc.free(key);
+    const initial = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["first"]}}
+    );
+    defer alloc.free(initial);
+    const changed = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["second"]}}
+    );
+    defer alloc.free(changed);
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = initial }}, null, null);
+    try std.testing.expect(!try db.advanceContextShadowBackfill(1));
+    try db.setContextDependencyHost("docs", &.{.{ .dependent_table_id = "docs", .artifact = "summary", .stored_json = changed }}, null, null);
+    try std.testing.expect(!try db.advanceContextShadowBackfill(1));
+    const shadow = (try db.core.getStoreValue(alloc, key)) orelse return error.MissingShadow;
+    defer alloc.free(shadow);
+    try std.testing.expectEqualStrings("{\"second\":2}", shadow[32..]);
+    try std.testing.expect(try db.advanceContextShadowBackfill(2));
+}
+
+test "db context sources opened with producers survive adoption by a resident owner" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-reader-open");
+    defer tmp.cleanup();
+    var producer = GateAssetProducer{};
+    producer.allowAll();
+    const db = try alloc.create(DB);
+    defer alloc.destroy(db);
+    var opened = try DB.open(alloc, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .asset_producer = producer.interface() },
+    });
+    db.* = opened;
+    opened = undefined;
+    defer db.close();
+    const reader = db.enrichment_runtime.?.config.context_source_reader.?;
+    try std.testing.expectError(error.ContextSourceTableUnavailable, reader.lookup_fn(reader.ptr, alloc, "", "doc"));
+    DB.drainGeneratedContextNotices(db.core.index_manager);
+    db.startResidentBackgroundWorkersIfNeeded();
+    try std.testing.expectEqual(@as(?*anyopaque, db), db.core.index_manager.context_owner.load(.acquire));
+    try std.testing.expectError(error.ContextSourceTableUnavailable, reader.lookup_fn(reader.ptr, alloc, "foreign", "doc"));
+    const declaration = try contextSourcesTestDeclarationAlloc(alloc,
+        \\{"organization":{"document":{"key_from":"/org"},"fields":["voice"]}}
+    );
+    defer alloc.free(declaration);
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "org", .value = "{\"voice\":\"warm\"}" },
+        .{ .key = "doc", .value = "{\"body\":\"hello\",\"org\":\"org\"}" },
+    }, .sync_level = .write });
+    try contextSourcesTestCatchUp(db);
+    var state = (try db.contextDependencyState(alloc, "doc", "summary")) orelse return error.MissingContextState;
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(context_dependency_store.Freshness.current, state.freshness);
+    try std.testing.expectEqual(@as(u64, 1), state.published_version);
+}
+
 test "db context sources invalidate and rebuild dependents on consumed input changes only" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("context-sources-document");
@@ -180363,6 +184389,9 @@ test "db context sources consume generated artifacts downstream and reject artif
     );
     defer alloc.free(declaration);
     try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = generator, .context_sources_json = declaration });
+    // A scoped replay may start with an already published contextual
+    // artifact. Its consumer must be able to verify the same local receipt.
+    try db.addEnrichment(.{ .name = "mirrored", .kind = .asset, .source_artifact_name = "summary", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" });
     var config: enrichment_runtime_mod.Config = .{ .asset_producer = producer.interface() };
     try db.initOptionalEnrichmentRuntime(&config);
     _ = try db.advanceContextShadowBackfill(64);
@@ -180378,7 +184407,30 @@ test "db context sources consume generated artifacts downstream and reject artif
         const out = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "summary")).?;
         defer alloc.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, "asset:alpha") != null);
+        const mirrored = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "mirrored")) orelse return error.MissingDependent;
+        defer alloc.free(mirrored);
+        try std.testing.expectEqualStrings(out, mirrored);
         try std.testing.expectEqual(context_dependency_store.Freshness.current, try contextSourcesTestFreshness(&db, alloc, "doc:a"));
+
+        // Older writers hashed the full rendered prompt. Replay the
+        // producer with the same inputs and verify a provider-free upgrade.
+        const local = @import("artifact_local_publication.zig");
+        const asset = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
+        defer alloc.free(asset);
+        const receipt_key = try local.key(alloc, asset);
+        defer alloc.free(receipt_key);
+        const bound = try db.core.store.get(alloc, receipt_key);
+        defer alloc.free(bound);
+        const legacy = local.encode(bound[0..32].*, out["asset:".len..], out);
+        try std.testing.expect(!std.mem.eql(u8, &legacy, bound));
+        try db.core.store.put(receipt_key, &legacy);
+        const before = producer.successful_requests.load(.acquire);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"org\":\"o1\",\"body\":\"hello\",\"note\":1}" }}, .sync_level = .write });
+        try contextSourcesTestCatchUp(&db);
+        const migrated = try db.core.store.get(alloc, receipt_key);
+        defer alloc.free(migrated);
+        try std.testing.expectEqualSlices(u8, bound, migrated);
+        try std.testing.expectEqual(before, producer.successful_requests.load(.acquire));
     }
     // Regenerating the upstream artifact invalidates and rebuilds downstream.
     try db.batch(.{ .writes = &.{.{ .key = "p:1", .value = "{\"org\":\"o1\",\"title\":\"t1\",\"label_source\":\"beta\"}" }}, .sync_level = .write });
@@ -180387,6 +184439,9 @@ test "db context sources consume generated artifacts downstream and reject artif
         const out = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "summary")).?;
         defer alloc.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, "asset:beta") != null);
+        const mirrored = (try contextSourcesTestArtifactAlloc(&db, alloc, "doc:a", "mirrored")) orelse return error.MissingDependent;
+        defer alloc.free(mirrored);
+        try std.testing.expectEqualStrings(out, mirrored);
         try std.testing.expectEqual(context_dependency_store.Freshness.current, try contextSourcesTestFreshness(&db, alloc, "doc:a"));
     }
     // Lineage records the consumed artifact revision.
@@ -184826,4 +188881,243 @@ test "capacity pressure follows named default root and filter text bindings" {
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "blocked", .query = .{ .prefix = .{ .field = "body", .prefix = "abc" } }, .primary_text_index_name = "ok" }));
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .index_name = "vec", .filter_text = .match_all }));
     try std.testing.expectError(error.CapacityUnavailable, checkTextCapacity(fake, fake, .{ .full_text_queries = &.{.{ .name = "q", .index_name = "", .query = .match_all }} }));
+}
+
+test "db query capture per-index distances gate votes and grouped evidence before fusion" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var producer = TestAssetProducer{};
+    // The producer returns "generator:abcdef". Only the first 8-byte
+    // chunk matches, so a bound must also remove the second from evidence.
+    const Fixture = struct {
+        fn embed(_: *anyopaque, a: Allocator, _: []const u8, text: []const u8, _: u32) ![]f32 {
+            return a.dupe(f32, if (std.mem.startsWith(u8, text, "gen")) &.{ 1, 0, 0 } else &.{ 0, 1, 0 });
+        }
+    };
+    var context: u8 = 0;
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = producer.producer(), .dense_embedder = .{ .ptr = &context, .dense_embed_fn = Fixture.embed, .deinit_fn = null } } });
+    defer db.close();
+    try db.addIndex(.{ .name = "body_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"body_vec","dims":3,"metric":"cosine"}
+    });
+    try db.addIndex(.{ .name = "frame_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"frame_vec","dims":3,"metric":"cosine"}
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "doc:a", .value =
+        \\{"title":"headshot","frame_vec":[1,0,0],"body_vec":[0.6,0.8,0]}
+        },
+        .{ .key = "doc:b", .value =
+        \\{"title":"headshot","frame_vec":[0.6,0.8,0],"body_vec":[1,0,0]}
+        },
+    }, .sync_level = .full_index });
+    try db.runUntilIdle();
+    const contract = @import("../../api/query_contract.zig");
+    // Without a text index the component must apply its residual predicate.
+    // The frame list has one eligible hit. The body list retains both.
+    {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs",
+            \\{"retrievers":{"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\ "frame":{"semantic":{"index":"frame_vectors","vector":[1,0,0]},
+            \\ "filter":{"similar":{"index":"frame_vectors","vector":[1,0,0],"max_distance":0.3}}}}}
+        );
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(2, result.hits.len);
+        for (result.hits) |hit| {
+            const votes: usize = if (std.mem.eql(u8, hit.id, "doc:a")) 2 else 1;
+            try std.testing.expectEqual(votes, hit.index_scores.len);
+        }
+    }
+
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.runUntilIdle();
+    try db.addEnrichment(.{ .name = "summary_v1", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json =
+        \\{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}
+    });
+    try db.addEnrichment(.{ .name = "summary_chunks", .kind = .chunk, .source_artifact_name = "summary_v1", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
+    try db.addEnrichment(.{ .name = "summary_dense", .kind = .embedding, .field = "text", .source_artifact_name = "summary_chunks", .expected_dims = 3 });
+    try db.addIndex(.{ .name = "summary_vectors", .kind = .dense_vector, .config_json =
+        \\{"field":"dense","dims":3,"embedding_name":"summary_dense","metric":"cosine"}
+    });
+    const chained =
+        \\{"body":"abcdef","title":"portrait"}
+    ;
+    try db.batch(.{ .writes = &.{ .{ .key = "doc:c", .value = chained }, .{ .key = "doc:d", .value = chained } }, .sync_level = .write });
+    try db.runUntilIdle();
+
+    const grouped =
+        \\{"fields":["title"],"hierarchy":{"group_by":{"level":"source","matches":{"fields":[],"limit":3}}},
+    ;
+    const request =
+        \\"embeddings":{"body_vectors":[1,0,0],"summary_vectors":[1,0,0]},
+        \\"merge_config":{"strategy":"rrf","rank_constant":2,"weights":{"summary_vectors":0.5}},
+        \\"index_distance_bounds":{"summary_vectors":{"max_distance":0.3}}}
+    ;
+    for ([_][]const u8{
+        grouped ++ request,
+        grouped ++
+            \\"retrievers":{"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\"video":{"semantic":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}},
+            \\"fusion":{"method":"rrf","k":2,"weights":{"video":0.5}}}
+        ,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(4, result.hits.len);
+        // The passage at cosine 0.60 remains second in its list. Each asset
+        // has one qualifying child and one orthogonal sibling.
+        try std.testing.expectEqualStrings("doc:a", result.hits[1].id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), result.hits[1].score.?, 0.00001);
+        for (result.hits[2..]) |hit| try std.testing.expectEqual(1, hit.chunk_hits.len);
+    }
+    // Losing the frame vote must preserve a hit's score on its other list.
+    var empty = try contract.parsePublicQueryRequest(alloc, null, "docs",
+        \\{"embeddings":{"body_vectors":[1,0,0],"frame_vectors":[0,0,1]},
+        \\ "merge_config":{"strategy":"rrf","rank_constant":2},
+        \\ "index_distance_bounds":{"frame_vectors":{"max_distance":0.3}}}
+    );
+    defer empty.deinit(alloc);
+    var surviving = try db.search(alloc, empty.req);
+    defer surviving.deinit();
+    try std.testing.expectEqual(2, surviving.hits.len);
+    for (surviving.hits) |hit| {
+        try std.testing.expectEqual(1, hit.index_scores.len);
+        try std.testing.expectEqualStrings("body_vectors", hit.index_scores[0].index_name);
+    }
+
+    // A list filter is parent membership. Preserve the shared predicate,
+    // selected parent and both sibling moments in the descendant read.
+    for ([_][]const u8{
+        \\{"similar":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}
+        ,
+        \\{"doc_id":["doc:c","doc:d"]}
+        ,
+    }) |predicate| {
+        const body = try std.mem.concat(alloc, u8, &.{
+            grouped,
+            \\"query":{"doc_id":["doc:a","doc:c"]},"retrievers":{
+            \\"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\"video":{"semantic":{"index":"summary_vectors","vector":[1,0,0]},"filter":
+            ,
+            predicate,
+            "}}}",
+        });
+        defer alloc.free(body);
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(2, result.hits.len);
+        for (result.hits) |hit| {
+            if (std.mem.eql(u8, hit.id, "doc:c")) {
+                try std.testing.expectEqual(2, hit.chunk_hits.len);
+                for (hit.chunk_hits) |child| try std.testing.expectEqualStrings("doc:c", child.artifact_ref.?.document_id);
+            } else try std.testing.expectEqualStrings("doc:a", hit.id);
+        }
+    }
+
+    // Keep lexical votes intact even when one dense list is empty.
+    {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs",
+            \\{"full_text_search":{"match":"headshot","field":"title"},
+            \\ "embeddings":{"body_vectors":[1,0,0],"frame_vectors":[0,0,1]},
+            \\ "merge_config":{"strategy":"rsf"},
+            \\ "index_distance_bounds":{"frame_vectors":{"max_distance":0.3}}}
+        );
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(2, result.hits.len);
+        for (result.hits) |hit| {
+            try std.testing.expectEqual(2, hit.index_scores.len);
+            for (hit.index_scores) |score| try std.testing.expect(!std.mem.eql(u8, "frame_vectors", score.index_name));
+        }
+    }
+
+    // A component can return no hits, including boundary ties.
+    for ([_][]const u8{
+        \\{"embeddings":{"frame_vectors":[1,0,0]},"index_distance_bounds":{"frame_vectors":{"max_distance":0}}}
+        ,
+        \\{"embeddings":{"body_vectors":[0,0,1],"frame_vectors":[0,0,1]},
+        \\ "index_distance_bounds":{"frame_vectors":{"max_distance":1},"body_vectors":{"min_distance":1}}}
+        ,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(0, result.hits.len);
+    }
+
+    empty.req.profile = true;
+    var response = try contract.encodeQueryResponses(alloc, "docs", empty.req, .{}, surviving);
+    defer response.deinit(alloc);
+    var json = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+    defer json.deinit();
+    const profile = json.value.object.get("responses").?.array.items[0].object.get("profile").?.object;
+    const indexes = profile.get("dense_indexes").?.object;
+    try std.testing.expectEqual(2, indexes.get("body_vectors").?.object.get("page_hits").?.integer);
+    const second = indexes.get("body_vectors").?.object.get("contributions").?.array.items[1].object;
+    try std.testing.expectEqual(2, second.get("position").?.integer);
+    try std.testing.expectEqual(2, second.get("rank").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), second.get("score").?.float, 0.00001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), second.get("contribution").?.float, 0.00001);
+    const frames = indexes.get("frame_vectors").?.object;
+    try std.testing.expectEqual(0, frames.get("page_hits").?.integer);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.3), frames.get("max_distance").?.float, 0.00001);
+    // Shared and local constraints select disjoint sets of parents.
+    for ([_][]const u8{ grouped, "{" }) |prefix| {
+        const body = try std.mem.concat(alloc, u8, &.{
+            prefix,
+            \\"query":{"doc_id":["doc:a","doc:c"]},"retrievers":{
+            \\"body":{"semantic":{"index":"body_vectors","vector":[1,0,0]}},
+            \\"video":{"semantic":{"index":"summary_vectors","vector":[1,0,0]},"filter":{"doc_id":["doc:d"]}}}}
+        });
+        defer alloc.free(body);
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var result = try db.search(alloc, parsed.req);
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.hits.len);
+        try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
+    }
+
+    // A partial set is unsafe for positive and negated membership.
+    db_query_search.test_grouped_candidate_budget = 1;
+    defer db_query_search.test_grouped_candidate_budget = null;
+    for ([_][]const u8{
+        \\{"query":{"bool":{"filter":[{"similar":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}]}}}
+        ,
+        \\{"query":{"bool":{"must_not":[{"similar":{"index":"summary_vectors","vector":[1,0,0],"max_distance":0.3}}]}}}
+        ,
+    }) |body| {
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        try std.testing.expectError(error.GraphWorkBudgetExceeded, db.search(alloc, parsed.req));
+    }
+}
+
+test "highlight deferred unit expansion keeps private parent out of evidence" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "passage_text", .kind = .full_text, .config_json = "{}" });
+    var chunks = [_]types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"alpha bird\"}") }};
+    defer types.freeHighlights(a, chunks[0].highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("unit"), .stored_data = @constCast("{\"text\":\"alpha private\"}"), .chunk_hits = &chunks }};
+    defer types.freeHighlights(a, hits[0].highlights);
+    var result = types.SearchResult{ .alloc = a, .hits = &hits, .total_hits = 1 };
+    try db.attachSearchHighlights(a, .{ .index_name = "passage_text", .full_text = .{ .match = .{ .field = "text", .text = "alpha" } }, .highlight = .{}, .hierarchy_grouped_matches = true, .hierarchy_group_level = .unit, .return_mode = .unit_with_chunks, .defer_hierarchy_child_hydration = true, .hierarchy_match_include_all_fields = false, .hierarchy_match_fields = &.{"text"} }, &result);
+    try std.testing.expectEqual(@as(usize, 0), hits[0].highlights.len);
+    try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
+    try std.testing.expectEqualStrings("alpha bird", chunks[0].highlights[0].fragments[0].text);
 }

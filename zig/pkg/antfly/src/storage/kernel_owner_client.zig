@@ -64,6 +64,15 @@ pub const Context = struct {
         self.handle = handle orelse return error.StorageKernelFailure;
     }
 
+    pub fn attachCheckpointRelay(self: Context, target: *anyopaque, wake: *const fn (*anyopaque) callconv(.c) void) !void {
+        try statusToError(abi.antfly_storage_context_checkpoint_relay(self.handle, target, wake));
+    }
+
+    pub fn detachCheckpointRelay(self: Context, target: *anyopaque) void {
+        if (abi.antfly_storage_context_checkpoint_relay(self.handle, target, null) != .ok)
+            @panic("storage checkpoint relay lifetime mismatch");
+    }
+
     pub fn stopPhysicalMaintenance(self: Context) void {
         abi.antfly_storage_context_stop_physical_maintenance(self.handle);
     }

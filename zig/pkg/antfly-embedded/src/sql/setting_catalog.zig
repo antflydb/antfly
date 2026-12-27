@@ -388,6 +388,8 @@ pub const View = struct {
     /// SQL expression identity is not the credential-scoped settings/session
     /// owner (API keys retain their own durable session identity).
     sql_user: ?[]const u8 = null,
+    /// Set exclusively from a verified storage proof. Never a SET value.
+    policy_tenant: ?[]const u8 = null,
     epoch: u64,
     definitions: []const Definition,
     values: []const Value,
@@ -400,6 +402,10 @@ pub const View = struct {
     schema_search_path: ?[]const []const u8 = null,
     snapshot_lsn: ?u64 = null,
     transaction_xid: ?u64 = null,
+
+    pub fn pinPolicyTenant(self: *View, tenant: ?[]const u8) !void {
+        self.policy_tenant = if (tenant) |value| try self.arena.allocator().dupe(u8, value) else null;
+    }
 
     pub fn pinSqlUser(self: *View, name: ?[]const u8) !void {
         self.sql_user = if (name) |value| try self.arena.allocator().dupe(u8, value) else null;

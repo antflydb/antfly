@@ -95,6 +95,72 @@ pub fn transposeRelative(allocator: std.mem.Allocator, basis: []const u8, dim: u
     return result;
 }
 
+/// Serving keeps the attention projections as Q8 blocks, their only
+/// resident copy, on both backends (llama.cpp's Q8_0 storage of the same
+/// tensors). `ANTFLY_INKLING2_LOSSLESS_ATTENTION=1` keeps the checkpoint's
+/// BF16 bits instead.
+pub fn servingKeepsBf16Attention() bool {
+    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INKLING2_LOSSLESS_ATTENTION", false);
+}
+
+pub const q8_block_values = 32;
+pub const q8_block_bytes = 34;
+
+/// Quantize row-major BF16 to GGUF Q8_0 blocks (an F16 scale, then 32 INT8
+/// codes): the scale is the block's absolute maximum over 127 rounded to
+/// F16, and each code is the weight over that rounded scale, rounded to
+/// nearest even and clamped to 127. CUDA's `antfly_pack_interleaved_q8_
+/// block_matvec_tiles` computes the same codes and scales.
+pub fn quantizeQ8Blocks(bf16: []const u8, out: []u8) !void {
+    if (bf16.len % (q8_block_values * 2) != 0 or out.len != bf16.len / (q8_block_values * 2) * q8_block_bytes) return error.InvalidShape;
+    var block: usize = 0;
+    while (block * q8_block_values * 2 < bf16.len) : (block += 1) {
+        var values: [q8_block_values]f32 = undefined;
+        var max_value: f32 = 0;
+        for (&values, 0..) |*value, i| {
+            const bits = std.mem.readInt(u16, bf16[(block * q8_block_values + i) * 2 ..][0..2], .little);
+            value.* = @bitCast(@as(u32, bits) << 16);
+            if (!std.math.isFinite(value.*)) return error.InvalidShape;
+            max_value = @max(max_value, @abs(value.*));
+        }
+        const scale_half: f16 = @floatCast(max_value / 127.0);
+        const scale: f32 = scale_half;
+        if (!std.math.isFinite(scale) or (max_value != 0 and scale == 0)) return error.InvalidShape;
+        const dst = out[block * q8_block_bytes ..][0..q8_block_bytes];
+        std.mem.writeInt(u16, dst[0..2], @bitCast(scale_half), .little);
+        for (values, dst[2..]) |value, *code| {
+            const ratio = if (scale == 0) 0 else value / scale;
+            const nearest = if (@abs(ratio - @trunc(ratio)) == 0.5) 2 * @round(ratio / 2) else @round(ratio);
+            code.* = @bitCast(@as(i8, @intFromFloat(std.math.clamp(nearest, -127, 127))));
+        }
+    }
+}
+
+test "Inkling Q8 attention blocks take an F16 scale and clamp codes to 127" {
+    var input: [64]u8 = undefined;
+    // 127 * 0.5 / 127 makes the scale exactly 2^-1 / 127 in F16; 1.25 and
+    // 0.75 multiples of half a step exercise both tie directions.
+    const pattern = [_]f32{ 0.5, -0.5, 0, 0.25 };
+    for (0..32) |i| {
+        const bits: u32 = @bitCast(pattern[i % 4]);
+        std.mem.writeInt(u16, input[i * 2 ..][0..2], @intCast(bits >> 16), .little);
+    }
+    var blocks: [34]u8 = undefined;
+    try quantizeQ8Blocks(&input, &blocks);
+    const scale: f16 = @bitCast(std.mem.readInt(u16, blocks[0..2], .little));
+    try std.testing.expectEqual(@as(f16, @floatCast(@as(f32, 0.5) / 127.0)), scale);
+    try std.testing.expectEqual(@as(i8, 127), @as(i8, @bitCast(blocks[2])));
+    try std.testing.expectEqual(@as(i8, -127), @as(i8, @bitCast(blocks[3])));
+    try std.testing.expectEqual(@as(i8, 0), @as(i8, @bitCast(blocks[4])));
+    const quarter = @as(f32, 0.25) / @as(f32, scale);
+    try std.testing.expectEqual(@as(i8, @intFromFloat(@round(quarter))), @as(i8, @bitCast(blocks[5])));
+    var zero: [64]u8 = @splat(0);
+    try quantizeQ8Blocks(&zero, &blocks);
+    const zero_blocks: [34]u8 = @splat(0);
+    try std.testing.expectEqualSlices(u8, &zero_blocks, &blocks);
+    try std.testing.expectError(error.InvalidShape, quantizeQ8Blocks(input[0..62], blocks[0..34]));
+}
+
 test "Inkling attention weights transpose BF16 without changing bits" {
     const input = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     const got = try transposeRelative(std.testing.allocator, &input, 2, 3);

@@ -707,6 +707,11 @@ const ManagedReadinessFixture = struct {
             .external_root_incarnation = 1,
             .index_repair_checkpoint_storage = self.repair_storage.storage(),
             .start_index_workers = true,
+            // Like a leased DataServer, this campaign drives repair and
+            // publication itself. An independent projection checkpoint can
+            // otherwise block the sole scheduler thread on the writer held
+            // by a suspended VoprIo task.
+            .start_independent_maintenance = false,
             .start_optional_runtime_workers = false,
             .ttl_cleanup = .{ .enabled = false },
             .enrichment = .{
@@ -715,6 +720,9 @@ const ManagedReadinessFixture = struct {
                 .inline_retry_max_attempts = 1,
             },
         });
+        // Optional L0 work consults the foreground and replay quiet windows.
+        // A host-time expiry adds an unrecorded decision to the enabled set.
+        db.owned_resource_manager.?.quiet_window_io = self.sim.io();
         // vopr-audit: allow(host_filesystem) HBC's mmap/native storage remains
         // the reviewed differential boundary; all protocol scheduling above
         // it borrows VoprIo.
@@ -1125,8 +1133,37 @@ pub const ManagedReadinessScenario = struct {
         return .{ .state = state };
     }
 
+    // An interrupted exact replay can leave a production step suspended
+    // with a writer lease. Future.cancel cannot join an unfinished VoprIo
+    // task from the harness fiber. Finish just the in-flight step, including
+    // any close/reopen pair, before closing the fixture. No new scenario
+    // step or trace event may be emitted into the recorded history here.
+    fn finishInterruptedStep(state: *State, allocator: std.mem.Allocator) !void {
+        const task = if (state.step_task) |*pending| pending else return;
+        const sim = state.fixture.sim;
+        var enabled: vopr.transition.List = .{};
+        defer enabled.deinit(allocator);
+        var events: vopr.event.Sink = .{};
+        defer events.deinit(allocator);
+        for (0..4096) |turn| {
+            if (!state.step_running) break;
+            enabled.items.clearRetainingCapacity();
+            events.deinit(allocator);
+            events = .{};
+            try sim.scheduler().enumerateReady(&enabled, allocator);
+            try enabled.canonicalize();
+            const choices = enabled.items.items;
+            if (choices.len == 0) return error.ManagedReadinessTeardownStalled;
+            try sim.scheduler().executeReady(choices[turn % choices.len].id, &events, allocator);
+        }
+        if (state.step_running) return error.ManagedReadinessTeardownBudgetExceeded;
+        task.await(sim.io());
+        state.step_task = null;
+    }
+
     pub fn deinit(world: *World, allocator: std.mem.Allocator) void {
-        if (world.state.step_task) |*task| task.cancel(world.state.fixture.sim.io());
+        finishInterruptedStep(world.state, allocator) catch |err|
+            std.debug.panic("managed readiness cleanup failed {s}", .{@errorName(err)});
         world.state.fixture.deinit();
         allocator.destroy(world.state.fixture);
         allocator.destroy(world.state);
@@ -1299,6 +1336,27 @@ fn runManagedReadinessMode(allocator: std.mem.Allocator, mode_id: u64) !void {
     }
 }
 
+test "DB index request races VOPR exact replays stop safely during managed readiness" {
+    var alloc_state: VoprTestAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+    defer std.debug.assert(alloc_state.deinit() == 0);
+    const allocator = alloc_state.allocator();
+    // Exercise a future before its first resume, an early write, and the
+    // original interrupted replay boundary with the same scheduler seed.
+    for ([_]u64{ 2, 7, 117 }) |budget| {
+        var scripted = vopr.choice.PrefixedFairSeeded.init(&.{ManagedReadinessScenario.mode_ids[0]}, 0x4d41_4e41);
+        var artifact = try vopr.runner.run(ManagedReadinessScenario, allocator, scripted.source(), .{
+            .system = "antfly",
+            .transition_budget = budget,
+            .source_revision = "managed-index-readiness-vopr-v3",
+            .target = "native",
+            .optimize = @tagName(builtin.mode),
+        });
+        defer artifact.deinit();
+        var replayed = try vopr.replay.exact(ManagedReadinessScenario, allocator, &artifact);
+        replayed.deinit();
+    }
+}
+
 test "DB index request races VOPR exact replays delete materialize and capture handoff" {
     // Zig's debug allocator captures native stack traces by default, which is
     // not defined while executing on a switched fiber stack. Retain allocator
@@ -1313,4 +1371,787 @@ test "DB index request races VOPR exact replays delete materialize and capture h
     try runCaptureOrder(allocator, &.{ barrier_begin_id, capture_begin_id, barrier_end_id, delete_dense_id });
     for (TextAdmissionScenario.mode_ids) |mode_id| try runAdmissionMode(allocator, mode_id);
     for (ManagedReadinessScenario.mode_ids) |mode_id| try runManagedReadinessMode(allocator, mode_id);
+}
+
+// Interleave two domains sharing an entity name across a lost promotion
+// acknowledgement. A copied resolution must never reach the entity sink.
+const DomainPromotion = struct {
+    pub const name: []const u8 = "db-index-domain-promotion";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".isolated");
+    const recovered = vopr.id.stable("property", name ++ ".recovered");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".isolated", .kind = .always },
+        .{ .id = recovered, .name = name ++ ".recovered", .kind = .reachable },
+    };
+    const lost = vopr.id.stable("transition", name ++ ".lost");
+    const other = vopr.id.stable("transition", name ++ ".other");
+    const retry = vopr.id.stable("transition", name ++ ".retry");
+    const crossed = vopr.id.stable("transition", name ++ ".crossed");
+    const red = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const blue = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const base = "source://job/01234567-89ab-cdef-0123-456789abcdef/records/k1/";
+    const first = base ++ red ++ "/" ++ "1111111111111111111111111111111111111111111111111111111111111111";
+    const second = base ++ blue ++ "/" ++ "2222222222222222222222222222222222222222222222222222222222222222";
+    pub const World = struct {
+        fixture: @import("antfly_local_sources").storage_db_promotion_runtime.DomainReplayFixture,
+        dropped: bool = false,
+        published: bool = false,
+        retried: bool = false,
+        rejected: bool = false,
+        isolated: bool = true,
+        steps: u8 = 0,
+    };
+    pub fn init(a: std.mem.Allocator) !World {
+        return .{ .fixture = .init(a) };
+    }
+    pub fn deinit(w: *World, _: std.mem.Allocator) void {
+        w.fixture.deinit();
+    }
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (!w.dropped) try list.append(a, .{ .id = lost, .name = name ++ ".lost", .kind = .workload });
+        if (!w.published) try list.append(a, .{ .id = other, .name = name ++ ".other", .kind = .workload });
+        if (w.dropped and !w.retried) try list.append(a, .{ .id = retry, .name = name ++ ".retry", .kind = .maintenance });
+        if (w.retried and w.published and !w.rejected) try list.append(a, .{ .id = crossed, .name = name ++ ".crossed", .kind = .maintenance });
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const before = w.fixture.calls();
+        if (t.id == crossed) {
+            w.fixture.step(first, false, second) catch |err| {
+                if (err != error.InvalidResolverConfig) return err;
+                w.rejected = true;
+            };
+            w.isolated = w.isolated and w.rejected and w.fixture.calls() == before;
+        } else {
+            const is_blue = t.id == other;
+            w.fixture.step(if (is_blue) second else first, t.id == lost, null) catch |err| {
+                if (err != error.HttpConnectionClosing or t.id != lost) return err;
+                w.dropped = true;
+            };
+            if (is_blue) w.published = true;
+            if (t.id == retry) w.retried = true;
+            const expected = if (is_blue) "knowledge/v1/facts/" ++ blue ++ "/alice" else "knowledge/v1/facts/" ++ red ++ "/alice";
+            w.isolated = w.isolated and w.fixture.calls() == before + 1 and std.mem.eql(u8, w.fixture.lastKey(), expected);
+        }
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.isolated);
+        try sink.check(a, recovered, done(w));
+    }
+    pub fn observe(w: *World, builder: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try builder.addNamed(a, name ++ ".calls", @intCast(w.fixture.calls()));
+        try builder.addNamed(a, name ++ ".rejected", @intFromBool(w.rejected));
+        try builder.addNamed(a, name ++ ".isolated", @intFromBool(w.isolated));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.isolated, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.rejected and w.fixture.calls() == 3;
+    }
+};
+
+test "DB index request races VOPR exact replays shared resolver promotion after lost acknowledgement" {
+    const S = DomainPromotion;
+    const a = std.testing.allocator;
+    for ([_][4]u64{
+        .{ S.lost, S.other, S.retry, S.crossed },
+        .{ S.other, S.lost, S.retry, S.crossed },
+        .{ S.lost, S.retry, S.other, S.crossed },
+    }) |order| {
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-domain-v1", .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+    }
+}
+
+// Replay every interleaving of a read with a revoke/restore pair. The
+// final ACL can be byte-identical to the initial one while the captured
+// document version has changed. Exercise the reader's parser, resolver
+// and release check on each side of both mutations.
+const MentionRevocation = struct {
+    const resolver = @import("antfly_local_sources").sql_runtime.tenant_retrieval.resolution;
+    pub const name: []const u8 = "db-index-mention-revocation";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".no-stale-name");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".no-stale-name", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const capture = vopr.id.stable("transition", name ++ ".capture");
+    const release = vopr.id.stable("transition", name ++ ".release");
+    const revoke = vopr.id.stable("transition", name ++ ".revoke");
+    const restore = vopr.id.stable("transition", name ++ ".restore");
+    pub const World = struct {
+        primary: u64 = 1,
+        observed: u64 = 0,
+        named_alice: bool = false,
+        released: bool = false,
+        checked: bool = false,
+        isolated: bool = true,
+        steps: u8 = 0,
+    };
+
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (w.observed == 0) try list.append(a, .{ .id = capture, .name = name ++ ".capture", .kind = .workload });
+        if (w.observed != 0 and !w.checked) try list.append(a, .{ .id = release, .name = name ++ ".release", .kind = .workload });
+        if (w.primary == 1) try list.append(a, .{ .id = revoke, .name = name ++ ".revoke", .kind = .maintenance });
+        if (w.primary == 2) try list.append(a, .{ .id = restore, .name = name ++ ".restore", .kind = .maintenance });
+    }
+
+    fn elected(a: std.mem.Allocator, primary: u64) !bool {
+        const header =
+            \\{"source_id":"s","source":{"id":"s","revision":"r"},"permissions":{"public":true},"knowledge_permissions":{"b":{"public":true},"a":
+        ;
+        const raw = if (primary == 2) header ++ "{\"readers\":[\"other\"]}}}" else header ++ "{\"readers\":[\"reader\"]}}}";
+        const acl = try resolver.RecordAccess.parse(a, a, raw, primary, "s", "reader");
+        const rows = try std.json.parseFromSliceLeaky([]const []const std.json.Value, a,
+            \\[["t","red","a","person/alice","Alice","/4A="],["t","red","b","person/alyxe","Alyxe","/4A="]]
+        , .{});
+        if (!acl.allows("r", "b", true)) return error.LostIndependentContribution;
+        const start: usize = @intFromBool(!acl.allows("r", "a", true));
+        const context = struct {
+            pub fn ensureActive(_: @This()) !void {}
+        };
+        const group = try resolver.resolveWithin(a, a, rows[start..], 2, context{});
+        const elected_alice = std.mem.eql(u8, group.label(group.key("person/alyxe")), "Alice");
+        // Exercise each independent election path in exactly the same
+        // capture, withdrawal, restoration and release interleavings.
+        const links = [_][]const u8{ "", "a" };
+        const empty = [_][]const u8{ "", "" };
+        const curated = try resolver.resolveWithin(a, a, rows[start..], 0, context{});
+        try curated.refine(a, rows[start..], links[start..], 2, 0, 0, context{});
+        const semantic = try resolver.resolveWithin(a, a, rows[start..], 0, context{});
+        try semantic.refine(a, rows[start..], empty[start..], 2, 1000, 0, context{});
+        for ([_]resolver.Resolution{ curated, semantic }) |result| {
+            if (std.mem.eql(u8, result.label(result.key("person/alyxe")), "Alice") != elected_alice)
+                return error.InconsistentVisibleRepresentative;
+        }
+        return elected_alice;
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        if (t.id == capture) {
+            w.observed = w.primary;
+            w.named_alice = try elected(arena.allocator(), w.primary);
+        } else if (t.id == release) {
+            w.checked = true;
+            if (resolver.recheckVersion(w.observed, w.primary)) |_| {
+                w.released = true;
+            } else |err| if (err != error.Forbidden) return err;
+            w.isolated = w.isolated and (w.released == (w.primary == w.observed)) and
+                (!w.released or w.named_alice == (w.primary != 2));
+        } else {
+            w.primary += 1;
+        }
+        w.isolated = w.isolated and (try elected(arena.allocator(), w.primary)) == (w.primary != 2);
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.isolated);
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, builder: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try builder.addNamed(a, name ++ ".primary", @intCast(w.primary));
+        try builder.addNamed(a, name ++ ".observed", @intCast(w.observed));
+        try builder.addNamed(a, name ++ ".released", @intFromBool(w.released));
+        try builder.addNamed(a, name ++ ".name", @intFromBool(w.named_alice));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.isolated, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.checked and w.primary == 3;
+    }
+};
+
+test "DB index request races VOPR exact replays bounded semantic candidates at ten thousand visible mentions" {
+    const resolver = @import("antfly_local_sources").sql_runtime.tenant_retrieval.resolution;
+    const context = struct {
+        pub fn ensureActive(_: @This()) !void {}
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pairs = 5000;
+    const rows = try a.alloc([]const std.json.Value, 2 * pairs);
+    const links = try a.alloc([]const u8, rows.len);
+    @memset(links, "");
+    // Each pair has one unique 32-dimensional sign vector. The second
+    // name can miss the first in a full band but must never join a peer.
+    for (0..pairs) |i| {
+        const signs = @as(u32, @intCast(i + 1)) *% 0x9e3779b9;
+        var codes: [32]u8 = undefined;
+        for (&codes, 0..) |*byte, bit| byte.* = if ((signs >> @intCast(bit)) & 1 == 1) 150 else 106;
+        const encoder = std.base64.standard.Encoder;
+        const encoded = encoder.encode(try a.alloc(u8, encoder.calcSize(codes.len)), &codes);
+        for (0..2) |j| {
+            const key = try std.fmt.allocPrint(a, "person/{d:0>5}-{d}", .{ i, j });
+            const row = try a.alloc(std.json.Value, 6);
+            @memset(row, .{ .string = key });
+            row[5] = .{ .string = encoded };
+            rows[2 * i + j] = row;
+        }
+    }
+    const groups = try resolver.resolveWithin(a, std.testing.allocator, rows, 0, context{});
+    try groups.refine(std.testing.allocator, rows, links, 32, 1000, 0, context{});
+    var recalled: usize = 0;
+    for (0..pairs) |i| {
+        const first = rows[2 * i][3].string;
+        const second = rows[2 * i + 1][3].string;
+        try std.testing.expectEqualStrings(first, groups.key(first));
+        const elected = groups.key(second);
+        if (std.mem.eql(u8, first, elected)) {
+            recalled += 1;
+        } else try std.testing.expectEqualStrings(second, elected);
+    }
+    std.debug.print("tenant semantic matching identical pairs={d}/{d}\n", .{ recalled, pairs });
+    try std.testing.expect(recalled >= pairs * 95 / 100);
+}
+
+test "DB index request races VOPR exact replays live mention revocation and restoration" {
+    const S = MentionRevocation;
+    const a = std.testing.allocator;
+    for ([_][4]u64{
+        .{ S.capture, S.release, S.revoke, S.restore },
+        .{ S.capture, S.revoke, S.release, S.restore },
+        .{ S.capture, S.revoke, S.restore, S.release },
+        .{ S.revoke, S.capture, S.release, S.restore },
+        .{ S.revoke, S.capture, S.restore, S.release },
+        .{ S.revoke, S.restore, S.capture, S.release },
+    }) |order| {
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-acl-v6", .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+    }
+}
+
+// Two workers can finish the same delivered page. Only one checkpoint
+// may advance. Replacement of a grant creates a new consumer at the same
+// numeric position. An old acknowledgment cannot advance that consumer.
+const ConsumerRace = struct {
+    const log = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log;
+    pub const name: []const u8 = "db-index-tenant-consumer";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".checkpoint");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".checkpoint", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const first = vopr.id.stable("transition", name ++ ".first");
+    const retry = vopr.id.stable("transition", name ++ ".retry");
+    const reset = vopr.id.stable("transition", name ++ ".replace-grant");
+    pub const World = struct {
+        pos: u64 = 300,
+        applied: u8 = 0,
+        first_done: bool = false,
+        retry_done: bool = false,
+        replaced: bool = false,
+        steps: u8 = 0,
+        isolated: bool = true,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        if (!w.first_done) try list.append(a, .{ .id = first, .name = name ++ ".first", .kind = .workload });
+        if (!w.retry_done) try list.append(a, .{ .id = retry, .name = name ++ ".retry", .kind = .workload });
+        if (!w.replaced) try list.append(a, .{ .id = reset, .name = name ++ ".replace-grant", .kind = .maintenance });
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        if (t.id == reset) {
+            w.pos = 300;
+            w.replaced = true;
+        } else {
+            const ack: log.Ack = .{ .from = 300, .through = 316, .scope = "first" };
+            const head: log.Head = .{ .sequence = 1000, .durable_from = 301 };
+            try head.validate(w.pos);
+            const expected = !w.replaced and !w.first_done and !w.retry_done;
+            if (ack.validate(if (w.replaced) "replacement" else "first", w.pos, head.sequence)) |_| {
+                w.applied += 1;
+                w.pos = ack.through;
+                w.isolated = w.isolated and expected;
+            } else |err| {
+                if (err != error.VersionConflict) return err;
+                w.isolated = w.isolated and !expected;
+            }
+            if (t.id == first) w.first_done = true else w.retry_done = true;
+        }
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.isolated and w.applied <= 1 and (!w.replaced or w.pos == 300));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, builder: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try builder.addNamed(a, name ++ ".pos", @intCast(w.pos));
+        try builder.addNamed(a, name ++ ".replaced", @intFromBool(w.replaced));
+        try builder.addNamed(a, name ++ ".applied", w.applied);
+        try builder.addNamed(a, name ++ ".first", @intFromBool(w.first_done));
+        try builder.addNamed(a, name ++ ".retry", @intFromBool(w.retry_done));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.isolated, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.first_done and w.retry_done and w.replaced;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant job redelivery and grant replacement" {
+    const S = ConsumerRace;
+    const a = std.testing.allocator;
+    for ([_][3]u64{
+        .{ S.first, S.retry, S.reset }, .{ S.first, S.reset, S.retry },
+        .{ S.retry, S.first, S.reset }, .{ S.retry, S.reset, S.first },
+        .{ S.reset, S.first, S.retry }, .{ S.reset, S.retry, S.first },
+    }) |order| {
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 3, .source_revision = "tenant-consumer-v1", .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+    }
+}
+
+// Model two workers and a cancellation that all observed the same pending
+// record. Cutover has already copied the source head. Replaying a conflicted
+// cutover after the four contenders must preserve every committed document.
+const HandoffRace = struct {
+    const log = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log;
+    pub const name: []const u8 = "db-index-tenant-handoff";
+    pub const version: u32 = 2;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".worker", name ++ ".retry", name ++ ".cancel", name ++ ".cutover", name ++ ".replace_input", name ++ ".resume" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    const Status = enum { pending, completed, canceled };
+    pub const World = struct {
+        seen: [labels.len]bool = @splat(false),
+        steps: u8 = 0,
+        status: Status = .pending,
+        queued: bool = true,
+        input_id: u64 = 7,
+        source: log.Head = .{ .sequence = 40, .durable_from = 1 },
+        replica: u64 = 40,
+        released: bool = false,
+        expect_write: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 5 or w.steps == 5)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        if (w.steps == 0) w.expect_write = i < 2;
+        switch (i) {
+            // Pending record CAS and the missing handoff are checked
+            // together with the observed source head in a worker commit.
+            0, 1 => if (w.status == .pending and !w.released and w.input_id == 7 and w.source.sequence == 40) {
+                w.status = .completed;
+                w.queued = false;
+                // A 129-row statement advances two slots in one commit.
+                w.source.sequence += 2;
+            },
+            2 => if (w.status == .pending) {
+                w.status = .canceled;
+                w.queued = false;
+            },
+            3 => if (w.source.sequence == w.replica) {
+                w.released = true;
+            },
+            4 => w.input_id = 8,
+            5 => if (!w.released) {
+                try w.source.validate(w.replica);
+                w.replica = w.source.sequence;
+                w.released = true;
+            },
+            else => unreachable,
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.source.sequence == 40 + 2 * @as(u64, @intFromBool(w.expect_write)) and
+            w.queued == (w.status == .pending) and
+            (w.status == .completed) == w.expect_write and (!w.released or w.replica == w.source.sequence) and
+            (!done(w) or (w.released and w.status != .pending)));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".source", @intCast(w.source.sequence));
+        try b.addNamed(a, name ++ ".replica", @intCast(w.replica));
+        try b.addNamed(a, name ++ ".status", @backingInt(w.status));
+        try b.addNamed(a, name ++ ".queued", @intFromBool(w.queued));
+        try b.addNamed(a, name ++ ".input_id", @intCast(w.input_id));
+        try b.addNamed(a, name ++ ".released", @intFromBool(w.released));
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = !w.released or w.source.sequence == w.replica, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant completion cancellation and write handoff" {
+    try replayFiveWithRecovery(HandoffRace, "tenant-handoff-v2");
+}
+
+fn replayFiveWithRecovery(comptime S: type, comptime revision: []const u8) !void {
+    const a = std.testing.allocator;
+    var count: usize = 0;
+    // Decode each permutation of the five competing operations, always
+    // leaving the recovery transition at the end.
+    for (0..120) |rank| {
+        var order = S.ids;
+        var n = rank;
+        for (0..4) |i| {
+            const width = 5 - i;
+            std.mem.swap(u64, &order[i], &order[i + n % width]);
+            n /= width;
+        }
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 6, .source_revision = revision, .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 120), count);
+}
+
+const RestoreRace = struct {
+    const log = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log;
+    pub const name: []const u8 = "db-index-tenant-restore";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".page", name ++ ".retry", name ++ ".grant", name ++ ".writer", name ++ ".other_archive", name ++ ".resume" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    pub const World = struct {
+        seen: [labels.len]bool = @splat(false),
+        steps: u8 = 0,
+        progress: log.RestoreProgress = .{ .archive = "backup", .scope = "grant", .total = 4, .rows = 1, .last = "a", .head = 1 },
+        live_head: u64 = 1,
+        restored: u64 = 1,
+        expect_page: bool = false,
+        wrong_archive: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 5 or w.steps == 5)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        if (i < 2 and !w.seen[2] and !w.seen[3]) w.expect_page = true;
+        switch (i) {
+            0, 1, 4, 5 => attempt: {
+                // First page already exists. Two workers hold the same
+                // second page. One may commit and lose its acknowledgement.
+                // The final recovery reads durable progress under a new grant.
+                const archive = if (i == 4) "other" else "backup";
+                const current = if (w.seen[2]) "replacement" else "grant";
+                w.progress.validate(archive, current, 4, w.live_head) catch |err| switch (err) {
+                    error.VersionConflict => break :attempt,
+                };
+                const next = w.progress.advance(current, 1, &.{ "b", "c" }) catch |err| switch (err) {
+                    error.VersionConflict => break :attempt,
+                    else => return err,
+                };
+                w.progress = next;
+                w.restored += 2;
+                w.live_head += 1;
+                if (i == 4) w.wrong_archive = true;
+            },
+            2 => {}, // replace the grant with the same public revision
+            3 => w.live_head += 1,
+            else => unreachable,
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        const expected: u64 = if (w.expect_page) 3 else 1;
+        try sink.check(a, safe, !w.wrong_archive and w.restored == expected and w.progress.rows == expected and
+            w.progress.head == 1 + @as(u64, @intFromBool(w.expect_page)) and
+            w.live_head == w.progress.head + @as(u64, @intFromBool(w.seen[3])) and
+            std.mem.eql(u8, w.progress.last, if (w.expect_page) "c" else "a"));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".restored", @intCast(w.restored));
+        try b.addNamed(a, name ++ ".progress", @intCast(w.progress.rows));
+        try b.addNamed(a, name ++ ".head", @intCast(w.live_head));
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.restored == w.progress.rows, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant restore after a lost acknowledgement" {
+    try replayFiveWithRecovery(RestoreRace, "tenant-restore-v1");
+}
+
+const TenantTransactionRace = struct {
+    const Receipt = @import("../api/sql/execution/tenant_receipt.zig").Receipt;
+    pub const name: []const u8 = "db-index-tenant-transaction";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".submit", name ++ ".retry", name ++ ".grant", name ++ ".writer", name ++ ".different_payload", name ++ ".resume" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    pub const World = struct {
+        seen: [labels.len]bool = @splat(false),
+        steps: u8 = 0,
+        receipt: ?Receipt = null,
+        expected: ?u8 = null,
+        left: u8 = 0,
+        right: u8 = 0,
+        acknowledgments: u8 = 0,
+        wrong_ack: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 5 or w.steps == 5)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        // Two workers retry the same ID. A third prepared different SQL
+        // against the original two streams. Model publication as one guarded
+        // commit. Recovery resolves the same ID after grant replacement.
+        if (i != 2 and i != 3) attempt: {
+            const payload: u8 = if (i == 4) 2 else 1;
+            const next = Receipt.init(if (payload == 1) "first" else "changed", &.{ "left", if (i == 5) "new grant" else "right" }, 2);
+            if (w.expected == null and !w.seen[2] and !w.seen[3]) w.expected = payload;
+            if (w.receipt) |saved| {
+                const matches = if (saved.validate(next)) true else |_| false;
+                if (matches != (w.expected == payload and i != 5)) w.wrong_ack = true;
+                if (matches and !w.seen[2]) w.acknowledgments += 1;
+                break :attempt;
+            }
+            // Replacing the grant or racing a version on either stream
+            // invalidates the prepared write, including its receipt.
+            if (w.seen[2] or w.seen[3]) break :attempt;
+            w.left += payload;
+            w.right += payload;
+            w.receipt = next;
+            w.acknowledgments += 1;
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        const expected = w.expected orelse 0;
+        try sink.check(a, safe, !w.wrong_ack and w.left == expected and w.right == expected and
+            (w.receipt != null) == (expected != 0) and (w.acknowledgments > 0) == (expected != 0));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".left", w.left);
+        try b.addNamed(a, name ++ ".right", w.right);
+        try b.addNamed(a, name ++ ".acks", w.acknowledgments);
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.left == w.right, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant transactions under conflicting retries" {
+    try replayFiveWithRecovery(TenantTransactionRace, "tenant-transaction-v1");
+}
+
+const TenantBlockRace = struct {
+    const Cut = @import("../api/sql/execution/tenant_grant.zig").Cut;
+    pub const name: []const u8 = "db-index-tenant-block";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".commit", name ++ ".batch", name ++ ".replace", name ++ ".withdraw", name ++ ".stream", name ++ ".recover" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    const original: Cut = .{ .version = 1, .revision = 7, .audience_id = "red", .grant_digest = @splat(1), .tenant_tools = true, .tenant_tool_writes = true, .sql_transactions = true };
+    pub const World = struct {
+        seen: [labels.len]bool = @splat(false),
+        steps: u8 = 0,
+        grant: Cut = original,
+        head: u8 = 0,
+        document: u8 = 0,
+        native: u8 = 0,
+        want: u8 = 0,
+        tool_ack: bool = false,
+        invalid_ack: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 5 or w.steps == 5)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        // Both requests observed the original grant and document head. Model
+        // the CAS decision separately from delivery after a lost response.
+        const valid = if (original.recheck(w.grant)) true else |_| false;
+        switch (i) {
+            0, 1 => {
+                if (!w.seen[2] and !w.seen[3] and !w.seen[4] and !w.seen[1 - i]) w.want = if (i == 0) 1 else 2;
+                if (valid and w.head == 0) {
+                    w.head += 1;
+                    if (i == 0) {
+                        w.document = 1;
+                        w.native = 1;
+                    } else {
+                        w.document = 2;
+                        w.tool_ack = true;
+                    }
+                }
+            },
+            2 => w.grant.version += 1,
+            3 => w.grant.tenant_tool_writes = false,
+            4 => w.head += 1,
+            5 => w.invalid_ack = valid,
+            else => unreachable,
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, !w.invalid_ack and w.document == w.want and
+            (w.native == 1) == (w.want == 1) and w.tool_ack == (w.want == 2) and
+            w.head == @as(u8, @intFromBool(w.want != 0)) + @as(u8, @intFromBool(w.seen[4])));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".head", w.head);
+        try b.addNamed(a, name ++ ".document", w.document);
+        try b.addNamed(a, name ++ ".native", w.native);
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.document == w.want, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant block and tool grant changes" {
+    try replayFiveWithRecovery(TenantBlockRace, "tenant-block-v1");
+}
+
+test "DB index request races VOPR exact replays tenant SQL staged updates with absence predicates" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Commit = @import("../api/sql/execution/tenant_block.zig").Commit;
+    const input = [_]@import("antfly_local_sources").api_distributed_txn_contract.TableCommitRequest{
+        .{ .table_name = "first", .predicates = &.{
+            .{ .key = "a", .unique_absence = true, .expected_version = 0, .row_policy_requirement = .update },
+            .{ .key = "b", .unique_absence = true, .expected_version = 0, .row_policy_requirement = .update_select },
+            .{ .key = "c", .expected_version = 12, .expected_content_digest = @splat(7), .row_policy_requirement = .update_select },
+            .{ .key = "d", .expected_version = 0, .unique_absence = true, .row_policy_requirement = .native },
+        } },
+        .{ .table_name = "second", .predicates = &.{.{ .key = "a", .expected_version = 1, .row_policy_requirement = .delete_select }} },
+    };
+    const rows = try Commit.finalImages(arena.allocator(), &input);
+    for (rows[0].predicates[0..2]) |guard| {
+        try std.testing.expect(guard.row_policy_requirement == .insert_select);
+        try std.testing.expect(guard.unique_absence and guard.expected_version == 0);
+    }
+    try std.testing.expect(input[0].predicates[0].row_policy_requirement == .update);
+    try std.testing.expectEqualDeep(input[0].predicates[2..], rows[0].predicates[2..]);
+    try std.testing.expectEqualDeep(input[1].predicates, rows[1].predicates);
+    try std.testing.expectError(error.VersionConflict, Commit.finalImages(arena.allocator(), &.{
+        .{ .table_name = "first", .predicates = &.{.{ .key = "a", .unique_absence = true, .expected_version = 4, .row_policy_requirement = .update }} },
+    }));
 }

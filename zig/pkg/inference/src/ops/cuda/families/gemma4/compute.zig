@@ -92,6 +92,101 @@ const unsetenv = cuda_compute.unsetenv;
 const a4bApplyPreparedPack = CudaCompute.a4bApplyPreparedPack;
 const loadA4bPreparedPackForConfig = CudaCompute.loadA4bPreparedPackForConfig;
 
+/// Match the resident decoder operands before reserving any speculative
+/// rows. A Q4_0 tensor elsewhere (for example in a projector) says nothing
+/// about the attention and FFN matrices. Unknown layouts use ordered decode.
+pub fn beginPromptLookupBatch(cb: *const ops.ComputeBackend, config: gpt_model.Config, rows: usize, head: CT) ?CudaCompute.CausalDecodeScope {
+    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
+    const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK") or
+        platform.env.getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
+        platform.env.getenvBool("ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
+        (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL") orelse 4) != 4 or
+        (config.hasPle() and !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_PLE_GATE_FUSION", true)) or
+        !hasLookupProjections(compute, config)) return null;
+    return CudaCompute.CausalDecodeScope.begin(cb, rows, head);
+}
+
+fn lookupProjectionIsQ4(compute: *const CudaCompute, name: *[128]u8, offset: usize, suffix: []const u8, optional: bool) bool {
+    const end = offset + suffix.len;
+    @memcpy(name[offset..end], suffix);
+    const weight = compute.resident_weights.getPtr(name[0..end]) orelse return optional;
+    return cuda_compute.isKnownQuant(weight, .Q4_0);
+}
+
+fn hasLookupProjections(compute: *const CudaCompute, config: gpt_model.Config) bool {
+    if (config.family != .gemma or config.num_hidden_layers == 0 or config.usesMoe() or
+        config.num_kv_shared_layers > config.num_hidden_layers) return false;
+    // Only the canonical resident GGUF names have been qualified. Do not
+    // silently inspect a fallback if a prefixed weight could take precedence.
+    if (config.weight_prefix.len != 0 and !std.mem.eql(u8, config.weight_prefix, "model")) return false;
+    if (config.hasPle()) {
+        const dense = compute.resident_weights.getPtr("model.per_layer_input.per_layer_model_proj.weight") orelse return false;
+        if (dense.quant_type != null or dense.dtype != .f32) return false;
+    }
+    for (0..config.num_hidden_layers) |layer| {
+        var buf: [128]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&buf, "model.layers.{d}.", .{layer}) catch return false;
+        for ([_][]const u8{ "self_attn.q_proj.weight", "self_attn.o_proj.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight" }) |suffix| {
+            if (!lookupProjectionIsQ4(compute, &buf, prefix.len, suffix, false)) return false;
+        }
+        if (!config.layerSharesKv(layer)) {
+            if (!lookupProjectionIsQ4(compute, &buf, prefix.len, "self_attn.k_proj.weight", false) or
+                !lookupProjectionIsQ4(compute, &buf, prefix.len, "self_attn.v_proj.weight", config.layerOmitsVProj(layer))) return false;
+        }
+        if (config.hasPle()) {
+            if (!lookupProjectionIsQ4(compute, &buf, prefix.len, "per_layer_input.inp_gate.weight", false) or
+                !lookupProjectionIsQ4(compute, &buf, prefix.len, "per_layer_input.proj.weight", false)) return false;
+        }
+    }
+    return true;
+}
+
+test "CUDA prompt lookup requires complete Q4_0 projections including shared and per-layer paths" {
+    const a = std.testing.allocator;
+    var compute = cuda_compute.metadataOnlyTestCompute();
+    defer compute.resident_weights.deinit(a);
+    var shape = [_]i64{ 1, 256 };
+    const q4 = CudaTensor{ .buffer = .{}, .dtype = .u8, .shape = &shape, .elem_count = 256, .quant_type = .{ .known = .Q4_0 } };
+    var config = gpt_model.Config{ .family = .gemma, .num_hidden_layers = 1 };
+    try compute.resident_weights.put(a, "unrelated.weight", q4);
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    inline for (.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" }) |key| {
+        try compute.resident_weights.put(a, "model.layers.0." ++ key ++ ".weight", q4);
+    }
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    try std.testing.expect(compute.resident_weights.remove("model.layers.0.self_attn.v_proj.weight"));
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    config.attention_k_eq_v = true;
+    config.global_head_dim = 512;
+    config.sliding_window = 512;
+    config.sliding_window_pattern = 1;
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    const down = compute.resident_weights.getPtr("model.layers.0.mlp.down_proj.weight").?;
+    down.quant_type = .{ .known = .Q4_K };
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    down.quant_type = .{ .known = .Q6_K };
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    down.* = q4;
+    config.num_hidden_layers = 2;
+    config.num_kv_shared_layers = 1;
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    inline for (.{ "self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" }) |key| {
+        try compute.resident_weights.put(a, "model.layers.1." ++ key ++ ".weight", q4);
+    }
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    config.ple_hidden_size = 256;
+    try compute.resident_weights.put(a, "model.per_layer_input.per_layer_model_proj.weight", .{ .buffer = .{}, .dtype = .f32, .shape = &shape, .elem_count = 256 });
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    inline for (.{ "0", "1" }) |layer| {
+        try compute.resident_weights.put(a, "model.layers." ++ layer ++ ".per_layer_input.inp_gate.weight", q4);
+        try compute.resident_weights.put(a, "model.layers." ++ layer ++ ".per_layer_input.proj.weight", q4);
+    }
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    compute.resident_weights.getPtr("model.layers.1.per_layer_input.proj.weight").?.quant_type = .{ .known = .Q6_K };
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+}
+
 /// Gemma 4 state carried by `CudaCompute.gemma4`.
 pub const State = struct {
     native_plan: ?@import("../../../../execution/gemma4_native_plan.zig").Plan = null,
@@ -200,6 +295,8 @@ const CudaA4bLoadPipelineState = struct {
     workers_done: usize = 0,
     stop: bool = false,
     worker_copy_ns: u64 = 0,
+    /// Drop each file-mapped chunk's pages once it is staged (`releaseUploadedPages`).
+    release_mapped_pages: bool = false,
 
     fn lock(self: *CudaA4bLoadPipelineState) void {
         self.mutex.lockUncancelable(self.io);
@@ -293,11 +390,7 @@ const CudaA4bLoadPipelineState = struct {
 
             const started_ns = platform.time.monotonicNs();
             const task = self.tasks[task_index];
-            const source = self.plan.sources.items[task.source_index].raw_bytes;
-            @memcpy(
-                slot.host.bytes()[0..task.len],
-                source[task.source_offset..][0..task.len],
-            );
+            stageA4bChunk(slot.host.bytes()[0..task.len], self.plan.sources.items[task.source_index], task.source_offset, self.release_mapped_pages);
             const elapsed_ns = platform.time.monotonicNs() -| started_ns;
 
             self.lock();
@@ -315,6 +408,77 @@ const CudaA4bLoadPipelineState = struct {
         }
     }
 };
+
+/// Copy one load chunk into its staging slot. A file-mapped source then
+/// drops the chunk's page-table entries (`releaseUploadedPages`): the bytes
+/// are clean file pages, so the page cache keeps them and any later reader,
+/// including a neighbouring chunk sharing an edge page, faults them back.
+fn stageA4bChunk(dest: []u8, load: CudaA4bSourceLoad, offset: usize, release: bool) void {
+    const chunk = load.raw_bytes[offset..][0..dest.len];
+    @memcpy(dest, chunk);
+    if (release and load.file_mapped) c_file.MmapRegion.adviseBytesDontNeed(chunk);
+}
+
+fn testPagesPresent(bytes: []const u8) !usize {
+    const page = std.heap.pageSize();
+    const file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/pagemap", .{});
+    defer file.close(std.testing.io);
+    var present: usize = 0;
+    var address = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+    while (address < @intFromPtr(bytes.ptr) + bytes.len) : (address += page) {
+        var entry: [8]u8 = undefined;
+        if (try file.readPositionalAll(std.testing.io, &entry, address / page * 8) != entry.len) return error.TestUnexpectedResult;
+        if (std.mem.readInt(u64, &entry, .little) >> 63 != 0) present += 1;
+    }
+    return present;
+}
+
+test "CUDA A4B staging releases only file-mapped chunk pages and keeps their bytes" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const page = std.heap.pageSize();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = try a.alloc(u8, 16 * page);
+    defer a.free(payload);
+    for (payload, 0..) |*byte, index| byte.* = @truncate(index ^ (index >> 9));
+    {
+        const file = try tmp.dir.createFile(io, "experts.bin", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, payload);
+    }
+    const file = try tmp.dir.openFile(io, "experts.bin", .{});
+    defer file.close(io);
+    var region = try c_file.MmapRegion.initFromFile(file, payload.len);
+    defer region.deinit();
+    var sum: usize = 0;
+    for (region.data) |byte| sum +%= byte;
+    std.mem.doNotOptimizeAway(sum);
+    try std.testing.expectEqual(@as(usize, 16), try testPagesPresent(region.data));
+
+    const staged = try a.alloc(u8, 8 * page);
+    defer a.free(staged);
+    const mapped: CudaA4bSourceLoad = .{ .name = @constCast("mapped"), .raw_bytes = region.data, .mmap_offset = 0, .load_order = 0, .file_mapped = true };
+    // Without the switch the chunk stays mapped.
+    stageA4bChunk(staged, mapped, 4 * page, false);
+    try std.testing.expectEqualSlices(u8, payload[4 * page ..][0 .. 8 * page], staged);
+    try std.testing.expectEqual(@as(usize, 16), try testPagesPresent(region.data));
+    stageA4bChunk(staged, mapped, 4 * page, true);
+    try std.testing.expectEqualSlices(u8, payload[4 * page ..][0 .. 8 * page], staged);
+    try std.testing.expectEqual(@as(usize, 0), try testPagesPresent(region.data[4 * page ..][0 .. 8 * page]));
+    try std.testing.expectEqual(@as(usize, 8), try testPagesPresent(region.data));
+    // The released range reads back from the file.
+    try std.testing.expectEqualSlices(u8, payload, region.data);
+
+    // Heap sources are never advised: their bytes would be lost.
+    const heap = try a.dupe(u8, payload);
+    defer a.free(heap);
+    const owned: CudaA4bSourceLoad = .{ .name = @constCast("heap"), .raw_bytes = heap, .mmap_offset = null, .load_order = 0 };
+    stageA4bChunk(staged, owned, 0, true);
+    try std.testing.expectEqualSlices(u8, payload, heap);
+    try std.testing.expectEqualSlices(u8, payload[0 .. 8 * page], staged);
+}
 
 test "CUDA A4B pipeline drains a final ready slot after workers finish" {
     var slots = [_]CudaA4bLoadSlot{
@@ -402,6 +566,17 @@ fn a4bPackedProjectionLayout(
     if (last_offset > storage.raw_bytes.len or projection_bytes > storage.raw_bytes.len - last_offset)
         return error.InvalidPackedExpertTensor;
     return .{ .base_offset = base_offset, .expert_stride = expert_stride };
+}
+
+/// Weight uploads drop the page-table entries of the file-mapped bytes they
+/// have copied, so loading a checkpoint does not leave the whole file in the
+/// process's resident set until the store closes (14.5 GB for A4B on the
+/// GB10, where that is the same memory the device copy uses). The clean
+/// pages stay in the page cache; a later reader of the same bytes faults
+/// them back from it. `ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES=0` keeps
+/// them mapped.
+pub fn releaseUploadedPages() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES", true);
 }
 
 const MappedA4bExperts = struct {
@@ -715,9 +890,9 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     });
 }
 
-/// Any request the bounded replay capacity covers (4096 tokens in all): a
-/// served request's prompt and output length are the caller's, not a
-/// qualification lane's.
+/// Any request the bounded replay capacity covers (a context of
+/// `max_request_replay_tokens` in all): a served request's prompt and output
+/// length are the caller's, not a qualification lane's.
 fn a4bRequestReplayShape(prompt: usize, output: usize) bool {
     return gemma4RequestReplayCapacity(prompt, output) != null;
 }
@@ -744,7 +919,9 @@ test "A4B request replay admits every request the replay capacity bounds" {
     }
     try std.testing.expect(a4bRequestReplayShape(29, 513));
     try std.testing.expect(a4bRequestReplayShape(29, 2048));
-    try std.testing.expect(!a4bRequestReplayShape(3750, 512));
+    try std.testing.expect(a4bRequestReplayShape(3750, 512));
+    try std.testing.expect(a4bRequestReplayShape(262144 - 64, 64));
+    try std.testing.expect(!a4bRequestReplayShape(262144, 64));
     try std.testing.expect(!a4bRequestReplayShape(0, 64));
 }
 
@@ -885,6 +1062,7 @@ pub fn a4bSourceLoadPlan(
                     .name = plan_name,
                     .raw_bytes = storage.raw_bytes,
                     .mmap_offset = mmap_offset,
+                    .file_mapped = mmap_offset != null,
                     // Heap-backed sources follow file-backed ranges in
                     // stable discovery order. Qualified GGUF sources are
                     // mmap-backed, but fallback ordering remains explicit.
@@ -1009,6 +1187,7 @@ pub fn loadA4bResidentSourcesLegacy(
             c_file.MmapRegion.adviseBytesSequential(source.raw_bytes);
         }
         try copyFromHostTracked(self, device, source.raw_bytes);
+        if (source.file_mapped and releaseUploadedPages()) c_file.MmapRegion.adviseBytesDontNeed(source.raw_bytes);
         const owned_name = try self.allocator.dupe(u8, source.name);
         errdefer self.allocator.free(owned_name);
         try runtime.sources.append(self.allocator, .{ .name = owned_name, .buffer = device });
@@ -1185,6 +1364,7 @@ pub fn loadA4bResidentSourcesPipeline(
         .plan = plan,
         .tasks = chunks.items,
         .slots = slots,
+        .release_mapped_pages = releaseUploadedPages(),
     };
     const futures = try self.allocator.alloc(std.Io.Future(void), worker_count);
     defer self.allocator.free(futures);
@@ -1492,14 +1672,24 @@ fn cudaMtpMaskedSelectHiddenFusionEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_MASKED_SELECT_HIDDEN_FUSION", false);
 }
 
-// The replay reserves the request's whole KV (prompt plus output, at most
-// 4096 tokens). Outputs past 512 take the same captured route as shorter
-// ones: A4B gives the same tokens with replay on and off at 513-2048
-// tokens; E2B and E4B replay was already its own qualified route below 512.
+/// The longest request a decode replay reserves for: the largest Gemma 4
+/// context window (A4B's; E2B and E4B stop at 131072 and the server refuses
+/// a prompt past the model's own).
+const max_request_replay_tokens: usize = 262144;
+
+// The replay reserves the request's whole KV (prompt plus output). Outputs
+// past 512 take the same captured route as shorter ones: A4B gives the same
+// tokens with replay on and off at 513-2048 tokens; E2B and E4B replay was
+// already its own qualified route below 512. The bound was 4096 tokens, and
+// a request past it decoded launch by launch: on a GB10 an E2B step at 7,943
+// tokens of context took 24.1 ms against 18.4 at 3,481. E2B and E4B give
+// the same 64 tokens with replay on and off at 7,935, 31,763 and 130,893
+// prompt tokens (docs/design/inference/plan-execution.md, "Gemma 4 at
+// maximum context on CUDA").
 fn gemma4RequestReplayCapacity(prompt: usize, output: usize) ?usize {
     if (prompt == 0 or output == 0) return null;
     const total = std.math.add(usize, prompt, output) catch return null;
-    if (total > 4096) return null;
+    if (total > max_request_replay_tokens) return null;
     return std.mem.alignForward(usize, total, 16);
 }
 
@@ -1510,10 +1700,13 @@ test "Gemma4 CUDA request replay capacity covers the admitted decode tail" {
     try std.testing.expectEqual(@as(?usize, 352), gemma4RequestReplayCapacity(278, 64));
     try std.testing.expectEqual(@as(?usize, 144), gemma4RequestReplayCapacity(80, 64));
     try std.testing.expectEqual(@as(?usize, 4096), gemma4RequestReplayCapacity(4095, 1));
-    try std.testing.expect(gemma4RequestReplayCapacity(4096, 1) == null);
+    try std.testing.expectEqual(@as(?usize, 4112), gemma4RequestReplayCapacity(4096, 1));
     try std.testing.expectEqual(@as(?usize, 528), gemma4RequestReplayCapacity(1, 513));
     try std.testing.expectEqual(@as(?usize, 2080), gemma4RequestReplayCapacity(29, 2048));
-    try std.testing.expect(gemma4RequestReplayCapacity(100, 4000) == null);
+    try std.testing.expectEqual(@as(?usize, 4112), gemma4RequestReplayCapacity(100, 4000));
+    try std.testing.expectEqual(@as(?usize, 130976), gemma4RequestReplayCapacity(130901, 64));
+    try std.testing.expectEqual(@as(?usize, 262144), gemma4RequestReplayCapacity(262080, 64));
+    try std.testing.expect(gemma4RequestReplayCapacity(262144, 1) == null);
     try std.testing.expect(gemma4RequestReplayCapacity(0, 64) == null);
     try std.testing.expect(gemma4RequestReplayCapacity(32, 0) == null);
     try std.testing.expect(gemma4RequestReplayCapacity(std.math.maxInt(usize), 64) == null);
@@ -1870,6 +2063,17 @@ pub fn residentA4bHd72VisionDefaults(self: *const CudaCompute) bool {
     if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1) return false;
     const runtime = self.gemma4.a4b_runtime orelse return false;
     return runtime.config.residency_mode == .resident;
+}
+
+/// Whether the projector's weights stay on the device between media
+/// requests: one copy, held as backend model constants keyed by projector
+/// and layout, so a planned forward and the eager ops reach the same copy.
+/// On by default for every Gemma 4 model: without it each A4B image request
+/// uploaded the 1.1 GB tower again (GB10: about 700 ms of a 1.27 s first
+/// token). `ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY=0` turns it off for
+/// models without a native plan; models with one keep it regardless.
+pub fn projectorResidencyRequested(self: *const CudaCompute) bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY", self.capability_profile == .gemma4);
 }
 
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
@@ -2549,7 +2753,7 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
     compute.capture_gates.device_scalars = false;
     try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 64, true)) == null);
     compute.capture_gates = gates;
-    try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 4096, 1, true)) == null);
+    try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 262144, 1, true)) == null);
     _ = setenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY", "off", 1);
     try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 64, true)) == null);
     _ = unsetenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY");
@@ -2566,7 +2770,7 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
     const blocks = [_]kv_block_mod.KvBlockId{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
     try std.testing.expectEqual(@as(usize, 9), try CudaKvDeviceStorage.plannedBlockTableUploadCount(80, 16, &blocks, replay_capacity));
     try std.testing.expectEqual(@as(usize, 5), try CudaKvDeviceStorage.plannedBlockTableUploadCount(80, 16, blocks[0..5], replay_capacity));
-    try std.testing.expectError(error.CudaGraphReplayRequired, CudaCompute.configureGemma4RequestReplayCapacity(&cb, 4096, 1, false));
+    try std.testing.expectError(error.CudaGraphReplayRequired, CudaCompute.configureGemma4RequestReplayCapacity(&cb, 262144, 1, false));
     try beginRequest(&compute);
     try std.testing.expect(compute.gemma4.request_replay_capacity == null);
     cb.execution_owner = 7;
@@ -2620,9 +2824,10 @@ test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
         try beginRequest(&compute);
         try std.testing.expectEqual(@as(?usize, 4096), try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 4095, 1, false));
         try beginRequest(&compute);
+        try std.testing.expectEqual(@as(?usize, 608), try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 513, false));
+        try beginRequest(&compute);
         for ([_][2]usize{
-            .{ 80, 513 },
-            .{ 4096, 1 },
+            .{ 262144, 1 },
             .{ 0, 64 },
             .{ 32, 0 },
             .{ std.math.maxInt(usize), 64 },

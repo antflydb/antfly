@@ -916,6 +916,9 @@ pub const DecoderRuntimeEnsureLayerNormSlotRequest = struct {
     /// host-visible device storage where memory is unified, which needs no
     /// upload pass. Backends without such storage ignore it.
     host_visible_storage: bool = false,
+    /// The weight and bias are immutable model weights: a backend may keep
+    /// the slot for later requests of the model (Metal: on its provider).
+    model_lifetime: bool = false,
 };
 
 pub const DecoderRuntimeApplyLayerNormRequest = struct {
@@ -1336,17 +1339,10 @@ pub const AttentionSinkMetadata = struct {
 pub const DenseAttentionPrefixBinding = struct {
     live_key_rows: usize,
     mask: ?[]const i64 = null,
-    /// See `DenseAttentionRowsBinding.shared_decode_schedule`.
-    shared_decode_schedule: bool = false,
 };
 
 pub const DenseAttentionRowsBinding = struct {
     mask: ?[]const i64 = null,
-    /// The caller accepts the shared decode attention schedule
-    /// (`lib/tile/src/decode_attention.zig`) for fully visible keys. Its sums
-    /// land in a different order than the backend's own dense kernels, so
-    /// only a caller that has qualified its outputs on it asks.
-    shared_decode_schedule: bool = false,
 };
 
 /// Lexical same-forward K/V sharing. Resolved at the compute facade before

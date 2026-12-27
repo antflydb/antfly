@@ -371,11 +371,16 @@ fn tileAttentionMinRows() usize {
 /// queries; the one-row kernel recomputes every score per output channel
 /// and was two thirds of a long step's GPU time. Operands, probabilities
 /// and accumulation stay F32, so activity probabilities move by rounding
-/// only (1.5e-6 at most on three minutes of speech). Other backends keep
-/// the attention they were qualified with.
+/// only (1.5e-6 at most on three minutes of speech). A CUDA step takes the
+/// backend's query-tile schedule (`unmaskedAttentionQueryTiles`): its dense
+/// kernel holds at most 512 scores, and longer steps (every step once the
+/// speaker cache fills, 684 rows) fell to one thread per output element.
 fn unmaskedAttention(cb: *const ComputeBackend, q: CT, k: CT, v: CT, rows: usize, heads: usize, head_dim: usize) !CT {
-    if (rows > tileAttentionMinRows() and cb.traits().tiled_unmasked_attention and tileAttention())
-        return cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, 1, rows, heads, head_dim);
+    if (rows > tileAttentionMinRows() and tileAttention()) {
+        if (cb.traits().tiled_unmasked_attention)
+            return cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, 1, rows, heads, head_dim);
+        if (try cb.scaledDotProductAttentionUnmaskedQueryTiles(q, k, v, 1, rows, heads, head_dim)) |output| return output;
+    }
     return cb.scaledDotProductAttention(q, k, v, &.{}, null, 1, rows, heads, head_dim);
 }
 

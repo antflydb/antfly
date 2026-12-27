@@ -23,6 +23,7 @@ test {
     _ = @import("api/sql/execution/group_guard.zig");
     _ = @import("sql/test_root.zig");
     _ = @import("sql/subquery_shape_test.zig");
+    _ = @import("sql/tenant_policy_test.zig");
     _ = @import("sql/joined_mutation_test.zig");
     _ = @import("antfly_local_sources").system_catalog_policies;
     _ = @import("antfly_local_sources").storage_db_row_policy_bundle;

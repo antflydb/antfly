@@ -315,6 +315,10 @@ consumer target/published revisions and reason. Summary `scan_complete` describe
 execution; `coverage_complete` describes the selected artifact observations;
 `complete` is their conjunction. Unknown coverage remains an error, and a known
 gap exits 2 (including quiet mode) rather than returning an exhaustive no-match.
+With `--allow-incomplete`, stable known gaps keep their coverage warnings and
+JSON flags. A successful scan exits 0 for a match and 1 for no match in the
+available evidence. A changing observation or an unsuccessful scan exits 2.
+This option conflicts with `--require-complete`.
 `--require-complete` rejects known gaps before dispatch and requires complete,
 unchanged coverage observations after dispatch. Status observations do not certify
 coverage of an arbitrary retained snapshot: advancing revisions make coverage
@@ -1638,3 +1642,7 @@ catalog passed. The merged native query/provider/gateway run passed all 76 build
 steps, including 208 query contracts, 31 provider cases and 67 gateway cases with
 no failures or leaks. The numerical tables above continue to identify the actual
 measured `0826126861ed` runtime; they are not measurements of this newer merge.
+
+## PDF evidence and coverage
+
+See [PDF page evidence and partial search](pdf-page-evidence.md) for independent OCR and caption results, bounded recovery, and the publication and search gates.

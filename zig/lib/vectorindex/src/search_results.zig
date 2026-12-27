@@ -247,6 +247,26 @@ pub const ApproxSearchResults = struct {
     k: usize,
     max_items: usize,
 
+    skip_stable_overflow: bool = false,
+
+    /// A strictly worse insertion bubbles to the root. Popping it moves the
+    /// former last parent down the same path, provided every shifted parent
+    /// beats both original children strictly. Equal distances can reorder
+    /// identities and their bounds, so fall back on any tie or unordered
+    /// comparison along that path. No assumption about tie-breaking is needed.
+    fn stableOverflow(items: []const ApproxSearchResult) bool {
+        var slot = items.len;
+        while (slot != 0) {
+            const parent = (slot - 1) / 2;
+            const left = parent * 2 + 1;
+            const d = items[parent].distance;
+            if (left < items.len and !(d > items[left].distance)) return false;
+            if (left + 1 < items.len and !(d > items[left + 1].distance)) return false;
+            slot = parent;
+        }
+        return true;
+    }
+
     pub fn init(alloc: Allocator, k: usize) ApproxSearchResults {
         return .{ .alloc = alloc, .items = .initContext(false), .k = k, .max_items = k };
     }
@@ -338,6 +358,8 @@ pub const ApproxSearchResults = struct {
                 .projection = projection,
             }) catch return;
         } else if (candidate_maybe_closer) {
+            if (self.skip_stable_overflow and self.items.items.len == self.max_items and
+                dist > worst.distance and stableOverflow(self.items.items)) return;
             self.items.push(self.alloc, .{
                 .vector_id = vector_id,
                 .distance = dist,
@@ -600,6 +622,47 @@ test "approx result heap comparator ignores vector id ties to match Go" {
             .{ .vector_id = 2, .distance = 1, .error_bound = 0 },
         ),
     );
+}
+
+test "stable overflow preserves every heap position across ties and changing cutoffs" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(54);
+    const random = prng.random();
+    var fast: usize = 0;
+    var fallback: usize = 0;
+    for ([_]usize{ 1, 2, 3, 4, 7, 8, 9, 31, 32, 77, 900 }) |limit| {
+        for ([_]bool{ false, true }) |ties| {
+            const k = @max(1, limit / 3);
+            var control = try ApproxSearchResults.initCapacity(alloc, k, limit, limit + 1);
+            defer control.deinit();
+            var candidate = try ApproxSearchResults.initCapacity(alloc, k, limit, limit);
+            defer candidate.deinit();
+            candidate.skip_stable_overflow = true;
+            for (0..limit + 512) |i| {
+                const dist: f32 = if (ties) @floatFromInt(random.uintLessThan(u32, 4)) else random.float(f32);
+                const bound: f32 = if (i % 5 == 0) 0 else 8;
+                if (control.items.items.len == limit and dist > control.items.items[0].distance and bound == 8) {
+                    if (ApproxSearchResults.stableOverflow(control.items.items)) fast += 1 else fallback += 1;
+                }
+                control.addApproxResultWithProjection(i, dist, bound, i % 3 == 0);
+                candidate.addApproxResultWithProjection(i, dist, bound, i % 3 == 0);
+                try std.testing.expectEqualDeep(control.items.items, candidate.items.items);
+            }
+        }
+    }
+    try std.testing.expect(fast > 0 and fallback > 0);
+}
+
+test "stable overflow avoids growing a full heap for a provably discarded result" {
+    var results = try ApproxSearchResults.initCapacity(std.testing.allocator, 1, 1, 1);
+    defer results.deinit();
+    results.max_items = results.items.cap;
+    results.k = results.max_items;
+    for (0..results.max_items) |i| results.addApproxResult(i, @floatFromInt(i), 10);
+    try std.testing.expect(ApproxSearchResults.stableOverflow(results.items.items));
+    results.skip_stable_overflow = true;
+    results.addApproxResult(1234, @floatFromInt(results.max_items), 10);
+    try std.testing.expectEqual(results.max_items, results.items.cap);
 }
 
 test "batched approximate admission is identical to scalar admission" {

@@ -52,6 +52,27 @@ const entry_header_size: usize = 32;
 // two serving costs here so routing can charge exactly the selected postings
 // without touching one large payload page per leaf.
 const index_entry_size: usize = 52;
+
+/// A one-posting directory authenticates the final index entry against
+/// its header. Only combine the current trailer and next header if their
+/// pages touch. Both slices must belong to the same pinned segment.
+pub fn adjacentMetadataPages(segment: []const u8, left: []const u8, right: []const u8, page: usize) []const u8 {
+    if (left.len < header_size + index_entry_size or right.len < header_size + index_entry_size) return &.{};
+    const base = @intFromPtr(segment.ptr);
+    const a = @intFromPtr(left.ptr);
+    const b = @intFromPtr(right.ptr);
+    if (a < base or b < a or b - a < left.len or b - base > segment.len or right.len > segment.len - (b - base)) return &.{};
+    const end = a + left.len;
+    if ((end - 1) / page + 1 < b / page) return &.{};
+    const start = std.mem.alignBackward(usize, end - index_entry_size, page);
+    const limit = b + header_size;
+    if (limit - start <= page) return &.{};
+    return segment[@max(start, base) - base .. limit - base];
+}
+
+pub fn adviseMetadataPages(pages: []const u8) ReadHint {
+    return @import("mapped_checksum_read.zig").advise(pages);
+}
 const entry_alignment: usize = 64;
 const entry_flag_member_ids: u32 = 1 << 0;
 const entry_flag_projection_plane: u32 = 1 << 1;
@@ -934,6 +955,7 @@ pub const Reader = struct {
     metric: u8,
     posting_count: usize,
     index_offset: usize,
+    index_checksum: u32,
     admission_stats: AdmissionStats,
 
     pub fn init(data: []const u8) !Reader {
@@ -949,7 +971,8 @@ pub const Reader = struct {
         if (dims == 0 or index_offset < header_size or index_offset > data.len or index_bytes != data.len - index_offset) {
             return error.InvalidQuantizedDirectory;
         }
-        if (Crc32.hash(data[index_offset..]) != readU32(data, 12)) {
+        const index_checksum = readU32(data, 12);
+        if (Crc32.hash(data[index_offset..]) != index_checksum) {
             return error.QuantizedDirectoryIndexChecksumMismatch;
         }
         var previous_id: u64 = 0;
@@ -973,6 +996,7 @@ pub const Reader = struct {
             .metric = data[6],
             .posting_count = posting_count,
             .index_offset = index_offset,
+            .index_checksum = index_checksum,
             .admission_stats = try decodeAdmissionStats(data),
         };
     }
@@ -1042,16 +1066,21 @@ pub const Reader = struct {
 
     fn viewAt(self: Reader, index: usize, validate_subgroups: bool) !View {
         const entry = try self.entryBytes(index);
-        const start = @intFromPtr(entry.ptr) - @intFromPtr(self.data.ptr);
-        const end = start + entry.len;
+        return self.viewEntry(index, entry, validate_subgroups);
+    }
+
+    // Directory offsets are 64-byte aligned. Decode relative to the start
+    // of this entry so mapped and private reads use the same layout checks.
+    fn viewEntry(self: Reader, index: usize, entry: []const u8, validate_subgroups: bool) !View {
+        const end = entry.len;
         const posting_id = self.indexId(index);
-        if (end - start < entry_header_size or readU64(self.data, start) != posting_id) {
+        if (end < entry_header_size or readU64(entry, 0) != posting_id) {
             return error.InvalidQuantizedDirectory;
         }
-        const count: usize = readU32(self.data, start + 8);
-        const width: usize = readU32(self.data, start + 12);
+        const count: usize = readU32(entry, 8);
+        const width: usize = readU32(entry, 12);
         if (count == 0 or width == 0) return error.InvalidQuantizedDirectory;
-        const flags = readU32(self.data, start + 20);
+        const flags = readU32(entry, 20);
         if (flags & entry_flag_member_ids == 0) {
             if (self.data[7] == all_rows_have_members) return error.InvalidQuantizedDirectory;
             if (self.data[7] == canonical_routing_width and width != try std.math.divCeil(usize, self.dims, 64))
@@ -1065,12 +1094,12 @@ pub const Reader = struct {
         {
             return error.InvalidQuantizedDirectory;
         }
-        var cursor = start + entry_header_size;
+        var cursor: usize = entry_header_size;
         const member_ids: []const u64 = if (flags & entry_flag_member_ids != 0) blk: {
             const member_bytes = std.math.mul(usize, count, @sizeOf(u64)) catch return error.InvalidQuantizedDirectory;
             const member_end = std.math.add(usize, cursor, member_bytes) catch return error.InvalidQuantizedDirectory;
             if (member_end > end) return error.InvalidQuantizedDirectory;
-            const raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..member_end]);
+            const raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..member_end]);
             cursor = member_end;
             break :blk std.mem.bytesAsSlice(u64, raw);
         } else &.{};
@@ -1080,12 +1109,12 @@ pub const Reader = struct {
         const scalar_bytes = std.math.mul(usize, count, @sizeOf(f32)) catch return error.InvalidQuantizedDirectory;
         const centroid_end = std.math.add(usize, cursor, centroid_bytes) catch return error.InvalidQuantizedDirectory;
         if (centroid_end > end) return error.InvalidQuantizedDirectory;
-        const centroid_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor..centroid_end]);
+        const centroid_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor..centroid_end]);
         const centroid = std.mem.bytesAsSlice(f32, centroid_raw);
         cursor = std.mem.alignForward(usize, centroid_end, @alignOf(u64));
         const codes_end = std.math.add(usize, cursor, code_bytes) catch return error.InvalidQuantizedDirectory;
         if (codes_end > end) return error.InvalidQuantizedDirectory;
-        const codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..codes_end]);
+        const codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..codes_end]);
         const codes = std.mem.bytesAsSlice(u64, codes_raw);
         cursor = codes_end;
         const code_counts_end = std.math.add(usize, cursor, scalar_bytes) catch return error.InvalidQuantizedDirectory;
@@ -1093,16 +1122,16 @@ pub const Reader = struct {
         const dots_end = std.math.add(usize, distances_end, scalar_bytes) catch return error.InvalidQuantizedDirectory;
         const centroid_dots_end = std.math.add(usize, dots_end, scalar_bytes) catch return error.InvalidQuantizedDirectory;
         if (centroid_dots_end > end) return error.InvalidQuantizedDirectory;
-        const code_counts_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor..code_counts_end]);
-        const distances_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[code_counts_end..distances_end]);
-        const dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[distances_end..dots_end]);
-        const centroid_dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[dots_end..centroid_dots_end]);
+        const code_counts_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor..code_counts_end]);
+        const distances_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[code_counts_end..distances_end]);
+        const dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[distances_end..dots_end]);
+        const centroid_dots_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[dots_end..centroid_dots_end]);
         cursor = centroid_dots_end;
         var ex_bits: u32 = 0;
         var ex_codes: []const u64 = &.{};
         var ex_factors: []const f32 = &.{};
         if (flags & entry_flag_ex_codes != 0) {
-            ex_bits = readU32(self.data, start + 24);
+            ex_bits = readU32(entry, 24);
             if (ex_bits == 0 or ex_bits > 8) return error.InvalidQuantizedDirectory;
             const ew = proto.RaBitQuantizedVectorSet.exWordsPerRow(self.dims, ex_bits);
             const ex_code_bytes = std.math.mul(usize, count * ew, @sizeOf(u64)) catch return error.InvalidQuantizedDirectory;
@@ -1111,12 +1140,12 @@ pub const Reader = struct {
             const ex_codes_end = std.math.add(usize, cursor, ex_code_bytes) catch return error.InvalidQuantizedDirectory;
             const ex_factors_end = std.math.add(usize, ex_codes_end, ex_factor_bytes) catch return error.InvalidQuantizedDirectory;
             if (ex_factors_end > end) return error.InvalidQuantizedDirectory;
-            const ex_codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..ex_codes_end]);
-            const ex_factors_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[ex_codes_end..ex_factors_end]);
+            const ex_codes_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..ex_codes_end]);
+            const ex_factors_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[ex_codes_end..ex_factors_end]);
             ex_codes = std.mem.bytesAsSlice(u64, ex_codes_raw);
             ex_factors = std.mem.bytesAsSlice(f32, ex_factors_raw);
             cursor = ex_factors_end;
-        } else if (readU32(self.data, start + 24) != 0) return error.InvalidQuantizedDirectory;
+        } else if (readU32(entry, 24) != 0) return error.InvalidQuantizedDirectory;
         const projections: ?hbc_runtime.NativeProjectionPlane = if (flags & entry_flag_projection_plane != 0) blk: {
             if (member_ids.len != count) return error.InvalidQuantizedDirectory;
             cursor = std.mem.alignForward(usize, cursor, @alignOf(f16));
@@ -1124,22 +1153,22 @@ pub const Reader = struct {
             const projection_bytes = std.math.mul(usize, projection_values, @sizeOf(f16)) catch return error.InvalidQuantizedDirectory;
             const projection_end = std.math.add(usize, cursor, projection_bytes) catch return error.InvalidQuantizedDirectory;
             if (projection_end > end) return error.InvalidQuantizedDirectory;
-            const projection_raw: []align(@alignOf(f16)) const u8 = @alignCast(self.data[cursor..projection_end]);
+            const projection_raw: []align(@alignOf(f16)) const u8 = @alignCast(entry[cursor..projection_end]);
             const range = self.projectionRange(index);
-            if (range.start != cursor - start or range.len != projection_bytes) return error.InvalidQuantizedDirectory;
+            if (range.start != cursor or range.len != projection_bytes) return error.InvalidQuantizedDirectory;
             cursor = std.mem.alignForward(usize, projection_end, @alignOf(f32));
             const metadata_columns: usize = 4;
             const metadata_bytes = std.math.mul(usize, scalar_bytes, metadata_columns) catch return error.InvalidQuantizedDirectory;
             const metadata_end = std.math.add(usize, cursor, metadata_bytes) catch return error.InvalidQuantizedDirectory;
             if (metadata_end > end) return error.InvalidQuantizedDirectory;
-            const scale_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+            const scale_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
             cursor += scalar_bytes;
-            const error_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+            const error_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
             cursor += scalar_bytes;
-            const norm_raw: []align(@alignOf(f32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+            const norm_raw: []align(@alignOf(f32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
             cursor += scalar_bytes;
             const checksums: []const u32 = blk_checksums: {
-                const checksum_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor .. cursor + scalar_bytes]);
+                const checksum_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor .. cursor + scalar_bytes]);
                 cursor += scalar_bytes;
                 break :blk_checksums std.mem.bytesAsSlice(u32, checksum_raw);
             };
@@ -1149,23 +1178,23 @@ pub const Reader = struct {
                 const u32_column_bytes = std.math.mul(usize, count, @sizeOf(u32)) catch return error.InvalidQuantizedDirectory;
                 const generations_end = std.math.add(usize, cursor, u64_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (generations_end > end) return error.InvalidQuantizedDirectory;
-                const generations_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..generations_end]);
+                const generations_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..generations_end]);
                 cursor = std.mem.alignForward(usize, generations_end, @alignOf(u32));
                 const shards_end = std.math.add(usize, cursor, u32_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (shards_end > end) return error.InvalidQuantizedDirectory;
-                const shards_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor..shards_end]);
+                const shards_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor..shards_end]);
                 cursor = std.mem.alignForward(usize, shards_end, @alignOf(u64));
                 const revisions_end = std.math.add(usize, cursor, u64_column_bytes) catch return error.InvalidQuantizedDirectory;
                 const offsets_end = std.math.add(usize, revisions_end, u64_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (offsets_end > end) return error.InvalidQuantizedDirectory;
-                const revisions_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[cursor..revisions_end]);
-                const offsets_raw: []align(@alignOf(u64)) const u8 = @alignCast(self.data[revisions_end..offsets_end]);
+                const revisions_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[cursor..revisions_end]);
+                const offsets_raw: []align(@alignOf(u64)) const u8 = @alignCast(entry[revisions_end..offsets_end]);
                 cursor = std.mem.alignForward(usize, offsets_end, @alignOf(u32));
                 const lengths_end = std.math.add(usize, cursor, u32_column_bytes) catch return error.InvalidQuantizedDirectory;
                 const residual_checksums_end = std.math.add(usize, lengths_end, u32_column_bytes) catch return error.InvalidQuantizedDirectory;
                 if (residual_checksums_end > end) return error.InvalidQuantizedDirectory;
-                const lengths_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[cursor..lengths_end]);
-                const residual_checksums_raw: []align(@alignOf(u32)) const u8 = @alignCast(self.data[lengths_end..residual_checksums_end]);
+                const lengths_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[cursor..lengths_end]);
+                const residual_checksums_raw: []align(@alignOf(u32)) const u8 = @alignCast(entry[lengths_end..residual_checksums_end]);
                 cursor = residual_checksums_end;
                 break :blk_locations .{
                     .reader_generations = std.mem.bytesAsSlice(u64, generations_raw),
@@ -1193,15 +1222,15 @@ pub const Reader = struct {
         const subgroup_plan: ?subgroups.View = if (flags & entry_flag_subgroups != 0) blk: {
             cursor = std.mem.alignForward(usize, cursor, 4);
             if (cursor > end or end - cursor < 24 or member_ids.len != count) return error.InvalidQuantizedDirectory;
-            const length: usize = readU32(self.data, cursor + 8);
+            const length: usize = readU32(entry, cursor + 8);
             if (length > end - cursor) return error.InvalidQuantizedDirectory;
-            const plan = try subgroups.decodeBorrowedLayout(self.data[cursor..][0..length]);
+            const plan = try subgroups.decodeBorrowedLayout(entry[cursor..][0..length]);
             if (validate_subgroups) try plan.validate();
             if (plan.dims != self.dims or plan.rows.len != count) return error.InvalidQuantizedDirectory;
             cursor += length;
             break :blk plan;
         } else null;
-        if (!std.mem.allEqual(u8, self.data[cursor..end], 0)) return error.InvalidQuantizedDirectory;
+        if (!std.mem.allEqual(u8, entry[cursor..end], 0)) return error.InvalidQuantizedDirectory;
         if (omitted_l2_centroid_dots and !std.mem.allEqual(u8, centroid_dots_raw, 0))
             return error.InvalidQuantizedDirectory;
         return View{
@@ -1212,7 +1241,7 @@ pub const Reader = struct {
             .centroid_distances = std.mem.bytesAsSlice(f32, distances_raw),
             .quantized_dot_products = std.mem.bytesAsSlice(f32, dots_raw),
             .centroid_dot_products = std.mem.bytesAsSlice(f32, centroid_dots_raw),
-            .centroid_norm = readF32(self.data, start + 16),
+            .centroid_norm = readF32(entry, 16),
             .omitted_l2_centroid_dots = omitted_l2_centroid_dots,
             .member_ids = member_ids,
             .projections = projections,
@@ -1225,6 +1254,21 @@ pub const Reader = struct {
         };
     }
 };
+
+// An advisory snapshot only. Callers retain byte limits and normal demand
+// reads because residency may change immediately after mincore returns.
+fn mappedResident(bytes: []const u8) ?bool {
+    if (comptime @import("builtin").os.tag != .linux) return null;
+    const size = std.heap.pageSize();
+    const start = @intFromPtr(bytes.ptr);
+    const aligned = std.mem.alignBackward(usize, start, size);
+    const length = start - aligned + bytes.len;
+    var pages: [1024 * 1024 / std.heap.page_size_min + 1]u8 = undefined;
+    const count = std.math.divCeil(usize, length, size) catch return null;
+    if (count > pages.len or std.os.linux.mincore(@ptrFromInt(aligned), length, &pages) != 0) return null;
+    for (pages[0..count]) |bits| if (bits & 1 == 0) return false;
+    return true;
+}
 
 /// Lazily authenticates each independently indexed posting exactly once. This
 /// preserves mmap-lazy restart while ensuring a corrupted payload can never be
@@ -1239,7 +1283,13 @@ pub const VerifiedReader = struct {
     verification: []std.atomic.Value(u8),
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
+    // Immutable singleton delta directories can be numerous. Preserve
+    // the compact-index proof across eviction, never a payload verdict.
+    singleton_membership: enum { unknown, absent, members, projected } = .unknown,
     mapped_checksum_reads: bool = false,
+    refill_evicted: bool = false,
+    sample_refill: bool = false,
+    hot: HotLeaves = .{},
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
     pending: []std.atomic.Mutex = &.{},
     active: std.atomic.Value(u32) = .init(0),
@@ -1251,18 +1301,35 @@ pub const VerifiedReader = struct {
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
         const reader = try Reader.init(data);
+        return initMetadata(alloc, reader, null);
+    }
+
+    /// The caller independently pins the identical immutable mapping for
+    /// the successor lifetime. Only decoded metadata is reusable. Verification
+    /// state and query coordination belong to each reader independently.
+    pub fn reopenPinned(self: *const VerifiedReader, alloc: Allocator) !VerifiedReader {
+        var next = try initMetadata(alloc, self.reader, self.projection_offsets);
+        next.singleton_membership = self.singleton_membership;
+        return next;
+    }
+
+    fn initMetadata(alloc: Allocator, reader: Reader, previous: ?[]const usize) !VerifiedReader {
         const verification = try alloc.alloc(std.atomic.Value(u8), reader.posting_count);
         errdefer alloc.free(verification);
         for (verification) |*state| state.* = .init(unknown);
         const offsets = try alloc.alloc(usize, reader.posting_count + 1);
         errdefer alloc.free(offsets);
-        offsets[0] = 0;
-        for (0..reader.posting_count) |index| {
-            const range = reader.projectionRange(index);
-            const entry = try reader.entryBytes(index);
-            if (range.len > entry.len) return error.InvalidQuantizedDirectory;
-            const rows = if (reader.dims == 0) 0 else range.len / (@as(u64, reader.dims) * 2);
-            offsets[index + 1] = try std.math.add(usize, offsets[index], std.math.cast(usize, rows) orelse return error.InvalidQuantizedDirectory);
+        if (previous) |source| {
+            @memcpy(offsets, source);
+        } else {
+            offsets[0] = 0;
+            for (0..reader.posting_count) |index| {
+                const range = reader.projectionRange(index);
+                const entry = try reader.entryBytes(index);
+                if (range.len > entry.len) return error.InvalidQuantizedDirectory;
+                const rows = if (reader.dims == 0) 0 else range.len / (@as(u64, reader.dims) * 2);
+                offsets[index + 1] = try std.math.add(usize, offsets[index], std.math.cast(usize, rows) orelse return error.InvalidQuantizedDirectory);
+            }
         }
         const rows = try alloc.alloc(std.atomic.Value(u8), offsets[reader.posting_count]);
         for (rows) |*state| state.* = .init(unknown);
@@ -1270,6 +1337,7 @@ pub const VerifiedReader = struct {
     }
 
     pub fn deinit(self: *VerifiedReader) void {
+        self.hot.deinit(self.verification.len);
         self.alloc.free(self.pending);
         if (@import("builtin").is_test) if (self.residency) |*budget| budget.deinit(self.alloc);
         self.alloc.free(self.verification);
@@ -1295,16 +1363,42 @@ pub const VerifiedReader = struct {
     }
 
     pub fn scanBytes(self: *const VerifiedReader, posting_id: u64, filtered: bool) ?u64 {
-        return self.reader.scanBytes(posting_id, filtered);
+        const index = self.resolveIndex(posting_id) orelse return null;
+        return self.scanBytesAt(index, filtered);
+    }
+
+    fn residentRoutes(self: *const VerifiedReader) ?[]const HotLeaves.Route {
+        if (self.hot.limit == 0) return null;
+        const slots = self.hot.slots.load(.acquire) orelse return null;
+        const routes = slots[0].routes.load(.acquire) orelse return null;
+        return routes[0..self.reader.posting_count];
     }
 
     pub fn resolveIndex(self: *const VerifiedReader, posting_id: u64) ?usize {
+        if (self.residentRoutes()) |routes| {
+            return std.sort.binarySearch(HotLeaves.Route, routes, posting_id, HotLeaves.Route.compare);
+        }
         return self.reader.findIndex(posting_id);
+    }
+
+    /// A resident payload bypasses getSearchAt, so a denied route copy
+    /// otherwise never retries for a fully hot working set. Only retry on
+    /// a search that already had to consult the mapped directory. Keep
+    /// maintenance lookups and resident borrows free of promotion work.
+    pub fn resolveSearchIndex(self: *VerifiedReader, posting_id: u64) ?usize {
+        if (self.hot.limit == 0) return self.reader.findIndex(posting_id);
+        if (self.residentRoutes()) |routes|
+            return std.sort.binarySearch(HotLeaves.Route, routes, posting_id, HotLeaves.Route.compare);
+        const index = self.reader.findIndex(posting_id) orelse return null;
+        const slots = self.hot.slots.load(.acquire) orelse return index;
+        if (slots[index].phase.load(.monotonic) == .ready)
+            self.hot.tryRoutes(&slots[0], self.reader);
+        return index;
     }
 
     pub fn scanBytesAt(self: *const VerifiedReader, index: usize, filtered: bool) u64 {
         std.debug.assert(index < self.reader.posting_count);
-        const bytes = self.reader.indexScanBytes(index);
+        const bytes = if (self.residentRoutes()) |routes| routes[index].cost else self.reader.indexScanBytes(index);
         return if (filtered) bytes.filtered else bytes.unfiltered;
     }
 
@@ -1350,6 +1444,31 @@ pub const VerifiedReader = struct {
             if (remaining >= scalars + column and (remaining - scalars) % column < entry_alignment) return true;
         }
         return false;
+    }
+
+    // Called before publication, after the owner verified the singleton ID.
+    // A legacy ambiguous member column must keep using the verified row.
+    pub fn captureSingletonMembership(self: *VerifiedReader, id: u64) !void {
+        if (self.reader.posting_count != 1 or self.resolveIndex(id) != 0) return error.InvalidQuantizedDirectory;
+        if (try self.hasProjectedMembers(id)) {
+            self.singleton_membership = .projected;
+            return;
+        }
+        const charge = self.scanBytesAt(0, false);
+        self.singleton_membership = if (charge == 0) .absent else if (self.reader.data[7] == all_rows_have_members or !try self.couldBeMemberless(0, charge)) .members else .unknown;
+    }
+
+    // Only the generation's resolved singleton owner can supply the ID
+    // proof. Keep known corruption sticky even after caching this hint.
+    pub fn resolvedSingletonMembership(self: *const VerifiedReader, require_projection: bool) !?bool {
+        if (self.singleton_membership == .unknown) return null;
+        if (self.verification[0].load(.acquire) == corrupt) return error.QuantizedDirectoryChecksumMismatch;
+        return switch (self.singleton_membership) {
+            .projected => true,
+            .members => !require_projection,
+            .absent => false,
+            .unknown => unreachable,
+        };
     }
 
     pub fn hasScanMembers(self: *VerifiedReader, posting_id: u64, require_projection: bool) !bool {
@@ -1400,7 +1519,7 @@ pub const VerifiedReader = struct {
     pub const ordered_limit = 256 * 1024;
     const workers = 4;
     var buffers = std.atomic.Value(u32).init(0);
-    pub const ReadStats = struct { calls: usize = 0, bytes: usize = 0 };
+    pub const ReadStats = struct { calls: usize = 0, bytes: usize = 0, yielded: bool = false };
 
     fn notifyReaders(self: *VerifiedReader, io: std.Io) void {
         _ = self.epoch.fetchAdd(1, .release);
@@ -1420,10 +1539,19 @@ pub const VerifiedReader = struct {
     }
 
     pub fn readOrderedBounded(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype, span_limit: usize) !ReadStats {
+        return self.readOrderedSlice(alloc, io, selected, source, span_limit, null);
+    }
+
+    /// The predicate only observes contention. The caller may block for
+    /// readmission *after* return, when no claims, worker or buffer remain.
+    /// The bitmap retains exactly the unconsumed selection across a yield.
+    pub fn readOrderedSlice(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype, span_limit: usize, pause: anytype) !ReadStats {
         if (span_limit != ordered_limit and span_limit != 1024 * 1024) return error.InvalidOrderedReadSetup;
         var stats: ReadStats = .{};
         if (self.pending.len == 0 or selected.bit_length != self.pending.len) return error.InvalidOrderedReadSetup;
-        if (selected.count() < 2) return stats;
+        if (comptime @TypeOf(pause) == @TypeOf(null)) {
+            if (selected.count() < 2) return stats;
+        } else if (selected.findFirstSet() == null) return stats;
         while (true) {
             try source.check();
             const observed = self.epoch.load(.acquire);
@@ -1440,16 +1568,18 @@ pub const VerifiedReader = struct {
         if (buffers.fetchAdd(1, .acq_rel) >= 8) return stats;
         var buf: []u8 = &.{};
         defer alloc.free(buf);
-        while (selected.findFirstSet() != null) {
+        while (selected.findFirstSet()) |next_selected| {
             try source.check();
             const observed = self.epoch.load(.acquire);
             var progress = false;
-            var pos: usize = 0;
-            while (pos < self.pending.len) {
-                const first = pos;
-                pos += 1;
-                if (!selected.isSet(first)) continue;
-                if (!self.canGroupColdEntry(first)) {
+            // Skip unset words, including the tail of a sparse selection. The
+            // iterator may have cached bits consumed by the previous extent.
+            var pos = next_selected;
+            var remaining = selected.iterator(.{});
+            while (remaining.next()) |first| {
+                if (first < pos) continue;
+                pos = first + 1;
+                if (!self.wantsOrderedRead(first)) {
                     selected.unset(first);
                     progress = true;
                     continue;
@@ -1465,7 +1595,7 @@ pub const VerifiedReader = struct {
                     // steal its tail one slot at a time. Leave these bits set
                     // for retry if its selection ends earlier or it cancels.
                     var skipped = loc.len;
-                    while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
+                    while (pos < self.pending.len and selected.isSet(pos) and self.wantsOrderedRead(pos)) {
                         const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
                         if (next.offset != loc.offset + skipped or next.len > span_limit - skipped) break;
                         skipped += next.len;
@@ -1474,14 +1604,18 @@ pub const VerifiedReader = struct {
                     continue;
                 }
                 defer for (self.pending[first..pos]) |*claim| claim.unlock();
-                if (!self.needsVerificationAt(first)) continue;
+                if (!self.wantsOrderedRead(first)) {
+                    selected.unset(first);
+                    progress = true;
+                    continue;
+                }
                 var length = loc.len;
-                while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
+                while (pos < self.pending.len and selected.isSet(pos) and self.wantsOrderedRead(pos)) {
                     const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
                     if (next.offset != loc.offset + length or next.len > span_limit - length or !self.pending[pos].tryLock()) break;
                     // A previous owner may have finished between the
                     // eligibility check and the successful claim.
-                    if (!self.needsVerificationAt(pos)) {
+                    if (!self.wantsOrderedRead(pos)) {
                         self.pending[pos].unlock();
                         break;
                     }
@@ -1508,6 +1642,12 @@ pub const VerifiedReader = struct {
                     selected.unset(slot);
                 }
                 progress = true;
+                if (comptime @TypeOf(pause) != @TypeOf(null)) {
+                    if (pause.shouldYield() and selected.findFirstSet() != null) {
+                        stats.yielded = true;
+                        return stats;
+                    }
+                }
             }
             // Publish a batch of completed slots only after dropping claims.
             if (progress) self.notifyReaders(io) else try self.waitForReaders(io, observed);
@@ -1536,17 +1676,7 @@ pub const VerifiedReader = struct {
         }
     };
 
-    /// Authenticates and decodes one entry read through a maintenance-private
-    /// descriptor. A tiny synthetic one-entry directory lets the canonical
-    /// parser remain the sole authority for layout/version validation. The
-    /// returned allocation owns every slice in `view` and is bounded by one
-    /// leaf rather than the corpus.
-    pub fn decodeOwnedEntry(
-        self: *VerifiedReader,
-        alloc: Allocator,
-        posting_id: u64,
-        entry: []const u8,
-    ) !OwnedView {
+    fn verifyPrivateEntry(self: *VerifiedReader, posting_id: u64, entry: []const u8) !usize {
         const index = self.reader.findIndex(posting_id) orelse return error.InvalidQuantizedDirectory;
         const location = self.entryLocation(posting_id) orelse return error.InvalidQuantizedDirectory;
         if (entry.len != location.len) return error.InvalidQuantizedDirectory;
@@ -1562,6 +1692,31 @@ pub const VerifiedReader = struct {
             return error.QuantizedDirectoryChecksumMismatch;
         }
 
+        return index;
+    }
+
+    /// The view borrows a checkpoint worker's aligned window and must be
+    /// consumed before the next read. Never certify the serving mapping
+    /// from a private read or inherit its positive verification state.
+    pub fn decodeBorrowedEntry(self: *VerifiedReader, posting_id: u64, entry: []align(entry_alignment) const u8) !View {
+        const index = try self.verifyPrivateEntry(posting_id, entry);
+        const view = try self.reader.viewEntry(index, entry, true);
+        if (view.projections) |plane| for (0..view.count) |row| try plane.validateRow(row);
+        return view;
+    }
+
+    /// Authenticates and decodes one entry read through a maintenance-private
+    /// descriptor. A tiny synthetic one-entry directory lets the canonical
+    /// parser remain the sole authority for layout/version validation. The
+    /// returned allocation owns every slice in `view` and is bounded by one
+    /// leaf rather than the corpus.
+    pub fn decodeOwnedEntry(
+        self: *VerifiedReader,
+        alloc: Allocator,
+        posting_id: u64,
+        entry: []const u8,
+    ) !OwnedView {
+        const index = try self.verifyPrivateEntry(posting_id, entry);
         const entry_offset = std.mem.alignForward(usize, header_size, entry_alignment);
         const index_offset = std.math.add(usize, entry_offset, entry.len) catch
             return error.QuantizedDirectoryTooLarge;
@@ -1608,8 +1763,57 @@ pub const VerifiedReader = struct {
         return index < self.verification.len and self.verification[index].load(.acquire) == unknown;
     }
 
+    /// A successor can own a hot copy before verifying its own mapping.
+    /// Only the search path consumes that copy. Maintenance still verifies
+    /// the original representation independently.
+    pub fn hotSearchReady(self: *const VerifiedReader, index: usize) bool {
+        if (self.hot.limit == 0 or index >= self.verification.len) return false;
+        const slots = self.hot.slots.load(.acquire) orelse return false;
+        return slots[index].phase.load(.acquire) == .ready;
+    }
+
+    /// The usual dense frontier amortizes planning over many adjacent leaves.
+    /// On a large, partly evicted index a filtered query can still touch dozens
+    /// of nonadjacent leaves. A positional read per selected leaf avoids a
+    /// separate synchronous fault for each 4 KiB page of a verified entry.
+    pub fn acceptsFlatPlan(count: usize, probes: usize, refill: bool) bool {
+        if (count == 0 or probes < 2) return false;
+        if (count <= probes *| 8) return true;
+        // Bound the extra selection bitmap to 64 KiB. Smaller requests retain
+        // per-leaf advice and never queue for an ordered-read worker.
+        return refill and probes >= 16 and count <= 64 * 1024 * 8;
+    }
+
     pub fn canGroupColdEntry(self: *const VerifiedReader, index: usize) bool {
-        return self.mapped_checksum_reads and self.needsVerificationAt(index) and self.reader.projectionRange(index).len == 0;
+        // A published successor can inherit an authenticated scoring copy
+        // without inheriting verification of its mapping. Check the copy
+        // before touching even the projection offsets in the mapped index.
+        // This is only a hint. Eviction falls back to checked getAt.
+        return self.mapped_checksum_reads and self.needsVerificationAt(index) and
+            !self.hotSearchReady(index) and self.reader.projectionRange(index).len == 0;
+    }
+
+    // Verification survives file-cache eviction. Refill only a selected,
+    // mapped scoring plane, under the same claims as first verification.
+    // A residency miss never changes integrity or visibility state.
+    pub fn wantsOrderedRead(self: *const VerifiedReader, index: usize) bool {
+        if (self.canGroupColdEntry(index)) return true;
+        if (comptime @import("builtin").os.tag != .linux) return false;
+        if (!self.refill_evicted or !self.mapped_checksum_reads or index >= self.verification.len or
+            self.verification[index].load(.acquire) != valid or self.hotSearchReady(index) or
+            self.reader.projectionRange(index).len != 0) return false;
+        const loc = self.locationAt(index) orelse return false;
+        const limit = 1024 * 1024;
+        if (loc.len == 0 or loc.len > limit) return false;
+        return !(mappedResident(self.reader.data[@intCast(loc.offset)..][0..loc.len]) orelse true);
+    }
+
+    /// Tree traversal and adaptive follow-up probes have no complete
+    /// frontier to group. Charge advice through scoring of this leaf only.
+    pub fn adviseEvicted(self: *const VerifiedReader, index: usize) ReadHint {
+        if (!self.refill_evicted or self.needsVerificationAt(index) or !self.wantsOrderedRead(index)) return .{};
+        const entry = self.reader.entryBytes(index) catch return .{};
+        return @import("mapped_checksum_read.zig").advise(entry);
     }
 
     const Span = @import("mapped_checksum_read.zig").AdjacentSpan;
@@ -1666,6 +1870,90 @@ pub const VerifiedReader = struct {
         return @import("mapped_checksum_read.zig").advise(self.reader.data[start..end]);
     }
 
+    /// Set before publication. All directories, including those pinned by
+    /// old queries, contend for one process budget. No lock or allocation on
+    /// the normal path. Idle copies can be reclaimed across pinned generations.
+    pub fn enableHotLeaves(self: *VerifiedReader, limit: usize) void {
+        if (limit == 0 or !self.mapped_checksum_reads or self.hot.limit != 0) return;
+        self.hot.limit = limit;
+    }
+
+    /// Both mappings must still be pinned. An appended delta can reuse
+    /// exactly the same immutable base allocation. Equality of posting IDs
+    /// or offsets alone says nothing about the underlying bytes.
+    pub fn inheritHotLeaves(self: *VerifiedReader, old: *const VerifiedReader) bool {
+        if (self.hot.limit == 0 or self.hot.limit != old.hot.limit or self.hot.counter != old.hot.counter or
+            self.reader.data.ptr != old.reader.data.ptr or self.reader.data.len != old.reader.data.len or
+            self.verification.len != old.verification.len or self.hot.slots.load(.acquire) != null) return false;
+        const slots = old.hot.slots.load(.acquire) orelse return false;
+        _ = slots[0].owners.fetchAdd(1, .monotonic);
+        self.hot.slots.store(slots, .release);
+        return true;
+    }
+
+    /// Only search handles count toward promotion. Maintenance and mutation
+    /// reads must neither populate the cache nor copy from it during rebuild.
+    pub fn borrowResident(self: *VerifiedReader, index: usize, posting_id: u64, lease: *hbc_runtime.NativeLeafLease) !?View {
+        if (!self.hotSearchReady(index)) return null;
+        if (self.verification[index].load(.acquire) == corrupt) return error.QuantizedDirectoryChecksumMismatch;
+        const slots = self.hot.slots.load(.acquire) orelse return null;
+        const slot = &slots[index];
+        const view = slot.borrow(lease) orelse return null;
+        // decodeOwnedEntry authenticated this one-entry directory before
+        // publication. Check its own ID under the lease. Reading the source
+        // index here could fault pages before storage admission on every hit.
+        const encoded = slot.value.directory.encoded;
+        if (readU64(encoded, encoded.len - index_entry_size) != posting_id) {
+            lease.release();
+            lease.* = .{};
+            return error.InvalidQuantizedDirectory;
+        }
+        return view;
+    }
+
+    pub fn getSearchAt(self: *VerifiedReader, index: usize, posting_id: u64, lease: *hbc_runtime.NativeLeafLease) !View {
+        std.debug.assert(lease.ctx == null);
+        if (self.hot.limit == 0) return self.getAt(index, posting_id);
+        if (index >= self.verification.len or self.reader.indexId(index) != posting_id)
+            return error.InvalidQuantizedDirectory;
+        const state = self.verification[index].load(.acquire);
+        if (state == corrupt) return error.QuantizedDirectoryChecksumMismatch;
+        // Projection rows are independently authenticated. Never pull the
+        // entire plane into memory for a quantized search.
+        if (self.reader.projectionRange(index).len != 0) return self.getAt(index, posting_id);
+        const slot = self.hot.ensureDirectorySlot(self.verification.len, index, self.reader) orelse return self.getAt(index, posting_id);
+        switch (slot.phase.load(.acquire)) {
+            .ready => if (slot.borrow(lease)) |view| return view,
+            .seen => if (state == valid and slot.phase.cmpxchgStrong(.seen, .copying, .acq_rel, .acquire) == null) {
+                var published = false;
+                defer if (!published) {
+                    slot.phase.store(.seen, .release);
+                };
+                const entry = try self.reader.entryBytes(index);
+                const charge = HotLeaves.entryCharge(entry.len) orelse return self.getAt(index, posting_id);
+                if (!self.hot.reserve(charge, true)) return self.getAt(index, posting_id);
+                defer if (!published) self.hot.release(charge);
+                const owned = self.decodeOwnedEntry(std.heap.page_allocator, posting_id, entry) catch |err| switch (err) {
+                    error.OutOfMemory => return self.getAt(index, posting_id),
+                    else => return err,
+                };
+                slot.value = .{ .directory = owned };
+                published = true;
+                slot.borrowers = 1;
+                lease.* = slot.makeLease();
+                slot.phase.store(.ready, .release);
+                return slot.value.directory.view;
+            },
+            .cold => {
+                const result = try self.getAt(index, posting_id);
+                _ = slot.phase.cmpxchgStrong(.cold, .seen, .release, .monotonic);
+                return result;
+            },
+            .copying => {},
+        }
+        return self.getAt(index, posting_id);
+    }
+
     pub fn getAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
         return self.getAtWithAdvice(index, posting_id, false);
     }
@@ -1694,6 +1982,398 @@ pub const VerifiedReader = struct {
             try budget.pin(index + 2, try self.reader.entryBytes(index));
         };
         return view;
+    }
+};
+
+// Anonymous page-backed copies need no mlock privileges. Charge the slot
+// table as well as complete page-rounded allocations before allocating.
+// No pointer returned to a scoring thread is evicted while it is borrowed.
+const row_delta = @import("posting_row_delta.zig");
+
+/// Promotion is per immutable row snapshot, using the same global budget,
+/// lease discipline and idle LRU as the classic quantized directory.
+pub const HotRows = struct {
+    hot: HotLeaves = .{},
+    seen: std.atomic.Value(bool) = .init(false),
+
+    pub fn init(limit: usize) HotRows {
+        return .{ .hot = .{ .limit = limit } };
+    }
+
+    pub fn deinit(self: *HotRows) void {
+        self.hot.deinit(1);
+    }
+
+    pub fn borrow(self: *HotRows, source: *const row_delta.Snapshot) !?hbc_runtime.NativeLeafScanView {
+        if (self.hot.limit == 0) return null;
+        if (!self.seen.load(.monotonic)) {
+            self.seen.store(true, .monotonic);
+            return null;
+        }
+        const len = row_delta.ResidentImage.size(source) orelse return null;
+        const charge = HotLeaves.rounded(len);
+        if (charge + HotLeaves.rounded(@sizeOf(HotLeaves.Slot)) > self.hot.limit) return null;
+        const slot = self.hot.ensureSlot(1, 0) orelse return null;
+        var lease: hbc_runtime.NativeLeafLease = .{};
+        if (!slot.pin(&lease)) {
+            const phase = slot.phase.load(.acquire);
+            if (phase != .cold and phase != .seen) return null;
+            if (slot.phase.cmpxchgStrong(phase, .copying, .acq_rel, .acquire) != null) return null;
+            var published = false;
+            defer if (!published) {
+                slot.phase.store(.seen, .release);
+            };
+            if (!self.hot.reserve(charge, true)) return null;
+            defer if (!published) self.hot.release(charge);
+            const image = row_delta.ResidentImage.init(source, len) catch |err| switch (err) {
+                error.OutOfMemory => return null,
+                else => return err,
+            };
+            slot.value = .{ .rows = image };
+            slot.borrowers = 1;
+            lease = slot.makeLease();
+            published = true;
+            slot.phase.store(.ready, .release);
+        }
+        return .{ .lease = lease, .member_ids = slot.value.rows.members, .row_snapshot = slot.value.rows.snapshot, .quantized = .{ .rabit = .{} } };
+    }
+};
+
+/// Includes cached row images and reservations across live generations.
+pub fn hotLeafBytes() usize {
+    return HotLeaves.used.bytes.load(.monotonic);
+}
+
+const HotLeaves = struct {
+    const Payload = union(enum) {
+        directory: VerifiedReader.OwnedView,
+        rows: row_delta.ResidentImage,
+
+        fn charge(self: *const Payload) usize {
+            return rounded(switch (self.*) {
+                .directory => |*entry| entry.encoded.len,
+                .rows => |*rows| rows.buffer.len,
+            });
+        }
+
+        fn deinit(self: *Payload) void {
+            switch (self.*) {
+                inline else => |*payload| payload.deinit(),
+            }
+        }
+    };
+
+    const Counter = struct {
+        bytes: std.atomic.Value(usize) = .init(0),
+        mutex: std.atomic.Mutex = .unlocked,
+        first: ?*Slot = null,
+        last: ?*Slot = null,
+        // Replacing a never-reused image under pressure turns a broad scan
+        // into allocation and copy work on every leaf. Sample replacement
+        // attempts until a victim has actually paid for its promotion.
+        bypass: std.atomic.Value(u8) = .init(0),
+
+        const retry_stride = 32;
+
+        fn permitReplacement(self: *@This()) bool {
+            const remaining = self.bypass.load(.monotonic);
+            if (remaining == 0) return true;
+            _ = self.bypass.cmpxchgStrong(remaining, remaining - 1, .monotonic, .monotonic);
+            return false;
+        }
+
+        fn lock(self: *@This()) void {
+            while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn unlink(self: *@This(), slot: *Slot) void {
+            if (slot.prev) |prev| prev.next = slot.next else self.first = slot.next;
+            if (slot.next) |next| next.prev = slot.prev else self.last = slot.prev;
+            slot.next = null;
+            slot.prev = null;
+        }
+
+        // Only unborrowed copies are linked. Select a complete victim set
+        // before detaching anything. A large leaf or slot table must not
+        // flush eight smaller serving leaves and still fail admission.
+        noinline fn replace(self: *@This(), limit: usize, charge: usize) bool {
+            const width = 8;
+            var victims: [width]*Slot = undefined;
+            var count: usize = 0;
+            var reclaimed: usize = 0;
+            var detached: [width]Payload = undefined;
+            self.lock();
+            {
+                defer self.mutex.unlock();
+                const used_bytes = self.bytes.load(.monotonic);
+                const need = used_bytes -| (limit - charge);
+                // One second chance for a hit since the last sweep. A
+                // stale hot set must eventually yield to a new generation.
+                var spared: [width]*Slot = undefined;
+                var protected: usize = 0;
+                var next = self.first;
+                while (reclaimed < need and count + protected < width) {
+                    const slot = next orelse break;
+                    next = slot.next;
+                    if (slot.recent) {
+                        spared[protected] = slot;
+                        protected += 1;
+                    } else {
+                        victims[count] = slot;
+                        count += 1;
+                        reclaimed += slot.value.charge();
+                    }
+                }
+                // A single speculative promotion can push the oldest
+                // serving entry out and cause a cascade on the next scan.
+                // Check the idle tail once if it lies beyond our window.
+                // Only take it if it can replace the entire remaining set.
+                if (reclaimed < need and protected != 0 and next != null) {
+                    const newest = self.last.?;
+                    if (!newest.reused and newest.value.charge() >= need - reclaimed) {
+                        victims[count] = newest;
+                        count += 1;
+                        reclaimed += newest.value.charge();
+                    }
+                }
+                // If the entire window was hot and we have to evict
+                // from it, do not age the rest on mere inspection. Only
+                // consume second chances when they actually saved a leaf.
+                const spared_by_policy = reclaimed >= need;
+                for (spared[0..protected]) |slot| {
+                    if (reclaimed >= need) break;
+                    victims[count] = slot;
+                    count += 1;
+                    reclaimed += slot.value.charge();
+                }
+                if (reclaimed < need) return false;
+                // Reserve only the shortfall. Keep detached pages charged
+                // until freed, including any surplus over the new request.
+                // A concurrent free-space reservation may change the plan.
+                const extra = charge -| reclaimed;
+                if (self.bytes.cmpxchgStrong(used_bytes, used_bytes + extra, .monotonic, .monotonic) != null) return false;
+                if (spared_by_policy) {
+                    for (spared[0..protected]) |slot| slot.recent = false;
+                }
+                for (victims[0..count], 0..) |slot, i| {
+                    self.unlink(slot);
+                    if (!slot.reused) self.bypass.store(retry_stride - 1, .monotonic);
+                    slot.reused = false;
+                    slot.recent = false;
+                    detached[i] = slot.value;
+                    slot.phase.store(.seen, .release);
+                }
+            }
+            // Generations may retire immediately after unlock. Use only
+            // detached allocations from here on, never their former slots.
+            for (detached[0..count]) |*owned| owned.deinit();
+            if (reclaimed > charge) _ = self.bytes.fetchSub(reclaimed - charge, .monotonic);
+            return true;
+        }
+    };
+    var used: Counter = .{};
+    const Route = struct {
+        id: u64,
+        cost: ScanBytes,
+
+        fn compare(key: u64, value: Route) std.math.Order {
+            return std.math.order(key, value.id);
+        }
+    };
+
+    const Slot = struct {
+        const Phase = enum(u8) { cold, seen, copying, ready };
+        // Only slot zero owns the immutable admission table. A later
+        // search can install it after a cold first touch. Successors share
+        // both the single-flight state and the last-owner release.
+        routes: std.atomic.Value(?[*]Route) = .init(null),
+        route_retry: std.atomic.Value(u8) = .init(0),
+        owners: std.atomic.Value(usize) = .init(1), // only slot zero owns the array
+        phase: std.atomic.Value(Phase) = .init(.cold),
+        value: Payload = undefined,
+        counter: *Counter,
+        borrowers: usize = 0,
+        reused: bool = false, // protected by the counter lock
+        recent: bool = false,
+        next: ?*Slot = null,
+        prev: ?*Slot = null,
+
+        fn makeLease(self: *Slot) hbc_runtime.NativeLeafLease {
+            return .{ .ctx = self, .release_fn = drop };
+        }
+
+        fn borrow(self: *Slot, lease: *hbc_runtime.NativeLeafLease) ?View {
+            if (!self.pin(lease)) return null;
+            return self.value.directory.view;
+        }
+
+        fn pin(self: *Slot, lease: *hbc_runtime.NativeLeafLease) bool {
+            const budget = self.counter;
+            budget.lock();
+            defer budget.mutex.unlock();
+            if (self.phase.load(.acquire) != .ready) return false;
+            if (self.borrowers == 0) budget.unlink(self);
+            self.borrowers += 1;
+            self.reused = true;
+            self.recent = true;
+            lease.* = self.makeLease();
+            return true;
+        }
+
+        fn drop(raw: *anyopaque) void {
+            const self: *Slot = @ptrCast(@alignCast(raw));
+            const budget = self.counter;
+            budget.lock();
+            defer budget.mutex.unlock();
+            std.debug.assert(self.borrowers > 0);
+            self.borrowers -= 1;
+            if (self.borrowers != 0) return;
+            self.prev = budget.last;
+            if (budget.last) |tail| tail.next = self else budget.first = self;
+            budget.last = self;
+        }
+    };
+
+    limit: usize = 0,
+    counter: *Counter = &used,
+    denied_index: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    slots: std.atomic.Value(?[*]Slot) = .init(null),
+
+    fn entryCharge(len: usize) ?usize {
+        if (len > 1024 * 1024) return null;
+        return rounded(std.mem.alignForward(usize, header_size, entry_alignment) + len + index_entry_size);
+    }
+
+    fn rounded(n: usize) usize {
+        return std.mem.alignForward(usize, n, std.heap.pageSize());
+    }
+
+    fn reserve(self: *HotLeaves, charge: usize, allow_eviction: bool) bool {
+        if (charge > self.limit) return false;
+        // Bound time spent evicting small entries for a large request.
+        // First touches never displace another generation's serving leaf.
+        var n = self.counter.bytes.load(.monotonic);
+        while (true) {
+            if (charge <= self.limit -| n) {
+                n = self.counter.bytes.cmpxchgWeak(n, n + charge, .monotonic, .monotonic) orelse return true;
+            } else {
+                if (!allow_eviction or !self.counter.permitReplacement()) return false;
+                return self.counter.replace(self.limit, charge);
+            }
+        }
+    }
+
+    fn release(self: *HotLeaves, charge: usize) void {
+        _ = self.counter.bytes.fetchSub(charge, .monotonic);
+    }
+
+    fn ensureSlot(self: *HotLeaves, count: usize, index: usize) ?*Slot {
+        return self.ensureDirectorySlot(count, index, null);
+    }
+
+    // Resolve selected IDs and exact scan charges without faulting the
+    // mapped index before bandwidth admission. Only a serving touch may
+    // copy metadata. Singleton deltas already carry their charges. Bound
+    // the first-touch scan and never displace payloads to make room.
+    fn copyRoutes(self: *HotLeaves, reader: Reader) ?[*]Route {
+        const count = reader.posting_count;
+        const charge = rounded(count * @sizeOf(Route));
+        if (!self.reserve(charge, false)) return null;
+        var published = false;
+        defer if (!published) self.release(charge);
+        const index_bytes = reader.data[reader.index_offset..];
+        // On Linux skip cold indexes, including when residency is unknown.
+        // Keep the original checksum to avoid fetching a separate header page.
+        if (comptime @import("builtin").os.tag == .linux) {
+            if (!(mappedResident(index_bytes) orelse false)) return null;
+        }
+        if (Crc32.hash(index_bytes) != reader.index_checksum) return null;
+        const routes = std.heap.page_allocator.alloc(Route, count) catch return null;
+        for (routes, 0..) |*route, i| {
+            route.* = .{ .id = reader.indexId(i), .cost = reader.indexScanBytes(i) };
+        }
+        published = true;
+        return routes.ptr;
+    }
+
+    fn releaseRoutes(self: *HotLeaves, first: *Slot, count: usize) void {
+        const routes = first.routes.load(.acquire) orelse return;
+        std.heap.page_allocator.free(routes[0..count]);
+        self.release(rounded(count * @sizeOf(Route)));
+    }
+
+    fn ensureDirectorySlot(self: *HotLeaves, count: usize, index: usize, directory: ?Reader) ?*Slot {
+        if (self.slots.load(.acquire)) |ptr| {
+            if (directory) |reader| if (count > 1 and ptr[index].phase.load(.monotonic) == .seen)
+                self.tryRoutes(&ptr[0], reader);
+            return &ptr[index];
+        }
+        if (count > self.limit / @sizeOf(Slot)) return null;
+        const charge = rounded(count * @sizeOf(Slot));
+        // Remember the first denied leaf without allocating a slot table.
+        // A second request for it may reclaim idle entries from older
+        // directories even when the aggregate budget is completely full.
+        const unseen = std.math.maxInt(usize);
+        const repeated = self.denied_index.cmpxchgStrong(index, unseen, .monotonic, .monotonic) == null;
+        if (!self.reserve(charge, repeated)) {
+            _ = self.denied_index.cmpxchgStrong(unseen, index, .monotonic, .monotonic);
+            return null;
+        }
+        const slots = std.heap.page_allocator.alloc(Slot, count) catch {
+            self.release(charge);
+            return null;
+        };
+        for (slots) |*item| item.* = .{ .counter = self.counter };
+        if (self.slots.cmpxchgStrong(null, slots.ptr, .acq_rel, .acquire)) |existing| {
+            std.heap.page_allocator.free(slots);
+            self.release(charge);
+            return &existing.?[index];
+        }
+        if (directory) |reader| if (count > 1) self.tryRoutes(&slots[0], reader);
+        return &slots[index];
+    }
+
+    // One claimant per pinned table. Retry on repeated leaf accesses only,
+    // at most once per 64 opportunities. Never delay a reader for a copy.
+    fn tryRoutes(self: *HotLeaves, first: *Slot, reader: Reader) void {
+        if (first.routes.load(.acquire) != null) return;
+        // Don't contend on the retry counter for permanently ineligible tables.
+        const count = reader.posting_count;
+        if (count < 2 or count > (1024 * 1024) / index_entry_size or
+            rounded(count * @sizeOf(Route)) > self.limit / 16) return;
+        const busy = std.math.maxInt(u8);
+        const remaining = first.route_retry.load(.acquire);
+        if (remaining == busy) return;
+        if (remaining != 0) {
+            _ = first.route_retry.cmpxchgStrong(remaining, remaining - 1, .monotonic, .monotonic);
+            return;
+        }
+        if (first.route_retry.cmpxchgStrong(0, busy, .acq_rel, .acquire) != null) return;
+        defer first.route_retry.store(63, .release);
+        if (first.routes.load(.acquire) != null) return;
+        if (self.copyRoutes(reader)) |routes| first.routes.store(routes, .release);
+    }
+
+    fn deinit(self: *HotLeaves, count: usize) void {
+        const ptr = self.slots.load(.acquire) orelse return;
+        if (ptr[0].owners.fetchSub(1, .acq_rel) != 1) return;
+        const slots = ptr[0..count];
+        self.releaseRoutes(&slots[0], count);
+        var charge = rounded(slots.len * @sizeOf(Slot));
+        for (slots) |*item| if (item.phase.load(.acquire) == .ready) {
+            self.counter.lock();
+            if (item.phase.load(.acquire) != .ready) {
+                self.counter.mutex.unlock();
+                continue;
+            }
+            std.debug.assert(item.borrowers == 0);
+            self.counter.unlink(item);
+            self.counter.mutex.unlock();
+            charge += item.value.charge();
+            item.value.deinit();
+        };
+        std.heap.page_allocator.free(slots);
+        self.release(charge);
     }
 };
 
@@ -2222,6 +2902,179 @@ test "quantized directory authenticates its compact index eagerly" {
     try std.testing.expectError(error.QuantizedDirectoryIndexChecksumMismatch, Reader.init(encoded));
 }
 
+test "hot posting admission routes share only a pinned mapping and preserve both charges" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 1, 0);
+    defer writer.deinit();
+    const set = proto.RaBitQuantizedVectorSet{
+        .centroid = @constCast(&[_]f32{1}),
+        .codes = .{ .count = 1, .width = 1, .data = @constCast(&[_]u64{1}) },
+        .code_counts = @constCast(&[_]u32{1}),
+        .centroid_distances = @constCast(&[_]f32{1}),
+        .quantized_dot_products = @constCast(&[_]f32{1}),
+        .centroid_dot_products = @constCast(&[_]f32{1}),
+    };
+    for ([_]u64{ 5, 12, 99 }) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    var budget: HotLeaves.Counter = .{};
+    const page = std.heap.pageSize();
+    // Initial pressure can deny the route table while leaving room for
+    // the slots. A promoted payload then bypasses getSearchAt indefinitely.
+    {
+        var reader = try VerifiedReader.init(alloc, encoded);
+        defer reader.deinit();
+        reader.hot.counter = &budget;
+        reader.mapped_checksum_reads = true;
+        reader.enableHotLeaves(32 * page);
+        const pressure = reader.hot.limit - HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot));
+        try std.testing.expect(reader.hot.reserve(pressure, false));
+        var pin: hbc_runtime.NativeLeafLease = .{};
+        defer pin.release();
+        _ = try reader.getSearchAt(1, 12, &pin);
+        reader.hot.release(pressure);
+        _ = try reader.getSearchAt(1, 12, &pin);
+        pin.release();
+        pin = .{};
+        try std.testing.expect(reader.hotSearchReady(1));
+        try std.testing.expect(reader.residentRoutes() == null);
+        const before = budget.bytes.load(.acquire);
+        for (0..64) |_| _ = reader.resolveIndex(12);
+        try std.testing.expect(reader.residentRoutes() == null);
+        for (0..64) |_| {
+            try std.testing.expectEqual(@as(?usize, 1), reader.resolveSearchIndex(12));
+            try std.testing.expect((try reader.borrowResident(1, 12, &pin)) != null);
+            pin.release();
+            pin = .{};
+        }
+        try std.testing.expect(reader.residentRoutes() != null);
+        try std.testing.expectEqual(before + page, budget.bytes.load(.acquire));
+    }
+    try std.testing.expectEqual(@as(usize, 0), budget.bytes.load(.acquire));
+    {
+        var successor = try VerifiedReader.init(alloc, encoded);
+        defer successor.deinit();
+        successor.hot.counter = &budget;
+        successor.mapped_checksum_reads = true;
+        successor.enableHotLeaves(32 * page);
+        const slots_charge = HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot));
+        {
+            var old = try VerifiedReader.init(alloc, encoded);
+            defer old.deinit();
+            old.hot.counter = &budget;
+            old.mapped_checksum_reads = true;
+            old.enableHotLeaves(32 * page);
+            const pressure = old.hot.limit - slots_charge;
+            try std.testing.expect(old.hot.reserve(pressure, false));
+            var lease: hbc_runtime.NativeLeafLease = .{};
+            defer lease.release();
+            _ = try old.getSearchAt(1, 12, &lease);
+            try std.testing.expect(old.residentRoutes() == null);
+            try std.testing.expect(successor.inheritHotLeaves(&old));
+            old.hot.release(pressure);
+            // A reused slot can retry after pressure clears. A failed CRC
+            // must leave the original mapping and budget intact.
+            const last = encoded.len - 1;
+            encoded[last] ^= 1;
+            for (0..64) |_| _ = old.hot.ensureDirectorySlot(3, 1, old.reader);
+            encoded[last] ^= 1;
+            try std.testing.expect(old.residentRoutes() == null);
+            try std.testing.expectEqual(slots_charge, budget.bytes.load(.acquire));
+            try std.testing.expect(old.hot.reserve(pressure, false));
+            for (0..63) |_| {
+                _ = try successor.getSearchAt(1, 12, &lease);
+                try std.testing.expect(lease.ctx == null);
+            }
+            try std.testing.expect(successor.residentRoutes() == null);
+            old.hot.release(pressure);
+            const Race = struct {
+                start: std.Io.Event = .unset,
+                failed: std.atomic.Value(bool) = .init(false),
+
+                fn run(self: *@This(), reader: *VerifiedReader) void {
+                    self.start.waitUncancelable(std.testing.io);
+                    var pin: hbc_runtime.NativeLeafLease = .{};
+                    defer pin.release();
+                    _ = reader.getSearchAt(1, 12, &pin) catch {
+                        self.failed.store(true, .release);
+                        return;
+                    };
+                    // Both the mapped fallback and the newly installed
+                    // table must agree while another caller is publishing.
+                    if (reader.resolveIndex(12) != 1 or reader.resolveIndex(13) != null)
+                        self.failed.store(true, .release);
+                }
+            };
+            var race: Race = .{};
+            {
+                var threads: [8]std.Thread = undefined;
+                var started: usize = 0;
+                defer {
+                    race.start.set(std.testing.io);
+                    for (threads[0..started]) |thread| thread.join();
+                }
+                for (&threads, 0..) |*thread, i| {
+                    thread.* = try std.Thread.spawn(.{}, Race.run, .{ &race, if (i % 2 == 0) &old else &successor });
+                    started += 1;
+                }
+            }
+            try std.testing.expect(!race.failed.load(.acquire));
+            try std.testing.expect(successor.residentRoutes() != null);
+            try std.testing.expectEqual(successor.residentRoutes().?.ptr, old.residentRoutes().?.ptr);
+        }
+        const entry = try successor.reader.entryBytes(1);
+        try std.testing.expectEqual(slots_charge + page + HotLeaves.entryCharge(entry.len).?, budget.bytes.load(.acquire));
+        try std.testing.expectEqual(@as(?usize, 1), successor.resolveIndex(12));
+    }
+    try std.testing.expectEqual(0, budget.bytes.load(.acquire));
+    {
+        var successor = try VerifiedReader.init(alloc, encoded);
+        defer successor.deinit();
+        successor.hot.counter = &budget;
+        successor.mapped_checksum_reads = true;
+        successor.enableHotLeaves(32 * page);
+        {
+            var source = try VerifiedReader.init(alloc, encoded);
+            defer source.deinit();
+            source.hot.counter = &budget;
+            source.mapped_checksum_reads = true;
+            source.enableHotLeaves(32 * page);
+            try std.testing.expect(source.residentRoutes() == null);
+            var lease: hbc_runtime.NativeLeafLease = .{};
+            defer lease.release();
+            _ = try source.getSearchAt(1, 12, &lease);
+            try std.testing.expect(source.residentRoutes() != null);
+            try std.testing.expectEqual(HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot)) + page, budget.bytes.load(.acquire));
+            try std.testing.expect(successor.inheritHotLeaves(&source));
+            try std.testing.expectEqual(source.residentRoutes().?.ptr, successor.residentRoutes().?.ptr);
+        }
+        for ([_]u64{ 0, 5, 6, 12, 98, 99, 100 }) |id| {
+            try std.testing.expectEqual(successor.reader.findIndex(id), successor.resolveIndex(id));
+            inline for (.{ false, true }) |filtered| {
+                try std.testing.expectEqual(successor.reader.scanBytes(id, filtered), successor.scanBytes(id, filtered));
+            }
+        }
+        // Sharing admission metadata cannot certify a successor's payload.
+        try std.testing.expect(successor.needsVerificationAt(1));
+        encoded[successor.reader.indexOffset(1) + entry_header_size] ^= 1;
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getAt(1, 12));
+    }
+    try std.testing.expectEqual(0, budget.bytes.load(.acquire));
+    {
+        var small = try VerifiedReader.init(alloc, encoded);
+        defer small.deinit();
+        small.hot.counter = &budget;
+        small.mapped_checksum_reads = true;
+        small.enableHotLeaves(2 * page);
+        var lease: hbc_runtime.NativeLeafLease = .{};
+        defer lease.release();
+        _ = try small.getSearchAt(0, 5, &lease);
+        try std.testing.expect(small.residentRoutes() == null);
+        try std.testing.expectEqual(small.reader.scanBytes(5, true), small.scanBytes(5, true));
+    }
+    try std.testing.expectEqual(0, budget.bytes.load(.acquire));
+}
+
 test "adjacent posting hints preserve holes, verified rows, and checksum failures" {
     const alloc = std.testing.allocator;
     var writer = try Writer.init(alloc, 1, 0);
@@ -2559,6 +3412,55 @@ test "ordered posting reads widen contiguous spans without crossing a hole" {
     try std.testing.expectEqual(stats[0].bytes, stats[1].bytes);
     try std.testing.expect(stats[1].calls < stats[0].calls);
 
+    // Force a handoff at every extent. Re-enter with the same pending
+    // bitmap, but new worker and buffer ownership. Include a singleton tail.
+    {
+        const Pause = struct {
+            pub fn shouldYield(_: @This()) bool {
+                return true;
+            }
+        };
+        var sliced = try VerifiedReader.init(alloc, encoded);
+        defer sliced.deinit();
+        sliced.mapped_checksum_reads = true;
+        try sliced.enableOrderedReads();
+        var remaining = try std.DynamicBitSetUnmanaged.initFull(alloc, total);
+        defer remaining.deinit(alloc);
+        remaining.unset(total / 2);
+        var src = Source{ .dir = &sliced, .limit = VerifiedReader.ordered_limit };
+        var bytes: usize = 0;
+        var calls: usize = 0;
+        while (true) {
+            const prior = remaining.count();
+            const part = try sliced.readOrderedSlice(alloc, std.testing.io, &remaining, &src, src.limit, Pause{});
+            try std.testing.expectEqual(1, part.calls);
+            try std.testing.expect(remaining.count() < prior);
+            try std.testing.expectEqual(0, sliced.active.load(.acquire));
+            for (sliced.pending) |*claim| {
+                try std.testing.expect(claim.tryLock());
+                claim.unlock();
+            }
+            bytes += part.bytes;
+            calls += part.calls;
+            if (!part.yielded) break;
+        }
+        try std.testing.expectEqual(stats[0].bytes, bytes);
+        try std.testing.expectEqual(stats[0].calls, calls);
+        try std.testing.expectEqual(0, remaining.count());
+        for (0..total) |n| try std.testing.expectEqual(n == total / 2, sliced.needsVerificationAt(n));
+        remaining.set(total / 2);
+        // This is now the only selected entry. Use a source without a hole.
+        const Final = struct {
+            data: []const u8,
+            pub fn check(_: @This()) !void {}
+            pub fn read(self: @This(), offset: usize, out: []u8) !void {
+                @memcpy(out, self.data[offset..][0..out.len]);
+            }
+        };
+        const last = try sliced.readOrderedSlice(alloc, std.testing.io, &remaining, Final{ .data = encoded }, src.limit, Pause{});
+        try std.testing.expect(!last.yielded and last.calls == 1 and remaining.count() == 0);
+    }
+
     // With just enough scratch for the original span, a wide reader must
     // finish the short prefix, release all claims on OOM and allow retry.
     var reader = try VerifiedReader.init(alloc, encoded);
@@ -2683,6 +3585,12 @@ test "ordered posting reads coordinate eight callers and release claims on failu
     try std.testing.expectEqual(@as(u32, 2), source.calls.load(.acquire));
     for (bits) |b| try std.testing.expectEqual(@as(usize, 0), b.count());
     try std.testing.expect(reader.needsVerificationAt(2));
+    // The resident, verified entries must leave this selection without
+    // another read. An unverified hole remains eligible for verification.
+    reader.refill_evicted = true;
+    try std.testing.expect(!reader.wantsOrderedRead(0));
+    try std.testing.expect(reader.wantsOrderedRead(2));
+    try std.testing.expect(!reader.wantsOrderedRead(reader.verification.len));
     try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
     selected.set(2);
     try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
@@ -2700,6 +3608,378 @@ test "ordered posting reads coordinate eight callers and release claims on failu
     selected.set(0);
     selected.set(1);
     source.dir = &successor;
+    successor.refill_evicted = true;
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.readOrdered(alloc, io, &selected, &source));
+    try std.testing.expect(!successor.wantsOrderedRead(1));
+    try std.testing.expectEqual(0, successor.adviseEvicted(1).bytes);
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getAt(1, 2));
+}
+
+test "hot posting copies share a hard budget across generations and refuse corrupt promotions" {
+    const alloc = std.testing.allocator;
+    const dims = 16;
+    const n = 6;
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    var vectors: [n * dims]f32 = undefined;
+    for (&vectors) |*v| v.* = random.floatNorm(f32);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var set = try q.quantize(&@as([dims]f32, @splat(0.1)), &vectors, n);
+    defer set.deinit(alloc);
+    var ids = [_]u64{ 1, 2, 3, 4, 5, 6 };
+    var writer = try Writer.init(alloc, dims, 2);
+    defer writer.deinit();
+    try writer.appendWithMemberBytes(7, &set, std.mem.sliceAsBytes(&ids));
+    const data = try writer.build();
+    defer alloc.free(data);
+    ids[0] = 100;
+    var next_writer = try Writer.init(alloc, dims, 2);
+    defer next_writer.deinit();
+    try next_writer.appendWithMemberBytes(7, &set, std.mem.sliceAsBytes(&ids));
+    const next = try next_writer.build();
+    defer alloc.free(next);
+    var used: HotLeaves.Counter = .{};
+    const limit = 3 * std.heap.pageSize();
+    {
+        var successor = try VerifiedReader.init(alloc, next);
+        defer successor.deinit();
+        successor.hot.counter = &used;
+        successor.mapped_checksum_reads = true;
+        successor.enableHotLeaves(limit);
+        {
+            var old = try VerifiedReader.init(alloc, data);
+            defer old.deinit();
+            old.hot.counter = &used;
+            old.mapped_checksum_reads = true;
+            old.enableHotLeaves(limit);
+            // Maintenance verification must not count as an access.
+            _ = try old.getAt(0, 7);
+            try std.testing.expectEqual(0, used.bytes.load(.acquire));
+            var mapped_lease: hbc_runtime.NativeLeafLease = .{};
+            const mapped = try old.getSearchAt(0, 7, &mapped_lease);
+            defer mapped_lease.release();
+            const Race = struct {
+                start: std.Io.Event = .unset,
+                failed: std.atomic.Value(bool) = .init(false),
+
+                fn run(self: *@This(), reader: *VerifiedReader, expected: View) void {
+                    self.start.waitUncancelable(std.testing.io);
+                    for (0..8) |_| {
+                        var lease: hbc_runtime.NativeLeafLease = .{};
+                        defer lease.release();
+                        const actual = reader.getSearchAt(0, 7, &lease) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        if (!std.mem.eql(u64, expected.member_ids, actual.member_ids) or
+                            !std.mem.eql(u64, expected.ex_codes, actual.ex_codes))
+                            self.failed.store(true, .release);
+                    }
+                }
+            };
+            var race: Race = .{};
+            {
+                var threads: [8]std.Thread = undefined;
+                var started: usize = 0;
+                defer {
+                    race.start.set(std.testing.io);
+                    for (threads[0..started]) |thread| thread.join();
+                }
+                for (&threads) |*thread| {
+                    thread.* = try std.Thread.spawn(.{}, Race.run, .{ &race, &old, mapped });
+                    started += 1;
+                }
+            }
+            try std.testing.expect(!race.failed.load(.acquire));
+            var copied_lease: hbc_runtime.NativeLeafLease = .{};
+            const copied = try old.getSearchAt(0, 7, &copied_lease);
+            defer copied_lease.release();
+            try std.testing.expect(mapped.codes.ptr != copied.codes.ptr);
+            var identity_lease: hbc_runtime.NativeLeafLease = .{};
+            try std.testing.expectError(error.InvalidQuantizedDirectory, old.borrowResident(0, 8, &identity_lease));
+            try std.testing.expect(identity_lease.ctx == null);
+            const resident = (try old.borrowResident(0, 7, &identity_lease)).?;
+            try std.testing.expectEqual(copied.codes.ptr, resident.codes.ptr);
+            identity_lease.release();
+            try std.testing.expectEqualSlices(u64, mapped.ex_codes, copied.ex_codes);
+            try std.testing.expectEqualSlices(f32, mapped.ex_factors, copied.ex_factors);
+            try std.testing.expectEqualSlices(u64, mapped.member_ids, copied.member_ids);
+            try std.testing.expectError(error.InvalidQuantizedDirectory, old.getSearchAt(0, 9, &mapped_lease));
+            try std.testing.expect(!successor.inheritHotLeaves(&old));
+            {
+                var same = try VerifiedReader.init(alloc, data);
+                defer same.deinit();
+                same.hot.counter = &used;
+                same.mapped_checksum_reads = true;
+                same.enableHotLeaves(limit);
+                try std.testing.expect(!same.hotSearchReady(0));
+                try std.testing.expect(same.inheritHotLeaves(&old));
+                try std.testing.expect(same.hotSearchReady(0));
+                try std.testing.expect(same.needsVerificationAt(0));
+                try std.testing.expect(!same.canGroupColdEntry(0));
+                try std.testing.expect(!same.wantsOrderedRead(0));
+                var shared: hbc_runtime.NativeLeafLease = .{};
+                defer shared.release();
+                try std.testing.expectEqual(copied.codes.ptr, (try same.getSearchAt(0, 7, &shared)).codes.ptr);
+                try std.testing.expect(!same.inheritHotLeaves(&old));
+            }
+            var fresh_lease: hbc_runtime.NativeLeafLease = .{};
+            const fresh = try successor.getSearchAt(0, 7, &fresh_lease);
+            defer fresh_lease.release();
+            try std.testing.expectEqual(100, fresh.member_ids[0]);
+            try std.testing.expectEqual(fresh.codes.ptr, (try successor.getSearchAt(0, 7, &mapped_lease)).codes.ptr);
+            try std.testing.expectEqual(limit, used.bytes.load(.acquire));
+            var retained_lease: hbc_runtime.NativeLeafLease = .{};
+            const retained = try old.getSearchAt(0, 7, &retained_lease);
+            defer retained_lease.release();
+            try std.testing.expectEqual(copied.codes.ptr, retained.codes.ptr);
+            try std.testing.expectEqual(1, retained.member_ids[0]);
+            // Both readers remain alive. Only releasing both borrowers
+            // makes this copy reclaimable by the competing generation.
+            copied_lease.release();
+            copied_lease = .{};
+            try std.testing.expect(!used.replace(limit, std.heap.pageSize()));
+            retained_lease.release();
+            retained_lease = .{};
+            var other: hbc_runtime.NativeLeafLease = .{};
+            defer other.release();
+            const promoted = try successor.getSearchAt(0, 7, &other);
+            try std.testing.expect(promoted.codes.ptr != fresh.codes.ptr);
+            try std.testing.expect(!old.hotSearchReady(0));
+            try std.testing.expectEqual(100, promoted.member_ids[0]);
+            try std.testing.expectEqual(limit, used.bytes.load(.acquire));
+        }
+        // The successor has one table and one idle payload. A new
+        // generation with a two-page limit cannot allocate even a table
+        // until it has demonstrated reuse. The first touch must leave
+        // the serving generation intact.
+        {
+            var newer: HotLeaves = .{ .counter = &used, .limit = 2 * std.heap.pageSize() };
+            defer newer.deinit(1);
+            var inherited = try VerifiedReader.init(alloc, next);
+            defer inherited.deinit();
+            inherited.hot.counter = &used;
+            inherited.mapped_checksum_reads = true;
+            inherited.enableHotLeaves(limit);
+            try std.testing.expect(inherited.inheritHotLeaves(&successor));
+            try std.testing.expect(!inherited.canGroupColdEntry(0));
+            try std.testing.expect(newer.ensureSlot(1, 0) == null);
+            try std.testing.expect(successor.hotSearchReady(0));
+            try std.testing.expect(newer.ensureSlot(1, 0) != null);
+            try std.testing.expect(!successor.hotSearchReady(0));
+            try std.testing.expect(inherited.canGroupColdEntry(0));
+            try std.testing.expect(inherited.wantsOrderedRead(0));
+            var expired: hbc_runtime.NativeLeafLease = .{};
+            try std.testing.expect((try inherited.borrowResident(0, 7, &expired)) == null);
+            try std.testing.expectEqual(100, (try inherited.getAt(0, 7)).member_ids[0]);
+            try std.testing.expect(!inherited.needsVerificationAt(0));
+            try std.testing.expectEqual(newer.limit, used.bytes.load(.acquire));
+            try std.testing.expectEqual(HotLeaves.Counter.retry_stride - 1, used.bypass.load(.monotonic));
+            for (1..HotLeaves.Counter.retry_stride) |_| try std.testing.expect(!newer.reserve(std.heap.pageSize(), true));
+            try std.testing.expect(used.permitReplacement());
+        }
+        try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
+        // A promoted row snapshot must compete for the same pages as a
+        // classic scoring view, without evicting a live scoring lease.
+        {
+            const chunk = try row_delta.Chunk.build(alloc, .{ .incarnation = 71, .leaf = 7, .origin = 11 }, 12, 12, &ids, &set);
+            defer chunk.release();
+            var snapshot = try row_delta.Snapshot.init(alloc, chunk.identity, 12, 10, &.{.{ .chunk = chunk, .start = 0, .len = n }});
+            defer snapshot.deinit();
+            var rows = HotRows.init(limit);
+            rows.hot.counter = &used;
+            defer rows.deinit();
+            try std.testing.expect(try rows.borrow(&snapshot) == null);
+            try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
+            const scan = (try rows.borrow(&snapshot)).?;
+            try std.testing.expectEqual(limit, used.bytes.load(.acquire));
+            try std.testing.expectEqualSlices(u64, &ids, scan.member_ids);
+            const copy = scan.row_snapshot.?.runs[0].chunk.view;
+            try std.testing.expectEqualSlices(u64, set.ex_codes, copy.ex_codes);
+            try std.testing.expectEqualSlices(f32, set.ex_factors, copy.ex_factors);
+            var classic_lease: hbc_runtime.NativeLeafLease = .{};
+            defer classic_lease.release();
+            _ = try successor.getSearchAt(0, 7, &classic_lease);
+            try std.testing.expect(classic_lease.ctx == null);
+            try std.testing.expect(!used.replace(limit, std.heap.pageSize()));
+            scan.lease.release();
+            _ = try successor.getSearchAt(0, 7, &classic_lease);
+            try std.testing.expect(classic_lease.ctx != null);
+            try std.testing.expect(try rows.borrow(&snapshot) == null);
+        }
+        // Force reclamation independent of the retry stride left by the
+        // row victim. The corruption check must run on a fresh promotion.
+        try std.testing.expect(used.replace(limit, 2 * std.heap.pageSize()));
+        successor.hot.release(2 * std.heap.pageSize());
+        try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
+        var corrupt_lease: hbc_runtime.NativeLeafLease = .{};
+        next[entry_alignment + entry_header_size] ^= 1;
+        try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getSearchAt(0, 7, &corrupt_lease));
+        try std.testing.expectEqual(std.heap.pageSize(), used.bytes.load(.acquire));
+    }
+    try std.testing.expectEqual(0, used.bytes.load(.acquire));
+}
+
+test "hot posting admission preserves useful copies when a replacement cannot fit" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    const count = 9;
+    var cache = HotLeaves{ .counter = &budget, .limit = HotLeaves.rounded(count * @sizeOf(HotLeaves.Slot)) + count * page };
+    defer cache.deinit(count);
+    const slots = try seedHotLeaves(&cache, count, page);
+    const before = budget.bytes.load(.acquire);
+    // An allocation requiring nine evictions exceeds a single reclaim turn.
+    try std.testing.expect(!cache.reserve(cache.limit - before + 9 * page, true));
+    try std.testing.expectEqual(before, budget.bytes.load(.acquire));
+    for (slots) |*slot| try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slot.phase.load(.acquire));
+    // Two pinned entries also prevent an eight-page replacement.
+    var pins = [_]hbc_runtime.NativeLeafLease{ .{}, .{} };
+    defer for (&pins) |*pin| pin.release();
+    for (&pins, 0..) |*pin, i| try std.testing.expect(slots[i].pin(pin));
+    try std.testing.expect(!cache.reserve(cache.limit - before + 8 * page, true));
+    try std.testing.expectEqual(before, budget.bytes.load(.acquire));
+    const amount = cache.limit - before + 7 * page;
+    try std.testing.expect(cache.reserve(amount, true));
+    defer cache.release(amount);
+    try std.testing.expectEqual(cache.limit, budget.bytes.load(.acquire));
+    for (slots, 0..) |*slot, i| try std.testing.expectEqual(i < 2, slot.phase.load(.acquire) == .ready);
+}
+
+test "hot posting admission favors reused serving data over speculative copies" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    var cache = HotLeaves{ .counter = &budget, .limit = HotLeaves.rounded(3 * @sizeOf(HotLeaves.Slot)) + 3 * page };
+    defer cache.deinit(3);
+    const slots = try seedHotLeaves(&cache, 3, page);
+    const amount = cache.limit - budget.bytes.load(.acquire) + page;
+    try std.testing.expect(cache.reserve(amount, true));
+    defer cache.release(amount);
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[0].phase.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[1].phase.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[2].phase.load(.acquire));
+    try std.testing.expectEqual(cache.limit, budget.bytes.load(.acquire));
+    // Without another hit the old entry loses protection on the next turn.
+    try std.testing.expect(budget.replace(cache.limit, page));
+    defer cache.release(page);
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[0].phase.load(.acquire));
+}
+
+test "hot posting admission reclaims a speculative tail before cascading across serving leaves" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    const count = 12;
+    var cache = HotLeaves{ .counter = &budget, .limit = HotLeaves.rounded(count * @sizeOf(HotLeaves.Slot)) + count * page };
+    defer cache.deinit(count);
+    const slots = try seedHotLeaves(&cache, count, page);
+    for (slots) |*slot| {
+        slot.recent = true;
+        slot.reused = true;
+    }
+    // One new promotion evicts slot zero. Recreate an unproven entry
+    // in the same slot and let the next scan reclaim it.
+    try std.testing.expect(cache.reserve(page, true));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[0].phase.load(.acquire));
+    const storage = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(entry_alignment), page);
+    slots[0].value = .{ .directory = .{ .alloc = std.heap.page_allocator, .encoded = storage, .view = undefined } };
+    slots[0].phase.store(.ready, .release);
+    slots[0].borrowers = 1;
+    var lease = slots[0].makeLease();
+    lease.release();
+    try std.testing.expect(cache.reserve(page, true));
+    defer cache.release(page);
+    for (slots[1..]) |*slot| try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slot.phase.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slots[0].phase.load(.acquire));
+}
+
+test "hot posting admission reserves concurrent multi-leaf replacements exactly once" {
+    const page = std.heap.pageSize();
+    const count = 8;
+    const limit = HotLeaves.rounded(count * @sizeOf(HotLeaves.Slot)) + count * page;
+    var budget: HotLeaves.Counter = .{};
+    var cache = HotLeaves{ .counter = &budget, .limit = limit };
+    defer cache.deinit(count);
+    const slots = try seedHotLeaves(&cache, count, page);
+    var pin: hbc_runtime.NativeLeafLease = .{};
+    try std.testing.expect(slots[0].pin(&pin));
+    defer pin.release();
+    const Race = struct {
+        start: std.Io.Event = .unset,
+        won: std.atomic.Value(usize) = .init(0),
+        fn run(self: *@This(), counter: *HotLeaves.Counter, cap: usize, bytes: usize) void {
+            self.start.waitUncancelable(std.testing.io);
+            if (counter.replace(cap, bytes)) _ = self.won.fetchAdd(1, .monotonic);
+        }
+    };
+    var race = Race{};
+    {
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        defer {
+            race.start.set(std.testing.io);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Race.run, .{ &race, &budget, limit, 3 * page });
+            started += 1;
+        }
+    }
+    const won = race.won.load(.acquire);
+    defer cache.release(won * 3 * page);
+    try std.testing.expectEqual(2, won);
+    try std.testing.expectEqual(limit, budget.bytes.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[0].phase.load(.acquire));
+    try std.testing.expectEqual(HotLeaves.Slot.Phase.ready, slots[7].phase.load(.acquire));
+}
+
+test "hot posting admission accounts for both surplus and partial free space" {
+    const page = std.heap.pageSize();
+    var budget: HotLeaves.Counter = .{};
+    const table = HotLeaves.rounded(@sizeOf(HotLeaves.Slot));
+    for ([_]usize{ 1, 3 }) |pages| {
+        var cache = HotLeaves{ .counter = &budget, .limit = table + 3 * page };
+        {
+            defer cache.deinit(1);
+            const slot = &(try seedHotLeaves(&cache, 1, pages * page))[0];
+            const charge = (4 - pages) * page;
+            try std.testing.expect(cache.reserve(charge, true));
+            defer cache.release(charge);
+            try std.testing.expectEqual(HotLeaves.Slot.Phase.seen, slot.phase.load(.acquire));
+            try std.testing.expectEqual(table + charge, budget.bytes.load(.acquire));
+        }
+        try std.testing.expectEqual(0, budget.bytes.load(.acquire));
+    }
+}
+
+fn seedHotLeaves(cache: *HotLeaves, count: usize, bytes: usize) ![]HotLeaves.Slot {
+    for (0..count) |i| {
+        const slot = cache.ensureSlot(count, i) orelse return error.OutOfMemory;
+        if (!cache.reserve(bytes, false)) return error.OutOfMemory;
+        const storage = std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(entry_alignment), bytes) catch |err| {
+            cache.release(bytes);
+            return err;
+        };
+        slot.value = .{ .directory = .{ .alloc = std.heap.page_allocator, .encoded = storage, .view = undefined } };
+        slot.phase.store(.ready, .release);
+        slot.borrowers = 1;
+        slot.reused = i == 0;
+        slot.recent = slot.reused;
+        var lease = slot.makeLease();
+        lease.release();
+    }
+    return cache.slots.load(.acquire).?[0..count];
+}
+
+test "ordered posting refill admits bounded sparse frontiers without changing dense admission" {
+    const plan = VerifiedReader.acceptsFlatPlan;
+    try std.testing.expect(!plan(0, 64, true));
+    try std.testing.expect(!plan(25000, 1, true));
+    try std.testing.expect(!plan(25000, 15, true));
+    try std.testing.expect(!plan(25000, 512, false));
+    try std.testing.expect(plan(25000, 512, true));
+    try std.testing.expect(plan(524288, 16, true));
+    try std.testing.expect(!plan(524289, 16, true));
+    try std.testing.expect(plan(16, 2, false));
+    try std.testing.expect(plan(16, 2, true));
 }

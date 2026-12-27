@@ -131,7 +131,13 @@ export function schemaFields(table: Pick<TableStatus, "schema"> | null | undefin
   };
 }
 
-type IndexConfig = { name?: string; type?: string; embedder?: { model?: string } };
+type IndexConfig = {
+  distance_metric?: string;
+  sparse?: boolean;
+  name?: string;
+  type?: string;
+  embedder?: { model?: string };
+};
 
 function configOf(index: IndexStatus): IndexConfig {
   return (index.config ?? {}) as IndexConfig;
@@ -139,6 +145,8 @@ function configOf(index: IndexStatus): IndexConfig {
 
 /** An index a search can name, with the model a vector index embeds with. */
 export interface SearchIndex {
+  /** Only dense indexes accept a distance threshold. */
+  metric?: string;
   name: string;
   /** The name with the model beside it: "by_meaning (all-minilm)". */
   label: string;
@@ -148,8 +156,10 @@ function searchIndexes(indexes: IndexStatus[], type: string): SearchIndex[] {
   return indexes
     .filter((index) => configOf(index).type === type)
     .map((index) => {
-      const { name = "", embedder } = configOf(index);
-      return { name, label: embedder?.model ? `${name} (${embedder.model})` : name };
+      const { name = "", embedder, sparse, distance_metric } = configOf(index);
+      const metric =
+        type === "embeddings" && !sparse ? (distance_metric ?? "l2_squared") : undefined;
+      return { name, metric, label: embedder?.model ? `${name} (${embedder.model})` : name };
     })
     .filter((index) => index.name !== "")
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -256,6 +266,8 @@ export interface SearchForm {
   query: string;
   /** The vector indexes a query is run against. With none, a query is a full-text search. */
   vectorIndexes: string[];
+  /** Per-index threshold as typed, in cosine similarity or native distance. */
+  thresholds: Record<string, string>;
   /** The full-text index a query is run against. Empty is the index of the table's schema. */
   fullTextIndex: string;
   /** The fields to return, separated by commas. Empty returns every field. */
@@ -274,6 +286,7 @@ export function emptySearchForm(): SearchForm {
   return {
     query: "",
     vectorIndexes: [],
+    thresholds: {},
     fullTextIndex: "",
     fields: "",
     filter: emptyFilterGroup(),
@@ -522,11 +535,41 @@ export function projectionHint(form: SearchForm, context: SearchContext): string
   return "This table keeps large source fields. With no fields named, a result holds document keys alone.";
 }
 
+/** Cosine distance and similarity are complements. Avoid displaying
+ * rounding noise such as 0.30000000000000004 in a request preview. */
+function complement(value: number): number {
+  return Number((1 - value).toPrecision(15));
+}
+
+export function maxDistance(metric: string, text: string): number | null {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim())) return null;
+  const value = Number(text);
+  if (!Number.isFinite(Math.fround(value))) return null;
+  if (metric === "cosine") return value >= -1 && value <= 1 ? complement(value) : null;
+  if (metric === "l2_squared" && value < 0) return null;
+  return value;
+}
+
+function thresholdsOfRequest(
+  request: SearchRequest,
+  context: SearchContext
+): Record<string, string> {
+  const indexes = vectorIndexes(context.indexes);
+  return Object.fromEntries(
+    Object.entries(request.index_distance_bounds ?? {}).flatMap(([name, bound]) => {
+      const metric = indexes.find((index) => index.name === name)?.metric;
+      const distance = bound?.max_distance;
+      if (!metric || typeof distance !== "number") return [];
+      return [[name, String(metric === "cosine" ? complement(distance) : distance)]];
+    })
+  );
+}
+
 /** The request the form sends, and what it still needs before it can be sent. */
 export function requestOfForm(
   form: SearchForm,
   context: SearchContext
-): { request: SearchRequest; needs: string | null } {
+): { request: SearchRequest; needs: string | null; invalidThreshold?: true } {
   const artifacts = artifactDefaults(form, context);
   const filter = queryFromGroup(form.filter);
   const request = buildTableQueryRequest({
@@ -547,6 +590,37 @@ export function requestOfForm(
     returnArtifactMatches: artifacts?.returnMatches,
     requireSafeProjection: tableRequiresSafeProjection(context.indexes, context.table),
   });
+  if (Object.keys(form.thresholds).length) {
+    const metrics = new Map(
+      vectorIndexes(context.indexes).map(({ name, metric }) => [name, metric])
+    );
+    const bounds = new Map<string, { max_distance: number }>();
+    for (const [name, value] of Object.entries(form.thresholds)) {
+      if (!value.trim()) continue;
+      const metric = metrics.get(name);
+      if (!metric) {
+        return {
+          request,
+          needs: `The threshold for ${name} requires a dense index. Change the index selection or reset the request.`,
+          invalidThreshold: true,
+        };
+      }
+      if (!form.vectorIndexes.includes(name)) continue;
+      const distance = maxDistance(metric, value);
+      if (distance === null) {
+        const range =
+          metric === "cosine"
+            ? "a similarity from -1 to 1"
+            : metric === "l2_squared"
+              ? "a nonnegative distance"
+              : "a finite distance";
+        return { request, needs: `Enter ${range} for ${name}.`, invalidThreshold: true };
+      }
+      bounds.set(name, { max_distance: distance });
+    }
+    if (request.semantic_search && bounds.size)
+      request.index_distance_bounds = Object.fromEntries(bounds);
+  }
   const selection = searchKind(form) === "semantic" ? artifacts?.selectionError : undefined;
   return { request, needs: formProblem(form) ?? selection ?? null };
 }
@@ -590,6 +664,7 @@ export function formOfRequest(
   const form: SearchForm = {
     query: tableQueryInput(request, artifacts?.searchFields),
     vectorIndexes: strings(source.indexes),
+    thresholds: thresholdsOfRequest(request, context),
     fullTextIndex: typeof source.full_text_index === "string" ? source.full_text_index : "",
     fields: strings(source.fields).join(", "),
     filter: groupFromQuery(source.filter_query),
@@ -612,6 +687,7 @@ const REQUEST_PARAMS = [
   "q",
   "index",
   "text-index",
+  "threshold",
   "fields",
   "filter",
   "limit",
@@ -659,6 +735,10 @@ export function searchParamsOfDraft(draft: SearchDraft): URLSearchParams {
   const { form } = draft;
   params.set("q", form.query);
   for (const index of form.vectorIndexes) params.append("index", index);
+  for (const [name, value] of Object.entries(form.thresholds)) {
+    if (form.vectorIndexes.includes(name) && value.trim())
+      params.append("threshold", `${name}:${value.trim()}`);
+  }
   if (form.fullTextIndex) params.set("text-index", form.fullTextIndex);
   const fields = splitFields(form.fields);
   if (fields.length > 0) params.set("fields", fields.join(","));
@@ -716,6 +796,12 @@ export function readSearchDraft(
     form: {
       query: params.get("q") ?? "",
       vectorIndexes: params.getAll("index").filter(Boolean),
+      thresholds: Object.fromEntries(
+        params.getAll("threshold").flatMap((entry) => {
+          const at = entry.lastIndexOf(":");
+          return at > 0 ? [[entry.slice(0, at), entry.slice(at + 1)]] : [];
+        })
+      ),
       fullTextIndex: params.get("text-index") ?? "",
       fields: splitFields(params.get("fields") ?? "").join(", "),
       filter: groupFromQuery(parseJson(params.get("filter"))),
@@ -785,6 +871,7 @@ const READ_ONLY_PARTS = new Set([
   "search_before",
   "distance_under",
   "distance_over",
+  "index_distance_bounds",
   "count",
   "profile",
   "timeout_ms",

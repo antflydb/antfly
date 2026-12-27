@@ -291,7 +291,7 @@ pub fn loadEmbeddingFieldsTxn(self: Source, alloc: Allocator, doc_key: []const u
 fn loadEmbeddingFieldsFromTxn(alloc: Allocator, doc_key: []const u8, read_txn: *docstore_mod.DocStore.Txn) !?db_query_projection.EmbeddingFields {
     const prefix = try internal_keys.artifactTypePrefixAlloc(alloc, doc_key, "embedding");
     defer alloc.free(prefix);
-    var cursor = try read_txn.openCursor();
+    var cursor = try read_txn.openForwardPrefixCursor(prefix);
     defer cursor.close();
     var next = try cursor.seekAtOrAfter(prefix);
     var fields: db_query_projection.EmbeddingFields = .{};
@@ -669,6 +669,18 @@ pub const TransactionProjectionContext = struct {
     source: Source,
     read_txn: *docstore_mod.DocStore.Txn,
     artifact_catalog: ?*const index_manager_mod.IndexManager.AssetContentTypeSnapshot = null,
+
+    pub fn loader(context: *TransactionProjectionContext) db_query_projection.SpecialFieldLoader {
+        return .{
+            .ctx = context,
+            .load_chunks = loadChunkFieldValueTxnCallback,
+            .load_embeddings = loadEmbeddingFieldValueTxnCallback,
+            .open_embeddings = openEmbeddingStreamTxnCallback,
+            .load_embeddings_compact = loadEmbeddingFieldsTxnCallback,
+            .load_artifacts = loadArtifactFieldValueTxnCallback,
+            .load_seed_view = loadSeedViewTxnCallback,
+        };
+    }
 };
 
 pub fn loadChunkFieldValueTxnCallback(
@@ -738,15 +750,7 @@ pub fn projectLookupStoredBytesTxn(
     raw: []const u8,
     opts: types.LookupOptions,
 ) ![]u8 {
-    return try db_query_projection.projectLookupStoredBytes(alloc, doc_key, raw, opts, .{
-        .ctx = context,
-        .load_chunks = loadChunkFieldValueTxnCallback,
-        .load_embeddings = loadEmbeddingFieldValueTxnCallback,
-        .open_embeddings = openEmbeddingStreamTxnCallback,
-        .load_embeddings_compact = loadEmbeddingFieldsTxnCallback,
-        .load_artifacts = loadArtifactFieldValueTxnCallback,
-        .load_seed_view = loadSeedViewTxnCallback,
-    });
+    return try db_query_projection.projectLookupStoredBytes(alloc, doc_key, raw, opts, context.loader());
 }
 
 fn decodeArtifactRefIfKnownAlloc(alloc: Allocator, key: []const u8) !?types.ArtifactRef {

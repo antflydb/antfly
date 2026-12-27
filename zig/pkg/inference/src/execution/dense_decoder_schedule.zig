@@ -924,6 +924,44 @@ pub const Schedule = struct {
     pub fn nextDescriptor(self: *const Schedule) !*const ops.kernel_descriptor.Descriptor {
         return if (self.descriptors[try self.nextNodeId()]) |*descriptor| descriptor else error.DenseScheduleOrderChanged;
     }
+    /// The next two nodes, a linear and the GELU that only consumes it, as
+    /// one call (Metal: the GELU in the projection's store). Null when the
+    /// backend is not Metal or the nodes are not that pair.
+    pub fn executeLinearGelu(self: *Schedule, inputs: []const CT) !?CT {
+        if (self.backend.kind() != .metal) return null;
+        if (self.cursor > self.steps.len or self.steps.len - self.cursor < 2) return error.DenseScheduleOrderChanged;
+        const linear, const gelu = self.steps[self.cursor..][0..2].*;
+        const linear_op = (self.descriptors[linear] orelse return null).operation;
+        const gelu_op = (self.descriptors[gelu] orelse return null).operation;
+        if (linear_op != .linear or linear_op.linear.rows != 1 or gelu_op != .unary or gelu_op.unary != .gelu) return null;
+        const gelu_node = self.graph.node(gelu);
+        if (gelu_node.num_inputs != 1 or gelu_node.inputs[0] != linear) return null;
+        const node = self.graph.node(linear);
+        if (inputs.len != node.num_inputs) return error.DenseScheduleOrderChanged;
+        for (node.getInputs(), inputs) |source, value| self.values[source] = value;
+        const frame = self.frame orelse return error.DenseScheduleNotEntered;
+        const output = try frame.executePreparedLinearActivation(&self.backend, self.values, linear, @backingInt(ops.DecoderRuntimeActivationKind.gelu));
+        self.values[linear] = output;
+        self.values[gelu] = output;
+        self.cursor += 2;
+        if (self.cursor == self.steps.len) try frame.recordProgramCompletion();
+        return output;
+    }
+
+    /// Stand in for the next node, a gather over a host index input, with a
+    /// value the caller computed on the device (a pipelined step's
+    /// device-chosen token, or a position known ahead). The node's host
+    /// input is not read, so the step does not wait to reuse it.
+    pub fn supplyGather(self: *Schedule, value: CT) !void {
+        const id = try self.nextNodeId();
+        if (self.graph.node(id).op != .gather) return error.DenseScheduleOrderChanged;
+        self.values[id] = value;
+        self.cursor += 1;
+        if (self.cursor == self.steps.len) {
+            const frame = self.frame orelse return error.DenseScheduleNotEntered;
+            try frame.recordProgramCompletion();
+        }
+    }
     pub fn execute(self: *Schedule, inputs: []const CT, attention: ?*const ops.AttentionContext) !CT {
         const node = self.graph.node(try self.nextNodeId());
         if (inputs.len != node.num_inputs) return error.DenseScheduleOrderChanged;

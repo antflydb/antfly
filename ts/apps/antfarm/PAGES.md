@@ -134,7 +134,7 @@ which links to that address. Without them the header shows "Antfarm" alone.
 | `T/privacy` | Detail | Privacy |
 | `T/privacy/findings` | List (records) | Privacy findings |
 | `T/privacy/settings` | Settings | Privacy settings |
-| `T/search` | Workbench | Search |
+| `T/search` | Workbench | Search with optional per-index similarity or distance cutoffs |
 | `T/search/component` | Workbench | Search component |
 | `T/ask` | Workbench (conversation) | Ask |
 | `T/ask/pipeline` | Workbench | Answer pipeline |

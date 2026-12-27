@@ -25,7 +25,7 @@
 //! | `antfly_rgb_patch_rows_bf16` | 20x20 RGB8 patches to normalized rows; pixels past the image extent read as -1 |
 //! | `antfly_patch_position_bf16` | class row plus bilinear sample of a 32x32 learned position grid |
 //! | `antfly_patch_rotary_bf16` | in-place 2D rotary rotation of Q and K: 16 x frequencies then 16 y frequencies per 64-wide head |
-//! | `antfly_bidirectional_attention_d64_bf16` | head-dim 64 full attention, one SIMD group per (query, head), online softmax |
+//! | `antfly_bidirectional_attention_d64_bf16` | head-dim 64 full attention: 64 queries of one head per threadgroup, two threads per query, 32-key K/V tiles in threadgroup memory, online softmax |
 //! | `antfly_layer_scale_residual_bf16` | `hidden += bf16(update * gamma)` |
 //! | `antfly_erf_gelu_bf16` | in-place erf-form GELU through a five-term erf polynomial |
 //! | `antfly_merge_patch_rows_bf16` | concatenates each 2x2 patch neighborhood into one row |
@@ -110,25 +110,44 @@ pub const metal_source =
     \\    device bfloat *out [[buffer(0)]], device const bfloat *q [[buffer(1)]],
     \\    device const bfloat *k [[buffer(2)]], device const bfloat *v [[buffer(3)]],
     \\    constant PatchTransformerParams &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
-    \\    uint warp [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    \\    const uint head = tg.y * 4u + warp;
-    \\    if (head >= p.width / 64u) return;
-    \\    const uint offset = head * 64u + lane;
-    \\    const ulong at = ulong(tg.x) * p.width + offset;
-    \\    const float q0 = float(q[at]), q1 = float(q[at + 32u]);
-    \\    float maximum = -INFINITY, mass = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
-    \\    for (uint j = 0; j < p.rows; ++j) {
-    \\        const ulong i = ulong(j) * p.width + offset;
-    \\        const float score = simd_sum(fma(q0, float(k[i]), q1 * float(k[i + 32u]))) * 0.125f;
-    \\        const float next = max(score, maximum);
-    \\        const float old = exp(maximum - next), add = exp(score - next);
-    \\        acc0 = fma(add, float(v[i]), acc0 * old);
-    \\        acc1 = fma(add, float(v[i + 32u]), acc1 * old);
-    \\        mass = fma(mass, old, add);
-    \\        maximum = next;
+    \\    uint tid [[thread_index_in_threadgroup]]) {
+    \\    // 32 keys of K and V as F32, dimension d of a key at slot 2 * (d % 32) + d / 32 so the two
+    \\    // halves of a query read neighbouring words.
+    \\    threadgroup float keys[32 * 64], values[32 * 64];
+    \\    const uint head = tg.y, half_dim = tid & 1u, query = tg.x * 64u + (tid >> 1u);
+    \\    const ulong at = ulong(min(query, p.rows - 1u)) * p.width + head * 64u + half_dim * 32u;
+    \\    float qs[32], acc[32];
+    \\    for (uint d = 0; d < 32u; ++d) { qs[d] = float(q[at + d]); acc[d] = 0.0f; }
+    \\    float maximum = -INFINITY, mass = 0.0f;
+    \\    for (uint start = 0; start < p.rows; start += 32u) {
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for (uint i = tid; i < 32u * 64u; i += 128u) {
+    \\            const uint key = start + i / 64u, d = i % 64u, slot = (i / 64u) * 64u + 2u * (d % 32u) + d / 32u;
+    \\            const ulong from = ulong(key) * p.width + head * 64u + d;
+    \\            keys[slot] = key < p.rows ? float(k[from]) : 0.0f;
+    \\            values[slot] = key < p.rows ? float(v[from]) : 0.0f;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const uint count = min(32u, p.rows - start);
+    \\        for (uint j = 0; j < count; ++j) {
+    \\            threadgroup const float *kr = keys + j * 64u + half_dim, *vr = values + j * 64u + half_dim;
+    \\            float partial = 0.0f;
+    \\            for (uint d = 0; d < 32u; ++d) partial = fma(qs[d], kr[2u * d], partial);
+    \\            const float score = (partial + simd_shuffle_xor(partial, 1u)) * 0.125f;
+    \\            // The online softmax rescales only when a key raises the running peak.
+    \\            const float next = max(score, maximum), add = exp(score - next);
+    \\            if (score > maximum) {
+    \\                const float old = exp(maximum - next);
+    \\                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d] * old);
+    \\                mass = fma(mass, old, add);
+    \\            } else {
+    \\                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d]);
+    \\                mass += add;
+    \\            }
+    \\            maximum = next;
+    \\        }
     \\    }
-    \\    out[at] = bfloat(acc0 / mass);
-    \\    out[at + 32u] = bfloat(acc1 / mass);
+    \\    if (query < p.rows) for (uint d = 0; d < 32u; ++d) out[at + d] = bfloat(acc[d] / mass);
     \\}
     \\
     \\// native-program:entry antfly_layer_scale_residual_bf16

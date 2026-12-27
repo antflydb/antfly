@@ -1,0 +1,318 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+
+	jsonv2 "github.com/go-json-experiment/json"
+)
+
+// The archive contains document data and a logical replication position,
+// never credentials or physical storage. Its checksum detects accidental
+// corruption. Keep the bytes and their provenance in trusted storage.
+type tenantSnapshot struct {
+	Version      int                        `json:"version"`
+	TenantID     string                     `json:"tenant_id"`
+	TenantColumn string                     `json:"tenant_column"`
+	Source       string                     `json:"source"`
+	Cursor       TenantLogCursor            `json:"cursor"`
+	Rows         map[string]json.RawMessage `json:"rows"`
+}
+
+type tenantArchive struct {
+	Snapshot tenantSnapshot `json:"snapshot"`
+	Checksum string         `json:"sha256"`
+}
+
+var errTenantBackup = errors.New("invalid tenant backup")
+
+func validArchiveKey(part TenantPartition, key string) bool {
+	if len(key) > maxTenantDocumentKeyBytes || len(key) <= len(part.prefix) || !strings.HasPrefix(key, part.prefix) {
+		return false
+	}
+	for _, ch := range key[len(part.prefix):] {
+		if !(ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_') {
+			return false
+		}
+	}
+
+	return true
+}
+
+func validArchiveRows(part TenantPartition, s tenantSnapshot, rows map[string]json.RawMessage) bool {
+	for key, doc := range rows {
+		var fields map[string]json.RawMessage
+		var owner string
+		if !validArchiveKey(part, key) || json.Unmarshal(doc, &fields) != nil || json.Unmarshal(fields[s.TenantColumn], &owner) != nil || owner != s.TenantID {
+			return false
+		}
+		for field := range fields {
+			if field == "" || strings.HasPrefix(field, "_") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s tenantSnapshot) checksum() (string, error) {
+	if s.Version != 1 || !tenantIdentifier.MatchString(s.Source) || !tenantIdentifier.MatchString(s.TenantColumn) || s.Rows == nil || s.Cursor.Scope == "" {
+		return "", errTenantBackup
+	}
+	part, err := NewTenantPartition(s.TenantID)
+	if err != nil {
+		return "", err
+	}
+	if !validArchiveRows(part, s, s.Rows) {
+		return "", errTenantBackup
+	}
+	data, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s tenantSnapshot) encode() ([]byte, error) {
+	sum, err := s.checksum()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(tenantArchive{Snapshot: s, Checksum: sum})
+}
+
+func decodeTenantBackup(raw []byte) (*tenantArchive, error) {
+	var a tenantArchive
+	if jsonv2.Unmarshal(raw, &a, jsonv2.RejectUnknownMembers(true)) != nil {
+		return nil, errTenantBackup
+	}
+	sum, err := a.Snapshot.checksum()
+	if err != nil || sum != a.Checksum {
+		return nil, errTenantBackup
+	}
+	return &a, nil
+}
+
+// BackupTenantDocuments creates an in-memory archive of a complete
+// tenant, rejecting filtered projections and changes during pagination.
+// Publish the bytes only on success. For large streaming exports use
+// ExportTenantDocuments instead.
+func (c *AntflyClient) BackupTenantDocuments(ctx context.Context, table string, limit int) ([]byte, error) {
+	var pos *TenantExportCursor
+	s := tenantSnapshot{Version: 1, Source: table, Rows: make(map[string]json.RawMessage)}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, err := c.ExportTenantPage(ctx, table, pos, limit)
+		if err != nil {
+			return nil, err
+		}
+		if !page.WholeTenant {
+			return nil, errors.New("tenant backup requires full tenant visibility")
+		}
+		if pos == nil {
+			s.TenantID, s.TenantColumn = page.TenantID, page.TenantColumn
+			s.Cursor = TenantLogCursor{Scope: page.Scope, After: page.Head}
+		} else if page.TenantID != s.TenantID || page.TenantColumn != s.TenantColumn {
+			return nil, errTenantDelivery
+		}
+		if page.Next == "" {
+			return s.encode()
+		}
+		for k, v := range page.Rows {
+			s.Rows[k] = v
+		}
+		pos = &TenantExportCursor{Scope: page.Scope, Head: page.Head, After: page.Next}
+	}
+}
+
+// AdvanceTenantBackup returns a replacement archive through the head observed
+// by the first log read. On any error retain the original archive. Each log
+// fragment requires a current raw history grant and native replicate access.
+func (c *AntflyClient) AdvanceTenantBackup(ctx context.Context, raw []byte) ([]byte, error) {
+	a, err := decodeTenantBackup(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.streamTenantLog(ctx, a.Snapshot, nil, a.Snapshot.applyEntry); err != nil {
+		return nil, err
+	}
+	return a.Snapshot.encode()
+}
+
+// A segment ends at the first observed head even when the source keeps writing.
+func (c *AntflyClient) streamTenantLog(ctx context.Context, s tenantSnapshot, begin func(uint64) error, emit func(*TenantLogEntry) error) error {
+	var head uint64
+	var first *TenantLogEntry
+	for initial := true; initial || s.Cursor.After < head; initial = false {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := c.ReadTenantLog(ctx, s.Source, &s.Cursor)
+		if err != nil {
+			return err
+		}
+		if initial {
+			head = page.Head
+			if begin != nil {
+				if err := begin(head); err != nil {
+					return err
+				}
+			}
+		}
+		if page.Entry == nil {
+			if s.Cursor.After != head {
+				return errTenantDelivery
+			}
+			break
+		}
+		first, err = checkTenantFragment(first, page.Entry, head)
+		if err != nil {
+			return err
+		}
+		if err := emit(page.Entry); err != nil {
+			return err
+		}
+		s.Cursor.After = page.Cursor
+	}
+	if first != nil {
+		return errTenantDelivery
+	}
+	return nil
+}
+
+func checkTenantFragment(first, e *TenantLogEntry, head uint64) (*TenantLogEntry, error) {
+	if first == nil {
+		if e.Sequence != e.First || e.Last > head {
+			return nil, errTenantDelivery
+		}
+		first = e
+	} else if !sameTenantCommit(first, e) {
+		return nil, errTenantDelivery
+	}
+	if e.Sequence == e.Last {
+		return nil, nil
+	}
+	return first, nil
+}
+
+func (s *tenantSnapshot) validateEntry(e *TenantLogEntry) error {
+	part, err := NewTenantPartition(s.TenantID)
+	if err != nil || !validArchiveRows(part, *s, e.Inserts) {
+		return errTenantBackup
+	}
+	for _, k := range e.Deletes {
+		if !validArchiveKey(part, k) {
+			return errTenantBackup
+		}
+	}
+	return nil
+}
+
+func (s *tenantSnapshot) applyEntry(e *TenantLogEntry) error {
+	if err := s.validateEntry(e); err != nil {
+		return err
+	}
+	for _, k := range e.Deletes {
+		delete(s.Rows, k)
+	}
+	for k, v := range e.Inserts {
+		s.Rows[k] = v
+	}
+	s.Cursor.After = e.Sequence
+	return nil
+}
+
+type tenantRestoreRequest struct {
+	TenantID     string                     `json:"tenant_id"`
+	TenantColumn string                     `json:"tenant_column"`
+	Archive      string                     `json:"archive"`
+	Total        int                        `json:"total"`
+	Scope        string                     `json:"scope,omitempty"`
+	After        *int                       `json:"after,omitempty"`
+	Inserts      map[string]json.RawMessage `json:"inserts,omitempty"`
+}
+
+type tenantRestoreProgress struct {
+	Archive string `json:"archive"`
+	Scope   string `json:"scope"`
+	Rows    int    `json:"rows"`
+	Total   int    `json:"total"`
+	Last    string `json:"last"`
+	Head    uint64 `json:"head"`
+}
+
+// RestoreTenantDocuments loads an archive into a pristine managed tenant
+// destination. Keep that destination private through completion. Each page
+// commits with its checkpoint. Retry with the same bytes after interruption.
+func (c *AntflyClient) RestoreTenantDocuments(ctx context.Context, table string, raw []byte) (int, error) {
+	a, err := decodeTenantBackup(raw)
+	if err != nil {
+		return 0, err
+	}
+	s := a.Snapshot
+	keys := make([]string, 0, len(s.Rows))
+	const maxPage = 1 << 20
+	for key, v := range s.Rows {
+		if len(key)+len(v)+8 > maxPage {
+			return 0, errors.New("tenant backup document exceeds restore page limit")
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	req := tenantRestoreRequest{TenantID: s.TenantID, TenantColumn: s.TenantColumn, Archive: a.Checksum, Total: len(keys)}
+	rows := 0
+	var head uint64
+	for {
+		if err := ctx.Err(); err != nil {
+			return rows, err
+		}
+		var p tenantRestoreProgress
+		if err := c.tenantWork(ctx, table, "RESTORE TENANT DOCUMENTS", "restore", req, &p); err != nil {
+			return rows, err
+		}
+		if p.Scope == "" || p.Archive != a.Checksum || p.Total != len(keys) || p.Rows < 0 || p.Rows > p.Total ||
+			(p.Rows == 0 && (p.Last != "" || p.Head != 0)) || (p.Rows > 0 && (p.Last != keys[p.Rows-1] || p.Head == 0)) ||
+			req.After != nil && (p.Scope != req.Scope || p.Rows != rows+len(req.Inserts) || p.Head != head+1) {
+			return rows, errTenantDelivery
+		}
+		rows, head = p.Rows, p.Head
+		if rows == p.Total {
+			return rows, nil
+		}
+		req.Scope = p.Scope
+		req.After = &rows
+		req.Inserts = make(map[string]json.RawMessage)
+		size := 0
+		for _, key := range keys[rows:] {
+			v := s.Rows[key]
+			size += len(key) + len(v) + 8
+			if size > maxPage || len(req.Inserts) == 128 {
+				break
+			}
+			req.Inserts[key] = v
+		}
+	}
+}

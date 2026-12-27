@@ -23,6 +23,11 @@ pub const Profile = struct {
     group: u64,
     incarnation: incarnation.MetadataClusterIncarnation,
     mode: enum { provision, recover } = .recover,
+    // A cold replacement changes the peer transport generation on all
+    // three disks. Older binaries must reject this configuration.
+    voter_generation: ?[32]u8 = null,
+    /// Requires explicit activation before serving cast or routine snapshots.
+    quorum_ranked_sql: bool = false,
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,
@@ -45,7 +50,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = topology_protocol.quepaxa_online_merge_work_version;
+    pub const decoder_version = topology_protocol.tenant_writer_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };

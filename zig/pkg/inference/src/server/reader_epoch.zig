@@ -2015,7 +2015,16 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
             // The device hook owns CUDA KV bytes. Both epoch pools retain
             // logical pages without allocating a second pair of host mirrors.
-            const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+            // The device owns a Metal page's KV. Its host mirrors are read
+            // only by fallbacks, so they are mapped and left untouched rather
+            // than allocated and cleared for every page of every request.
+            // ANTFLY_READER_DISABLE_DEMAND_PAGED_KV_MIRRORS=1 restores the
+            // cleared allocations.
+            if (ctx.model.session.backend() == .metal and !platform.env.getenvBool("ANTFLY_READER_DISABLE_DEMAND_PAGED_KV_MIRRORS")) {
+                config.demand_paged_host_blocks = true;
+                config.demand_paged_min_key_bytes = 64 * 1024;
+            }
             ctx.pool = try ctx.manager.addPool(config);
             ctx.storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(ctx.allocator, config);
             errdefer ctx.storage.deinitWithBoundary(ctx.cleanup_owner.epoch());

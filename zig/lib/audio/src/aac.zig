@@ -3484,6 +3484,7 @@ pub fn visitAccessUnits(allocator: std.mem.Allocator, config_bytes: []const u8, 
     const shape = FrameShape.forFrameLength960(config.frame_length_960);
     var filtered = try collectChannelAccessUnitsAlloc(allocator, config.sample_rate, config.explicit_layout, units);
     defer filtered.deinit();
+    perf_counters.access_unit_count += filtered.units.items.len;
     if (channels == 1) {
         var decoded = try decodeFirstChannelPcmSequenceWithExpectedLayoutAllocAndShapeMaybeTrailingInfosTo(allocator, config.sample_rate, filtered.units.items, config.explicit_layout, shape, false, sink);
         defer decoded.sequence.deinit();

@@ -78,9 +78,19 @@ type corpusEntry struct {
 	MIME    string        `json:"mime_type"`
 	Locator sourceLocator `json:"locator"`
 }
+
+// The producer is a graph execution choice and is excluded from the sealed source file.
+func (r corpusRecord) unitProducer() string {
+	if r.unitsArtifact == "" {
+		return corpusUnits
+	}
+	return r.unitsArtifact
+}
+
 type corpusRecord struct {
-	ID       string         `json:"id"`
-	Document map[string]any `json:"document"`
+	unitsArtifact string
+	ID            string         `json:"id"`
+	Document      map[string]any `json:"document"`
 }
 
 func corpusMIME(name string) string {

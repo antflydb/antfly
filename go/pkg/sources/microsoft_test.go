@@ -205,6 +205,39 @@ func TestM365PublicConnectorRoundTripAndStableIdentity(t *testing.T) {
 	require.NoError(t, c.AuthorizeInventory(t.Context(), r, inventory), "authority renewal allows remote edits to a retained publication")
 }
 
+// A drive delta and a direct item GET may report different metadata even
+// when the file stays unchanged throughout discovery and acquisition.
+func TestM365AcquisitionRecoversFromStaleDeltaRevision(t *testing.T) {
+	fixture := newMicrosoftConnectorFixture(t)
+	c, r := fixture.connector, fixture.request
+	c.MicrosoftDirectHydration = true
+	transport := c.HTTPClient.Transport
+	c.HTTPClient.Transport = microsoftTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/v1.0/drives/drive/root/delta" {
+			return transport.RoundTrip(req)
+		}
+		stale := fixture.items["file"]
+		file := *stale.File
+		file.Hashes.QuickXorHash = microsoftQuickXor([]byte("old content"))
+		stale.File = &file
+		stale.Size = int64(len("old content"))
+		page := microsoftDeltaPage{
+			Value: []microsoftDriveItem{fixture.items["root"], stale},
+			Delta: "https://graph.microsoft.com/v1.0/drives/drive/root/delta?token=done",
+		}
+		raw, err := json.Marshal(page)
+		require.NoError(t, err)
+		return microsoftTestResponse(200, string(raw)), nil
+	})
+	inventory, err := c.Enumerate(t.Context(), r)
+	require.NoError(t, err)
+	require.Len(t, inventory.Objects, 1)
+	text, err := c.Read(t.Context(), r, inventory.Objects[0])
+	require.NoError(t, err)
+	require.Equal(t, "abc", string(text))
+	require.NoError(t, c.ValidateInventory(t.Context(), r, inventory))
+}
+
 func TestM365PartialInventoryAllowsAdditionsButNeverRemovals(t *testing.T) {
 	fixture := newMicrosoftConnectorFixture(t)
 	fixture.partial = true

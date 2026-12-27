@@ -2735,7 +2735,12 @@ fn completeQueryBenchmark(sql: []const u8, expected: usize, retained: usize, wid
         var page = try stream.next(137);
         defer page.deinit();
         for (page.output.rows) |row| {
-            for (row) |value| checksum += value.integer;
+            // SUM over BIGINT produces an exact NUMERIC encoded as text.
+            for (row) |value| checksum += switch (value) {
+                .integer => |n| n,
+                .string => |s| try std.fmt.parseInt(i64, s, 10),
+                else => return error.TestUnexpectedResult,
+            };
             count += 1;
         }
         if (page.exhausted) break;
@@ -2751,21 +2756,21 @@ fn completeQueryBenchmark(sql: []const u8, expected: usize, retained: usize, wid
 }
 test "native pipeline refinements benchmark complete queries" {
     if (@import("builtin").mode == .debug) return error.SkipZigTest;
-    const Case = struct { name: []const u8, sql: []const u8, rows: usize, bytes: usize = 64 * 1024 * 1024, wide: bool = false };
+    const Case = struct { name: []const u8, sql: []const u8, rows: usize, checksum: i64, bytes: usize = 64 * 1024 * 1024, wide: bool = false };
+    // The fixture projects n = 0..9999, or 0..99999 on both sides of
+    // the wide join. Compare every sample with the expected values.
     for ([_]Case{
-        .{ .name = "query_narrow_limit", .sql = "SELECT n FROM docs LIMIT 8192 OFFSET 1000", .rows = 8192 },
-        .{ .name = "query_wide_projection", .sql = "SELECT n, n + 1, n * 2, n % 7, n + 2, n - 1, n / 2, n + 3 FROM docs LIMIT 8192 OFFSET 1000", .rows = 8192 },
-        .{ .name = "query_group_projection", .sql = "SELECT n % 100 AS bucket, COUNT(*), SUM(n), SUM(n + 1) FROM docs GROUP BY n % 100 ORDER BY bucket", .rows = 100 },
-        .{ .name = "query_spilled_join", .sql = "SELECT SUM(a.n), SUM(a.c1), SUM(a.c2), SUM(a.c3), SUM(a.c4), SUM(a.c5), SUM(a.c6), SUM(a.c7), SUM(b.n), SUM(b.c1), SUM(b.c2), SUM(b.c3), SUM(b.c4), SUM(b.c5), SUM(b.c6), SUM(b.c7) FROM docs a JOIN docs b ON a.n = b.n", .rows = 1, .bytes = 16 * 1024 * 1024, .wide = true },
+        .{ .name = "query_narrow_limit", .sql = "SELECT n FROM docs LIMIT 8192 OFFSET 1000", .rows = 8192, .checksum = 41_742_336 },
+        .{ .name = "query_wide_projection", .sql = "SELECT n, n + 1, n * 2, n % 7, n + 2, n - 1, n / 2, n + 3 FROM docs LIMIT 8192 OFFSET 1000", .rows = 8192, .checksum = 313_131_008 },
+        .{ .name = "query_group_projection", .sql = "SELECT n % 100 AS bucket, COUNT(*), SUM(n), SUM(n + 1) FROM docs GROUP BY n % 100 ORDER BY bucket", .rows = 100, .checksum = 100_014_950 },
+        .{ .name = "query_spilled_join", .sql = "SELECT SUM(a.n), SUM(a.c1), SUM(a.c2), SUM(a.c3), SUM(a.c4), SUM(a.c5), SUM(a.c6), SUM(a.c7), SUM(b.n), SUM(b.c1), SUM(b.c2), SUM(b.c3), SUM(b.c4), SUM(b.c5), SUM(b.c6), SUM(b.c7) FROM docs a JOIN docs b ON a.n = b.n", .rows = 1, .checksum = 79_999_200_000, .bytes = 16 * 1024 * 1024, .wide = true },
     }) |case| {
-        var checksum: ?i64 = null;
         for (0..3) |sample| {
             const result = completeQueryBenchmark(case.sql, case.rows, case.bytes, case.wide) catch |err| {
                 std.debug.print("query benchmark {s}: {any}\n", .{ case.name, err });
                 return err;
             };
-            if (checksum) |prior| try std.testing.expectEqual(prior, result.checksum);
-            checksum = result.checksum;
+            try std.testing.expectEqual(case.checksum, result.checksum);
             std.debug.print("native_refinement {{\"case\":\"{s}\",\"rows\":{d},\"sample\":{d},\"ns\":{d},\"allocations\":{d},\"peak_bytes\":{d},\"checksum\":{d}}}\n", .{ case.name, case.rows, sample, result.ns, result.allocations, result.peak, result.checksum });
         }
     }

@@ -1722,7 +1722,16 @@ pub const EmbeddingPipeline = struct {
                     @max(if (compact_policy) batch * self.config.embedding_gemma2_dimensions * @sizeOf(f32) else 0, try session_mod.PreparedSource.hostOutputRequestBytes(batch, output_width))
                 else if (compact_policy) batch * self.config.embedding_gemma2_dimensions * @sizeOf(f32) else null,
                 .input_bytes = text_plan.input_bytes,
-                .host_preprocess_bytes = if (preprocess_permit != null) text_plan.temporary_bytes else try std.math.add(usize, try std.math.mul(usize, total, 32), text_plan.temporary_bytes),
+                .host_preprocess_bytes = try std.math.add(
+                    usize,
+                    if (preprocess_permit != null) text_plan.temporary_bytes else try std.math.add(usize, try std.math.mul(usize, total, 32), text_plan.temporary_bytes),
+                    // The Metal forward widens slices of the per-layer projection
+                    // table on the host inside the run, which cannot reserve more.
+                    if (text_session.backend() == .metal) if (session_factory.getEmbeddingGemma2Config(self.session)) |gemma2|
+                        @import("../architectures/embedding_gemma2.zig").metalProjectionSliceHostBytes(gemma2, if (compact_policy) active_rows else total)
+                    else
+                        0 else 0,
+                ),
                 .workspace_bytes = if (session_factory.getEmbeddingGemma2Config(self.session) != null)
                     try gemma_text_admission.textEncoderWorkspace(if (compact_policy) active_rows else total)
                 else
@@ -4844,9 +4853,13 @@ fn selectProjectedOutput(outputs: []Tensor, expected_dim: usize, expected_batch:
 
 test "embedding execution gate owns the supplied mutex" {
     var gate: std.atomic.Mutex = .unlocked;
+    // lockExecution reads the session to pick its lane protocol, so the
+    // session must be a real value: an undefined one is undefined behavior
+    // that optimized builds compile to a fall-through.
+    var fake = FakeProjectionSession{};
     var pipeline = EmbeddingPipeline{
         .allocator = undefined,
-        .session = undefined,
+        .session = fake.session(),
         .tok = undefined,
         .config = .{},
         .execution_lock = &gate,

@@ -1826,6 +1826,10 @@ pub fn Adapter(comptime native: type) type {
         const DocumentCursor = struct {
             session: *DB.DocumentReadSession,
             alloc: std.mem.Allocator,
+            fn countRows(ptr: *anyopaque) !?u64 {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                return self.session.countRows();
+            }
             fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !catalog.Page {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 var page = try self.session.next(alloc, limit);
@@ -1868,7 +1872,7 @@ pub fn Adapter(comptime native: type) type {
                 errdefer session.deinit();
                 const cursor = try alloc.create(DocumentCursor);
                 cursor.* = .{ .alloc = alloc, .session = session };
-                return .{ .ptr = cursor, .next = DocumentCursor.next, .close = DocumentCursor.close };
+                return .{ .ptr = cursor, .next = DocumentCursor.next, .count_rows = DocumentCursor.countRows, .close = DocumentCursor.close };
             }
             const session = try self.db.openRelationalReadSession(alloc, from, to, .{
                 .include_content_hashes = request.include_primary_digest,

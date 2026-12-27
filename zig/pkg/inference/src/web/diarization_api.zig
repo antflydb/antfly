@@ -268,7 +268,7 @@ pub fn diarizeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32,
     const model = try ready(handle);
     const samples = try audio.copyOrResample(allocator, pcm, sample_rate, model.config.sampling_rate);
     defer allocator.free(samples);
-    var live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers));
+    var live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers), null);
     defer live.deinit();
     try live.feed(samples);
     try live.finish();
@@ -304,7 +304,7 @@ pub fn openStream(allocator: std.mem.Allocator, handle: u32, profile: u32, max_s
     if (next_stream == 0) return error.StreamHandlesExhausted;
     const stream = try allocator.create(Stream);
     errdefer allocator.destroy(stream);
-    stream.* = .{ .model = model, .live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers)) };
+    stream.* = .{ .model = model, .live = try live_mod.LiveSpeakers.init(allocator, model.config, model.backend(), try profileFrom(profile), try speakerLimit(max_speakers), null) };
     const id = next_stream;
     next_stream +%= 1;
     slot.* = .{ .handle = id, .stream = stream };

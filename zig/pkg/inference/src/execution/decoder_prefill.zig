@@ -32,6 +32,20 @@ const runtime = @import("../runtime/root.zig");
 const cuda_compute = if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig") else struct {};
 const BorrowedDecodeStateRuntime = graph_mod.decode_state_runtime.BorrowedDecodeStateRuntime;
 
+/// Token count a sequence is known to reach: its prompt and the generation
+/// that follows, the latter bounded so a large output limit on a short prompt
+/// does not hold planes it may never fill. Past the bound the planes grow as
+/// they always have.
+pub const knownSequenceTokens = runtime.kv.storage_runtime.knownSequenceTokens;
+
+/// Hold, for the length of a request's first chunk, the token count its
+/// sequence is known to reach, so the Metal full-history planes are sized
+/// once. `tokens == 0` ends the hold. Other backends ignore it.
+pub fn holdKnownSequenceTokens(storage: ?*runtime.kv.storage_runtime.KvStorageRuntime, tokens: usize) void {
+    if (comptime !build_options.enable_metal) return;
+    if (storage) |owner| @import("../backends/metal_kv_storage.zig").MetalKvStorage.setPrefillBackingCapacity(owner, tokens);
+}
+
 fn inflightRows(chunk_rows: usize, speculative_k: u32) usize {
     const speculative_rows = @as(usize, @min(speculative_k, runtime.tier.memory.generation_max_speculative_k)) + 1;
     return @max(chunk_rows, speculative_rows);
@@ -48,7 +62,7 @@ pub fn idleChunkCeiling(
     const ceiling = @max(configured_ceiling, 1);
     if (backend == .cuda) {
         if (@import("gemma4_native_plan.zig").Plan.resolve(config)) |plan|
-            return @min(ceiling, plan.geometry.prefillQueryLimit());
+            return @min(ceiling, plan.geometry.idlePrefillRows());
     }
     if (backend == .metal and
         config.family == .gemma and
@@ -60,19 +74,88 @@ pub fn idleChunkCeiling(
         config.sliding_window == 512 and
         !config.gemma4_mtp_assistant)
     {
-        // The single-request budget still admits the largest affordable chunk.
+        // E4B. Activations are bounded by the chunk, not the prompt: the
+        // process peaks at 2,354 MB after a 3,482-token prompt and an image
+        // as 2,048-row chunks, 2,137 as 1,536-row chunks and 1,938 as
+        // 1,024-row chunks, and the long request takes 2,370, 2,397 and
+        // 2,420 ms against 2,416 for llama.cpp's 512-row batches. 1,536
+        // rows is the bound that keeps the request ahead. The
+        // single-request budget still admits the largest affordable chunk
+        // below this.
         if (config.hidden_size == 2560 and config.num_hidden_layers == 42 and
             config.intermediate_size == 10240 and config.num_kv_shared_layers == 18 and !config.usesMoe())
-            return @min(ceiling, 2048);
+            return @min(ceiling, metalQualifiedIdleRows(1536));
         return @min(ceiling, 512);
     }
+    // E2B on Metal takes the bound the CUDA plan uses: 1,776 MB becomes
+    // 1,509 for 14 ms of a 920 ms request, 45 ms ahead of llama.cpp.
+    if (backend == .metal and gemma4E2bGeometry(config))
+        return @min(ceiling, metalQualifiedIdleRows(@import("gemma4_native_plan.zig").Geometry.idle_prefill_rows));
     // Gemma4 E2B CUDA evidence currently selects the fixed 512-row schedule.
     // A forced 2051-row pass triggered a >2 GiB deferred-free drain, while
     // balanced 411-row and 513-row candidates were both slower. Keep the
     // fingerprint-specific winner until a new plan is promoted by paired E2E
     // evidence.
-    if (backend == .cuda and
-        config.family == .gemma and
+    if (backend == .cuda and gemma4E2bGeometry(config)) return @min(ceiling, 512);
+    // Resident A4B on Metal: chunks within the grouped device routes (896
+    // rows); a 2048-row chunk selects its routes on the host instead.
+    if (backend == .metal and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(config)) return @min(ceiling, 896);
+    return ceiling;
+}
+
+/// Prompt length from which E2B and E4B on Metal prefill in 512-row
+/// chunks. At that depth the KV planes are most of the process and the
+/// chunk's activations (about 190 MB of plan slots at E2B's 1,024 rows, 420
+/// at E4B's 1,536) are what put its peak over llama.cpp's. At 130,901
+/// tokens the peak falls from 1,609-1,766 MB to 1,519 on E2B and from
+/// 3,345-3,469 to 2,933 on E4B (llama.cpp: 1,401 and 2,751); prefill takes
+/// 62.2 s against 57.4-57.6 and 130.5 against 122.7 (llama.cpp's requests:
+/// 77.8 and 142.3 s).
+pub const metal_deep_prompt_tokens: usize = 65536;
+pub const metal_deep_prompt_rows: usize = 512;
+
+/// `idleChunkCeiling` for a known prompt: a deep prompt on a qualified
+/// E2B or E4B geometry on Metal takes `metal_deep_prompt_rows`.
+/// `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS` overrides both.
+pub fn idleChunkCeilingForPrompt(
+    backend: runtime.kv.pool.BackendKind,
+    config: gpt_arch.Config,
+    configured_ceiling: usize,
+    prompt_tokens: usize,
+) usize {
+    const ceiling = idleChunkCeiling(backend, config, configured_ceiling);
+    if (backend != .metal or prompt_tokens < metal_deep_prompt_tokens) return ceiling;
+    if (platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") != null) return ceiling;
+    if (!gemma4E2bGeometry(config) and !gemma4E4bGeometry(config)) return ceiling;
+    return @min(ceiling, metal_deep_prompt_rows);
+}
+
+/// Whether a model's greedy steps screen its Q6_K head through a Q4_0 copy
+/// by default on Metal (`MetalPolicy.greedy_head_screen`): E4B's geometry,
+/// where the exhaustive head put its short request 1.1% behind llama.cpp's
+/// and the 360 MB copy puts it 2.2% ahead, and E2B's, where the 216 MB copy
+/// takes 7 to 15 ms off a request. Not the MTP assistant.
+pub fn metalGreedyHeadScreenByDefault(config: gpt_arch.Config) bool {
+    return gemma4E4bGeometry(config) or gemma4E2bGeometry(config);
+}
+
+/// Whether a request goes without that copy (`MetalCompute.holdGreedyHeadScreen`):
+/// the prompts that take the 512-row chunks, where the copy would put the
+/// context-limit peak 20% over llama.cpp's instead of 7%.
+pub fn metalPromptHoldsGreedyHeadScreen(prompt_tokens: usize) bool {
+    return prompt_tokens >= metal_deep_prompt_tokens;
+}
+
+fn gemma4E4bGeometry(config: gpt_arch.Config) bool {
+    return config.family == .gemma and config.hasPle() and config.num_attention_heads == 8 and
+        config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.global_head_dim == 512 and
+        config.sliding_window == 512 and !config.gemma4_mtp_assistant and config.hidden_size == 2560 and
+        config.num_hidden_layers == 42 and config.intermediate_size == 10240 and
+        config.num_kv_shared_layers == 18 and !config.usesMoe();
+}
+
+fn gemma4E2bGeometry(config: gpt_arch.Config) bool {
+    return config.family == .gemma and
         config.hidden_size == 1536 and
         config.num_hidden_layers == 35 and
         config.num_attention_heads == 8 and
@@ -84,14 +167,15 @@ pub fn idleChunkCeiling(
         config.num_kv_shared_layers == 20 and
         config.sliding_window == 512 and
         config.hasPle() and
-        !config.gemma4_mtp_assistant)
-    {
-        return @min(ceiling, 512);
-    }
-    // Resident A4B on Metal: chunks within the grouped device routes (896
-    // rows); a 2048-row chunk selects its routes on the host instead.
-    if (backend == .metal and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(config)) return @min(ceiling, 896);
-    return ceiling;
+        !config.gemma4_mtp_assistant;
+}
+
+/// Rows an idle scheduler gives one prefill chunk of a qualified Gemma 4
+/// geometry on Metal. `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS=2048`
+/// restores the larger chunk; an explicit request chunk is not bounded by
+/// either.
+fn metalQualifiedIdleRows(measured: usize) usize {
+    return @max(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") orelse measured, 1);
 }
 
 /// Resolve the native physical row bound for text and prepared embeddings.
@@ -521,6 +605,9 @@ pub const ChunkRequest = struct {
     selection_gpu_oracle: bool = false,
     exact_repeat_probe: bool = false,
     exact_repeat_calls: ?*usize = null,
+    /// Set on a request's first chunk: the token count the sequence is known
+    /// to reach, or 0.
+    kv_backing_tokens: usize = 0,
 };
 pub const ChunkOutcome = union(enum) { complete: Output, retry_chunk_size: usize };
 
@@ -728,6 +815,9 @@ pub const PromptRequest = struct {
     scheduler_chunk_rows: usize,
     speculative_k: u32,
     sampled_ring_qualified: bool,
+    /// Tokens the request may generate after this prompt; sizes the
+    /// full-history KV planes once instead of growing them a chunk at a time.
+    output_tokens: usize = 0,
 
     pub fn compiledOutputIntent(self: PromptRequest, final: bool) Runtime.CompiledChunk.Intent {
         if (!final) return .kv_only;
@@ -810,6 +900,7 @@ pub const PromptPlan = struct {
                 .selection_gpu_oracle = gpu_oracle,
                 .exact_repeat_probe = self.exact_repeat_probe,
                 .exact_repeat_calls = exact_repeat_calls,
+                .kv_backing_tokens = if (attempt.start == 0) knownSequenceTokens(prompt.prompt_tokens, prompt.output_tokens) else 0,
             },
         };
     }
@@ -827,21 +918,59 @@ fn frameGroupsFit(mask: ?[]const u8, rows: usize, limit: usize) !bool {
     return true;
 }
 
+fn spansFit(spans: ?[]const [2]u32, limit: usize) bool {
+    for (spans orelse return true) |span| if (span[1] - span[0] > limit) return false;
+    return true;
+}
+
+/// The square mask of visible spans: a query inside `[first, end)` sees every
+/// row of it. For a backend that does not take the spans.
+fn spansVisibilityMask(allocator: std.mem.Allocator, spans: []const [2]u32, rows: usize) ![]u8 {
+    const bytes = try @import("../architectures/gemma4_multimodal.zig").frameVisibilityMaskBytes(rows);
+    const mask = try allocator.alloc(u8, bytes);
+    @memset(mask, 0);
+    for (spans) |span| {
+        if (span[0] >= span[1] or span[1] > rows) {
+            allocator.free(mask);
+            return error.InvalidPreparedPrompt;
+        }
+        for (span[0]..span[1]) |query| @memset(mask[query * rows + span[0] ..][0 .. span[1] - span[0]], 1);
+    }
+    return mask;
+}
+
 /// Keep a frame's mutually visible patch rows in one forward pass. The
 /// published KV prefix contains every future peer that this chunk can read.
-fn nextEmbeddingWindow(window: *FixedWindow, limit: usize, frame_mask: ?[]const u8) !?FixedWindow.Chunk {
+fn nextEmbeddingWindow(window: *FixedWindow, limit: usize, frame_mask: ?[]const u8, spans: ?[]const [2]u32) !?FixedWindow.Chunk {
     window.limit = limit;
-    if (frame_mask) |mask| {
-        const n = window.query_rows;
-        const end = window.processed + @min(limit, n - window.processed);
-        if (end < n) {
-            var cut = end;
+    const n = window.query_rows;
+    const end = window.processed + @min(limit, n - window.processed);
+    if (end < n) {
+        var cut = end;
+        if (frame_mask) |mask| {
             while (cut > window.processed and mask[(cut - 1) * n + end] != 0) cut -= 1;
-            if (cut == window.processed) return error.InvalidPreparedPrompt;
-            window.limit = cut - window.processed;
         }
+        if (spans) |runs| for (runs) |span| {
+            if (span[0] < cut and span[1] > cut) cut = @max(span[0], window.processed);
+        };
+        if (cut == window.processed) return error.InvalidPreparedPrompt;
+        window.limit = cut - window.processed;
     }
     return window.next();
+}
+
+test "span prefill windows end before a span they would split" {
+    const spans = [_][2]u32{.{ 1, 4 }};
+    try std.testing.expect(spansFit(&spans, 3));
+    try std.testing.expect(!spansFit(&spans, 2));
+    var window = try FixedWindow.init(5, 0, 3);
+    try std.testing.expectEqual(@as(usize, 1), (try nextEmbeddingWindow(&window, 3, null, &spans)).?.end);
+    try std.testing.expectEqual(@as(usize, 4), (try nextEmbeddingWindow(&window, 3, null, &spans)).?.end);
+    try std.testing.expect((try nextEmbeddingWindow(&window, 3, null, &spans)).?.final);
+    const mask = try spansVisibilityMask(std.testing.allocator, &spans, 5);
+    defer std.testing.allocator.free(mask);
+    const expected = [_]u8{ 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectEqualSlices(u8, &expected, mask);
 }
 
 test "frame prefill windows retain future peers at the query boundary" {
@@ -849,9 +978,9 @@ test "frame prefill windows retain future peers at the query boundary" {
     try std.testing.expect(try frameGroupsFit(&mask, 5, 3));
     try std.testing.expect(!try frameGroupsFit(&mask, 5, 2));
     var window = try FixedWindow.init(5, 0, 3);
-    try std.testing.expectEqual(@as(usize, 1), (try nextEmbeddingWindow(&window, 3, &mask)).?.end);
-    try std.testing.expectEqual(@as(usize, 4), (try nextEmbeddingWindow(&window, 3, &mask)).?.end);
-    try std.testing.expect((try nextEmbeddingWindow(&window, 3, &mask)).?.final);
+    try std.testing.expectEqual(@as(usize, 1), (try nextEmbeddingWindow(&window, 3, &mask, null)).?.end);
+    try std.testing.expectEqual(@as(usize, 4), (try nextEmbeddingWindow(&window, 3, &mask, null)).?.end);
+    try std.testing.expect((try nextEmbeddingWindow(&window, 3, &mask, null)).?.final);
 }
 
 pub const CompiledPromptPlan = struct { chunk_rows: usize, bounded_swa: bool };
@@ -1026,8 +1155,15 @@ pub const Runtime = struct {
     }
 
     pub fn prepareChunkWindow(self: *Runtime, request: PromptRequest, chunk_rows: usize) void {
-        self.state.configureKvMaxInflightTokens(inflightRows(chunk_rows, request.speculative_k), self.forward.context.cb.kind() == .metal and
-            request.prefilled_tokens == 0 and decoder_storage.ringRequestEligible(request.route.storage, request.sampled_ring_qualified));
+        const context = self.forward.context;
+        const allow = switch (context.cb.kind()) {
+            .metal => decoder_storage.ringRequestEligible(request.route.storage, request.sampled_ring_qualified),
+            // The device storage keeps a sliding layer's window only.
+            .cuda => !request.selected_kv and !request.checkpoint and !request.has_draft and !request.has_prompt_cache and
+                decoder_storage.cudaWindowEligible(context.gpt_config.*, request.route.storage, context.kv_dtype orelse .f32),
+            else => false,
+        };
+        self.state.configureKvMaxInflightTokens(inflightRows(chunk_rows, request.speculative_k), allow and request.prefilled_tokens == 0);
     }
 
     /// Post-forward selected-KV maintenance is shared by eager and scheduled
@@ -1288,6 +1424,10 @@ pub const Runtime = struct {
         prepared_rows: ?@import("resident_rows.zig").Rows = null,
         total_sequence_length: usize,
         output: Intent,
+        /// On a request's first chunk, the token count its sequence is known
+        /// to reach; 0 otherwise.
+        kv_backing_tokens: usize = 0,
+        visible_spans: ?[]const [2]u32 = null,
 
         pub const Intent = enum { kv_only, last_logits, greedy_token };
     };
@@ -1334,7 +1474,7 @@ pub const Runtime = struct {
         var inherited = if (supplied_cleanup == null and cleanup_operation != null) try cleanup_operation.?.retainCleanupEpoch() else null;
         defer if (inherited) |*epoch| epoch.release();
         const cleanup = @import("cleanup_context.zig").Context{ .boundary = supplied_cleanup orelse if (inherited) |*epoch| epoch else null, .operation = cleanup_operation };
-        var output = (forward_fn(&self.forward.context, cache, request.token_ids, 1, request.total_sequence_length, &context, .{ .prepared_rows = request.prepared_rows, .output_intent = switch (request.output) {
+        var output = (forward_fn(&self.forward.context, cache, request.token_ids, 1, request.total_sequence_length, &context, .{ .prepared_rows = request.prepared_rows, .kv_backing_tokens = request.kv_backing_tokens, .visible_spans = request.visible_spans, .output_intent = switch (request.output) {
             .kv_only => .kv_only,
             .last_logits => .last_logits,
             .greedy_token => .greedy_token,
@@ -1376,19 +1516,32 @@ pub const Runtime = struct {
     pub fn preparePromptState(self: *Runtime, request: PromptStateRequest) !void {
         const config = self.forward.context.gpt_config.*;
         const cb = self.forward.context.cb;
-        if (request.fresh_cuda_capacity and cb.kind() == .cuda and self.forward.context.kv_dtype == .f16 and
+        if (cb.kind() == .cuda and self.forward.context.kv_dtype == .f16 and
             !request.has_prompt_cache and !request.prompt_cache_enabled and !request.has_draft and
             !request.speculation_requested and request.prefilled_tokens == 0 and self.state.total_tokens == 0 and
             self.state.sequence_id == null and self.state.isPaged() and self.state.kvSlidingWindowTokens() == null and
             self.state.cudaPagedKvReplayCapacityTokens() == null and
             platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RESERVE_PREFILL_KV", true))
         {
-            if (decoder_routes.cudaE4bPrefillKvCapacity(config, request.prompt_tokens, request.generated_tokens, if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.nativePrefillContextTokens(cb) orelse 32768 else 32768)) |capacity| {
+            if (if (request.fresh_cuda_capacity) decoder_routes.cudaE4bPrefillKvCapacity(config, request.prompt_tokens, request.generated_tokens, if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.nativePrefillContextTokens(cb) orelse 32768 else 32768) else null) |capacity| {
                 var execution_scope = try self.setup_execution.acquireScope();
                 defer if (execution_scope) |*scope| scope.deinit();
                 const limit = std.mem.alignForward(usize, request.prompt_tokens + @as(usize, @intCast(request.generated_tokens)), 16);
                 try self.state.reserveFreshCudaKvCapacity(capacity, limit);
                 std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, capacity });
+            } else if (request.generated_tokens > 0 and decoder_storage.cudaWindowConfig(config) and
+                decoder_storage.cudaWindowEnabled() and !decoder_storage.slidingTrimForced())
+            {
+                // Admission budgets a global layer once at the request's
+                // length; growing it by doubling keeps every retired plane
+                // until the sequence is released.
+                var execution_scope = try self.setup_execution.acquireScope();
+                defer if (execution_scope) |*scope| scope.deinit();
+                const limit = std.mem.alignForward(usize, request.prompt_tokens + @as(usize, @intCast(request.generated_tokens)), 16);
+                if (limit <= config.max_position_embeddings) {
+                    try self.state.reserveFreshCudaKvCapacity(limit, limit);
+                    std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, limit });
+                }
             }
         }
         try self.resetRecurrentPrompt();
@@ -1467,6 +1620,11 @@ pub const Runtime = struct {
         route: EmbeddingRoute = .prepared_last_row,
         attention_mask: ?[]const u8 = null,
         frame_visibility_on_sliding_layers: bool = false,
+        /// Runs `[first, end)` of rows that see each other on sliding-window
+        /// layers, for a backend that applies them in its own prefill
+        /// attention. A backend that declines gets them as a square mask on
+        /// the sliding layers. Not with `attention_mask`.
+        visible_spans: ?[]const [2]u32 = null,
         positions: ?[]const u32 = null,
         visual_mask: ?[]const bool = null,
         deepstack_embeddings: ?[]const f32 = null,
@@ -1485,17 +1643,45 @@ pub const Runtime = struct {
         return @import("invocation_observation.zig").callContextOperation(&self.forward.context, .prefill, @This().runEmbeddingsOwnedUnobserved, .{ self, request });
     }
 
-    fn runEmbeddingsOwnedUnobserved(self: *Runtime, request: EmbeddingRequest) !Output {
+    fn runEmbeddingsOwnedUnobserved(self: *Runtime, given: EmbeddingRequest) !Output {
+        var request = given;
         if (request.plan.output_intent == .kv_only or (request.route == .ordinary_last_row and request.plan.output_intent != .last_logits)) return error.InvalidPreparedPrompt;
+        if (request.visible_spans != null and request.attention_mask != null) return error.InvalidPreparedPrompt;
+        const cb = self.forward.context.cb;
+        // Spans the backend applies leave the attention contexts causal; spans
+        // it declines become the square mask on the sliding layers.
+        var spans_on_backend = false;
+        defer if (spans_on_backend) {
+            _ = cb.decoderRuntimeSetPrefillVisibleSpans(&.{});
+        };
+        var spans_mask: ?[]u8 = null;
+        defer if (spans_mask) |mask| self.forward.context.allocator.free(mask);
+        if (request.visible_spans) |spans| {
+            if (spans.len == 0) {
+                request.visible_spans = null;
+            } else if (self.usesCompiledEmbeddings(request.route)) {
+                // The whole-model runtime takes the spans with each chunk.
+                debugGenerationStage("prefill visible spans on the compiled runtime count={d}", .{spans.len});
+            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
+                spans_on_backend = true;
+                debugGenerationStage("prefill visible spans on backend count={d}", .{spans.len});
+            } else {
+                spans_mask = try spansVisibilityMask(self.forward.context.allocator, spans, request.sequence_length);
+                request.attention_mask = spans_mask;
+                request.frame_visibility_on_sliding_layers = true;
+                request.visible_spans = null;
+                debugGenerationStage("prefill visible spans as mask count={d}", .{spans.len});
+            }
+        }
         const original = request.owner.* orelse return error.InvalidPreparedPrompt;
         request.owner.* = null;
-        const cb = self.forward.context.cb;
         const embeddings = if (request.ensure_device_resident) try cb.ensureDeviceResidentOwned(original) else original;
         var owned = true;
         errdefer if (owned) cb.free(embeddings);
         if (self.usesCompiledEmbeddings(request.route)) {
             if (request.plan.output_intent.capturesHidden() or request.attention_mask != null or request.positions != null or request.visual_mask != null or request.deepstack_embeddings != null or request.token_ids.len != request.sequence_length) return error.UnsupportedPreparedRows;
             const rows = if (request.plan.chunk_rows == 0) compiled_embedding_chunk_limit else @min(compiled_embedding_chunk_limit, request.plan.chunk_rows);
+            if (!spansFit(request.visible_spans, rows)) return error.MemoryBudgetExceeded;
             owned = false;
             defer cb.free(embeddings);
             return self.runEmbeddingChunks(embeddings, request, rows);
@@ -1507,7 +1693,7 @@ pub const Runtime = struct {
         {
             const rows = nativeChunkRows(cb, self.forward.context.gpt_config.*, request.sequence_length, request.plan.chunk_rows);
             if (rows) |bounded_rows| if (request.sequence_length > bounded_rows) {
-                if (!try frameGroupsFit(request.attention_mask, request.sequence_length, bounded_rows))
+                if (!try frameGroupsFit(request.attention_mask, request.sequence_length, bounded_rows) or !spansFit(request.visible_spans, bounded_rows))
                     return error.MemoryBudgetExceeded;
                 owned = false;
                 defer cb.free(embeddings);
@@ -1549,7 +1735,7 @@ pub const Runtime = struct {
             if (mask.len != try std.math.mul(usize, request.sequence_length, request.sequence_length))
                 return error.InvalidPreparedPrompt;
         }
-        while (try nextEmbeddingWindow(&window, rows, request.attention_mask)) |chunk| {
+        while (try nextEmbeddingWindow(&window, rows, request.attention_mask, request.visible_spans)) |chunk| {
             if (cb.execution_control) |active| try active.check();
             const count = chunk.rows();
             const end = chunk.total_end;
@@ -1563,6 +1749,7 @@ pub const Runtime = struct {
                     .prepared_rows = .{ .source = cb, .tensor = part, .rows = count, .width = config.hidden_size },
                     .total_sequence_length = end,
                     .output = if (!chunk.final) .kv_only else if (request.plan.output_intent.isGreedy()) .greedy_token else .last_logits,
+                    .visible_spans = request.visible_spans,
                 }, self.forward.graph_cache.?, graph_mod.execution.graphForwardCompiledModelOutputWithInputs);
                 if (chunk.final) return result;
                 continue;
@@ -3192,6 +3379,56 @@ test "prefill compact Native vocabulary rows match full head at unequal actual q
     try @import("../ops/media_residency_test.zig").onNative(CompiledPrefillFixture.populate, checkBatchLastHeadRows);
 }
 
+test "the greedy head's Q4_0 screen is E2B's and E4B's default and long prompts go without it" {
+    var e4b = gpt_arch.Config{
+        .family = .gemma,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .sliding_window = 512,
+        .ple_hidden_size = 2560,
+    };
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(e4b));
+    e4b.hidden_size = 2560;
+    e4b.num_hidden_layers = 42;
+    e4b.intermediate_size = 10240;
+    e4b.num_kv_shared_layers = 18;
+    try std.testing.expect(metalGreedyHeadScreenByDefault(e4b));
+    var assistant = e4b;
+    assistant.gemma4_mtp_assistant = true;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(assistant));
+    const e2b = gpt_arch.Config{
+        .family = .gemma,
+        .hidden_size = 1536,
+        .num_hidden_layers = 35,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 1,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .intermediate_size = 6144,
+        .shared_layer_intermediate_size = 12288,
+        .num_kv_shared_layers = 20,
+        .sliding_window = 512,
+        .ple_hidden_size = 256,
+    };
+    try std.testing.expect(metalGreedyHeadScreenByDefault(e2b));
+    var e2b_assistant = e2b;
+    e2b_assistant.gemma4_mtp_assistant = true;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b_assistant));
+    // Another Gemma width keeps the exhaustive head.
+    var other = e2b;
+    other.hidden_size = 2816;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(other));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e2b, 2048, metal_deep_prompt_tokens));
+    // The hold starts where the 512-row chunks do.
+    try std.testing.expect(!metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens - 1));
+    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens));
+    try std.testing.expect(metalPromptHoldsGreedyHeadScreen(130901));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens));
+    try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, metal_deep_prompt_tokens - 1));
+}
+
 test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     const gemma4_target = gpt_arch.Config{
         .family = .gemma,
@@ -3207,7 +3444,9 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     e4b.num_hidden_layers = 42;
     e4b.intermediate_size = 10240;
     e4b.num_kv_shared_layers = 18;
-    try std.testing.expectEqual(@as(usize, 2048), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 1536), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, 31934));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e4b, 4096, 130901));
     try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
     try std.testing.expectEqual(
         @as(usize, 512),
@@ -3243,6 +3482,13 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
         @as(usize, 256),
         idleChunkCeiling(.cuda, gemma4_e2b_cuda, 256),
     );
+    // The same geometry on Metal takes the bound E4B does.
+    try std.testing.expectEqual(@as(usize, 1024), idleChunkCeiling(.metal, gemma4_e2b_cuda, 2048));
+    try std.testing.expectEqual(@as(usize, 1024), idleChunkCeilingForPrompt(.metal, gemma4_e2b_cuda, 2048, metal_deep_prompt_tokens - 1));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, gemma4_e2b_cuda, 2048, metal_deep_prompt_tokens));
+    try std.testing.expectEqual(@as(usize, 256), idleChunkCeilingForPrompt(.metal, gemma4_e2b_cuda, 256, 130901));
+    try std.testing.expectEqual(idleChunkCeiling(.cuda, gemma4_e2b_cuda, 2048), idleChunkCeilingForPrompt(.cuda, gemma4_e2b_cuda, 2048, 130901));
+    try std.testing.expectEqual(@as(usize, 256), idleChunkCeiling(.metal, gemma4_e2b_cuda, 256));
     try std.testing.expectEqual(
         @as(usize, 2048),
         idleChunkCeiling(.metal, .{ .family = .gemma }, 2048),
@@ -3265,4 +3511,12 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
         @as(usize, 2048),
         idleChunkCeiling(.metal, assistant, 2048),
     );
+}
+
+test "a sequence's known size bounds the generation it reserves for" {
+    try std.testing.expectEqual(@as(usize, 20 + 64), knownSequenceTokens(20, 64));
+    try std.testing.expectEqual(@as(usize, 20 + 1024), knownSequenceTokens(20, 32_768));
+    try std.testing.expectEqual(@as(usize, 127_680 + 64), knownSequenceTokens(127_680, 64));
+    try std.testing.expectEqual(@as(usize, 127_680 + 15_960), knownSequenceTokens(127_680, 100_000));
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), knownSequenceTokens(std.math.maxInt(usize), 8));
 }

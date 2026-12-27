@@ -14,7 +14,7 @@ the same stage model.
 - `retrievers` is a map of named ranked sources: `text`, `semantic`, `graph_metric` and
   `traverse`. It absorbs `full_text_search`, `full_text_index`, `semantic_search`,
   `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`,
-  `distance_over` and `graph_metric`. A retriever may start from another retriever's
+  `distance_over`, `index_distance_bounds` and `graph_metric`. A retriever may start from another retriever's
   results, so graph traversals can feed fusion.
 - `fusion` replaces `merge_config`; global `source_ranking` becomes the same object.
 - `rerank` is an ordered list of stages: graph metric blends, cross-encoder models and
@@ -144,6 +144,12 @@ The global endpoint also composes inputs: `source` (`union`, `overlay`, `saved`)
 and equal weights (`docs/plans/composed-query-sources.md`).
 
 ### Hierarchy children
+
+Unit navigation can pin `artifact` or follow `index_alias` to the selected
+extraction root. Preserve that constraint when lowering to navigation. A filter
+after pagination cannot recover skipped rows. The virtual hierarchy graph
+exposes the physical producer as `c.artifact` on a containment edge. Use a
+physical name for comparisons. See [pipeline migrations](artifact-pipeline-migrations.md).
 
 `hierarchy.children` is already a separate operation that shares the `/query` route:
 
@@ -289,7 +295,7 @@ Each named retriever produces one ranked list. With one retriever, fusion does n
 | Kind | Replaces | Fields |
 |---|---|---|
 | `text` | `full_text_search`, `full_text_index`, scoring clauses of `query` | `query` (a scoring tree: `match`, `match_phrase`, `multi_match`, `fuzzy`, `autocomplete`, `query_string`, `bool.should` with boosts), `index` |
-| `semantic` | `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` | `index` (one), `text` or `vector`, `template`, `k`, `effort`, `max_distance`, `min_distance` |
+| `semantic` | `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over`, `index_distance_bounds` | `index` (one), `text` or `vector`, `template`, `k`, `effort`, `max_distance`, `min_distance` |
 | `graph_metric` | `graph_metric` | `index`, `metric`, `k`, `seed_nodes`, `freshness` |
 | `traverse` | new | `index`, `start`, `edge_types`, `direction`, `max_depth`, `score` (`inverse_depth`, `edge_weight`, `path_cost`) |
 
@@ -546,7 +552,7 @@ planner's selection rule.
 | `filter_query`, `exclusion_query` | `query.bool.filter`, `query.bool.must_not` |
 | `filter_prefix` | `query` `prefix` on `_id` |
 | `full_text_search`, `full_text_index` | `retrievers.<name>.text` |
-| `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` | `retrievers.<name>.semantic` |
+| `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over`, `index_distance_bounds` | `retrievers.<name>.semantic` |
 | `graph_metric` | `retrievers.<name>.graph_metric` |
 | `merge_config`, `source_ranking` | `fusion` |
 | `graph_metric_rerank`, `reranker` | `rerank` stages |
@@ -649,7 +655,7 @@ forbidden-field check.
 Implemented:
 
 - `retrievers`: `text` (one or several lists, each with an optional index),
-  `semantic` (one shared query text per request; per-index `k`), `graph_metric`, and
+  `semantic` (shared text, template and effort, independent `k`, `min_distance` and `max_distance`), `graph_metric`, and
   `traverse`, which runs before fusion from another retriever's list, including another
   traversal (1 / (1 + path distance)), and keeps the request's membership filter.
 - `traverse` retrievers on a multi-shard table run at the coordinator
@@ -672,6 +678,12 @@ Implemented:
   `$graph.<name>`, `execution.timeout_ms`/`profile`, `_id` prefix predicates.
 - `_hierarchy.parent`/`level`/`artifact` predicates ordered by `_hierarchy.position`
   read units and members; `group_by.field` collapses on `_hierarchy.source|unit`.
+- Semantic retrievers bind optional strict distances to the selected dense index
+  before worker dispatch. A bound restricts individual neighbors before parent
+  grouping, nested match collection and fusion. An omitted endpoint is open,
+  including when another retriever sets it. Legacy requests can use
+  `index_distance_bounds` or the existing global `distance_under` and
+  `distance_over` fields. See the [hybrid search guide](../guides/hybrid-search.mdx).
 - `reachable` and `similar` membership predicates in `query` (and anywhere else a
   structured filter is accepted: `filter_query`, `exclusion_query`, retriever `filter`,
   `_list_filters`). Both lower to a `doc_id` leaf (or `match_none`) under the request's
@@ -680,6 +692,9 @@ Implemented:
   a new leaf kind: `reachable` is same-table BFS reachability from `start.keys` within
   `max_depth` hops (cross-table edge endpoints never match); `similar` is an exact
   range scan of a dense index (`search_effort: 1.0`, every active vector), not top-k.
+  On chunk indexes the predicate admits a parent, so other chunks under that
+  parent remain eligible. Member reads without shared document numbers apply
+  the combined request and list predicate against parent identities.
   `similar.text` is embedded into `vector` at public admission with the index's own
   embedder; storage has none of its own and rejects a bare `text` leaf. Exceeding the
   traversal or range-scan work budget fails the request rather than truncating the

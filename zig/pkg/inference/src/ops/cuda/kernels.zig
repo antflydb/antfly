@@ -1748,7 +1748,92 @@ const GqaFlashPrefillRequest = struct {
     wide_single_kv: bool = false,
 };
 
-const Q16FlashPrefill = enum {
+/// Causal prefill chunks the grouped flash kernels take: one sequence of 512
+/// rows or more whose keys end at its last row, F16 key and value rows of
+/// width 256 or 512 (contiguous or in 16-row pages), no mask or bias.
+/// Shorter chunks keep their kernels: short prompts' continuations were
+/// qualified on them.
+pub fn groupedFlashPrefillEligible(r: *const GqaAttentionRequest) bool {
+    return r.q_seq_len >= 512 and groupedFlashPrefillLayout(r);
+}
+
+/// Spans of one prompt must be ordered, non-empty and disjoint.
+pub fn visibleSpansOrdered(spans: []const [2]u32) bool {
+    var previous: u32 = 0;
+    for (spans) |span| {
+        if (span[0] >= span[1] or span[0] < previous) return false;
+        previous = span[1];
+    }
+    return spans.len <= std.math.maxInt(u16);
+}
+
+/// The layouts the grouped flash kernels take for a causal chunk at any
+/// length (visible spans need every chunk).
+pub fn groupedFlashPrefillLayout(r: *const GqaAttentionRequest) bool {
+    const row_bytes = r.num_kv_heads *| r.head_dim *| @sizeOf(u16);
+    return r.batch == 1 and r.q_seq_len >= 2 and (r.head_dim == 256 or r.head_dim == 512) and
+        r.num_kv_heads != 0 and r.num_heads % r.num_kv_heads == 0 and
+        r.format == 2 and r.value_format == 2 and r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0 and
+        r.key_row_bytes == row_bytes and r.base_key_row_bytes == row_bytes and r.value_row_bytes == row_bytes and
+        r.kv_position_offset == 0 and r.kv_seq_len == r.query_position_offset + r.q_seq_len and
+        r.total_sequence_len == r.kv_seq_len and r.physical_token_capacity != 0 and
+        (r.block_table.ptr == 0 or r.page_size_tokens == 16) and
+        (r.block_table.ptr != 0 or r.physical_token_capacity >= r.kv_seq_len);
+}
+
+test "grouped flash prefill takes long causal F16 chunks of width 256 or 512 only" {
+    const row = 2 * 512 * 2;
+    var r = GqaAttentionRequest{
+        .dst = .{},
+        .q = .{},
+        .k = .{},
+        .v = .{},
+        .batch = 1,
+        .q_seq_len = 2048,
+        .kv_seq_len = 32048,
+        .num_heads = 16,
+        .num_kv_heads = 2,
+        .head_dim = 512,
+        .query_position_offset = 30000,
+        .total_sequence_len = 32048,
+        .key_row_bytes = row,
+        .base_key_row_bytes = row,
+        .value_row_bytes = row,
+        .page_size_tokens = 16,
+        .format = 2,
+        .value_format = 2,
+        .physical_token_capacity = 32048,
+    };
+    try std.testing.expect(groupedFlashPrefillEligible(&r));
+    r.q_seq_len = 511;
+    r.query_position_offset = 32048 - 511;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.q_seq_len = 2048;
+    r.query_position_offset = 30000;
+    r.format = 1;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.format = 2;
+    r.mask_len = 32048 * 32048;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.mask_len = 0;
+    r.head_dim = 128;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    r.head_dim = 512;
+    r.kv_seq_len = 40000;
+    r.total_sequence_len = 40000;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    // Visible spans take short chunks too.
+    r.kv_seq_len = 32048;
+    r.total_sequence_len = 32048;
+    r.q_seq_len = 300;
+    r.query_position_offset = 32048 - 300;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r) and groupedFlashPrefillLayout(&r));
+    try std.testing.expect(visibleSpansOrdered(&.{ .{ 2, 6 }, .{ 6, 9 } }));
+    try std.testing.expect(!visibleSpansOrdered(&.{ .{ 2, 6 }, .{ 5, 9 } }));
+    try std.testing.expect(!visibleSpansOrdered(&.{.{ 4, 4 }}));
+}
+
+pub const Q16FlashPrefill = enum {
     off,
     hd256,
     hd256_all_lengths,
@@ -3036,6 +3121,17 @@ pub const KernelModule = struct {
     /// kernels. The resident-expert runtime sets it (`routedTileMinRows`).
     routed_tile_min_rows: usize = 256,
     q16_flash_prefill: Q16FlashPrefill = .off,
+    /// Grouped-query flash attention for widths 256 and 512
+    /// (`unmasked_gqa_flash.zig`): causal prefill chunks of 512 rows and up
+    /// on F16 pages (`groupedFlashPrefillEligible`), and unmasked callers.
+    grouped_flash: @import("unmasked_gqa_flash.zig").Module = .{},
+    grouped_flash_prefill_enabled: bool = false,
+    /// Visible spans (`setPrefillVisibleSpans`): a count, then disjoint
+    /// (first, end) prompt positions whose rows see each other on
+    /// sliding-window prefill attention. Every sliding-window prefill chunk
+    /// takes the grouped flash kernels while they are set; empty when none.
+    prefill_visible_spans: buffer_mod.DeviceBuffer = .{},
+    prefill_visible_span_launches: usize = 0,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
     gqa_score_prework_mode: GeneratedGqaScorePreworkMode = .automatic,
@@ -3053,6 +3149,11 @@ pub const KernelModule = struct {
     paged_prefill_state: enum { cold, ready, disabled } = .disabled,
     gqa_prefill_flash_e4b_smem_functions: [2]driver_mod.CUfunction = .{ null, null },
     gqa_attention_decode_f16_warp_stage1_f32: driver_mod.CUfunction = null,
+    /// The staged KV-group schedule of the same split decode: one CTA per KV
+    /// head and chunk stages each key and value tile in shared memory once
+    /// for all of that KV head's query heads.
+    gqa_attention_decode_f16_staged_group_stage1_f32: driver_mod.CUfunction = null,
+    f16_staged_group_decode_enabled: bool = false,
     f16_gqa_warp_split_enabled: bool = false,
     f16_mqa_warp_split_enabled: bool = false,
     f16_gqa16_warp_split_enabled: bool = false,
@@ -4403,6 +4504,9 @@ pub const KernelModule = struct {
         loaded.gqa_score_prework_consumer_mode = gqa_score_prework_consumer_mode;
         loaded.gliner25_attention = gliner25_attention;
         loaded.f16_gqa_warp_split_enabled = ctx.info.compute_major == 8 and ctx.info.compute_minor == 9 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_F16_WARP_SPLIT", false);
+        // `cp.async` needs SM 8.0.
+        loaded.f16_staged_group_decode_enabled = ctx.info.compute_major >= 8 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_STAGED_GROUP_DECODE", true);
+        loaded.grouped_flash_prefill_enabled = ctx.info.compute_major >= 8 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GROUPED_FLASH_PREFILL", true);
         return loaded;
     }
 
@@ -4462,6 +4566,9 @@ pub const KernelModule = struct {
 
     pub fn unload(self: *KernelModule, ctx: *context_mod.CudaContext) void {
         self.memorilla_program.deinit(ctx);
+        self.grouped_flash.deinit(ctx);
+        if (self.prefill_visible_spans.ptr != 0) self.prefill_visible_spans.free(ctx);
+        self.prefill_visible_spans = .{};
         self.memorilla_tiled_prefill_unavailable = false;
         if (self.paged_prefill_program.function(.causal) != null or self.paged_prefill_program.pending_modules[0] != null)
             self.paged_prefill_program.deinit(ctx);
@@ -4508,6 +4615,7 @@ pub const KernelModule = struct {
             self.gqa_prefill_flash_e4b_smem_functions = .{ null, null };
             self.f16_gqa_warp_split_enabled = false;
             self.f16_mqa_warp_split_enabled = false;
+            self.f16_staged_group_decode_enabled = false;
             self.f16_warp_split_used = false;
             self.gliner25_attention = @splat(null);
         }
@@ -11430,6 +11538,15 @@ pub const KernelModule = struct {
         };
     }
 
+    /// Whether a paged F16 request is taken by one of the sixteen-query-head
+    /// flash prefill kernels under `profile` (the automatic dispatch with that
+    /// Q16 scope). Callers that need the flash kernel, and would rather keep
+    /// their own path than a slower paged one, ask before they launch.
+    pub fn q16FlashPrefillTakes(self: *const KernelModule, ctx: *const context_mod.CudaContext, r: *const GqaAttentionRequest, profile: Q16FlashPrefill) bool {
+        if (self.gqa_prefill_profile != .automatic or self.q16FlashFunction(r.head_dim) == null) return false;
+        return profile.select(flashPrefillRequest(ctx, r, false)) != null;
+    }
+
     fn q16FlashFunction(self: *const KernelModule, head_dim: usize) driver_mod.CUfunction {
         return if (head_dim == 256) self.gqa_attention_prefill_flash_sm121_q16_hd256_f32 else self.gqa_attention_prefill_flash_sm121_q16_hd512_f32;
     }
@@ -11508,6 +11625,52 @@ pub const KernelModule = struct {
         return true;
     }
 
+    /// A causal prefill chunk on F16 key and value rows through the grouped
+    /// flash kernels. Scores are divided by sqrt(width), as every paged
+    /// attention kernel of this ABI does.
+    fn launchGroupedFlashPrefill(self: *KernelModule, ctx: *context_mod.CudaContext, r: *const GqaAttentionRequest) !bool {
+        const storage = try std.math.mul(usize, r.physical_token_capacity, r.key_row_bytes);
+        if (r.k.len < storage or r.v.len < storage) return false;
+        if (r.block_table.ptr != 0 and r.block_count < (std.math.divCeil(usize, r.kv_seq_len, 16) catch unreachable)) return false;
+        const query_bytes = try std.math.mul(usize, try std.math.mul(usize, r.q_seq_len, r.num_heads * r.head_dim), @sizeOf(f32));
+        return self.grouped_flash.run(ctx, .{
+            .out = try r.dst.borrowRange(0, query_bytes),
+            .q = try r.q.borrowRange(0, query_bytes),
+            .k = try r.k.borrowRange(0, storage),
+            .v = try r.v.borrowRange(0, storage),
+            .table = if (r.block_table.ptr != 0) try r.block_table.borrowRange(0, r.block_count * @sizeOf(u32)) else null,
+            .rows = r.q_seq_len,
+            .keys = r.kv_seq_len,
+            .heads = r.num_heads,
+            .kv_heads = r.num_kv_heads,
+            .dim = r.head_dim,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(r.head_dim))),
+            .causal = true,
+            .query_offset = r.query_position_offset,
+            .window = r.sliding_window,
+            .spans = if (self.prefill_visible_spans.ptr != 0 and r.sliding_window != 0) self.prefill_visible_spans else null,
+        });
+    }
+
+    /// Set (or, empty, clear) the visible spans. False when they are not
+    /// ordered, non-empty and disjoint; none are kept then.
+    pub fn setPrefillVisibleSpans(self: *KernelModule, ctx: *context_mod.CudaContext, allocator: std.mem.Allocator, spans: []const [2]u32) !bool {
+        if (self.prefill_visible_spans.ptr != 0) self.prefill_visible_spans.free(ctx);
+        self.prefill_visible_spans = .{};
+        if (spans.len == 0) return true;
+        if (!visibleSpansOrdered(spans)) return false;
+        const words = try allocator.alloc(u32, 1 + 2 * spans.len);
+        defer allocator.free(words);
+        words[0] = @intCast(spans.len);
+        for (spans, 0..) |span, i| words[1 + 2 * i ..][0..2].* = span;
+        var buffer = try buffer_mod.DeviceBuffer.alloc(ctx, words.len * @sizeOf(u32));
+        errdefer buffer.free(ctx);
+        try buffer.copyFromHost(ctx, std.mem.sliceAsBytes(words));
+        try ctx.synchronize();
+        self.prefill_visible_spans = buffer;
+        return true;
+    }
+
     pub fn launchGqaAttentionDecodeTurboquantF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -11516,6 +11679,18 @@ pub const KernelModule = struct {
         if (r.head_dim > 512 or r.key_row_bytes == 0 or r.base_key_row_bytes == 0 or r.value_row_bytes == 0 or r.base_key_row_bytes > r.key_row_bytes) return error.CudaKernelUnavailable;
         const q_count = try r.preflight(.paged);
         if (q_count == 0) return .{ .kind = .none };
+        // Visible spans change which keys a sliding-window prefill row sees;
+        // only the grouped flash kernels read them, so such a chunk takes
+        // them at any length or fails, never a kernel that would ignore them.
+        const spans_apply = self.prefill_visible_spans.ptr != 0 and r.q_seq_len > 1 and r.sliding_window != 0;
+        if (spans_apply) {
+            if (!groupedFlashPrefillLayout(r) or !try self.launchGroupedFlashPrefill(ctx, r)) return error.UnsupportedVisibleSpans;
+            self.prefill_visible_span_launches += 1;
+            return .{ .kind = .prefill_flash_f16_sm89 };
+        }
+        if (self.grouped_flash_prefill_enabled and groupedFlashPrefillEligible(r)) {
+            if (try self.launchGroupedFlashPrefill(ctx, r)) return .{ .kind = .prefill_flash_f16_sm89 };
+        }
 
         const splitk_online_launch = try self.launchGqaAttentionDecodeSplitkOnlineSm89F32(ctx, r);
         if (splitk_online_launch == .decode_splitk_online_sm89) {
@@ -12413,6 +12588,21 @@ pub const KernelModule = struct {
             (head_dim == 256 or head_dim == 512) and format == 2 and value_format == 2;
     }
 
+    /// Whether a selected F16 warp split decode runs the staged KV-group
+    /// schedule: two, four or eight query heads to a KV head of width 256 or
+    /// 512, with at least 16 CTAs (a CTA per KV head and chunk). Fewer CTAs
+    /// leave the device idle and the per-head schedule's grid is wider. The
+    /// partials and stage two are the same.
+    pub fn f16StagedGroupDecodeSelected(self: *const KernelModule, num_heads: usize, num_kv_heads: usize, head_dim: usize, chunk_count: usize) bool {
+        if (!self.f16_staged_group_decode_enabled or self.gqa_attention_decode_f16_staged_group_stage1_f32 == null) return false;
+        if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or (head_dim != 256 and head_dim != 512)) return false;
+        if (num_kv_heads * chunk_count < staged_group_decode_min_ctas) return false;
+        const group = num_heads / num_kv_heads;
+        return group == 2 or group == 4 or group == 8;
+    }
+
+    pub const staged_group_decode_min_ctas: usize = 16;
+
     pub fn turbo3SplitDecodeEligible(self: *const KernelModule, num_kv_heads: usize, head_dim: usize, key_row_bytes: usize, base_key_row_bytes: ?usize) bool {
         return self.gqa_attention_decode_turbo3_split_stage1_f32 != null and
             self.gqa_attention_decode_turboquant_split_stage2_f32 != null and
@@ -12449,7 +12639,13 @@ pub const KernelModule = struct {
         chunk_count: usize,
     ) driver_mod.Error!bool {
         const warp_f16 = self.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, format, value_format);
-        const stage1 = if (warp_f16)
+        // The staged schedule copies 16-byte pieces of the rows and reads the
+        // query as F32 vectors.
+        const staged_group = warp_f16 and self.f16StagedGroupDecodeSelected(num_heads, num_kv_heads, head_dim, chunk_count) and
+            q.ptr % 16 == 0 and k.ptr % 16 == 0 and v.ptr % 16 == 0 and key_row_bytes % 16 == 0 and value_row_bytes % 16 == 0;
+        const stage1 = if (staged_group)
+            self.gqa_attention_decode_f16_staged_group_stage1_f32.?
+        else if (warp_f16)
             self.gqa_attention_decode_f16_warp_stage1_f32.?
         else if (format == 1)
             self.gqa_attention_decode_turbo3_split_stage1_f32 orelse return false
@@ -12498,10 +12694,10 @@ pub const KernelModule = struct {
             .chunk_count = try toU32(chunk_count),
         };
         var stage1_params = launch_abi.fieldsFor("TQ_SPLIT_STAGE1", &stage1_arguments);
-        try launch2d(stage1, ctx, num_heads, chunk_count, if (warp_f16 or head_dim <= 256) 256 else 512, &stage1_params);
+        try launch2d(stage1, ctx, if (staged_group) num_kv_heads else num_heads, chunk_count, if (warp_f16 or head_dim <= 256) 256 else 512, &stage1_params);
         if (warp_f16 and !self.f16_warp_split_used) {
             self.f16_warp_split_used = true;
-            std.log.info("cuda_f16_warp_split: status=active query_heads={d} kv_heads={d} head_dim={d}", .{ num_heads, num_kv_heads, head_dim });
+            std.log.info("cuda_f16_warp_split: status=active query_heads={d} kv_heads={d} head_dim={d} schedule={s}", .{ num_heads, num_kv_heads, head_dim, if (staged_group) "staged-group" else "warp" });
         }
 
         var dst_ptr = dst.ptr;
@@ -23378,6 +23574,36 @@ test "CUDA F16 GQA prefill identity-page contract is explicit and bounded" {
     );
 }
 
+test "SM121 Q16 Flash serves every chunk of a 262,144-token context" {
+    const Kind = cuda_kernel_renderer.FlashPrefillKernelKind;
+    for ([_]usize{ 4096, 7947, 31775, 262144 }) |total| {
+        const rows: usize = if (total % 2048 == 0) 2048 else total % 2048;
+        var request: GqaFlashPrefillRequest = .{
+            .base = .{ .batch = 1, .q_seq_len = rows, .kv_seq_len = total, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .mask_len = 0, .bias_mode = 0, .key_row_bytes = 4096, .base_key_row_bytes = 4096, .value_row_bytes = 4096, .block_count = 0, .page_size_tokens = 16, .format = 2, .value_format = 2, .physical_token_capacity = std.mem.alignForward(usize, total, 16), .block_table_present = false, .decode_scalars_present = false },
+            .compute_major = 12,
+            .compute_minor = 1,
+            .query_position_offset = total - rows,
+            .kv_position_offset = 0,
+            .sliding_window = 1024,
+            .total_sequence_len = total,
+        };
+        try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, Q16FlashPrefill.both.select(request).?);
+        request.base.head_dim = 512;
+        request.base.num_kv_heads = 2;
+        request.base.key_row_bytes = 2048;
+        request.base.base_key_row_bytes = 2048;
+        request.base.value_row_bytes = 2048;
+        request.sliding_window = 0;
+        try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, Q16FlashPrefill.both.select(request).?);
+        // One token past the window is not a chunk of this schedule.
+        request.total_sequence_len = 262144 + rows;
+        request.base.kv_seq_len = 262144 + rows;
+        request.query_position_offset = 262144;
+        request.base.physical_token_capacity = 262144 + 2048;
+        try std.testing.expect(Q16FlashPrefill.both.select(request) == null);
+    }
+}
+
 test "SM121 Q16 Flash requires explicit head scope and packed causal page geometry" {
     var request: GqaFlashPrefillRequest = .{
         .base = .{ .batch = 1, .q_seq_len = 2048, .kv_seq_len = 2048, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .mask_len = 0, .bias_mode = 0, .key_row_bytes = 4096, .base_key_row_bytes = 4096, .value_row_bytes = 4096, .block_count = 128, .page_size_tokens = 16, .format = 2, .value_format = 2, .physical_token_capacity = 4096, .block_table_present = true, .decode_scalars_present = false },
@@ -25736,6 +25962,9 @@ test "paged causal prefill on CUDA preserves logical masking and output bounds" 
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     module.gqa_prefill_profile = .mma;
+    // These cases qualify the paged MMA image; the grouped flash kernels,
+    // which take eligible chunks by default, have their own tests.
+    module.grouped_flash_prefill_enabled = false;
     try checkPagedCausalPrefillFixture(&ctx, &module, 8, 2049, 0);
     try checkPagedCausalPrefillFixture(&ctx, &module, 16, 189, 3840);
 }
@@ -25951,6 +26180,9 @@ test "CUDA causal paged tiles at head dim 256 match the 64-row paged prefill ima
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     module.gqa_prefill_profile = .mma;
+    // These cases qualify the paged MMA image; the grouped flash kernels,
+    // which take eligible chunks by default, have their own tests.
+    module.grouped_flash_prefill_enabled = false;
     const allocator = std.testing.allocator;
     const heads = 16;
     const kv_heads = 4;
@@ -26472,6 +26704,32 @@ test "F16 warp split decode admits only independently enabled head groups" {
     module.gqa_attention_decode_turboquant_split_stage2_f32 = @ptrFromInt(1);
     module.gqa_attention_decode_f16_warp_stage1_f32 = null;
     try std.testing.expect(!module.f16WarpSplitSelected(8, 2, 256, 2, 2));
+}
+
+test "the staged KV-group F16 split decode takes two, four or eight query heads to a KV head on a wide enough grid" {
+    var module: KernelModule = undefined;
+    module.f16_staged_group_decode_enabled = true;
+    module.gqa_attention_decode_f16_staged_group_stage1_f32 = @ptrFromInt(1);
+    // A4B's sliding and global layers, E2B's, E4B's.
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(16, 8, 256, 16));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(16, 2, 512, 128));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(8, 1, 512, 128));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(8, 2, 256, 8));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(8, 2, 512, 32));
+    // E2B's windowed layer and a short E2B request: eight CTAs keep the
+    // per-head grid of 64.
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 1, 256, 8));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 1, 512, 8));
+    // Sixteen heads to one, one to one, and other widths keep the warp schedule.
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(16, 1, 512, 128));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 8, 256, 128));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 2, 128, 128));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 0, 256, 128));
+    module.f16_staged_group_decode_enabled = false;
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(16, 2, 512, 128));
+    module.f16_staged_group_decode_enabled = true;
+    module.gqa_attention_decode_f16_staged_group_stage1_f32 = null;
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(16, 2, 512, 128));
 }
 
 test "CUDA GQA request preserves dense scalar and physical paged preflight contracts" {

@@ -454,7 +454,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     const n = request.seq_len;
     const kh = request.key_heads;
     const vh = request.value_heads;
-    if (n == 0 or kh == 0 or vh == 0 or vh % kh != 0 or n > 65535 or kh > 256 or vh > 256 or !std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidTensorShape;
+    if (n == 0 or kh == 0 or vh == 0 or vh % kh != 0 or kh > 256 or vh > 256 or n > @import("gated_delta.zig").maxPrefixTokens((2 * kh + vh) * 128) or !std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidTensorShape;
     // An initialized, independently funded page already has the exact
     // history, recurrent matrix and immutable side weights accepted by the
     // device packet. Send one real page; the scalar head and KV operations
@@ -628,7 +628,7 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
     const n = request.rows;
     const kh = request.key_heads;
     const vh = request.value_heads;
-    if (n == 0 or kh == 0 or vh == 0 or vh % kh != 0 or n > 65535 or kh > 256 or vh > 256 or !std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidTensorShape;
+    if (n == 0 or kh == 0 or vh == 0 or vh % kh != 0 or kh > 256 or vh > 256 or n > @import("gated_delta.zig").maxPrefixTokens((2 * kh + vh) * 128) or !std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidTensorShape;
     const channels = (2 * kh + vh) * 128;
     const width = vh * 128;
     const inputs = [_]CT{ request.mixed, request.z, request.beta, request.a };

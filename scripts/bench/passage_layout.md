@@ -159,3 +159,25 @@ to gather as the request cost rises from 16 to 64 pages. The model
 replans ranges at each cost. A fixed eligible-count threshold misses
 both effects. These counts depend on the assumed rerank budget and
 placement. Measure the full DB path before changing routing defaults.
+
+## Independent page-image recall
+
+Use Python 3.12 with NumPy on the private host. Verify the prepared corpus
+against its receipts first. Keep the reference and result files there.
+The reference stores page identifiers, scoped membership and distances.
+
+```sh
+python passage_exact.py "$CORPUS" "$WORKLOAD" "$REFERENCE"
+python passage_exact.py "$CORPUS" "$WORKLOAD" "$REFERENCE" --results "$RESULTS"
+```
+
+Supply one JSON object per evolved query in frozen order, with the query
+`id` and the ordered list of 100 `hits` including `_id`, `_source.tenant`
+and `_source.page`. Capture these outside the timed trial. The exhaustive
+reference checks the source filters against the workload judgments, scores
+float32 coordinates in double precision, then rounds distances to float32.
+At each cutoff, equal distances can fill the remaining tied slots only.
+The report counts lists with inversions over 1e-6 and returns mean recall
+at 10 and 100. This measures ANN agreement with exhaustive cosine search.
+Use the separate frozen ordered-response checks to detect any ranking
+change during publication or recovery.

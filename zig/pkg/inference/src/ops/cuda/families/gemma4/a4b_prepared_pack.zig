@@ -388,8 +388,30 @@ pub fn preflightInstalled(
 }
 
 fn checkShardDigest(bytes: []const u8, expected: []const u8, valid: *bool) void {
-    const actual = digestHex(bytes);
+    const release = @import("compute.zig").releaseUploadedPages();
+    const actual = mappedShardDigestHex(bytes, mapped_digest_window, release);
     valid.* = std.ascii.eqlIgnoreCase(&actual, expected);
+}
+
+const mapped_digest_window = 64 * 1024 * 1024;
+
+/// Hash a mapped shard window by window. With `release`, each hashed window
+/// drops its page-table entries: hashing the whole mapping otherwise left
+/// every shard (12 GB for A4B) in the process's resident set until the load
+/// finished. The clean pages stay in the page cache for the upload that
+/// reads them next.
+fn mappedShardDigestHex(bytes: []const u8, window: usize, release: bool) [64]u8 {
+    var hasher = Sha256.init(.{});
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const chunk = bytes[offset..@min(bytes.len, offset + window)];
+        hasher.update(chunk);
+        if (release) c_file.MmapRegion.adviseBytesDontNeed(chunk);
+        offset += chunk.len;
+    }
+    var digest: [Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 // Each digest covers the exact mapping published to CUDA. The caller hashes
@@ -651,6 +673,17 @@ test "prepared pack digest helper is stable" {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         &digestHex("abc"),
     );
+}
+
+test "prepared pack mapped digest matches the whole-buffer digest across windows" {
+    const payload = try std.testing.allocator.alloc(u8, 3 * 4096 + 17);
+    defer std.testing.allocator.free(payload);
+    for (payload, 0..) |*byte, index| byte.* = @truncate(index *% 31 +% (index >> 7));
+    const whole = digestHex(payload);
+    for ([_]usize{ 1, 4096, 5000, payload.len, payload.len + 1 }) |window| {
+        try std.testing.expectEqualStrings(&whole, &mappedShardDigestHex(payload, window, false));
+    }
+    try std.testing.expectEqualStrings(&digestHex(""), &mappedShardDigestHex("", 4096, false));
 }
 
 test "prepared pack hot load rejects corruption outside sampled identity windows" {

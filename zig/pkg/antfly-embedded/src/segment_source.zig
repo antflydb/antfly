@@ -39,11 +39,17 @@ pub const MappedArtifact = struct {
     read_dispatch: callback_abi.CallbackDispatch = ReadBoundary.local_dispatch,
     const ReadBoundary = callback_abi.Boundary(struct { try_read_into: *const fn (*anyopaque, usize, []u8) anyerror!bool });
 
-    pub fn readAllAt(self: MappedArtifact, out: []u8, offset: usize) !void {
+    /// False lets optional batching retain scalar access without faulting
+    /// the entire proposed extent into the serving mapping.
+    pub fn tryReadAllAt(self: MappedArtifact, out: []u8, offset: usize) !bool {
         if (offset > self.bytes.len or out.len > self.bytes.len - offset) return error.EndOfStream;
-        if (out.len == 0) return;
-        if (self.try_read_into) |read| if (try ReadBoundary.call("try_read_into", self.read_dispatch, read, .{ self.context.?, offset, out })) return;
-        @memcpy(out, self.bytes[offset..][0..out.len]);
+        if (out.len == 0) return true;
+        const read = self.try_read_into orelse return false;
+        return try ReadBoundary.call("try_read_into", self.read_dispatch, read, .{ self.context.?, offset, out });
+    }
+
+    pub fn readAllAt(self: MappedArtifact, out: []u8, offset: usize) !void {
+        if (!try self.tryReadAllAt(out, offset)) @memcpy(out, self.bytes[offset..][0..out.len]);
     }
 
     pub fn deinit(self: *MappedArtifact) void {

@@ -248,7 +248,7 @@ pub fn cloneConfig(alloc: Allocator, cfg: Config) !Config {
         .use_enhanced = cfg.use_enhanced,
         .api_url = try dupOpt(alloc, cfg.api_url),
         .provider = cfg.provider,
-        .diarization = if (cfg.diarization) |d| .{ .model = try dupOpt(alloc, d.model), .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers } else null,
+        .diarization = if (cfg.diarization) |d| .{ .model = try dupOpt(alloc, d.model), .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms } else null,
     };
 }
 

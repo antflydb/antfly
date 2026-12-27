@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Portable E2E tests for antfly-zig"
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=42",
+    "psycopg[binary]>=3.2",
     "pytest>=8.0",
     "pytest-xdist>=3.8",
     "requests>=2.31",
@@ -11,7 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 iceberg = ["pyiceberg[sql-sqlite]>=0.12,<0.13", "fastavro>=1.12,<2", "antfly-embedded"]
-lake = ["pyarrow>=18", "psycopg[binary]>=3.2"]
+lake = ["pyarrow>=18"]
 
 [tool.pytest.ini_options]
 testpaths = ["."]

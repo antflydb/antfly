@@ -341,9 +341,40 @@ test "transcription CLI explicitly selects CUDA without CPU fallback" {
     try std.testing.expectEqualSlices(backends.BackendType, &.{.cuda}, manager.preferred_backends);
 }
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Whisper Small for the Metal checkpoint test: `ANTFLY_WHISPER_METAL_MODEL_DIR`,
+/// else the copy `antfly inference pull openai/whisper-small` keeps in the
+/// model store (as the gate hosts hold it), so the gates run the test.
+fn whisperSmallMetalModelDir(buffer: []u8) ?[]const u8 {
+    if (std.c.getenv("ANTFLY_WHISPER_METAL_MODEL_DIR")) |dir| return std.mem.span(dir);
+    const home = std.c.getenv("HOME") orelse return null;
+    for ([_][]const u8{ "whisper-small--antfly-17237033c9d8f7d0", "whisper-small" }) |name| {
+        const config = std.mem.printSentinel(buffer, "{s}/.antfly/inference/models/openai/{s}/config.json", .{ std.mem.span(home), name }, 0) catch continue;
+        if (std.c.access(config.ptr, 0) == 0) return config[0 .. config.len - "/config.json".len];
+    }
+    return null;
+}
+
 test "Whisper Small Metal checkpoint runs assigned packed prefill" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const model_dir = std.c.getenv("ANTFLY_WHISPER_METAL_MODEL_DIR") orelse return error.SkipZigTest;
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = whisperSmallMetalModelDir(&path) orelse return error.SkipZigTest;
+    // Exact float16 decoder slots (the default) have no multi-row route in
+    // an assigned plan, so the prompt rows take the ordinary step; with
+    // float32 slots the prompt is the prepared packed prefill.
+    const switch_name = "ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER";
+    const preset = std.c.getenv(switch_name) != null;
+    if (!preset) try checkWhisperSmallMetalPrefill(model_dir, false);
+    _ = setenv(switch_name, "1", 1);
+    defer if (!preset) {
+        _ = unsetenv(switch_name);
+    };
+    try checkWhisperSmallMetalPrefill(model_dir, true);
+}
+
+fn checkWhisperSmallMetalPrefill(model_dir: []const u8, prepared_initial: bool) !void {
     const a = std.testing.allocator;
     var sessions = backends.SessionManager.initWithIo(a, std.testing.io);
     sessions.native_call_policy = .in_process;
@@ -352,7 +383,7 @@ test "Whisper Small Metal checkpoint runs assigned packed prefill" {
     var manager = model_manager_mod.ModelManager.init(a, sessions);
     defer manager.deinit();
     manager.configureServingPolicy(.{ .allow_unknown = true });
-    const model = try manager.loadFromDir(std.mem.span(model_dir));
+    const model = try manager.loadFromDir(model_dir);
     try std.testing.expectEqual(backends.BackendType.metal, model.session.backend());
     const cfg = session_factory.getWhisperConfig(model.session) orelse return error.InvalidModelForTranscription;
     const hidden = try a.alloc(f32, 8 * cfg.d_model);
@@ -386,9 +417,11 @@ test "Whisper Small Metal checkpoint runs assigned packed prefill" {
         }, .{ .expected_initial_query_rows = tokens.len });
         defer decoder.deinit();
         const program = decoder.cache.native_program orelse return error.MissingPreparedWhisperSchedule;
-        const initial = program.initial orelse return error.MissingPreparedWhisperInitialSchedule;
-        try std.testing.expectEqual(cfg.decoder_layers, initial.schedule.selected.pool.regions.len);
-        for (initial.schedule.selected.pool.regions) |region| try std.testing.expect(region.owner.requirements.dispatch_workspace.byte_size != 0);
+        if (prepared_initial) {
+            const initial = program.initial orelse return error.MissingPreparedWhisperInitialSchedule;
+            try std.testing.expectEqual(cfg.decoder_layers, initial.schedule.selected.pool.regions.len);
+            for (initial.schedule.selected.pool.regions) |region| try std.testing.expect(region.owner.requirements.dispatch_workspace.byte_size != 0);
+        } else try std.testing.expect(program.initial == null);
         const logits = try decoder.step(&tokens);
         defer task_allocator.free(logits);
         try std.testing.expectEqual(cfg.vocab_size, logits.len);
@@ -425,12 +458,14 @@ test "Whisper Small Metal checkpoint runs assigned packed prefill" {
         var decoder = (try Adapter.fromHostPrepared(model.session, a, control, hidden, 8, .{ .expected_initial_query_rows = tokens.len })) orelse return error.MissingWhisperDecoder;
         defer decoder.deinit();
         const program = decoder.cache.native_program orelse return error.MissingPreparedWhisperSchedule;
-        const initial = program.initial orelse return error.MissingPreparedWhisperInitialSchedule;
-        var packed_regions: usize = 0;
-        for (initial.schedule.selected.pool.regions) |region| {
-            if (region.owner.requirements.dispatch_workspace.byte_size != 0) packed_regions += 1;
-        }
-        try std.testing.expectEqual(cfg.decoder_layers, packed_regions);
+        if (prepared_initial) {
+            const initial = program.initial orelse return error.MissingPreparedWhisperInitialSchedule;
+            var packed_regions: usize = 0;
+            for (initial.schedule.selected.pool.regions) |region| {
+                if (region.owner.requirements.dispatch_workspace.byte_size != 0) packed_regions += 1;
+            }
+            try std.testing.expectEqual(cfg.decoder_layers, packed_regions);
+        } else try std.testing.expect(program.initial == null);
         const actual = try decoder.step(&tokens);
         defer a.free(actual);
         try std.testing.expectEqual(expected.len, actual.len);

@@ -65,22 +65,20 @@ def test_native_partial_review_search_correction_withdrawal(
                     "kind": "asset",
                     "field": "url",
                     "content_type": "application/json",
-                    "producer_json": json.dumps(
-                        {
-                            "type": "document_extraction",
-                            "config": {
-                                "ocr": {
-                                    "mode": "always",
-                                    "render": {"dpi": 72},
-                                    "reader": {
-                                        "provider": "antfly",
-                                        "model": "antflydb/Florence-2-base",
-                                        "api_url": pdf_ocr_e2e_server.reader_api_url,
-                                    },
-                                }
-                            },
-                        }
-                    ),
+                    "producer": {
+                        "type": "document_extraction",
+                        "config": {
+                            "ocr": {
+                                "mode": "always",
+                                "render": {"dpi": 72},
+                                "reader": {
+                                    "provider": "antfly",
+                                    "model": "antflydb/Florence-2-base",
+                                    "api_url": pdf_ocr_e2e_server.reader_api_url,
+                                },
+                            }
+                        },
+                    },
                 },
             )
             put(
@@ -177,7 +175,7 @@ def test_native_partial_review_search_correction_withdrawal(
             assert reads
             assert before[2]["provenance"]["extraction_status"] != "failed_ocr"
 
-            def submit(generation, word):
+            def submit(generation, word, target=1):
                 version = call("GET", "/tables/docs/documents/scan").headers[
                     "X-Antfly-Version"
                 ]
@@ -214,26 +212,27 @@ def test_native_partial_review_search_correction_withdrawal(
                         ],
                     }
 
-                assert call(
-                    "POST", "/tables/docs/batch", json=batch(2, generation)
-                ).status_code in (400, 409)
+                if target == 1 and generation == original["generation"]:
+                    assert call(
+                        "POST", "/tables/docs/batch", json=batch(2, generation)
+                    ).status_code in (400, 409)
                 if word:
                     review["fragments"][0]["bbox"][0] = "0.1"
                     assert call(
-                        "POST", "/tables/docs/batch", json=batch(1, generation)
+                        "POST", "/tables/docs/batch", json=batch(target, generation)
                     ).status_code in (400, 409)
                     review["fragments"][0]["bbox"][0] = 0.1
                 review["pdf_sha256"] = "0" * 64
                 assert call(
-                    "POST", "/tables/docs/batch", json=batch(1, generation)
+                    "POST", "/tables/docs/batch", json=batch(target, generation)
                 ).status_code in (400, 409)
                 review["pdf_sha256"] = hashlib.sha256(pdf).hexdigest()
-                put("POST", "/tables/docs/batch", batch(1, generation))
+                put("POST", "/tables/docs/batch", batch(target, generation))
                 updated = wait_until(
                     lambda: published(generation), timeout_s=45, interval_s=0.2
                 )
                 assert call(
-                    "POST", "/tables/docs/batch", json=batch(1, generation)
+                    "POST", "/tables/docs/batch", json=batch(target, generation)
                 ).status_code in (400, 409)
                 assert updated and updated["ocr_failed_count"] == 1, updated
                 assert updated["source_fingerprint"] == original["source_fingerprint"]
@@ -247,6 +246,13 @@ def test_native_partial_review_search_correction_withdrawal(
                     {
                         "full_text_index": "document_units_text",
                         "full_text_search": {"match": word, "field": "text"},
+                        "fields": [],
+                        "hierarchy": {
+                            "group_by": {
+                                "level": "source",
+                                "matches": {"limit": 1, "fields": []},
+                            }
+                        },
                         "limit": 4,
                     },
                 )
@@ -330,11 +336,27 @@ def test_native_partial_review_search_correction_withdrawal(
                     events[-1]["stats"]["scan_complete"]
                     and not events[-1]["stats"]["coverage_complete"]
                 )
+            pdf_ocr_e2e_server.whole_page_text = (
+                "Equipment label serial number A12345678"
+            )
+            put("POST", path.split("?")[0] + "/reprocess", {})
+            refreshed = wait_until(lambda: published(g), timeout_s=45)
+            assert refreshed
+            g = refreshed["generation"]
+            assert "heliotrope" in pages()[1]["text"]
+            reads = pdf_ocr_e2e_server.stats()["requests"]
+            second = pages()[2]["provenance"]
+            assert second["extraction_status"] != "failed_ocr"
+            assert second["quality"]["status"] == "needs_review"
+            g = submit(g, "alabaster", target=2)
+            assert "heliotrope" in pages()[1]["text"]
+            assert "alabaster" in pages()[2]["text"]
             g = submit(g, "amethyst")
             assert wait_until(
                 lambda: indexed("amethyst") and not indexed("heliotrope"), timeout_s=30
             )
             submit(g, "")
+            assert "alabaster" in pages()[2]["text"]
             assert pages()[1]["text"] == before[1]["text"]
             assert wait_until(lambda: not indexed("amethyst"), timeout_s=30)
         failed = False

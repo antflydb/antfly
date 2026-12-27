@@ -199,7 +199,21 @@ const BackendOwner = union(Backend) {
     }
 };
 
-/// A loaded model and its backend. One caller transcribes at a time.
+/// Callers whose next encoder forward a model holds at once.
+const ahead_slots = 4;
+
+/// Host decoders a model opens at most (`ANTFLY_PARAKEET_HOST_DECODERS`,
+/// default 2).
+const max_host_decoders = 4;
+
+fn hostDecoderCount() usize {
+    const value = platform.env.getenv("ANTFLY_PARAKEET_HOST_DECODERS") orelse return 2;
+    return std.math.clamp(std.fmt.parseInt(usize, value, 10) catch 2, 1, max_host_decoders);
+}
+
+/// A loaded model and its backend. Callers may transcribe concurrently:
+/// their encoder forwards take the device in turn and their host decodes
+/// a host decoder in turn (`Model.device_gate`, `Model.decoder_gates`).
 pub const Model = struct {
     allocator: std.mem.Allocator,
     config: parakeet.Config,
@@ -224,10 +238,31 @@ pub const Model = struct {
     /// The log-mel front end as backend operators, when the encoder plan
     /// starts from PCM on the device (`deviceFrontend`).
     frontend: ?log_mel_graph.Frontend = null,
-    /// The encoder forward of the audio a caller said it transcribes next
-    /// (`TranscribeOptions.next`). Under the caller's serialization, like
-    /// the rest of the model.
-    ahead: ?Ahead = null,
+    /// Encoder forwards of the audio callers said they transcribe next
+    /// (`TranscribeOptions.next`), one slot per caller, under `ahead_lock`.
+    aheads: [ahead_slots]?Ahead = @splat(null),
+    ahead_lock: std.atomic.Mutex = .unlocked,
+    /// `transcribePcmWithOptions` is two stages with a gate each, so one
+    /// caller's encoder forward runs while another's host decode does: the
+    /// device (the encoder, and the decode when it runs there) and the host
+    /// decoder. A caller never waits for the decoder gate while it holds
+    /// the device gate, so the two cannot deadlock.
+    device_gate: std.atomic.Mutex = .unlocked,
+    decoder_gates: [max_host_decoders]std.atomic.Mutex = @splat(.unlocked),
+    /// Host decoders past the first (`host_decoder`), each with its own
+    /// native backend over the same mapped weights, so two callers' decodes
+    /// run at once. Under load a 30 s window's decode (83 ms) outlasts its
+    /// encoder forward (72 ms); with one decoder the decodes set the pace.
+    extra_decoders: [max_host_decoders - 1]?OpenedBackend = @splat(null),
+    /// Each host decoder's layer-0 predictor rows (`PredictorInputMemo`),
+    /// used under that decoder's gate.
+    predictor_memos: [max_host_decoders]parakeet_arch.PredictorInputMemo = @splat(parakeet_arch.PredictorInputMemo.init(std.heap.smp_allocator)),
+    /// Metal: while any caller transcribes, the private scratch an encoder
+    /// forward releases is kept for the next one (`frameScratchMegabytes`,
+    /// `enterScratch`).
+    frame_scratch: if (build_options.enable_metal) ?@import("ops/metal_compute.zig").MetalCompute.FrameScratchScope else void = if (build_options.enable_metal) null else {},
+    scratch_users: usize = 0,
+    scratch_lock: std.atomic.Mutex = .unlocked,
 
     /// `io` lets the native kernels split work across threads; without it
     /// every operation runs on the calling thread.
@@ -284,6 +319,13 @@ pub const Model = struct {
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
         errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
+        var extra_decoders: [max_host_decoders - 1]?OpenedBackend = @splat(null);
+        errdefer for (extra_decoders) |slot| if (slot) |host| host.owner.deinit(allocator, host.compute);
+        var extra_weight_bytes: usize = 0;
+        if (host_tdt) for (extra_decoders[0 .. hostDecoderCount() - 1]) |*slot| {
+            slot.* = try openNative(allocator, io, tensor_store, null, names, .tdt_decoder);
+            extra_weight_bytes += slot.*.?.weight_bytes;
+        };
         var model: Model = .{
             .allocator = allocator,
             .config = config,
@@ -291,7 +333,8 @@ pub const Model = struct {
             .backend_owner = opened.owner,
             .compute = opened.compute,
             .host_decoder = decoder,
-            .weight_bytes = opened.weight_bytes + if (decoder) |host| host.weight_bytes else 0,
+            .extra_decoders = extra_decoders,
+            .weight_bytes = opened.weight_bytes + extra_weight_bytes + if (decoder) |host| host.weight_bytes else 0,
             .positions = .{
                 .allocator = allocator,
                 .max_bytes = backend.positionCacheLimit(),
@@ -444,15 +487,59 @@ pub const Model = struct {
             self.planned_convolutions.deinit(&self.session.forward, self.allocator);
             self.planned_positions.deinit(&self.session.forward);
         }
-        self.dropAhead();
+        self.dropAheads();
         self.session.deinit();
         if (self.frontend) |*frontend| frontend.deinit(&self.compute);
         self.convolutions.deinit(&self.compute, self.allocator);
         self.positions.deinit(&self.compute);
         if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
+        for (self.extra_decoders) |slot| if (slot) |host| host.owner.deinit(self.allocator, host.compute);
+        for (&self.predictor_memos) |*memo| memo.deinit();
+        if (comptime build_options.enable_metal) if (self.frame_scratch) |scope| scope.deinit();
         self.backend_owner.deinit(self.backend_allocator, self.compute);
         if (self.arena) |arena| arena.destroy();
         self.vocab.deinit();
+    }
+
+    /// Private scratch a Metal runtime keeps between the encoder forwards
+    /// of overlapping transcriptions, in MiB. Each forward otherwise
+    /// allocates its activations anew, and its first command buffer waits in
+    /// the kernel, the device idle, while the system zero-fills them: 5 to
+    /// 8 ms of a 30 s window's 75. The scratch is kept from the first
+    /// caller's start to the last caller's end (`enterScratch`), so an idle
+    /// model holds none of it; a burst holds up to this much more (about
+    /// 1 GB at eight 30 s requests). `ANTFLY_PARAKEET_FRAME_SCRATCH_MB` sets
+    /// it; 0 keeps nothing. `ANTFLY_PARAKEET_FRAME_SCRATCH_RESIDENT=1` keeps
+    /// it from the first transcription until the model unloads, so requests
+    /// apart in time reuse it too (eight at once 644 → 630 ms, 180 s 517 →
+    /// 483) at that much more resident memory.
+    fn frameScratchMegabytes() usize {
+        return platform.env.getenvUsize("ANTFLY_PARAKEET_FRAME_SCRATCH_MB") orelse 1024;
+    }
+
+    fn frameScratchResident() bool {
+        return platform.env.getenvBool("ANTFLY_PARAKEET_FRAME_SCRATCH_RESIDENT");
+    }
+
+    fn enterScratch(self: *Model) void {
+        if (comptime !build_options.enable_metal) return;
+        if (self.compute.kind() != .metal) return;
+        while (!self.scratch_lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.scratch_lock.unlock();
+        if (self.scratch_users == 0 and self.frame_scratch == null) self.frame_scratch = MetalCompute.beginFrameScratchScope(&self.compute, frameScratchMegabytes());
+        self.scratch_users += 1;
+    }
+
+    /// The last caller out returns what the runtime kept.
+    fn leaveScratch(self: *Model) void {
+        if (comptime !build_options.enable_metal) return;
+        if (self.compute.kind() != .metal) return;
+        while (!self.scratch_lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.scratch_lock.unlock();
+        self.scratch_users -= 1;
+        if (self.scratch_users != 0 or frameScratchResident()) return;
+        if (self.frame_scratch) |scope| scope.deinit();
+        self.frame_scratch = null;
     }
 
     /// The encoder runs through a plan unless `ANTFLY_INFERENCE_PLAN=0`.
@@ -500,12 +587,7 @@ pub const Model = struct {
             if (!f.pcm) return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.input }, f.frames, positions, convolutions, f.control);
             // The front end's constants live on the wrapped backend.
             var local = model.frontend.?;
-            if (planned) {
-                local.dft = try model.session.view(local.dft);
-                local.dft_bias = try model.session.view(local.dft_bias);
-                local.mel = try model.session.view(local.mel);
-                local.guard = try model.session.view(local.guard);
-            }
+            if (planned) local = try local.viewed(&model.session, plan_mod.Session.view);
             const features = try local.features(cb, f.allocator, f.input);
             defer cb.free(features);
             return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .tensor = features }, f.frames, positions, convolutions, f.control);
@@ -571,12 +653,17 @@ pub const Model = struct {
 
     pub const Result = struct {
         text: []u8,
+        /// Every word of `text` with the time its tokens were emitted
+        /// over, in milliseconds from the first sample. Empty when a
+        /// chunk's text had to be repaired to valid UTF-8.
+        words: []parakeet.Vocab.WordSpan = &.{},
         timing: parakeet_arch.Timing,
         audio_seconds: f64,
         tokens: usize,
 
         pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
             allocator.free(self.text);
+            allocator.free(self.words);
         }
     };
 
@@ -599,28 +686,122 @@ pub const Model = struct {
     /// How long another caller's unclaimed forward keeps its place.
     const ahead_hold_ns = 2 * std.time.ns_per_s;
 
-    fn dropAhead(self: *Model) void {
-        if (self.ahead) |ahead| self.allocator.free(ahead.encoded.hidden);
-        self.ahead = null;
+    fn lockAheads(self: *Model) void {
+        while (!self.ahead_lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn dropAheads(self: *Model) void {
+        for (&self.aheads) |*slot| if (slot.*) |ahead| {
+            self.allocator.free(ahead.encoded.hidden);
+            slot.* = null;
+        };
     }
 
     /// The forward prepared for `piece` by `owner`'s previous call.
     fn takeAhead(self: *Model, owner: u64, piece: []const f32) ?Encoded {
-        const ahead = self.ahead orelse return null;
-        if (owner == 0 or ahead.owner != owner) return null;
-        self.ahead = null;
-        if (ahead.samples == piece.len and ahead.fingerprint == std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(piece))) return ahead.encoded;
-        self.allocator.free(ahead.encoded.hidden);
+        if (owner == 0) return null;
+        self.lockAheads();
+        defer self.ahead_lock.unlock();
+        for (&self.aheads) |*slot| {
+            const ahead = slot.* orelse continue;
+            if (ahead.owner != owner) continue;
+            slot.* = null;
+            if (ahead.samples == piece.len and ahead.fingerprint == std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(piece))) return ahead.encoded;
+            self.allocator.free(ahead.encoded.hidden);
+            return null;
+        }
         return null;
     }
 
-    /// Whether `owner` may prepare a forward: not while another caller's
-    /// recent one waits, or two interleaved callers would each discard the
-    /// other's work.
+    /// The slot `owner` may prepare a forward into: its own, a free one, or
+    /// one whose caller has not claimed it for `ahead_hold_ns`. Null when
+    /// every slot holds another caller's recent forward, so interleaved
+    /// callers do not discard each other's work.
+    fn aheadSlot(self: *Model, owner: u64) ?usize {
+        if (owner == 0) return null;
+        const now = platform.time.monotonicNs();
+        var free: ?usize = null;
+        var stale: ?usize = null;
+        for (self.aheads, 0..) |slot, index| {
+            const ahead = slot orelse {
+                if (free == null) free = index;
+                continue;
+            };
+            if (ahead.owner == owner) return index;
+            if (stale == null and now -| ahead.made_ns > ahead_hold_ns) stale = index;
+        }
+        return free orelse stale;
+    }
+
     fn aheadFree(self: *Model, owner: u64) bool {
-        if (owner == 0) return false;
-        const ahead = self.ahead orelse return true;
-        return ahead.owner == owner or platform.time.monotonicNs() -| ahead.made_ns > ahead_hold_ns;
+        self.lockAheads();
+        defer self.ahead_lock.unlock();
+        return self.aheadSlot(owner) != null;
+    }
+
+    /// Keep `encoded` for `owner`'s next call; dropped when no slot is free.
+    fn keepAhead(self: *Model, owner: u64, piece: []const f32, encoded: Encoded) void {
+        self.lockAheads();
+        defer self.ahead_lock.unlock();
+        const index = self.aheadSlot(owner) orelse {
+            self.allocator.free(encoded.hidden);
+            return;
+        };
+        if (self.aheads[index]) |old| self.allocator.free(old.encoded.hidden);
+        self.aheads[index] = .{
+            .owner = owner,
+            .samples = piece.len,
+            .fingerprint = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(piece)),
+            .made_ns = platform.time.monotonicNs(),
+            .encoded = encoded,
+        };
+    }
+
+    fn holdsAhead(self: *Model, owner: u64) bool {
+        self.lockAheads();
+        defer self.ahead_lock.unlock();
+        for (self.aheads) |slot| if (slot) |ahead| if (ahead.owner == owner) return true;
+        return false;
+    }
+
+    fn heldAheads(self: *Model) usize {
+        self.lockAheads();
+        defer self.ahead_lock.unlock();
+        var count: usize = 0;
+        for (self.aheads) |slot| count += @intFromBool(slot != null);
+        return count;
+    }
+
+    /// A free host decoder and its gate, held; waits while all are busy.
+    const HeldDecoder = struct { gate: *std.atomic.Mutex, cb: *const ops.ComputeBackend, memo: *parakeet_arch.PredictorInputMemo };
+
+    fn acquireHostDecoder(self: *Model, control: ?parakeet_arch.ExecutionControl) !HeldDecoder {
+        const first = &(self.host_decoder.?);
+        var spins: usize = 0;
+        while (true) {
+            if (self.decoder_gates[0].tryLock()) return .{ .gate = &self.decoder_gates[0], .cb = &first.compute, .memo = &self.predictor_memos[0] };
+            for (&self.extra_decoders, self.decoder_gates[1..], self.predictor_memos[1..]) |*slot, *gate, *memo| {
+                const host = if (slot.*) |*value| value else continue;
+                if (gate.tryLock()) return .{ .gate = gate, .cb = &host.compute, .memo = memo };
+            }
+            if (control) |active| try active.check();
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else platform.time.sleepNs(100 * std.time.ns_per_us);
+        }
+    }
+
+    fn lockGate(gate: *std.atomic.Mutex, control: ?parakeet_arch.ExecutionControl) !void {
+        if (control) |active| return active.lockWithPoll(gate, 100 * std.time.ns_per_us);
+        while (!gate.tryLock()) platform.time.yieldNow();
+    }
+
+    /// One encoder forward, taking the device in turn.
+    fn encodePcmGated(self: *Model, allocator: std.mem.Allocator, piece: []const f32, control: ?parakeet_arch.ExecutionControl) !Encoded {
+        try lockGate(&self.device_gate, control);
+        defer self.device_gate.unlock();
+        return self.encodePcm(allocator, piece, control);
     }
 
     /// Whether a chunk's host decode overlaps the next chunk's encoder
@@ -647,6 +828,8 @@ pub const Model = struct {
     };
 
     pub fn transcribePcmWithOptions(self: *Model, allocator: std.mem.Allocator, samples: []const f32, max_chunk_seconds: u32, options: parakeet_arch.TranscribeOptions) !Result {
+        self.enterScratch();
+        defer self.leaveScratch();
         const rate: usize = self.config.sampling_rate;
         const chunk_len = features_mod.chunkLength(self.config, samples.len, max_chunk_seconds);
         const min_piece = features_mod.minChunkSamples(self.config);
@@ -655,6 +838,10 @@ pub const Model = struct {
         const overlap = self.encodeAhead(options.encode_ahead);
         var text: std.ArrayListUnmanaged(u8) = .empty;
         errdefer text.deinit(allocator);
+        var words: std.ArrayListUnmanaged(parakeet.Vocab.WordSpan) = .empty;
+        errdefer words.deinit(allocator);
+        var words_complete = true;
+        const frame_ms = parakeet_arch.frameSeconds(self.config) * 1000.0;
         var timing = parakeet_arch.Timing{};
         var token_count: usize = 0;
         // The next chunk's forward, made while the chunk before it decoded.
@@ -678,7 +865,7 @@ pub const Model = struct {
                 const prepared = if (ready) |encoded| encoded else if (first) self.takeAhead(options.ahead_owner, piece) else null;
                 ready = null;
                 first = false;
-                const encoded = prepared orelse try self.encodePcm(allocator, piece, options.control);
+                const encoded = prepared orelse try self.encodePcmGated(allocator, piece, options.control);
                 defer (if (prepared != null) self.allocator else allocator).free(encoded.hidden);
                 timing.features_ns += encoded.features_ns;
                 // What decodes after this chunk: the next one here, else
@@ -692,8 +879,18 @@ pub const Model = struct {
                     (if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner)) next else null)
                 else
                     null;
-                var decode = Decode{ .cb = decoder_cb orelse cb, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = piece_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
-                const thread: ?std.Thread = if (following != null) spawn: {
+                // A decode on the device takes the device's turn; one on the
+                // host decoder lets other callers' encoders run meanwhile.
+                const host_decoder: ?HeldDecoder = if (decoder_cb != null) try self.acquireHostDecoder(options.control) else null;
+                const decode_gate = if (host_decoder) |held| held.gate else &self.device_gate;
+                if (host_decoder == null) try lockGate(decode_gate, options.control);
+                defer decode_gate.unlock();
+                var decode_options = piece_options;
+                if (host_decoder) |held| decode_options.predictor_memo = held.memo;
+                var decode = Decode{ .cb = if (host_decoder) |held| held.cb else cb, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = decode_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
+                // `overlap` needs the host decoder, so the forward below
+                // never waits for the gate this call holds.
+                const thread: ?std.Thread = if (following != null and host_decoder != null) spawn: {
                     // The decode thread shares no allocator with this one.
                     decode.allocator = std.heap.smp_allocator;
                     break :spawn std.Thread.spawn(.{}, Decode.run, .{&decode}) catch {
@@ -704,21 +901,12 @@ pub const Model = struct {
                 if (thread) |running| {
                     // A failed forward is made again, and reported, by the
                     // call that decodes it.
-                    const made: ?Encoded = self.encodePcm(self.allocator, following.?, options.control) catch null;
+                    const made: ?Encoded = self.encodePcmGated(self.allocator, following.?, options.control) catch null;
                     running.join();
                     if (made) |encoded_next| {
                         if (rest.len >= min_piece) {
                             ready = encoded_next;
-                        } else {
-                            self.dropAhead();
-                            self.ahead = .{
-                                .owner = options.ahead_owner,
-                                .samples = following.?.len,
-                                .fingerprint = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(following.?)),
-                                .made_ns = platform.time.monotonicNs(),
-                                .encoded = encoded_next,
-                            };
-                        }
+                        } else self.keepAhead(options.ahead_owner, following.?, encoded_next);
                     }
                 } else decode.run();
                 const tokens = try decode.tokens;
@@ -730,6 +918,8 @@ pub const Model = struct {
                 var features = try features_mod.computeWithControl(allocator, self.config, piece, options.control);
                 defer features.deinit(allocator);
                 timing.features_ns += platform.time.monotonicNs() -| feature_start;
+                try lockGate(&self.device_gate, options.control);
+                defer self.device_gate.unlock();
                 break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, decoder_cb, piece_options);
             };
             defer transcript.deinit(allocator);
@@ -741,17 +931,29 @@ pub const Model = struct {
             timing.predictor_ns += transcript.timing.predictor_ns;
             timing.sections.add(transcript.timing.sections);
             token_count += transcript.tokens.len;
-            const ids = try allocator.alloc(u32, transcript.tokens.len);
-            defer allocator.free(ids);
-            for (ids, transcript.tokens) |*id, token| id.* = token.id;
-            const piece_text = try self.vocab.decode(allocator, ids);
-            defer allocator.free(piece_text);
-            if (piece_text.len == 0) continue;
+            const timed_ids = try allocator.alloc(parakeet.Vocab.TimedId, transcript.tokens.len);
+            defer allocator.free(timed_ids);
+            const piece_ms = @as(f64, @floatFromInt(start)) * 1000.0 / @as(f64, @floatFromInt(rate));
+            for (timed_ids, transcript.tokens) |*timed, token| timed.* = .{
+                .id = token.id,
+                .start_ms = @intFromFloat(piece_ms + @as(f64, @floatFromInt(token.frame)) * frame_ms),
+                .end_ms = @intFromFloat(piece_ms + @as(f64, @floatFromInt(token.frame + token.duration)) * frame_ms),
+            };
+            var decoded = try self.vocab.decodeTimed(allocator, timed_ids);
+            defer decoded.deinit(allocator);
+            if (decoded.text.len == 0) continue;
             if (text.items.len > 0) try text.append(allocator, ' ');
-            try text.appendSlice(allocator, piece_text);
+            if (decoded.words.len == 0) words_complete = false;
+            try words.ensureUnusedCapacity(allocator, decoded.words.len);
+            for (decoded.words) |word| words.appendAssumeCapacity(.{ .start = text.items.len + word.start, .end = text.items.len + word.end, .start_ms = word.start_ms, .end_ms = word.end_ms });
+            try text.appendSlice(allocator, decoded.text);
         }
+        if (!words_complete) words.clearRetainingCapacity();
+        const owned_words = try words.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_words);
         return .{
             .text = try text.toOwnedSlice(allocator),
+            .words = owned_words,
             .timing = timing,
             .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(rate)),
             .tokens = token_count,
@@ -1188,7 +1390,7 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
     try std.testing.expectEqualStrings(expected.text, actual.text);
     try std.testing.expectEqual(expected.tokens, actual.tokens);
     try std.testing.expectEqual(expected.timing.decode_steps, actual.timing.decode_steps);
-    try std.testing.expect(model.ahead == null);
+    try std.testing.expect(model.heldAheads() == 0);
 
     // Windows of successive calls: the second finds its forward waiting.
     const head = pcm[0 .. pcm.len / 2];
@@ -1197,15 +1399,15 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
     defer tail_expected.deinit(a);
     var head_result = try model.transcribePcmWithOptions(a, head, 30, .{ .next = tail, .ahead_owner = 7 });
     defer head_result.deinit(a);
-    try std.testing.expect(model.ahead != null);
-    // Another caller neither takes it nor replaces it.
+    try std.testing.expect(model.holdsAhead(7));
+    // Another caller neither takes it nor replaces it: it gets a slot of its own.
     var other = try model.transcribePcmWithOptions(a, tail, 30, .{ .next = head, .ahead_owner = 8 });
     defer other.deinit(a);
     try std.testing.expectEqualStrings(tail_expected.text, other.text);
-    try std.testing.expectEqual(@as(u64, 7), model.ahead.?.owner);
+    try std.testing.expect(model.holdsAhead(7) and model.holdsAhead(8));
     var tail_result = try model.transcribePcmWithOptions(a, tail, 30, .{ .ahead_owner = 7 });
     defer tail_result.deinit(a);
-    try std.testing.expect(model.ahead == null);
+    try std.testing.expect(!model.holdsAhead(7));
     try std.testing.expectEqualStrings(tail_expected.text, tail_result.text);
     try std.testing.expectEqual(tail_expected.tokens, tail_result.tokens);
     // A forward prepared for other audio is dropped, not decoded.
@@ -1213,8 +1415,108 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
     defer mismatch.deinit(a);
     var head_again = try model.transcribePcmWithOptions(a, head, 30, .{ .ahead_owner = 7 });
     defer head_again.deinit(a);
-    try std.testing.expect(model.ahead == null);
+    try std.testing.expect(!model.holdsAhead(7));
     try std.testing.expectEqualStrings(head_result.text, head_again.text);
+    var other_again = try model.transcribePcmWithOptions(a, head, 30, .{ .ahead_owner = 8 });
+    defer other_again.deinit(a);
+    try std.testing.expect(model.heldAheads() == 0);
+    try std.testing.expectEqualStrings(head_result.text, other_again.text);
+}
+
+test "parakeet callers transcribing at once get the transcripts they get alone" {
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            try checkConcurrentCallers(a, &model);
+            checked += 1;
+        } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
+fn checkConcurrentCallers(a: std.mem.Allocator, model: *Model) !void {
+    var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
+    defer pcm_list.deinit(a);
+    for (0..2) |_| {
+        inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
+            const bytes = try c_file.readFile(a, "src/testdata/video/codecs/" ++ name);
+            defer a.free(bytes);
+            var decoded = try audio.decode(a, bytes, .{});
+            defer decoded.deinit();
+            const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+            defer a.free(samples);
+            try pcm_list.appendSlice(a, samples);
+        }
+    }
+    const pcm = pcm_list.items;
+    // Four recordings: the whole clip, its halves, and the clip again
+    // as two windows of one caller.
+    const head = pcm[0 .. pcm.len / 2];
+    const tail = pcm[pcm.len / 2 ..];
+    const Job = struct {
+        model: *Model,
+        pcm: []const f32,
+        next: ?[]const f32 = null,
+        owner: u64 = 0,
+        then: ?[]const f32 = null,
+        text: []u8 = &.{},
+        then_text: []u8 = &.{},
+        failure: ?anyerror = null,
+        fn run(job: *@This()) void {
+            job.go() catch |err| {
+                job.failure = err;
+            };
+        }
+        fn go(job: *@This()) !void {
+            var first = try job.model.transcribePcmWithOptions(std.heap.smp_allocator, job.pcm, 30, .{ .next = job.next, .ahead_owner = job.owner });
+            defer first.deinit(std.heap.smp_allocator);
+            job.text = try std.heap.smp_allocator.dupe(u8, first.text);
+            if (job.then) |then| {
+                var second = try job.model.transcribePcmWithOptions(std.heap.smp_allocator, then, 30, .{ .ahead_owner = job.owner });
+                defer second.deinit(std.heap.smp_allocator);
+                job.then_text = try std.heap.smp_allocator.dupe(u8, second.text);
+            }
+        }
+    };
+    var alone: [3][]u8 = undefined;
+    for ([_][]const f32{ pcm[0..@min(pcm.len, 30 * @as(usize, model.config.sampling_rate))], head, tail }, &alone) |piece, *text| {
+        var result = try model.transcribePcmWithOptions(a, piece, 30, .{ .encode_ahead = false });
+        defer result.deinit(a);
+        text.* = try a.dupe(u8, result.text);
+    }
+    defer for (alone) |text| a.free(text);
+    for (0..2) |_| {
+        var jobs = [_]Job{
+            .{ .model = model, .pcm = pcm[0..@min(pcm.len, 30 * @as(usize, model.config.sampling_rate))] },
+            .{ .model = model, .pcm = head },
+            .{ .model = model, .pcm = tail },
+            .{ .model = model, .pcm = head, .next = tail, .owner = 31, .then = tail },
+        };
+        var threads: [jobs.len]std.Thread = undefined;
+        for (&jobs, &threads) |*job, *thread| thread.* = try std.Thread.spawn(.{}, Job.run, .{job});
+        for (threads) |thread| thread.join();
+        defer for (jobs) |job| {
+            std.heap.smp_allocator.free(job.text);
+            std.heap.smp_allocator.free(job.then_text);
+        };
+        for (jobs) |job| if (job.failure) |err| return err;
+        try std.testing.expectEqualStrings(alone[0], jobs[0].text);
+        try std.testing.expectEqualStrings(alone[1], jobs[1].text);
+        try std.testing.expectEqualStrings(alone[2], jobs[2].text);
+        try std.testing.expectEqualStrings(alone[1], jobs[3].text);
+        try std.testing.expectEqualStrings(alone[2], jobs[3].then_text);
+        try std.testing.expect(model.heldAheads() == 0);
+        // The scratch kept while the callers overlapped is returned when
+        // the last one finishes.
+        try std.testing.expectEqual(@as(usize, 0), model.scratch_users);
+        if (comptime build_options.enable_metal) try std.testing.expect(model.frame_scratch == null);
+    }
 }
 
 fn checkWindowedTdt(a: std.mem.Allocator, model: *Model, backend: []const u8) !void {
@@ -1253,6 +1555,40 @@ fn checkWindowedTdt(a: std.mem.Allocator, model: *Model, backend: []const u8) !v
     try std.testing.expectEqual(expected.tokens, default.tokens);
     try std.testing.expectEqual(expected.timing.decode_steps, default.timing.decode_steps);
     std.debug.print("parakeet {s} TDT default window: decode {d:.1} ms\n", .{ backend, @as(f64, @floatFromInt(default.timing.decode_ns)) / 1e6 });
+}
+
+test "parakeet predictor memo decodes the tokens of the full prediction network" {
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    const backend: Backend = if (build_options.enable_metal) .metal else .native;
+    var model = try Model.load(a, null, model_dir, weights, backend, false);
+    defer model.deinit();
+    const bytes = try c_file.readFile(a, "src/testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav");
+    defer a.free(bytes);
+    var decoded = try audio.decode(a, bytes, .{});
+    defer decoded.deinit();
+    const pcm = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+    defer a.free(pcm);
+    const encoded = try model.encodePcm(a, pcm[0..@min(pcm.len, 30 * @as(usize, model.config.sampling_rate))], null);
+    defer a.free(encoded.hidden);
+    // The host decoder when the model has one, else the backend's own host
+    // prediction network.
+    const cb = if (model.host_decoder) |*host| &host.compute else &model.compute;
+    var timing: parakeet_arch.Timing = .{};
+    const plain = try parakeet_arch.decodeHidden(cb, a, model.config, encoded.hidden, encoded.frames, &timing, .{ .tdt_device = false });
+    defer a.free(plain);
+    try std.testing.expect(plain.len > 4);
+    var memo = parakeet_arch.PredictorInputMemo.init(a);
+    defer memo.deinit();
+    // The first pass fills the memo, the second reads it.
+    for (0..2) |_| {
+        const memoized = try parakeet_arch.decodeHidden(cb, a, model.config, encoded.hidden, encoded.frames, &timing, .{ .tdt_device = false, .predictor_memo = &memo });
+        defer a.free(memoized);
+        try std.testing.expectEqualSlices(parakeet_arch.Token, plain, memoized);
+        try std.testing.expect(memo.rows.count() > 0 and memo.rows.count() <= plain.len + 1);
+    }
 }
 
 test "parakeet plan accelerated backends match native eager" {

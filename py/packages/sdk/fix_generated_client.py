@@ -51,12 +51,28 @@ NDJSON_RESPONSE = "response_200 = cast(str, response.content)"
 # New optional fields must not shift the existing positional parameters of
 # these public models when the generator follows the schema's field order.
 KEYWORD_ONLY_FIELDS = {
+    "inference_read_request": ("task", "detector"),
+    "document_extraction_ocr_config": ("caption_format", "caption_revision", "content_aware", "detector"),
     "aggregation_request": ("from_",),
     "extraction_object": ("extraction_provenance",),
     "extraction_response": ("model_attribution",),
-    "inference_read_object": ("model", "reader_attribution", "base_reader_attribution", "reader_evidence"),
-    "inference_read_result": ("model", "reader_attribution", "base_reader_attribution", "reader_evidence"),
-    "inference_text_region": ("reader_attribution", "reader_evidence"),
+    "inference_read_object": (
+        "detector",
+        "detections",
+        "model",
+        "reader_attribution",
+        "base_reader_attribution",
+        "reader_evidence",
+    ),
+    "inference_read_result": (
+        "detector",
+        "detections",
+        "model",
+        "reader_attribution",
+        "base_reader_attribution",
+        "reader_evidence",
+    ),
+    "inference_text_region": ("reader_attribution", "reader_evidence", "polygon"),
 }
 
 

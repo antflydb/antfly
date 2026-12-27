@@ -17,6 +17,9 @@ plus prepared PDF windows and any grep snapshots. Fetch defaults to a 10 GiB tot
 source budget (`--max-bytes`), with a 2 GiB ceiling for each original PDF. Published
 parts must fit 64 MiB so they stay below Antfly’s normal remote-content ceiling.
 
+See [Grepstein services](SURFACES.md) for public search, the GrepAF API,
+private IAP review and publication operations.
+
 ## Ownership
 
 1. The showcase tool inventories releases, downloads verified PDFs, splits PDF
@@ -230,13 +233,157 @@ The 8192-token value is the first-call budget, not a retry-only allowance. Keep
 it explicit in the reader file: new tables move this value into the artifact's
 `execution.max_output_tokens_per_item` policy, separate from the semantic producer
 recipe and the deployment's maximum. For existing tables, update that execution
-field through artifact PUT while retaining the stored producer, then use
-`selection: incomplete` in a bounded reprocess job. Completed source artifacts
-are preserved; incomplete PDFs may repeat pages within that source artifact. Dense HTML tables can consume many tokens even
-when their visible word count is modest. Do not change sampling, rendering,
-model revision, or source identity while comparing output-budget policies.
+field through artifact PUT. Preserve the existing non-producer fields and omit
+`producer`, `producer_json` and `transcriber` to retain the stored recipe.
+The reported `ocr_policy.reader_max_tokens` describes the original reader.
+Check the execution override separately. Verify that the deployed reader admits
+the requested limit before retrying.
+
+Start with one known incomplete document. For a bounded reprocess job, set
+`selection: incomplete` and restrict the key range. The job limit bounds rows
+scanned per shard per pass. A successful job means the work was accepted.
+The selection applies to documents. For a PDF with failed OCR pages,
+an incomplete-only retry now requires a matching source and extraction recipe
+and verified saved pages. New PDF manifests bind retries to a SHA-256
+digest of the downloaded bytes. Older manifests may rely on declared
+source versions, so verify those versions are immutable. If the required
+evidence is missing, inspect
+`OcrResumeRequiresFullReprocess` before explicitly requesting a full rerun.
+Even a failed page can carry searchable text. Incomplete-only literal OCR
+keeps other pages and rejects a retry that would remove that evidence with
+`OcrEvidenceRegression`. Compare intentional changes in a separate producer. A full
+rerun can replace every page. Older deployments can also rerun successful
+pages during incomplete-only retries.
+
+Before submitting, save the generation and failed page numbers. If the budget
+covers only those pages, hold documents that mix successful and failed OCR.
+After publication compare the actual page numbers as well as the counts. A
+lower failure count can hide a newly failed page. The manifest counts describe
+the resulting document and cannot establish how many inference calls ran.
 Use the [same-fixture policy benchmark](../../docs/guides/inference-policy-benchmark.md)
 to measure 4096-then-retry versus 8192-first and compare isolated CPU architectures.
+
+#### Read pages with different decoding times
+
+Use the unified Antfly API with durable document storage and a configured
+local reader for long-running page reads. The shared synchronous Cloud
+`/read` endpoint does not expose these jobs.
+
+```sh
+python3 read_ocr_jobs.py --jobs-url "$ANTFLY_API_URL/ai/v1/read/jobs" \
+   --model "$PINNED_READER" --output ./page-results page-*.png
+```
+
+Set `ANTFLY_INFERENCE_TOKEN` for authentication. This writes private review
+files in input order by filename and never modifies the table. Each job owns
+one PNG of at most 8 MiB. Two jobs can run concurrently. A short page frees
+a slot immediately. Use `--workers 1` for a smaller pool. Jobs have a
+600-second deadline by default and a separate output budget of 8192 tokens
+per page. The helper requests cancellation on interruption or timeout after
+receiving a job ID. Check server status after a lost submission response
+before retrying to avoid duplicate charges. Inspect any findings and the
+source image before accepting output. Repeating suffixes on truncated pages
+can indicate either a decoding loop or a genuinely repetitive form.
+
+For a rotated scan or a dense region, inspect the original PNG and create
+a local plan like the following. Use its exact SHA-256 and one to eight
+boxes. Each box gives left, top, exclusive right, exclusive bottom in
+original pixels, then clockwise degrees (0, 90, 180 or 270).
+
+```json
+{"sha256":"<digest>","regions":[[0,0,800,600,90]]}
+```
+
+With Pillow installed, add `--regions plan.json` and pass only that PNG
+(up to 16 MP). Each box creates one billable job. The helper skips the
+full-page read, saves each crop result with its coordinates and returns
+a review-required exit code even when all crops finish. Check reading order,
+omissions and punctuation before accepting any text.
+
+#### Verify a retry
+
+Save the single-document `document_units_v1?detail=raw` responses privately
+before submitting a retry and after publication. Compare them locally with
+`grepstein compare-ocr before.json after.json`. This command makes no requests.
+An old `unverified` refresh or missing incomplete count is flagged in the
+baseline. Only the recorded failure list can be compared in that case. The
+new result still needs complete coverage evidence and a same-producer retry
+needs a fresh publication receipt. A legacy baseline without a PDF digest
+can be compared across producers only when both reference the exact same
+generation-pinned GCS object and the new PDF digest matches its SHA-256 name.
+It reports pages no longer marked failed, still failed and newly failed. It
+shows both attempt counts and exits nonzero for changed attempt counts,
+incomplete coverage, a changed extraction fingerprint or
+insufficient evidence. A fingerprint change prevents page reuse even with the
+same source URL. A page disappearing from the failure list does not prove its
+text is accurate. Inspect changed pages before expanding a retry.
+
+For incomplete-only PDF repairs, compare page numbers as well as totals.
+A fresh native parse can prove that a ruled grid has empty cells and preserve
+the surrounding text without a reader call. Check the page's native table
+and text against the source before accepting a lower attempt count. A change
+in text quality classification alone cannot clear a previous OCR failure.
+
+Inspect the document artifact with `?detail=raw`. Older failure messages
+without `region_recovery` leave the crop outcome unknown. Only an explicit
+`region_calls=0` confirms that recovery made no calls. While a retry is pending,
+the previous generation may still report `merge_status: converged`. When
+`reprocess` is present, Grepstein qualification requires `status: published`
+and a generation at least as high as `requested_generation`. It then checks
+the new manifest for incomplete units and OCR failures. For a split PDF,
+the failure page number is relative to the current document window.
+
+| Failure | First check |
+| --- | --- |
+| `DocumentUnresolved` | Review the page and the reader result. Count it as a failure even if a previous truncation warning disappeared. |
+| `ReadOutputTruncated` | Compare the execution budget with the reader ceiling. At the ceiling, inspect layout and repetition before another attempt. |
+| `RenderWorkerMemoryLimitExceeded` | Measure a single page with reduced concurrency. Distinguish scratch pressure from retained output. |
+| `RenderedPageOutputTooLarge` | Check the encoded attachment cap. Test `model_input` and compare text quality before changing render bounds. |
+| `PdfRenderTimeout` | Isolate the slow PDF and measure rendering separately from inference. |
+
+#### Verify page publication and recovery
+
+A converged manifest can survive a failed publication. For PDFs, `qualify`
+also walks the selected producer's unit children in batches of 100, requesting
+the source URL, page number and extraction status. It checks consecutive window-relative
+pages, then checks the generation and source version again. Blank pages count.
+A `document_artifact_publication_failed` conflict blocks qualification. Inspect
+the producer's repair issues and compare the requested generation with the
+published generation before retrying. For `InvalidReadResultCount`, check that
+the reader returns one result per input image before resubmitting the record.
+
+When OCR returns at least four Markdown images with numbered filename labels
+for fewer than half, the page enters review under `uncovered_text_regions`
+with the additional reason `missing_contact_labels`. Generated image targets
+do not count as labels. This heuristic can flag unlabeled galleries. Compare
+the original before making a correction. Previously published pages retain
+their stored classifications until refreshed.
+
+With a pinned reader, alternate OCR model and positive region budget, eligible
+contact sheets get one full-page alternate read within that budget. Existing
+native tables and grounded spans are protected. Acceptance requires preserving
+the original tokens in order and a visible numbered label for each image. If
+the alternate rewrites cells, keep the original for review.
+
+Inspect the unit's `provenance.ocr_recovery` for the latest pass. It records
+the route, call count, outcome and SHA-256 of the configured model reference.
+Compare the digest to the exact configured string without a trailing newline.
+It does not attest which weights served a request. An absent record gives no
+evidence of an alternate invocation. New units with this metadata use the
+`duf11` fingerprint. Upgrade readers before writing them.
+
+In the private reviewer, expand a page to see proposed crop transcriptions.
+Compare each suggestion with the source at the listed coordinates before entering a correction.
+The reviewer checks the recovery receipt, configured reader digest and raster
+bounds. Suggestions stay out of the correction field and public search.
+
+#### Rolling out OCR recovery diagnostics
+
+Upgrade all replicas before relying on per-page recovery diagnostics. Ordered
+publication gates the new unit fingerprint (duf11) on catalog protocol 23.
+During a rolling upgrade the existing transcript and warnings remain available.
+Older pages retain their recorded diagnostics and retry counts. Reprocessing
+creates fresh diagnostics. No corpus rewrite is required for the upgrade.
 
 #### Qualify the OCR ladder
 
@@ -254,23 +401,91 @@ Use the serving revision from the response to reproduce a particular benchmark.
 | --- | --- | --- |
 | `document/ocr-fast` | `lightonai/LightOnOCR-3-0.8B:safetensors` | 8192 |
 | `document/ocr-accurate` | `lightonai/LightOnOCR-3-4B:safetensors` | 8192 |
-| `document/ocr-fallback` | `google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0` | 512 |
 
-Also configure `document/ocr-verifier` with a fourth, independent OCR model on
-an inference endpoint you operate. Grepstein submits rasterized pages, so a
-replacement transcript needs independent visual corroboration. Configure the
-verifier's `max_tokens` and the definition's `max_total_tokens` to cover its
-deployment limits.
+The two-reader policy accepts ordinary complete image transcripts from the
+fast reader. It submits incomplete, low-confidence and table pages once more
+to the accurate reader using the original image. A missing table or another
+incomplete read stays unresolved. This is primary reader selection, with no
+claim of independent verification. For known dense datasets select the 4B
+reader directly. Compare cell positions and values with reviewed originals
+before promotion. A consistently missing column can pass structural checks.
 
-For a local run, the aliases can point at a separate Antfly process that
-hosts the configured models. For Cloud, the managed route places 0.8B on the L4
-or A100 write pool, 4B on A100 write, and Gemma 4 on A100 read. The 512-token
-Gemma cap makes that fallback suitable for short pages or crops. For
-longer transcripts, use a separate Gemma deployment with a higher read
-limit and configure the alias and binding to match. Point the qualification
-run at the coordinator through its default endpoint or `--inference-url`.
-The existing 4B profile remains the default until the accuracy and throughput
-comparison passes on the same pages.
+New public OCR producers default to `ocr.render.resolution = "model_input"`.
+For a bounded render trial, start with
+`{"resolution":"model_input","dpi":150,"max_dimension":1600,"max_pixels":2000000}`
+under `ocr.render`. Compare small print and grid cells against the original
+before rollout. A successful render alone says nothing about transcription quality.
+Existing recipes with no resolution retain `requested_dpi`. Set that explicitly
+for fixed-DPI workflows. A rendering change needs a new recipe and separate
+qualification. To test locally, use `lightonocr-coordinator.example.json`
+with the leaf endpoint at `http://127.0.0.1:18971/ai/v1`.
+
+Save the single-image coordinator response from `/ai/v1/read` privately.
+Check the image digest, reader identities, events and expected literals.
+For a known flat HTML table, supply both dimensions including header rows.
+
+```sh
+python3 check_ocr_pilot.py page.png response.json \
+  --require EFTA00006821 --rows 64 --columns 10
+```
+
+This example checks a specific call-detail page. Its footer and all 64 rows
+can survive even when the reader drops redacted cells and shifts the values.
+The dimension check expects one table with explicit cell tags and no merged
+cells. Omit both dimensions for a text page. Compare the reported definition
+and runtime with the intended deployment and inspect cell values separately.
+A successful check alone does not qualify a backfill.
+
+Screen saved image responses from older standalone or composed readers with
+`python3 check_ocr_pilot.py --audit responses/*.json`. It prints one JSON line
+per suspect page with the filename, zero-based position in the response array
+and reason. Unreadable JSON or an invalid batch is flagged at file level.
+Exit code 1 means review is needed. Match positions to the original
+request before planning any repair. Complex tables, merged cells, omitted HTML
+end tags and genuinely blank pages also require review. Consistently missing
+columns can escape detection without known dimensions. The audit neither
+contacts the server nor schedules repairs.
+
+OCR also requires Markdown rows to match the header width. Preserve blank
+cells explicitly and escape literal pipes. A short or surplus row is unresolved
+even if generation stopped normally. The offline audit checks flat Markdown
+tables as well as HTML.
+
+For cell-level qualification, prepare a private JSON reference from the original
+image. Include its SHA-256 and a rectangular grid including headers. Use an
+empty string for a blank cell and JSON null for an unchecked cell.
+
+```json
+{"image_sha256":"<lowercase SHA-256>","cells":[["Name","Value"],["","42"]]}
+```
+
+```sh
+python3 check_ocr_pilot.py page.png response.json --reference-grid reviewed.json
+```
+
+The command compares one flat HTML or Markdown table by cell position and
+normalizes whitespace. It prints counts without cell content. It exits
+successfully only for complete coverage, an exact match and a response bound
+to the source digest. Raw leaf responses without a digest are diagnostic only.
+Run the coordinator evidence checks separately to verify reader provenance.
+
+For an offline comparison, save the fast and accurate reader
+responses for the **same image or crop**. Run the following offline, repeating
+`--compare` for each matched pair.
+
+```sh
+python3 check_ocr_pilot.py --compare fast.json accurate.json
+```
+
+The counts distinguish exact text after trimming, identical words with matching
+or different cell layouts, changed words and cases needing manual review.
+Incomplete pages, malformed tables and mismatched source hashes when both
+are present count as needing review, even for identical text. The comparison
+is diagnostic. Inspect originals and record the model revisions
+and source hashes separately. Equal words can still hide shifted values. The
+two-reader policy leaves conflicting complete tables unresolved. A missing,
+truncated or malformed first pass can be replaced by a complete second pass.
+Neither reader serves as an independent verifier.
 
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
@@ -295,9 +510,24 @@ overrides. Published units can carry those ranges in
 installed revision reported by the serving backend from a configured pin.
 Older backends may omit attribution.
 
+Before attaching or promoting a candidate, Grepstein checks the literal
+page text for generated figure markup and verifies the expected EFTA stamp
+on each numbered DOJ page. The window start plus the unit offset identifies
+the original page. An ID mismatch blocks qualification. Compare the source
+page and its extraction before retrying or reviewing it. These checks
+leave the original v1 rollback path available.
+
+For a legacy photo candidate, preview an exact-key `needs_review` request
+with `reasons: ["uncovered_text_regions"]` and `dry_run: true`. Check the
+selected page count before submitting. On an eligible saved photo crop of at
+most 8192 bytes, Antfly separates the crop text without another inference
+call if the remaining stamp matches the native PDF. The receipt and review
+status remain. Other selected pages can still trigger billed OCR. Inspect
+the resulting generation and rerun qualification before promotion.
+
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a reader
-reports `ReadOutputTruncated`, Antfly can make up to that many additional
+reports `ReadOutputTruncated` or `DocumentUnresolved`, Antfly can make up to that many additional
 one-image reads for the affected page. It groups visible marks into
 top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
 locates text by accounting for long, thin rulings between cell intersections.
@@ -669,6 +899,10 @@ if enabled. Test broad expensive grep and concurrent requests, query/result
 budgets, named-table scope, and denial of writes, private tables, and inference.
 Budget exhaustion must reject/throttle or report incomplete results, never a
 false complete no-match. Explorer validation alone is not this qualification.
+For authenticated Cloud Run liveness checks, use `GET /api/health` (200, `ok`).
+The proxy can intercept the local `/healthz` route. Check `/api/status?collection=pdf`
+and `/api/status?collection=audio` separately for upstream availability.
+
 The explorer rejects excess search/status/PDF requests with HTTP 429 and
 `Retry-After` once four requests are active per process; its health route remains
 available. Browser cancellation and request deadlines propagate to upstream
@@ -1248,8 +1482,12 @@ page points. Ordinary artifact full-text search and grep use the same unit.
 `coverage: partial` identifies human-reviewed evidence. Corpus no-match remains
 inconclusive while pages are incomplete. To correct a review, submit the full
 replacement list for that page against its latest manifest. An empty list
-withdraws its reviewed lines. An explicit fresh OCR run can supersede review
-output. Confirm publication again after reprocessing or replacing source bytes.
+withdraws its reviewed lines. Pages with failed OCR and successful pages
+marked `needs_review` accept fragments. Fresh OCR replays the latest
+native review for each page when the PDF digest and extraction binding
+still match. A new source or producer requires a fresh binding. This direct
+seed route trusts the authenticated writer to supply reviewer metadata.
+Use the Explorer journal for authenticated decision history.
 
 ### Benchmark orientation before enabling automatic OCR
 
@@ -1272,3 +1510,386 @@ vertical letter's edit distance from 28 to 9, with cold call times of 2.63 s
 and 5.35 s respectively. Neither blank yielded text. The four other text crops
 used zero rotation. This measures a reviewed orientation on a small set, and
 gives no basis for automatically accepting output or changing the default.
+
+## Versioned PDF migration
+
+Use a sealed, generation-pinned GCS publication and a source-only table with
+unique keys. Upgrade all servers first. The [migration design](../../docs/design/artifact-pipeline-migrations.md)
+covers cost, concurrency, failure recovery and retirement. Run one operator at
+a time. Budget for both pipelines and for new writes to trigger both readers.
+The example uses a pinned 0.8B reader with 4B on eligible recovery crops,
+150 dpi bounded to 1600 pixels on the long edge and 2 MP, one image per batch,
+8192 output tokens per item and up to four recovery regions. This policy
+cannot guarantee that a dense page fits or that every cell is correct.
+
+Set `ANTFLY_API_KEY`, `ANTFLY_URL` (including `/db/v1`), `PDF_TABLE`,
+`INFERENCE_URL`, `SOURCE_CONNECTION` and `INFERENCE_SECRET` for the installation.
+The last two are server references. Keep credentials out of the reader JSON.
+Only the default plan action is offline. Set `GREPSTEIN_COLLECTIONS` from the
+serving revision and `PDF_TABLE` to the exact PDF table in that list. Confirm
+the API endpoint and source inventory belong to the same deployment. The
+migration requires an explicit table and checks the local collection list
+when supplied. A separate operator shell cannot discover deployed settings
+automatically. Each collection defaults to `document_text` independently.
+The optional `text_index` affects only text searches for that collection.
+Deploy a compatible explorer before adding the field to its configuration.
+
+```bash
+migrate_pdf() {
+  ./grepstein migrate --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+    --state ./grepstein-corpus --pipeline "$1" --action "$2" "${@:3}"
+}
+migrate_pdf v2 plan
+# Initially bind the alias to the existing queryable index.
+migrate_pdf v1 restore --idempotency-key initial-v1
+# In the existing collection list, update only the selected PDF binding.
+export GREPSTEIN_COLLECTIONS="$(jq -ce --arg table "$PDF_TABLE" '
+  if any(.[]; .profile == "pdf" and .table == $table)
+  then map(if .profile == "pdf" and .table == $table then .text_index = "document_search" else . end)
+  else error("missing PDF binding") end' <<< "$GREPSTEIN_COLLECTIONS")"
+# Deploy this collection list to the compatible explorer and verify both
+# PDF and audio searches before continuing. An export only affects this shell.
+migrate_pdf v2 stage --reader-config migration-reader.example.json \
+  --inference-url "$INFERENCE_URL" --inference-secret "$INFERENCE_SECRET" \
+  --source-connection "$SOURCE_CONNECTION" \
+  --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a
+migrate_pdf v2 start --batch-size 1 --to-key "${PILOT_LAST_KEY:?set the inclusive pilot upper bound}"
+```
+
+Use `--from-key` for an exclusive lower bound. Save the returned job ID in
+`JOB_ID`. An advance is one scan pass per shard, with a variable number of
+pages per record. Stop advancing to pause. Use `cancel --job "$JOB_ID"` to
+cancel at a pass boundary. Inspect durable status after timeouts.
+
+```bash
+migrate_pdf v2 advance --job "$JOB_ID"
+migrate_pdf v2 status --job "$JOB_ID"
+```
+
+After pilot publication, inspect raw manifests and compare the same PDF with
+`./grepstein compare-ocr BEFORE.json AFTER.json`. Different producers require
+matching PDF digests. Review any reported fingerprint or page changes. After
+approval, run `migrate_pdf v2 start --batch-size 25` without key bounds and
+advance the **new** job through the corpus. Accepted complete pages from the
+pilot can be reused. Job success alone does not prove coverage.
+
+To evaluate a new literal pipeline, give it an unused suffix. The `stage`
+command above also accepts `--content-aware`, `--grounding` and
+`--detector-model` with an immutable detector revision. Grounding and
+detection each enable content-aware routing. They require the pinned
+reader and recovery configuration. Omit those flags to retain the
+existing recipe.
+
+For an early search comparison, run `migrate_pdf v2 build` once the
+source inventory is sealed and the alias points at the serving index.
+This creates missing physical page and chunk indexes and can be rerun.
+The result reports `qualified: false`. Keep queries on the serving alias
+while comparing the candidate directly. Check page coverage, literal
+identifiers, citations, relevance and latency before promotion.
+
+For a completed legacy PDF with a verified manifest digest and missing
+page digests, save its manifest and page baseline first. POST
+`{"selection":"page_digests","exact_key":"<source key>"}` to
+`/tables/<table>/artifacts/document_units_v2/reprocess`. The server
+checks the original bytes and page bindings without calling a reader.
+Check the new published generation, page digests and unchanged text before
+advancing. Missing manifest evidence needs separate review.
+
+Freeze source writes and catalog changes for the final inventory and cutover.
+Attach discovers the single versioned document index (for example,
+`full_text_index_v1`) and verifies its count and the sealed records before
+creating physical indexes. Versioned PDF qualification and graph reconciliation
+check the producer, generation, source URL, PDF digest and page inventory.
+Duplicate key checks for large publications use temporary disk space of up to
+64 bytes per record for sorted digests. Missing or ambiguous source indexes
+block cutover. If an index is pending, wait for publication. A partial stage requires
+manual inspection. An interrupted attach can be rerun.
+
+```bash
+migrate_pdf v2 attach
+migrate_pdf v2 validate --expected-index document_text
+./grepstein qualify --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE" --output v2.json
+./grepstein grep --pipeline v2 --url "$ANTFLY_URL" --table "$PDF_TABLE"
+# Compare grep-v2.json and grep.json, search results, page order and citations.
+migrate_pdf v2 promote --expected-index document_text --idempotency-key promote-v2
+```
+
+Use `validate --expected-index` to compare each literal page to the producer
+behind the specified index. Promotion repeats this comparison, using v1 for
+first creation. A physical baseline such as `document_text_v2` must match its
+chunk and unit producers. The report includes `compared_pages`,
+`baseline_failed_pages` and `still_failed_pages` when nonzero. Standalone
+`qualify` checks one pipeline.
+
+Even with `--coverage available`, a new failed page, missing stamp, lost or
+reordered words, changed table cells or a moving generation blocks the
+switch. On pages with attempted OCR, the candidate must also show a
+completed OCR task, an eligible whole-page verification, or an explicitly
+retained terminal failure. A completed caption cannot resolve a partial transcript. Older
+readers may report complete OCR alongside a footer-only, garbled or
+fragmentary transcript. These warnings require verification. A
+historical baseline can still supply literal text for comparison.
+The comparison treats repeated words separately and can flag valid
+corrections. Inspect the original, verified transcript and citations before
+resolving a difference. A generated description or a pending reviewer
+suggestion cannot replace literal evidence. The check bounds each page at
+2 MiB and the retained baseline per worker at 8 MiB per source window.
+Only legacy v1 comparison pages may lack a page hash, and only when the
+manifest digest matches the pinned source. Repair missing candidate hashes
+before promotion. Keep the old physical indexes for rollback.
+
+The explorer's text alias and unit requests using `index_alias: document_search`
+follow the switch. Update pinned grep bindings separately. Graph reconciliation
+with `./grepstein graph --pipeline v2 --table "$PDF_TABLE" --url "$ANTFLY_URL"` rewrites shared graph rows and belongs
+in a separate maintenance window after qualification. Vector indexes keep their
+own bindings. Keep the original indexes for rollback. To restore a queryable
+v1 even with known incomplete pages, run the following conditional switch and
+revert any separately deployed bindings.
+
+```bash
+migrate_pdf v1 restore --expected-index document_text_v2 --idempotency-key rollback-v2
+```
+
+Use fresh idempotency keys for distinct changes. Reuse a key only for the same
+request. No migration action deletes artifacts or indexes.
+
+### Search generated PDF descriptions
+
+Use `captioning` alongside `ocr` on an inline PDF asset enrichment to produce
+independently versioned literal and visual artifacts. The companion name is
+`<name>_visuals`. For a standalone caption pipeline use the declared name.
+Update each artifact separately. The legacy visual configuration still works.
+
+Choose one pinned reader or vision generator. With `granularity: auto`, a reader
+uses grounded regions and a generator gives a page description. Use `region`
+for grounded output or `page` for a single description. Selection defaults to
+`auto`. Use `all` for every eligible page or `explicit` with up to 4,096 sorted,
+unique one-based `pages` or up to 256 `regions`. Upgrade all replicas before
+using explicit selection. For example, add the following to a grounded recipe.
+
+```json
+{"granularity":"region","selection":"explicit","regions":[{"page":12,"bbox":[100,200,900,800]}]}
+```
+
+Boxes use displayed-page coordinates from 0 to 1000 with a top-left origin.
+Each selected page is read once for captioning. Only fully contained regions
+survive filtering. Text in an image can still participate in literal OCR.
+
+For a source's unit children, select the literal artifact, sort by
+`_hierarchy.position` and `_id`, and request
+`fields: ["text", "visuals:document_units_captions_v1"]`. The server checks both
+artifacts under the same read scope. It returns page identity, provenance,
+`visual_status` and generated `visuals` separately from literal text. Returned
+region boxes are in PDF page points. Missing digests, mismatched geometry or
+stale pages prevent attachment. Ordinary literal reads remain available.
+The companion lookup walks batches of up to 100 units and rejects starting
+ordinals beyond 10,000. Prefer smaller source records for deep navigation.
+
+With a caption collection named `visual`, try
+`/api/search?collection=combined:visual&q=drive` in Explorer or add
+`--with-captions captions_v1` to the literal PDF `grep` command.
+Combined search interleaves the two source rankings, keeping the first
+occurrence of each source. It expands up to 20 distinct sources per page
+against both indexes and groups evidence by version, PDF digest and original
+page. Legacy hits without digests stay separate. Rankings can change during
+writes. Candidate validation requires the published digest on each page,
+including skipped pages and abstentions.
+The public API accepts the same collection selector on `/v1/search` and
+`/v1/grep.json`.
+
+Keep literal search on its existing index. Use the `migrate_pdf` helper above
+to create a second, independently versioned pipeline. Choose one of these
+staging commands per version. The first two resolve the supplied reader pins
+at staging time. The third uses a dedicated vision generator.
+
+```bash
+migrate_pdf captions_primary stage --caption-model primary --reader-config migration-reader.example.json
+migrate_pdf captions_v1 stage --caption-model recovery \
+  --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a
+migrate_pdf captions_gemma stage \
+  --caption-model "google/gemma-4-E4B-it:safetensors@${GEMMA_REVISION:?set the immutable model revision}" \
+  --caption-tokens 1024
+```
+
+Primary and recovery select readers. A named model defaults to a generator.
+Use `--caption-executor reader` for another reader. Select `--caption-format
+grounding` for native reader grounding, `regions` for prompted boxes, or
+`page` for a whole-page description without localized evidence. For example,
+to use a hosted image generator with server-configured credentials, pass
+`--caption-provider openai --caption-model "$MODEL" --caption-revision "$REVISION" --caption-format page`.
+Record the deployment's immutable 40- or 64-digit lowercase hex revision.
+Use the native artifact configuration for providers that require additional
+settings such as a project ID. Keep Antfly routing options off external requests.
+
+For remote Antfly inference, supply the matching `--inference-url` and
+`--inference-secret` at stage time. Include `--source-connection` for
+private sources. Confirm that the endpoint serves the selected pin.
+Grepstein renders at 150 dpi within 1600 pixels on the longer edge and
+2 megapixels, with one image per batch. The separate output allowance
+defaults to 1024 tokens per page and accepts 1–8192.
+
+```bash
+migrate_pdf captions_v1 start --batch-size 1 --to-key "${PILOT_LAST_KEY:?set an inclusive bound}"
+migrate_pdf captions_v1 advance --job "$JOB_ID"
+migrate_pdf captions_v1 status --job "$JOB_ID"
+```
+
+Use the returned job ID and repeat advances as for OCR. Inspect descriptions
+against the original photos and mixed pages. Check blank, redacted and
+table-only controls, unsupported claims, latency and cost. After qualification
+and approval, run a full bounded job without key bounds. On the sealed corpus,
+run `migrate_pdf captions_v1 attach` and then `migrate_pdf captions_v1 validate`.
+Check the captioned, skipped and abstained counts alongside failures.
+
+Add a binding after the existing PDF entry in `GREPSTEIN_COLLECTIONS`, using
+the same table. For example, for a table named `docs` use
+
+```json
+[
+  {"id":"pdf","label":"Documents","table":"docs","profile":"pdf","text_index":"document_search"},
+  {"id":"visual","label":"Generated descriptions","table":"docs","profile":"captions","text_index":"document_text_captions_v1"}
+]
+```
+
+Select `visual` in Explorer, query `/v1/search?collection=visual&q=drive`,
+or fetch `/v1/grep.json?collection=visual` for GrepAF. The direct
+`./grepstein grep` binding accepts `--pipeline captions_v1`. Default and
+`all` searches exclude generated PDF descriptions. Treat these matches as
+leads and verify them against the cited page. To change models, qualify
+another caption version and switch only the caption binding. Restore the
+previous binding to roll back. Caption pipelines cannot promote or restore
+the literal alias.
+
+### Inspect suspect transcriptions
+
+The PDF explorer labels each returned citation. Filter by quality, reason
+or verification to narrow the displayed records. Counts cover returned
+records and cited pages only. Open **Review transcription** to compare the
+matching passage with the original PDF. The separate coordinate map shows
+up to 128 source rectangles when available. Rotation changes the map only.
+Reviewing a page is read-only by default. To allow decisions, create a private
+Antfly table for the journal in the same database and set
+`GREPSTEIN_REVIEW_TABLE` to its physical name. Keep the journal out of
+the collection list. Keep `ANTFLY_API_KEY` read-only and limit it to searchable
+collections. Mount a separate `GREPSTEIN_REVIEW_API_KEY` with explicit read
+and write grants on the participating PDF corpus and journal tables only.
+If omitted, the review endpoint inherits the CLI credential for local use.
+The browser sends the reviewer token in `X-Grepstein-Reviewer` so private
+Cloud Run can use Authorization independently. Only the server contacts the
+database with the writer credential. Page coordinates load on demand and
+are limited to the first 128 regions within a 100-page source window. Serve over HTTPS and
+set `GREPSTEIN_REVIEWERS` to a JSON object mapping each trusted reviewer's
+name to the lowercase SHA-256 hex digest of a distinct random bearer token
+(at least 32 characters). Reviewers have access to all configured PDF
+collections. Use separate deployments for different trust boundaries.
+
+Open **Review transcription**, enter your token and choose **Load review**.
+Check the page, then queue it or publish a list of text fragments with
+normalized display rectangles. **Earlier decision** walks the history.
+**Withdraw fragments** removes the published human lines. The journal
+retains the decision, including the authenticated reviewer, timestamp and
+prior event. Keep its retention and access policy consistent with the PDFs.
+No action marks a whole page verified.
+
+The same bearer-authenticated endpoint accepts GET and POST at
+`/api/reviews?collection=pdf&id=DOCUMENT&page=ORIGINAL_PAGE`. Read
+`version`, `row_version` and `decision.event` first. Pass the event as
+`previous` (empty for the first decision). Use `action` of `queue`,
+`publish` or `withdraw`, with `fragments` like
+`[{"text":"S/N 1234","bbox":[0.1,0.2,0.7,0.3]}]` for publication and
+`[]` otherwise. Use GET with `event` for history or `queue=1` with the
+returned `cursor` for up to 50 queued pages. Reload after a conflict.
+A pending commit requires observation before any retry.
+
+#### Verify the complete indexed page
+
+Use **Review full v2 transcript** or **Review full v3 transcript** on a
+flagged page. Compare every line, identifier and table cell with the
+original. If the entire published transcript is accurate, choose **I
+verified the entire transcript**. **Revoke verification** retracts that
+decision. Leave omissions unverified. Correct the candidate and review its
+new generation. A caption or a separately published fragment cannot supply
+missing indexed text.
+
+For the private API, append `&pipeline=v3` or `&pipeline=v2` to the review
+URL. GET returns the literal `text` and a `verification` object. Echo the
+object unchanged with `action` set to `verify` or `revoke` and the usual
+source and previous-decision guards. Do not submit fragments. The server
+rechecks the published window, generation and transcript. Verification
+has its own history and never rewrites a PDF row or machine task status.
+A changed source, generation, manifest, transcript or fragment decision
+requires a new verification. The admin service uses `GREPSTEIN_OPERATOR_KEY`
+for raw manifests when configured. Ordinary page queries use read access.
+
+Set `GREPSTEIN_REVIEW_TABLE` to the same private journal on the qualification
+runner. Its existing CLI credential needs read access to that table. Freeze
+review edits and reprocessing during final validation and alias promotion.
+`verified_literal_pages` counts explicit decisions applied to quality flags
+or partial OCR. Machine quality counts remain visible. A missing journal,
+stale or revoked decision cannot clear a flag. The decision never waives
+failed or missing tasks, evidence loss, page identity or table checks.
+
+Publication uses the same revision-specific `ocr_reviews` field as the
+reviewed grep binding above. It does not replace machine text or add a
+native index. With the journal configured, replacement loads reconcile
+decisions after the load checkpoint. For out-of-band replacements run
+`grepstein replay-reviews -url URL -table TABLE` to inspect and repeat
+with `-apply` to restore projections. Replay walks batches of 16 current
+decisions, skips changed versions and unmanaged annotations, and guards
+both the source and decision versions. A journal is scoped to a physical
+table name. Keep the old journal when migrating to a new table name.
+
+See [selective repair](../../docs/design/derived-documents/reprocess-diagnostics.md#inspect-and-repair-suspect-ocr)
+for the read-only estimate, job controls and publication checks. For Grepstein
+keep 0.8B and 4B pinned, use model-input rendering and cap each item at 8192
+tokens. Qualify changed recipes beside the current producer before switching.
+
+Run `python3 check_ocr_pilot.py IMAGE RESPONSE --reference-content LABELS.json`
+for a private single-image read. Include the image SHA-256 in the response
+document source and in the reviewed labels. Example labels follow.
+
+```json
+{"image_sha256":"<64 lowercase hex characters>","source_generation":"123","reviewer":"<independent reviewer>","transcript":"S/N A100","identifiers":["A100"],"barcodes":["A100"]}
+```
+
+Supply independently decoded barcode values only when visible text must
+match them. Keep originals and labels private. The command emits counts and
+fails for any literal difference or barcode conflict. Also run the existing
+grid checks. Sample prior successes alongside failures. Block expansion on
+any lost text, identifier mismatch, missing redaction, grid regression,
+unexpected read on a blank control or budget overrun. Record model calls,
+peak memory and latency against the serving generation before promotion.
+
+### Passage evidence and paging
+
+Text search scopes phrases, AND, OR, NOT and trailing prefix stars to one
+passage. A match may include `_highlights.text` with a UTF-8 byte offset
+in `_source.text` and half-open byte spans relative to the fragment. Render
+plain text when absent, including semantic results and older servers.
+
+Pages 1–50 share 20 results across independently ranked collections. Unused
+slots go to other collections. Follow `has_more` for the next page. Later
+multi-collection pages probe the preceding source IDs without loading their
+passages. Paging reflects current data and can shift during indexing.
+
+### Search a PDF candidate with known OCR gaps
+
+The default migration requires complete coverage. To evaluate a candidate
+with terminal OCR failures that retain verified native text, use the
+migration helper above and inspect the returned counts.
+
+~~~bash
+migrate_pdf v2 attach --coverage available
+# After both candidate indexes catch up
+migrate_pdf v2 validate --coverage available --expected-index document_text
+~~~
+
+Only repeat the flag on promotion after reviewing the gaps and comparing
+the two generations. Keep the expected index and idempotency key. A partial
+publication still reports incomplete coverage. Caption and export checks
+remain strict.
+
+The native grep client accepts --allow-incomplete for stable partial scans.
+Exit 1 then means no match in the available evidence. Keep the JSON coverage
+events with any saved search. See [PDF page evidence](../../docs/design/pdf-page-evidence.md)
+for retry eligibility, page task status and rollback.

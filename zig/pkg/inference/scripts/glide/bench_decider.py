@@ -109,8 +109,10 @@ def main():
         "--lengths",
         type=int,
         nargs="+",
-        choices=range(2048, 16385, 2048),
-        help="Exact lengths for --long (default 2048 4096)",
+        choices=range(2048, 262145, 2048),
+        help="Exact lengths for --long (default 2048 4096); one length may go to"
+        " the backbone's 262,144 positions (Antfly refuses inputs past 40,000"
+        " tokens, so 38912 is the last length both engines take)",
     )
     fixtures.add_argument(
         "--extend", type=Path, help="Write the fixture with a fourth, 2048-token state"
@@ -118,7 +120,11 @@ def main():
     args = p.parse_args()
     if args.lengths and not args.long:
         p.error("--lengths requires --long")
-    if args.lengths and len(args.lengths) * max(args.lengths) > 16384:
+    if (
+        args.lengths
+        and len(args.lengths) > 1
+        and len(args.lengths) * max(args.lengths) > 16384
+    ):
         p.error("padded batch exceeds the 16384-token benchmark budget")
     cases = json.loads(args.fixture.read_text())
     model = Decider(args.checkpoint, fast=False)

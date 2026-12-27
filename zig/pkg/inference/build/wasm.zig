@@ -79,7 +79,7 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
     }
     wasm_lib.root_module.addOptions("build_options", runtime_build.addBuildOptions(b, wasmBackend(ctx.backend)));
     // -Dstrip=true drops debug information from the browser artifact.
-    wasm_lib.root_module.strip = ctx.strip;
+    wasm_lib.root_module.strip = ctx.wasm_strip;
     wasm_lib.entry = .disabled;
     wasm_lib.rdynamic = true;
     if (!is_wasm64) wasm_lib.max_memory = 2 * 1024 * 1024 * 1024;

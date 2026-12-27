@@ -105,7 +105,7 @@ func TestHostedCorpusProfilesKeepModelsDimensionsAndRoutingAligned(t *testing.T)
 	producer := asset["producer"].(map[string]any)
 	ocr := producer["config"].(map[string]any)["ocr"].(map[string]any)
 	reader := ocr["reader"].(map[string]any)
-	if asset["execution"].(map[string]any)["max_output_tokens_per_item"] != uint32(8192) || reader["model"] != DefaultOCRModel || reader["api_url"] != "https://inference.example/ai/v1" {
+	if ocr["render"].(map[string]any)["resolution"] != "model_input" || asset["execution"].(map[string]any)["max_output_tokens_per_item"] != uint32(8192) || reader["model"] != DefaultOCRModel || reader["api_url"] != "https://inference.example/ai/v1" {
 		t.Fatal(ocr)
 	}
 	graphBytes, err := json.Marshal(indexes[DefaultAutographIndex])

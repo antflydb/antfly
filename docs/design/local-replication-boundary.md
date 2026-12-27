@@ -175,7 +175,11 @@ state. An observer that needs local DB access borrows it through its own context
 against local manifest snapshots and physical key bounds. A pure, bounded
 selection callback supplies a destination; planning does not inspect server role
 or placement status. `storage/server_document_child_range.zig` interprets committed
-server placement. Delivery adapters retain live routing and transport admission
+server placement. The [tenant placement policy](tenant-placement.md)
+belongs to the metadata planner. Its proposed splits and voter changes
+use the existing ordered protocols. Storage applies committed ranges and
+memberships independently of the local profile. Delivery adapters retain
+live routing and transport admission
 checks after the local apply fence is released.
 
 `document_child_range_manifest.zig` owns child-range decoding and allocation

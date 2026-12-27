@@ -747,3 +747,15 @@ Extraction must grow its admission rather than allocate that difference outside
 the resource ledger. Prompt preparation also exercises failure after image
 preparation so retained images are destroyed exactly once. These are local
 CPU ownership checks; they do not qualify GPU reader accuracy or throughput.
+
+## Candidate extraction qualification
+
+Follow the [migration sequence](../artifact-pipeline-migrations.md). Record each
+reader revision, renderer bounds, output budget, recovery cap, source digest,
+job bounds, page outcomes and actual reader calls. Compare dense tables and
+sparse pages, identifiers, cell order and citations against reviewed originals.
+Exercise truncation, timeouts and incomplete output. Count newly failed and
+recovered pages separately. Measure peak memory and latency with mixed page
+density. Require zero unknown and incomplete units before promotion, then
+test stale cursors, alias rollback and reuse of accepted units on index attach.
+Passing a simulated reader test establishes plumbing only.

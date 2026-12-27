@@ -240,3 +240,21 @@ pub const antfly_sources = @import("source_owner_physical.zig");
 
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
+
+test "review preview owns failure details and cursors across partial allocation" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const writes = @import("antfly_source_root").antfly_sources.table_writes;
+            var response = try writes.parseStorageKernelDocumentArtifactTableReprocessResult(a,
+                \\{"reprocess":"preview","review_preview":{"pages":3},"next_key":"next",
+                \\ "failures":[{"key":"first","error_code":"missing"},{"key":"second","error_code":"invalid"}],
+                \\ "shard_cursors":[{"group_id":1,"next_key":"one"},{"group_id":2,"next_key":"two"}]}
+            );
+            defer response.deinit(a);
+            try std.testing.expectEqual(3, response.review_preview.?.pages);
+            try std.testing.expectEqualStrings("second", response.failures[1].key);
+            try std.testing.expectEqualStrings("two", response.shard_cursors[1].next_key);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}

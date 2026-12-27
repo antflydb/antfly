@@ -1295,6 +1295,12 @@ pub const Runtime = struct {
                 if (!remote) {
                     const local = self.antfly_provider orelse return error.InferenceInvocationMemoryUnavailable;
                     allocator_owner = try localInvocationAllocatorOwner(local);
+                    // The completion-aware JSON callback embeds image parts as data URIs.
+                    // Its caller owns the conversion even with a binary callback installed.
+                    if (requests[0].require_complete_generation) {
+                        if (local.generate_json == null) return error.UnsupportedInferenceFeature;
+                        break :blk .data_uri;
+                    }
                     if (parsed.output_schema != null and local.generate_json != null) break :blk .borrowed_binary;
                     if (local.generate_messages_with_attachments != null or
                         local.generate_messages_with_attachments_with_context != null) break :blk .borrowed_binary;
@@ -1540,6 +1546,7 @@ pub const Runtime = struct {
                 const local = self.antfly_provider orelse break :blk true;
                 if (parsed.generator.provider != .antfly or parsed.generator.url.len != 0)
                     break :blk true;
+                if (request.require_complete_generation) break :blk local.generate_json != null;
                 if (request.media.len > 0)
                     break :blk local.generate_messages_with_attachments_with_context != null;
                 break :blk local.generate_messages_with_context != null or
@@ -1910,7 +1917,7 @@ pub const Runtime = struct {
 
     fn requestsShareRoute(requests: []const asset_producer.Request) bool {
         for (requests[1..]) |request| {
-            if (request.producer_type != requests[0].producer_type) return false;
+            if (request.producer_type != requests[0].producer_type or request.require_complete_generation != requests[0].require_complete_generation) return false;
             if (!std.mem.eql(u8, request.config_json, requests[0].config_json)) return false;
         }
         return true;
@@ -2922,18 +2929,9 @@ pub const Runtime = struct {
         if (batch.items.len != requests.len) return error.InvalidReaderResponse;
         try batch.execution.validate(batch.items.len);
 
-        const outputs = try alloc.alloc([]u8, requests.len);
-        var filled: usize = 0;
-        var outputs_owned = true;
-        errdefer if (outputs_owned) {
-            for (outputs[0..filled]) |output| alloc.free(output);
-            alloc.free(outputs);
-        };
-        for (batch.items, requests, rasters, 0..) |result, request, raster, i| {
+        for (batch.items, rasters) |result, raster| {
             if (!readerResultMatchesRasterIdentity(result, raster))
                 return error.InvalidReaderResponseIdentity;
-            outputs[i] = try encodeReaderResults(alloc, request.content_type, batch.items[i .. i + 1]);
-            filled += 1;
         }
         const execution = inference_work.ExecutionReport{
             .requested_items = batch.execution.requested_items,
@@ -2943,10 +2941,7 @@ pub const Runtime = struct {
             .native_batches = batch.execution.native_batches,
             .fallback_reason = batch.execution.fallback_reason,
         };
-        // producedBatchFromOutputs owns the output array on both success and
-        // error, so disarm our construction cleanup before transferring it.
-        outputs_owned = false;
-        return try asset_producer.producedBatchFromOutputs(alloc, requests, outputs, execution);
+        return encodeReaderPageBatch(alloc, requests, batch.items, execution);
     }
 
     fn produceCopyBatch(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) ![][]u8 {
@@ -3704,6 +3699,7 @@ pub const Runtime = struct {
                 request.media.len > 0,
             );
             sources_filled += 1;
+            if (request.reader_task != requests[0].reader_task) return error.BatchIncompatible;
             const effective_prompt = sources[i].prompt orelse cfg_parsed.value.prompt;
             if (!optionalStringsEqual(shared_prompt, effective_prompt)) {
                 if (i == 0) shared_prompt = effective_prompt else return error.BatchIncompatible;
@@ -3779,6 +3775,7 @@ pub const Runtime = struct {
                     .images = flat_encoded.items[image_offset..image_end],
                     .require_batch_contract = true,
                     .allow_incomplete = true,
+                    .task = if (requests[0].reader_task == .detect) .detect else .read,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .source_fingerprint = chunk_source_fingerprint,
@@ -3788,6 +3785,7 @@ pub const Runtime = struct {
                 self.readReaderWindow(alloc, cfg_parsed.value, readers.Request{
                     .images = flat_images.items[image_offset..image_end],
                     .require_batch_contract = true,
+                    .task = if (requests[0].reader_task == .detect) .detect else .read,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .inline_content_trust = if (requests[0].inline_media_trusted) .trusted_internal else .untrusted,
@@ -3964,7 +3962,7 @@ pub const Runtime = struct {
             }
         }
 
-        const local_attachments = cfg.provider == .antfly and cfg.url.len == 0 and
+        const local_attachments = !request.require_complete_generation and cfg.provider == .antfly and cfg.url.len == 0 and
             self.antfly_provider != null and
             (self.antfly_provider.?.generate_messages_with_attachments_with_context != null or
                 self.antfly_provider.?.generate_messages_with_attachments != null) and
@@ -3979,8 +3977,6 @@ pub const Runtime = struct {
         const messages = [_]generating_runtime.ChatMessage{.{ .role = .user, .content = content }};
         try generating_runtime.validateGenerationMessagesTokenBudget(cfg, &messages);
         if (local_attachments) {
-            // This linked callback returns bare text without a completion reason.
-            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
             if ((try provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled())
                 return error.UnsupportedLocalRateLimit;
             const local = self.antfly_provider.?;
@@ -4111,6 +4107,7 @@ pub const Runtime = struct {
         var response = http.requestToWriter(.POST, url, .{
             .headers = headers[0..count],
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
+            .response_reserve_ms = 2000,
             .body_stream = .{ .context = &transport.upload, .read = protocol.Queue.read },
             .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
             .cancellation = httpx.CancellationToken.fromCallback(self.execution.cancellation.ptr, self.execution.cancellation.is_cancelled_fn),
@@ -4123,9 +4120,16 @@ pub const Runtime = struct {
             // rejection independently of the missing framed final.
             if ((err == error.DocumentStorageNotConfigured or err == error.InferenceTransportUnavailable) and
                 transport.status != 0 and (transport.status < 200 or transport.status >= 300)) return documentRemoteStatus(transport.status);
+            if (err == error.Timeout or err == error.ConnectionTimedOut or err == error.DeadlineExceeded) return error.ReadRequestTimeout;
             return err;
         };
         defer response.deinit();
+        // A deadline can arrive before the duplex RPC opens. Parse the
+        // bounded HTTP envelope only after receiving it completely.
+        if (readers.document_failure.readTimeout(a, transport.status, transport.refusal_body.items)) |cause| {
+            if (cause == error.ReadModelLoadTimeout) readers.recordAdmissionRetryAfter(response, transport.io, self.retry_after_ms);
+            return cause;
+        }
         if (transport.capacityRefused(self.retry_after_ms)) {
             readers.recordAdmissionRetryAfter(response, transport.io, self.retry_after_ms);
             return error.InferenceCapacityUnavailable;
@@ -4156,41 +4160,47 @@ pub const Runtime = struct {
         defer if (scoped) |*remote| remote.deinit();
         // Explicit document inputs preserve format, page selection and provenance.
         // Otherwise retain the established image-source parser and wire form.
-        const body = try self.documentReadBody(a, request, cfg);
+        const input = try self.documentReadBody(a, request, cfg);
+        const body = input.body;
         defer a.free(body);
         const result = try self.documentCall(a, cfg.model orelse return error.InvalidReaderConfig, cfg.resolvedUrl(), cfg.api_key, body, false, if (scoped) |*remote| remote else null);
         defer a.free(result);
-        const items = try readers.documentResults(a, result);
+        const items = if (input.images)
+            try readers.documentResults(a, result)
+        else
+            try readers.checkedDocumentResults(a, result, @import("antfly_documents").tabular.validateReadPage);
         defer {
             for (items) |*item| readers.deinitResult(a, item);
             a.free(items);
         }
+        if (input.images) return try encodeImageResults(a, .read, request.content_type, items);
         return try encodeReaderResults(a, request.content_type, items);
     }
-    fn documentReadBody(self: *Runtime, a: Allocator, request: asset_producer.Request, cfg: readers.Config) ![]u8 {
+    const ReadBody = struct { body: []u8, images: bool = false };
+    fn documentReadBody(self: *Runtime, a: Allocator, request: asset_producer.Request, cfg: readers.Config) !ReadBody {
         if (request.source_parts_json) |parts| {
             var parsed = try std.json.parseFromSlice(std.json.Value, a, parts, .{ .parse_numbers = false });
             defer parsed.deinit();
             const value = parsed.value;
-            if (value == .object) if (value.object.get("documents")) |documents| return std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false });
+            if (value == .object) if (value.object.get("documents")) |documents| return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false }) };
             if (try @import("reader_source.zig").parsePartsValue(a, value, false)) |selected| {
                 var source = selected;
                 defer source.deinit(a);
-                return self.documentImageBody(a, source, cfg);
+                return .{ .body = try self.documentImageBody(a, source, cfg), .images = true };
             }
         }
         const input = std.mem.trim(u8, request.source_text, " \t\r\n");
         if (std.mem.startsWith(u8, input, "{")) {
             var parsed = try std.json.parseFromSlice(std.json.Value, a, input, .{ .parse_numbers = false });
             defer parsed.deinit();
-            if (parsed.value == .object) if (parsed.value.object.get("documents")) |documents| return std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false });
+            if (parsed.value == .object) if (parsed.value.object.get("documents")) |documents| return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = documents, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false }) };
         }
         if (documentSourceMediaType(input, request.content_type)) |media_type| {
-            return std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = [_]readers.DocumentSource{.{ .id = "source", .url = input, .media_type = media_type }}, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false });
+            return .{ .body = try std.json.Stringify.valueAlloc(a, .{ .model = cfg.model, .documents = [_]readers.DocumentSource{.{ .id = "source", .url = input, .media_type = media_type }}, .prompt = cfg.prompt, .max_tokens = cfg.max_tokens }, .{ .emit_null_optional_fields = false }) };
         }
         var source = try @import("reader_source.zig").parseText(a, request.source_text);
         defer source.deinit(a);
-        return self.documentImageBody(a, source, cfg);
+        return .{ .body = try self.documentImageBody(a, source, cfg), .images = true };
     }
     fn documentImageBody(_: *Runtime, a: Allocator, source: @import("reader_source.zig").Source, cfg: readers.Config) ![]u8 {
         const Image = struct { url: []const u8 };
@@ -4262,6 +4272,7 @@ pub const Runtime = struct {
             };
             break :blk try self.readEncodedImagesWithConfig(alloc, cfg_parsed.value, .{
                 .images = encoded,
+                .task = if (request.reader_task == .detect) .detect else .read,
                 .prompt = source.prompt orelse cfg_parsed.value.prompt,
                 .max_tokens = cfg_parsed.value.max_tokens,
                 .source_fingerprint = request.source_fingerprint,
@@ -4269,6 +4280,7 @@ pub const Runtime = struct {
             });
         } else try self.readImagesWithConfig(alloc, cfg_parsed.value, .{
             .images = source.images,
+            .task = if (request.reader_task == .detect) .detect else .read,
             .prompt = source.prompt orelse cfg_parsed.value.prompt,
             .max_tokens = cfg_parsed.value.max_tokens,
             .inline_content_trust = if (request.inline_media_trusted) .trusted_internal else .untrusted,
@@ -4279,7 +4291,9 @@ pub const Runtime = struct {
             for (results) |*result| readers.deinitResult(alloc, result);
             alloc.free(results);
         }
-        return try encodeReaderResults(alloc, request.content_type, results);
+        if (cfg_parsed.value.provider == .apple and isJsonContentType(request.content_type))
+            return encodeAppleAsset(alloc, results);
+        return try encodeImageResults(alloc, if (request.reader_task == .detect) .detect else .read, request.content_type, results);
     }
 
     fn recordLeaseExecution(self: *Runtime, lease: remote_capabilities.CapabilityLease) !void {
@@ -4942,6 +4956,7 @@ pub const Runtime = struct {
             initialized += 1;
         }
         const uri_request: readers.Request = .{
+            .task = request.task,
             .images = urls,
             .prompt = request.prompt,
             .max_tokens = request.max_tokens,
@@ -7143,6 +7158,50 @@ fn parseReaderSource(alloc: Allocator, source_text: []const u8, source_parts_jso
     return try parseReaderSourceWithMetadataOnly(alloc, source_text, source_parts_json, false);
 }
 
+// Older endpoints can label empty or misaligned OCR as complete. Validate
+// image transcripts before either JSON serialization or buffer transfer.
+fn checkImageResult(alloc: Allocator, task: readers.Task, result: *readers.Result) !void {
+    // Detection returns regions and no transcript. Preserve explicit failures
+    // for requireComplete and the per-item error path below.
+    if (task == .detect) {
+        if (result.completion == .complete and result.text.len != 0) return error.InvalidReaderResponse;
+        return;
+    }
+    if (result.completion == .complete and try @import("antfly_documents").tabular.unresolvedOcr(alloc, result.text))
+        result.completion = .unresolved;
+}
+
+// v0.3.12 documents this additional field for Apple JSON assets only.
+// Reader transport and page enrichment always consume the typed array.
+fn encodeAppleAsset(a: Allocator, results: []readers.Result) ![]u8 {
+    for (results) |*result| try checkImageResult(a, .read, result);
+    try readers.requireComplete(results);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    try json.beginArray();
+    for (results) |item| {
+        try json.beginObject();
+        inline for (@typeInfo(readers.Result).@"struct".field_names) |name| {
+            try json.objectField(name);
+            try json.write(@field(item, name));
+        }
+        try json.objectField("regions_json");
+        try json.write(try std.json.Stringify.valueAlloc(alloc, item.regions, .{ .emit_null_optional_fields = false }));
+        try json.endObject();
+    }
+    try json.endArray();
+    return out.toOwnedSlice();
+}
+
+fn encodeImageResults(alloc: Allocator, task: readers.Task, content_type: []const u8, results: []readers.Result) ![]u8 {
+    for (results) |*result| try checkImageResult(alloc, task, result);
+    return encodeReaderResults(alloc, content_type, results);
+}
+
 fn encodeReaderResults(alloc: Allocator, content_type: []const u8, results: []readers.Result) ![]u8 {
     try readers.requireComplete(results);
     if (isJsonContentType(content_type)) {
@@ -7186,6 +7245,7 @@ fn encodeReaderPageBatch(
     }
     for (requests, items, 0..) |request, *item, i| {
         const result = &results[i];
+        try checkImageResult(alloc, if (request.reader_task == .detect) .detect else .read, result);
         item.* = .{
             .identity = .{
                 .item_id = request.item_id,
@@ -7200,6 +7260,23 @@ fn encodeReaderPageBatch(
         initialized += 1;
     }
     return .{ .items = items, .execution = execution };
+}
+
+test "asset producer runtime preserves remote reader detection without accepting empty OCR" {
+    const a = std.testing.allocator;
+    const requests = [_]asset_producer.Request{
+        .{ .producer_type = .reader, .reader_task = .detect, .config_json = "", .source_text = "", .content_type = "application/json" },
+        .{ .producer_type = .reader, .reader_task = .detect, .config_json = "", .source_text = "", .content_type = "application/json" },
+    };
+    var results = [_]readers.Result{ .{ .text = "" }, .{ .text = "", .completion = .unresolved } };
+    const single = try encodeImageResults(a, .detect, "application/json", results[0..1]);
+    defer a.free(single);
+    try std.testing.expect(std.mem.indexOf(u8, single, "\"regions\":[]") != null);
+    var batch = try encodeReaderPageBatch(a, &requests, &results, .{ .requested_items = 2, .serial_items = 2 });
+    defer batch.deinit(a);
+    try std.testing.expectEqualStrings(single, batch.items[0].result.value);
+    try std.testing.expectEqual(error.DocumentUnresolved, batch.items[1].result.item_error.cause);
+    try std.testing.expectError(error.DocumentUnresolved, encodeImageResults(a, .read, "application/json", results[0..1]));
 }
 
 test "asset producer runtime preserves remote reader healthy pages beside unresolved ones" {
@@ -7233,10 +7310,10 @@ test "plain singleton reader output transfers its text buffer" {
 test "JSON Reader output preserves region metadata without transferring plain buffers" {
     const allocator = std.testing.allocator;
     const text = try allocator.dupe(u8, "first line\nsecond line");
-    const regions_json = try allocator.dupe(u8, "[{\"text\":\"first line\",\"bbox\":[1,2,3,4],\"coordinate_space\":\"image_pixels_top_left\"}]");
+    const regions = try readers.cloneRegions(allocator, &.{.{ .text = "first line", .bbox = .{ 1, 2, 3, 4 }, .coordinate_space = "image_pixels_top_left" }});
     var results = [_]readers.Result{.{
         .text = text,
-        .regions_json = regions_json,
+        .regions = regions,
     }};
     defer readers.deinitResult(allocator, &results[0]);
 
@@ -7251,7 +7328,7 @@ test "JSON Reader output preserves region metadata without transferring plain bu
     try std.testing.expectEqual(@as(usize, 1), decoded.value.array.items.len);
     const item = decoded.value.array.items[0];
     try std.testing.expect(item == .object);
-    try std.testing.expectEqualStrings(regions_json, item.object.get("regions_json").?.string);
+    try std.testing.expectEqualStrings("first line", item.object.get("regions").?.array.items[0].object.get("text").?.string);
 }
 
 fn isJsonContentType(content_type: []const u8) bool {
@@ -8349,10 +8426,19 @@ fn parseAntflyGenerateBatchResponseAlloc(
         }
         const response = item.object.get("response") orelse return error.InvalidGenerateBatchResponse;
         if (response == .null) return error.InvalidGenerateBatchResponse;
-        out[index] = .{
-            .identity = identity,
-            .result = .{ .value = try generateResponseContentAlloc(alloc, response, requests[index].require_complete_generation) },
+        // Once the index is authenticated, a truncated or malformed completion
+        // belongs to that item. Retain successful siblings without resubmission.
+        const complete = requests[index].require_complete_generation;
+        const content = generateResponseContentAlloc(alloc, response, complete) catch |err| {
+            if (!complete or (err != error.InferenceOutputIncomplete and err != error.InvalidGenerateBatchResponse)) return err;
+            out[index] = .{ .identity = identity, .result = .{ .item_error = .{
+                .cause = error.InferenceOutputIncomplete,
+                .code = .generation_failed,
+            } } };
+            seen[index] = true;
+            continue;
         };
+        out[index] = .{ .identity = identity, .result = .{ .value = content } };
         seen[index] = true;
     }
 
@@ -8397,7 +8483,7 @@ fn nonNegativeJsonUsize(value: ?std.json.Value) !usize {
 fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value, require_complete: bool) ![]u8 {
     if (response != .object) return error.InvalidGenerateBatchResponse;
     const choices = response.object.get("choices") orelse return error.InvalidGenerateBatchResponse;
-    if (choices != .array or choices.array.items.len == 0) return error.InvalidGenerateBatchResponse;
+    if (choices != .array or choices.array.items.len == 0 or (require_complete and choices.array.items.len != 1)) return error.InvalidGenerateBatchResponse;
     const choice = choices.array.items[0];
     if (choice != .object) return error.InvalidGenerateBatchResponse;
     if (require_complete) {
@@ -9236,7 +9322,7 @@ test "asset producer runtime batches compatible antfly generator requests" {
     try std.testing.expectEqualStrings("second answer", results.?[1]);
 }
 
-fn testRemoteReaderIdentity(comptime framed: bool) !void {
+fn testRemoteReaderIdentity(comptime framed: bool, comptime second: []const u8) !void {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
@@ -9277,17 +9363,23 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
     const catalog = if (framed) "{\"readers\":{\"florence\":{\"inputs\":[\"image\"],\"inference_capabilities\":{\"version\":4,\"task\":\"read\",\"input_modalities\":[\"image\"],\"accepted_mime_types\":[\"image/png\"],\"input_granularity\":\"page\",\"output\":\"read_result\",\"result_cardinality\":\"one_per_item\",\"prompt_policy\":\"explicit\",\"borrowed_attachments\":false,\"framed_attachments\":true,\"task_limits\":{\"max_text_bytes_per_item\":81920,\"max_input_tokens_per_item\":null,\"max_output_tokens_per_item\":1024,\"max_candidates_per_request\":null,\"max_schema_bytes\":null},\"transport_limits\":{\"json\":{\"max_request_bytes\":8388608},\"framed_attachments\":{\"max_request_bytes\":134217728,\"max_metadata_bytes\":16777216,\"max_attachments\":1024,\"max_mime_bytes\":1024}},\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_media_bytes\":104857600,\"max_decoded_pixels\":1000000,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}" else "{\"readers\":{\"florence\":{\"inputs\":[\"image\"],\"inference_capabilities\":{\"version\":4,\"task\":\"read\",\"input_modalities\":[\"image\"],\"accepted_mime_types\":[\"image/png\"],\"input_granularity\":\"page\",\"output\":\"read_result\",\"result_cardinality\":\"one_per_item\",\"prompt_policy\":\"explicit\",\"borrowed_attachments\":false,\"framed_attachments\":false,\"task_limits\":{\"max_text_bytes_per_item\":81920,\"max_input_tokens_per_item\":null,\"max_output_tokens_per_item\":1024,\"max_candidates_per_request\":null,\"max_schema_bytes\":null},\"transport_limits\":{\"json\":{\"max_request_bytes\":8388608},\"framed_attachments\":{\"max_request_bytes\":134217728,\"max_metadata_bytes\":16777216,\"max_attachments\":1024,\"max_mime_bytes\":1024}},\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_media_bytes\":104857600,\"max_decoded_pixels\":1000000,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}";
     const resolved = (try remote_capabilities.parseModelCapabilities(alloc, catalog, "florence", .read)).?;
     try resolved.validate();
+    const response = try std.json.Stringify.valueAlloc(alloc, .{
+        .object = "list",
+        .data = .{
+            .{ .text = "page one", .object = "read.result", .index = 0 },
+            .{ .text = second, .status = "complete", .object = "read.result", .index = 1 },
+        },
+        .model = "florence",
+        .usage = .{ .prompt_tokens = 1, .completion_tokens = 2, .total_tokens = 3 },
+        .execution = .{ .requested_items = 2, .native_batches = 1, .native_items = 2, .serial_items = 0, .rejected_items = 0, .fallback_items = 0 },
+    }, .{});
+    defer alloc.free(response);
     var server = try httpx.TestServer.start(alloc, io, &.{
         .{ .method = .GET, .path = "/ai/v1/models", .assert_request = Auth.check, .respond = .{
             .body = catalog,
         } },
         .{ .method = .POST, .path = "/read", .assert_request = Auth.check, .respond = .{
-            .body =
-            \\{"object":"list","data":[
-            \\{"text":"page one","object":"read.result","index":0},
-            \\{"text":"page two","object":"read.result","index":1}
-            \\],"model":"florence","usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},"execution":{"requested_items":2,"native_batches":1,"native_items":2,"serial_items":0,"rejected_items":0,"fallback_items":0}}
-            ,
+            .body = response,
         } },
     });
     defer server.deinit();
@@ -9366,15 +9458,26 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
     try std.testing.expect(batch.items[0].identity.eql(.{ .item_id = "page-1", .source_fingerprint = "doc-a", .page_number = 1 }));
     try std.testing.expect(batch.items[1].identity.eql(.{ .item_id = "page-2", .source_fingerprint = "doc-b", .page_number = 2 }));
     try std.testing.expectEqualStrings("page one", batch.items[0].result.value);
-    try std.testing.expectEqualStrings("page two", batch.items[1].result.value);
+    if (std.mem.eql(u8, second, "page two")) {
+        try std.testing.expectEqualStrings(second, batch.items[1].result.value);
+    } else {
+        try std.testing.expectEqual(error.DocumentUnresolved, batch.items[1].result.item_error.cause);
+        try std.testing.expect(!batch.items[1].result.item_error.retryable);
+    }
+}
+
+test "asset producer runtime preserves remote reader healthy pages beside malformed OCR" {
+    try testRemoteReaderIdentity(false, "");
+    try testRemoteReaderIdentity(false, "A|B\n---|---\n1|2|3");
+    try testRemoteReaderIdentity(true, "<table><tr><th>A<th>B<tr><td>B</table>");
 }
 
 test "asset producer runtime preserves remote reader identity and native execution" {
-    try testRemoteReaderIdentity(false);
+    try testRemoteReaderIdentity(false, "page two");
 }
 
 test "asset producer runtime preserves framed remote reader identity and server secret" {
-    try testRemoteReaderIdentity(true);
+    try testRemoteReaderIdentity(true, "page two");
 }
 
 test "asset producer runtime preserves generator item failures" {
@@ -11013,7 +11116,15 @@ test "index document checkpoint producer replays accepted work and completed out
 fn documentRemoteError(a: Allocator, status: i32, body: []const u8, retry_after_ms: ?*?u64) anyerror {
     if (status == 503 and readers.document_failure.captureCapacityRefusal(a, 503, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
     if (readers.document_failure.recognized(a, body)) |failure| return failure.cause.?;
+    if (readers.document_failure.readTimeout(a, status, body)) |err| return err;
     return documentRemoteStatus(status);
+}
+test "index document checkpoint producer keeps reader timeout phases across signed status codes" {
+    try std.testing.expectEqual(error.ReadRequestTimeout, documentRemoteStatus(504));
+    try std.testing.expectEqual(error.InferenceTransportUnavailable, documentRemoteError(std.testing.allocator, -1, "", null));
+    try std.testing.expectEqual(error.ReadModelLoadTimeout, documentRemoteError(std.testing.allocator, 504,
+        \\{"error":"INFERENCE_TIMEOUT","phase":"loading_model","retryable":true}
+    , null));
 }
 fn documentRemoteStatus(status: i32) anyerror {
     return switch (status) {
@@ -11022,7 +11133,7 @@ fn documentRemoteStatus(status: i32) anyerror {
         405, 501 => error.DocumentStorageNotConfigured,
         400, 415, 422 => error.InvalidDocumentSource,
         413 => error.ResourceLimitExceeded,
-        408, 504 => error.Timeout,
+        408, 504 => error.ReadRequestTimeout,
         429 => error.InferenceUpstreamRateLimited,
         else => error.InferenceTransportUnavailable,
     };
@@ -11136,7 +11247,18 @@ test "index document checkpoint producer uses duplex remote execution with table
         };
         fn run(self: *@This(), ctx: *httpx.Context) !httpx.Response {
             _ = self.calls.fetchAdd(1, .monotonic);
+            // Consume the opening frame before simulating an HTTP rejection.
+            // Closing with unread bytes can reset the connection during upload
+            // and mask the status and Retry-After this test needs to observe.
+            var reader = ctx.requestBodyReader();
+            const opening = try protocol.readFrame(ctx.allocator, &reader);
+            defer opening.deinit(ctx.allocator);
+            try std.testing.expectEqual(.start, opening.header.kind);
             const rejection = self.reject_status.load(.acquire);
+            if (rejection == 504) {
+                try ctx.setHeader("Retry-After", "9");
+                return ctx.status(504).json(.{ .@"error" = "INFERENCE_TIMEOUT", .phase = "loading_model", .retryable = true });
+            }
             if (rejection == 503) {
                 try ctx.setHeader("Retry-After", "17");
                 return ctx.status(503).json(.{ .@"error" = "SERVICE_UNAVAILABLE", .reason = "inference_admission", .retryable = true });
@@ -11146,10 +11268,6 @@ test "index document checkpoint producer uses duplex remote execution with table
             try std.testing.expectEqualStrings("source_table", ctx.header("X-Antfly-Source-Table").?);
             try std.testing.expectEqualStrings("agent", ctx.header("X-Antfly-Document-Model").?);
             try std.testing.expectEqualStrings("1000000", ctx.header("X-Antfly-Document-Token-Budget").?);
-            var reader = ctx.requestBodyReader();
-            const opening = try protocol.readFrame(ctx.allocator, &reader);
-            defer opening.deinit(ctx.allocator);
-            try std.testing.expectEqual(.start, opening.header.kind);
             var writer = try ctx.streamResponseWithContentType(200, protocol.content_type);
             if (self.refuse_after_start.load(.acquire)) {
                 const body =
@@ -11223,6 +11341,10 @@ test "index document checkpoint producer uses duplex remote execution with table
     try std.testing.expectError(error.InferenceUpstreamRateLimited, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 23_000), delay);
     delay = null;
+    peer.reject_status.store(504, .release);
+    try std.testing.expectError(error.ReadModelLoadTimeout, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 9000), delay);
+    delay = null;
     peer.reject_status.store(503, .release);
     try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 17000), delay);
@@ -11238,7 +11360,21 @@ test "index document checkpoint producer uses duplex remote execution with table
     const replay = try producer.produce(a, request);
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
-    try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 8), peer.calls.load(.acquire));
+}
+
+test "index document checkpoint producer checks OCR inside mixed documents" {
+    const a = std.testing.allocator;
+    const check = @import("antfly_documents").tabular.validateReadPage;
+    const valid =
+        \\{"data":[{"kind":"audio","origin":"transcription","text":""},{"kind":"page","origin":"native","text":""}]}
+    ;
+    const results = try readers.checkedDocumentResults(a, valid, check);
+    defer a.free(results);
+    for (results) |*item| readers.deinitResult(a, item);
+    try std.testing.expectError(error.DocumentUnresolved, readers.checkedDocumentResults(a,
+        \\{"data":[{"kind":"page","text":"ok"},{"kind":"image","status":"complete","text":"A|B\n---|---\nMonday"}]}
+    , check));
 }
 
 test "index document checkpoint producer preserves source part prompt and locator precedence" {
@@ -11251,7 +11387,9 @@ test "index document checkpoint producer preserves source part prompt and locato
         .{ .parts = "[{\"type\":\"text\",\"text\":\"No media means fallback\"}]", .prompt = "Describe image", .document = true },
         .{ .parts = null, .prompt = "Describe image", .document = true },
     }) |case| {
-        const body = try runtime.documentReadBody(a, .{ .producer_type = .reader, .config_json = "{}", .source_text = "https://example.test/fallback.pdf", .source_parts_json = case.parts }, .{ .provider = .antfly, .model = "reader", .prompt = "Describe image" });
+        const input = try runtime.documentReadBody(a, .{ .producer_type = .reader, .config_json = "{}", .source_text = "https://example.test/fallback.pdf", .source_parts_json = case.parts }, .{ .provider = .antfly, .model = "reader", .prompt = "Describe image" });
+        const body = input.body;
+        try std.testing.expectEqual(!case.document, input.images);
         defer a.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
@@ -11990,4 +12128,54 @@ test "transcriber native Vertex OAuth shares transport outside invocation memory
     try std.testing.expect(received);
     try std.testing.expect(!budget.limit_exceeded);
     try std.testing.expectEqual(@as(usize, 0), budget.live_bytes);
+}
+
+test "index document checkpoint producer refuses incomplete image transcripts before transfer" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "text/plain", "application/json" }) |content_type| {
+        for ([_][]const u8{ "", "  ", "<table><tr><td>A<td>B<tr><td>B</table>" }) |text| {
+            var items = [_]readers.Result{.{ .text = text }};
+            try std.testing.expectError(error.DocumentUnresolved, encodeImageResults(a, .read, content_type, &items));
+            try std.testing.expectEqualStrings(text, items[0].text);
+        }
+    }
+}
+
+test "asset producer runtime isolates incomplete visual descriptions in an unordered batch" {
+    const a = std.testing.allocator;
+    const requests = [_]asset_producer.Request{
+        .{ .producer_type = .generator, .config_json = "{}", .source_text = "one", .item_id = "page-1", .require_complete_generation = true },
+        .{ .producer_type = .generator, .config_json = "{}", .source_text = "two", .item_id = "page-2", .require_complete_generation = true },
+    };
+    const payload =
+        \\{"data":[
+        \\{"index":1,"response":{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}},
+        \\{"index":0,"response":{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}}]}
+    ;
+    const parsed = try parseAntflyGenerateBatchResponseAlloc(a, payload, &requests);
+    var batch = asset_producer.ProducedBatch{ .items = parsed.items, .execution = parsed.execution };
+    defer batch.deinit(a);
+    try batch.validateForRequests(&requests);
+    try std.testing.expectEqualStrings("ok", batch.items[0].result.value);
+    try std.testing.expectEqual(error.InferenceOutputIncomplete, batch.items[1].result.item_error.cause);
+    try std.testing.expect(!batch.items[1].result.item_error.retryable);
+}
+
+test "asset producer runtime plans visual descriptions for the completion-aware local route" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        fn generate(_: *anyopaque, _: Allocator, _: []const u8, _: ?RequestContext) ![]u8 {
+            unreachable;
+        }
+    };
+    var context: u8 = 0;
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .antfly_provider = .{ .ptr = &context, .owns_invocation_admission = true, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Fixture.generate } });
+    defer runtime.deinit();
+    const req = asset_producer.Request{ .producer_type = .generator, .config_json = "{\"provider\":\"antfly\",\"model\":\"local\"}", .source_text = "", .require_complete_generation = true, .inline_media_trusted = true, .media = &.{.{ .bytes = "x", .mime_type = "image/png" }} };
+    const plan = try runtime.producer().invocationMemoryForRequests(a, &.{req});
+    try std.testing.expectEqual(inference_work.AttachmentTransport.data_uri, plan.attachment_transport);
+    runtime.antfly_provider.?.generate_json = null;
+    try std.testing.expectError(error.UnsupportedInferenceFeature, runtime.producer().invocationMemoryForRequests(a, &.{req}));
 }

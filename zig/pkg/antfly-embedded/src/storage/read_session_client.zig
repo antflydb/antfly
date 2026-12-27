@@ -142,6 +142,9 @@ pub const Document = struct {
     pub fn normalizeRows(self: *Document, alloc: A, writes: []const Types.types.BatchWrite) ![]Types.types.BatchWrite {
         return contract.call("normalize", .document, self.handle, .{ self.handle, alloc, writes });
     }
+    pub fn countRows(self: *Document) !?u64 {
+        return contract.call("count_document_rows", .document, self.handle, .{self.handle});
+    }
     pub fn next(self: *Document, alloc: A, limit: u32) !Types.view.Page {
         return contract.call("next_view", .document, self.handle, .{ self.handle, alloc, limit });
     }

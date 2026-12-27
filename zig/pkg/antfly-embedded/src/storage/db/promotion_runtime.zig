@@ -133,6 +133,7 @@ const PromotedRef = struct {
 /// bounds recovery state to one batch per resolution artifact.
 const PromotionIntent = struct {
     version: u32 = 1,
+    external_principal: []const u8 = "",
     pending: struct {
         config_generation: u64,
         entries: []const EntityUpsert,
@@ -295,8 +296,40 @@ pub fn processResolutionArtifact(
     resolution_key: []const u8,
     sink: EntitySink,
 ) !usize {
-    return processResolutionArtifactWithCatalog(gpa, store, resolution_key, sink, null);
+    return processResolutionArtifactWithCatalog(gpa, store, resolution_key, sink, null, null);
 }
+
+// Validate the durable intent even on recovery, when the catalog or
+// resolution being replayed may already have been retired.
+fn checkEntries(a: Allocator, key: []const u8, entries: []const EntityUpsert) !void {
+    const domains = @import("resolver_domain.zig");
+    const parsed = try internal_keys.parseResolutionArtifactKeyAlloc(a, key);
+    const record = if (parsed) |k| try domains.owner(k.doc_key) else null;
+    for (entries) |entry| {
+        if (record) |r| {
+            try domains.requireOwner(r, entry.key);
+        } else if (domains.isShared(entry.key)) return error.InvalidResolverConfig;
+    }
+}
+
+// The owning DB keeps these credentials and the store alive until the
+// promotion runtime stops. Check each distinct logical destination, including
+// any prior namespace being retired by this atomic batch.
+pub const DestinationAccess = struct {
+    store: *@import("../../common/secrets.zig").FileStore,
+    issuer: []const u8,
+    secret: []const u8,
+
+    fn check(access: ?DestinationAccess, a: Allocator, principal: []const u8, entries: []const EntityUpsert) !void {
+        if (principal.len == 0) return;
+        if (comptime @import("builtin").os.tag == .freestanding) return error.StoredDestinationAuthorizationRevoked;
+        const live = access orelse return error.StoredDestinationAuthorizationRevoked;
+        var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (entries) |entry| try names.put(a, entry.table, {});
+        if (!try live.store.destinationAllowed(live.secret, live.issuer, principal, names.keys()))
+            return error.StoredDestinationAuthorizationRevoked;
+    }
+};
 
 fn processResolutionArtifactWithCatalog(
     gpa: Allocator,
@@ -304,6 +337,7 @@ fn processResolutionArtifactWithCatalog(
     resolution_key: []const u8,
     sink: EntitySink,
     resolver_configs: ?[]const ResolverConfig,
+    access: ?DestinationAccess,
 ) !usize {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -319,9 +353,27 @@ fn processResolutionArtifactWithCatalog(
         const value = try std.json.parseFromSliceLeaky(std.json.Value, a, state_raw, .{});
         if (value == .object and value.object.get("pending") != null and value.object.get("pending").? == .object) {
             const intent = try std.json.parseFromSliceLeaky(PromotionIntent, a, state_raw, .{});
-            if (intent.version != 1) return error.UnsupportedPromotionIntent;
+            if (intent.version == 2) {
+                if (intent.external_principal.len == 0) return error.UnsupportedPromotionIntent;
+                // Reauthorization may replace the key for the same resolver.
+                // Otherwise keep the original authority even after retirement.
+                var principal = intent.external_principal;
+                if (resolver_configs) |configs| {
+                    const key = (try internal_keys.parseResolutionArtifactKeyAlloc(a, resolution_key)) orelse return error.InvalidResolverConfig;
+                    for (configs) |cfg| {
+                        if (cfg.external_principal.len != 0 and cfg.effectiveGeneration() == intent.pending.config_generation and
+                            std.mem.eql(u8, cfg.resolution_artifact, key.artifact_name))
+                        {
+                            principal = cfg.external_principal;
+                            break;
+                        }
+                    }
+                }
+                try DestinationAccess.check(access, a, principal, intent.pending.entries);
+            } else if (intent.version != 1 or intent.external_principal.len != 0) return error.UnsupportedPromotionIntent;
             var receipt = try parsePromotedKeysState(a, intent.pending.receipt);
             defer receipt.deinit(a);
+            try checkEntries(a, resolution_key, intent.pending.entries);
             try sink.upsertBatch(gpa, intent.pending.entries);
             try store.put(state_key, intent.pending.receipt);
             prior_raw = try a.dupe(u8, intent.pending.receipt);
@@ -333,6 +385,7 @@ fn processResolutionArtifactWithCatalog(
     var parsed = try resolver_lib.parseResolution(gpa, raw);
     defer parsed.deinit();
 
+    var external_principal: []const u8 = "";
     var curation_config: ?ResolverConfig = null;
     if (resolver_configs) |resolvers| {
         // DB catalog mutation holds this runtime's catch-up fence. Keep the
@@ -352,7 +405,14 @@ fn processResolutionArtifactWithCatalog(
                 // Activation advances the revision and durably backfills them,
                 // so consuming their journal records here cannot lose work.
                 if (!cfg.promote or cfg.replacement_index.len > 0) return 0;
-                if (cfg.suppress_json.len > 0 or cfg.curation_json.len > 0) curation_config = cfg;
+                external_principal = cfg.external_principal;
+                const domains = @import("resolver_domain.zig");
+                const binding = try domains.bind(a, cfg.candidate_key_prefix, cfg.key_template, key.doc_key);
+                for (parsed.entities) |entity| try domains.validateEntity(binding.prefix, cfg.table, entity);
+                if (cfg.suppress_json.len > 0 or cfg.curation_json.len > 0) {
+                    curation_config = cfg;
+                    curation_config.?.key_template = binding.template;
+                }
                 current = true;
                 break;
             }
@@ -496,11 +556,17 @@ fn processResolutionArtifactWithCatalog(
         if (!unchanged) try store.put(state_key, state_value);
         return 0;
     }
-    const intent = try std.json.Stringify.valueAlloc(a, PromotionIntent{ .pending = .{
+    try checkEntries(a, resolution_key, entries.items);
+    try DestinationAccess.check(access, a, external_principal, entries.items);
+    const pending: @FieldType(PromotionIntent, "pending") = .{
         .config_generation = parsed.config_generation,
         .entries = entries.items,
         .receipt = state_value,
-    } }, .{});
+    };
+    const intent = if (external_principal.len == 0)
+        try std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 1), .pending = pending }, .{})
+    else
+        try std.json.Stringify.valueAlloc(a, PromotionIntent{ .version = 2, .external_principal = external_principal, .pending = pending }, .{});
     try store.put(state_key, intent);
     try sink.upsertBatch(gpa, entries.items);
     // Replace the admitted intent only after the batch commits. A crash or
@@ -516,7 +582,7 @@ pub fn processRecordKeys(
     changed_artifact_keys: []const []const u8,
     sink: EntitySink,
 ) !void {
-    return try processRecordKeysMaybeSink(gpa, store, changed_artifact_keys, sink, null);
+    return try processRecordKeysMaybeSink(gpa, store, changed_artifact_keys, sink, null, null);
 }
 
 fn processRecordKeysMaybeSink(
@@ -525,11 +591,12 @@ fn processRecordKeysMaybeSink(
     changed_artifact_keys: []const []const u8,
     sink: ?EntitySink,
     resolver_configs: ?[]const ResolverConfig,
+    access: ?DestinationAccess,
 ) !void {
     for (changed_artifact_keys) |key| {
         if (!internal_keys.isResolutionArtifactKey(key)) continue;
         const concrete_sink = sink orelse return error.PromotionSinkUnavailable;
-        _ = try processResolutionArtifactWithCatalog(gpa, store, key, concrete_sink, resolver_configs);
+        _ = try processResolutionArtifactWithCatalog(gpa, store, key, concrete_sink, resolver_configs, access);
     }
 }
 
@@ -561,7 +628,7 @@ pub fn catchUpWindow(
     from_sequence: u64,
     max_records: usize,
 ) !u64 {
-    const result = try catchUpWindowMaybeSink(gpa, replay_source, store, sink, from_sequence, max_records, null);
+    const result = try catchUpWindowMaybeSink(gpa, replay_source, store, sink, from_sequence, max_records, null, null);
     return result.max_seen;
 }
 
@@ -573,12 +640,14 @@ fn catchUpWindowMaybeSink(
     from_sequence: u64,
     max_records: usize,
     catalog: ?*IndexManager,
+    access: ?DestinationAccess,
 ) !CatchUpWindowResult {
     const Ctx = struct {
         gpa: Allocator,
         store: resolver_lib.ArtifactStore,
         sink: ?EntitySink,
         catalog: ?*IndexManager,
+        access: ?DestinationAccess,
         resolver_configs: ?[]ResolverConfig = null,
         max_seen: u64,
 
@@ -597,7 +666,7 @@ fn catchUpWindowMaybeSink(
                     }
                 }
             }
-            try processRecordKeysMaybeSink(self.gpa, self.store, decoded.record.changed_artifact_keys, self.sink, self.resolver_configs);
+            try processRecordKeysMaybeSink(self.gpa, self.store, decoded.record.changed_artifact_keys, self.sink, self.resolver_configs, self.access);
             if (sequence > self.max_seen) self.max_seen = sequence;
         }
     };
@@ -607,6 +676,7 @@ fn catchUpWindowMaybeSink(
         .store = store,
         .sink = sink,
         .catalog = catalog,
+        .access = access,
         .max_seen = from_sequence,
     };
     defer if (ctx.resolver_configs) |configs| {
@@ -632,6 +702,7 @@ fn catchUpWindowMaybeSink(
 /// explicitly disabled by policy.
 pub const PromotionRuntime = struct {
     catalog: ?*IndexManager = null,
+    destination_access: ?DestinationAccess = null,
     alloc: Allocator,
     store_handle: resolution_runtime.RuntimeStoreHandle,
     replay_source: replay_source_mod.Source,
@@ -874,6 +945,7 @@ pub const PromotionRuntime = struct {
                     applied,
                     default_max_records_per_window,
                     self.catalog,
+                    self.destination_access,
                 );
             } else result: {
                 if (self.missing_sink_policy == .disabled) {
@@ -890,6 +962,7 @@ pub const PromotionRuntime = struct {
                     applied,
                     default_max_records_per_window,
                     self.catalog,
+                    self.destination_access,
                 );
             };
 
@@ -946,6 +1019,48 @@ fn lockMutex(mutex: *std.atomic.Mutex) void {
 }
 
 const testing = std.testing;
+
+// Share the production replay path and test transports with the DB VOPR
+// campaign. Only the artifact store and remote sink are simulated.
+pub const DomainReplayFixture = if (@import("builtin").is_test) struct {
+    data: MapStore,
+    capture: CaptureSink,
+    const runtime = @import("resolution_runtime.zig");
+    const prefix = "knowledge/v1/facts/{domain}/";
+    const cfg = ResolverConfig{ .name = "facts", .table = "entities", .source_artifact = "facts", .resolution_artifact = "resolved", .key_template = prefix ++ "{{ slug _entity.text }}", .candidate_key_prefix = prefix, .config_generation = 1, .promote = true };
+
+    pub fn init(a: Allocator) @This() {
+        return .{ .data = .{ .alloc = a }, .capture = .{ .alloc = a } };
+    }
+    pub fn deinit(self: *@This()) void {
+        self.data.deinit();
+        self.capture.deinit();
+    }
+    pub fn calls(self: *@This()) usize {
+        return self.capture.batch_calls;
+    }
+    pub fn lastKey(self: *@This()) []const u8 {
+        return self.capture.keys.items[self.capture.keys.items.len - 1];
+    }
+    pub fn step(self: *@This(), document: []const u8, lose_reply: bool, substitute: ?[]const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.data.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try cfg.validate();
+        const key = try internal_keys.artifactNamedPrefixAlloc(a, document, "asset", "facts");
+        try self.data.put(key,
+            \\{"entities":[{"id":"one","label":"person","text":"Alice"}]}
+        );
+        const outcome = (try runtime.processChangedExtraction(a, &.{cfg}, self.data.store(), null, key, null, null)).?;
+        if (substitute) |other| {
+            const foreign = try internal_keys.resolutionArtifactKeyAlloc(a, other, "resolved");
+            const bytes = (try self.data.store().get(a, foreign)) orelse return error.MissingTestArtifact;
+            try self.data.put(outcome.resolution_key, bytes);
+        }
+        self.capture.lost_replies = @intFromBool(lose_reply);
+        _ = try processResolutionArtifactWithCatalog(a, self.data.store(), outcome.resolution_key, self.capture.sink(), &.{cfg}, null);
+    }
+} else void;
 
 /// In-memory ArtifactStore for tests (holds resolution artifacts).
 const MapStore = struct {
@@ -1905,4 +2020,58 @@ test "catchUpWindow with no matching records returns from_sequence" {
 
 test "PromotionRuntime compiles end-to-end" {
     testing.refAllDecls(PromotionRuntime);
+}
+
+test "processRecordKeys checks delegated writes on admission and pending retry" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/secrets.json", .{tmp.sub_path});
+    defer a.free(path);
+    const secrets = @import("../../common/secrets.zig");
+    var file = try secrets.FileStore.init(a, path);
+    defer file.deinit();
+    const access: DestinationAccess = .{ .store = &file, .issuer = "cloudaf", .secret = "01234567890123456789012345678901" };
+    const cfg: ResolverConfig = .{
+        .name = "people",
+        .table = "entities",
+        .source_artifact = "relations",
+        .resolution_artifact = "resolution_v1",
+        .key_template = "{{ slug _entity.text }}",
+        .config_generation = 3,
+        .external_principal = "external:cloudaf:instance:key",
+    };
+    var map = MapStore{ .alloc = a };
+    defer map.deinit();
+    const key = try internal_keys.resolutionArtifactKeyAlloc(a, "doc:a", cfg.resolution_artifact);
+    defer a.free(key);
+    try map.put(key, sample_resolution);
+    var capture = CaptureSink{ .alloc = a, .lost_replies = 1 };
+    defer capture.deinit();
+    try testing.expectError(error.StoredDestinationAuthorizationRevoked, processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{cfg}, access));
+    try testing.expectEqual(@as(usize, 0), capture.batch_calls);
+
+    const now: i64 = @intCast(@divFloor(std.Io.Timestamp.now(file.io, .real).nanoseconds, std.time.ns_per_s));
+    const body = try std.fmt.allocPrint(a,
+        \\{{"issuer":"cloudaf","tenant":"instance","issued":{d},"expires":{d},"excluded":[],"grants":[{{"subject":"key","expires":{d},"tables":["entities"]}}]}}
+    , .{ now, now + 300, now + 300 });
+    defer a.free(body);
+    var h = std.crypto.auth.hmac.sha2.HmacSha256.init(access.secret);
+    h.update("antfly.destination-policy.v1\x00");
+    h.update(body);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    const raw = try std.fmt.allocPrint(a, "{s}.{s}", .{ std.fmt.bytesToHex(digest, .lower), body });
+    defer a.free(raw);
+    const policy_key = @import("../../common/destination_policy.zig").key;
+    var entry = try file.put(a, policy_key, raw);
+    defer entry.deinit(a);
+    try testing.expectError(error.HttpConnectionClosing, processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{cfg}, access));
+    try testing.expect(try file.delete(policy_key));
+    try testing.expectError(error.StoredDestinationAuthorizationRevoked, processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{}, access));
+    try testing.expectEqual(@as(usize, 1), capture.batch_calls);
+    var restored = try file.put(a, policy_key, raw);
+    defer restored.deinit(a);
+    _ = try processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{cfg}, access);
+    try testing.expectEqual(@as(usize, 2), capture.batch_calls);
 }

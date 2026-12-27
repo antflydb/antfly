@@ -142,6 +142,10 @@ pub const NamespaceReadTxn = struct {
     /// after the transaction was created; storage backends remain unaware of
     /// its meaning.
     cache_fill_epoch: ?u64 = null,
+    /// Advisory probe cadence belongs to this read, never a shared generation.
+    /// The planning and scoring passes each start with a fresh warm-up.
+    posting_plan_probe: std.atomic.Value(u8) = .init(0),
+    posting_score_probe: std.atomic.Value(u8) = .init(0),
 
     pub const VTable = struct {
         abort: *const fn (Allocator, *anyopaque) void,

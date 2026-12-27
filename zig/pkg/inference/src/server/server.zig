@@ -135,6 +135,19 @@ pub const ExecutorCancellation = executor_microbatch.Cancellation;
 const execution_control_mod = @import("../execution_control.zig");
 const InferenceExecutionControl = execution_control_mod.InferenceExecutionControl;
 const cancellable_rerank_batch_size: usize = 8;
+
+/// A cancelled client must release the model between bounded batches. A
+/// cross-encoder forward is bounded by the tokens of eight full-length pairs
+/// rather than eight pairs: 32 short pairs ran as four forwards of eight
+/// (30 ms for ms-marco-MiniLM-L-6-v2 on an M4 Max, against 7.5 for eight).
+/// Other scoring modes keep eight items per batch.
+fn boundRerankBatches(pipeline: *@import("../pipelines/reranking.zig").RerankingPipeline) void {
+    if (pipeline.config.mode == .cross_encoder) {
+        pipeline.config.max_batch_tokens = cancellable_rerank_batch_size * pipeline.config.max_length;
+    } else {
+        pipeline.config.batch_size = @min(pipeline.config.batch_size, cancellable_rerank_batch_size);
+    }
+}
 const native_call_cancellation_grace_ns: u64 = 5 * std.time.ns_per_s;
 
 const admission_failure_key = "antfly.inference_admission_failure";
@@ -2677,10 +2690,44 @@ fn serverGenerateTimingEnabled() bool {
     return platform.env.getenvBool("ANTFLY_SERVER_GENERATE_TIMING");
 }
 
+/// Where one transcription request spends host time around the windows the
+/// stage timing covers, under ANTFLY_SERVER_GENERATE_TIMING=1: acquiring the
+/// loaded model, building the request pipeline, the windowed transcription
+/// itself, and copying the result out of the request workspace.
+const TranscriptionHostTiming = struct {
+    const Stage = enum { runtime, pipeline, windows, result };
+    enabled: bool,
+    last_ns: u64 = 0,
+    stage_ns: std.EnumArray(Stage, u64) = .initFill(0),
+
+    fn begin() TranscriptionHostTiming {
+        const enabled = serverGenerateTimingEnabled();
+        return .{ .enabled = enabled, .last_ns = if (enabled) platform.time.monotonicNs() else 0 };
+    }
+
+    fn mark(self: *TranscriptionHostTiming, stage: Stage) void {
+        if (!self.enabled) return;
+        const now = platform.time.monotonicNs();
+        self.stage_ns.getPtr(stage).* += now -| self.last_ns;
+        self.last_ns = now;
+    }
+
+    fn log(self: *const TranscriptionHostTiming, model: []const u8) void {
+        if (!self.enabled) return;
+        std.log.info("transcription host timing model={s} runtime_us={d} pipeline_us={d} windows_us={d} result_us={d}", .{
+            model,
+            self.stage_ns.get(.runtime) / std.time.ns_per_us,
+            self.stage_ns.get(.pipeline) / std.time.ns_per_us,
+            self.stage_ns.get(.windows) / std.time.ns_per_us,
+            self.stage_ns.get(.result) / std.time.ns_per_us,
+        });
+    }
+};
+
 fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
     if (!serverGenerateTimingEnabled()) return;
     const timing = transcript.timing;
-    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} setup_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={}", .{
+    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} setup_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={} stages_us={d}", .{
         model,
         transcript.duration_ms,
         timing.mel_ns / std.time.ns_per_ms,
@@ -2690,6 +2737,9 @@ fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcri
         timing.decode_ns / std.time.ns_per_ms,
         timing.decode_steps,
         timing.kv_cached,
+        // Each stage above is truncated to a millisecond; this is their
+        // sum, to set against the pipeline's `windows_us`.
+        (timing.mel_ns + timing.encoder_ns + timing.setup_ns + timing.prefill_ns + timing.decode_ns) / std.time.ns_per_us,
     });
 }
 
@@ -3665,6 +3715,7 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
     return switch (err) {
         error.Timeout => ctx.status(504).json(.{
             .@"error" = "INFERENCE_TIMEOUT",
+            .phase = "loading_model",
             .message = "the inference deadline expired while loading the model",
             .retryable = true,
         }),
@@ -3695,6 +3746,62 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
             .message = @errorName(err),
         }),
     };
+}
+
+// Image reads may cross a microbatch thread. Record only positively
+// observed phases. Once a page enters execution, a later model lookup in
+// the same request cannot turn its timeout into an admission refusal.
+const ReadDeadline = struct {
+    phase: std.atomic.Value(u8) = .init(0),
+    parent: ?execution_control_mod.ProgressSink = null,
+
+    fn bind(self: *@This(), ctl: *InferenceExecutionControl) void {
+        self.parent = ctl.progress;
+        ctl.progress = .{ .ptr = self, .update_fn = observe };
+    }
+    fn observe(ptr: ?*anyopaque, progress: execution_control_mod.Progress) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr.?));
+        const rank: u8 = switch (progress.phase) {
+            .loading_model, .loading_weights, .preparing_weights => 1,
+            .queued, .tokenizing => 2,
+            .executing, .serializing, .publishing => 3,
+        };
+        _ = self.phase.fetchMax(rank, .monotonic);
+        if (self.parent) |sink| sink.update(progress);
+    }
+    fn name(self: *const @This()) []const u8 {
+        return switch (self.phase.load(.monotonic)) {
+            1 => "loading_model",
+            2 => "preparing",
+            3 => "executing",
+            else => "unknown",
+        };
+    }
+};
+
+fn inferenceTimeoutResponse(ctx: *httpx.Context, phase: []const u8) !httpx.Response {
+    return ctx.status(504).json(.{
+        .@"error" = "INFERENCE_TIMEOUT",
+        .phase = phase,
+        .message = "the inference deadline expired",
+        .retryable = true,
+    });
+}
+
+test "reader deadline phase never reclassifies executed work as cold" {
+    var ctl = InferenceExecutionControl{};
+    var state = ReadDeadline{};
+    state.bind(&ctl);
+    try std.testing.expectEqualStrings("unknown", state.name());
+    try ctl.update(.loading_weights, 0, 1);
+    try std.testing.expectEqualStrings("loading_model", state.name());
+    var bridge = Node.ReadCancellationBridge{ .control = &ctl };
+    const nested = bridge.retainedControl();
+    try nested.update(.queued, 0, 1);
+    try std.testing.expectEqualStrings("preparing", state.name());
+    try nested.update(.executing, 0, 1);
+    try ctl.update(.loading_model, 0, 1);
+    try std.testing.expectEqualStrings("executing", state.name());
 }
 
 fn inferenceFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
@@ -4880,11 +4987,28 @@ pub const Node = struct {
     host_caches: *HostCaches,
     media_audio_plan_store: @import("../pipelines/media_audio_plan.zig").Store = .{},
     media_speaker_store: @import("../pipelines/media_speaker_state.zig").Store = .{},
+    /// Final speaker checkpoints written to disk after their request has
+    /// answered (`deferSpeakerCheckpoint`); awaited before shutdown.
+    speaker_disk_writes: std.Io.Group = .init,
+    speaker_disk_io: ?std.Io = null,
+    speaker_disk_io_lock: std.atomic.Mutex = .unlocked,
+    diarizer_memo: DiarizerMemo = .{},
     speaker_flights: @import("../pipelines/media_speaker_flights.zig").Registry = .{},
     speaker_analysis_preprocess_runs: std.atomic.Value(u64) = .init(0),
     speaker_analysis_model_runs: std.atomic.Value(u64) = .init(0),
     metrics: metrics_mod.Metrics,
     inference_admission: inference_admission_mod.InferenceAdmission,
+    /// Local transcriptions run one at a time, in arrival order. Each drives
+    /// the device provider for the length of its recording, and a second
+    /// one beside it was refused by the provider or by run admission
+    /// instead of waiting.
+    transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
+    /// Parakeet transcriptions run three at a time, in arrival order: the
+    /// model gates its encoder (device) and its two host decoders
+    /// separately, so one request's encoder runs while two others decode.
+    /// Three keeps every stage busy; a fourth would hold its run admission
+    /// while it waited inside the model.
+    pipelined_transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
     /// Live streaming transcription sessions (voice API).
     transcription_sessions: transcription_sessions.Registry,
     /// Coalesce cold VAD construction independently of the warm cache lock.
@@ -5198,6 +5322,10 @@ pub const Node = struct {
     }
 
     pub fn deinit(self: *Node) void {
+        // Deferred speaker checkpoints use the speaker store, the media index
+        // cache and the models directory.
+        self.awaitSpeakerDiskWrites();
+        self.diarizer_memo.deinit(self.allocator);
         self.memory_readers.deinit(self.allocator);
         self.document_artifacts.deinit(self.allocator);
         self.listing_manifests.deinit(self.allocator);
@@ -5550,6 +5678,60 @@ pub const Node = struct {
         try self.readiness_refresh_group.concurrent(io, readinessRefreshLoop, .{ self, io });
         self.readiness_refresh_started = true;
         self.readiness_refresh_io = io;
+    }
+
+    /// A final speaker checkpoint on its way to disk: the request that made
+    /// it has already published it to the memory cache and answered.
+    const SpeakerDiskWrite = struct {
+        node: *Node,
+        io: std.Io,
+        identity: [32]u8,
+        snapshot: @import("../pipelines/media_speaker_state.zig").Snapshot,
+        base: ?@import("../pipelines/media_speaker_state.zig").DiskCursor,
+
+        fn run(job: *SpeakerDiskWrite) void {
+            const a = std.heap.smp_allocator;
+            defer {
+                job.snapshot.deinit(a);
+                a.destroy(job);
+            }
+            const node = job.node;
+            const store = @import("../pipelines/media_speaker_state.zig").Store;
+            const cursor = store.saveWithCursor(.{ .store = &node.media_speaker_store, .io = job.io, .models_dir = node.config.models_dir }, a, job.identity, job.snapshot, job.base) catch return;
+            node.host_caches.media_index_cache.recordSpeakerDisk(job.identity, cursor);
+        }
+    };
+
+    /// Hand a request's final speaker checkpoint (two hashes, a write and an
+    /// fsync, about 0.5 ms for a short recording) to a background task, so
+    /// the request answers without it. False when it must be written now:
+    /// `ANTFLY_SPEAKER_CHECKPOINT_SYNC_CLOSE=1`, no memory for the copy, or a
+    /// request on another `Io` than the first deferred one.
+    fn deferSpeakerCheckpoint(self: *Node, io: std.Io, identity: [32]u8, snapshot: @import("../pipelines/media_speaker_state.zig").Snapshot, base: ?@import("../pipelines/media_speaker_state.zig").DiskCursor) bool {
+        if (platform.env.getenvBool("ANTFLY_SPEAKER_CHECKPOINT_SYNC_CLOSE")) return false;
+        {
+            while (!self.speaker_disk_io_lock.tryLock()) std.atomic.spinLoopHint();
+            defer self.speaker_disk_io_lock.unlock();
+            if (self.speaker_disk_io) |first| {
+                if (first.userdata != io.userdata or first.vtable != io.vtable) return false;
+            } else self.speaker_disk_io = io;
+        }
+        const a = std.heap.smp_allocator;
+        const job = a.create(SpeakerDiskWrite) catch return false;
+        job.* = .{ .node = self, .io = io, .identity = identity, .snapshot = snapshot.copy(a) catch {
+            a.destroy(job);
+            return false;
+        }, .base = base };
+        // Runs inline when the worker pool is full.
+        self.speaker_disk_writes.async(io, SpeakerDiskWrite.run, .{job});
+        return true;
+    }
+
+    /// Wait for every deferred speaker checkpoint to reach disk. Not to be
+    /// called concurrently with itself.
+    pub fn awaitSpeakerDiskWrites(self: *Node) void {
+        const io = self.speaker_disk_io orelse return;
+        self.speaker_disk_writes.await(io) catch {};
     }
 
     pub fn detachPromptCacheResourceUsageObserver(self: *Node) void {
@@ -6114,7 +6296,7 @@ pub const Node = struct {
         defer model_handle.release();
         const model = model_handle.get();
         var pipeline = self.createRerankingPipeline(allocator, model);
-        pipeline.config.batch_size = @min(pipeline.config.batch_size, cancellable_rerank_batch_size);
+        boundRerankBatches(&pipeline);
         pipeline.execution_control = execution_control;
         var prepared = try pipeline.prepareInputs(query, documents);
         defer prepared.deinit();
@@ -7130,6 +7312,7 @@ pub const Node = struct {
             runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null),
         );
         defer direct_generation_slot.release();
+        if (execution_control.progress != null) try execution_control.update(.executing, 0, 1);
         const prompt_cache_requested = prompt_cache_key != null and
             self.config.prompt_cache.enabled and
             model.manifest.memorilla_profile != .qwen3_decoder_f32_kv_f32_v1 and
@@ -7148,7 +7331,7 @@ pub const Node = struct {
             .prompt_cache_key = if (prompt_cache_requested) prompt_cache_key else null,
         };
         const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-            if (use_metal_whole_model) .metal_whole_model else .standard,
+            if (use_metal_whole_model) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else .standard,
             gpt_config,
             generation_config,
             kv_dtype,
@@ -7192,10 +7375,11 @@ pub const Node = struct {
         };
         const direct_prefill_ceiling = @min(
             prompt_tokens,
-            decoder_prefill.idleChunkCeiling(
+            decoder_prefill.idleChunkCeilingForPrompt(
                 backend_kind,
                 gpt_config,
                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+                prompt_tokens,
             ),
         );
         const admitted_prefill_chunk = runtime.tier.memory.reserveGptGenerationAtLargestChunk(
@@ -9434,6 +9618,11 @@ pub const Node = struct {
         };
     }
 
+    fn imageCompletion(a: std.mem.Allocator, text: []const u8, completion: readers_api.Completion) !readers_api.Completion {
+        if (completion != .complete) return completion;
+        return if (try @import("antfly_documents").tabular.unresolvedOcr(a, text)) .unresolved else .complete;
+    }
+
     fn structuredGridRead(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize) !api.ReadObject {
         var item = try borrowApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
         if (result.truncated) return item;
@@ -9442,7 +9631,7 @@ pub const Node = struct {
         const tables = try a.alloc(api.DocumentTable, existing.len + 1);
         @memcpy(tables[0..existing.len], existing);
         const cells = try a.alloc(api.DocumentTableCell, grid.count);
-        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .text = result.text[span.start..span.end] };
+        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .column_span = if (span.cell.column_span > 1) @intCast(span.cell.column_span) else null, .text = result.text[span.start..span.end] };
         tables[existing.len] = .{ .id = @intCast(existing.len), .rows = @intCast(grid.rows), .columns = @intCast(grid.columns), .cells = cells, .origin = "native" };
         item.tables = tables;
         return item;
@@ -9452,6 +9641,23 @@ pub const Node = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         return std.json.Stringify.valueAlloc(a, try structuredGridRead(arena.allocator(), result, index), .{ .emit_null_optional_fields = false });
+    }
+
+    // Derive the wire and in-process status from the same parse. Keep the
+    // caller's text ownership unchanged until serialization succeeds.
+    fn imageReport(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize, item: *readers_api.Result) !void {
+        if (result.truncated) {
+            item.completion = .length;
+            return;
+        }
+        if (result.grid != null) {
+            item.completion = try imageCompletion(a, result.text, .complete);
+            item.document_json = try gridDocument(a, result, index);
+        } else {
+            const report = try @import("antfly_documents").tabular.checkedReportAlloc(a, result.text, index);
+            item.document_json = report.json;
+            item.completion = if (report.complete) .complete else .unresolved;
+        }
     }
 
     fn qwen3VlEncodedReadBatchResult(
@@ -9472,7 +9678,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
-            if (!result.truncated) item.document_json = if (result.grid != null) try gridDocument(allocator, result, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+            try imageReport(allocator, result, i, item);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -10283,13 +10489,14 @@ pub const Node = struct {
             if (comptime build_options.enable_metal) if (ctx.model.session.backend() == .metal) {
                 // The model and PAGE leases live through this synchronous request and
                 // its broker submission. Only immutable host weights cross the gate.
-                if (request.patch_allowance.workingLimit(prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size)) |working_bytes| {
+                // The device embeds the retained spatial rows unless that is switched off.
+                if (!qwen3vl_projector.deviceTemporalPatchEnabled()) if (request.patch_allowance.workingLimit(prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size)) |working_bytes| {
                     if (@import("../execution/architecture_session.zig").readerTemporalPatch(ctx.model.session)) |weights| {
                         const projected = try prepared.projectTemporalPatch(weights, working_bytes, request.control.imageWorkControl());
                         if (projected and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
                             std.debug.print("LIGHTONOCR3 cpu_temporal_patch=1 rows={d} width={d}\n", .{ prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size });
                     }
-                }
+                };
             };
             const elapsed = platform.time.monotonicNs() -| started;
             const profile = ctx.model.session.backend() == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_READ_PROFILE");
@@ -10628,14 +10835,22 @@ pub const Node = struct {
             prompt: []const u8,
             max_tokens: i32,
             control: InferenceExecutionControl,
+            page_token_cap: u32 = 0,
             result: ?GenerativeImageReadResult = null,
             failure: ?anyerror = null,
             fn run(raw: *anyopaque) callconv(.c) void {
                 const scope: *@This() = @ptrCast(@alignCast(raw));
                 var excluded_epoch: ?u64 = null;
                 while (true) {
-                    scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control, &excluded_epoch) catch |err| {
+                    scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control, &excluded_epoch, scope.page_token_cap) catch |err| {
                         if (err == error.ReaderEpochNeedsRetirement) continue;
+                        // Full size is the default only where the budget
+                        // admits it; otherwise the page is resized to the
+                        // backend's earlier cap, as before.
+                        if (err == error.LightOnPageExceedsBudgetAtFullSize and scope.page_token_cap == 0) {
+                            scope.page_token_cap = @intCast(qwen3vl_projector.backend_page_merged_tokens_default);
+                            continue;
+                        }
                         scope.failure = err;
                         return;
                     };
@@ -10648,6 +10863,8 @@ pub const Node = struct {
         if (scope.failure) |err| return err;
         var result = scope.result.?;
         errdefer result.deinit(std.heap.smp_allocator);
+        if (result.truncated and readers_api.repetitiveTail(result.text))
+            std.log.warn("OCR truncated with repeating suffix completion_tokens={d}", .{result.completion_tokens});
         if (result.truncated and !allow_incomplete) return readTruncation(result.completion_tokens);
         return result;
     }
@@ -10660,14 +10877,15 @@ pub const Node = struct {
         denial: ?runtime.tier.memory.AdmissionAmounts.LimitExceeded,
     };
 
-    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !GenerativeImageReadResult {
-        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch);
+    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32) !GenerativeImageReadResult {
+        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch, page_token_cap);
     }
 
-    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !(if (preflight) ReadAdmissionFloor else GenerativeImageReadResult) {
+    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32) !(if (preflight) ReadAdmissionFloor else GenerativeImageReadResult) {
         try control.check();
         const a = std.heap.smp_allocator;
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
+        cfg.qwen35_vision_page_token_cap = page_token_cap;
         cfg.compact_qwen35_kv = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_COMPACT_KV");
         const backend: runtime.kv.pool.BackendKind = if (model.session.backend() == .cuda) .cuda else .metal;
         cfg.recurrent_device_only_state = cfg.hasQwen35VisionArchitectureContract() and
@@ -10815,6 +11033,9 @@ pub const Node = struct {
             return .{ .prompt_tokens = estimate.token_count, .required_scratch_bytes = floor.scratch_bytes, .domain_scratch_limit_bytes = floor.domain_scratch_limit_bytes, .shared_scratch_limit_bytes = floor.shared_scratch_limit_bytes, .denial = floor.denial };
         }
         factory.validateSolo(if (factory.kv_descriptor != null) 0 else null) catch |err| {
+            if (err == error.ResourceLimitExceeded and page_token_cap == 0 and
+                (try inspected_image.estimate(cfg, if (backend == .cuda) .cuda else .metal)).visual_tokens > qwen3vl_projector.backend_page_merged_tokens_default)
+                return error.LightOnPageExceedsBudgetAtFullSize;
             if (err == error.ResourceLimitExceeded) if (control.admission_failure) |failure| if (failure.snapshot()) |denial| {
                 var detail: [512]u8 = undefined;
                 std.log.warn("{s}", .{try lightOnSoloBudgetDenialMessage(&detail, denial)});
@@ -11015,6 +11236,7 @@ pub const Node = struct {
             .continue_ctx = &page_control,
             .continue_fn = Continue.check,
         };
+        try control.update(.executing, 0, 1);
         var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk });
         defer result.deinit();
         try control.check();
@@ -11056,6 +11278,36 @@ pub const Node = struct {
         }
     };
 
+    // The request owns the checkpoint until every worker has unregistered
+    // its page and joined. A failed batch must not cancel other requests
+    // sharing the same decoder epoch.
+    const ReaderBatchControl = struct {
+        owner: InferenceExecutionControl,
+        stopped: std.atomic.Value(bool) = .init(false),
+
+        fn checkpoint(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.stopped.load(.acquire)) return error.Cancelled;
+            if (self.owner.check_fn != null) try self.owner.check();
+        }
+
+        fn pageControl(self: *@This()) InferenceExecutionControl {
+            return self.owner.withCheckpoint(self, checkpoint);
+        }
+    };
+
+    test "LightOnOCR3 active windows stop only siblings of a failed batch" {
+        const owner = InferenceExecutionControl{};
+        var first = ReaderBatchControl{ .owner = owner };
+        var other = ReaderBatchControl{ .owner = owner };
+        const active = first.pageControl();
+        try active.check();
+        first.stopped.store(true, .release);
+        try std.testing.expectError(error.Cancelled, active.check());
+        try other.pageControl().check();
+        try owner.check();
+    }
+
     fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) ![]GenerativeImageReadResult {
         const a = std.heap.smp_allocator;
         const values = try a.alloc(?GenerativeImageReadResult, images.len);
@@ -11077,39 +11329,42 @@ pub const Node = struct {
             offset: usize,
             stride: usize,
             next_image: *std.atomic.Value(usize),
-            capacity_refused: *std.atomic.Value(bool),
+            batch: *ReaderBatchControl,
             static_assignment: bool,
             fn run(task: *@This()) void {
                 // Short pages immediately claim the next pending page. Results
                 // retain their original indices regardless of completion order.
                 var i = if (task.static_assignment) task.offset else task.next_image.fetchAdd(1, .monotonic);
                 while (i < task.images.len) : (i = if (task.static_assignment) i + task.stride else task.next_image.fetchAdd(1, .monotonic)) {
-                    if (task.capacity_refused.load(.acquire)) return;
+                    if (task.batch.stopped.load(.acquire)) return;
                     var failure = runtime.tier.memory.AdmissionFailure.Capture.init(task.control.admission_failure);
                     var page_control = task.control;
                     page_control.admission_failure = failure.sink();
                     task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, page_control, task.allow_incomplete) catch |err| {
+                        if (err == error.Cancelled and task.batch.stopped.load(.acquire)) return;
                         task.failures.report(i, err, &failure);
-                        // This request cannot publish a partial response.
-                        // Let active pages retire and leave the rest unplanned.
-                        if (err == error.ResourceTemporarilyUnavailable or err == error.ResourceLimitExceeded) {
-                            task.capacity_refused.store(true, .release);
-                            return;
-                        }
-                        continue;
+                        // Only a returned page value can carry an item-level
+                        // failure. An error makes this request unpublishable.
+                        task.batch.stopped.store(true, .release);
+                        return;
                     };
                 }
             }
         };
         var next_image = std.atomic.Value(usize).init(0);
-        var capacity_refused = std.atomic.Value(bool).init(false);
+        var batch = ReaderBatchControl{ .owner = control };
         var tasks: [reader_execution_pool.Pool.max_capacity]Task = undefined;
         var threads: [reader_execution_pool.Pool.max_capacity]std.Thread = undefined;
         var spawned: usize = 0;
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
-        defer for (threads[0..spawned]) |thread| thread.join();
+        defer {
+            batch.stopped.store(true, .release);
+            for (threads[0..spawned]) |thread| thread.join();
+        }
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            try control.check();
+            if (batch.stopped.load(.acquire)) break;
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = if (count > 1) batch.pageControl() else control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .batch = &batch, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             // The request thread owns one worker, including the singleton case.
             if (i + 1 == count) {
                 tasks[i].run();
@@ -11120,6 +11375,7 @@ pub const Node = struct {
         }
         for (threads[0..spawned]) |thread| thread.join();
         spawned = 0;
+        try control.check();
         try failures.finish();
         const output = try allocator.alloc(GenerativeImageReadResult, images.len);
         var copied: usize = 0;
@@ -11267,6 +11523,7 @@ pub const Node = struct {
         }
         fn runInner(self: *@This()) !void {
             try self.checkPage();
+            try self.payload.control.update(.executing, 0, 1);
             const messages = [_]generation.Message{.{ .role = "user", .content = self.payload.prompt, .image_bytes = &self.image, .content_parts = &self.parts }};
             var result = try self.pipeline.generate(&messages, .{ .max_tokens = self.payload.max_tokens, .prefill_chunk_size = self.lease.prefill_chunk_size });
             defer result.deinit();
@@ -11573,6 +11830,7 @@ pub const Node = struct {
         defer resident_model_handle.release();
         const manifest = &resident_model_handle.get().manifest;
         if (!isGenerativeReadModel(manifest)) return error.InvalidModelForReading;
+        try control.update(.queued, 0, 1);
         try validateReadCacheDType(resident_model_handle.get(), control.reader_cache_dtype);
         const contract = try resolvedInferenceExecutorContract(self, "read", manifest);
         const max_tokens: i32 = @intCast(resolveGenerativeReadMaxTokens(manifest, requested_max_tokens, contract.batch.max_output_tokens_per_item));
@@ -11802,6 +12060,7 @@ pub const Node = struct {
     ) ![]readers_api.Result {
         var control = self.bindExecutionControl(null, supplied_control);
         try control.check();
+        if (request.task == .detect and (request.audio != null or request.documents.len != 0)) return error.InvalidDocumentSource;
         if (request.audio) |audio| {
             if (request.images.len > 0 or request.documents.len > 0) return error.InvalidDocumentSource;
             const raw = try std.json.Stringify.valueAlloc(allocator, api.ReadRequest{ .model = model_name, .audio = audio, .audio_options = request.audio_options, .prompt = request.prompt, .max_tokens = request.max_tokens }, .{ .emit_null_optional_fields = false });
@@ -11816,7 +12075,7 @@ pub const Node = struct {
         const definition = try self.documentDefinition(allocator, model_name, .read);
         defer if (definition) |bytes| allocator.free(bytes);
         if (request.documents.len > 0 or definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
-            if (request.documents.len > 0 and request.images.len > 0) return error.InvalidDocumentSource;
+            if (request.task == .detect or (request.documents.len > 0 and request.images.len > 0)) return error.InvalidDocumentSource;
             const Image = struct { url: []const u8 };
             const images = try allocator.alloc(Image, request.images.len);
             defer allocator.free(images);
@@ -11837,10 +12096,12 @@ pub const Node = struct {
         var max_tokens = try validateReadMaxTokens(request.max_tokens);
         const inline_source_cap = readInlineSourceByteCap(self);
         var inline_source_bytes: usize = 0;
+        var inline_images: usize = 0;
         for (request.images) |url| {
             inline_source_bytes = try addReadInlineSourceBytes(inline_source_bytes, url, inline_source_cap);
+            if (data_uri_mod.hasScheme(url)) inline_images += 1;
         }
-        const admission = readRequestAdmission(self, request.images.len, inline_source_bytes, max_tokens);
+        const admission = readRequestAdmission(self, request.images.len, inline_source_bytes, inline_images, max_tokens);
         var request_slot = try ReadRequestSlot.acquire(self, &control);
         defer request_slot.deinit();
         try self.reserveAdmissionUnits(admission.units);
@@ -11863,6 +12124,7 @@ pub const Node = struct {
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
 
+        if (is_qwen3vl and request.task == .detect) return error.InvalidModelForReading;
         if (is_qwen3vl) {
             const contract = try resolvedInferenceExecutorContract(self, "read", &admission_manifest);
             max_tokens = resolveGenerativeReadMaxTokens(&admission_manifest, max_tokens, contract.batch.max_output_tokens_per_item);
@@ -11939,8 +12201,8 @@ pub const Node = struct {
                 allocator.free(out);
             }
             for (qwen_results, 0..) |*result, i| {
-                out[i] = .{ .text = result.text, .completion = if (result.truncated) .length else .complete };
-                if (!result.truncated) out[i].document_json = if (result.grid != null) try gridDocument(allocator, result.*, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+                out[i] = .{ .text = result.text };
+                try imageReport(allocator, result.*, i, &out[i]);
                 result.text = "";
                 initialized += 1;
             }
@@ -11955,6 +12217,7 @@ pub const Node = struct {
             control,
         );
         defer reader.deinit();
+        if (request.task == .detect and reader != .multistage) return error.InvalidModelForReading;
         try control.update(.loading_model, 1, 1);
 
         const out = try allocator.alloc(readers_api.Result, request.images.len);
@@ -11964,6 +12227,7 @@ pub const Node = struct {
             allocator.free(out);
         }
         const results = try reader.readBatch(image_datas, .{
+            .task = request.task,
             .prompt = normalizeReadPrompt(request.prompt),
             .max_tokens = max_tokens,
             .source_fingerprint = request.source_fingerprint,
@@ -11980,8 +12244,13 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             var item: readers_api.Result = .{ .text = try allocator.dupe(u8, result.text) };
             errdefer readers_api.deinitResult(allocator, &item);
+            if (request.task == .detect) {
+                try validateDetections(result);
+            } else {
+                item.completion = try imageCompletion(allocator, result.text, result.completion);
+            }
             item.fields_json = try readerFieldsJsonAlloc(allocator, result.fields);
-            item.regions_json = try readerRegionsJsonAlloc(allocator, result.regions);
+            item.regions = try readerRegionsAlloc(allocator, result.regions);
             out[i] = item;
             initialized += 1;
         }
@@ -12072,6 +12341,7 @@ pub const Node = struct {
         defer result.deinit(work);
         if (cancellation.failure()) |failure| return failure;
         try control.check();
+        if (!request.allow_incomplete) try readers_api.requireComplete(result.items);
         return cloneReaderBatchResult(allocator, result);
     }
 
@@ -12135,6 +12405,7 @@ pub const Node = struct {
             const definition = try self.documentDefinition(allocator, model_name, .read);
             defer if (definition) |bytes| allocator.free(bytes);
             if (definition != null or std.mem.eql(u8, model_name, "antfly/native-document")) {
+                if (request.task == .detect) return error.InvalidModelForReading;
                 const result = try self.documentOperationJson(allocator, model_name, null, execution_control, .read, .{ .images = request });
                 defer allocator.free(result);
                 if (request.max_response_bytes) |limit| if (result.len > limit) return error.ResponseTooLarge;
@@ -12202,6 +12473,7 @@ pub const Node = struct {
             defer manifest.deinit();
             if (execution_control.reader_cache_dtype != null and !manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
             if (isGenerativeReadModel(&manifest)) {
+                if (request.task == .detect) return error.InvalidModelForReading;
                 const prompt = try resolveGenerativeReadPrompt(&manifest, request.prompt);
                 const contract = try resolvedInferenceExecutorContract(self, "read", &manifest);
                 const output_tokens = resolveGenerativeReadMaxTokens(&manifest, max_tokens, contract.batch.max_output_tokens_per_item);
@@ -12242,7 +12514,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
+                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
             }
         }
 
@@ -12250,7 +12522,7 @@ pub const Node = struct {
         // attributable tickets. Compatible work from other requests can fill
         // the same native model batch; component readers without an immutable
         // aggregate generation still use the direct path below.
-        if (try self.tryReadEncodedImagesViaBroker(
+        if (request.task == .read) if (try self.tryReadEncodedImagesViaBroker(
             allocator,
             io,
             model_path,
@@ -12259,7 +12531,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, broker_batch);
 
         // Direct batches acquire their full execution lease here. Singleton
         // native-batch candidates above are admitted once by the broker leader
@@ -12275,6 +12547,7 @@ pub const Node = struct {
             model_path,
             image_datas,
             request.images,
+            request.task,
             request.prompt,
             max_tokens,
             request.source_fingerprint,
@@ -12282,7 +12555,7 @@ pub const Node = struct {
             null,
             execution_control,
         );
-        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, request.task, batch);
     }
 
     fn tryReadEncodedImagesViaBroker(
@@ -12427,8 +12700,8 @@ pub const Node = struct {
         errdefer if (document_json) |value| allocator.free(value);
         const fields_json = if (source.fields_json) |value| try allocator.dupe(u8, value) else null;
         errdefer if (fields_json) |value| allocator.free(value);
-        const regions_json = if (source.regions_json) |value| try allocator.dupe(u8, value) else null;
-        errdefer if (regions_json) |value| allocator.free(value);
+        const regions = try readers_api.cloneRegions(allocator, source.regions);
+        errdefer readers_api.freeRegions(allocator, regions);
         const item_id = if (source.item_id.len > 0) try allocator.dupe(u8, source.item_id) else "";
         errdefer if (item_id.len > 0) allocator.free(@constCast(item_id));
         const source_fingerprint = if (source.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
@@ -12440,7 +12713,7 @@ pub const Node = struct {
             .prompt_tokens = source.prompt_tokens,
             .completion_tokens = source.completion_tokens,
             .fields_json = fields_json,
-            .regions_json = regions_json,
+            .regions = regions,
             .item_id = item_id,
             .source_fingerprint = source_fingerprint,
             .page_number = source.page_number,
@@ -12543,7 +12816,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, broker_batch);
 
         try self.reserveAdmissionUnits(required_units);
         defer self.releaseSlotUnits(required_units);
@@ -12563,7 +12836,7 @@ pub const Node = struct {
             if (cancellation.isCancelled()) return error.Canceled;
             try ensureDirectEmbeddingDeadline(deadline_ns);
         }
-        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, .read, batch);
     }
 
     const BorrowedReadControl = struct {
@@ -12793,6 +13066,7 @@ pub const Node = struct {
             first.model_path,
             image_datas,
             images,
+            .read,
             first.prompt,
             first.max_tokens,
             // The legacy profiling hook accepts one batch-wide source. Do not
@@ -13124,7 +13398,7 @@ pub const Node = struct {
             item.* = .{ .text = try result_allocator.dupe(u8, result.text), .completion = result.completion, .prompt_tokens = exact_prompt_tokens, .completion_tokens = result.completion_tokens };
             errdefer readers_api.deinitResult(result_allocator, item);
             item.fields_json = try readerFieldsJsonAlloc(result_allocator, result.fields);
-            item.regions_json = try readerRegionsJsonAlloc(result_allocator, result.regions);
+            item.regions = try readerRegionsAlloc(result_allocator, result.regions);
             item.item_id = if (raster.item_id.len > 0) try result_allocator.dupe(u8, raster.item_id) else "";
             item.source_fingerprint = if (raster.source_fingerprint) |value| try result_allocator.dupe(u8, value) else null;
             item.page_number = raster.page_number;
@@ -13160,6 +13434,7 @@ pub const Node = struct {
         model_path: []const u8,
         image_datas: []const []const u8,
         encoded_images: ?[]const readers_api.EncodedImage,
+        task: readers_api.Task,
         prompt: ?[]const u8,
         requested_max_tokens: ?usize,
         source_fingerprint: ?[]const u8,
@@ -13170,7 +13445,7 @@ pub const Node = struct {
         var preparation = try self.inferencePreparation();
         defer preparation.deinit();
         preparation.parent = @import("../backends/admitted_allocator.zig").AdmittedAllocator.fromAllocator(allocator);
-        return self.runReadImageBatchPrepared(allocator, preparation.allocator(), model_path, image_datas, encoded_images, prompt, requested_max_tokens, source_fingerprint, execution_fence, result_allocators, control) catch |err|
+        return self.runReadImageBatchPrepared(allocator, preparation.allocator(), model_path, image_datas, encoded_images, task, prompt, requested_max_tokens, source_fingerprint, execution_fence, result_allocators, control) catch |err|
             if (err == error.OutOfMemory) preparation.admission_error orelse err else err;
     }
 
@@ -13181,6 +13456,7 @@ pub const Node = struct {
         model_path: []const u8,
         image_datas: []const []const u8,
         encoded_images: ?[]const readers_api.EncodedImage,
+        task: readers_api.Task,
         prompt: ?[]const u8,
         requested_max_tokens: ?usize,
         source_fingerprint: ?[]const u8,
@@ -13232,9 +13508,11 @@ pub const Node = struct {
                 control,
             );
         defer reader.deinit();
+        if (task == .detect and reader != .multistage) return error.InvalidModelForReading;
         try control.check();
         max_tokens = try reader.resolveMaxTokens(requested_max_tokens, executor_contract.batch.max_output_tokens_per_item);
         const exact_prompt_tokens = try reader.inputTokenCount(.{
+            .task = task,
             .prompt = normalized_prompt,
             .max_tokens = max_tokens,
             .source_fingerprint = source_fingerprint,
@@ -13262,6 +13540,7 @@ pub const Node = struct {
         }
 
         var owned_batch = try reader.readBatchInWorkspace(std.heap.smp_allocator, image_datas, .{
+            .task = task,
             .prompt = normalized_prompt,
             .max_tokens = max_tokens,
             .source_fingerprint = source_fingerprint,
@@ -13273,6 +13552,7 @@ pub const Node = struct {
         if (results.len != image_datas.len) return error.InvalidReadResultCount;
 
         for (results, 0..) |result, i| {
+            if (task == .detect) try validateDetections(result);
             const result_allocator = if (result_allocators) |allocators| allocators[i] else allocator;
             var item: readers_api.Result = .{
                 .text = try result_allocator.dupe(u8, result.text),
@@ -13282,7 +13562,7 @@ pub const Node = struct {
             };
             errdefer readers_api.deinitResult(result_allocator, &item);
             item.fields_json = try readerFieldsJsonAlloc(result_allocator, result.fields);
-            item.regions_json = try readerRegionsJsonAlloc(result_allocator, result.regions);
+            item.regions = try readerRegionsAlloc(result_allocator, result.regions);
             if (encoded_images) |images| {
                 item.item_id = if (images[i].item_id.len > 0) try result_allocator.dupe(u8, images[i].item_id) else "";
                 item.source_fingerprint = if (images[i].source_fingerprint) |value| try result_allocator.dupe(u8, value) else null;
@@ -13371,12 +13651,12 @@ pub const Node = struct {
     }
 
     fn transcribeDecodedPcmFromPathPinned(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: @import("../pipelines/audio.zig").PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8) !transcribing_api.Response {
-        var result = try self.recognizePcmFromPath(allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, .{});
+        var result = try self.recognizePcmFromPath(allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, .{}, null);
         defer result.deinit();
         return try transcriptionResponseAlloc(allocator, &result);
     }
 
-    fn recognizePcmFromPath(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options) !long_transcription.Result {
+    fn recognizePcmFromPath(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options, initial_prompt: ?[]const u8) !long_transcription.Result {
         const Admission = struct {
             fn acquire(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
                 const node: *Node = @ptrCast(@alignCast(raw));
@@ -13394,17 +13674,57 @@ pub const Node = struct {
             .trim_on_free = true,
         };
         defer workspace.deinit();
-        return self.recognizePcmInWorkspace(workspace.allocator(), allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, attribution) catch |err| {
+        return self.recognizePcmInWorkspace(workspace.allocator(), allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, attribution, initial_prompt) catch |err| {
             if (err == error.OutOfMemory) if (workspace.admission_error) |failure| return failure;
             return err;
         };
     }
 
-    fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options) !long_transcription.Result {
+    /// Wait for this transcription's turn. A request waits behind those
+    /// ahead of it until its deadline or cancellation; only a queue already
+    /// as long as the request limit refuses it, retryably.
+    fn acquireTranscriptionTurn(self: *Node, control: InferenceExecutionControl, kind: TranscriptionTurn) !runtime.scheduler.generation_admission.Lane.Lease {
+        const limits = runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null);
+        const lease = switch (kind) {
+            .serial => self.transcription_turns.acquire(control, true, .{ .active = 1, .queued = limits.queued }),
+            .pipelined => self.pipelined_transcription_turns.acquire(control, false, .{ .active = pipelinedTranscriptionDepth(), .queued = limits.queued }),
+        };
+        return lease catch |err| switch (err) {
+            error.GenerationQueueFull => error.QueueFull,
+            else => err,
+        };
+    }
+
+    /// How many requests of a pipelined transcriber run at once: three, or
+    /// `ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH` (1 to 16, a measurement switch).
+    fn pipelinedTranscriptionDepth() usize {
+        const value = platform.env.getenv("ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH") orelse return 3;
+        const depth = std.fmt.parseInt(usize, value, 10) catch return 3;
+        return std.math.clamp(depth, 1, 16);
+    }
+
+    /// Which lane a transcription waits on.
+    const TranscriptionTurn = enum {
+        /// One at a time (Whisper).
+        serial,
+        /// Encoder and decode of different requests overlap (Parakeet).
+        pipelined,
+
+        fn of(pipeline: *const TranscriberPipeline) TranscriptionTurn {
+            return switch (pipeline.*) {
+                .whisper => .serial,
+                .parakeet => .pipelined,
+            };
+        }
+    };
+
+    fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options, initial_prompt: ?[]const u8) !long_transcription.Result {
+        var host_timing = TranscriptionHostTiming.begin();
         var transcriber = TranscriberRuntime{ .node = self, .allocator = work, .model_path = try work.dupe(u8, model_path) };
         defer transcriber.deinit();
         var stage: TranscriberRuntimeStage = .manifest;
         try self.loadTranscriberRuntime(&transcriber, null, 0, control, &stage);
+        host_timing.mark(.runtime);
         if (expected_revision) |expected| {
             // Media replay pins the loaded native generation. A composite
             // needs its own portable revision before it can satisfy that pin.
@@ -13421,18 +13741,28 @@ pub const Node = struct {
             if (admitted_workspace) |workspace| try workspace.bindSession(transcriber.encoder.withAdmissionControl(control));
             pipeline.whisper.native_workspace = admitted_workspace;
         }
+        // As the dictation route: the runtime is loaded and the pipeline
+        // made before the turn (they hold no request memory), so the turn
+        // can follow the transcriber.
+        const turn = try self.acquireTranscriptionTurn(control, TranscriptionTurn.of(&pipeline));
+        defer turn.release();
+        host_timing.mark(.pipeline);
 
         // The same windowed path the HTTP handler takes: clips longer than
         // one Whisper window are cut at pauses and decoded window by window,
         // so an in-process enrichment gets the whole recording, not its first
         // 30 seconds.
-        var result = try long_transcription.transcribeLong(work, &pipeline, pcm.samples, pcm.sample_rate, .{ .control = control });
+        var result = try long_transcription.transcribeLong(work, &pipeline, pcm.samples, pcm.sample_rate, .{ .control = control, .initial_prompt = initial_prompt });
         defer result.deinit();
+        host_timing.mark(.windows);
         if (request.diarization) |diarization| {
             try control.update(.executing, 0, 0);
             try self.assignTranscriptSpeakers(work, &result, pcm.samples, pcm.sample_rate, control, diarization, attribution);
         }
-        return result.clone(output);
+        const cloned = try result.clone(output);
+        host_timing.mark(.result);
+        host_timing.log(model_path);
+        return cloned;
     }
 
     const diarization_session = @import("../execution/nemotron3_diarization_session.zig");
@@ -13446,18 +13776,119 @@ pub const Node = struct {
         revision: [64]u8,
     };
 
+    /// The manifest facts of the last diarizer directory resolved, kept
+    /// while nothing in the directory changes. Reading the directory's
+    /// manifest (catalog, configs, weight headers) took 0.84 ms of a 10 s
+    /// diarize request's 9.5; listing the directory and its files' metadata
+    /// takes a few tens of microseconds. The key is the installation path,
+    /// its publication and a digest of every entry's name, kind, size,
+    /// inode, modification and change times; a directory with
+    /// subdirectories is resolved in full every time.
+    /// `ANTFLY_DISABLE_DIARIZER_MEMO=1` resolves every request in full.
+    const DiarizerMemo = struct {
+        lock: std.atomic.Mutex = .unlocked,
+        path: ?[]u8 = null,
+        publication: @FieldType(ResolvedModel, "publication") = null,
+        fingerprint: [32]u8 = @splat(0),
+        revision: [64]u8 = @splat(0),
+        slots: u8 = 0,
+        hits: std.atomic.Value(u64) = .init(0),
+
+        fn deinit(self: *DiarizerMemo, a: std.mem.Allocator) void {
+            if (self.path) |path| a.free(path);
+            self.path = null;
+        }
+
+        fn acquire(self: *DiarizerMemo) void {
+            while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn lookup(self: *DiarizerMemo, path: []const u8, publication: @FieldType(ResolvedModel, "publication"), fingerprint: [32]u8) ?struct { revision: [64]u8, slots: u8 } {
+            self.acquire();
+            defer self.lock.unlock();
+            const kept = self.path orelse return null;
+            if (!std.mem.eql(u8, kept, path) or !std.meta.eql(self.publication, publication) or !std.mem.eql(u8, &self.fingerprint, &fingerprint)) return null;
+            _ = self.hits.fetchAdd(1, .monotonic);
+            return .{ .revision = self.revision, .slots = self.slots };
+        }
+
+        fn store(self: *DiarizerMemo, a: std.mem.Allocator, path: []const u8, publication: @FieldType(ResolvedModel, "publication"), fingerprint: [32]u8, revision: [64]u8, slots: u8) void {
+            const owned = a.dupe(u8, path) catch return;
+            self.acquire();
+            defer self.lock.unlock();
+            if (self.path) |old| a.free(old);
+            self.path = owned;
+            self.publication = publication;
+            self.fingerprint = fingerprint;
+            self.revision = revision;
+            self.slots = slots;
+        }
+
+        /// Null when the directory has a subdirectory or cannot be listed.
+        fn fingerprintOf(io: std.Io, path: []const u8) ?[32]u8 {
+            var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return null;
+            defer dir.close(io);
+            var names: [64][std.fs.max_name_bytes]u8 = undefined;
+            var lengths: [64]usize = undefined;
+            var count: usize = 0;
+            var iter = dir.iterate();
+            while (iter.next(io) catch return null) |entry| {
+                if (entry.kind == .directory or count == names.len or entry.name.len > std.fs.max_name_bytes) return null;
+                @memcpy(names[count][0..entry.name.len], entry.name);
+                lengths[count] = entry.name.len;
+                count += 1;
+            }
+            // Listing order is the file system's: hash the entries sorted.
+            var order: [64]usize = undefined;
+            for (order[0..count], 0..) |*slot, i| slot.* = i;
+            const Context = struct {
+                names: *const [64][std.fs.max_name_bytes]u8,
+                lengths: *const [64]usize,
+                fn less(context: @This(), left: usize, right: usize) bool {
+                    return std.mem.lessThan(u8, context.names[left][0..context.lengths[left]], context.names[right][0..context.lengths[right]]);
+                }
+            };
+            std.mem.sort(usize, order[0..count], Context{ .names = &names, .lengths = &lengths }, Context.less);
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            for (order[0..count]) |i| {
+                const name = names[i][0..lengths[i]];
+                const stat = dir.statFile(io, name, .{}) catch return null;
+                if (stat.kind == .directory) return null;
+                hash.update(name);
+                hash.update(&.{0});
+                var record: [5]u64 = .{ @backingInt(stat.kind), stat.size, @as(u64, @truncate(@as(u128, @intCast(stat.inode)))), @as(u64, @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds)))), @as(u64, @bitCast(@as(i64, @truncate(stat.ctime.nanoseconds)))) };
+                hash.update(std.mem.sliceAsBytes(&record));
+            }
+            return hash.finalResult();
+        }
+    };
+
     /// Resolve a diarization model by name (default Nemotron 3 Diarization)
     /// to its installation and portable revision, without loading it.
     fn resolveDiarizer(self: *Node, a: std.mem.Allocator, io: std.Io, name: ?[]const u8, control: InferenceExecutionControl) !ResolvedDiarizer {
+        const selection_started = requestStageStart();
         const selected = self.resolveRequestModelSelection(a, io, name orelse lib_chunker.diarization.default_model, "classifiers") catch |err| switch (requestModelResolutionErrorKind(err)) {
             .missing => return error.SpeakerModelUnavailable,
             else => return err,
         };
         errdefer a.free(selected.path);
+        requestStageEnd("diarizer_selection", selection_started);
+        const fingerprint = if (platform.env.getenvBool("ANTFLY_DISABLE_DIARIZER_MEMO")) null else DiarizerMemo.fingerprintOf(io, selected.path);
+        if (fingerprint) |digest| if (self.diarizer_memo.lookup(selected.path, selected.publication, digest)) |kept| {
+            requestStageEnd("diarizer_memo", selection_started);
+            return .{ .selected = selected, .revision = kept.revision, .slots = kept.slots };
+        };
+        const manifest_started = requestStageStart();
         var manifest = try self.loadBoundManifest(a, selected.path, false, selected.bind(control));
         defer manifest.deinit();
+        requestStageEnd("diarizer_manifest", manifest_started);
         if (manifest.native_arch_hint != .nemotron3_diarization) return error.UnsupportedSpeakerModel;
+        const identity_started = requestStageStart();
+        defer requestStageEnd("diarizer_identity", identity_started);
         const revision = std.fmt.bytesToHex(try self.model_manager.modelIdentityForManifestWithControl(selected.path, manifest, io, selected.bind(control)), .lower);
+        // Kept only when the directory read the same before and after.
+        if (fingerprint) |digest| if (DiarizerMemo.fingerprintOf(io, selected.path)) |after| if (std.mem.eql(u8, &digest, &after))
+            self.diarizer_memo.store(self.allocator, selected.path, selected.publication, digest, revision, manifest.diarization_slots);
         return .{ .selected = selected, .revision = revision, .slots = manifest.diarization_slots };
     }
 
@@ -13581,7 +14012,7 @@ pub const Node = struct {
     /// Diarize a whole recording into a region timeline. `options` name the
     /// diarizer and speaker limit; the control's audio execution pin, when
     /// present, fixes the diarizer revision. Caller deinits the timeline.
-    fn diarizePcm(self: *Node, allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, options: transcribing_api.Diarization, control: InferenceExecutionControl) !struct { timeline: lib_chunker.diarization.Timeline, saturated: bool } {
+    fn diarizePcm(self: *Node, allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, options: transcribing_api.Diarization, control: InferenceExecutionControl) !struct { timeline: lib_chunker.diarization.Timeline, saturated: bool, dropped: bool } {
         const io = control.io orelse self.session_manager.io orelse std.Options.debug_io;
         const resolved = try self.resolveDiarizer(allocator, io, options.model, control);
         defer allocator.free(resolved.selected.path);
@@ -13593,7 +14024,8 @@ pub const Node = struct {
         var runner = diarization_session.Runner{ .session = session, .control = control };
         const backend = try runner.backend();
         const max_speakers: u8 = if (options.max_speakers) |n| std.math.cast(u8, n) orelse return error.InvalidDiarizationConfig else lib_chunker.diarization.max_speakers;
-        var analyzer = try speaker_analysis_mod.Analyzer.init(allocator, diarization_session.config(session).?.*, .{ .max_speakers = max_speakers }, backend);
+        const min_silence_ms: ?u32 = if (options.min_silence_ms) |ms| (if (ms < 0 or ms > lib_chunker.diarization.max_min_silence_ms) return error.InvalidDiarizationConfig else @intCast(ms)) else null;
+        var analyzer = try speaker_analysis_mod.Analyzer.init(allocator, diarization_session.config(session).?.*, .{ .max_speakers = max_speakers, .min_silence_ms = min_silence_ms }, backend);
         defer analyzer.deinit();
         const pcm = try audio_mod.copyOrResample(allocator, samples, sample_rate, speaker_analysis_mod.sample_rate);
         defer allocator.free(pcm);
@@ -13609,7 +14041,7 @@ pub const Node = struct {
         var timeline = lib_chunker.diarization.Timeline{};
         errdefer timeline.deinit(allocator);
         for (regions.items) |region| try timeline.append(allocator, region);
-        return .{ .timeline = timeline, .saturated = analyzer.saturated() };
+        return .{ .timeline = timeline, .saturated = analyzer.saturated(), .dropped = analyzer.speakersDropped() };
     }
 
     /// Local diarization: replaces the phrases of `result` with
@@ -13631,6 +14063,7 @@ pub const Node = struct {
         defer analysis.timeline.deinit(allocator);
         const labelled = try speaker_attribution_mod.attributeSegmentsAlloc(allocator, analysis.timeline, result.segments, options);
         result.speakers_saturated = analysis.saturated;
+        result.speakers_dropped = analysis.dropped;
         long_transcription.freeSegments(result.allocator, result.segments);
         result.segments = labelled;
     }
@@ -13662,6 +14095,7 @@ pub const Node = struct {
         response.segments = try transcriptionSegmentsAlloc(allocator, result.segments);
         response.speakers = try transcriptionSpeakersAlloc(allocator, result.segments);
         response.speakers_saturated = result.speakers_saturated;
+        response.speakers_dropped = result.speakers_dropped;
         return response;
     }
 
@@ -15941,6 +16375,26 @@ pub const Node = struct {
         self.updateAdmissionMetrics();
     }
 
+    /// `reserveAdmissionUnits` for a request that is served in its turn:
+    /// while the pool is held by requests ahead of it, wait for them to
+    /// release, up to the request's deadline or a minute. The pool is never
+    /// over-admitted; a request that is still refused then is rejected.
+    fn reserveAdmissionUnitsInTurn(self: *Node, units: usize, control: InferenceExecutionControl) !void {
+        const wait_limit = @min(control.deadline_ns orelse std.math.maxInt(u64), platform.time.monotonicNs() +| 60 * std.time.ns_per_s);
+        while (!self.inference_admission.tryReserveUnits(units)) {
+            try control.check();
+            if (platform.time.monotonicNs() >= wait_limit) {
+                self.inference_admission.noteRejection();
+                self.metrics.incError();
+                self.metrics.recordAdmissionRejection(self.inference_admission.requestedUnits(units));
+                self.updateAdmissionMetrics();
+                return error.QueueFull;
+            }
+            platform.time.sleepNs(std.time.ns_per_ms);
+        }
+        self.updateAdmissionMetrics();
+    }
+
     fn growAdmissionUnits(self: *Node, current_units: usize, target_units: usize) !void {
         const requested_units = self.inference_admission.requestedUnits(target_units);
         self.inference_admission.growUnits(current_units, target_units) catch |err| {
@@ -16860,8 +17314,8 @@ pub const Node = struct {
             if (err == error.EmbeddingIdentityMismatch) return ctx.status(409).json(.{ .@"error" = "MODEL_IDENTITY_MISMATCH", .message = "embedding assets or recipe differ from the pinned index identity" });
             if (isInferenceExecutorContractError(err)) return inferenceExecutorContractFailureResponse(ctx, err);
             if (isEmbedRequestOptionError(err)) {
-                return ctx.status(if (err == error.EmbeddingInputTooLong) @as(u16, 413) else @as(u16, 400)).json(.{
-                    .@"error" = "INVALID_REQUEST",
+                return ctx.status(embedRequestOptionErrorStatus(err)).json(.{
+                    .@"error" = embedRequestOptionErrorCode(err),
                     .message = embedRequestOptionErrorMessage(err),
                 });
             }
@@ -17618,7 +18072,7 @@ pub const Node = struct {
             // batches. Metal/CUDA cannot stop a driver call in place;
             // restarting the worker for every abandoned search would evict
             // the model for the next one.
-            pipeline.config.batch_size = @min(pipeline.config.batch_size, cancellable_rerank_batch_size);
+            boundRerankBatches(&pipeline);
             pipeline.execution_control = model_path_selection_control;
             var prepared = pipeline.prepareInputs(query, flat_texts) catch |err|
                 return inferenceFailureResponse(ctx, err);
@@ -19267,6 +19721,8 @@ pub const Node = struct {
                 graph_mod.metal_executor.supportsSession(model.session) and
                 !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config))
                 .metal_whole_model
+            else if (model.session.backend() == .cuda)
+                .cuda_device
             else
                 .standard,
             gpt_config,
@@ -19352,10 +19808,11 @@ pub const Node = struct {
             model.session,
             prompt_tokens,
             generateMessagesHaveMedia(effective_messages),
-            decoder_prefill.idleChunkCeiling(
+            decoder_prefill.idleChunkCeilingForPrompt(
                 backend_kind,
                 gpt_config,
                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+                prompt_tokens,
             ),
         );
         const cooperative_cuda = native_transfer == null and !selected_kv and
@@ -20036,8 +20493,8 @@ pub const Node = struct {
         }
         var owns_generation_lock = !isolated_generation and prepared_generation == null;
         defer if (owns_generation_lock) {
-            if (second_locked_model) |second| second.unlockNativeGeneration();
-            first_locked_model.unlockNativeGeneration();
+            if (second_locked_model) |second| second.finishNativeGenerationRun();
+            first_locked_model.finishNativeGenerationRun();
         };
         var generation_allocator = executor_microbatch.SynchronizedAllocator{ .child = ctx.allocator };
         const execution_allocator = if (isolated_generation) generation_allocator.allocator() else ctx.allocator;
@@ -20432,8 +20889,8 @@ pub const Node = struct {
             cb.deinit();
             cb_live = false;
             if (owns_generation_lock) {
-                if (second_locked_model) |second| second.unlockNativeGeneration();
-                first_locked_model.unlockNativeGeneration();
+                if (second_locked_model) |second| second.finishNativeGenerationRun();
+                first_locked_model.finishNativeGenerationRun();
                 owns_generation_lock = false;
             }
             return nativeCheckpointResponse(ctx, prepare, body.model, execution_control, completion);
@@ -24712,9 +25169,13 @@ pub const Node = struct {
         const cfg = readers_api.Config{ .provider = .apple, .recognition_level = body.recognition_level, .recognition_languages = body.recognition_languages, .uses_language_correction = body.uses_language_correction };
         cfg.validate() catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "Invalid OCR recognition options" });
         var source_bytes: usize = 0;
-        for (body.images) |item| source_bytes = addReadInlineSourceBytes(source_bytes, item.url, readInlineSourceByteCap(self)) catch
-            return ctx.status(413).json(.{ .@"error" = "BATCH_TOO_LARGE", .message = "Inline image sources exceed server capacity" });
-        const admission = readRequestAdmission(self, body.images.len, source_bytes, null);
+        var inline_images: usize = 0;
+        for (body.images) |item| {
+            source_bytes = addReadInlineSourceBytes(source_bytes, item.url, readInlineSourceByteCap(self)) catch
+                return ctx.status(413).json(.{ .@"error" = "BATCH_TOO_LARGE", .message = "Inline image sources exceed server capacity" });
+            if (data_uri_mod.hasScheme(item.url)) inline_images += 1;
+        }
+        const admission = readRequestAdmission(self, body.images.len, source_bytes, inline_images, null);
         if (try self.acquireSlotUnits(ctx, admission.units)) |response| return response;
         defer self.releaseSlotUnits(admission.units);
         const limits = self.config.generation_budget_overrides.apply(self.defaultGenerationLimits(.cpu));
@@ -24766,11 +25227,10 @@ pub const Node = struct {
         var arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
-        const Item = struct { object: []const u8 = "read", index: usize, text: []const u8, regions: std.json.Value };
+        const Item = struct { object: []const u8 = "read", index: usize, text: []const u8, regions: []const readers_api.Region };
         const items = try alloc.alloc(Item, result.items.len);
         for (result.items, items, 0..) |item, *out, i| {
-            const regions = try std.json.parseFromSlice(std.json.Value, alloc, item.regions_json orelse "[]", .{ .allocate = .alloc_always });
-            out.* = .{ .index = i, .text = item.text, .regions = regions.value };
+            out.* = .{ .index = i, .text = item.text, .regions = item.regions };
         }
         return ctx.json(.{ .object = "list", .model = "Apple Vision OCR", .data = items });
     }
@@ -25130,10 +25590,14 @@ pub const Node = struct {
         return .{ .value = .{ .model = installed.model, .revision = revision, .revision_source = "verified_installation" } };
     }
 
-    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, supplied: readers_api.BatchResult) !readers_api.BatchResult {
+    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, task: readers_api.Task, supplied: readers_api.BatchResult) !readers_api.BatchResult {
         var batch = supplied;
         errdefer batch.deinit(allocator);
         try control.check();
+        for (batch.items) |*item| {
+            // Generative readers already validated their structured reports.
+            if (task == .read and item.document_json == null) item.completion = try imageCompletion(allocator, item.text, item.completion);
+        }
         if (selection.publication == null) return batch;
         for (batch.items) |item| {
             if (item.completion == .complete) break;
@@ -25501,19 +25965,19 @@ pub const Node = struct {
     /// The request form of document diarization settings.
     fn sttDiarization(value: ?AudioDiarization) ?transcribing_api.Diarization {
         const d = value orelse return null;
-        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
     }
 
     /// The read-option form of document diarization settings.
     fn readDiarizationOptions(value: ?AudioDiarization) ?transcribing_api.ReadDiarization {
         const d = value orelse return null;
-        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
     }
 
     /// The document form of request diarization settings.
     fn documentDiarization(value: ?transcribing_api.Diarization) ?AudioDiarization {
         const d = value orelse return null;
-        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
     }
 
     fn hostedAudioOptions(cfg: transcribing_api.Config, supplied: AudioOptions) AudioOptions {
@@ -25620,10 +26084,14 @@ pub const Node = struct {
         defer manifest.deinit();
         if (!try self.supportsDocumentAudio(&manifest)) return error.DocumentCapabilityMismatch;
         try @import("../documents/audio.zig").capabilities(manifest.model_type == .transcriber).validate(options);
-        if (manifest.model_type == .transcriber and (prompt != null or max_tokens != null)) return error.UnsupportedAudioReadCapability;
+        // A transcriber takes a prompt as the text that precedes the
+        // recording (names and terms to prefer); the decoder keeps the last
+        // half context of it. Parakeet has no text conditioning.
+        if (manifest.model_type == .transcriber and (max_tokens != null or (prompt != null and (manifest.native_arch_hint == .parakeet or prompt.?.len > max_read_transcript_prompt_bytes)))) return error.UnsupportedAudioReadCapability;
         if (manifest.native_arch_hint == .parakeet and options.language != null) return error.UnsupportedAudioReadCapability;
         if (options.diarization) |diarization| {
             if (diarization.max_speakers) |n| if (n < 1 or n > lib_chunker.diarization.max_speakers) return error.InvalidDiarizationConfig;
+            if (diarization.min_silence_ms) |ms| if (ms < 0 or ms > lib_chunker.diarization.max_min_silence_ms) return error.InvalidDiarizationConfig;
             const resolved = try self.resolveDiarizer(a, self.session_manager.io orelse std.Options.debug_io, diarization.model, .{});
             a.free(resolved.selected.path);
             if (diarization.model_identity) |expected| if (!std.mem.eql(u8, expected, &resolved.revision)) return error.EmbeddingIdentityMismatch;
@@ -25650,23 +26118,37 @@ pub const Node = struct {
         var manifest = try self.loadListingManifest(a, model_path);
         defer manifest.deinit();
         const transcriber = manifest.model_type == .transcriber;
-        const audio_admission = audioDecodeAdmission(self, bytes.len);
-        if (control.request_slot_admitted) try self.reserveAdmissionUnits(audio_admission.units) else try self.acquireAdmissionUnits(audio_admission.units);
-        var reserved_units = audio_admission.units;
-        defer if (control.request_slot_admitted) self.releaseSlotUnits(reserved_units) else self.releaseAdmissionUnits(reserved_units);
-        self.metrics.incRequest("read.local");
-        defer self.metrics.decActive();
         const DecodeControl = struct {
             fn check(raw: ?*const anyopaque) !void {
                 const current: *const InferenceExecutionControl = @ptrCast(@alignCast(raw.?));
                 try current.check();
             }
         };
-        var decoded = try audio_mod.decodeBounded(a, bytes, .{ .control = .{ .context = &control, .check_fn = DecodeControl.check } }, audio_admission.max_decode_working_bytes);
+        const decode_control: @import("inference_audio").work_control.Control = .{ .context = &control, .check_fn = DecodeControl.check };
+        // A recording to transcribe is held once, mono at the recognizer's
+        // rate, and charged for what it holds: its length is read from the
+        // container before any sample is decoded. A clip for a generator is
+        // at most thirty seconds and keeps the fixed decode working set.
+        const transcription_plan: ?@import("inference_audio").compact.Plan = if (transcriber) try @import("inference_audio").compact.plan(a, bytes, decode_control, transcription_sample_rate) else null;
+        const audio_admission = if (transcription_plan) |planned| try transcriptionAudioAdmissionForLimits(bytes.len, planned, self.inference_admission.capacity) else audioDecodeAdmission(self, bytes.len);
+        // Transcriptions are served in turn: one that does not fit beside
+        // those ahead of it waits for them instead of failing.
+        if (!control.request_slot_admitted) try self.acquireAdmissionUnits(audio_admission.units) else if (transcriber) try self.reserveAdmissionUnitsInTurn(audio_admission.units, control) else try self.reserveAdmissionUnits(audio_admission.units);
+        var reserved_units = audio_admission.units;
+        defer if (control.request_slot_admitted) self.releaseSlotUnits(reserved_units) else self.releaseAdmissionUnits(reserved_units);
+        self.metrics.incRequest("read.local");
+        defer self.metrics.decActive();
+        const decode_started = if (serverGenerateTimingEnabled()) platform.time.monotonicNs() else 0;
+        var decoded = if (transcription_plan) |planned|
+            try @import("inference_audio").compact.decode(a, bytes, decode_control, planned)
+        else
+            try audio_mod.decodeBounded(a, bytes, .{ .control = decode_control }, audio_admission.max_decode_working_bytes);
         defer decoded.deinit();
+        if (serverGenerateTimingEnabled()) std.log.info("read audio decode model={s} bytes={d} decode_us={d}", .{ model_path, bytes.len, (platform.time.monotonicNs() -| decode_started) / std.time.ns_per_us });
         try control.check();
-        // The PCM path must preserve encoded-container integrity validation.
-        if (audio_mod.detectFormat(bytes) == .flac) {
+        // The PCM path must preserve encoded-container integrity validation
+        // (the compact decode checks the declared length itself).
+        if (!transcriber and audio_mod.detectFormat(bytes) == .flac) {
             const info = try @import("inference_audio").flac.parseStreamInfo(bytes);
             if (info.total_samples != 0 and info.total_samples != decoded.samples.len) return error.InvalidAudioInput;
         }
@@ -25677,7 +26159,7 @@ pub const Node = struct {
         if (transcriber) {
             const contract = try resolvedInferenceExecutorContract(self, "transcribe", &manifest);
             try validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .media_parts_per_item = 1, .has_audio = true, .encoded_media_bytes = bytes.len });
-            var result = try self.recognizePcmFromPath(a, model_path, .{ .url = "", .language = options.language, .timestamps = options.timestamps, .diarization = sttDiarization(options.diarization) }, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, control, audio_admission.max_decode_working_bytes, null, .{ .split_words = false });
+            var result = try self.recognizePcmFromPath(a, model_path, .{ .url = "", .language = options.language, .timestamps = options.timestamps, .diarization = sttDiarization(options.diarization) }, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, control, audio_admission.max_decode_working_bytes, null, .{ .split_words = false }, prompt);
             defer result.deinit();
             logTranscriptionTiming("read", model_path, &result);
             metadata.language = options.language orelse result.language;
@@ -25719,6 +26201,7 @@ pub const Node = struct {
             if (options.diarization != null) {
                 metadata.speakers = labels;
                 metadata.speakers_saturated = result.speakers_saturated;
+                metadata.speakers_dropped = result.speakers_dropped;
             }
             const text = try a.dupe(u8, result.text);
             errdefer a.free(text);
@@ -26147,7 +26630,13 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(i64, prompt_tokens, usage.prompt_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
-            result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
+            const page = reply.items[0];
+            result.* = .{ .object = "read", .status = switch (page.completion) {
+                .complete => "complete",
+                .length => "truncated",
+                .unresolved => "unresolved",
+            }, .index = @intCast(index), .text = page.text };
+            if (page.completion != .complete) continue;
             addTranscriptionStructure(structure_arena.allocator(), wire_allocator, result) catch |err| {
                 if (err == error.OutOfMemory and wire_quota.exceeded)
                     return ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" });
@@ -26206,6 +26695,60 @@ pub const Node = struct {
         return .{ .arena = routed.arena, .value = value };
     }
 
+    fn requestsDetection(raw: std.json.Value) bool {
+        if (raw != .object) return false;
+        const flag = raw.object.get("task") orelse std.json.Value.null;
+        return raw.object.contains("detector") or (flag == .string and std.mem.eql(u8, flag.string, "detect"));
+    }
+    fn validDetectionForm(obj: std.json.ObjectMap) bool {
+        if (obj.contains("images")) {
+            if (obj.get("task")) |v| if (v != .string or (!std.mem.eql(u8, v.string, "read") and !std.mem.eql(u8, v.string, "detect"))) return false;
+        }
+        if (obj.get("detector")) |v| if (v != .string) return false;
+        return !requestsDetection(.{ .object = obj }) or obj.contains("images");
+    }
+    fn apiPolygon(a: std.mem.Allocator, polygon: ?[]const [2]f64) !?[]const []const f64 {
+        const points = polygon orelse return null;
+        if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+        // The request arena must outlive the detector's result for composed reads.
+        const copy = try a.dupe([2]f64, points);
+        const rows = try a.alloc([]const f64, copy.len);
+        for (rows, copy) |*row, *point| row.* = point;
+        return rows;
+    }
+
+    fn validateDetections(result: readers_mod.Result) !void {
+        if (result.completion != .complete or result.text.len != 0 or result.regions.len > 1024) return error.InvalidDetection;
+        for (result.regions) |r| {
+            const score = r.confidence orelse return error.InvalidDetection;
+            const b = r.bbox;
+            if (r.polygon) |points| {
+                if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+                for (points) |pt| if (!(pt[0] >= b[0] and pt[1] >= b[1] and pt[0] <= b[2] and pt[1] <= b[3])) return error.InvalidDetection;
+            }
+            if (r.text.len != 0 or r.coordinate_space != .image_pixels_top_left or !(score >= 0 and score <= 1) or
+                !(b[0] >= 0 and b[1] >= 0 and b[2] > b[0] and b[3] > b[1] and std.math.isFinite(b[2]) and std.math.isFinite(b[3]))) return error.InvalidDetection;
+        }
+    }
+    fn copyDetections(a: std.mem.Allocator, result: readers_mod.Result) ![]const api.TextRegion {
+        try validateDetections(result);
+        const out = try a.alloc(api.TextRegion, result.regions.len);
+        for (result.regions, out) |r, *region| region.* = .{ .text = "", .bbox = try a.dupe(f64, &r.bbox), .polygon = try apiPolygon(a, r.polygon), .confidence = r.confidence.?, .coordinate_space = @tagName(r.coordinate_space), .label = if (r.label) |label| try a.dupe(u8, label) else null };
+        return out;
+    }
+
+    // Detection succeeds with an empty transcript, including when no boxes
+    // were found. Never pass its result through transcript quality checks.
+    fn detectionObject(a: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
+        return .{
+            .object = "read",
+            .index = @intCast(index),
+            .status = "complete",
+            .text = "",
+            .regions = try copyDetections(a, result),
+        };
+    }
+
     pub fn readImages(self: *Node, ctx: *httpx.Context) !httpx.Response {
         var request_entropy: [16]u8 = undefined;
         ctx.io.random(&request_entropy);
@@ -26247,6 +26790,7 @@ pub const Node = struct {
             if (metadata.value == .object) {
                 const object = metadata.value.object;
                 const forms = @as(usize, @intFromBool(object.contains("images"))) + @intFromBool(object.contains("documents")) + @intFromBool(object.contains("audio"));
+                if (!validDetectionForm(object)) return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
                 if (forms != 1) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "read requires exactly one input form" });
             }
             if (metadata.value == .object) if (metadata.value.object.get("audio")) |audio| {
@@ -26258,12 +26802,37 @@ pub const Node = struct {
                 try ctx.setHeader("content-type", "application/json");
                 return ctx.response.build();
             };
-            framed_document_route = httpInferenceExecutionControl(self, ctx).document_store.configured() or
-                (self.isDocumentOperation(ctx.allocator, metadata.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err));
+            framed_document_route = !requestsDetection(metadata.value) and (httpInferenceExecutionControl(self, ctx).document_store.configured() or
+                (self.isDocumentOperation(ctx.allocator, metadata.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err)));
         } else if (try ctx.body()) |raw| {
             // Preserve numeric lexemes for the typed integer parser. The
             // routing predicates inspect only keys, strings and booleans.
-            const envelope = std.json.parseFromSlice(std.json.Value, ctx.allocator, raw, .{ .parse_numbers = false }) catch null;
+            // An inline recording is megabytes of base64 in one string: it
+            // is lifted out before the JSON scanner sees it and put back as
+            // a slice of the body (`LiftedJsonString`), so the body is
+            // neither scanned a byte at a time nor copied.
+            // `ANTFLY_DISABLE_REQUEST_STRING_LIFT=1` parses the whole body.
+            const parse_started = if (serverGenerateTimingEnabled()) platform.time.monotonicNs() else 0;
+            var lifted_audio: ?LiftedJsonString = null;
+            defer if (lifted_audio) |*lifted| lifted.deinit(ctx.allocator);
+            var audio_lifted = false;
+            const envelope = lifted: {
+                if (!platform.env.getenvBool("ANTFLY_DISABLE_REQUEST_STRING_LIFT")) whole: {
+                    var nonce: [8]u8 = undefined;
+                    ctx.io.random(&nonce);
+                    lifted_audio = (LiftedJsonString.init(ctx.allocator, raw, std.mem.readInt(u64, &nonce, .little)) catch break :whole) orelse break :whole;
+                    var reduced = std.json.parseFromSlice(std.json.Value, ctx.allocator, lifted_audio.?.reduced, .{ .parse_numbers = false }) catch break :whole;
+                    if (reduced.value == .object) if (reduced.value.object.getPtr("audio")) |audio| {
+                        if (lifted_audio.?.restoreString(audio)) {
+                            audio_lifted = true;
+                            break :lifted reduced;
+                        }
+                    };
+                    reduced.deinit();
+                }
+                break :lifted std.json.parseFromSlice(std.json.Value, ctx.allocator, raw, .{ .parse_numbers = false }) catch null;
+            };
+            if (serverGenerateTimingEnabled()) std.log.info("read request parse bytes={d} lifted={} parse_us={d}", .{ raw.len, audio_lifted, (platform.time.monotonicNs() -| parse_started) / std.time.ns_per_us });
             if (envelope) |parsed_document| {
                 defer if (parsed_image == null) parsed_document.deinit();
                 if (parsed_document.value == .object) if (parsed_document.value.object.get("model")) |model| {
@@ -26277,6 +26846,7 @@ pub const Node = struct {
                 if (parsed_document.value == .object) {
                     const object = parsed_document.value.object;
                     const forms = @as(usize, @intFromBool(object.contains("images"))) + @intFromBool(object.contains("documents")) + @intFromBool(object.contains("audio"));
+                    if (!validDetectionForm(object)) return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
                     if (forms != 1) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "read requires exactly one input form" });
                     if (object.get("audio")) |audio| {
                         if (audio != .string or audio.string.len == 0 or (object.get("model") == null) or object.get("model").? != .string or std.mem.trim(u8, object.get("model").?.string, " \t\r\n").len == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
@@ -26287,7 +26857,7 @@ pub const Node = struct {
                         return ctx.response.build();
                     }
                 }
-                if (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err))) {
+                if (!requestsDetection(parsed_document.value) and (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err)))) {
                     var diagnostic = @import("../execution_control.zig").DocumentDiagnostic{};
                     var ctl = httpInferenceExecutionControl(self, ctx);
                     ctl.document_diagnostic = &diagnostic;
@@ -26320,6 +26890,16 @@ pub const Node = struct {
             return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
         defer parsed.deinit();
         const body = parsed.value;
+        var detecting = false;
+        if (body.task) |task| {
+            if (std.mem.eql(u8, task, "detect")) detecting = true else if (!std.mem.eql(u8, task, "read")) return ctx.status(400).json(.{ .@"error" = "INVALID_READ_TASK" });
+        }
+        if (detecting or body.detector != null) {
+            if ((body.retain_artifact orelse false) or self.hostedImageReader(body.model) != null or
+                (detecting and (body.prompt != null or body.detector != null or body.max_tokens != null)) or
+                (body.detector != null and std.mem.trim(u8, body.detector.?, &std.ascii.whitespace).len == 0))
+                return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
+        }
         if (body.cache_dtype) |dtype| execution_control.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
         if ((body.images orelse @as([]const api.ImageURL, &.{})).len == 0) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "'images' must not be empty" });
@@ -26408,7 +26988,9 @@ pub const Node = struct {
         }
         const inline_source_cap = readInlineSourceByteCap(self);
         var inline_source_bytes: usize = 0;
+        var inline_images: usize = 0;
         for ((body.images orelse @as([]const api.ImageURL, &.{})), attachment_indexes) |image, attachment_index| {
+            if (attachment_index != null or data_uri_mod.hasScheme(image.url)) inline_images += 1;
             if (attachment_index) |index| {
                 inline_source_bytes = std.math.add(usize, inline_source_bytes, attachments[index].data.len) catch
                     return ctx.status(413).json(.{
@@ -26428,7 +27010,7 @@ pub const Node = struct {
                     });
             }
         }
-        const admission = readRequestAdmission(self, (body.images orelse @as([]const api.ImageURL, &.{})).len, inline_source_bytes, max_tokens);
+        const admission = readRequestAdmission(self, (body.images orelse @as([]const api.ImageURL, &.{})).len, inline_source_bytes, inline_images, max_tokens);
         // Keep the response allowance separate from the image decode budget.
         const initial_units = if (hosted_reader != null) admission.units +| hosted_ocr_initial_response_units else admission.units;
         if (try self.acquireSlotUnits(ctx, initial_units)) |resp| return resp;
@@ -26455,6 +27037,7 @@ pub const Node = struct {
             return modelLoadFailureResponse(ctx, err);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
+        if (detecting and is_qwen3vl) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
         if (execution_control.reader_cache_dtype != null and !admission_manifest.isLightOnOcr3())
             return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
 
@@ -26598,8 +27181,45 @@ pub const Node = struct {
         if (try self.growSlotUnits(ctx, reserved_units, required_units)) |resp| return resp;
         reserved_units = required_units;
 
+        const evidence = try alloc.alloc(?[]const api.TextRegion, if (body.detector != null) image_datas.len else 0);
+        if (body.detector) |name| {
+            const selected = self.resolveReadRequestModelSelection(ctx.allocator, ctx.io, name) catch |err| return requestModelResolutionError(ctx, err);
+            defer ctx.allocator.free(selected.path);
+            if (try rejectDisallowedModel(self, ctx, selected.path)) |resp| return resp;
+            const ctl = selected.bind(httpInferenceExecutionControl(self, ctx));
+            var manifest = self.readAdmissionManifest(ctx.allocator, selected, ctl) catch |err| return modelLoadFailureResponse(ctx, err);
+            defer manifest.deinit();
+            for (image_datas) |bytes| {
+                const mime = image_pipeline.mimeEssenceForEncoded(bytes) orelse return inferenceExecutorContractFailureResponse(ctx, error.InvalidInferenceMedia);
+                if (!manifestAcceptsExecutorMime(&manifest, mime)) return inferenceExecutorContractFailureResponse(ctx, error.InvalidInferenceMedia);
+            }
+            const contract = resolvedInferenceExecutorContract(self, "read", &manifest) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+            validateInferenceExecutorInvocation(contract, .{
+                .item_count = image_datas.len,
+                .encoded_media_bytes = batch_bytes,
+                .decoded_pixels = @intCast(decoded_budget.used_pixels),
+                .media_parts_per_item = 1,
+                .has_image = true,
+            }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+            var detector = readers_mod.LoadedReader.loadFromDirWithControl(ctx.allocator, selected.path, &self.session_manager, &self.model_manager, ctl) catch |err| return modelLoadFailureResponse(ctx, err);
+            defer detector.deinit();
+            if (detector != .multistage) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
+            const batch = detector.readBatchReported(image_datas, .{ .task = .detect, .execution_control = ctl }) catch |err| switch (err) {
+                error.Timeout => return inferenceTimeoutResponse(ctx, "executing"),
+                else => return inferenceFailureResponse(ctx, err),
+            };
+            defer {
+                for (batch.results) |*result| result.deinit();
+                ctx.allocator.free(batch.results);
+            }
+            if (batch.results.len != evidence.len) return internalErrorResponse(ctx, "INFERENCE_FAILED", error.InvalidReadResultCount);
+            for (batch.results, evidence) |result, *target| target.* = copyDetections(alloc, result) catch |err| return inferenceFailureResponse(ctx, err);
+        }
+
         if (is_qwen3vl) {
             if (try rejectDisallowedModel(self, ctx, model_path)) |response| return response;
+            var deadline = ReadDeadline{};
+            deadline.bind(&execution_control);
             const qwen_results = self.readGenerativeImagesWithAdmission(
                 ctx.allocator,
                 model_path,
@@ -26608,8 +27228,9 @@ pub const Node = struct {
                 max_tokens,
                 &reserved_units,
                 execution_control,
-                false,
+                readers_api.itemCompletionRequested(attachment_envelope != null, ctx.header(readers_api.completion_header)),
             ) catch |err| switch (err) {
+                error.Timeout => return inferenceTimeoutResponse(ctx, deadline.name()),
                 error.ReadOutputTruncated => return ctx.status(400).json(.{
                     .@"error" = "OUTPUT_TRUNCATED",
                     .finish_reason = "length",
@@ -26646,7 +27267,11 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
-                if (!result.truncated) results_out[i].reader_attribution = reader_attribution;
+                if (body.detector) |name| {
+                    results_out[i].detector = name;
+                    results_out[i].detections = evidence[i];
+                }
+                if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -26665,6 +27290,7 @@ pub const Node = struct {
             &self.model_manager,
             execution_control,
         ) catch |err| switch (err) {
+            error.Timeout => return modelLoadFailureResponse(ctx, err),
             error.InvalidModelForReading => return ctx.status(400).json(.{
                 .@"error" = "INVALID_MODEL",
                 .message = "model does not support reading (missing encoder/decoder model files)",
@@ -26684,6 +27310,12 @@ pub const Node = struct {
             else => return ctx.status(500).json(.{ .@"error" = "MODEL_LOAD_FAILED", .message = internalErrorMessage("MODEL_LOAD_FAILED", err) }),
         };
         defer reader.deinit();
+        if (reader == .multistage and reader.multistage.pipeline.recognizer == null and reader.multistage.pipeline.layout == null) {
+            if ((body.task != null and !detecting) or body.detector != null) return ctx.status(400).json(.{ .@"error" = "RECOGNITION_UNSUPPORTED" });
+            if (body.prompt != null or body.max_tokens != null or (body.retain_artifact orelse false)) return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
+            detecting = true;
+        }
+        if (detecting and reader != .multistage) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
 
         max_tokens = reader.resolveMaxTokens(max_tokens, executor_contract.batch.max_output_tokens_per_item) catch |err|
             return inferenceFailureResponse(ctx, err);
@@ -26703,10 +27335,12 @@ pub const Node = struct {
         }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
 
         const read_batch = reader.readBatchReported(image_datas, .{
+            .task = if (detecting) .detect else .read,
             .prompt = normalizeReadPrompt(body.prompt),
             .max_tokens = max_tokens,
             .execution_control = execution_control,
         }) catch |err| switch (err) {
+            error.Timeout => return inferenceTimeoutResponse(ctx, "executing"),
             error.ImageDecodeFailed => return readImageErrorResponse(ctx, err),
             error.InvalidMaxTokens => return ctx.status(400).json(.{
                 .@"error" = "INVALID_REQUEST",
@@ -26727,13 +27361,21 @@ pub const Node = struct {
 
         var completion_tokens: usize = 0;
         for (results, 0..) |result, i| {
-            completion_tokens += estimateTextTokens(result.text);
-            results_out[i] = try borrowApiReadObject(alloc, result, i);
-            if (result.completion == .complete) results_out[i].reader_attribution = reader_attribution;
+            if (detecting) {
+                results_out[i] = detectionObject(alloc, result, i) catch |err| return inferenceFailureResponse(ctx, err);
+            } else {
+                completion_tokens += estimateTextTokens(result.text);
+                results_out[i] = try borrowApiReadObject(alloc, result, i);
+            }
+            if (body.detector) |name| {
+                results_out[i].detector = name;
+                results_out[i].detections = evidence[i];
+            }
+            if (std.mem.eql(u8, results_out[i].status.?, "complete")) results_out[i].reader_attribution = reader_attribution;
             filled = i + 1;
         }
 
-        const prompt_tokens = std.math.mul(usize, exact_prompt_tokens, (body.images orelse @as([]const api.ImageURL, &.{})).len) catch
+        const prompt_tokens = if (detecting) 0 else std.math.mul(usize, exact_prompt_tokens, (body.images orelse @as([]const api.ImageURL, &.{})).len) catch
             std.math.maxInt(usize);
         return ctx.json(api.ReadResponse{
             .object = "list",
@@ -26843,6 +27485,7 @@ pub const Node = struct {
         result.tables = tables;
         result.blocks = blocks;
         result.findings = findings;
+        result.status = structure.status(result.text);
     }
 
     // Both HTTP routes retain the reader results through synchronous JSON serialization.
@@ -26862,6 +27505,7 @@ pub const Node = struct {
                 target.* = .{
                     .text = region.text,
                     .bbox = &region.bbox,
+                    .polygon = try apiPolygon(alloc, region.polygon),
                     .coordinate_space = @tagName(region.coordinate_space),
                     .confidence = if (region.confidence) |c| @floatCast(c) else null,
                     .label = region.label,
@@ -27010,6 +27654,7 @@ pub const Node = struct {
                     .control = control,
                     .tokens_remaining = limit,
                     .max_decode_working_bytes = max_decode_working_bytes,
+                    .timestamps = timestamps,
                 } };
             }
             const cache = self.prompt_cache orelse return error.WhisperPromptCacheUnavailable;
@@ -27324,6 +27969,10 @@ pub const Node = struct {
     }
 
     pub const max_transcript_prompt_bytes: usize = 1024;
+    /// A read's prompt for a transcriber: room for the 223 tokens the
+    /// decoder conditions on, with the rest of a longer prompt dropped
+    /// from its start as the reference does.
+    pub const max_read_transcript_prompt_bytes: usize = 8192;
 
     /// Stable prefix-cache key for a cleanup rule set: same model and same
     /// rendered system prompt share cached prefill blocks.
@@ -27512,6 +28161,11 @@ pub const Node = struct {
                 else => return unsupportedAudioResponse(ctx, "unsupported audio input"),
             } else decoded.samples;
             defer if (resample_whisper) ctx.allocator.free(pcm);
+            const turn = self.acquireTranscriptionTurn(execution_control, TranscriptionTurn.of(&pipeline)) catch |err| switch (err) {
+                error.QueueFull => return modelResourceBusyResponse(ctx),
+                else => return inferenceFailureResponse(ctx, err),
+            };
+            defer turn.release();
             break :blk long_transcription.transcribeLong(
                 ctx.allocator,
                 &pipeline,
@@ -27535,7 +28189,7 @@ pub const Node = struct {
         transcript.requireComplete() catch |err| return documentFailureResponse(ctx, err);
         if (body.diarization) |diarization| {
             // A single request has the whole recording: the offline profile.
-            self.assignTranscriptSpeakers(transcript.allocator, &transcript, decoded.samples, decoded.sample_rate, execution_control, .{ .model = diarization.model, .model_identity = diarization.model_identity, .max_speakers = diarization.max_speakers }, .{}) catch |err| return documentFailureResponse(ctx, err);
+            self.assignTranscriptSpeakers(transcript.allocator, &transcript, decoded.samples, decoded.sample_rate, execution_control, .{ .model = diarization.model, .model_identity = diarization.model_identity, .max_speakers = diarization.max_speakers, .min_silence_ms = diarization.min_silence_ms }, .{}) catch |err| return documentFailureResponse(ctx, err);
         }
         logTranscriptionTiming("dictate", model_name, &transcript);
 
@@ -28337,6 +28991,7 @@ pub const Node = struct {
             const a = node.allocator;
             const max_speakers: u8 = if (options.max_speakers) |n| std.math.cast(u8, n) orelse return error.InvalidDiarizationConfig else lib_chunker.diarization.max_speakers;
             if (max_speakers == 0 or max_speakers > lib_chunker.diarization.max_speakers) return error.InvalidDiarizationConfig;
+            const min_silence_ms: ?u32 = if (options.min_silence_ms) |ms| (if (ms < 0 or ms > lib_chunker.diarization.max_min_silence_ms) return error.InvalidDiarizationConfig else @intCast(ms)) else null;
             const resolved = try node.resolveDiarizer(a, io, options.model, control);
             defer a.free(resolved.selected.path);
             if (options.model_identity) |expected| if (!std.mem.eql(u8, expected, &resolved.revision)) return error.EmbeddingIdentityMismatch;
@@ -28346,7 +29001,7 @@ pub const Node = struct {
             errdefer a.destroy(self);
             self.* = .{ .allocator = a, .handle = handle, .runner = .{ .session = handle.get().session, .control = control }, .live = undefined };
             const config = diarization_session.config(self.runner.session) orelse return error.UnsupportedSpeakerModel;
-            self.live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, config.*, try self.runner.backend(), .low_latency, max_speakers);
+            self.live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, config.*, try self.runner.backend(), .low_latency, max_speakers, min_silence_ms);
             return self;
         }
 
@@ -30536,7 +31191,7 @@ pub const Node = struct {
         const prompt = resolveGenerativeReadPrompt(&model.manifest, body.prompt) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
         validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .text_bytes_per_item = prompt.len, .encoded_media_bytes = image.len, .decoded_pixels = pixels, .output_tokens_per_item = body.max_tokens, .media_parts_per_item = 1, .has_image = true }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
         var excluded_epoch: ?u64 = null;
-        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch) catch |err| switch (err) {
+        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch, 0) catch |err| switch (err) {
             error.MemoryBudgetExceeded, error.ResourceLimitExceeded => return ctx.status(422).json(.{
                 .@"error" = "PLACEMENT_PLAN_LIMIT",
                 .message = "A planning or reserved-workspace limit was reached before a full-page estimate was available",
@@ -32213,27 +32868,21 @@ fn readerFieldsJsonAlloc(allocator: std.mem.Allocator, fields: []const readers_m
     return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = obj }, .{});
 }
 
-fn readerRegionsJsonAlloc(allocator: std.mem.Allocator, regions: []const readers_mod.Region) !?[]const u8 {
-    if (regions.len == 0) return null;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var arr = std.json.Array.init(alloc);
-    try arr.ensureTotalCapacity(regions.len);
-    for (regions) |region| {
-        var obj: std.json.ObjectMap = .empty;
-        try obj.ensureTotalCapacity(alloc, 5);
-        try obj.put(alloc, "text", .{ .string = region.text });
-        var bbox = std.json.Array.init(alloc);
-        try bbox.ensureTotalCapacity(region.bbox.len);
-        for (region.bbox) |coord| bbox.appendAssumeCapacity(.{ .float = coord });
-        try obj.put(alloc, "bbox", .{ .array = bbox });
-        try obj.put(alloc, "coordinate_space", .{ .string = @tagName(region.coordinate_space) });
-        if (region.confidence) |confidence| try obj.put(alloc, "confidence", .{ .float = confidence });
-        if (region.label) |label| try obj.put(alloc, "label", .{ .string = label });
-        arr.appendAssumeCapacity(.{ .object = obj });
+fn readerRegionsAlloc(a: std.mem.Allocator, regions: []const readers_mod.Region) ![]const readers_api.Region {
+    const result = try a.alloc(readers_api.Region, regions.len);
+    var n: usize = 0;
+    errdefer {
+        for (result[0..n]) |r| r.deinit(a);
+        a.free(result);
     }
-    return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .array = arr }, .{});
+    for (regions) |region| {
+        var box: [4]f64 = undefined;
+        for (&box, region.bbox) |*v, coord| v.* = coord;
+        const borrowed = readers_api.Region{ .text = region.text, .bbox = box, .polygon = region.polygon, .coordinate_space = @tagName(region.coordinate_space), .confidence = if (region.confidence) |v| v else null, .label = region.label };
+        result[n] = try borrowed.clone(a);
+        n += 1;
+    }
+    return result;
 }
 
 const DirectExtractionOptions = struct {
@@ -38956,6 +39605,103 @@ test "audio admission accounts resident media plus bounded decode working set" {
     try std.testing.expectEqual(@as(usize, 9), unlimited_admission.units);
 }
 
+test "transcription admission charges the recording it holds, not a fixed decode working set" {
+    const Plan = @import("inference_audio").compact.Plan;
+    const mib = 1024 * 1024;
+    // Thirty seconds of 16 kHz WAV: under a megabyte encoded, 1.8 MiB of
+    // mono float32. One unit, where the fixed working set charged nine.
+    const short = Plan{ .source = .{ .samples = 480_000, .sample_rate = 16000 }, .target_rate = 16000, .frames = 480_000, .working_bytes = 0 };
+    try std.testing.expectEqual(@as(usize, 1), (try transcriptionAudioAdmissionForLimits(960_044, short, 32)).units);
+    try std.testing.expectEqual(@as(usize, 9), audioDecodeAdmissionForLimits(960_044, 32).units);
+    // An hour as FLAC: 61 MB encoded, 220 MiB of samples, the codec's
+    // working set. It fits the default pool, which the fixed 128 MiB
+    // working set could not hold it in, and not a pool of eight units.
+    const hour = Plan{ .source = .{ .samples = 57_600_000, .sample_rate = 16000 }, .target_rate = 16000, .frames = 57_600_000, .working_bytes = 32 * mib };
+    try std.testing.expectEqual(@as(usize, 20), (try transcriptionAudioAdmissionForLimits(61_000_000, hour, 32)).units);
+    try std.testing.expectError(error.AudioTooLarge, transcriptionAudioAdmissionForLimits(61_000_000, hour, 8));
+    try std.testing.expectEqual(@as(usize, 20), (try transcriptionAudioAdmissionForLimits(61_000_000, hour, 0)).units);
+    // Past the longest recording a request may hold, whatever the pool.
+    const day = Plan{ .source = .{ .samples = 16000 * 86_400, .sample_rate = 16000 }, .target_rate = 16000, .frames = 16000 * 86_400, .working_bytes = 0 };
+    try std.testing.expectError(error.AudioTooLarge, transcriptionAudioAdmissionForLimits(mib, day, 0));
+}
+
+test "a transcription reserves its units in turn instead of failing behind another" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .max_concurrent_requests = 4, .max_work_units = 2 });
+    defer node.deinit();
+    try node.reserveAdmissionUnits(2);
+    // The fail-fast reservation other routes use is refused at once.
+    try std.testing.expectError(error.QueueFull, node.reserveAdmissionUnits(1));
+    const rejected = node.inference_admission.stats().rejected_requests_total;
+    const Holder = struct {
+        fn release(target: *Node) void {
+            platform.time.sleepNs(30 * std.time.ns_per_ms);
+            target.releaseSlotUnits(2);
+        }
+    };
+    const started = platform.time.monotonicNs();
+    const holder = try std.Thread.spawn(.{}, Holder.release, .{&node});
+    try node.reserveAdmissionUnitsInTurn(2, .{});
+    holder.join();
+    try std.testing.expect(platform.time.monotonicNs() - started >= 25 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, 2), node.inference_admission.inFlightUnits());
+    // Waiting was not counted as a rejection.
+    try std.testing.expectEqual(rejected, node.inference_admission.stats().rejected_requests_total);
+    // A request whose deadline passes while it waits is refused then.
+    try std.testing.expectError(error.Timeout, node.reserveAdmissionUnitsInTurn(1, .{ .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_ms }));
+    try std.testing.expectEqual(@as(usize, 2), node.inference_admission.inFlightUnits());
+    node.releaseSlotUnits(2);
+}
+
+test "transcriptions take turns and a waiting one is not refused" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .max_concurrent_requests = 2 });
+    defer node.deinit();
+    const first = try node.acquireTranscriptionTurn(.{}, .serial);
+    // A second transcription waits; its deadline, not the queue, ends the wait.
+    try std.testing.expectError(error.Timeout, node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_ms }, .serial));
+    const Holder = struct {
+        fn release(lease: runtime.scheduler.generation_admission.Lane.Lease) void {
+            platform.time.sleepNs(30 * std.time.ns_per_ms);
+            lease.release();
+        }
+    };
+    const started = platform.time.monotonicNs();
+    const holder = try std.Thread.spawn(.{}, Holder.release, .{first});
+    const second = try node.acquireTranscriptionTurn(.{}, .serial);
+    holder.join();
+    try std.testing.expect(platform.time.monotonicNs() - started >= 25 * std.time.ns_per_ms);
+    const stats = node.transcription_turns.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), stats.active);
+    try std.testing.expectEqual(@as(u64, 0), stats.rejected);
+    second.release();
+    try std.testing.expectEqual(@as(usize, 0), node.transcription_turns.snapshot().active);
+}
+
+test "pipelined transcriptions run three at a time and a fourth waits its turn" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .max_concurrent_requests = 4 });
+    defer node.deinit();
+    const first = try node.acquireTranscriptionTurn(.{}, .pipelined);
+    // The second and third run beside the first: one encodes while the
+    // others decode.
+    const second = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
+    const extra = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
+    try std.testing.expectEqual(@as(usize, 3), node.pipelined_transcription_turns.snapshot().active);
+    // A serial transcriber's lane is its own.
+    const serial = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .serial);
+    serial.release();
+    try std.testing.expectError(error.Timeout, node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_ms }, .pipelined));
+    second.release();
+    const third = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
+    third.release();
+    extra.release();
+    first.release();
+    const stats = node.pipelined_transcription_turns.snapshot();
+    try std.testing.expectEqual(@as(usize, 0), stats.active);
+    try std.testing.expectEqual(@as(u64, 0), stats.rejected);
+}
+
 test "read admission reserves default batch bytes and image pressure without overflow" {
     const batch = readRequestAdmissionForLimits(
         max_read_batch_images,
@@ -38963,6 +39709,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         default_max_request_media_bytes,
         32,
         null,
+        0,
         0,
     );
     try std.testing.expectEqual(default_max_read_batch_bytes, batch.byte_cap);
@@ -38976,6 +39723,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         32,
         null,
         0,
+        0,
     );
     try std.testing.expectEqual(default_max_request_media_bytes, single.byte_cap);
     try std.testing.expectEqual(default_max_request_media_bytes, single.resident_byte_cap);
@@ -38987,6 +39735,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         default_max_request_media_bytes,
         4,
         null,
+        0,
         0,
     );
     try std.testing.expectEqual(2 * read_admission_bytes_per_unit, small_capacity.byte_cap);
@@ -39000,6 +39749,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         32,
         null,
         0,
+        0,
     );
     try std.testing.expectEqual(16 * read_admission_bytes_per_unit, overflow.byte_cap);
     var admission = inference_admission_mod.InferenceAdmission.init(32);
@@ -39011,9 +39761,9 @@ test "read admission reserves default batch bytes and image pressure without ove
         single.decoded_pixel_cap,
     );
     try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), small_capacity.decoded_pixel_cap);
-    const dimension_limited = readRequestAdmissionForLimits(2, default_max_read_batch_bytes, default_max_request_media_bytes, 32, 2048, 0);
+    const dimension_limited = readRequestAdmissionForLimits(2, default_max_read_batch_bytes, default_max_request_media_bytes, 32, 2048, 0, 0);
     try std.testing.expectEqual(@as(usize, 2 * 2048 * 2048), dimension_limited.decoded_pixel_cap);
-    const unlimited_admission = readRequestAdmissionForLimits(max_read_batch_images, default_max_read_batch_bytes, default_max_request_media_bytes, 0, null, 0);
+    const unlimited_admission = readRequestAdmissionForLimits(max_read_batch_images, default_max_read_batch_bytes, default_max_request_media_bytes, 0, null, 0, 0);
     try std.testing.expectEqual(default_max_read_decoded_working_bytes / read_decoded_working_bytes_per_pixel, unlimited_admission.decoded_pixel_cap);
 
     const boundary = readRequestAdmissionForLimits(
@@ -39023,6 +39773,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         4,
         null,
         read_admission_bytes_per_unit,
+        0,
     );
     try std.testing.expectEqual(2 * read_admission_bytes_per_unit, boundary.resident_byte_cap);
     try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), boundary.decoded_pixel_cap);
@@ -39042,12 +39793,30 @@ test "resident encoded image admission does not reserve a second download copy" 
         8,
         null,
         encoded_bytes,
+        0,
     );
 
     try std.testing.expectEqual(encoded_bytes, resident.byte_cap);
     try std.testing.expectEqual(encoded_bytes, resident.resident_byte_cap);
     try std.testing.expect(url_shaped.resident_byte_cap > resident.resident_byte_cap);
     try std.testing.expect(resident.decoded_pixel_cap > url_shaped.decoded_pixel_cap);
+}
+
+test "an inline read page reserves no download and decodes up to the image pixel limit" {
+    // A 4,800 x 6,400 page sent as a 3,073,000-byte data URI at the default
+    // 32 work units. Reserving a 100 MiB download beside it left 26.8 Mpx.
+    const page_pixels: usize = 4800 * 6400;
+    const source_bytes: usize = 3_073_000;
+    const as_remote = readRequestAdmissionForLimits(1, default_max_read_batch_bytes, default_max_request_media_bytes, 32, null, source_bytes, 0);
+    const inline_page = readRequestAdmissionForLimits(1, default_max_read_batch_bytes, default_max_request_media_bytes, 32, null, source_bytes, 1);
+    try std.testing.expect(as_remote.decoded_pixel_cap < page_pixels);
+    try std.testing.expectEqual(source_bytes, inline_page.byte_cap);
+    try std.testing.expectEqual(2 * source_bytes, inline_page.resident_byte_cap);
+    try std.testing.expect(inline_page.decoded_pixel_cap >= page_pixels);
+    // A request with one inline page and one remote page still reserves the
+    // remote page's download.
+    const mixed = readRequestAdmissionForLimits(2, default_max_read_batch_bytes, default_max_request_media_bytes, 32, null, source_bytes, 1);
+    try std.testing.expectEqual(source_bytes + default_max_request_media_bytes, mixed.byte_cap);
 }
 
 test "remote and inline media reserve distinct resident peaks before download" {
@@ -40806,7 +41575,7 @@ test "Qwen3-VL direct read rejects insufficient generation capacity before fetch
         .images = &.{"data:image/png;base64,bm90LWFuLWltYWdl"},
         .inline_content_trust = .trusted_internal,
     };
-    try std.testing.expectEqual(@as(usize, 1), readRequestAdmission(&node, 1, request.images[0].len, null).units);
+    try std.testing.expectEqual(@as(usize, 1), readRequestAdmission(&node, 1, request.images[0].len, 1, null).units);
     {
         // Admission clamps a request to total capacity. Hold a competing slot
         // so the read's initial unit fits but its generation expansion cannot.
@@ -44030,10 +44799,30 @@ const LiftedJsonString = struct {
                 if (escapes % 2 == 0) break;
                 close += 1;
             }
-            if (close - (open + 1) >= minimum_len and plain(raw[open + 1 .. close])) return .{ .start = open + 1, .end = close };
+            if (close - (open + 1) >= minimum_len) {
+                const literal = raw[open + 1 .. close];
+                if (plain(literal[dataUrlHeader(literal)..])) return .{ .start = open + 1, .end = close };
+            }
             pos = close + 1;
         }
         return null;
+    }
+
+    /// Length of a leading `data:<media type>;base64,` whose bytes equal
+    /// their JSON value (printable ASCII with no quote or backslash), or 0.
+    /// The payload after it is then held to the base64 alphabet like a bare
+    /// literal.
+    fn dataUrlHeader(literal: []const u8) usize {
+        const scheme = "data:";
+        const marker = ";base64,";
+        if (!std.mem.startsWith(u8, literal, scheme)) return 0;
+        const comma = std.mem.indexOfScalar(u8, literal[0..@min(literal.len, 256)], ',') orelse return 0;
+        if (comma + 1 < scheme.len + marker.len or !std.mem.eql(u8, literal[comma + 1 - marker.len .. comma + 1], marker)) return 0;
+        for (literal[0..comma]) |byte| switch (byte) {
+            0x20...0x21, 0x23...0x5b, 0x5d...0x7e => {},
+            else => return 0,
+        };
+        return comma + 1;
     }
 
     /// Every byte is in the standard base64 alphabet or its padding.
@@ -44073,6 +44862,14 @@ const LiftedJsonString = struct {
         return .{ .value = raw[range.start..range.end], .reduced = reduced, .token = token };
     }
 
+    /// Put the lifted value back into a string of the parsed request that
+    /// is exactly the token. False when `slot` is anything else.
+    fn restoreString(self: *const LiftedJsonString, slot: *std.json.Value) bool {
+        if (slot.* != .string or !std.mem.eql(u8, slot.string, &self.token)) return false;
+        slot.* = .{ .string = self.value };
+        return true;
+    }
+
     /// Put the lifted value back where the parsed request holds the token:
     /// the `data` of a media input. False when the token landed anywhere
     /// else, in which case the caller parses the original body.
@@ -44086,6 +44883,42 @@ const LiftedJsonString = struct {
         return true;
     }
 };
+
+test "an inline base64 data URL is lifted with its header and restored as a string" {
+    const a = std.testing.allocator;
+    const payload = try a.alloc(u8, LiftedJsonString.minimum_len + 5);
+    defer a.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i % 64];
+    @memcpy(payload[payload.len - 2 ..], "==");
+    const header = "data:audio/wav;base64,";
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"audio\":\"{s}{s}\",\"audio_options\":{{\"language\":\"en\"}}}}", .{ header, payload });
+    defer a.free(body);
+    var lifted = (try LiftedJsonString.init(a, body, 7)).?;
+    defer lifted.deinit(a);
+    try std.testing.expectEqual(header.len + payload.len, lifted.value.len);
+    try std.testing.expect(std.mem.startsWith(u8, lifted.value, header) and std.mem.endsWith(u8, lifted.value, payload));
+    // The value is the body's own bytes, not a copy.
+    try std.testing.expectEqual(@intFromPtr(body.ptr) + std.mem.indexOf(u8, body, header).?, @intFromPtr(lifted.value.ptr));
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, lifted.reduced, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    try std.testing.expect(!lifted.restoreString(parsed.value.object.getPtr("model").?));
+    try std.testing.expect(lifted.restoreString(parsed.value.object.getPtr("audio").?));
+    try std.testing.expectEqualStrings(lifted.value, parsed.value.object.get("audio").?.string);
+    var whole = try std.json.parseFromSlice(std.json.Value, a, body, .{ .parse_numbers = false });
+    defer whole.deinit();
+    try std.testing.expectEqualStrings(whole.value.object.get("audio").?.string, parsed.value.object.get("audio").?.string);
+
+    // A header the JSON scanner would change, one that is not base64, and
+    // a payload outside the alphabet leave the literal to the scanner.
+    try std.testing.expectEqual(@as(usize, 0), LiftedJsonString.dataUrlHeader("data:audio/w\\u0061v;base64,AAAA"));
+    try std.testing.expectEqual(@as(usize, 0), LiftedJsonString.dataUrlHeader("data:text/plain,AAAA"));
+    try std.testing.expectEqual(@as(usize, 0), LiftedJsonString.dataUrlHeader("AAAA"));
+    try std.testing.expectEqual(header.len, LiftedJsonString.dataUrlHeader(header ++ "AAAA"));
+    payload[100] = '%';
+    const escaped = try std.fmt.allocPrint(a, "{{\"audio\":\"{s}{s}\"}}", .{ header, payload });
+    defer a.free(escaped);
+    try std.testing.expect(try LiftedJsonString.init(a, escaped, 7) == null);
+}
 
 test "a long plain JSON string is lifted and restored as media data" {
     const a = std.testing.allocator;
@@ -45439,6 +46272,22 @@ fn isEmbedRequestOptionError(err: anyerror) bool {
     };
 }
 
+/// A flat input past the token limit answers what a group and a per-item
+/// failure answer: 413 INPUT_TOO_LONG. It used to answer 413 INVALID_REQUEST.
+fn embedRequestOptionErrorStatus(err: anyerror) u16 {
+    return if (err == error.EmbeddingInputTooLong) 413 else 400;
+}
+fn embedRequestOptionErrorCode(err: anyerror) []const u8 {
+    return if (err == error.EmbeddingInputTooLong) "INPUT_TOO_LONG" else "INVALID_REQUEST";
+}
+
+test "a flat embedding input past the token limit answers 413 INPUT_TOO_LONG" {
+    try std.testing.expectEqual(@as(u16, 413), embedRequestOptionErrorStatus(error.EmbeddingInputTooLong));
+    try std.testing.expectEqualStrings("INPUT_TOO_LONG", embedRequestOptionErrorCode(error.EmbeddingInputTooLong));
+    try std.testing.expectEqual(@as(u16, 400), embedRequestOptionErrorStatus(error.InvalidEmbeddingDimensions));
+    try std.testing.expectEqualStrings("INVALID_REQUEST", embedRequestOptionErrorCode(error.InvalidEmbeddingDimensions));
+}
+
 fn embedRequestOptionErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.UnsupportedEmbeddingTaskType => "task_type must be a query/document retrieval task for this embedding model",
@@ -46227,6 +47076,8 @@ fn embeddingMediaFailure(err: anyerror) ?EmbedDenseInputFailure {
         error.InvalidAudioSamples => .{ .status = 400, .code = "INVALID_AUDIO", .message = "audio samples must be finite" },
         error.UnsupportedAudioFormat, error.EmptyAudioInput, error.InvalidAudioInput => .{ .status = 400, .code = "INVALID_AUDIO", .message = "unsupported, empty, or corrupt audio input" },
         error.AudioTooLarge => .{ .status = 400, .code = "AUDIO_TOO_LARGE", .message = "audio decoding exceeds the configured memory limit" },
+        // One audio part is at most 30 s. A flat input used to answer 500 and a group 400 INVALID_REQUEST.
+        error.AudioTooLong => .{ .status = 413, .code = "AUDIO_TOO_LONG", .message = "audio exceeds the model duration limit" },
         error.MediaPlaceholderMismatch => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "media placeholders must reference each supplied image or audio part exactly once" },
         error.EmptyEmbeddingInput, error.InvalidImageInput => .{ .status = 400, .code = "INVALID_INPUT", .message = "embedding input must contain nonempty content" },
         error.NonFiniteEmbeddingOutput, error.ZeroEmbeddingOutput => .{ .status = 500, .code = "INVALID_EMBEDDING_OUTPUT", .message = "embedding output is nonfinite or has zero norm" },
@@ -46326,6 +47177,10 @@ test "EmbeddingGemma2 grouped image parse failures keep permanent image errors" 
     try std.testing.expectEqualStrings("INVALID_IMAGE", image.code);
     const audio = groupedEmbeddingInputFailure(error.InvalidAudioSamples).?;
     try std.testing.expectEqualStrings("INVALID_AUDIO", audio.code);
+    inline for (.{ groupedEmbeddingInputFailure(error.AudioTooLong).?, embedDenseInputFailure(error.AudioTooLong) }) |long| {
+        try std.testing.expectEqual(@as(u16, 413), long.status);
+        try std.testing.expectEqualStrings("AUDIO_TOO_LONG", long.code);
+    }
     try std.testing.expect(groupedEmbeddingInputFailure(error.OutOfMemory) == null);
     try std.testing.expect(groupedEmbeddingInputFailure(error.InvalidEmbeddingGroup) == null);
 }
@@ -49589,6 +50444,26 @@ const AudioDecodeAdmission = struct {
     max_decode_working_bytes: usize,
 };
 
+/// The rate recognizers read: a recording is resampled to it as it decodes.
+const transcription_sample_rate: u32 = 16000;
+/// Longest recording one transcription request holds: 1 GiB of mono
+/// float32 at 16 kHz, four hours and 39 minutes. The admission pool is the
+/// tighter bound unless it is unlimited or raised.
+const max_transcription_pcm_bytes: usize = 1024 * 1024 * 1024;
+
+/// A transcription is charged for what it holds while it runs: the
+/// encoded recording, the one mono copy at the recognizer's rate and the
+/// codec's bounded working set. A recording that cannot fit the whole pool
+/// is too large; one that fits is admitted in its turn.
+fn transcriptionAudioAdmissionForLimits(resident_bytes: usize, planned: @import("inference_audio").compact.Plan, max_concurrent_units: usize) !AudioDecodeAdmission {
+    const pcm_bytes = try planned.pcmBytes();
+    if (pcm_bytes > max_transcription_pcm_bytes) return error.AudioTooLarge;
+    const held = std.math.add(usize, std.math.add(usize, resident_bytes, pcm_bytes) catch return error.AudioTooLarge, planned.working_bytes) catch return error.AudioTooLarge;
+    const units = @max(@as(usize, 1), admissionUnitsFor(held, read_admission_bytes_per_unit));
+    if (max_concurrent_units != 0 and units > max_concurrent_units) return error.AudioTooLarge;
+    return .{ .units = units, .max_decode_working_bytes = default_max_audio_decode_working_bytes };
+}
+
 fn audioDecodeAdmissionForLimits(resident_bytes: usize, max_concurrent_units: usize) AudioDecodeAdmission {
     const admitted_resident, const max_decode_working_bytes = if (max_concurrent_units == 0)
         .{ resident_bytes, default_max_audio_decode_working_bytes }
@@ -49623,12 +50498,22 @@ fn readRequestAdmissionForLimits(
     max_concurrent_units: usize,
     max_image_dimension: ?u32,
     inline_source_bytes: usize,
+    // Images whose encoded bytes arrive inline (data URIs and attachments).
+    // Each decodes to at most its source bytes, so it reserves no download.
+    inline_image_count: usize,
 ) ReadRequestAdmission {
     const capacity_bytes = if (max_concurrent_units == 0)
         configured_batch_byte_cap
     else
         std.math.mul(usize, max_concurrent_units, read_admission_bytes_per_unit) catch std.math.maxInt(usize);
-    const aggregate_image_cap = std.math.mul(usize, image_count, configured_per_image_byte_cap) catch std.math.maxInt(usize);
+    const remote_image_cap = std.math.mul(usize, image_count -| inline_image_count, configured_per_image_byte_cap) catch std.math.maxInt(usize);
+    // A data-URI page used to reserve a whole download beside its inline
+    // source, which took 100 MiB from its decode budget: a 30.7 Mpx page
+    // under the 32 Mi pixel image limit answered 413 IMAGE_BATCH_TOO_LARGE.
+    const aggregate_image_cap = if (inline_image_count == 0)
+        remote_image_cap
+    else
+        std.math.add(usize, remote_image_cap, inline_source_bytes) catch std.math.maxInt(usize);
     // Leave bounded admission capacity for decoded image working memory.
     // Consuming the whole envelope with a worst-case encoded reservation gives
     // every image a zero-pixel ceiling before its real dimensions are known.
@@ -49708,6 +50593,7 @@ fn readRequestAdmission(
     self: *const Node,
     image_count: usize,
     inline_source_bytes: usize,
+    inline_image_count: usize,
     max_tokens: ?usize,
 ) ReadRequestAdmission {
     const security = effectiveRequestContentSecurity(self);
@@ -49721,6 +50607,7 @@ fn readRequestAdmission(
         self.inference_admission.capacity,
         security.max_image_dimension,
         inline_source_bytes,
+        inline_image_count,
     );
     admission.units = @max(admission.units, estimateReadAdmissionUnits(image_count, max_tokens));
     return admission;
@@ -50770,6 +51657,51 @@ test "embeddinggemma2 managed text tokenizer and HTTP choice abstention" {
     for (vectors[0][0..128]) |x| norm += @as(f64, x) * x;
     for (vector, vectors[0][0..128]) |x, y| try std.testing.expectApproxEqAbs(@as(f64, y) / @sqrt(norm), x.float, 1e-5);
     try std.testing.expectEqual(@as(usize, 64), grouped.value.object.get("model_identity").?.string.len);
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+}
+
+test "embeddinggemma2 Metal embeds a single text at every length up to the limit" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const model = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
+    if (!platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // Default budgets: a text of 1,366 to about 4,000 tokens, alone in its
+    // forward, was refused with ResourceLimitExceeded under them.
+    var node = try Node.init(a, .{ .models_dir = std.fs.path.dirname(model).?, .allow_unknown_models = true, .process_termination_available = true });
+    defer node.deinit();
+    try node.attachIo(std.testing.io);
+    node.session_manager.required_backend = .metal;
+    node.model_manager.session_manager.required_backend = .metal;
+    // One token a word after the prompt: packed (1,365 rows), one streamed
+    // frame of every layer (to 4,096) and streamed groups of fewer layers.
+    for ([_]usize{ 1300, 1400, 2040, 3900, 4090, 5000 }) |words| {
+        const text = try a.alloc(u8, words * 6);
+        defer a.free(text);
+        for (0..words) |i| @memcpy(text[i * 6 ..][0..6], "alpha ");
+        const alone = try node.embedDenseTextsFromPathWithExecutionControlAndTask(a, .{}, model, &.{text}, "RETRIEVAL_DOCUMENT", null);
+        defer {
+            for (alone) |vector| a.free(vector);
+            a.free(alone);
+        }
+        try std.testing.expectEqual(@as(usize, 1), alone.len);
+        try std.testing.expectEqual(@as(usize, 768), alone[0].len);
+        // The same text beside a short one runs in a compact cohort of other
+        // rows and another layer grouping.
+        const paired = try node.embedDenseTextsFromPathWithExecutionControlAndTask(a, .{}, model, &.{ text, "A fox jumps over a log." }, "RETRIEVAL_DOCUMENT", null);
+        defer {
+            for (paired) |vector| a.free(vector);
+            a.free(paired);
+        }
+        var dot: f64 = 0;
+        var norm: f64 = 0;
+        for (alone[0], paired[0]) |x, y| {
+            dot += @as(f64, x) * y;
+            norm += @as(f64, x) * x;
+        }
+        errdefer std.debug.print("embeddinggemma2 single text words={d} cosine={d:.6} norm={d:.6}\n", .{ words, dot, norm });
+        try std.testing.expectApproxEqAbs(@as(f64, 1), norm, 1e-4);
+        try std.testing.expect(dot >= 0.9999);
+    }
     try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
 }
 
@@ -53731,7 +54663,7 @@ test "hosted image reader reuses its live quota across dispatch and reply retent
 test "hosted image reader stops dispatch when retained metadata exceeds its limit" {
     var replies: [3]?readers_api.BatchResult = @splat(null);
     const pages: [3]Node.HostedImagePage = undefined;
-    var items = [_]readers_api.Result{.{ .text = "x", .regions_json = "[123]" }};
+    var items = [_]readers_api.Result{.{ .text = "x", .regions = &.{.{ .text = "abc" }} }};
     const reply: readers_api.BatchResult = .{ .items = &items, .execution = undefined };
     const reply_bytes = @sizeOf(readers_api.Result) + reply.retainedPayloadBytes();
     var queue: Node.HostedReadQueue = .{
@@ -53769,6 +54701,19 @@ test "hosted image reader response size respects finite work capacity" {
 }
 
 test "hosted image reader routes the inference API alias to chat completions" {
+    try checkHostedOcr(@import("antfly_documents").fixtures.get("inventory-ocr.md"), "complete");
+}
+
+test "standalone OCR rejects empty and shifted pages over HTTP" {
+    try checkHostedOcr("", "unresolved");
+    try checkHostedOcr("A|B\n---|---\nMonday", "unresolved");
+    try checkHostedOcr("A|B\n---|---\n||Monday|", "complete");
+    try checkHostedOcr("  \n\t", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td>B</td></tr></table>", "unresolved");
+    try checkHostedOcr("<table><tr><th>A</th><th>B</th></tr><tr><td></td><td>B</td></tr></table>", "complete");
+}
+
+fn checkHostedOcr(source: []const u8, expected_status: []const u8) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const Fixture = struct {
@@ -53788,7 +54733,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
             for (0..2) |_| server.handleOne() catch return;
         }
     };
-    const source = @import("antfly_documents").fixtures.get("inventory-ocr.md");
+
     const body_json = try std.json.Stringify.valueAlloc(a, .{
         .choices = .{.{ .message = .{ .content = source }, .finish_reason = "stop" }},
         .usage = .{ .prompt_tokens = 5, .completion_tokens = 3, .total_tokens = 8 },
@@ -53876,6 +54821,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
         try std.testing.expectEqualDeep(expected.value.blocks.?, page.blocks.?);
         try std.testing.expectEqualDeep(expected.value.findings.?, page.findings.?);
     }
+    for (reply.value.data) |page| try std.testing.expectEqualStrings(expected_status, page.status.?);
     try std.testing.expectEqual(@as(usize, 2), reply.value.data.len);
     try std.testing.expectEqual(@as(i64, 1), reply.value.data[1].index);
     try std.testing.expectEqual(@as(i64, 16), reply.value.usage.?.total_tokens);
@@ -55886,6 +56832,7 @@ const MediaOutputExecution = struct {
     };
     const DiskSpeakerGeometry = struct {
         earlier_speakers: u8 = 0,
+        earlier_unseparated: bool = false,
         key: [32]u8,
         spans: []const speakers.Span,
         lease: runtime.tier.memory.AdmissionLease,
@@ -56140,6 +57087,8 @@ const MediaOutputExecution = struct {
         errdefer self.deinit(a);
         for (config.targets, 0..) |target, i| {
             try self.control.check();
+            const resolve_started = requestStageStart();
+            defer requestStageEnd("output_resolve", resolve_started);
             self.resolved[i] = self.resolve(a, target) catch |err| blk: {
                 if (chunks.abort(err) or std.mem.eql(u8, target.name, config.boundary_model) or (target.required and !allow_partial)) return err;
                 break :blk .{ .path = "", .identity = @splat(0), .revision = @splat(0), .recipe_id = if (target.hasDiarization()) try target.speakerRecipeIdentity(a, "", "", "") else try target.recipeIdentity(a, "", ""), .failure = err };
@@ -56637,7 +57586,7 @@ const MediaOutputExecution = struct {
             return false;
         };
         for (spans, first..) |*span, at| span.* = view.at(at);
-        self.disk_speaker_geometry[slot] = .{ .key = key, .spans = spans, .lease = lease, .earlier_speakers = view.seenBefore(spans[0].start_ns) };
+        self.disk_speaker_geometry[slot] = .{ .key = key, .spans = spans, .lease = lease, .earlier_speakers = view.seenBefore(spans[0].start_ns), .earlier_unseparated = view.unseparatedBefore(spans[0].start_ns) };
         self.speaker_output_views[index] = .{ .disk = slot };
         self.speaker_output_disk_checked[index] = false;
         return true;
@@ -56700,6 +57649,19 @@ const MediaOutputExecution = struct {
         return seen & visible == visible;
     }
 
+    /// Whether speech without a slot was heard before `end` in this source.
+    fn speakersDropped(self: *const MediaOutputExecution, target: outputs.Target, timeline: speaker_checkpoint.timeline.ReadView, end: i64) bool {
+        if (timeline.unseparatedBefore(end)) return true;
+        for (self.config.targets, 0..) |candidate, i| {
+            if (!std.mem.eql(u8, candidate.name, target.name)) continue;
+            if (self.speaker_output_views[i]) |output| if (output == .disk) {
+                return self.disk_speaker_geometry[output.disk].?.earlier_unseparated;
+            };
+            break;
+        }
+        return false;
+    }
+
     fn speakerOutputTimeline(self: *MediaOutputExecution, name: []const u8) !speaker_checkpoint.timeline.ReadView {
         for (self.config.targets, 0..) |target, i| {
             if (!std.mem.eql(u8, target.name, name)) continue;
@@ -56746,7 +57708,7 @@ const MediaOutputExecution = struct {
         if (self.speaker_video) |video| {
             const count = state.timeline.len();
             const block_size = speaker_checkpoint.timeline.block_size;
-            if (count != 0 and count % block_size == 0 and state.timeline.at(count - 1).speakers != span.speakers) {
+            if (count != 0 and count % block_size == 0 and !state.timeline.at(count - 1).sameState(span)) {
                 if (@sizeOf(speaker_checkpoint.timeline.Block) > video.budget -| self.videoSpeakerBytes())
                     return error.ChunkWorkingBudgetExceeded;
             }
@@ -57263,7 +58225,7 @@ const MediaOutputExecution = struct {
     fn ensureAnalyzer(self: *MediaOutputExecution, state: *SpeakerState, i: usize, work: ?VideoSpeakerWork) !void {
         if (state.analyzer != null) return;
         if (self.test_analysis) |fake| {
-            var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, fake.config, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers }, fake.backend);
+            var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, fake.config, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers, .min_silence_ms = self.config.targets[i].speakerConfig().min_silence_ms }, fake.backend);
             errdefer analyzer.deinit();
             if (state.analysis.len != 0) try analyzer.restore(state.analysis);
             state.analyzer = analyzer;
@@ -57282,7 +58244,7 @@ const MediaOutputExecution = struct {
         const session = state.diarizer.?.get().session;
         state.runner = .{ .session = session, .control = self.control };
         const config = Node.diarization_session.config(session) orelse return error.UnsupportedSpeakerModel;
-        var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, config.*, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers }, try state.runner.backend());
+        var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, config.*, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers, .min_silence_ms = self.config.targets[i].speakerConfig().min_silence_ms }, try state.runner.backend());
         errdefer analyzer.deinit();
         if (state.analysis.len != 0) try analyzer.restore(state.analysis);
         state.analyzer = analyzer;
@@ -57305,6 +58267,17 @@ const MediaOutputExecution = struct {
         };
         return null;
     }
+    /// `saveSpeakerCheckpoint` written by a background task. True when it
+    /// was handed over or the disk already holds the snapshot.
+    fn deferSpeakerCheckpoint(self: *MediaOutputExecution, identity: [32]u8, snapshot: speaker_checkpoint.Snapshot, previous: ?speaker_checkpoint.DiskCursor) bool {
+        var base = previous;
+        if (self.node.host_caches.media_index_cache.speakerDisk(identity)) |cursor| {
+            if (base == null or cursor.window > base.?.window) base = cursor;
+        }
+        if (base) |cursor| if (cursor.window >= snapshot.next_window) return true;
+        return self.node.deferSpeakerCheckpoint(self.io, identity, snapshot, base);
+    }
+
     fn saveSpeakerCheckpoint(self: *MediaOutputExecution, identity: [32]u8, snapshot: speaker_checkpoint.Snapshot, previous: ?speaker_checkpoint.DiskCursor) ?speaker_checkpoint.DiskCursor {
         const cache = &self.node.host_caches.media_index_cache;
         var base = previous;
@@ -57318,6 +58291,13 @@ const MediaOutputExecution = struct {
     }
 
     fn checkpointSpeakers(raw: *anyopaque, durable: bool) void {
+        checkpointSpeakersAt(raw, durable, false);
+    }
+
+    /// `closing`: the request's last checkpoint, whose disk copies of
+    /// complete analyses are written after the request answers
+    /// (`Node.deferSpeakerCheckpoint`).
+    fn checkpointSpeakersAt(raw: *anyopaque, durable: bool, closing: bool) void {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
         const provider = self.speaker_provider orelse return;
         const started = requestStageStart();
@@ -57335,6 +58315,10 @@ const MediaOutputExecution = struct {
                 state.disk_window = cursor.window;
             };
             if (durable and state.next_window > state.disk_window) {
+                // A complete analysis on disk is a cache another process
+                // may reuse, written after the request answers; a partial
+                // one bounds the work a crash loses and is written now.
+                if (closing and state.complete and self.deferSpeakerCheckpoint(state.identity, snapshot, state.disk_cursor)) continue;
                 const cursor = self.saveSpeakerCheckpoint(state.identity, snapshot, state.disk_cursor) orelse continue;
                 state.disk_cursor = cursor;
                 state.disk_window = cursor.window;
@@ -57360,7 +58344,7 @@ const MediaOutputExecution = struct {
     }
     fn closeSpeakers(raw: *anyopaque) void {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
-        checkpointSpeakers(raw, true);
+        checkpointSpeakersAt(raw, true, true);
         if (self.speaker_fork) |fork| fork.deinit();
         self.speaker_fork = null;
         self.speaker_provider = null;
@@ -57827,6 +58811,7 @@ const MediaOutputExecution = struct {
                 const visible = target.speakerConfig().mask();
                 value.speaker_spans = try timeline.speakerSpans(a, value.start_ns orelse return error.InvalidChunkCoordinates, window_end, visible);
                 value.speakers_saturated = self.speakersSaturated(target, resolved, timeline, window_end);
+                value.speakers_dropped = self.speakersDropped(target, timeline, window_end);
                 // Source preparation already verified the immutable timeline
                 // against the pinned speaker bytes; there is no ASR manifest.
                 return;
@@ -57838,7 +58823,10 @@ const MediaOutputExecution = struct {
                 const origin = value.start_ns orelse return error.InvalidChunkCoordinates;
                 const end = value.end_ns orelse return error.InvalidChunkCoordinates;
                 const timeline = if (target.hasDiarization()) try self.speakerOutputTimeline(target.name) else null;
-                if (timeline) |view| value.speakers_saturated = self.speakersSaturated(target, resolved, view, end);
+                if (timeline) |view| {
+                    value.speakers_saturated = self.speakersSaturated(target, resolved, view, end);
+                    value.speakers_dropped = self.speakersDropped(target, view, end);
+                }
                 if (response.segments) |segments| for (segments) |segment| {
                     const start_ns = try std.math.add(i64, origin, try std.math.mul(i64, segment.start_ms orelse return error.InvalidTranscriptCoordinates, std.time.ns_per_ms));
                     const end_ns = try std.math.add(i64, origin, try std.math.mul(i64, segment.end_ms orelse return error.InvalidTranscriptCoordinates, std.time.ns_per_ms));
@@ -58577,6 +59565,55 @@ test "model aware media source diarization emits standalone turns and splits tra
     try std.testing.expectEqual(@as(u8, 0b11), spans.items[0].speakers.?.bits);
 }
 
+test "diarizer resolution reuses the manifest facts of an unchanged directory" {
+    const source = platform.env.getenv("ANTFLY_TEST_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const models = try temp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(models);
+    const dir = try std.fs.path.join(a, &.{ models, "classifiers", "test-diarizer" });
+    defer a.free(dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    for ([_][]const u8{ "config.json", "processor_config.json", "model.safetensors" }) |name| {
+        const from = try std.fs.path.join(a, &.{ source, name });
+        defer a.free(from);
+        const to = try std.fs.path.join(a, &.{ dir, name });
+        defer a.free(to);
+        try std.Io.Dir.cwd().copyFile(from, .cwd(), to, io, .{});
+    }
+    var node = try Node.init(a, .{ .models_dir = models, .max_concurrent_requests = 1 });
+    defer node.deinit();
+    const first = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+    defer a.free(first.selected.path);
+    try std.testing.expectEqual(@as(u64, 0), node.diarizer_memo.hits.load(.monotonic));
+    const second = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+    defer a.free(second.selected.path);
+    try std.testing.expectEqual(@as(u64, 1), node.diarizer_memo.hits.load(.monotonic));
+    try std.testing.expectEqualSlices(u8, &first.revision, &second.revision);
+    try std.testing.expectEqual(first.slots, second.slots);
+    // A rewritten file is a changed directory, even with the same bytes.
+    const processor = try std.fs.path.join(a, &.{ dir, "processor_config.json" });
+    defer a.free(processor);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, processor, a, .limited(1 << 20));
+    defer a.free(bytes);
+    try std.Io.Dir.cwd().deleteFile(io, processor);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = processor, .data = bytes });
+    const rewritten = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+    defer a.free(rewritten.selected.path);
+    try std.testing.expectEqual(@as(u64, 1), node.diarizer_memo.hits.load(.monotonic));
+    // A directory with a subdirectory is resolved in full every time.
+    const nested = try std.fs.path.join(a, &.{ dir, "extra" });
+    defer a.free(nested);
+    try std.Io.Dir.cwd().createDirPath(io, nested);
+    for (0..2) |_| {
+        const again = try node.resolveDiarizer(a, io, "test-diarizer", .{});
+        a.free(again.selected.path);
+    }
+    try std.testing.expectEqual(@as(u64, 1), node.diarizer_memo.hits.load(.monotonic));
+}
+
 test "model aware media speaker checkpoint runs without ASR and replays source scoped identities" {
     const source = platform.env.getenv("ANTFLY_TEST_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -58661,6 +59698,9 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     // One voice: every labelled chunk is the first speaker.
     for (full.labels[0..full.count]) |label| if (label) |index| try std.testing.expectEqual(@as(u8, 0), index);
     const old_budget = request.max_working_bytes;
+    // The full request's last checkpoint reaches disk after it answers;
+    // its write looks for an earlier file first.
+    node.awaitSpeakerDiskWrites();
     const baseline_disk_reads = node.media_speaker_store.full_reads.load(.monotonic);
     request.max_chunks = 1;
     var ordinal: u64 = 0;
@@ -58678,6 +59718,8 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     try std.testing.expectEqual(baseline_runs, node.speaker_analysis_model_runs.load(.monotonic));
     try std.testing.expectEqual(baseline_disk_reads, node.media_speaker_store.full_reads.load(.monotonic));
     request.max_working_bytes = old_budget;
+    // A request's final checkpoint reaches disk after it answers.
+    node.awaitSpeakerDiskWrites();
     var restarted = try Node.init(a, .{ .models_dir = private_models, .max_concurrent_requests = 1 });
     defer restarted.deinit();
     request.continuation = result.summary.identity.cursor(2, &cursor);
@@ -58695,6 +59737,7 @@ test "model aware media speaker checkpoint runs without ASR and replays source s
     if (partial_result.failure) |err| return err;
     const partial_runs = node.speaker_analysis_model_runs.load(.monotonic) - baseline_runs;
     try std.testing.expect(partial_runs > 0 and partial_runs <= baseline_runs);
+    node.awaitSpeakerDiskWrites();
     ordinal = partial_result.summary.next_ordinal;
     while (ordinal < full.count) {
         var resumed_capture = Capture{};
@@ -58839,7 +59882,7 @@ test "reader media budget admits a full scan independently of single request con
         .content_security = .{ .max_image_dimension = 2048, .max_download_size_bytes = 12 * 1024 * 1024 },
     });
     defer node.deinit();
-    const admission = readRequestAdmission(&node, 1, 0, 1024);
+    const admission = readRequestAdmission(&node, 1, 0, 0, 1024);
     try std.testing.expect(admission.decoded_pixel_cap >= 2048 * 2048);
     try node.inference_admission.acquireRequestSlot();
     defer node.inference_admission.releaseRequestSlot();
@@ -63808,7 +64851,7 @@ test "document work admission exhaustion preserves retryable identity" {
 
 fn checkReaderWorkspaceOutputClone(a: std.mem.Allocator) !void {
     var text = [_]u8{ 'o', 'c', 'r' };
-    var source_items = [_]readers_api.Result{ .{ .text = &text, .item_id = "page-1", .source_fingerprint = "source", .page_number = 2, .regions_json = "[]", .fields_json = "{}", .document_json = "{}" }, .{ .text = &text, .item_id = "page-2", .completion = .length } };
+    var source_items = [_]readers_api.Result{ .{ .text = &text, .item_id = "page-1", .source_fingerprint = "source", .page_number = 2, .regions = &.{.{ .text = "abc" }}, .fields_json = "{}", .document_json = "{}" }, .{ .text = &text, .item_id = "page-2", .completion = .length } };
     const source = readers_api.BatchResult{ .items = &source_items, .execution = .{ .requested_items = 2, .serial_items = 2 }, .usage = .{ .prompt_tokens = 4, .completion_tokens = 2, .total_tokens = 6 } };
     var copy = try Node.cloneReaderBatchResult(a, source);
     defer copy.deinit(a);
@@ -64331,7 +65374,7 @@ test "reader OCR typed structure preserves the generated API wire representation
 
 test "dense ruled form reports native shape and cell text through the read API" {
     var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
-    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
+    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0, .column_span = 6 }, .start = 0, .end = 5 };
     const transcript = "27.50\nFORM01234567".*;
     const result = Node.GenerativeImageReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
     const json = try Node.gridDocument(std.testing.allocator, result, 0);
@@ -64344,6 +65387,7 @@ test "dense ruled form reports native shape and cell text through the read API" 
     try std.testing.expectEqualStrings("native", table.get("origin").?.string);
     const cell = table.get("cells").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 7), cell.get("row").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), cell.get("column_span").?.integer);
     try std.testing.expectEqualStrings("27.50", cell.get("text").?.string);
 }
 
@@ -64718,7 +65762,7 @@ test "diarization session appends feed only new audio and release held finals" {
         .allocator = a,
         .handle = undefined,
         .runner = undefined,
-        .live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, fixture.config, fixture.backend, .low_latency, 8),
+        .live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, fixture.config, fixture.backend, .low_latency, 8, null),
     };
     defer live.live.deinit();
     defer live.hold.deinit(a);
@@ -64764,4 +65808,77 @@ test "diarization frame classifiers cannot enter text classification without a t
     model.manifest = .{ .allocator = std.testing.allocator, .model_type = .classifier, .native_arch_hint = .nemotron3_diarization };
     try std.testing.expect(!model.supportsClassification());
     try std.testing.expectError(error.UnsupportedClassificationExtraction, requireLegacyClassification(model.manifest));
+}
+
+test "standalone OCR preserves truncation and rejects empty or ragged generative responses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", " \t", "<table><tr><td>A<td>B<tr><td>B</table>", "ok" }) |text| {
+        for ([_]bool{ true, false }) |truncated| {
+            const item = try Node.structuredGridRead(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0);
+            const expected: []const u8 = if (truncated) "truncated" else if (std.mem.eql(u8, text, "ok")) "complete" else "unresolved";
+            try std.testing.expectEqualStrings(expected, item.status.?);
+            try std.testing.expectEqualStrings(text, item.text);
+            var linked = readers_api.Result{ .text = text };
+            try Node.imageReport(a, .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .truncated = truncated }, 0, &linked);
+            try std.testing.expectEqual(if (truncated) readers_api.Completion.length else if (std.mem.eql(u8, text, "ok")) readers_api.Completion.complete else readers_api.Completion.unresolved, linked.completion);
+            if (!truncated) {
+                const wire = try std.json.parseFromSliceLeaky(std.json.Value, a, linked.document_json.?, .{});
+                try std.testing.expectEqualStrings(expected, wire.object.get("status").?.string);
+            }
+        }
+    }
+}
+
+test "reader task detection accepts empty transcripts only for validated detections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var result = readers_mod.Result{ .allocator = a, .text = "" };
+    const empty = try Node.detectionObject(a, result, 0);
+    try std.testing.expectEqualStrings("complete", empty.status.?);
+    try std.testing.expectEqual(0, empty.regions.?.len);
+    try std.testing.expectEqual(.unresolved, try Node.imageCompletion(a, "", .complete));
+
+    var regions = [_]readers_mod.Region{.{ .text = "", .bbox = .{ 1, 2, 3, 4 }, .confidence = 0.9, .coordinate_space = .image_pixels_top_left }};
+    result.regions = &regions;
+    const item = try Node.detectionObject(a, result, 1);
+    try std.testing.expectEqualStrings("complete", item.status.?);
+    try std.testing.expectEqualStrings("", item.text);
+    try std.testing.expectEqual(1, item.regions.?.len);
+    try std.testing.expectEqual(1, item.index);
+    result.completion = .unresolved;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
+    result.completion = .complete;
+    regions[0].confidence = null;
+    try std.testing.expectError(error.InvalidDetection, Node.detectionObject(a, result, 0));
+}
+
+test "reader task detection isolates typed image evidence and rejects non-image inputs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        \\{"task":"detect","images":[]}
+        ,
+        \\{"task":"read","detector":"example/det","images":[]}
+        ,
+        \\{"task":"transcriber","audio":"a"}
+        ,
+        \\{"task":"detect","audio":"a"}
+        ,
+        \\{"task":"typo","images":[]}
+        ,
+    }, 0..) |raw, n| {
+        const obj = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        try std.testing.expectEqual(n < 3, Node.validDetectionForm(obj.object));
+        if (n < 2) try std.testing.expect(Node.requestsDetection(obj));
+    }
+    var regions = [_]readers_mod.Region{.{ .text = "", .bbox = .{ 1, 2, 3, 4 }, .confidence = 0.97, .coordinate_space = .image_pixels_top_left }};
+    const result = readers_mod.Result{ .text = "", .allocator = a, .regions = &regions };
+    const evidence = try Node.copyDetections(a, result);
+    regions[0].bbox[2] = 0;
+    try std.testing.expectEqual(@as(f64, 3), evidence[0].bbox.?[2]);
+    try std.testing.expectError(error.InvalidDetection, Node.copyDetections(a, result));
 }

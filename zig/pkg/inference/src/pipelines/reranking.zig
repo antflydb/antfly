@@ -44,6 +44,10 @@ pub const SingleTextEncoding = enum {
 pub const RerankingConfig = struct {
     max_length: usize = 512,
     batch_size: usize = 32,
+    /// Cross-encoder forwards hold at most this many padded tokens (rows
+    /// times the chunk's sequence width), with at most `batch_size` rows.
+    /// 0 bounds rows by `batch_size` alone.
+    max_batch_tokens: usize = 0,
     mode: ScoringMode = .cross_encoder,
     single_text_encoding: SingleTextEncoding = .encoder,
     add_bos_token: bool = false,
@@ -77,6 +81,7 @@ pub const PreparedRerankInputs = struct {
     owner_tokenizer_vtable: *const Tokenizer.VTable,
     max_length: usize,
     batch_size: usize,
+    max_batch_tokens: usize = 0,
     single_text_encoding: SingleTextEncoding,
     add_bos_token: bool,
     trim_padding_to_batch_max: bool,
@@ -244,6 +249,7 @@ pub const RerankingPipeline = struct {
             .owner_tokenizer_vtable = self.tok.vtable,
             .max_length = self.config.max_length,
             .batch_size = self.config.batch_size,
+            .max_batch_tokens = self.config.max_batch_tokens,
             .single_text_encoding = self.config.single_text_encoding,
             .add_bos_token = self.config.add_bos_token,
             .trim_padding_to_batch_max = self.config.trim_padding_to_batch_max,
@@ -310,7 +316,7 @@ pub const RerankingPipeline = struct {
                 else
                     self.config.max_length;
                 prepared.cross_permit = try self.admitTextRun(
-                    @min(documents.len, @max(@as(usize, 1), self.config.batch_size)),
+                    @min(documents.len, self.crossEncoderChunkRows(prepared.max_input_tokens_per_item)),
                     effective_len,
                 );
             },
@@ -353,6 +359,7 @@ pub const RerankingPipeline = struct {
             prepared.mode != self.config.mode or
             prepared.max_length != self.config.max_length or
             prepared.batch_size != self.config.batch_size or
+            prepared.max_batch_tokens != self.config.max_batch_tokens or
             prepared.single_text_encoding != self.config.single_text_encoding or
             prepared.add_bos_token != self.config.add_bos_token or
             prepared.trim_padding_to_batch_max != self.config.trim_padding_to_batch_max or
@@ -571,7 +578,9 @@ pub const RerankingPipeline = struct {
     ) ![]f32 {
         const scores = try self.allocator.alloc(f32, encoded.len);
         errdefer self.allocator.free(scores);
-        const chunk_size = @max(@as(usize, 1), self.config.batch_size);
+        var max_active: usize = 0;
+        for (encoded) |item| max_active = @max(max_active, activeTokenLength(item.attention_mask));
+        const chunk_size = self.crossEncoderChunkRows(max_active);
         var offset: usize = 0;
         while (offset < encoded.len) {
             try self.checkExecution();
@@ -925,6 +934,21 @@ pub const RerankingPipeline = struct {
         return permit;
     }
 
+    /// Rows per cross-encoder forward for pairs of at most `max_active`
+    /// tokens: `batch_size`, or fewer when `max_batch_tokens` bounds rows
+    /// times the padded width every chunk is admitted at.
+    fn crossEncoderChunkRows(self: *const RerankingPipeline, max_active: usize) usize {
+        var rows = @max(@as(usize, 1), self.config.batch_size);
+        if (self.config.max_batch_tokens == 0) return rows;
+        const fixed_len = hasFixedTextSequenceLength(self.session.inputInfo());
+        const width = if (self.config.trim_padding_to_batch_max and !fixed_len)
+            self.batchSequenceWidth(@max(@as(usize, 1), max_active))
+        else
+            self.config.max_length;
+        rows = @min(rows, @max(@as(usize, 1), self.config.max_batch_tokens / @max(@as(usize, 1), width)));
+        return rows;
+    }
+
     fn batchSequenceWidth(self: *const RerankingPipeline, width: usize) usize {
         if (self.batch_dispatch == null) return width;
         return @import("batch_execution.zig").maskedSequenceBucket(self.session, width, self.config.max_length);
@@ -1078,6 +1102,31 @@ test "cross encoder stops a 30-document pass after its first bounded batch" {
     const documents = @as([30][]const u8, @splat("document"));
     try std.testing.expectError(error.Cancelled, pipeline.rerank("query", &documents));
     try std.testing.expectEqual(@as(usize, 1), session_state.run_count.load(.acquire));
+}
+
+test "cross encoder batches are bounded by padded tokens, not pairs" {
+    const allocator = std.testing.allocator;
+    const documents = @as([30][]const u8, @splat("document"));
+    // Short pairs under a budget of eight full-length pairs run as one forward.
+    {
+        var tokenizer_state = FakeRerankingTokenizer{};
+        var session_state = FakeRerankingSession{ .fixed_sequence = false };
+        var pipeline = RerankingPipeline.init(allocator, session_state.session(), tokenizer_state.tokenizer(), .{ .max_length = 64, .batch_size = 32, .max_batch_tokens = 8 * 64 });
+        const scores = try pipeline.rerank("query", &documents);
+        allocator.free(scores);
+        try std.testing.expectEqual(@as(usize, 1), session_state.run_count.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 30), session_state.max_batch);
+    }
+    // Full-length pairs keep eight rows a forward.
+    {
+        var tokenizer_state = FakeRerankingTokenizer{};
+        var session_state = FakeRerankingSession{ .fixed_sequence = true };
+        var pipeline = RerankingPipeline.init(allocator, session_state.session(), tokenizer_state.tokenizer(), .{ .max_length = 8, .batch_size = 32, .max_batch_tokens = 8 * 8 });
+        const scores = try pipeline.rerank("query", &documents);
+        allocator.free(scores);
+        try std.testing.expectEqual(@as(usize, 4), session_state.run_count.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 8), session_state.max_batch);
+    }
 }
 
 test "cross encoder admission rejects before tokenization" {
@@ -1330,6 +1379,7 @@ const FakeRerankingSession = struct {
     fail_document: bool = false,
     run_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     last_sequence: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    max_batch: usize = 0,
 
     fn session(self: *FakeRerankingSession) backends.Session {
         return .{
@@ -1351,6 +1401,7 @@ const FakeRerankingSession = struct {
         const sequence: usize = @intCast(inputs[0].shape[1]);
         _ = self.run_count.fetchAdd(1, .acq_rel);
         self.last_sequence.store(sequence, .release);
+        self.max_batch = @max(self.max_batch, batch);
 
         if (self.fail_document and self.run_count.load(.acquire) > 1) return error.TestForwardFailure;
         if (self.token_embeddings) {

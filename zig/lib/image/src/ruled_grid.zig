@@ -61,7 +61,7 @@ pub const Box = struct {
     }
 };
 
-pub const Cell = struct { row: usize, column: usize };
+pub const Cell = struct { row: usize, column: usize, column_span: usize = 1 };
 pub const Region = struct { box: Box, cell: ?Cell };
 pub const max_cells = 8;
 pub const Plan = struct {
@@ -141,6 +141,13 @@ pub fn planRgba(a: std.mem.Allocator, rgba: []const u8, w: usize, h: usize, cont
     if (width < 16 or height < 16) return null;
     const cx = xs[box.left..box.right];
     const cy = ys[box.top..box.bottom];
+    // A near-full divider would otherwise be counted as cell ink.
+    for (cx) |count| {
+        if (!candidateRule(count, height) and count >= height - height / 16) {
+            if (try spanningRow(rgba, w, box, xs, ys, outside, control)) |plan| return plan;
+            break;
+        }
+    }
     const cols = ruleIntervals(cx, height, 12) orelse return null;
     const rows = ruleIntervals(cy, width, 12) orelse return null;
     // Small tables don't warrant splitting the model invocation.
@@ -180,6 +187,185 @@ pub fn planRgba(a: std.mem.Allocator, rgba: []const u8, w: usize, h: usize, cont
         }
     }
     std.mem.sort(Region, result.regions[0..result.len], {}, precedes);
+    if (outside) |rest| {
+        result.regions[result.len] = .{ .box = rest, .cell = null };
+        result.len += 1;
+    }
+    return result;
+}
+
+// A spreadsheet can have a single title or note spanning all columns. Detect
+// this separately from the exact grid path. Projections only nominate rules.
+// Require repeated empty scanlines and one row breaking every inner divider.
+fn spanningRow(rgba: []const u8, w: usize, box: Box, xs: []const u16, ys: []const u16, outside: ?Box, control: anytype) !?Plan {
+    const height = box.bottom - box.top;
+    if (height < 128) return null;
+    var left = box.left;
+    var right = box.right;
+    while (left < right and xs[left] < height - height / 16) left += 1;
+    while (right > left and xs[right - 1] < height - height / 16) right -= 1;
+    const width = right - left;
+    if (width < 32) return null;
+
+    // Majority vote over complete scanlines, then verify the candidate below.
+    var votes: usize = 0;
+    var reference: []const u8 = &.{};
+    var bands: [257]struct { start: usize, end: usize } = undefined;
+    var n: usize = 0;
+    for (box.top..box.bottom) |y| {
+        if (y % 16 == 0) try control.check();
+        if (ys[y] >= width - 2) {
+            if (n == 0 or bands[n - 1].end != y) {
+                if (n == bands.len) return null;
+                bands[n] = .{ .start = y, .end = y };
+                n += 1;
+            }
+            bands[n - 1].end += 1;
+            continue;
+        }
+        const line = rgba[(y * w + box.left) * 4 ..][0 .. (box.right - box.left) * 4];
+        if (votes == 0) reference = line;
+        if (std.mem.eql(u8, reference, line)) votes += 1 else votes -= 1;
+    }
+    if (n < 18 or bands[0].start != box.top or bands[n - 1].end != box.bottom or votes == 0) return null;
+    const pitch = height / (n - 1);
+    if (pitch < 10) return null;
+    for (reference[0 .. (left - box.left) * 4]) |v| if (v != 255) return null;
+    for (reference[(right - box.left) * 4 ..]) |v| if (v != 255) return null;
+    const ref = reference[(left - box.left) * 4 ..][0 .. width * 4];
+    var dividers: [65]struct { start: usize, end: usize } = undefined;
+    var m: usize = 0;
+    for (0..width) |i| {
+        const p = ref[i * 4 ..][0..4];
+        if (!nonwhite(p)) continue;
+        if (p[0] != p[1] or p[1] != p[2] or xs[left + i] < height - height / 16) return null;
+        if (m == 0 or dividers[m - 1].end != i) {
+            if (m == dividers.len or (m != 0 and i - dividers[m - 1].end < 10)) return null;
+            dividers[m] = .{ .start = i, .end = i };
+            m += 1;
+        }
+        dividers[m - 1].end += 1;
+    }
+    if (m < 3 or dividers[0].start != 0 or dividers[m - 1].end != width) return null;
+    for (dividers[0..m]) |d| if (d.end - d.start > 12) return null;
+    // Projections must agree with the blank template, including any
+    // protruding title. A persistent mark outside the grid is never paper.
+    for (0..width) |i| if (ref[4 * i] == 255 and xs[left + i] >= height - height / 16) return null;
+    var merged: ?usize = null;
+    var exact: usize = 0;
+    for (bands[0 .. n - 1], 0..) |band, j| {
+        try control.check();
+        const next = bands[j + 1].start;
+        if (next - band.start + 3 < pitch or next - band.start > pitch + 3) return null;
+        if (next - band.end < 8 or band.end - band.start > 12) return null;
+        var changed = false;
+        for (band.end..next) |y| {
+            const line = rgba[(y * w + box.left) * 4 ..][0..reference.len];
+            if (std.mem.eql(u8, reference, line)) {
+                exact += 1;
+                continue;
+            }
+            // Resampling at a crossing can change the last shade by one
+            // level. Never apply a threshold in the interior of a cell.
+            if (y == band.end or y + 1 == next) {
+                var fringe = true;
+                for (0..reference.len / 4) |x| {
+                    const p = line[4 * x ..][0..4];
+                    const v = reference[4 * x];
+                    if (p[0] == v and p[1] == v and p[2] == v) continue;
+                    if (p[0] != p[1] or p[1] != p[2] or @max(p[0], v) - @min(p[0], v) > 1 or
+                        (v == 255 and (x == 0 or reference[4 * (x - 1)] == 255) and (x + 1 == reference.len / 4 or reference[4 * (x + 1)] == 255)))
+                    {
+                        fringe = false;
+                        break;
+                    }
+                }
+                if (fringe) continue;
+            }
+            changed = true;
+        }
+        if (changed) {
+            if (merged != null) return null;
+            merged = j;
+        }
+    }
+    const row = merged orelse return null;
+    if (exact <= height / 2) return null;
+    const top = bands[row].end;
+    const bottom = bands[row + 1].start;
+    for (dividers[1 .. m - 1]) |d| {
+        var breaks: usize = 0;
+        for (top..bottom) |y| {
+            const start = (y * w + left + d.start) * 4;
+            if (!std.mem.eql(u8, rgba[start..][0 .. (d.end - d.start) * 4], ref[d.start * 4 .. d.end * 4])) breaks += 1;
+        }
+        if (breaks * 2 < bottom - top) return null;
+        // Changed shading alone cannot establish a merged cell. Require
+        // a break in the line or horizontal content crossing the divider.
+        var interrupted = false;
+        for (top..bottom) |y| {
+            const base = (y * w + left) * 4;
+            var white = true;
+            for (d.start..d.end) |x| if (nonwhite(rgba[base + 4 * x ..][0..4])) {
+                white = false;
+                break;
+            };
+            if (white or (nonwhite(rgba[base + 4 * (d.start - 2) ..][0..4]) and nonwhite(rgba[base + 4 * (d.end + 1) ..][0..4]))) {
+                interrupted = true;
+                break;
+            }
+        }
+        if (!interrupted) return null;
+    }
+    var crop_top = top;
+    var crop_bottom = bottom;
+    for (bands[0..n], 0..) |band, j| {
+        try control.check();
+        if (band.end - band.start > 12) return null;
+        var uniform = true;
+        for (band.start..band.end) |y| {
+            var lo: u8 = 255;
+            var hi: u8 = 0;
+            for (box.left..box.right) |x| {
+                const p = rgba[(y * w + x) * 4 ..][0..4];
+                if (p[0] != p[1] or p[1] != p[2]) uniform = false;
+                if (x < left or x >= right) {
+                    if (nonwhite(p)) uniform = false;
+                    continue;
+                }
+                const i = x - left;
+                if (ref[4 * i] != 255 or (i > 0 and ref[4 * (i - 1)] != 255) or (i + 1 < width and ref[4 * (i + 1)] != 255)) continue;
+                lo = @min(lo, p[0]);
+                hi = @max(hi, p[0]);
+            }
+            if (hi == 255 or hi - lo > 1) uniform = false;
+            // Reject ink over a crossing that is darker than both lines
+            // composited together, allowing one rounding level.
+            for (0..width) |i| {
+                const vertical: u16 = ref[4 * i];
+                const actual: u16 = rgba[(y * w + left + i) * 4];
+                if (actual + 1 < vertical * lo / 255) uniform = false;
+            }
+        }
+        if (!uniform) {
+            if (j == row) crop_top = band.start else if (j == row + 1) crop_bottom = band.end else return null;
+        }
+    }
+    var result = Plan{ .rows = n - 1, .columns = m - 1 };
+    // A missing divider by itself is not a reason to transcribe an empty
+    // row. Omit it only if all interior pixels are paper and borders match.
+    var empty = crop_top == top and crop_bottom == bottom;
+    for (top..bottom) |y| {
+        for (box.left..box.right) |x| {
+            const expected = if (x >= left + dividers[0].end and x < left + dividers[m - 1].start) 255 else reference[(x - box.left) * 4];
+            const p = rgba[(y * w + x) * 4 ..][0..4];
+            if (p[0] != expected or p[1] != expected or p[2] != expected) empty = false;
+        }
+    }
+    if (!empty) {
+        result.regions[0] = .{ .box = .{ .left = box.left, .right = box.right, .top = crop_top, .bottom = crop_bottom }, .cell = .{ .row = row, .column = 0, .column_span = m - 1 } };
+        result.len = 1;
+    }
     if (outside) |rest| {
         result.regions[result.len] = .{ .box = rest, .cell = null };
         result.len += 1;

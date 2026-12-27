@@ -416,6 +416,7 @@ pub const WhisperLogitsParams = extern struct {
     token_slot: u32 = 0,
     /// Which of the two statistics slots receives this step's output.
     stats_slot: u32 = 0,
+    /// Noise seed of a sampled choice (`whisper_logits_mode_sample`); zero otherwise.
     reserved: u32 = 0,
 };
 
@@ -429,6 +430,19 @@ pub const whisper_logits_mode_choose: u32 = 2;
 pub const whisper_logits_mode_timestamps: u32 = 4;
 /// End-of-text may be chosen.
 pub const whisper_logits_mode_eot_allowed: u32 = 8;
+/// With `whisper_logits_mode_choose`: the choice is a draw from
+/// softmax(logits / temperature) under the same rules instead of the best
+/// token. Bits 16 to 31 hold the temperature in thousandths and `reserved`
+/// the step's noise seed (`whisperLogitsSampleMode`).
+pub const whisper_logits_mode_sample: u32 = 16;
+
+/// The mode bits of a sampled choice at `temperature` (0 < t <= 65).
+pub fn whisperLogitsSampleMode(temperature: f32) ?u32 {
+    if (!(temperature > 0) or temperature > 65.0) return null;
+    const thousandths: u32 = @intFromFloat(@round(temperature * 1000.0));
+    if (thousandths == 0) return null;
+    return whisper_logits_mode_sample | (thousandths << 16);
+}
 
 /// Device grammar state: window for the next step (text_allowed, ts_min,
 /// ts_max), then last_is_ts, penult_is_ts, has_last_ts, last_ts, and the
@@ -1057,6 +1071,12 @@ pub const DenseMlp2Request = struct {
     hidden_dim: usize,
     out_dim: usize,
     activation: DecoderRuntimeActivationKind = .relu,
+    /// Float16 slots over many rows may run both projections as tiles with
+    /// the activation in the first one's store. `f16_hidden` also stores the
+    /// activation in half precision for the second to read, which rounds the
+    /// hidden values; `f32_hidden` keeps them F32. `off` leaves the choice to
+    /// the backend's other routes.
+    f16_tiles: enum { off, f32_hidden, f16_hidden } = .off,
 };
 
 pub const DenseFfnLayerNormRequest = struct {
@@ -2628,6 +2648,9 @@ pub const PagedKvViewRequest = struct {
     /// must ask for the ring its prefill made.
     max_inflight_tokens: usize = 0,
     allow_swa_ring: bool = false,
+    /// The layer's sliding window, zero for a global layer. A backend that
+    /// keeps only the window's rows needs it on writes made through the view.
+    sliding_window: usize = 0,
 };
 
 pub const ComputeBackend = struct {
@@ -3281,6 +3304,12 @@ pub const ComputeBackend = struct {
         /// resident. Backends that do not expose resident slots leave this
         /// null and callers perform ordinary preparation.
         linearSlotPrepared: ?*const fn (ctx: *anyopaque, slot: usize, in_dim: usize, out_dim: usize) bool = null,
+        /// The binding generation of a resident slot (`prepared_binding`
+        /// kind: 1 linear, 2 layer norm), 0 when the slot holds nothing
+        /// live. A slot keeps its generation until it is rebound or
+        /// retired, so a caller that remembered a slot from `ensure*Slot`
+        /// may reuse it while the generation is unchanged.
+        preparedSlotGeneration: ?*const fn (ctx: *anyopaque, kind: u32, slot: usize) u64 = null,
         /// Reuse or prepare a backend-owned graph/runtime dense linear slot
         /// without exposing backend slot allocation policy to graph executors.
         ensureLinearSlot: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeEnsureLinearSlotRequest) anyerror!?usize = null,
@@ -3306,7 +3335,9 @@ pub const ComputeBackend = struct {
         beginPlannedComputeScope: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
         endPlannedComputeScope: ?*const fn (ctx: *anyopaque) void = null,
         setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
+        setPrefillVisibleSpans: ?*const fn (ctx: *anyopaque, spans: []const [2]u32) bool = null,
         streamFrame: ?*const fn (ctx: *anyopaque) void = null,
+        streamFrameAhead: ?*const fn (ctx: *anyopaque) void = null,
         wake: ?*const fn (ctx: *anyopaque) void = null,
         stageReadback: ?*const fn (ctx: *anyopaque, tensor: CT) void = null,
         /// Copy the first value of `tensor` into mapped token slot `slot`
@@ -3816,6 +3847,10 @@ pub const ComputeBackend = struct {
         /// Y = A * scalar[0] + B. The scalar scales the branch A before
         /// residual addition; it must not scale the residual B. Historical API
         /// name retained for existing callers and tuned native implementations.
+        convPost: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, channel: ?CT, attrs: @import("ml").graph.node.ConvPostAttrs) anyerror!CT = null,
+        channelResidual: ?*const fn (ctx: *anyopaque, input: CT, gate: CT, dims: [4]i64, attrs: @import("ml").graph.node.ChannelResidualAttrs) anyerror!CT = null,
+        hardActivation: ?*const fn (ctx: *anyopaque, input: CT, attrs: @import("ml").graph.node.HardActivationAttrs) anyerror!CT = null,
+        scalarResidual: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT, scale_first: bool) anyerror!?CT = null,
         addMultiplyScalarTensor: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT) anyerror!?CT = null,
 
         /// Y = A * scale_a + B * scale_b. Backends may fuse small PLE/residual
@@ -3878,6 +3913,8 @@ pub const ComputeBackend = struct {
         residentInput: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!CT = null,
         conv1dIm2col: ?*const fn (ctx: *anyopaque, input: CT, batch: usize, in_channels: usize, time_steps: usize, kernel_size: usize, stride: usize, padding: usize, time_major: bool) anyerror!?CT = null,
         embeddingLookupDeviceToken: ?*const fn (ctx: *anyopaque, weight: CT, token_slot: usize, dim: usize) anyerror!?CT = null,
+        /// Whether `embeddingLookupDeviceToken` can serve this table.
+        embeddingDeviceTokenTable: ?*const fn (ctx: *anyopaque, weight: CT, dim: usize) bool = null,
 
         /// Planned variant for graph executors that already selected a
         /// backend-specific operator. Backends that leave this null use
@@ -4010,6 +4047,10 @@ pub const ComputeBackend = struct {
         unmaskedAttentionF32: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
         unmaskedAttentionRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
         unmaskedAttentionTensorCore: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Unmasked attention that shares each key tile across a tile of
+        /// query rows, for any row count. Null when the backend has none or
+        /// declines the shape; the caller then keeps its dense attention.
+        unmaskedAttentionQueryTiles: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
         /// Explicit permission for a qualified reduced-storage schedule;
         /// providers may retain full precision when the plan is ineligible.
         unmaskedAttentionReduced: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
@@ -4195,6 +4236,7 @@ pub const ComputeBackend = struct {
 
         /// Exact-erf GELU used by DeBERTa. Without this hook the graph
         /// interpreter must materialize the complete activation on the host.
+        geluExactConsume: ?*const fn (ctx: *anyopaque, input: CT) anyerror!?CT = null,
         geluExact: ?*const fn (ctx: *anyopaque, input: CT) anyerror!CT = null,
 
         /// Tanh-approximate GELU activation used by GGUF `gelu_pytorch_tanh`.
@@ -4454,6 +4496,7 @@ pub const ComputeBackend = struct {
         /// weight:[out_ch, in_ch/groups, kernel_h, kernel_w], bias:[out_ch].
         /// Returns [batch, out_ch, out_h, out_w].
         conv2d: *const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize) anyerror!CT,
+        conv2dPadded: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize, bottom: usize, right: usize) anyerror!CT = null,
         /// Exact NCHW transposed convolution. Backends that do not implement
         /// this operation must leave it null rather than treating it as Conv.
         convTranspose: ?*const fn (ctx: *anyopaque, request: *const ConvTransposeRequest) anyerror!CT = null,
@@ -4535,6 +4578,8 @@ pub const ComputeBackend = struct {
         /// tensor in its native logical dtype without widening through f32.
         exportTensorData: ?*const fn (ctx: *anyopaque, tensor: CT, allocator: std.mem.Allocator) anyerror!?ExportTensorData = null,
 
+        /// Read an ordered set of i32 scalar tensors in a single host transfer.
+        readTokenIds: ?*const fn (ctx: *anyopaque, tensors: []const CT, ids: []u32) anyerror!void = null,
         /// Enqueue a backend-side i32 scalar download without blocking the
         /// caller. The returned handle must be finished or drained before the
         /// backend is destroyed. Backends return null when unsupported.
@@ -4977,12 +5022,16 @@ pub const ComputeBackend = struct {
         // upload, which runs before the segment's frame, and the lookup reads
         // them on the device: the recording cannot hold the lookup's own host
         // copy. Other backends keep the host ids, which reach a prepared table.
-        if (self.vtable.wraps and self.vtable.embeddingLookupTensor != null and ids.len == total and total <= 256 and
+        // Any length: a batch of more than 256 ids (32 short texts) kept the
+        // host copy, so every such segment declined its CUDA graph.
+        if (self.vtable.wraps and self.vtable.embeddingLookupTensor != null and ids.len == total and total != 0 and
             self.traits().frames_are_recordings)
         device: {
-            var narrow: [256]i32 = undefined;
-            for (narrow[0..total], ids) |*out, id| out.* = std.math.cast(i32, id) orelse break :device;
-            const device_ids = (try self.fromInt32Shape(narrow[0..total], &.{@intCast(total)})) orelse break :device;
+            var stack: [256]i32 = undefined;
+            const narrow = if (total <= stack.len) stack[0..total] else std.heap.c_allocator.alloc(i32, total) catch break :device;
+            defer if (total > stack.len) std.heap.c_allocator.free(narrow);
+            for (narrow, ids) |*out, id| out.* = std.math.cast(i32, id) orelse break :device;
+            const device_ids = (try self.fromInt32Shape(narrow, &.{std.math.cast(i32, total) orelse break :device})) orelse break :device;
             defer self.free(device_ids);
             if (try self.embeddingLookupTensor(weight, device_ids, total, dim)) |rows| return rows;
         }
@@ -6097,6 +6146,15 @@ pub const ComputeBackend = struct {
     /// Embed the token a previous frame's choice kernel left in the
     /// backend's token buffer slot, inside the active frame. Null when the
     /// backend cannot.
+    /// Whether the backend can embed a device-chosen token from `weight`
+    /// (`embeddingLookupDeviceToken`), asked before a decode commits to
+    /// steps whose token never reaches the host.
+    pub fn embeddingDeviceTokenTable(self: *const ComputeBackend, weight: CT, dim: usize) bool {
+        if (self.vtable.embeddingLookupDeviceToken == null) return false;
+        if (self.vtable.embeddingDeviceTokenTable) |f| return f(self.ptr, weight, dim);
+        return false;
+    }
+
     pub fn embeddingLookupDeviceToken(self: *const ComputeBackend, weight: CT, token_slot: usize, dim: usize) !?CT {
         if (self.vtable.embeddingLookupDeviceToken) |f| return f(self.ptr, weight, token_slot, dim);
         return null;
@@ -6441,6 +6499,15 @@ pub const ComputeBackend = struct {
             return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
+    }
+
+    /// Unmasked token-major attention through a query-tile schedule (each
+    /// key tile is read once for a tile of query rows), or null when the
+    /// backend has none for this shape. Outputs are F32; the backend states
+    /// its operand precision with the schedule.
+    pub fn scaledDotProductAttentionUnmaskedQueryTiles(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
+        const f = self.vtable.unmaskedAttentionQueryTiles orelse return null;
+        return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
     }
 
     /// Softmax of two scaled F32 dot products. Relative column j of query i
@@ -7332,6 +7399,13 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    /// Collect independently produced device choices in one ordered transfer.
+    pub fn readTokenIds(self: *const ComputeBackend, tensors: []const CT, ids: []u32) !void {
+        const read = self.vtable.readTokenIds orelse return error.UnsupportedBackendOp;
+        if (tensors.len == 0 or tensors.len != ids.len) return error.InvalidTensorShape;
+        try read(self.ptr, tensors, ids);
+    }
+
     pub fn beginI32ScalarDownload(self: *const ComputeBackend, tensor: CT) !?PendingI32ScalarDownload {
         if (self.vtable.finishI32ScalarDownload == null or self.vtable.drainI32ScalarDownload == null) return null;
         if (self.vtable.beginI32ScalarDownload) |begin_i32_scalar_download| {
@@ -8042,6 +8116,11 @@ pub const ComputeBackend = struct {
         return false;
     }
 
+    pub fn decoderRuntimePreparedSlotGeneration(self: *const ComputeBackend, binding_kind: u32, slot: usize) u64 {
+        const op = self.vtable.regions.decoder.preparedSlotGeneration orelse return 0;
+        return op(self.ptr, binding_kind, slot);
+    }
+
     pub fn decoderRuntimeLinearSlotPrepared(self: *const ComputeBackend, slot: usize, in_dim: usize, out_dim: usize) bool {
         if (self.vtable.regions.decoder.linearSlotPrepared) |op| {
             return op(self.ptr, slot, in_dim, out_dim);
@@ -8128,11 +8207,32 @@ pub const ComputeBackend = struct {
         if (self.vtable.regions.decoder.setParallelRowKernels) |op| op(self.ptr, enabled);
     }
 
+    /// Let the queries inside each span `[first, end)` of absolute prompt
+    /// positions see the span's later keys in sliding-window prefill
+    /// attention (soft tokens of one image attending to each other), until
+    /// cleared with an empty slice. True when the backend applies the spans
+    /// to every sliding-window prefill attention it runs from now on; the
+    /// caller then leaves the visibility out of its attention contexts.
+    /// False leaves the caller's mask to carry it.
+    pub fn decoderRuntimeSetPrefillVisibleSpans(self: *const ComputeBackend, spans: []const [2]u32) bool {
+        const op = self.vtable.regions.decoder.setPrefillVisibleSpans orelse return false;
+        return op(self.ptr, spans);
+    }
+
     /// Hand the device what the open frame has encoded so far, without
     /// waiting, so it runs while the host encodes the rest. The frame still
     /// submits or cancels as one; a backend that cannot do this ignores it.
     pub fn decoderRuntimeStreamFrame(self: *const ComputeBackend) void {
         if (self.vtable.regions.decoder.streamFrame) |op| op(self.ptr);
+    }
+
+    /// As `decoderRuntimeStreamFrame`, for a frame encoded behind one that
+    /// was submitted and has not been waited for: its commands queue behind
+    /// that frame's, so the device goes from one to the other without
+    /// waiting for the host. The caller still waits for the earlier frame
+    /// before it submits this one.
+    pub fn decoderRuntimeStreamFrameAhead(self: *const ComputeBackend) void {
+        if (self.vtable.regions.decoder.streamFrameAhead) |op| op(self.ptr);
     }
 
     /// The caller is about to do host work and then open a frame: start the

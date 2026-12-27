@@ -20,6 +20,118 @@ const accounting = @import("allocation_budget.zig");
 
 pub var process: Ledger = .{ .allocator = std.heap.smp_allocator, .budget = &accounting.process_device_allocations };
 
+/// Coarse owner of an allocation, chosen by the code that runs on the
+/// allocating thread (`enterSite`). It labels the memory breakdown only and
+/// never changes how or where memory is allocated.
+pub const Site = enum(u8) { unattributed, weights, kv_cache, media_encoder, prompt_prefill, generation, workspace };
+const site_count = @typeInfo(Site).@"enum".field_names.len;
+const purpose_count = @typeInfo(accounting.OwnedPurpose).@"enum".field_names.len;
+pub threadlocal var current_site: Site = .unattributed;
+
+/// Label the calling thread's later allocations; restore with the result.
+pub fn enterSite(site: Site) Site {
+    const previous = current_site;
+    current_site = site;
+    return previous;
+}
+
+/// Live device allocations at a peak, by site, purpose and exact size.
+/// `ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1` logs one each time the process
+/// reaches a new peak at least `ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN_STEP_MB`
+/// (default 256) above the last one logged. Covers every DeviceBuffer
+/// allocation (cuMemAlloc spans this ledger owns); module images, the CUDA
+/// context and vendor-library private workspaces are not in it.
+pub const Breakdown = struct {
+    pub const size_slots = 16;
+    pub const Size = struct { bytes: u64 = 0, count: u32 = 0, site: Site = .unattributed, purpose: accounting.OwnedPurpose = .unclassified };
+    live_bytes: u64 = 0,
+    allocations: usize = 0,
+    site_bytes: [site_count]u64 = @splat(0),
+    site_allocations: [site_count]u32 = @splat(0),
+    purpose_bytes: [purpose_count]u64 = @splat(0),
+    /// Distinct (size, site, purpose) groups with the most bytes, largest first.
+    sizes: [size_slots]Size = @splat(.{}),
+    size_groups: usize = 0,
+
+    fn collect(records: []const Record) Breakdown {
+        var result: Breakdown = .{};
+        const max_groups = 512;
+        var groups: [max_groups]Size = undefined;
+        var group_count: usize = 0;
+        for (records) |record| {
+            if (!record.live or record.ptr == 0) continue;
+            result.live_bytes += record.bytes;
+            result.allocations += 1;
+            result.site_bytes[@backingInt(record.site)] += record.bytes;
+            result.site_allocations[@backingInt(record.site)] += 1;
+            result.purpose_bytes[@backingInt(record.purpose)] += record.bytes;
+            const found = for (groups[0..group_count]) |*group| {
+                if (group.bytes == record.bytes and group.site == record.site and group.purpose == record.purpose) break group;
+            } else null;
+            if (found) |group| {
+                group.count += 1;
+            } else if (group_count < max_groups) {
+                groups[group_count] = .{ .bytes = record.bytes, .count = 1, .site = record.site, .purpose = record.purpose };
+                group_count += 1;
+            }
+        }
+        result.size_groups = group_count;
+        const Order = struct {
+            fn more(_: void, a: Size, b: Size) bool {
+                return a.bytes * a.count > b.bytes * b.count;
+            }
+        };
+        std.mem.sort(Size, groups[0..group_count], {}, Order.more);
+        const kept = @min(group_count, size_slots);
+        @memcpy(result.sizes[0..kept], groups[0..kept]);
+        return result;
+    }
+
+    pub fn log(self: *const Breakdown) void {
+        const mib = 1024.0 * 1024.0;
+        var buffer: [2048]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        for (0..site_count) |index| {
+            if (self.site_allocations[index] == 0) continue;
+            writer.print(" {s}={d:.1}MiB/{d}", .{ @tagName(@as(Site, @fromBackingInt(@intCast(index)))), @as(f64, @floatFromInt(self.site_bytes[index])) / mib, self.site_allocations[index] }) catch break;
+        }
+        writer.writeAll(" |") catch {};
+        for (0..purpose_count) |index| {
+            if (self.purpose_bytes[index] == 0) continue;
+            writer.print(" {s}={d:.1}MiB", .{ @tagName(@as(accounting.OwnedPurpose, @fromBackingInt(@intCast(index)))), @as(f64, @floatFromInt(self.purpose_bytes[index])) / mib }) catch break;
+        }
+        writer.writeAll(" | sizes:") catch {};
+        for (self.sizes) |size| {
+            if (size.count == 0) break;
+            writer.print(" {d:.2}MiBx{d}@{s}", .{ @as(f64, @floatFromInt(size.bytes)) / mib, size.count, @tagName(size.site) }) catch break;
+        }
+        std.log.info("cuda_memory_peak live={d:.1}MiB allocations={d} groups={d}{s}", .{ @as(f64, @floatFromInt(self.live_bytes)) / mib, self.allocations, self.size_groups, writer.buffered() });
+    }
+};
+
+const BreakdownTrigger = struct {
+    /// 0 unread, 1 off, 2 on.
+    state: std.atomic.Value(u8) = .init(0),
+    step: u64 = 256 << 20,
+    logged_bytes: u64 = 0,
+
+    fn enabled(self: *BreakdownTrigger) bool {
+        return switch (self.state.load(.acquire)) {
+            1 => false,
+            2 => true,
+            else => self.read(),
+        };
+    }
+
+    fn read(self: *BreakdownTrigger) bool {
+        const env = @import("antfly_platform").env;
+        const on = env.getenvBool("ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN");
+        if (env.getenvUsize("ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN_STEP_MB")) |mb| self.step = std.math.mul(u64, @max(mb, 1), 1 << 20) catch self.step;
+        self.state.store(if (on) 2 else 1, .release);
+        return on;
+    }
+};
+
 pub const Token = struct { index: usize, generation: u64 };
 const Owner = struct {
     id: u64 = 0,
@@ -38,6 +150,7 @@ const Record = struct {
     ptr: usize = 0,
     bytes: usize = 0,
     purpose: accounting.OwnedPurpose = .unclassified,
+    site: Site = .unattributed,
     failed: bool = false,
     retired: bool = false,
     retryable: bool = false,
@@ -53,6 +166,9 @@ pub const Ledger = struct {
     free_head: ?usize = null,
     next_generation: u64 = 1,
     next_owner: u64 = 1,
+    breakdown: BreakdownTrigger = .{},
+    /// The largest breakdown logged so far (see `Breakdown`).
+    peak_breakdown: ?Breakdown = null,
 
     fn lock(self: *Ledger) void {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -83,7 +199,7 @@ pub const Ledger = struct {
         };
         const generation = self.next_generation;
         self.next_generation += 1;
-        self.records.items[index] = .{ .live = true, .generation = generation, .primary = primary, .owner = owner.*, .bytes = bytes };
+        self.records.items[index] = .{ .live = true, .generation = generation, .primary = primary, .owner = owner.*, .bytes = bytes, .site = current_site };
         return .{ .index = index, .generation = generation };
     }
 
@@ -168,13 +284,36 @@ pub const Ledger = struct {
     }
 
     pub fn publish(self: *Ledger, token: Token, ptr: usize, purpose: accounting.OwnedPurpose) void {
+        const captured = captured: {
+            self.lock();
+            defer self.mutex.unlock();
+            const record = self.get(token);
+            std.debug.assert(ptr != 0 and record.ptr == 0);
+            record.ptr = ptr;
+            record.purpose = purpose;
+            self.budget.allocatedWithPurpose(record.bytes, purpose);
+            break :captured self.capturePeakLocked();
+        };
+        if (captured) |value| value.log();
+    }
+
+    /// A breakdown when this allocation set a new peak a full step above the
+    /// last one logged; null otherwise or when the breakdown is off.
+    fn capturePeakLocked(self: *Ledger) ?Breakdown {
+        if (!self.breakdown.enabled()) return null;
+        const live = self.budget.snapshot().physical_live;
+        if (live < self.breakdown.logged_bytes +| self.breakdown.step) return null;
+        self.breakdown.logged_bytes = live;
+        const result = Breakdown.collect(self.records.items);
+        self.peak_breakdown = result;
+        return result;
+    }
+
+    /// Live allocations now, by site, purpose and exact size.
+    pub fn currentBreakdown(self: *Ledger) Breakdown {
         self.lock();
         defer self.mutex.unlock();
-        const record = self.get(token);
-        std.debug.assert(ptr != 0 and record.ptr == 0);
-        record.ptr = ptr;
-        record.purpose = purpose;
-        self.budget.allocatedWithPurpose(record.bytes, purpose);
+        return Breakdown.collect(self.records.items);
     }
 
     fn releaseUnlocked(self: *Ledger, index: usize) usize {
@@ -354,6 +493,42 @@ test "CUDA allocation ownership survives free failure until confirmed primary te
     const next = try ledger.reserve(9, &reloaded, 32);
     ledger.publish(next, 456, .unclassified);
     ledger.release(next);
+}
+
+test "CUDA memory breakdown groups live allocations by site, purpose and exact size" {
+    var budget = accounting.Budget{ .limit = 1 << 20 };
+    var ledger = Ledger{ .allocator = std.testing.allocator, .budget = &budget };
+    defer ledger.deinit();
+    var owner: u64 = 0;
+    const previous = enterSite(.weights);
+    defer current_site = previous;
+    var tokens: [6]Token = undefined;
+    for (tokens[0..3], 0..) |*token, i| {
+        token.* = try ledger.reserve(7, &owner, 4096);
+        ledger.publish(token.*, 0x1000 * (i + 1), .model_cache);
+    }
+    _ = enterSite(.media_encoder);
+    tokens[3] = try ledger.reserve(7, &owner, 65536);
+    ledger.publish(tokens[3], 0x10000, .command_workspace);
+    tokens[4] = try ledger.reserve(7, &owner, 512);
+    ledger.publish(tokens[4], 0x20000, .unclassified);
+    // Reserved but never published: no device bytes yet, so not counted.
+    tokens[5] = try ledger.reserve(7, &owner, 999);
+    const value = ledger.currentBreakdown();
+    try std.testing.expectEqual(@as(u64, 3 * 4096 + 65536 + 512), value.live_bytes);
+    try std.testing.expectEqual(@as(usize, 5), value.allocations);
+    try std.testing.expectEqual(@as(u64, 3 * 4096), value.site_bytes[@backingInt(Site.weights)]);
+    try std.testing.expectEqual(@as(u32, 3), value.site_allocations[@backingInt(Site.weights)]);
+    try std.testing.expectEqual(@as(u64, 65536 + 512), value.site_bytes[@backingInt(Site.media_encoder)]);
+    try std.testing.expectEqual(@as(u64, 65536), value.purpose_bytes[@backingInt(accounting.OwnedPurpose.command_workspace)]);
+    try std.testing.expectEqual(@as(usize, 3), value.size_groups);
+    try std.testing.expectEqual(Breakdown.Size{ .bytes = 65536, .count = 1, .site = .media_encoder, .purpose = .command_workspace }, value.sizes[0]);
+    try std.testing.expectEqual(Breakdown.Size{ .bytes = 4096, .count = 3, .site = .weights, .purpose = .model_cache }, value.sizes[1]);
+    try std.testing.expectEqual(@as(u32, 0), value.sizes[3].count);
+    value.log();
+    ledger.release(tokens[5]);
+    for (tokens[0..5]) |token| ledger.release(token);
+    try std.testing.expectEqual(@as(usize, 0), ledger.currentBreakdown().allocations);
 }
 
 test "CUDA retired allocation retries release only physically confirmed frees" {

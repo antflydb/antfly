@@ -1,0 +1,517 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTenantBackupIntegrity(t *testing.T) {
+	s := tenantSnapshot{Version: 1, Source: "docs", TenantID: "t0", TenantColumn: "account", Cursor: TenantLogCursor{Scope: "scope"}, Rows: map[string]json.RawMessage{"t/dDA/YQ": json.RawMessage(`{"account":"t0","value":9007199254740993}`)}}
+	data, err := s.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := decodeTenantBackup(data)
+	if err != nil || !bytes.Equal(a.Snapshot.Rows["t/dDA/YQ"], s.Rows["t/dDA/YQ"]) {
+		t.Fatal("lost precision", err)
+	}
+	for _, broken := range [][]byte{data[:len(data)-1], bytes.Replace(data, []byte("9007199254740993"), []byte("42"), 1), bytes.Replace(data, []byte(`"version":1`), []byte(`"version":2,"version":1`), 1)} {
+		if _, err := decodeTenantBackup(broken); err == nil {
+			t.Fatal("accepted invalid archive")
+		}
+	}
+	for _, item := range []struct{ key, value string }{
+		{"t/dDE/YQ", `{"account":"t0"}`}, {"t/dDA/YQ", `{"account":"t1"}`}, {"t/dDA/YQ", `{"account":"t0","_id":"other"}`},
+	} {
+		s.Rows = map[string]json.RawMessage{item.key: json.RawMessage(item.value)}
+		if _, err := s.encode(); err == nil {
+			t.Fatal("accepted foreign or reserved data")
+		}
+	}
+}
+
+func TestTenantExecutable(t *testing.T) {
+	if _, err := TenantExecutable("relative", time.Second); err == nil {
+		t.Fatal("relative program")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX worker fixture")
+	}
+	t.Setenv("ANTFLY_TEST_SECRET", "private")
+	path := filepath.Join(t.TempDir(), "worker")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\ntest -z \"$ANTFLY_TEST_SECRET\" || exit 1\ninput=$(cat)\ntest \"$input\" = '{\"documents\":[{\"x\":1}]}' || exit 2\necho '{\"patches\":[{\"x\":2}]}'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Allow process startup while the native test cluster is compiling.
+	run, err := TenantExecutable(path, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patches, err := run(t.Context(), []json.RawMessage{json.RawMessage(`{"x":1}`)})
+	if err != nil || len(patches) != 1 || string(patches[0]) != `{"x":2}` {
+		t.Fatal(err, patches)
+	}
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := run(stopped, nil); err != context.Canceled {
+		t.Fatal("expected cancellation", err)
+	}
+	var out transformOutput
+	if _, err := io.Copy(&out, strings.NewReader(strings.Repeat("a", 1<<20+1))); err == nil {
+		t.Fatal("unbounded output")
+	}
+}
+
+func TestTenantNativeBackup(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 2 || args[0] != "tenant-backup" {
+		t.Skip("requires local recovery fixture")
+	}
+	secret, err := io.ReadAll(io.LimitReader(os.Stdin, 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := tenantFixtureClient(t, args[1], "tenant-worker", string(secret))
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	const source = "tenant_docs"
+	const target = "tenant_restore"
+	snap, err := c.BackupTenantDocuments(ctx, source, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := decodeTenantBackup(snap)
+	if err != nil || len(original.Snapshot.Rows) != 130 {
+		t.Fatal("initial backup", err)
+	}
+	backupKey := bytes.Repeat([]byte{43}, 32)
+	var stream bytes.Buffer
+	start, err := c.WriteTenantSnapshot(ctx, &stream, source, 17, backupKey)
+	if err != nil || start != original.Snapshot.Cursor {
+		t.Fatal("stream start", err)
+	}
+	scratch := t.TempDir()
+	if err := os.WriteFile(filepath.Join(scratch, "base"), stream.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const key = "t/dDA/YQ"
+	transform := func(_ context.Context, docs []json.RawMessage) ([]json.RawMessage, error) {
+		var d struct{ Label string }
+		if len(docs) != 1 || json.Unmarshal(docs[0], &d) != nil || d.Label != "source" {
+			t.Fatal("unexpected input")
+		}
+		return []json.RawMessage{json.RawMessage(`{"label":"updated"}`)}, nil
+	}
+	functions := map[string]TenantTransform{"edit": transform, "unlisted": transform}
+	registry, err := c.NewTenantTransformRegistry("t0", source, functions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(functions)
+	for _, name := range []string{"unlisted", "/usr/bin/tool"} {
+		if _, err := registry.Run(ctx, name, []string{"a"}); err == nil {
+			t.Fatal("unapproved worker function")
+		}
+	}
+	outcome, err := registry.Run(ctx, "edit", []string{"a"})
+	if err != nil || outcome.RowsAffected != 1 || outcome.Pending {
+		t.Fatal("transform", outcome, err)
+	}
+	// Cross a multi-fragment commit and a tombstone, then replace the
+	// removed key with a different one before taking the incremental backup.
+	for _, mutation := range []struct {
+		statement string
+		rows      int64
+	}{
+		{"UPDATE tenant_docs SET label='edited' WHERE label='bulk'", 129},
+		{"DELETE FROM tenant_docs WHERE _id='t/dDA/YnVsazA'", 1},
+		{"INSERT INTO tenant_docs (_id,account,label,embedding) VALUES ('t/dDA/bmV3','t0','added','[1,0]')", 1},
+	} {
+		result, err := c.ExecuteSQL(ctx, SQLRequest{Statement: mutation.statement})
+		if err != nil || result.RowsAffected != mutation.rows {
+			t.Fatal("source mutation", mutation.statement, err)
+		}
+	}
+	advanced, err := c.AdvanceTenantBackup(ctx, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var segment bytes.Buffer
+	sealed, err := SealTenantBackup(snap, backupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteTenantLogSegment(ctx, &segment, snap, backupKey); err != nil {
+		t.Fatal(err)
+	}
+	base, err := OpenTenantBackup(sealed, backupKey, "t0", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := ApplyTenantLogSegment(ctx, &segment, base, backupKey)
+	if err != nil || !bytes.Equal(recovered, advanced) {
+		t.Fatal("offline incremental recovery", err)
+	}
+	advanced = recovered
+	a, err := decodeTenantBackup(advanced)
+	if err != nil || !bytes.Contains(a.Snapshot.Rows[key], []byte("updated")) || a.Snapshot.Cursor.After != original.Snapshot.Cursor.After+5 ||
+		len(a.Snapshot.Rows) != 130 || a.Snapshot.Rows["t/dDA/YnVsazA"] != nil ||
+		!bytes.Contains(a.Snapshot.Rows["t/dDA/bmV3"], []byte("added")) || bytes.Count(advanced, []byte(`"edited"`)) != 128 {
+		t.Fatal("log", err)
+	}
+	// Replay the identical multi-fragment commit, deletion and new key
+	// using the bounded-memory encrypted format. Compare every document.
+	var increment, next bytes.Buffer
+	end, err := c.WriteTenantSnapshotSegment(ctx, &increment, &stream, "t0", source, backupKey)
+	if err != nil || end != a.Snapshot.Cursor {
+		t.Fatal("stream segment", end, err)
+	}
+	// The original file is a seekable input in a real backup.
+	baseFile, err := os.Open(filepath.Join(scratch, "base"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer baseFile.Close()
+	resumed, err := ApplyTenantSnapshotSegment(ctx, &next, baseFile, &increment, "t0", source, backupKey, scratch)
+	if err != nil || resumed != end {
+		t.Fatal("stream replay", err)
+	}
+	cipher, err := tenantBackupCipher(backupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := readTenantSnapshot(ctx, &next, cipher, "t0", source, nil, func(_ int, p *TenantExportPage) error {
+		for k, v := range p.Rows {
+			if !bytes.Equal(a.Snapshot.Rows[k], v) {
+				t.Fatal("streamed image changed", k)
+			}
+		}
+		return nil
+	})
+	if err != nil || info.rows != len(a.Snapshot.Rows) || info.cursor != end {
+		t.Fatal("streamed recovery", err)
+	}
+	// Acknowledge one page to the server, then discard the client position.
+	req := tenantRestoreRequest{TenantID: "t0", TenantColumn: "account", Archive: a.Checksum, Total: 130}
+	var p tenantRestoreProgress
+	for i := 0; i < 2; i++ {
+		if err := c.tenantWork(ctx, target, "RESTORE TENANT DOCUMENTS", "restore", req, &p); err != nil {
+			t.Fatal("checkpoint", err)
+		}
+		if i == 0 {
+			var keys []string
+			for k := range a.Snapshot.Rows {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			req.Scope = p.Scope
+			req.After = new(int)
+			req.Inserts = map[string]json.RawMessage{keys[0]: a.Snapshot.Rows[keys[0]]}
+		}
+	}
+	if p.Rows != 1 {
+		t.Fatal("lost first page")
+	}
+	if _, err := c.RestoreTenantDocuments(ctx, target, snap); err == nil {
+		t.Fatal("mixed restore archives")
+	}
+	for range 2 {
+		n, err := c.RestoreTenantDocuments(ctx, target, advanced)
+		if err != nil || n != 130 {
+			t.Fatal("resume", err, n)
+		}
+	}
+	restored, err := c.BackupTenantDocuments(ctx, target, 32)
+	if err != nil {
+		t.Fatal("readback", err)
+	}
+	replica, err := decodeTenantBackup(restored)
+	if err != nil || len(replica.Snapshot.Rows) != len(a.Snapshot.Rows) {
+		t.Fatal("readback count", err)
+	}
+	for k, v := range a.Snapshot.Rows {
+		if !bytes.Equal(v, replica.Snapshot.Rows[k]) {
+			t.Fatal("changed restored image", k)
+		}
+	}
+}
+
+func TestTenantNativeTransaction(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 2 || args[0] != "tenant-transaction" {
+		t.Skip("requires local transaction fixture")
+	}
+	secret, err := io.ReadAll(io.LimitReader(os.Stdin, 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := tenantFixtureClient(t, args[1], "tenant-worker", string(secret))
+	statements := []TenantStatement{
+		{Statement: "UPDATE tenant_docs SET label=$1 WHERE _id=$2", Parameters: []json.RawMessage{json.RawMessage(`"second"`), json.RawMessage(`"t/dDA/YQ"`)}},
+		{Statement: "DELETE FROM tenant_restore WHERE _id='t/dDA/YQ'"},
+	}
+	for _, want := range []string{"committed", "recorded"} {
+		result, err := c.CommitTenantTransaction(t.Context(), "tenant_docs", "sdk-tx", statements)
+		if err != nil || result.Status != want {
+			t.Fatal(result, err)
+		}
+	}
+}
+
+func TestTenantOfflineRecovery(t *testing.T) {
+	ctx := t.Context()
+	key := bytes.Repeat([]byte{42}, 32)
+	s := tenantSnapshot{Version: 1, TenantID: "t0", TenantColumn: "owner", Source: "docs", Cursor: TenantLogCursor{Scope: "scope"}, Rows: map[string]json.RawMessage{}}
+	base, err := s.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := SealTenantBackup(base, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct {
+		key            []byte
+		tenant, source string
+	}{{key[:16], "t0", "docs"}, {make([]byte, 32), "t0", "docs"}, {key, "other", "docs"}, {key, "t0", "other"}} {
+		if _, err := OpenTenantBackup(sealed, bad.key, bad.tenant, bad.source); err == nil {
+			t.Fatal("wrong backup identity")
+		}
+	}
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checksum, _ := s.checksum()
+	segment := func(head uint64, entries ...TenantLogEntry) []byte {
+		var buf bytes.Buffer
+		w := tenantSegmentWriter{w: &buf, checksum: checksum, aead: aead}
+		if err := w.begin(head); err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			if err := w.entry(&entries[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return buf.Bytes()
+	}
+	one := TenantLogEntry{Sequence: 1, First: 1, Last: 2, Inserts: map[string]json.RawMessage{"t/dDA/YQ": json.RawMessage(`{"owner":"t0","value":9007199254740993}`)}}
+	two := TenantLogEntry{Sequence: 2, First: 1, Last: 2, Inserts: map[string]json.RawMessage{}, Deletes: []string{"t/dDA/YQ"}}
+	good := segment(2, one, two)
+	got, err := ApplyTenantLogSegment(ctx, bytes.NewReader(good), base, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := decodeTenantBackup(got)
+	if err != nil || a.Snapshot.Cursor.After != 2 || len(a.Snapshot.Rows) != 0 {
+		t.Fatal("partial transaction", err)
+	}
+	if _, err := ApplyTenantLogSegment(ctx, bytes.NewReader(good), got, key); err == nil {
+		t.Fatal("stale base")
+	}
+	noChange, err := ApplyTenantLogSegment(ctx, bytes.NewReader(segment(0)), base, key)
+	if err != nil || !bytes.Equal(noChange, base) {
+		t.Fatal("idle segment", err)
+	}
+	foreign := two
+	foreign.Deletes = []string{"t/dDE/YQ"}
+	changed := two
+	changed.Epoch = 2
+	damaged := bytes.Clone(good)
+	damaged[len(damaged)-1] ^= 1
+	for _, bad := range [][]byte{nil, good[:len(good)-1], append(bytes.Clone(good), 0), damaged, segment(2, one), segment(1, one), segment(2, two, one), segment(2, one, changed), segment(2, one, foreign)} {
+		if partial, err := ApplyTenantLogSegment(ctx, bytes.NewReader(bad), base, key); partial != nil || err == nil {
+			t.Fatal("accepted invalid or incomplete segment")
+		}
+	}
+}
+
+func TestTenantSnapshotFrames(t *testing.T) {
+	key := bytes.Repeat([]byte{17}, 32)
+	cipher, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	header := cipher.Seal(nil, nil, nil, []byte(streamDomain+"docs"))
+	w := tenantSegmentWriter{w: &buf, header: header, aead: cipher}
+	if err := w.write(header); err != nil {
+		t.Fatal(err)
+	}
+	p := TenantExportPage{TenantID: "t0", TenantColumn: "owner", WholeTenant: true, Scope: "grant", Head: 2, Next: "t/dDA/YQ", Rows: map[string]json.RawMessage{"t/dDA/YQ": json.RawMessage(`{"owner":"t0","label":"example"}`)}}
+	if err := w.frame(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	p.Next = ""
+	p.Rows = map[string]json.RawMessage{}
+	if err := w.frame(p, 1); err != nil {
+		t.Fatal(err)
+	}
+	valid := buf.Bytes()
+	info, err := readTenantSnapshot(t.Context(), bytes.NewReader(valid), cipher, "t0", "docs", nil, nil)
+	if err != nil || info.rows != 1 || info.cursor.After != 2 {
+		t.Fatal(info, err)
+	}
+	damaged := bytes.Clone(valid)
+	damaged[len(header)+4] ^= 1
+	for _, bad := range [][]byte{damaged, valid[:len(valid)-1], append(bytes.Clone(valid), 0)} {
+		if _, err := readTenantSnapshot(t.Context(), bytes.NewReader(bad), cipher, "t0", "docs", nil, nil); err == nil {
+			t.Fatal("invalid snapshot")
+		}
+	}
+	for _, bad := range []struct {
+		tenant, source string
+		header         []byte
+	}{{"t1", "docs", nil}, {"t0", "other", nil}, {"t0", "docs", []byte("replaced")}} {
+		if _, err := readTenantSnapshot(t.Context(), bytes.NewReader(valid), cipher, bad.tenant, bad.source, bad.header, nil); err == nil {
+			t.Fatal("snapshot identity changed")
+		}
+	}
+}
+
+// Return EOF after the first page of the second pass. This simulates
+// losing the local reader after the first insert and checkpoint commit.
+type interruptedTenantSnapshot struct {
+	*bytes.Reader
+	passes int
+	end    int64
+}
+
+func (r *interruptedTenantSnapshot) Seek(n int64, whence int) (int64, error) {
+	r.passes++
+	return r.Reader.Seek(n, whence)
+}
+func (r *interruptedTenantSnapshot) Read(b []byte) (int, error) {
+	if r.passes == 2 && r.Reader.Size()-int64(r.Reader.Len()) >= r.end {
+		return 0, io.EOF
+	}
+	return r.Reader.Read(b)
+}
+
+func TestTenantNativeStream(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 3 || (args[0] != "tenant-stream-export" && args[0] != "tenant-stream-restore") {
+		t.Skip("requires local tenant streaming fixture")
+	}
+	var auth struct {
+		Password string
+		Key      []byte
+	}
+	if err := json.NewDecoder(io.LimitReader(os.Stdin, 512)).Decode(&auth); err != nil {
+		t.Fatal(err)
+	}
+	c := tenantFixtureClient(t, args[1], "tenant-worker", auth.Password)
+	if args[0] == "tenant-stream-export" {
+		exportTenantStream(t, c, args[2], auth.Key)
+	} else {
+		restoreTenantStream(t, c, args[2], auth.Key)
+	}
+}
+
+func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
+	ctx := t.Context()
+	var buf bytes.Buffer
+	if _, err := c.WriteTenantSnapshot(ctx, &buf, "tenant_docs", 3, key); err != nil {
+		t.Fatal(err)
+	}
+	// One SDK transaction spans the old admission limit and two log
+	// fragments. Replay it without retaining a decoded base snapshot.
+	part, err := NewTenantPartition("t0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := make([]TenantStatement, 129)
+	for i := range statements {
+		label := fmt.Sprintf("added-%03d", i)
+		id, err := part.Key(label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, _ := json.Marshal(id)
+		v, _ := json.Marshal(label)
+		statements[i] = TenantStatement{Statement: "INSERT INTO tenant_docs (_id,account,label,embedding) VALUES ($1,'t0',$2,'[1,0]')", Parameters: []json.RawMessage{k, v}}
+	}
+	tx, err := c.CommitTenantTransaction(ctx, "tenant_docs", "increment", statements)
+	if err != nil || tx.RowsAffected != 129 {
+		t.Fatal(tx, err)
+	}
+	var segment bytes.Buffer
+	end, err := c.WriteTenantSnapshotSegment(ctx, &segment, bytes.NewReader(buf.Bytes()), "t0", "tenant_docs", key)
+	if err != nil || end.After != 2 {
+		t.Fatal(end, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "base"), buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "segment"), segment.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
+	ctx := t.Context()
+	base, err := os.Open(filepath.Join(dir, "base"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+	segment, err := os.Open(filepath.Join(dir, "segment"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer segment.Close()
+	var next bytes.Buffer
+	applied, err := ApplyTenantSnapshotSegment(ctx, &next, base, segment, "t0", "tenant_docs", key, dir)
+	if err != nil || applied.After != 2 {
+		t.Fatal(applied, err)
+	}
+	restore := func(r io.ReadSeeker) (int, error) {
+		return c.RestoreTenantSnapshot(ctx, r, "t0", "tenant_docs", "tenant_restore", key)
+	}
+	raw := next.Bytes()
+	if n, err := restore(bytes.NewReader(raw[:len(raw)-1])); err == nil || n != 0 {
+		t.Fatal("truncated file", n, err)
+	}
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := aead.Overhead()
+	reader := &interruptedTenantSnapshot{Reader: bytes.NewReader(raw), end: int64(first+4) + int64(binary.BigEndian.Uint32(raw[first:]))}
+	if n, err := restore(reader); err == nil || n != 128 {
+		t.Fatal("interrupted page", n, err)
+	}
+	for range 2 {
+		if n, err := restore(bytes.NewReader(raw)); err != nil || n != 138 {
+			t.Fatal("resume", n, err)
+		}
+	}
+}

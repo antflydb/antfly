@@ -48,6 +48,9 @@ pub const ResponseSpec = struct {
     truncate_body_at: ?usize = null,
     /// Accept and read the request, then close without writing a response.
     disconnect_before_response: bool = false,
+    /// Leave the request unanswered until the client closes its connection.
+    /// The upper bound protects a test with a broken client timeout.
+    wait_for_disconnect_ms: ?u64 = null,
 };
 
 pub const HeaderPair = struct {
@@ -264,6 +267,13 @@ pub const TestServer = struct {
     fn writeResponse(alloc: Allocator, io: Io, sock: *Socket, spec: ResponseSpec) !void {
         if (spec.delay_ns != 0) try io.sleep(.fromNanoseconds(@intCast(spec.delay_ns)), .awake);
         if (spec.disconnect_before_response) return;
+        if (spec.wait_for_disconnect_ms) |limit| {
+            if (limit == 0) return error.InvalidTimeout;
+            try sock.setRecvTimeout(limit);
+            var extra: [1]u8 = undefined;
+            if (try sock.recv(&extra) != 0) return error.UnexpectedRequestData;
+            return;
+        }
 
         // Build headers, then send headers + body in one sendAll call.
         const reason = statusReason(spec.status);

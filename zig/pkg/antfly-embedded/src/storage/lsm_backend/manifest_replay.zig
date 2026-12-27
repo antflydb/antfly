@@ -62,6 +62,7 @@ const Reader = struct {
     size: u64,
     offset: u64 = 0,
     buffer: []u8,
+    diagnostic: *set.Diagnostic,
     used: usize = 0,
     filled: usize = 0,
     remaining: ?u64 = null,
@@ -109,7 +110,7 @@ const Reader = struct {
         return if (len == 0) null else try self.bytes(len);
     }
 
-    fn run(self: *Reader, version: u32) !manifest.OwnedRunMeta {
+    fn run(self: *Reader, version: u32, next_id: u64) !manifest.OwnedRunMeta {
         const id = try self.int(u64);
         const legacy_sequence = if (version == 10) try self.int(u64) else id;
         var out: manifest.OwnedRunMeta = .{
@@ -145,7 +146,8 @@ const Reader = struct {
             if (gc > 1) return error.InvalidManifest;
             out.gc_requested = gc != 0;
         }
-        if (out.id == 0 or path_len == 0) return error.InvalidManifest;
+        try manifest.RunMeta.validateIds(out.id, out.visibility_id, next_id);
+        if (path_len == 0) return error.InvalidManifest;
         out.path = try self.bytes(path_len);
         out.smallest_namespace_name = try self.optionalBytes(lower_ns_len);
         out.smallest_key = try self.bytes(lower_len);
@@ -154,32 +156,65 @@ const Reader = struct {
         return out;
     }
 
-    /// Returns false only for an incomplete final frame. Header corruption is
-    /// never treated as a torn tail. Check complete length before any mutation.
+    // A record can be rejected before replay reaches the checksum. Finish
+    // the outer CRC only on that error path to distinguish damaged bytes
+    // from a well-formed edit that disagrees with its predecessor.
+    fn diagnoseRejectedFrame(self: *Reader) void {
+        self.inner = null;
+        var scratch: [4096]u8 = undefined;
+        while (self.remaining.? != 0) {
+            const n: usize = @intCast(@min(self.remaining.?, scratch.len));
+            self.read(scratch[0..n]) catch return;
+        }
+        self.remaining = null;
+        const checksum = self.int(u32) catch return;
+        if (checksum != self.outer.final()) self.diagnostic.check = "frame_payload_checksum";
+    }
+
+    /// Only a short append to an active segment is recoverable. A complete
+    /// final edit may have been synced and its WAL retired. Reject corruption
+    /// even at EOF and discard the private replay catalog on any error.
     fn frame(self: *Reader, catalog: *Catalog, checkpoint: bool, sealed: bool) !bool {
+        self.diagnostic.offset = self.offset;
+        self.diagnostic.check = "frame_length";
         if (self.size - self.offset < 24) {
             if (sealed and self.offset != self.size) return error.InvalidManifest;
             return false;
         }
         var header: [24]u8 = undefined;
         try self.read(&header);
-        if (Crc32.hash(header[0..20]) != std.mem.readInt(u32, header[20..24], .little) or
-            std.mem.readInt(u64, header[8..16], .little) != catalog.next_sequence or
+        self.diagnostic.check = "frame_header_checksum";
+        if (Crc32.hash(header[0..20]) != std.mem.readInt(u32, header[20..24], .little)) return error.InvalidManifest;
+        self.diagnostic.check = "frame_sequence_or_kind";
+        if (std.mem.readInt(u64, header[8..16], .little) != catalog.next_sequence or
             std.mem.readInt(u32, header[16..20], .little) != @intFromBool(checkpoint)) return error.InvalidManifest;
+        self.diagnostic.check = "frame_length";
         const len = std.mem.readInt(u64, header[0..8], .little);
         if (len > std.math.maxInt(u32)) return error.InvalidManifest;
         if (len + 4 > self.size - self.offset) {
             if (sealed) return error.InvalidManifest;
             return false;
         }
+        self.diagnostic.check = "frame_removed_runs";
         self.remaining = len;
         self.outer = Crc32.init();
+        self.readFramePayload(catalog, checkpoint) catch |err| {
+            if (err == error.InvalidManifest or err == error.UnsupportedVersion) {
+                if (self.remaining != null) self.diagnoseRejectedFrame();
+            }
+            return err;
+        };
+        return true;
+    }
+
+    fn readFramePayload(self: *Reader, catalog: *Catalog, checkpoint: bool) !void {
         const removed_runs = try self.int(u32);
         if (removed_runs > self.remaining.? / 8 or (checkpoint and removed_runs != 0)) return error.InvalidManifest;
         for (0..removed_runs) |_| {
             var old = catalog.runs.fetchRemove(try self.int(u64)) orelse return error.InvalidManifest;
             old.value.deinit(self.allocator);
         }
+        self.diagnostic.check = "frame_removed_paths";
         const removed_paths = try self.int(u32);
         if (removed_paths > self.remaining.? / 4 or (checkpoint and removed_paths != 0)) return error.InvalidManifest;
         for (0..removed_paths) |_| {
@@ -188,6 +223,7 @@ const Reader = struct {
             var old = catalog.paths.fetchRemove(path) orelse return error.InvalidManifest;
             old.value.deinit(self.allocator);
         }
+        self.diagnostic.check = "frame_manifest_header";
         self.inner = Crc32.init();
         var magic: [8]u8 = undefined;
         try self.read(&magic);
@@ -195,18 +231,23 @@ const Reader = struct {
         const version = try self.int(u32);
         if (version != manifest.version and version != 10 and version != 9) return error.UnsupportedVersion;
         const next_id = try self.int(u64);
-        if (!checkpoint and next_id < catalog.next_run_id) return error.InvalidManifest;
+        if (!checkpoint and next_id < catalog.next_run_id) {
+            self.diagnostic.check = "frame_next_run_id";
+            return error.InvalidManifest;
+        }
+        self.diagnostic.check = "frame_record_counts";
         const runs = try self.int(u32);
         const paths = try self.int(u32);
         if (runs > self.remaining.? / @as(u64, if (version >= 11) 112 else if (version >= 10) 92 else 84) or paths > self.remaining.? / 12) return error.InvalidManifest;
+        self.diagnostic.check = "frame_run_metadata";
         for (0..runs) |_| {
-            var entry = try self.run(version);
+            var entry = try self.run(version, next_id);
             errdefer entry.deinit(self.allocator);
-            if (entry.visibility_id >= next_id) return error.InvalidManifest;
             const slot = try catalog.runs.getOrPut(self.allocator, entry.id);
             if (slot.found_existing) slot.value_ptr.deinit(self.allocator);
             slot.value_ptr.* = entry;
         }
+        self.diagnostic.check = "frame_obsolete_paths";
         for (0..paths) |_| {
             const deadline = try self.int(u64);
             const path_len = try self.int(u32);
@@ -218,6 +259,7 @@ const Reader = struct {
             slot.key_ptr.* = path;
             slot.value_ptr.* = .{ .path = path, .delete_after_ns = deadline };
         }
+        self.diagnostic.check = "frame_payload_checksum";
         const inner = self.inner.?.final();
         self.inner = null;
         if (try self.int(u32) != inner or self.remaining.? != 0) return error.InvalidManifest;
@@ -225,11 +267,16 @@ const Reader = struct {
         if (try self.int(u32) != self.outer.final()) return error.InvalidManifest;
         catalog.next_sequence = std.math.add(u64, catalog.next_sequence, 1) catch return error.InvalidManifest;
         catalog.next_run_id = next_id;
-        return true;
     }
 };
 
 pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize) !Catalog {
+    var diagnostic: set.Diagnostic = .{};
+    return loadWithDiagnostic(allocator, storage, root, descriptor, limit, &diagnostic);
+}
+
+pub fn loadWithDiagnostic(allocator: Allocator, storage: storage_io.Storage, root: []const u8, descriptor: set.Descriptor, limit: usize, diagnostic: *set.Diagnostic) !Catalog {
+    diagnostic.* = .{ .checkpoint = descriptor.checkpoint, .file = .checkpoint, .id = descriptor.checkpoint, .check = "read_checkpoint" };
     var catalog: Catalog = .{ .next_sequence = descriptor.sequence, .recovery = .{ .descriptor = descriptor } };
     errdefer catalog.deinit(allocator);
     const buffer = try allocator.alloc(u8, 64 * 1024);
@@ -238,10 +285,13 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
     defer allocator.free(checkpoint);
     const size = try storage.fileSize(checkpoint);
     if (size > limit) return error.FileTooBig;
-    var reader = Reader{ .storage = storage, .allocator = allocator, .path = checkpoint, .size = size, .buffer = buffer };
+    var reader = Reader{ .storage = storage, .allocator = allocator, .path = checkpoint, .size = size, .buffer = buffer, .diagnostic = diagnostic };
     var magic: [8]u8 = undefined;
     try reader.read(&magic);
-    if (!std.mem.eql(u8, &magic, manifest.journal_magic) or !try reader.frame(&catalog, true, true) or reader.offset != size) return error.InvalidManifest;
+    diagnostic.check = "checkpoint_magic";
+    if (!std.mem.eql(u8, &magic, manifest.journal_magic) or !try reader.frame(&catalog, true, true)) return error.InvalidManifest;
+    diagnostic.check = "checkpoint_trailing_bytes";
+    if (reader.offset != size) return error.InvalidManifest;
     catalog.bytes_read = size;
     catalog.recovery.?.checkpoint_bytes = size;
     catalog.recovery.?.valid_bytes = size;
@@ -250,12 +300,16 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
         // NEXT is observed before the segment length: a sealed segment cannot
         // change underneath this read. An active append is bounded by its size
         // snapshot, and only its last incomplete frame may be ignored.
+        diagnostic.* = .{ .checkpoint = descriptor.checkpoint, .file = .next, .id = id, .check = "segment_link" };
         const next = try set.nextSegment(allocator, storage, root, id);
+        diagnostic.file = .journal;
+        diagnostic.check = "read_journal";
         const path = try set.pathAlloc(allocator, root, id, .journal);
         defer allocator.free(path);
         const segment_size = try storage.fileSize(path);
         if (segment_size > limit -| catalog.bytes_read) return error.FileTooBig;
-        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer };
+        reader = .{ .storage = storage, .allocator = allocator, .path = path, .size = segment_size, .buffer = buffer, .diagnostic = diagnostic };
+        diagnostic.check = "journal_header";
         var header: [set.header_len]u8 = undefined;
         try reader.read(&header);
         if (!std.mem.eql(u8, header[0..8], "ALSMSEG1") or std.mem.readInt(u64, header[8..16], .little) != id or std.mem.readInt(u64, header[16..24], .little) != catalog.next_sequence or Crc32.hash(header[0..24]) != std.mem.readInt(u32, header[24..28], .little)) return error.InvalidManifest;
@@ -273,7 +327,14 @@ pub fn load(allocator: Allocator, storage: storage_io.Storage, root: []const u8,
         catalog.bytes_read += segment_size;
         catalog.active_segment = id;
         catalog.segments += 1;
-        id = next orelse return catalog;
+        id = next orelse {
+            // Both online open and offline inspection require another file ID.
+            if (@max(descriptor.checkpoint, catalog.active_segment) == std.math.maxInt(u64)) {
+                diagnostic.check = "file_id_exhausted";
+                return error.InvalidManifest;
+            }
+            return catalog;
+        };
     }
     return error.ManifestJournalBacklogExceeded;
 }
@@ -346,7 +407,7 @@ test "streaming replay validates large records with bounded reads and allocation
     checked_vtable.read_file_alloc = Checked.file;
     checked_vtable.read_file_range_into = Checked.range;
     const checked: storage_io.Storage = .{ .ptr = storage.ptr, .vtable = &checked_vtable };
-    try std.testing.checkAllAllocationFailures(allocator, Checked.check, .{ checked, descriptor });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(allocator, Checked.check, .{ checked, descriptor });
     try std.testing.expectError(error.UnboundedManifestRead, set.load(allocator, checked, root, descriptor, 2 * 1024 * 1024));
     // Corruption after earlier valid records still discards the entire catalog.
     const checkpoint = try set.pathAlloc(allocator, root, 4, .checkpoint);
@@ -359,6 +420,218 @@ test "streaming replay validates large records with bounded reads and allocation
         try std.testing.expectError(error.InvalidManifest, load(allocator, checked, root, descriptor, 2 * 1024 * 1024));
         raw[offset] ^= 1;
     }
+}
+
+test "lsm publication snapshot distinguishes missing inputs from damaged complete frames" {
+    const allocator = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(allocator);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/rejected-frame";
+    try storage.createDirPath(root);
+    const descriptor = set.Descriptor{ .checkpoint = 1, .first_segment = 1, .sequence = 0 };
+    const base = try manifest.encodeJournalFrameAlloc(allocator, 0, true, &.{}, &.{}, .{ .next_run_id = 3, .runs = &.{} });
+    defer allocator.free(base);
+    const path = try set.pathAlloc(allocator, root, 1, .checkpoint);
+    defer allocator.free(path);
+    try set.replace(allocator, storage, path, base);
+    const segment = try set.pathAlloc(allocator, root, 1, .journal);
+    defer allocator.free(segment);
+    const edit = try manifest.encodeJournalFrameAlloc(allocator, 1, false, &.{2}, &.{}, .{ .next_run_id = 4, .runs = &.{} });
+    defer allocator.free(edit);
+    for ([_][]const u8{ "frame_removed_runs", "frame_payload_checksum" }) |expected| {
+        try set.createSegment(allocator, storage, root, 1, 1);
+        try storage.appendFileAbsolute(allocator, segment, edit, true);
+        var diagnostic: set.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 4096, &diagnostic));
+        try std.testing.expectEqualStrings(expected, diagnostic.check);
+        try std.testing.expectEqual(@as(u64, set.header_len), diagnostic.offset);
+        edit[28] ^= 1;
+    }
+}
+
+test "streaming replay reads healthy final frames once across buffer boundaries" {
+    const Forward = struct {
+        data: []const u8,
+        position: usize = 0,
+
+        fn range(ptr: *anyopaque, _: []const u8, offset: u64, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.position, offset);
+            @memcpy(out, self.data[self.position..][0..out.len]);
+            self.position += out.len;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var vtable = memory.storage().vtable.*;
+    vtable.read_file_range_into = Forward.range;
+    const frame = try manifest.encodeJournalFrameAlloc(alloc, 0, false, &.{}, &.{}, .{ .next_run_id = 1, .runs = &.{} });
+    defer alloc.free(frame);
+    // Exercise a fully buffered edit, a split checksum and a multi-buffer edit.
+    for ([_]usize{ frame.len, frame.len - 2, 17 }) |capacity| {
+        const buffer = try alloc.alloc(u8, capacity);
+        defer alloc.free(buffer);
+        var source: Forward = .{ .data = frame };
+        var diagnostic: set.Diagnostic = .{};
+        var reader: Reader = .{
+            .storage = .{ .ptr = &source, .vtable = &vtable },
+            .allocator = alloc,
+            .path = "journal",
+            .size = frame.len,
+            .buffer = buffer,
+            .diagnostic = &diagnostic,
+        };
+        var catalog: Catalog = .{};
+        defer catalog.deinit(alloc);
+        try std.testing.expect(try reader.frame(&catalog, false, false));
+        try std.testing.expectEqual(frame.len, source.position);
+        try std.testing.expectEqual(@as(u64, 1), catalog.next_sequence);
+    }
+}
+
+test "streaming replay ignores only a torn final frame and never applies part of it" {
+    const allocator = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(allocator);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/torn-replay";
+    const Source = struct {
+        index: usize = 0,
+        pub fn runCount(_: *@This()) usize {
+            return 2;
+        }
+        pub fn obsoleteCount(_: *@This()) usize {
+            return 0;
+        }
+        pub fn nextRun(self: *@This()) ?manifest.RunMeta {
+            if (self.index == 2) return null;
+            self.index += 1;
+            return .{ .id = self.index, .level = 1, .size_bytes = 1024, .path = "runs/example.tbl", .smallest_namespace_name = null, .smallest_key = "a", .largest_namespace_name = null, .largest_key = "z", .entry_count = 1 };
+        }
+        pub fn nextObsolete(_: *@This()) ?manifest.ObsoletePathMeta {
+            return null;
+        }
+    };
+    var source: Source = .{};
+    const descriptor: set.Descriptor = .{ .checkpoint = 4, .first_segment = 4, .sequence = 0 };
+    _ = try set.writeCheckpoint(allocator, storage, root, 4, 0, 3, &source, 1024 * 1024);
+    try set.createSegment(allocator, storage, root, 4, 1);
+    const segment = try set.pathAlloc(allocator, root, 4, .journal);
+    defer allocator.free(segment);
+    const added: manifest.RunMeta = .{ .id = 3, .level = 0, .size_bytes = 64, .path = "runs/example.tbl", .smallest_namespace_name = null, .smallest_key = "m", .largest_namespace_name = null, .largest_key = "n", .entry_count = 1 };
+    const first = try manifest.encodeJournalFrameAlloc(allocator, 1, false, &.{}, &.{}, .{ .next_run_id = 4, .runs = &.{added} });
+    defer allocator.free(first);
+    // The second edit removes a run before it adds one, so a replay that
+    // applied records ahead of the checksum would lose run 1.
+    var replacement = added;
+    replacement.id = 4;
+    const second = try manifest.encodeJournalFrameAlloc(allocator, 2, false, &.{1}, &.{}, .{ .next_run_id = 5, .runs = &.{replacement} });
+    defer allocator.free(second);
+    try storage.appendFileAbsolute(allocator, segment, first, true);
+    const committed = try storage.readFileAlloc(allocator, segment, 1024 * 1024);
+    defer allocator.free(committed);
+
+    const Tail = struct {
+        fn write(alloc: Allocator, backing: storage_io.Storage, path: []const u8, head: []const u8, parts: []const []const u8) !void {
+            var bytes: std.ArrayListUnmanaged(u8) = .empty;
+            defer bytes.deinit(alloc);
+            try bytes.appendSlice(alloc, head);
+            for (parts) |part| try bytes.appendSlice(alloc, part);
+            try set.replace(alloc, backing, path, bytes.items);
+        }
+        // Storage reads must not consume the allocation-failure budget.
+        fn range(ptr: *anyopaque, path: []const u8, offset: u64, out: []u8) !void {
+            const backing: *storage_io.MemoryStorage = @ptrCast(@alignCast(ptr));
+            return backing.storage().readFileRangeInto(std.testing.allocator, path, offset, out);
+        }
+        fn expectCommitted(alloc: Allocator, backing: storage_io.Storage, desc: set.Descriptor, valid: usize, torn: usize) !void {
+            var catalog = try load(alloc, backing, "/torn-replay", desc, 1024 * 1024);
+            defer catalog.deinit(alloc);
+            try std.testing.expectEqual(@as(u32, 3), catalog.runs.count());
+            try std.testing.expect(catalog.runs.contains(1) and catalog.runs.contains(3) and !catalog.runs.contains(4));
+            try std.testing.expectEqual(@as(u64, 4), catalog.next_run_id);
+            try std.testing.expectEqual(@as(u64, 2), catalog.next_sequence);
+            try std.testing.expectEqual(@as(u64, valid), catalog.recovery.?.valid_active_size);
+            try std.testing.expectEqual(@as(u64, torn), catalog.recovery.?.torn_tail_bytes);
+        }
+    };
+    var diagnostic: set.Diagnostic = .{};
+    var checked_vtable = storage.vtable.*;
+    checked_vtable.read_file_range_into = Tail.range;
+    const checked: storage_io.Storage = .{ .ptr = storage.ptr, .vtable = &checked_vtable };
+
+    // Short header, partial payload and partial checksum all stop before
+    // the edit, including when the full removal list is already on disk.
+    for ([_]usize{ 1, 23, 24, second.len / 2, second.len - 1 }) |len| {
+        try Tail.write(allocator, storage, segment, committed, &.{second[0..len]});
+        try Tail.expectCommitted(allocator, storage, descriptor, committed.len, len);
+    }
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(allocator, Tail.expectCommitted, .{ checked, descriptor, committed.len, second.len - 1 });
+
+    // A writer predating run-ID checks could emit a checksummed edit whose
+    // next file ID aliases a live SST. Keep its sequence and both CRCs valid.
+    const collision = try allocator.dupe(u8, second);
+    defer allocator.free(collision);
+    const payload = collision[24 .. collision.len - 4];
+    const body = payload[16 .. payload.len - 4]; // one removed run, no removed paths
+    std.mem.writeInt(u64, body[12..20], 4, .little);
+    std.mem.writeInt(u32, payload[payload.len - 4 ..][0..4], Crc32.hash(body), .little);
+    std.mem.writeInt(u32, collision[collision.len - 4 ..][0..4], Crc32.hash(payload), .little);
+    try Tail.write(allocator, storage, segment, committed, &.{collision});
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_run_metadata", diagnostic.check);
+
+    // A complete frame is authoritative even when it ends at EOF.
+    const damaged = try allocator.dupe(u8, second);
+    defer allocator.free(damaged);
+    for ([_]usize{ 24, damaged.len / 2, damaged.len - 1 }) |offset| {
+        damaged[offset] ^= 0x40;
+        try Tail.write(allocator, storage, segment, committed, &.{damaged});
+        try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+        try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
+        try std.testing.expectEqual(@as(u64, committed.len), diagnostic.offset);
+        damaged[offset] ^= 0x40;
+    }
+    const zeros: [96]u8 = @splat(0);
+    try Tail.write(allocator, storage, segment, committed, &.{&zeros});
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_header_checksum", diagnostic.check);
+
+    // Committed bytes after a damaged frame make it corruption, not a tail.
+    damaged[damaged.len / 2] ^= 0x40;
+    const third = try manifest.encodeJournalFrameAlloc(allocator, 3, false, &.{}, &.{}, .{ .next_run_id = 5, .runs = &.{} });
+    defer allocator.free(third);
+    try Tail.write(allocator, storage, segment, committed, &.{ damaged, third });
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
+    try std.testing.expectEqual(@as(u64, committed.len), diagnostic.offset);
+    // Invalid headers cannot establish the size of an incomplete append.
+    var garbage = zeros;
+    garbage[3] = 1;
+    try Tail.write(allocator, storage, segment, committed, &.{&garbage});
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_header_checksum", diagnostic.check);
+    garbage = zeros;
+    garbage[zeros.len - 1] = 1;
+    try Tail.write(allocator, storage, segment, committed, &.{&garbage});
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    // A frame whose checksum holds but whose records do not apply was written
+    // wrong; it is reported as such and is not a tail.
+    const unknown = try manifest.encodeJournalFrameAlloc(allocator, 2, false, &.{99}, &.{}, .{ .next_run_id = 5, .runs = &.{} });
+    defer allocator.free(unknown);
+    try Tail.write(allocator, storage, segment, committed, &.{unknown});
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_removed_runs", diagnostic.check);
+
+    // Once sealed, a segment has no tail to forgive.
+    try Tail.write(allocator, storage, segment, committed, &.{damaged});
+    try set.rotate(allocator, storage, root, 4, 5, 2);
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
+    try std.testing.expectEqualStrings("frame_payload_checksum", diagnostic.check);
+    try Tail.write(allocator, storage, segment, committed, &.{&zeros});
+    try std.testing.expectError(error.InvalidManifest, loadWithDiagnostic(allocator, storage, root, descriptor, 1024 * 1024, &diagnostic));
 }
 
 test "streaming manifest replay churn benchmark" {

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 	"github.com/gofrs/flock"
 	"io"
 	"os"
@@ -77,9 +78,12 @@ type Source struct {
 	Identity             Identity        `json:"identity,omitzero"`
 }
 type Runner struct {
+	// OnAttachmentDiagnostic receives committed warnings, including cached pages.
+	OnAttachmentDiagnostic func(sourceID string, diagnostic AttachmentDiagnostic)
 	// MicrosoftGraphKey opts into durable incremental topology with a private 32-byte key.
 	MicrosoftGraphKey func(context.Context, Source) ([]byte, error)
 	RetryQuarantined  bool
+	KnowledgeDomains  KnowledgeDomains
 	KnowledgeAudience string // Trusted deployment boundary, never source configuration.
 	// SourceID selects one source while retaining the complete profile/catalog.
 	// Filtering Profile.Sources would incorrectly retire unrelated bindings.
@@ -184,9 +188,12 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	if err := r.resolveMicrosoftURLs(ctx); err != nil {
 		return err
 	}
+	if err := r.KnowledgeDomains.validate(r.Profile, r.KnowledgeAudience); err != nil {
+		return err
+	}
 	catalog := Catalog{Version: 2, Endpoint: r.Profile.Endpoint, Principals: append([]string{}, r.Profile.Principals...)}
 	var existing Catalog
-	if err := loadJSON(r.CatalogPath, &existing, 32<<20); err == nil {
+	if err := loadJSON(r.CatalogPath, &existing, MaxCatalogBytes); err == nil {
 		catalog = existing
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load catalog: %w", err)
@@ -254,22 +261,48 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	if err := store.Retire(ctx, removed); err != nil {
 		return err
 	}
-	if err := writeJSON(r.CatalogPath, catalog, 32<<20); err != nil {
+	if err := writeJSON(r.CatalogPath, catalog, MaxCatalogBytes); err != nil {
 		return err
 	}
+	// Full shared imports would otherwise rewrite the entire local
+	// catalog twice per source. Invalidate a batch before touching any
+	// member. An interrupted batch stays unavailable until the next sync.
+	// Preserve the per-source checkpoints of retained Microsoft snapshots.
+	batch := knowledgeCheckpointSize(r.Profile, r.SourceID)
+	var pending []completedPublication
+	audience := r.KnowledgeDomains.audienceLookup(r.KnowledgeAudience)
+	installed := map[string]bool{}
 	for i, source := range r.Profile.Sources {
 		if r.SourceID != "" && source.ID != r.SourceID {
 			continue
 		}
-		if source.Processing != nil {
+		if batch > 1 && i%batch == 0 {
+			for j := i; j < min(i+batch, len(catalog.Sources)); j++ {
+				beginAcquisition(&catalog.Sources[j])
+			}
+			if err := writeJSON(r.CatalogPath, catalog, MaxCatalogBytes); err != nil {
+				return err
+			}
+		}
+		if source.Processing != nil && !installed[source.Table] {
+			if len(r.KnowledgeDomains) > 0 {
+				if err := r.Publisher.EnsureTable(ctx, source.Knowledge.Entities[0].Table); err != nil {
+					return err
+				}
+			}
 			if err := r.Publisher.EnsureProfileTable(ctx, source.Table, r.Profile.Sources); err != nil {
 				return err
 			}
-			if err := ReconcileSourceSearch(ctx, r.Publisher, source, r.KnowledgeAudience); err != nil {
+			if err := ReconcileSourceSearch(ctx, r.Publisher, source, audience(source.ID)); err != nil {
 				return err
 			}
-		} else if source.Knowledge != nil {
-			if err := ValidateInstalledKnowledge(ctx, r.Publisher, Binding{Table: source.Table, Knowledge: source.Knowledge}, r.KnowledgeAudience); err != nil {
+			// Domain validation has already compared the complete native
+			// recipe across all sources on this table.
+			if len(r.KnowledgeDomains) > 0 {
+				installed[source.Table] = true
+			}
+		} else if source.Processing == nil && source.Knowledge != nil {
+			if err := ValidateInstalledKnowledge(ctx, r.Publisher, Binding{ID: source.ID, Table: source.Table, Knowledge: source.Knowledge}, audience(source.ID)); err != nil {
 				return err
 			}
 		}
@@ -279,14 +312,12 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 		if canRetain {
 			catalog.Sources[i] = retained
 		} else {
-			catalog.Sources[i].AcquisitionID = ""
-			catalog.Sources[i].Status = "syncing"
-			catalog.Sources[i].PublishedRevision = ""
-			catalog.Sources[i].ValidUntil = nil
-			catalog.Sources[i].SyncErrorCode = ""
+			beginAcquisition(&catalog.Sources[i])
 		}
-		if err := writeJSON(r.CatalogPath, catalog, 32<<20); err != nil {
-			return err
+		if batch == 1 {
+			if err := writeJSON(r.CatalogPath, catalog, MaxCatalogBytes); err != nil {
+				return err
+			}
 		}
 		if err := store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, catalog.Sources[i].PublishedRevision, *source.Permissions)); err != nil {
 			return err
@@ -305,7 +336,7 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 			if connection.Provider == ProviderMicrosoft365 {
 				catalog.Sources[i].SyncErrorCode = microsoftSyncErrorCode(err)
 			}
-			return errors.Join(err, store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, catalog.Sources[i].PublishedRevision, *source.Permissions)), writeJSON(r.CatalogPath, catalog, 32<<20))
+			return errors.Join(err, store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, catalog.Sources[i].PublishedRevision, *source.Permissions)), writeJSON(r.CatalogPath, catalog, MaxCatalogBytes))
 		}
 		catalog.Sources[i].SyncErrorCode = ""
 		ttl := sourcePermissionTTL(source, connection.Provider)
@@ -325,11 +356,6 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 		if err := store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, revision, *source.Permissions)); err != nil {
 			return err
 		}
-		if err := writeJSON(r.CatalogPath, catalog, 32<<20); err != nil {
-			return err
-		}
-		// Tie the completed acquisition to the catalog fence only after both
-		// publications succeed. A crash before this checkpoint fails closed.
 		identity, err := sourceAcquisitionIdentity(source, connection)
 		if err != nil {
 			return err
@@ -344,9 +370,20 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 				return err
 			}
 		}
-		if err := writeJSON(filepath.Join(r.StateDir, source.ID+".publication.json"), receipt, 1<<20); err != nil {
+		pending = append(pending, receipt)
+		if (i+1)%batch != 0 && i+1 < len(catalog.Sources) {
+			continue
+		}
+		if err := writeJSON(r.CatalogPath, catalog, MaxCatalogBytes); err != nil {
 			return err
 		}
+		// Issue receipts only after both catalog publications succeed.
+		for _, completed := range pending {
+			if err := writeJSON(filepath.Join(r.StateDir, completed.SourceID+".publication.json"), completed, 1<<20); err != nil {
+				return err
+			}
+		}
+		pending = pending[:0]
 		if connection.Provider == ProviderMicrosoft365 {
 			if receipt.MicrosoftGraph != nil {
 				if err := r.finishMicrosoftDelta(ctx, source, connection, receipt); err != nil {
@@ -361,14 +398,42 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	}
 	return nil
 }
+func beginAcquisition(b *Binding) {
+	b.AcquisitionID = ""
+	b.Status = "syncing"
+	b.PublishedRevision = ""
+	b.ValidUntil = nil
+	b.SyncErrorCode = ""
+}
+
+func knowledgeCheckpointSize(profile Profile, selected string) int {
+	if selected != "" || len(profile.Sources) <= 16 {
+		return 1
+	}
+	for _, s := range profile.Sources {
+		if s.Knowledge == nil || s.Knowledge.Mode != management.SharedDomainTables || profile.Connections[s.Connection].Provider == ProviderMicrosoft365 {
+			return 1
+		}
+	}
+	return (len(profile.Sources) + 15) / 16
+}
+
 func (r *Runner) validate() error {
-	if r.Profile.Version != 1 || r.StateDir == "" || r.CatalogPath == "" || len(r.Profile.Sources) > 1000 {
+	return r.validateConfig(false)
+}
+
+func (r *Runner) validateConfig(allowRevoked bool) error {
+	if r.Profile.Version != 1 || r.StateDir == "" || r.CatalogPath == "" || len(r.Profile.Sources) > MaxProfileSources {
 		return fmt.Errorf("invalid source profile or state/catalog paths")
+	}
+	if err := r.KnowledgeDomains.validate(r.Profile, r.KnowledgeAudience); err != nil {
+		return err
 	}
 	if err := ValidateEndpoint(r.Profile.Endpoint); err != nil {
 		return err
 	}
 	seen := map[string]bool{}
+	audience := r.KnowledgeDomains.audienceLookup(r.KnowledgeAudience)
 	selected := r.SourceID == ""
 	for _, s := range r.Profile.Sources {
 		if s.ID == r.SourceID {
@@ -381,10 +446,10 @@ func (r *Runner) validate() error {
 		if s.Table == catalogTable {
 			return fmt.Errorf("catalog cannot be a content destination")
 		}
-		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil {
+		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil || s.Permissions.Mode != "" {
 			return fmt.Errorf("source needs a unique UUID, destination and explicit permissions")
 		}
-		if err := ValidateKnowledgeProcessing(s.Knowledge, s.Processing, r.KnowledgeAudience); err != nil {
+		if err := ValidateKnowledgeProcessing(s.Knowledge, s.Processing, audience(s.ID)); err != nil {
 			return err
 		}
 		if err := ValidateProcessing(s.Processing); err != nil {
@@ -400,7 +465,7 @@ func (r *Runner) validate() error {
 			return fmt.Errorf("media publication requires a revision-enforcing fetch resolver; use antfly-source serve")
 		}
 		seen[s.ID] = true
-		if _, ok := r.Profile.Connections[s.Connection]; !ok && (r.SourceID == "" || r.SourceID == s.ID) {
+		if _, ok := r.Profile.Connections[s.Connection]; !ok && !allowRevoked && (r.SourceID == "" || r.SourceID == s.ID) {
 			return fmt.Errorf("source connection is not configured")
 		}
 		if s.PermissionTTLSeconds != 0 && (s.PermissionTTLSeconds < 60 || s.PermissionTTLSeconds > 86400) {
@@ -714,8 +779,10 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	if err := resetOwnershipJournal(journalPath); err != nil {
 		return 0, "", err
 	}
-	if err := r.Publisher.EnsureProfileTable(ctx, s.Table, r.Profile.Sources); err != nil {
-		return 0, "", err
+	if s.Processing == nil {
+		if err := r.Publisher.EnsureProfileTable(ctx, s.Table, r.Profile.Sources); err != nil {
+			return 0, "", err
+		}
 	}
 	writer, err := NewSyncWriterWithIdentity(r.Publisher, s.Table, s.ID, s.Identity.Namespace, state.Pending.Objects, state.Pending.Authoritative)
 	if err != nil {
@@ -816,7 +883,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		}
 		total = 0
 	}
-	for _, item := range itemsToPublish {
+	for i, item := range itemsToPublish {
 		if err := ctx.Err(); err != nil {
 			return 0, "", err
 		}
@@ -843,10 +910,17 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 			}
 		} else {
 			phase = "read_content"
-			data, err := connector.Read(ctx, request, item)
+			readCtx := ctx
+			driveText := item.SourceKind == ProviderGoogleDrive || (item.SourceKind == ProviderGoogleWorkspace && configString(item.Metadata, "resource") == "drive")
+			if driveText && isDrivePDF(item) {
+				item.OmittedPDFPages = nil
+				readCtx = item.captureOmittedPDFPages(ctx)
+			}
+			data, err := connector.Read(readCtx, request, item)
 			if err != nil {
 				return 0, "", err
 			}
+			itemsToPublish[i].OmittedPDFPages = item.OmittedPDFPages
 			total += int64(len(data))
 			if total > 10<<30 {
 				return 0, "", fmt.Errorf("source run exceeds 10 GiB")
@@ -983,6 +1057,14 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	if err := writeJSON(statePath, state, 256<<20); err != nil {
 		return 0, "", err
 	}
+	if r.OnAttachmentDiagnostic != nil {
+		for _, item := range state.Published.Objects {
+			for _, page := range item.OmittedPDFPages {
+				r.OnAttachmentDiagnostic(s.ID, AttachmentDiagnostic{Name: item.Filename, Page: page, Code: "pdf_page_ocr_empty"})
+			}
+		}
+	}
+
 	if r.MediaInventory != nil && s.Publication != "text" {
 		if err := r.MediaInventory(ctx, s, nil, state.Published); err != nil {
 			return 0, "", err
@@ -1095,10 +1177,17 @@ func publicationConnector(connector Connector, source Source) (Connector, error)
 		}
 	}
 	if source.Publication == "text" {
+		if drive, ok := connector.(*GoogleConnector); ok && drive.ProviderName == ProviderGoogleDrive {
+			text := *drive
+			text.extractPDF = true
+			return &text, nil
+		}
 		return connector, nil
 	}
 	if c, ok := connector.(*GoogleConnector); ok && c.ProviderName == ProviderGoogleDrive {
-		return &driveMediaConnector{GoogleConnector: c, sourceKind: c.ProviderName}, nil
+		original := *c
+		original.extractPDF = false
+		return &driveMediaConnector{GoogleConnector: &original, sourceKind: c.ProviderName}, nil
 	}
 	if c, ok := connector.(*CollaborationConnector); ok {
 		config, err := decodeSourceConfig[CollaborationConfig](source.Config)
@@ -1119,6 +1208,11 @@ func publicationConnector(connector Connector, source Source) (Connector, error)
 		return &driveMediaConnector{GoogleConnector: c.drive(), sourceKind: ProviderGoogleWorkspace}, nil
 	}
 	return connector, nil
+}
+
+func isDrivePDF(item Item) bool {
+	return configString(item.Metadata, "export_mime_type") == "" &&
+		(strings.EqualFold(strings.TrimSpace(strings.SplitN(MediaMIME(item), ";", 2)[0]), "application/pdf") || strings.EqualFold(filepath.Ext(item.Filename), ".pdf"))
 }
 
 type driveMediaConnector struct {

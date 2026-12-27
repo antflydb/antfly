@@ -43,6 +43,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const history_apply_tests = @import("linked_tests.zig").add(b, .{ .name = "ordered-history-apply-tests", .root_module = data_runtime_test_mod, .filters = &.{ "data raft ordered history", "source scope", "source producer closure", "source legacy terminal", "source legacy inventory", "source producer control" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("history-control-apply-test", "Verify native retention completion precedes shared Raft applied publication").dependOn(&history_apply_tests.run(b).step);
     const lib_data_runtime_default_filters = [_][]const u8{
+        "OCR recovery catalog requires every replica to decode duf11",
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
         "raft DAG",
@@ -51,6 +52,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft ordered history",
         "data raft source plan",
         "data raft source scope",
+        "context maintenance catalog",
+        "data.runtime.consumerTests.Suite.test.restore progress synchronization",
         "data runtime commit requirements",
         "data runtime ordered artifact upload handoff",
         "data runtime schema reader",
@@ -156,7 +159,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime startup catch-up retains deferred inspection despite clean cached status",
         "data runtime provisioned root refresh spawn failure preserves retry bookkeeping",
         "data runtime background maintenance is due for dense posting cadence without lsm debt",
-        "data runtime lsm maintenance shutdown releases the reservation before posting repair",
+        "data runtime lsm maintenance shutdown",
         "remote metadata source pins one cluster incarnation across cache invalidation",
         "remote metadata source provisioning pairs ignore unrelated shared cache heads and unbound public snapshots",
         "provisioned root re-pairs a changed metadata head without publishing mixed snapshots",
@@ -168,6 +171,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "privacy remote read bindings pin metadata identity and never fall back to full catalogs",
         "remote metadata mutation discovery preserves forwarding budget for the configured leader",
         "remote metadata mutation discovery preserves endpoint coverage and delivery time",
+        "remote metadata source pins read affinity for a whole pass",
         "remote metadata source retains mutation authority across cache invalidation",
         "remote metadata observation accepts newer catalog from a peer with a lower lifecycle counter",
         "remote metadata snapshot refresh cannot renew a borrowed head or hide schema publication",

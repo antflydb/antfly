@@ -23,6 +23,7 @@
         "build.zig",
         "build.zig.zon",
         "build_support.zig",
+        "strip.zig",
         "src",
         "tests",
     },

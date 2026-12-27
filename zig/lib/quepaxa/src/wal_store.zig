@@ -155,6 +155,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
                 return expected;
             };
             if (assigned != expected) return error.WrongLogSequence;
+            if (@hasDecl(Wal, "recordQuePaxaFrame")) for (frames) |frame| Wal.recordQuePaxaFrame(frame.len);
             self.last_lsn = last;
             return expected;
         }
@@ -171,6 +172,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             const lsn = if (synced_append) try self.wal.appendSynced(frame) else try self.wal.append(frame);
             if (lsn != expected) return error.WrongLogSequence;
             if (!synced_append) try self.wal.sync(true);
+            if (@hasDecl(Wal, "recordQuePaxaFrame")) Wal.recordQuePaxaFrame(frame.len);
             self.last_lsn = expected;
             return expected;
         }

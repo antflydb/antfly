@@ -128,6 +128,67 @@ Lean the weights toward the text retriever when exact matches must win (catalog 
 
 The CLI takes the same object with `--fusion '{"method": "rsf"}'`. Requests written with `full_text_search`, `semantic_search`, `indexes` and `merge_config` keep working through the v0.4 series.
 
+#### Let a weak vector list return no hits
+
+A nearest neighbor can be a poor match. With RRF, the first result in a list
+still gets a first-place vote. Use a distance bound to keep weak matches out
+of that list before source grouping, collecting matching chunks and fusion.
+
+For example, suppose a table has passage and video frame indexes with text
+embedders. This request requires **cosine similarity above 0.70** for frames.
+A passage scoring 0.64 can still contribute. When no frame qualifies, the
+passage list keeps its weight and the frame list contributes nothing.
+
+```json
+{
+  "retrievers": {
+    "passages": {"semantic": {"index": "chunks", "text": "headshot"}},
+    "frames": {"semantic": {
+      "index": "video_visual_vectors_v2", "text": "headshot", "max_distance": 0.30
+    }}
+  },
+  "fusion": {"method": "rrf", "k": 2, "weights": {"passages": 1, "frames": 0.5}},
+  "execution": {"profile": true},
+  "limit": 20
+}
+```
+
+The comparison is strict. A distance equal to either endpoint is excluded.
+Omit an endpoint to leave that side open. The same bounds work with supplied
+vectors. Select the cutoff using scores from the individual index, before
+fusion. For a distance `d`, cosine similarity is `1 - d`, the squared L2 score
+is `1 / (1 + d)`, and the inner product score is `-d`. Tune each model and
+modality independently. A common score threshold can hide useful matches.
+
+Set `min_distance` and `max_distance` on each semantic retriever that needs
+them. Earlier previews shared an explicit endpoint across all semantic lists.
+Repeat it on each intended list when migrating. The query text, template
+and effort remain shared. A `similar` filter checks document membership with
+a separate range search. A qualifying frame there can admit a sibling frame
+from the same source. Use native bounds when every matching frame must qualify.
+
+Legacy requests using `semantic_search` or `embeddings` can use
+`index_distance_bounds` keyed by index name. Keep that map separate from
+`retrievers` and the global `distance_under` and `distance_over` options.
+
+Use distinct fusion keys. For example, a query with one text list already
+uses `full_text` for its scores. A bounded vector index cannot share that
+key. Older requests without per-index bounds still run, and the profile
+omits any dense index whose scores would be ambiguous.
+
+With profiling enabled, `profile.dense_indexes` reports the requested
+neighbor count (`k`), effective bounds and `page_hits` for each dense index.
+This last count includes hits on the returned page with a contribution from
+the index. Fusion and paging can also make the count zero. The profile
+doesn't run an unbounded search to count discarded candidates. When fusion
+records a contribution, `contributions` includes the page position, original
+rank, raw score and weighted contribution before reranking. Positions and
+ranks start at one.
+
+Upgrade all serving nodes and workers before enabling per-index bounds.
+On older servers, run separate searches with a global bound on the frame
+request only, then fuse the source lists in the client before paging.
+
 ### 3. Rerank the Candidates
 
 Fusion gets the right documents into the pool. A cross-encoder reranker reads each query-document pair in full and rescores it, which orders the pool far more accurately than either retrieval score. In a request body it is a `model` stage in the `rerank` list (formerly `reranker`):

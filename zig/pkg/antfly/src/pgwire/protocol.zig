@@ -485,8 +485,7 @@ pub const Session = struct {
                     self.status = status;
                     if (status == .idle) {
                         if (self.catalog_settings) |*state| state.finish(false);
-                        if (self.session_id) |id| self.alloc.free(id);
-                        self.session_id = null;
+                        self.detachTransaction();
                         if (self.timeout_transaction) |settings| {
                             self.statement_timeout = settings.before;
                             self.namespace_setting = settings.namespace_before;
@@ -2107,7 +2106,7 @@ pub const Session = struct {
                 }
                 const count = if (requested == 0) result.rowCount() - portal.offset else @min(@as(usize, @intCast(requested)), result.rowCount() - portal.offset);
                 if (result.sql_nulls) |flags| if (flags.len != result.rows.len) return error.InvalidResult;
-                if (portal.description.is_select) {
+                if (portal.description.is_select or result.cursor_authority != null) {
                     var req = self.request(portal.statement, portal.parameters, portal.types);
                     req.binding_guard = portal.description.binding_guard;
                     req.setting_epoch = portal.description.setting_epoch;
@@ -2831,6 +2830,17 @@ pub const Session = struct {
         }
     }
 
+    // Keep the protocol and credential in sync when an error detaches
+    // an existing transaction without returning a successful SQL result.
+    fn detachTransaction(self: *Session) void {
+        const id = self.session_id orelse return;
+        if (self.identity) |identity| {
+            if (identity.detach_transaction) |detach| detach(identity.context);
+        }
+        self.alloc.free(id);
+        self.session_id = null;
+    }
+
     fn abortCopy(self: *Session, a: std.mem.Allocator) void {
         const diagnostic = self.diagnostic;
         defer {
@@ -2842,8 +2852,7 @@ pub const Session = struct {
         var rolled = self.execute(a, "ROLLBACK", &.{}, &.{}, null, null) catch {
             // Shared cleanup retains any already admitted commit decision.
             self.source.vtable.disconnect(self.source.context, self.identity.?, self.session_id);
-            if (self.session_id) |id| self.alloc.free(id);
-            self.session_id = null;
+            self.detachTransaction();
             self.status = .idle;
             if (self.catalog_settings) |*state| state.finish(false);
             if (self.timeout_transaction) |settings| {

@@ -30,9 +30,32 @@ const Program = embedded.EmbeddedModule(struct {
 const head_dim = 128;
 const partial_width = head_dim + 2;
 const keys_per_split = 128;
-const shared_decode_min_position = 4096;
+/// One block per KV head shares each key with its three query heads; the
+/// per-head `parallel_chunks` reads it three times. Both give the same
+/// partial bits, and on a GB10 the shared program is level at 136 keys and
+/// about twice as fast from 512 (measured), so eager decode takes it from
+/// 256 keys.
+const shared_decode_min_position = 256;
 pub const shared_decode_window = 1024;
-pub const shared_decode_replay_min_position = 64 * keys_per_split;
+/// A rolling replay graph (captured at or past the window) records the
+/// shared program, which takes any key tile; `parallel_chunks` needs tiles
+/// of at most 128 keys.
+pub const shared_decode_replay_min_position = shared_decode_window;
+/// Whether a one-row decode at `start` keys takes the shared program
+/// (given the other shape conditions in `Module.run`).
+pub fn sharedDecodePosition(start: u32, replay: bool) bool {
+    return start >= @as(u32, if (replay) shared_decode_replay_min_position else shared_decode_min_position);
+}
+
+test "paged relative decode shares each key across its query heads from 256 keys and replays it past the window" {
+    try std.testing.expect(!sharedDecodePosition(255, false));
+    try std.testing.expect(sharedDecodePosition(256, false));
+    try std.testing.expect(sharedDecodePosition(3858, false));
+    try std.testing.expect(!sharedDecodePosition(1023, true));
+    try std.testing.expect(sharedDecodePosition(1024, true));
+    try std.testing.expect(sharedDecodePosition(3858, true));
+}
+
 const shared_query_rows = 4;
 const shared_query_min_position = 8192;
 const page_rows_min_queries = 16;
@@ -260,8 +283,7 @@ pub const Module = struct {
         const initial_shared_replay = replay_bytes != 0 and range.visible_start == 0 and
             q.start < shared_decode_window and q.start + 1 >= shared_decode_window / 2;
         const shared_decode = tuned and ctx.info.compute_minor == 1 and q.rows == 1 and
-            (initial_shared_replay or
-                q.start >= (if (replay_bytes == 0) @as(u32, shared_decode_min_position) else shared_decode_replay_min_position)) and
+            (initial_shared_replay or sharedDecodePosition(q.start, replay_bytes != 0)) and
             page_tokens == 16 and q.q_heads / q.kv_heads == 3 and (q.window == 0 or q.window == shared_decode_window);
         if (replay_bytes != 0 and !shared_decode and range.visible_start != 0) return error.InvalidAttentionGeometry;
         const page_rows = eager_sm121 and self.use_page_rows and page_tokens == 16 and q.rows >= page_rows_min_queries and q.start >= page_rows_min_position and

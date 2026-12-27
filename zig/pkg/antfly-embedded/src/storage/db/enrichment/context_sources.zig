@@ -217,6 +217,9 @@ pub const Source = struct {
     /// Fields whose change can alter this source's result: projected fields,
     /// residual predicate fields, and the order field (sorted, unique).
     relevant_fields: []const []const u8 = &.{},
+    /// Projection, predicate (including equality) and order fields needed to
+    /// evaluate a candidate. Independent of the narrower invalidation set.
+    read_fields: []const []const u8 = &.{},
     /// Generated artifacts this source reads through `_artifacts.` paths
     /// (sorted, unique).
     artifact_names: []const []const u8 = &.{},
@@ -625,7 +628,11 @@ fn appendTableJson(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), source: S
 
 /// Parse the canonical stored form produced by `Config.canonicalJsonAlloc`.
 pub fn parseStoredJson(alloc: Allocator, raw: []const u8) Error!Config {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+    return parseStored(alloc, alloc, raw);
+}
+
+fn parseStored(scratch: Allocator, alloc: Allocator, raw: []const u8) Error!Config {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidContextSourcesConfig,
     };
@@ -1172,12 +1179,13 @@ fn parseSource(a: Allocator, name: []const u8, value: std.json.Value, opts: Pars
     if (source.order_by) |o| try relevant.append(a, o.field);
     for (source.conjuncts) |c| if (c.isEquality()) try relevant.append(a, c.field);
     sortUniqueStrings(&relevant);
+    source.read_fields = relevant.items;
     var artifacts = std.ArrayListUnmanaged([]const u8).empty;
     for (relevant.items) |field| if (artifactOfField(field)) |artifact| try artifacts.append(a, artifact);
     sortUniqueStrings(&artifacts);
     source.artifact_names = artifacts.items;
     // Keep `relevant_fields` to non-equality fields plus projections, as
-    // before; equality fields were only needed to collect artifact names.
+    // before. Query equality changes are covered by indexed subscriptions.
     var trimmed = std.ArrayListUnmanaged([]const u8).empty;
     try trimmed.appendSlice(a, fields.items);
     try trimmed.appendSlice(a, tree_fields);
@@ -2054,7 +2062,9 @@ pub fn canonicalScalarAlloc(alloc: Allocator, value: std.json.Value) Allocator.E
         .integer => |n| try out.print(alloc, "{d}", .{n}),
         .number_string => |s| {
             const f = std.fmt.parseFloat(f64, s) catch return null;
-            try appendCanonicalFloat(alloc, &out, f);
+            // A valid JSON number can exceed the finite range of f64.
+            // Retain that literal instead of emitting an invalid "inf".
+            if (std.math.isFinite(f)) try appendCanonicalFloat(alloc, &out, f) else try out.appendSlice(alloc, s);
         },
         .float => |f| try appendCanonicalFloat(alloc, &out, f),
         .bool => |b| try out.appendSlice(alloc, if (b) "true" else "false"),
@@ -2123,6 +2133,57 @@ pub fn resolveFieldPath(root: std.json.Value, path: []const u8) ?std.json.Value 
     return current;
 }
 
+/// Validate the whole input (including skipped values and duplicate keys)
+/// once, then materialize only the paths used for this source. A storage
+/// predicate can inspect the whole document, so keep the general parser for
+/// those predicates, wide selections and non-object rows.
+pub fn readRow(a: Allocator, source: *const Source, raw: []const u8) !std.json.Value {
+    if (source.tree.len != 0 or source.read_fields.len == 0) return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    return readFields(a, raw, source.read_fields, .dotted);
+}
+
+/// Shadows need the exact nested projection both for serialization and
+/// for tuple matching. Keep a single tree in the caller's row arena.
+pub fn readShadowRow(a: Allocator, raw: []const u8, fields: []const []const u8) !?std.json.Value {
+    const row = readFields(a, raw, fields, .tree) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    return if (row == .object) row else null;
+}
+
+const max_selective_fields = 8;
+const Selection = enum { dotted, roots, tree };
+
+fn readFullRow(a: Allocator, raw: []const u8, fields: []const []const u8, comptime mode: Selection) !std.json.Value {
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    if (mode == .tree and row == .object) return projectTreeValue(a, row, fields);
+    return row;
+}
+
+fn readFields(a: Allocator, raw: []const u8, fields: []const []const u8, comptime mode: Selection) !std.json.Value {
+    const projector = @import("antfly-json");
+    var roots: [max_selective_fields][]const u8 = undefined;
+    var values: [roots.len]?[]const u8 = undefined;
+    if (raw.len < 256 or fields.len > roots.len or
+        !std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \t\r\n"), "{"))
+        return readFullRow(a, raw, fields, mode);
+
+    for (fields, 0..) |field, i| roots[i] = if (mode == .roots) field else field[0 .. std.mem.indexOfScalar(u8, field, '.') orelse field.len];
+    try projector.objectFields(a, raw, roots[0..fields.len], values[0..fields.len]);
+    var row = std.json.ObjectMap.empty;
+    for (fields, roots[0..fields.len], values[0..fields.len]) |field, root, value| {
+        const member = value orelse continue;
+        // A selected parent already contains its descendants.
+        if (root.len != field.len and resolveFieldPath(.{ .object = row }, field) != null) continue;
+        const selected = if (root.len == field.len) member else (projector.rawAtPath(member, field[root.len + 1 ..], '.') catch
+            return readFullRow(a, raw, fields, mode)) orelse continue;
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, selected, .{});
+        if (root.len == field.len) try row.put(a, root, parsed) else try putFieldPath(a, &row, field, parsed);
+    }
+    return .{ .object = row };
+}
+
 /// Canonical projection of the consumed fields: an object with sorted keys
 /// (fields are pre-sorted at admission), missing fields omitted, and values
 /// serialized with sorted object keys at every depth. Two rows with equal
@@ -2130,18 +2191,22 @@ pub fn resolveFieldPath(root: std.json.Value, path: []const u8) ?std.json.Value 
 pub fn projectAlloc(alloc: Allocator, row: std.json.Value, fields: []const []const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
+    try appendProjection(alloc, &out, row, fields);
+    return try out.toOwnedSlice(alloc);
+}
+
+pub fn appendProjection(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), row: std.json.Value, fields: []const []const u8) !void {
     try out.append(alloc, '{');
     var first = true;
     for (fields) |field| {
         const value = resolveFieldPath(row, field) orelse continue;
         if (!first) try out.append(alloc, ',');
         first = false;
-        try appendJsonString(alloc, &out, field);
+        try appendJsonString(alloc, out, field);
         try out.append(alloc, ':');
-        try appendCanonicalValue(alloc, &out, value);
+        try appendCanonicalValue(alloc, out, value);
     }
     try out.append(alloc, '}');
-    return try out.toOwnedSlice(alloc);
 }
 
 /// Projection that keeps the nested structure of dotted paths, so the result
@@ -2150,25 +2215,40 @@ pub fn projectAlloc(alloc: Allocator, row: std.json.Value, fields: []const []con
 pub fn projectTreeAlloc(alloc: Allocator, row: std.json.Value, fields: []const []const u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const a = arena.allocator();
+    return canonicalValueAlloc(alloc, try projectTreeValue(arena.allocator(), row, fields));
+}
+
+fn projectTreeValue(a: Allocator, row: std.json.Value, fields: []const []const u8) !std.json.Value {
     var root = std.json.ObjectMap.empty;
     for (fields) |field| {
         const value = resolveFieldPath(row, field) orelse continue;
-        var node = &root;
-        var segments = std.mem.splitScalar(u8, field, '.');
-        var segment = segments.next().?;
-        while (segments.next()) |next| {
-            const slot = try node.getOrPut(a, segment);
-            if (!slot.found_existing or slot.value_ptr.* != .object) slot.value_ptr.* = .{ .object = .empty };
-            node = &slot.value_ptr.object;
-            segment = next;
-        }
-        try node.put(a, segment, value);
+        // An already inserted parent borrows its original subtree. Never
+        // insert a second time into that borrowed map.
+        if (std.mem.indexOfScalar(u8, field, '.') != null and resolveFieldPath(.{ .object = root }, field) != null) continue;
+        try putFieldPath(a, &root, field, value);
     }
+    return .{ .object = root };
+}
+
+pub fn canonicalValueAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
-    try appendCanonicalValue(alloc, &out, .{ .object = root });
+    try appendCanonicalValue(alloc, &out, value);
     return try out.toOwnedSlice(alloc);
+}
+
+/// Insert a resolved field using object-only dotted path semantics.
+fn putFieldPath(a: Allocator, root: *std.json.ObjectMap, field: []const u8, value: std.json.Value) !void {
+    var node = root;
+    var segments = std.mem.splitScalar(u8, field, '.');
+    var segment = segments.next().?;
+    while (segments.next()) |next| {
+        const slot = try node.getOrPut(a, segment);
+        if (!slot.found_existing or slot.value_ptr.* != .object) slot.value_ptr.* = .{ .object = .empty };
+        node = &slot.value_ptr.object;
+        segment = next;
+    }
+    try node.put(a, segment, value);
 }
 
 pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), value: std.json.Value) !void {
@@ -2202,7 +2282,11 @@ pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
             }
             try out.append(alloc, ']');
         },
-        else => {
+        .string => |text| try appendJsonString(alloc, out, text),
+        .integer => |n| try out.print(alloc, "{d}", .{n}),
+        .float => |f| try appendCanonicalFloat(alloc, out, f),
+        .bool => |b| try out.appendSlice(alloc, if (b) "true" else "false"),
+        .number_string => {
             const scalar = (try canonicalScalarAlloc(alloc, value)).?;
             defer alloc.free(scalar);
             try out.appendSlice(alloc, scalar);
@@ -2211,9 +2295,9 @@ pub fn appendCanonicalValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
 }
 
 pub fn appendJsonString(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
-    const encoded = try std.json.Stringify.valueAlloc(alloc, s, .{});
-    defer alloc.free(encoded);
-    try out.appendSlice(alloc, encoded);
+    var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
+    defer out.* = writer.toArrayList();
+    std.json.Stringify.value(s, .{}, &writer.writer) catch return error.OutOfMemory;
 }
 
 fn hashField(h: *Sha256, bytes: []const u8) void {
@@ -2267,6 +2351,20 @@ pub const Bindings = struct {
         self.* = undefined;
     }
 
+    /// Identity of the values read from the dependent row. A live tuple
+    /// set alone misses snapshot sources, residuals and traversal starts.
+    pub fn digest(self: *const Bindings) Digest {
+        var h = Sha256.init(.{});
+        h.update("antfly:context-bindings:v1\x00");
+        for (self.items) |bound| {
+            h.update(&bound.spec);
+            hashField(&h, bound.key orelse "");
+            h.update(&bound.query_identity);
+            h.update(&.{@intFromBool(bound.unsatisfiable)});
+        }
+        return h.finalResult();
+    }
+
     /// Union of every tuple this document subscribes to before reading,
     /// sorted and unique. Residual values are borrowed from the bindings.
     pub fn allTuplesAlloc(self: *const Bindings, alloc: Allocator) ![]SubscriptionTuple {
@@ -2297,6 +2395,42 @@ pub const SubscriptionTuple = struct {
 
     pub fn eql(l: SubscriptionTuple, r: SubscriptionTuple) bool {
         return std.mem.eql(u8, &l.spec, &r.spec) and std.mem.eql(u8, &l.tuple, &r.tuple);
+    }
+};
+
+/// Both inputs use the canonical order from sortUniqueTuples. The
+/// pre-read registration keeps its permissive residual on equal keys.
+/// The returned array borrows its inputs' residuals and pivot vectors.
+pub fn unionTuplesAlloc(a: Allocator, registered: []const SubscriptionTuple, needed: []const SubscriptionTuple) ![]SubscriptionTuple {
+    var list = try std.ArrayList(SubscriptionTuple).initCapacity(a, registered.len + needed.len);
+    errdefer list.deinit(a);
+    var rest = registered;
+    for (needed) |t| {
+        while (rest.len != 0 and SubscriptionTuple.lessThan({}, rest[0], t)) {
+            list.appendAssumeCapacity(rest[0]);
+            rest = rest[1..];
+        }
+        if (rest.len == 0 or !rest[0].eql(t)) list.appendAssumeCapacity(t);
+    }
+    list.appendSliceAssumeCapacity(rest);
+    return list.toOwnedSlice(a);
+}
+
+/// Membership checks run in order over both sorted subscription sets.
+pub const TupleCursor = struct {
+    remaining: []const SubscriptionTuple,
+
+    pub fn contains(self: *@This(), t: SubscriptionTuple) bool {
+        while (self.remaining.len != 0 and SubscriptionTuple.lessThan({}, self.remaining[0], t))
+            self.remaining = self.remaining[1..];
+        return self.remaining.len != 0 and self.remaining[0].eql(t);
+    }
+
+    pub fn covers(registered: []const SubscriptionTuple, needed: []const SubscriptionTuple) bool {
+        if (needed.len > registered.len) return false;
+        var cursor = TupleCursor{ .remaining = registered };
+        for (needed) |t| if (!cursor.contains(t)) return false;
+        return true;
     }
 };
 
@@ -2367,6 +2501,30 @@ pub fn orderKey(value: std.json.Value) ?OrderKey {
     };
 }
 
+/// Range and order residuals compare the bytes of quoted JSON. Escapes
+/// start with a backslash and the closing quote sorts after space and '!'.
+/// Coarsen at those points so the key is monotone, with the exact comparison
+/// left to the residual. Ordinary prefixes retain their persisted keys.
+fn scalarKey(value: std.json.Value) ?OrderKey {
+    if (value != .string) return orderKey(value);
+    return stringScalarKey(value.string);
+}
+
+fn stringScalarKey(text: []const u8) OrderKey {
+    var buf: [8]u8 = @splat(0);
+    for (text[0..@min(text.len, buf.len)], 0..) |byte, i| {
+        switch (byte) {
+            ' ', '!' => break,
+            0...0x1f, '"', '\\' => {
+                buf[i] = '\\';
+                break;
+            },
+            else => buf[i] = byte,
+        }
+    }
+    return .{ .tag = 's', .key = std.mem.readInt(u64, &buf, .big) };
+}
+
 fn floatKey(value: f64) ?OrderKey {
     if (!std.math.isFinite(value)) return null;
     const f = if (value == 0) 0 else value;
@@ -2379,12 +2537,11 @@ pub const Block = struct { level: u8, prefix: u64 };
 /// Canonical dyadic cover of `[lo, hi]` with at most `max_interval_blocks`
 /// blocks (coarsened by raising the minimum level when needed).
 pub fn coverBlocks(out: *std.ArrayListUnmanaged(Block), a: Allocator, lo: u64, hi: u64) !void {
-    return coverBlocksFloor(out, a, lo, hi, 0);
+    return coverBlocksLimited(out, a, lo, hi, max_interval_blocks);
 }
 
-/// `coverBlocks` using no block finer than `min_floor`.
-fn coverBlocksFloor(out: *std.ArrayListUnmanaged(Block), a: Allocator, lo: u64, hi: u64, min_floor: u7) !void {
-    var floor: u7 = min_floor;
+fn coverBlocksLimited(out: *std.ArrayListUnmanaged(Block), a: Allocator, lo: u64, hi: u64, limit: usize) !void {
+    var floor: u7 = 0;
     while (true) : (floor += 1) {
         out.clearRetainingCapacity();
         const l0: u128 = lo >> @intCast(floor);
@@ -2399,9 +2556,9 @@ fn coverBlocksFloor(out: *std.ArrayListUnmanaged(Block), a: Allocator, lo: u64, 
             }
             try out.append(a, .{ .level = k + floor, .prefix = @intCast(l >> @intCast(k)) });
             l += @as(u128, 1) << @intCast(k);
-            if (out.items.len > max_interval_blocks) break;
+            if (out.items.len > limit) break;
         }
-        if (out.items.len <= max_interval_blocks or floor == 63) return;
+        if (out.items.len <= limit or floor == 63) return;
     }
 }
 
@@ -2436,16 +2593,16 @@ fn intervalConjunct(source: *const Source) ?usize {
 }
 
 /// A dependent's interval `[lo, hi]` (null = whole domain).
-const Interval = ?struct { tag: u8, lo: u64, hi: u64 };
+const Interval = ?struct { tag: u8, lo: u64, hi: u64, include_numbers: bool = false };
 
-fn canonicalKey(a: Allocator, canonical: []const u8) ?OrderKey {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, canonical, .{}) catch return null;
-    return orderKey(value);
+fn canonicalKey(canonical: []const u8) ?OrderKey {
+    if (canonical.len >= 2 and canonical[0] == '"') return stringScalarKey(canonical[1 .. canonical.len - 1]);
+    return floatKey(std.fmt.parseFloat(f64, canonical) catch return null);
 }
 
-fn rangeInterval(a: Allocator, lower: ?[]const u8, upper: ?[]const u8) Interval {
-    const lo = if (lower) |v| canonicalKey(a, v) else null;
-    const hi = if (upper) |v| canonicalKey(a, v) else null;
+fn rangeInterval(lower: ?[]const u8, upper: ?[]const u8) Interval {
+    const lo = if (lower) |v| canonicalKey(v) else null;
+    const hi = if (upper) |v| canonicalKey(v) else null;
     if (lower != null and lo == null) return null;
     if (upper != null and hi == null) return null;
     if (lo == null and hi == null) return null;
@@ -2472,11 +2629,20 @@ fn intervalTuplesAlloc(a: Allocator, bases: []const Digest, interval: Interval) 
     if (interval) |iv| {
         if (iv.lo > iv.hi) return &.{};
         tag = iv.tag;
-        try coverBlocks(&blocks, a, iv.lo, iv.hi);
-        if (blocks.items.len == 1 and blocks.items[0].level >= root_level) blocks.items[0] = .{ .level = root_level, .prefix = 0 };
+        try coverBlocksLimited(&blocks, a, iv.lo, iv.hi, if (iv.include_numbers) max_interval_blocks - 2 else max_interval_blocks);
     } else try blocks.append(a, .{ .level = root_level, .prefix = 0 });
     var out = std.ArrayListUnmanaged(Digest).empty;
-    for (bases) |base| for (blocks.items) |block| try out.append(a, blockTuple(base, tag, block));
+    const include_numbers = interval != null and interval.?.include_numbers and blocks.items[0].level < root_level;
+    try out.ensureTotalCapacity(a, bases.len * (blocks.items.len + @as(usize, if (include_numbers) 2 else 0)));
+    for (bases) |base| {
+        for (blocks.items) |block| out.appendAssumeCapacity(blockTuple(base, tag, block));
+        if (include_numbers) {
+            // All numbers precede strings. Each number already touches
+            // exactly one of these two ancestors, including on older peers.
+            out.appendAssumeCapacity(blockTuple(base, 'n', .{ .level = 63, .prefix = 0 }));
+            out.appendAssumeCapacity(blockTuple(base, 'n', .{ .level = 63, .prefix = 1 }));
+        }
+    }
     std.mem.sort(Digest, out.items, {}, struct {
         fn lt(_: void, l: Digest, r: Digest) bool {
             return std.mem.lessThan(u8, &l, &r);
@@ -2494,8 +2660,15 @@ pub fn orderedTuplesAlloc(a: Allocator, bound: *const Bound, boundary: ?std.json
     if (intervalConjunct(source) != null) return bound.tuples;
     const bases = try equalityBasesAlloc(a, bound);
     var interval: Interval = null;
-    if (full) if (boundary) |b| if (orderKey(b)) |k| {
-        interval = if (order.descending) .{ .tag = k.tag, .lo = k.key, .hi = std.math.maxInt(u64) } else .{ .tag = k.tag, .lo = 0, .hi = k.key };
+    // Booleans and non-scalars tie by document key. A value-only block
+    // cannot narrow their boundary, so keep the equality root.
+    if (full) if (boundary) |b| if (scalarKey(b)) |k| {
+        if (k.tag != 'b') interval = .{
+            .tag = k.tag,
+            .lo = if (order.descending) k.key else 0,
+            .hi = if (order.descending) std.math.maxInt(u64) else k.key,
+            .include_numbers = k.tag == 's',
+        };
     };
     return intervalTuplesAlloc(a, bases, interval);
 }
@@ -2521,17 +2694,33 @@ fn rowIntervalTuplesAlloc(a: Allocator, source: *const Source, bases: []const Di
         .array => |array| array.items,
         else => (&value)[0..1],
     };
+    const prefix = if (intervalConjunct(source)) |j| source.conjuncts[j].op == .prefix else false;
     for (items) |item| {
-        const k = orderKey(item) orelse continue;
-        for (bases) |base| {
-            var level: u8 = 0;
-            while (level < root_level) : (level += 1) {
-                try out.append(a, blockTuple(base, k.tag, .{ .level = level, .prefix = k.key >> @intCast(level) }));
-                if (out.items.len > max_row_interval_tuples) return error.ContextBudgetExceeded;
-            }
+        const raw = orderKey(item) orelse switch (item) {
+            .number_string, .float => return error.ContextBudgetExceeded,
+            else => continue,
+        };
+        try appendAncestors(a, &out, bases, raw, root_level);
+        if (!prefix and item == .string) {
+            // Keep raw ancestors for persisted subscriptions. Only emit
+            // additional blocks below the first common ancestor.
+            const scalar = stringScalarKey(item.string);
+            const differing_bits = 64 - @clz(raw.key ^ scalar.key);
+            if (differing_bits != 0) try appendAncestors(a, &out, bases, scalar, differing_bits);
         }
     }
     return out.items;
+}
+
+fn appendAncestors(a: Allocator, out: *std.ArrayListUnmanaged(Digest), bases: []const Digest, k: OrderKey, levels: u8) !void {
+    const count = levels * bases.len;
+    if (out.items.len + count > max_row_interval_tuples) return error.ContextBudgetExceeded;
+    try out.ensureUnusedCapacity(a, count);
+    for (bases) |base| {
+        var level: u8 = 0;
+        while (level < levels) : (level += 1)
+            out.appendAssumeCapacity(blockTuple(base, k.tag, .{ .level = level, .prefix = k.key >> @intCast(level) }));
+    }
 }
 
 // Text and vector residuals are indexed too, with the same recall rule: a
@@ -2752,22 +2941,111 @@ pub fn bindAlloc(alloc: Allocator, config: *const Config, source_doc: std.json.V
 /// render as empty. Snapshot sources bind their parameters but subscribe to
 /// nothing.
 pub fn bindForKeyAlloc(alloc: Allocator, config: *const Config, doc_key: []const u8, source_doc: std.json.Value) Error!Bindings {
+    return bindSourcesAlloc(alloc, config.sources, &.{}, doc_key, source_doc, true);
+}
+
+/// Immutable declaration shared by a producer and its consumers. All
+/// slices live in the pinned catalog, including the parsed source data.
+/// The temporary JSON tree is released immediately after compilation.
+pub const BindingPlan = struct {
+    declaration: []const u8,
+    sources: []const Source,
+    specs: []const Digest,
+    config_digest: Digest,
+    /// Null requests the full row for opaque predicates or request templates.
+    input_roots: ?[]const []const u8 = null,
+
+    pub fn compile(arena: *std.heap.ArenaAllocator, scratch: Allocator, declaration: []const u8) Error!*const BindingPlan {
+        const a = arena.allocator();
+        // The nested arena's pages belong to the outer plan. Retain only
+        // the immutable slices, never an allocator pointing to the plan.
+        const config = try parseStored(scratch, a, declaration);
+        const specs = try a.alloc(Digest, config.sources.len);
+        for (config.sources, specs) |source, *spec| spec.* = source.specDigest();
+        const plan = try a.create(BindingPlan);
+        plan.* = .{
+            .declaration = declaration,
+            .sources = config.sources,
+            .specs = specs,
+            .config_digest = config.digest(),
+            .input_roots = try bindingRoots(a, config.sources),
+        };
+        return plan;
+    }
+
+    /// Preserve the entire first pointer component. Deeper components can
+    /// index arrays or contain literal dots and RFC 6901 escape sequences.
+    fn bindingRoots(a: Allocator, sources: []const Source) !?[]const []const u8 {
+        var roots = std.ArrayListUnmanaged([]const u8).empty;
+        for (sources) |source| {
+            if (source.tree.len != 0 or source.search.request.len != 0) return null;
+            for ([_][]const u8{ source.key_from, source.graph.start_from, source.search.text.pointer, source.search.vector_from }) |pointer| {
+                if (!try addRoot(a, &roots, pointer)) return null;
+            }
+            for (source.conjuncts) |c| {
+                if (!try addRoot(a, &roots, c.source_pointer)) return null;
+                inline for (.{ "gt", "gte", "lt", "lte" }) |name| {
+                    if (!try addRoot(a, &roots, @field(c.range, name).pointer)) return null;
+                }
+            }
+        }
+        return roots.items;
+    }
+
+    fn addRoot(a: Allocator, roots: *std.ArrayListUnmanaged([]const u8), pointer: []const u8) !bool {
+        if (pointer.len == 0) return true;
+        if (pointer[0] != '/') return false;
+        var tokens = std.mem.splitScalar(u8, pointer[1..], '/');
+        var buf: [max_pointer_bytes]u8 = undefined;
+        const root = unescapePointerToken(&buf, tokens.next().?) orelse return false;
+        for (roots.items) |name| if (std.mem.eql(u8, name, root)) return true;
+        if (roots.items.len == max_selective_fields) return false;
+        try roots.append(a, try a.dupe(u8, root));
+        return true;
+    }
+
+    /// Both the producer and its receipt must bind the same typed values.
+    /// Bindings own all resolved data, so drop the input before any host I/O.
+    pub fn bindRaw(self: *const BindingPlan, alloc: Allocator, doc_key: []const u8, raw: []const u8, comptime subscriptions: bool) !Bindings {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const doc = if (self.input_roots) |roots| try readFields(a, raw, roots, .roots) else try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        return bindSourcesAlloc(alloc, self.sources, self.specs, doc_key, doc, subscriptions);
+    }
+
+    pub fn bind(self: *const BindingPlan, alloc: Allocator, doc_key: []const u8, source_doc: std.json.Value) Error!Bindings {
+        return bindSourcesAlloc(alloc, self.sources, self.specs, doc_key, source_doc, true);
+    }
+
+    /// Receipt readers need only the bound values, never the Cartesian
+    /// product of subscription tuples or the referenced rows.
+    pub fn bindingDigestAlloc(self: *const BindingPlan, alloc: Allocator, doc_key: []const u8, source_doc: std.json.Value) Error!Digest {
+        var bindings = try bindSourcesAlloc(alloc, self.sources, self.specs, doc_key, source_doc, false);
+        defer bindings.deinit();
+        return bindings.digest();
+    }
+};
+
+fn bindSourcesAlloc(alloc: Allocator, sources: []const Source, specs: []const Digest, doc_key: []const u8, source_doc: std.json.Value, comptime subscriptions: bool) Error!Bindings {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const items = try a.alloc(Bound, config.sources.len);
-    for (config.sources, 0..) |*source, i| {
-        var bound = Bound{ .source = source, .spec = source.specDigest() };
+    const items = try a.alloc(Bound, sources.len);
+    for (sources, 0..) |*source, i| {
+        var bound = Bound{ .source = source, .spec = if (specs.len == 0) source.specDigest() else specs[i] };
         switch (source.kind) {
             .document => {
                 bound.key = try bindKey(a, source_doc, source.key_from);
-                if (bound.key) |key| bound.tuples = try oneTuple(a, documentTuple(bound.spec, key));
+                if (subscriptions) {
+                    if (bound.key) |key| bound.tuples = try oneTuple(a, documentTuple(bound.spec, key));
+                }
             },
             .graph => {
                 // A filter binds like a query (values and residual), but the
                 // traversal owns the subscriptions: its start, then every
                 // node it visits and every row it reaches.
-                if (source.conjuncts.len != 0 or source.tree.len != 0) try bindQuery(a, &bound, source_doc);
+                if (source.conjuncts.len != 0 or source.tree.len != 0) try bindQuery(a, &bound, source_doc, subscriptions);
                 bound.start = if (source.graph.start_from.len == 0)
                     (if (doc_key.len == 0) null else try a.dupe(u8, doc_key))
                 else
@@ -2775,14 +3053,14 @@ pub fn bindForKeyAlloc(alloc: Allocator, config: *const Config, doc_key: []const
                 bound.tuples = &.{};
                 bound.pivot = null;
                 if (bound.start) |start| {
-                    bound.tuples = try oneTuple(a, graphTuple(bound.spec, start));
+                    if (subscriptions) bound.tuples = try oneTuple(a, graphTuple(bound.spec, start));
                     var h = Sha256.init(.{});
                     hashField(&h, &bound.query_identity);
                     hashField(&h, start);
                     h.final(&bound.query_identity);
                 }
             },
-            .query => try bindQuery(a, &bound, source_doc),
+            .query => try bindQuery(a, &bound, source_doc, subscriptions),
             .search => {
                 const s = source.search;
                 if (s.request.len != 0) {
@@ -2858,7 +3136,7 @@ fn resolveOperand(a: Allocator, doc: std.json.Value, operand: Operand) !?[]const
     return try canonicalScalarAlloc(a, value);
 }
 
-fn bindQuery(a: Allocator, bound: *Bound, source_doc: std.json.Value) !void {
+fn bindQuery(a: Allocator, bound: *Bound, source_doc: std.json.Value, comptime subscriptions: bool) !void {
     const source = bound.source;
     const values = try a.alloc([]const []const u8, source.conjuncts.len);
     var residual = std.ArrayListUnmanaged(u8).empty;
@@ -2889,7 +3167,7 @@ fn bindQuery(a: Allocator, bound: *Bound, source_doc: std.json.Value) !void {
                     values[j] = list.items;
                 }
                 if (values[j].len == 0) bound.unsatisfiable = true;
-                try equality_sets.append(a, values[j]);
+                if (subscriptions) try equality_sets.append(a, values[j]);
             },
             .range => {
                 try residual.append(a, '{');
@@ -2962,7 +3240,7 @@ fn bindQuery(a: Allocator, bound: *Bound, source_doc: std.json.Value) !void {
     }
     hashField(&h, bound.residual);
     h.final(&bound.query_identity);
-    if (!bound.unsatisfiable) {
+    if (subscriptions and !bound.unsatisfiable) {
         const bases = try expandTuplesAlloc(a, bound.spec, equality_sets.items, max_set_values);
         if (plan.kind == .tokens) {
             const index_conjunct = source.conjuncts[plan.conjunct];
@@ -2987,7 +3265,7 @@ fn bindQuery(a: Allocator, bound: *Bound, source_doc: std.json.Value) !void {
                     if (c.range.gt.present()) lower = try resolveOperand(a, source_doc, c.range.gt);
                     if (c.range.lte.present()) upper = try resolveOperand(a, source_doc, c.range.lte);
                     if (c.range.lt.present()) upper = try resolveOperand(a, source_doc, c.range.lt);
-                    break :blk rangeInterval(a, lower, upper);
+                    break :blk rangeInterval(lower, upper);
                 },
                 .prefix => blk: {
                     const v = (try resolveOperand(a, source_doc, .{ .literal = if (c.literals.len != 0) c.literals[0] else "", .pointer = c.source_pointer })) orelse break :blk null;
@@ -3345,7 +3623,10 @@ pub fn residualMatches(alloc: Allocator, source: *const Source, residual_json: [
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, residual_json, .{}) catch return true;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, residual_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
     if (parsed != .object) return true;
     if (parsed.object.get("c")) |entries| if (entries == .array) {
         if (entries.array.items.len == source.conjuncts.len) for (source.conjuncts, entries.array.items) |c, entry| {
@@ -3398,7 +3679,8 @@ pub fn residualMatches(alloc: Allocator, source: *const Source, residual_json: [
     const bk = boundary.object.get("k") orelse return true;
     if (bk != .string) return true;
     const rv = resolveFieldPath(row, order.field);
-    return orderCompare(a, rv, key, bv, bk.string, order.descending) != .gt;
+    const candidate = try OrderValue.fromValue(a, rv);
+    return candidate.compare(key, try OrderValue.fromValue(a, bv), bk.string, order.descending) != .gt;
 }
 
 fn startsWith(haystack: []const u8, needle: []const u8) bool {
@@ -3474,19 +3756,51 @@ fn rangeMatches(a: Allocator, bounds: std.json.ObjectMap, value: std.json.Value)
     return false;
 }
 
-/// Sort order of (value, key): by value (missing values last), then key.
-/// Returns `.lt` when the first sorts before the second.
-pub fn orderCompare(a: Allocator, value: ?std.json.Value, key: []const u8, other: std.json.Value, other_key: []const u8, descending: bool) std.math.Order {
-    const missing_l = value == null or value.? == .null;
-    const missing_r = other == .null;
-    if (missing_l != missing_r) return if (missing_l) .gt else .lt;
-    if (!missing_l) {
-        const by_value = (scalarOrder(a, value.?, other) catch null) orelse .eq;
-        const directed = if (descending) by_value.invert() else by_value;
-        if (directed != .eq) return directed;
+/// Prepare the sort scalar once per candidate. String ordering uses canonical
+/// JSON bytes (including escapes) and numbers compare as f64. Mixed
+/// classes need a total order for both selection and invalidation. Numbers
+/// precede strings, then other values, then nulls in either direction.
+/// Within a class the document key breaks ties.
+pub const OrderValue = struct {
+    json: []const u8,
+    number: ?f64,
+
+    pub fn init(raw: []const u8) OrderValue {
+        return .{ .json = raw, .number = switch (raw[0]) {
+            '-', '0'...'9' => std.fmt.parseFloat(f64, raw) catch null,
+            else => null,
+        } };
     }
-    return std.mem.order(u8, key, other_key);
-}
+
+    const Kind = enum { number, string, other, missing };
+
+    fn kind(self: OrderValue) Kind {
+        return if (self.number != null) .number else switch (self.json[0]) {
+            '"' => .string,
+            'n' => .missing,
+            else => .other,
+        };
+    }
+
+    pub fn compare(l: OrderValue, key: []const u8, r: OrderValue, other_key: []const u8, descending: bool) std.math.Order {
+        const left = l.kind();
+        const right = r.kind();
+        if (left != right) return std.math.order(@backingInt(left), @backingInt(right));
+        const by_value = switch (left) {
+            .number => std.math.order(l.number.?, r.number.?),
+            .string => std.mem.order(u8, l.json, r.json),
+            .other, .missing => std.math.Order.eq,
+        };
+        if (by_value != .eq) return if (descending) by_value.invert() else by_value;
+        return std.mem.order(u8, key, other_key);
+    }
+
+    pub fn fromValue(a: Allocator, value: ?std.json.Value) !OrderValue {
+        if (value == null or value.? == .null) return init("null");
+        const scalar = (try canonicalScalarAlloc(a, value.?)) orelse return init("{}");
+        return init(scalar);
+    }
+};
 
 /// Record a top-N boundary (the last member) in a dependent's residual.
 pub fn withBoundaryAlloc(alloc: Allocator, residual: []const u8, boundary_value: ?std.json.Value, boundary_key: []const u8, full: bool) ![]u8 {
@@ -4000,6 +4314,111 @@ test "bindings resolve typed source values and subscription tuples" {
     const all = try unbound.allTuplesAlloc(alloc);
     defer alloc.free(all);
     try testing.expectEqual(@as(usize, 0), all.len);
+}
+
+test "context receipt bindings match producer values across live and snapshot sources" {
+    const a = testing.allocator;
+    var config = try parsePublicJson(a,
+        \\{"org":{"document":{"key_from":"/org"},"fields":["voice"]},
+        \\ "policies":{"query":{"filter_query":{"conjuncts":[
+        \\     {"field":"locale","terms":{"$source":"/langs"}},
+        \\     {"field":"n","range":{"gte":{"$source":"/since"}}}]}},"fields":["title"]},
+        \\ "cites":{"query":{"graph_queries":{"g":{"index":"refs","traverse":{"edge_types":["cites"],"max_depth":2,"max_fanout":5}}}},"fields":["title"],"max_documents":20},
+        \\ "related":{"query":{"vector":{"$source":"/v"},"vector_index":"dense","k":5},"fields":["title"]}}
+    , "");
+    defer config.deinit();
+    const stored = try config.canonicalJsonAlloc(a);
+    defer a.free(stored);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const plan = try BindingPlan.compile(&arena, a, stored);
+    try testing.expectEqual(config.digest(), plan.config_digest);
+    var first: Digest = undefined;
+    for ([_][]const u8{
+        "{\"org\":\"a\",\"langs\":[\"en\",\"fr\"],\"since\":1,\"v\":[0.1,0.2]}",
+        "{\"org\":\"a\",\"langs\":[\"fr\",\"en\",\"fr\"],\"since\":1,\"v\":[0.1,0.2],\"note\":42}",
+        "{\"org\":\"b\",\"langs\":[\"en\",\"fr\"],\"since\":1,\"v\":[0.1,0.2]}",
+        "{\"org\":\"a\",\"langs\":[\"en\"],\"since\":1,\"v\":[0.1,0.2]}",
+        "{\"org\":\"a\",\"langs\":[\"en\",\"fr\"],\"since\":2,\"v\":[0.1,0.2]}",
+        "{\"org\":\"a\",\"langs\":[\"en\",\"fr\"],\"since\":1,\"v\":[0.2,0.1]}",
+        "{}",
+    }, 0..) |raw, i| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        var producer = try bindForKeyAlloc(a, &config, "doc", parsed.value);
+        defer producer.deinit();
+        var pinned = try plan.bind(a, "doc", parsed.value);
+        defer pinned.deinit();
+        const digest = try plan.bindingDigestAlloc(a, "doc", parsed.value);
+        const padded = try std.mem.concat(a, u8, &.{ &@as([256]u8, @splat(' ')), raw });
+        defer a.free(padded);
+        var compact = try plan.bindRaw(a, "doc", padded, false);
+        defer compact.deinit();
+        try testing.expectEqual(digest, compact.digest());
+        try testing.expectEqual(pinned.digest(), digest);
+        try testing.expectEqual(producer.digest(), digest);
+        if (i == 0) first = digest;
+        try testing.expectEqual(i < 2, std.mem.eql(u8, &first, &digest));
+        const other = try plan.bindingDigestAlloc(a, "another", parsed.value);
+        try testing.expect(!std.mem.eql(u8, &other, &digest));
+    }
+}
+
+test "context projections validate skipped values and preserve exact field semantics" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pad = &@as([256]u8, @splat(' '));
+    const fields = &[_][]const u8{ "a.b", "a.c", "absent", "arr.0", "n", "obj", "obj.x", "z" };
+    const source = Source{ .name = "q", .kind = .query, .fields = fields, .read_fields = fields };
+    for ([_][]const u8{
+        pad ++ "{\"a\":{\"ignore\":[],\"b\":1.0,\"c\":false},\"arr\":[1],\"n\":null,\"obj\":{\"y\":2,\"x\":3},\"z\":\"\\n\"}",
+        pad ++ "{\"\\u0061\":{\"b\":1.2e5,\"c\":true},\"z\":\"\\\\\"}",
+        pad ++ "{\"a\":{\"\\u0062\":1,\"c\":\"\\u00e9\"},\"z\":-0.0}",
+        pad ++ "{\"a\":null,\"obj\":1,\"arr\":{\"0\":\"zero\"}}",
+        pad ++ "[{\"a\":{\"b\":1}}]",
+    }) |raw| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const selected = try readRow(a, &source, raw);
+        try testing.expectEqualStrings(try projectAlloc(a, parsed, fields), try projectAlloc(a, selected, fields));
+    }
+    try testing.expectError(error.DuplicateField, readRow(a, &source, pad ++ "{\"ignore\":{\"d\":0,\"\\u0064\":1}}"));
+    try testing.expectError(error.DuplicateField, readRow(a, &source, pad ++ "{\"z\":0,\"\\u007a\":1}"));
+    if (readRow(a, &source, pad ++ "{\"a\":{\"b\":1},\"ignore\":[1,]}")) |_| return error.ExpectedInvalidJson else |err| {
+        try testing.expect(err == error.SyntaxError or err == error.UnexpectedToken);
+    }
+}
+
+test "context receipt projection preserves escaped pointer roots and array indexes" {
+    const a = testing.allocator;
+    var config = try parsePublicJson(a,
+        \\{"d":{"document":{"key_from":"/a~1b.c/0/~0id"},"fields":["title"]},
+        \\ "q":{"query":{"filter_query":{"conjuncts":[{"field":"org","terms":{"$source":"/orgs"}},{"field":"n","range":{"gte":{"$source":"/a~1b.c/0/min"}}}]}},"fields":["title"]}}
+    , "");
+    defer config.deinit();
+    const stored = try config.canonicalJsonAlloc(a);
+    defer a.free(stored);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const plan = try BindingPlan.compile(&arena, a, stored);
+    try testing.expectEqual(@as(usize, 2), plan.input_roots.?.len);
+    const raw = "{\"\\u0061/b.c\":[{\"~id\":\"doc1\",\"min\":1}],\"orgs\":[\"b\",\"a\"],\"other\":\"" ++ &@as([512]u8, @splat('x')) ++ "\"}";
+    var full = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer full.deinit();
+    var expected = try plan.bind(a, "doc", full.value);
+    defer expected.deinit();
+    var producer = try plan.bindRaw(a, "doc", raw, true);
+    defer producer.deinit();
+    var receipt = try plan.bindRaw(a, "doc", raw, false);
+    defer receipt.deinit();
+    try testing.expectEqualStrings("doc1", producer.items[0].key.?);
+    try testing.expectEqual(expected.digest(), producer.digest());
+    try testing.expectEqual(expected.digest(), receipt.digest());
+    for (expected.items, producer.items) |want, got| {
+        try testing.expectEqualSlices(Digest, want.tuples, got.tuples);
+        try testing.expectEqualStrings(want.residual, got.residual);
+    }
+    try testing.expectError(error.DuplicateField, plan.bindRaw(a, "doc", &@as([256]u8, @splat(' ')) ++ "{\"ignored\":{\"x\":1,\"x\":2}}", true));
 }
 
 test "set membership bindings expand one tuple per bound value" {
@@ -4630,6 +5049,44 @@ test "interval subscriptions touch only dependents whose range can contain a val
     var low = try rowTuplesAlloc(alloc, &ordered.sources[0], ordered.sources[0].specDigest(), try parseValue(a, "{\"org\":\"o\",\"at\":10}"));
     defer low.deinit(alloc);
     try testing.expect(Hit.any(open_tuples, low.tuples));
+}
+
+test "every qualifying ordered value reaches its subscriber even with escapes and mixed JSON types" {
+    const alloc = testing.allocator;
+    var config = try parsePublicJson(alloc,
+        \\{"top":{"query":{"filter_query":{"field":"org","term":"o"},"order_by":{"field":"at","order":"asc"}},"fields":["t"],"max_documents":1}}
+    , "");
+    defer config.deinit();
+    var bindings = try bindTest(alloc, &config, "{}");
+    defer bindings.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bound = bindings.items[0];
+    var source = bound.source.*;
+    bound.source = &source;
+    const values = [_]std.json.Value{ .{ .string = "\n" }, .{ .string = "A" }, .{ .string = "A " }, .{ .string = "A\"" }, .{ .string = "z" }, .{ .integer = -1 }, .{ .float = 2.5 }, .{ .bool = false }, .{ .bool = true }, .{ .object = .empty }, .null };
+    for ([_]bool{ false, true }) |descending| {
+        source.order_by.?.descending = descending;
+        bound.spec = source.specDigest();
+        for (values) |boundary| {
+            const tuples = try orderedTuplesAlloc(a, &bound, boundary, true);
+            const residual = try withBoundaryAlloc(a, bound.residual, boundary, "k", true);
+            for (values) |value| {
+                var row = std.json.Value{ .object = .empty };
+                try row.object.put(a, "org", .{ .string = "o" });
+                try row.object.put(a, "at", value);
+                if (!try subscriberRelevant(a, bound.source, residual, "a", null, row, null)) continue;
+                var touched = try rowTuplesAlloc(alloc, bound.source, bound.spec, row);
+                defer touched.deinit(alloc);
+                if (touched == .all) continue;
+                const hit = found: for (tuples) |tuple| {
+                    for (touched.tuples) |t| if (std.mem.eql(u8, &tuple, &t)) break :found true;
+                } else false;
+                try testing.expect(hit);
+            }
+        }
+    }
 }
 
 test "dyadic cover is exact and bounded" {

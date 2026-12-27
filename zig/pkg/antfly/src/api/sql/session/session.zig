@@ -25,6 +25,7 @@ const connections = @import("connections.zig");
 const platform_time = @import("antfly_platform").time;
 
 pub const Coordinator = struct {
+    tenant_commit: ?*@import("../execution/tenant_block.zig").Commit = null,
     server: *http.ApiHttpServer,
     identity: *?http.AuthenticatedIdentity,
     context: operation.RequestContext,
@@ -302,13 +303,17 @@ pub const Coordinator = struct {
         const frozen = server.txn_sessions.getInfo(id) orelse return error.SqlTransactionNotActive;
         var authorization_arena = std.heap.ArenaAllocator.init(alloc);
         defer authorization_arena.deinit();
+        if (self.tenant_commit) |tenant| try tenant.bind(authorization_arena.allocator());
         var sql_scope = try @import("../execution/authorization_runtime.zig").TransactionScope.init(server, self.identity.*, self.context, authorization_arena.allocator(), request);
         defer if (sql_scope) |*authority_owner| authority_owner.deinit();
         if (!(try server.transactionRequestAuthorizedWithSql(self.identity.*, request, if (sql_scope) |*scope| scope else null))) return error.Forbidden;
         const commit_context = if (sql_scope) |*scope| scope.context() else self.context;
         const tables_view = try request.distributedTables(alloc);
         defer tables_view.deinit();
-        const tables = tables_view.tables;
+        const tables = if (self.tenant_commit != null)
+            try @import("../execution/tenant_block.zig").Commit.finalImages(authorization_arena.allocator(), tables_view.tables)
+        else
+            tables_view.tables;
         try server.validateCommitTablesAgainstSchema(self.context, tables);
         if (try server.validateCommitReadSet(request)) |conflict| {
             if (self.context.sql_command_fence != null) {
@@ -329,7 +334,8 @@ pub const Coordinator = struct {
         defer prepared.deinit();
         var proof_arena = std.heap.ArenaAllocator.init(alloc);
         defer proof_arena.deinit();
-        const signed = try server.signCurrentRowPolicyMutationParticipants(proof_arena.allocator(), prepared.tables, commit_context);
+        const participants = try server.signCurrentRowPolicyMutationParticipants(proof_arena.allocator(), prepared.tables, commit_context);
+        const signed = if (self.tenant_commit) |tenant| try tenant.seal(proof_arena.allocator(), participants) else participants;
         if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, id, signed, false);
         var plan = (server.txn_sessions.sealExecutionPlan(alloc, guard, signed) catch |err| switch (err) {
             error.SessionWriteOutcomeUnknown => return .{ .outcome = .unknown, .reconciliation_id = id },

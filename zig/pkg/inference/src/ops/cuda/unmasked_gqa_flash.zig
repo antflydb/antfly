@@ -1,0 +1,209 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Grouped-query flash attention for head widths 256 and 512
+//! (`unmasked_gqa_flash.cu`): token-major F32 queries, F16 key and value rows
+//! (contiguous or in 16-row pages), F32 output. Unmasked, every query row
+//! sees every key (a square segment, or query rows over a longer key span);
+//! causal, each row sees the keys up to its position, optionally the last
+//! `window` of them. The program is PTX for
+//! compute 8.0 (cp.async, ldmatrix, m16n8k16), so the driver compiles it for
+//! the device at load.
+
+const std = @import("std");
+const context = @import("context.zig");
+const driver = @import("driver.zig");
+const Buffer = @import("buffer.zig").DeviceBuffer;
+
+const Width = struct {
+    dim: usize,
+    entry: [:0]const u8,
+    /// Query rows (or row, head pairs) a CTA takes.
+    tile: usize,
+    threads: c_uint,
+    shared_bytes: usize,
+    /// Width 512 packs the query heads of a KV head into a CTA's rows.
+    packs_heads: bool,
+};
+
+pub const widths = [_]Width{
+    // Two stages of 32 key rows and 32 value rows, 264 halves a row.
+    .{ .dim = 256, .entry = "antfly_unmasked_gqa_flash_hd256_f16kv_f32", .tile = 128, .threads = 256, .shared_bytes = 2 * 2 * 32 * (256 + 8) * @sizeOf(u16), .packs_heads = false },
+    // Two stages of 16 key and 16 value rows of 520 halves, and the
+    // 2 x 4 partial score planes of 16 x 16 F32.
+    .{ .dim = 512, .entry = "antfly_unmasked_gqa_flash_hd512_f16kv_f32", .tile = 32, .threads = 256, .shared_bytes = 2 * 2 * 16 * (512 + 8) * @sizeOf(u16) + 2 * 4 * 256 * @sizeOf(f32), .packs_heads = true },
+};
+
+fn widthIndex(dim: usize) ?usize {
+    for (widths, 0..) |width, i| if (width.dim == dim) return i;
+    return null;
+}
+
+pub fn supported(major: i32, driver_version: i32, heads: usize, kv_heads: usize, dim: usize) bool {
+    return major >= 8 and driver_version >= 13000 and widthIndex(dim) != null and kv_heads != 0 and heads % kv_heads == 0 and
+        heads <= std.math.maxInt(u16);
+}
+
+pub const Module = struct {
+    module: driver.CUmodule = null,
+    functions: [widths.len]driver.CUfunction = @splat(null),
+    convert: driver.CUfunction = null,
+    calls: usize = 0,
+
+    pub fn deinit(self: *Module, ctx: *context.CudaContext) void {
+        if (self.module != null) {
+            ctx.makeCurrent() catch {};
+            _ = ctx.driver.fns.cuModuleUnload(self.module);
+            self.* = .{};
+        }
+    }
+
+    /// Head-major F32 rows [kv_heads][rows][width] into token-major F16 rows
+    /// of `kv_heads * width` at token row `first` of `dst`.
+    pub fn headMajorToTokenF16(self: *Module, ctx: *context.CudaContext, dst: Buffer, src: Buffer, rows: usize, kv_heads: usize, width: usize, first: usize) !void {
+        if (rows == 0) return;
+        if (width % 8 != 0 or kv_heads == 0 or rows > std.math.maxInt(u32) or first > std.math.maxInt(u32) - rows) return error.InvalidShape;
+        const count = try std.math.mul(usize, rows, kv_heads * width);
+        if (src.len < count * @sizeOf(f32) or dst.len < try std.math.mul(usize, first + rows, kv_heads * width * @sizeOf(u16)) or
+            (src.ptr | dst.ptr) % 16 != 0) return error.InvalidShape;
+        try ctx.makeCurrent();
+        try self.ensureModule(ctx);
+        if (self.convert == null) try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&self.convert, self.module, "antfly_head_major_f32_to_token_f16"));
+        var out = dst.ptr;
+        var in = src.ptr;
+        var n: u32 = @intCast(rows);
+        var h: u32 = @intCast(kv_heads);
+        var w: u32 = @intCast(width);
+        var f: u32 = @intCast(first);
+        var args = [_]?*anyopaque{ &out, &in, &n, &h, &w, &f };
+        const blocks: c_uint = @intCast(std.math.divCeil(usize, rows * width / 8, 256) catch unreachable);
+        try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(self.convert, blocks, @intCast(kv_heads), 1, 256, 1, 1, 0, ctx.stream, &args, null));
+        ctx.noteKernelLaunch();
+    }
+
+    fn ensureModule(self: *Module, ctx: *context.CudaContext) !void {
+        if (self.module != null) return;
+        var loaded: driver.CUmodule = null;
+        const image = @embedFile("unmasked_gqa_flash.ptx") ++ "\x00";
+        try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&loaded, image.ptr, 0, null, null));
+        self.module = loaded;
+    }
+
+    fn function(self: *Module, ctx: *context.CudaContext, index: usize) !driver.CUfunction {
+        try self.ensureModule(ctx);
+        if (self.functions[index] == null) {
+            var found: driver.CUfunction = null;
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&found, self.module, widths[index].entry.ptr));
+            // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8.
+            const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return error.CudaKernelUnavailable;
+            try ctx.driver.check(set_attribute(found, 8, @intCast(widths[index].shared_bytes)));
+            self.functions[index] = found;
+        }
+        return self.functions[index];
+    }
+
+    pub const Request = struct {
+        /// `rows` rows of `heads * dim` F32 values each.
+        out: Buffer,
+        q: Buffer,
+        /// Storage rows of `kv_heads * dim` F16 values: the logical key rows,
+        /// or 16-row pages named by `table`.
+        k: Buffer,
+        v: Buffer,
+        table: ?Buffer = null,
+        rows: usize,
+        keys: usize,
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        scale: f32,
+        /// Causal: query row r sits at position `query_offset + r` and sees
+        /// keys up to it, the last `window` of them when `window` is set.
+        causal: bool = false,
+        query_offset: usize = 0,
+        window: usize = 0,
+        /// Causal only: device u32s, a count then disjoint (first, end)
+        /// position pairs; a row inside a span also sees the span's later
+        /// rows (an image's soft tokens attending to each other).
+        spans: ?Buffer = null,
+    };
+
+    /// Returns false when the device or the geometry is not supported,
+    /// before any launch.
+    pub fn run(self: *Module, ctx: *context.CudaContext, r: Request) !bool {
+        if (!supported(ctx.info.compute_major, ctx.info.driver_version, r.heads, r.kv_heads, r.dim) or r.rows == 0 or r.keys == 0) return false;
+        const index = widthIndex(r.dim).?;
+        const width = widths[index];
+        const pairs = try std.math.mul(usize, r.rows, r.heads / r.kv_heads);
+        if (pairs > std.math.maxInt(u32) or r.keys > std.math.maxInt(u32) or !std.math.isFinite(r.scale) or
+            r.query_offset > std.math.maxInt(u32) - r.rows or r.window > std.math.maxInt(u32)) return error.InvalidShape;
+        if (r.causal and r.query_offset + r.rows > r.keys) return error.InvalidShape;
+        const row_bytes = r.kv_heads * r.dim * @sizeOf(u16);
+        const query_bytes = try std.math.mul(usize, try std.math.mul(usize, r.rows, r.heads * r.dim), @sizeOf(f32));
+        const capacity = @min(r.k.len, r.v.len) / row_bytes;
+        if (r.table) |table| {
+            if (table.len < (std.math.divCeil(usize, r.keys, 16) catch unreachable) * @sizeOf(u32) or table.ptr % 4 != 0) return error.InvalidShape;
+        } else if (capacity < r.keys) return error.InvalidShape;
+        if (r.out.len < query_bytes or r.q.len < query_bytes or capacity == 0 or
+            (r.q.ptr | r.k.ptr | r.v.ptr | r.out.ptr) % 16 != 0) return error.InvalidShape;
+        try ctx.makeCurrent();
+        const entry = try self.function(ctx, index);
+        var output = r.out.ptr;
+        var query = r.q.ptr;
+        var key = r.k.ptr;
+        var value = r.v.ptr;
+        var table: driver.CUdeviceptr = if (r.table) |t| t.ptr else 0;
+        var rows_capacity: u32 = @intCast(@min(capacity, std.math.maxInt(u32)));
+        var n: u32 = @intCast(r.rows);
+        var m: u32 = @intCast(r.keys);
+        var h: u32 = @intCast(r.heads);
+        var kvh: u32 = @intCast(r.kv_heads);
+        var s = r.scale;
+        var offset: u32 = @intCast(r.query_offset);
+        var window: u32 = @intCast(r.window);
+        var causal: u32 = @intFromBool(r.causal);
+        if (r.spans) |spans| if (!r.causal or spans.len < @sizeOf(u32) or spans.ptr % 4 != 0) return error.InvalidShape;
+        var spans: driver.CUdeviceptr = if (r.spans) |b| b.ptr else 0;
+        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans };
+        const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
+        const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
+        try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(entry, grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));
+        ctx.noteKernelLaunch();
+        self.calls += 1;
+        return true;
+    }
+};
+
+test "unmasked GQA flash attention takes widths 256 and 512 on compute 8.0 with CUDA 13 drivers" {
+    try std.testing.expect(supported(12, 13020, 16, 4, 256));
+    try std.testing.expect(supported(12, 13020, 16, 2, 512));
+    try std.testing.expect(widths[1].shared_bytes <= 99 * 1024);
+    try std.testing.expect(supported(8, 13000, 8, 8, 256));
+    try std.testing.expect(!supported(7, 13020, 16, 4, 256));
+    try std.testing.expect(!supported(12, 12900, 16, 4, 256));
+    try std.testing.expect(!supported(12, 13020, 16, 4, 128));
+    try std.testing.expect(!supported(12, 13020, 16, 3, 256));
+}
+
+test "unmasked GQA flash attention artifact matches its CUDA source" {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(@embedFile("unmasked_gqa_flash.cu"), &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const artifact = @embedFile("unmasked_gqa_flash.ptx");
+    const marker = "// source-sha256: ";
+    const offset = std.mem.indexOf(u8, artifact, marker) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(&hex, artifact[offset + marker.len ..][0..64]);
+    try std.testing.expect(std.mem.indexOf(u8, artifact, ".version 9.0") != null);
+}

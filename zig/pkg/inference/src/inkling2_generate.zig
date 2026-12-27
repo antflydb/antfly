@@ -106,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
     const load_start = platform.time.monotonicNs();
     var model = try decoder.Decoder.load(allocator, &ctx, &source, .{
         .pack_attention_weights = fast_matvec,
-        .attention_pack_mode = if (int8_attention) .int8 else .lossless_bf16,
+        .attention_pack_mode = if (int8_attention) .int8 else decoder.Decoder.servingAttentionPackMode(),
         .prepare_greedy = true,
         .retain_raw_head = draft_enabled,
         .quantized_expert_activations = quantized_experts,

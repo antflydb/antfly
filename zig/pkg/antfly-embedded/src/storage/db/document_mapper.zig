@@ -4711,8 +4711,18 @@ fn stringifyWithoutSpecialFieldsAllocImpl(alloc: Allocator, object: std.json.Obj
     return try writer.toOwnedSlice();
 }
 
+pub const TopLevelFieldSet = std.StringArrayHashMapUnmanaged(void);
+
 pub fn stripTopLevelFieldsAlloc(alloc: Allocator, data: []const u8, fields: []const []const u8) !?[]u8 {
-    if (fields.len == 0) return try alloc.dupe(u8, data);
+    return stripSelectedFieldsAlloc(alloc, data, FieldList{ .names = fields });
+}
+
+pub fn stripIndexedTopLevelFieldsAlloc(alloc: Allocator, data: []const u8, fields: *const TopLevelFieldSet) !?[]u8 {
+    return stripSelectedFieldsAlloc(alloc, data, fields);
+}
+
+fn stripSelectedFieldsAlloc(alloc: Allocator, data: []const u8, fields: anytype) !?[]u8 {
+    if (fields.count() == 0) return try alloc.dupe(u8, data);
     fast_path: {
         const stripped = stripTopLevelFieldsRawFastAlloc(alloc, data, fields) catch |err| switch (err) {
             error.UnsupportedSparseFastPath => break :fast_path,
@@ -4729,19 +4739,21 @@ pub fn stripTopLevelFieldsAlloc(alloc: Allocator, data: []const u8, fields: []co
     if (parsed.value != .object) return try alloc.dupe(u8, data);
 
     var value = std.json.Value{ .object = std.json.ObjectMap.empty };
-    defer freeJsonValue(alloc, &value);
+    // The parse tree stays alive through serialization. Borrow its entries
+    // so failed insertions only need to unwind the new map.
+    defer value.object.deinit(alloc);
 
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
-        if (containsTopLevelField(fields, entry.key_ptr.*)) continue;
-        try value.object.put(alloc, try alloc.dupe(u8, entry.key_ptr.*), try cloneJsonValue(alloc, entry.value_ptr.*));
+        if (fields.contains(entry.key_ptr.*)) continue;
+        try value.object.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
     }
 
     if (value.object.count() == 0) return null;
     return try std.json.Stringify.valueAlloc(alloc, value, .{});
 }
 
-fn stripTopLevelFieldsRawFastAlloc(alloc: Allocator, data: []const u8, fields: []const []const u8) !?[]u8 {
+fn stripTopLevelFieldsRawFastAlloc(alloc: Allocator, data: []const u8, fields: anytype) !?[]u8 {
     var pos: usize = 0;
     skipJsonWhitespace(data, &pos);
     if (pos >= data.len or data[pos] != '{') return try alloc.dupe(u8, data);
@@ -4770,7 +4782,7 @@ fn stripTopLevelFieldsRawFastAlloc(alloc: Allocator, data: []const u8, fields: [
         try skipRawJsonValue(data, &pos);
         const entry_end = pos;
 
-        if (containsTopLevelField(fields, field)) {
+        if (fields.contains(field)) {
             removed_any = true;
         } else {
             if (wrote_any) try out.append(alloc, ',');
@@ -4805,12 +4817,18 @@ fn stripTopLevelFieldsRawFastAlloc(alloc: Allocator, data: []const u8, fields: [
     return try out.toOwnedSlice(alloc);
 }
 
-fn containsTopLevelField(fields: []const []const u8, field: []const u8) bool {
-    for (fields) |item| {
-        if (std.mem.eql(u8, item, field)) return true;
+const FieldList = struct {
+    names: []const []const u8,
+
+    fn count(self: FieldList) usize {
+        return self.names.len;
     }
-    return false;
-}
+
+    fn contains(self: FieldList, field: []const u8) bool {
+        for (self.names) |item| if (std.mem.eql(u8, item, field)) return true;
+        return false;
+    }
+};
 
 fn cloneJsonValue(alloc: Allocator, value: std.json.Value) !std.json.Value {
     return switch (value) {

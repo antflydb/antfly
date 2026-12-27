@@ -376,7 +376,15 @@ pub const LoadedMultiStageReader = struct {
     }
 
     pub fn read(self: *LoadedMultiStageReader, image_data: []const u8, options: reader_types.ReadOptions) !reader_types.Result {
-        return takeResult(try self.pipeline.runWithControl(image_data, options.execution_control));
+        // Borrow the detector only for this call. The resident reader can
+        // concurrently run normal recognition without any model mutation.
+        var view = self.pipeline;
+        if (options.task == .detect) {
+            view.recognizer = null;
+            view.layout = null;
+            view.order = null;
+        }
+        return takeResult(try view.runWithControl(image_data, options.execution_control));
     }
 
     fn takeResult(value: multistage_ocr.MultiStageOCRResult) !reader_types.Result {
@@ -388,6 +396,7 @@ pub const LoadedMultiStageReader = struct {
         for (result.regions, regions) |region, *output| output.* = .{
             .text = region.text,
             .bbox = region.bbox,
+            .polygon = if (region.polygon.len != 0) region.polygon else null,
             .confidence = @floatCast(if (region.rec_confidence != 0) region.rec_confidence else region.confidence),
             .label = region.label,
             .coordinate_space = .image_pixels_top_left,
@@ -507,9 +516,9 @@ fn loadPostProcessor(stage: metadata_mod.StageMetadata) !multistage_ocr.Detectio
     const kind = stage.post_processor orelse return error.InvalidMetadata;
     if (std.mem.eql(u8, kind, "db")) {
         return .{ .db = .{
-            .threshold = 0.3,
-            .box_threshold = 0.5,
-            .unclip_ratio = 1.5,
+            .threshold = stage.threshold,
+            .box_threshold = stage.box_threshold,
+            .unclip_ratio = stage.unclip_ratio,
             .min_box_area = 10,
         } };
     }
@@ -531,6 +540,7 @@ fn loadStagePreprocessConfig(
     stage_kind: StageKind,
 ) !multistage_ocr.PreprocessConfig {
     var config = defaultPreprocessConfig(stage_kind);
+    config.bgr = stage.bgr;
     var loaded_stage_preprocessor = false;
 
     if (stage.processor_dir) |processor_dir| {

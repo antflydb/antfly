@@ -415,6 +415,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     }
 
     const lib_api_auth_default_filters = [_][]const u8{
+        "durable external destinations",
         "trusted principal table operations",
         "trusted principal replication grants",
         "storage migration job observation preserves admitted and unpublished catalog state",
@@ -1398,6 +1399,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
             "global lists rebuild",
+            "remote group query",
             "requiresCoordinatorFusion gates",
             "graphRetrieverFusionRequest widens",
             "union requests keep the coordinator window",
@@ -1474,6 +1476,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "simple vector shard request lowers to vector worker envelope",
             "api http client forwards internal query controls and maps remote timeout",
             "api http client encodes lookup route and query components",
+            "remote credential-filtered lookup requires owner acknowledgement",
             "api http client preserves remote storage read contention",
             "api http client preserves stale hierarchy cursor conflicts",
             "api http client preserves storage read contention across group read endpoints",
@@ -2122,6 +2125,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned table write source runtime status serves cached snapshot during active same-table work",
             "provisioned table write source runtime status still serves unrelated table snapshot while source mutex is busy",
             "provisioned table write source best effort publish does not advertise lock contention as an empty table",
+            "hosted repair defers work without draining replay on a resumed page",
             "hosted repair observes a real terminal shard without dispatching it",
             "hosted repair dispatch reaches a later shard with document replay parked",
             "hosted backup forwarding preserves external io authority",
@@ -2589,7 +2593,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_owner_lifecycle_test_mod.addImport("usermgr_storage", sql_owner_usermgr_storage);
     const graph_trigger_public_filters: []const []const u8 = &.{ "mounted PostgreSQL original trigger attachment replacement and retirement preserve default statement semantics across native cold restart", "mounted PostgreSQL original ordinary trigger supersessions preserve events predicates arguments and cold activation", "mounted ordinary single owner graph transforms remain available without trigger state or preparation grants across cold restart", "mounted raw trigger transforms FK cascades and graph effects share RLS constraints one atomic decision and cold no refire", "mounted coordinated graph rows use genuine trigger absence RLS atomicity lost replies and cold prepared image replay", "mounted default dynamic document graph transactions coalesce once enforce credential filters and recover exact cold images", "mounted trigger logical relation identity survives TRUNCATE cold restart and fresh same-name CREATE gets a new identity", "mounted SQL original canonical MATCH", "mounted SQL graph joined hits" };
     const native_explicit_pk_filters: []const []const u8 = &.{ "mounted native explicit primary key command stages unique admission after real activation and preserves rollback and cold commit", "SQL relation lifetime native frozen lock delivery reaches the receiving owner before ABORT fallback" };
-    const extension_original_filters: []const []const u8 = &.{ "postgres executor registration map failure preserves caller ownership and frees allocated wrapper", "API owned foreign registry publishes one complete lazy factory and releases every failed allocation", "API concurrent foreign registry initialization shares one process owner", "SQL extension native adapter preserves control rejection identities and owned cold receipts", "mounted SQL extension originals own real WASM members and retain exact lifecycle outcomes across cold restart", "SQL WASM statement shares actual immutable modules across exports and retains one bounded reservation", "SQL WASM typed callable JSON preserves null exact numbers arrays temporal and range domains", "wasmtime SQL statement retains verified compiled pure module and rejects artifact import and type substitutions" };
+    const extension_original_filters: []const []const u8 = &.{ "postgres executor registration map failure preserves caller ownership and frees allocated wrapper", "API owned foreign registry publishes one complete lazy factory and releases every failed allocation", "API concurrent foreign registry initialization shares one process owner", "SQL extension native adapter preserves control rejection identities and owned cold receipts", "mounted SQL extension originals own real WASM members and retain exact lifecycle outcomes across cold restart", "SQL WASM statement shares actual immutable modules across exports and retains one bounded reservation", "SQL WASM typed callable JSON preserves null exact numbers arrays temporal and range domains", "wasmtime SQL statement retains verified compiled pure module and rejects artifact import and type substitutions", "wasmtime SQL statement releases valid result buffers on copy failure" };
     // The step selects these at runtime, so the binary must also compile them.
     const preparation_authority_filters: []const []const u8 = &.{ "dedicated SQL preparation", "default auth disabled SQL owner grants", "restored and created trigger functions", "SQL temporary creation requires preparation authority", "SQL owner minter selection" };
     const mounted_trigger_restore_filters: []const []const u8 = &.{"mounted public independent and cohort trigger restores cross genuine metadata realms through explicit immutable function mappings and cold restart"};
@@ -2640,6 +2644,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants",
             "SQL privileges integrity normalization preserves admitted intent and discovered native participants",
             "SQL privileges integrity proof caches remain bound to their admission authority",
+            "SQL privileges legacy policy owners require a matching forward identity",
             "mounted SQL original role defaults retain old logins admit future defaults and recover cold connections",
             "mounted SQL original database defaults",
             "SQL database defaults read authority",
@@ -3001,7 +3006,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_authorization_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{"mounted SQL original authorization preserves PostgreSQL matrices credential caps filtered mutations and cold revocation"});
     sql_authorization_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-authorization-test", "Run original SQL authorization through native HTTP and cold catalog recovery").dependOn(&sql_authorization_run.step);
-    const sql_privileges_runtime_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL privileges staged intent survives private recovery without public injection or native authority loss", "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants", "SQL privileges integrity normalization preserves admitted intent and discovered native participants", "SQL privileges integrity proof caches remain bound to their admission authority" });
+    const sql_privileges_runtime_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL privileges staged intent survives private recovery without public injection or native authority loss", "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants", "SQL privileges integrity normalization preserves admitted intent and discovered native participants", "SQL privileges integrity proof caches remain bound to their admission authority", "SQL privileges legacy policy owners require a matching forward identity" });
     sql_privileges_runtime_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-privileges-runtime-test", "Verify SQL authorization staging and private recovery contracts").dependOn(&sql_privileges_runtime_run.step);
     const sql_maintenance_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "mounted SQL original maintenance preserves all owners rows authorization and cold progress", "SQL statistics cache cannot start owner work after native read admission" });

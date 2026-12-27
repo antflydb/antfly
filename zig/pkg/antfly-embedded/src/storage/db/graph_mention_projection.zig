@@ -29,6 +29,9 @@ pub fn writesAlloc(a: std.mem.Allocator, index: []const u8, document: []const u8
         else => return a.alloc(types.GraphEdgeWrite, 0),
     };
     defer resolved.deinit();
+    const domains = @import("resolver_domain.zig");
+    const binding = try domains.bind(scratch, config.candidate_key_prefix, config.key_template, document);
+    for (resolved.entities) |entity| try domains.validateEntity(binding.prefix, config.table, entity);
     var extracted = if (extraction) |value| resolver.parseExtractionEntities(scratch, value) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,

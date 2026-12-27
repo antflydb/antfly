@@ -3178,7 +3178,7 @@ fn cudaFlashPrefillQ16Schedule(head_dim: u16) KernelSchedule {
     schedule.attention_query_heads_per_kv_head = if (head_dim == 256) 2 else 8;
     schedule.attention_required_compute_major = 12;
     schedule.attention_required_compute_minor = 1;
-    schedule.attention_query_length_policy = .paged_f16_q2_to_2048_4k;
+    schedule.attention_query_length_policy = .paged_f16_q2_to_2048_256k;
     return schedule;
 }
 
@@ -4653,7 +4653,7 @@ pub fn validateGeneratedArtifactRegistry() !void {
                             return error.GeneratedArtifactScheduleInvalid;
                         }
                     } else if (op.kind == .prefill_flash) {
-                        const q16 = op.schedule.attention_query_length_policy == .paged_f16_q2_to_2048_4k;
+                        const q16 = op.schedule.attention_query_length_policy == .paged_f16_q2_to_2048_256k;
                         const wide = q16 or op.schedule.attention_query_length_policy == .paged_f16_q2_to_8192_128k_v2;
                         if (op.schedule.threads_per_threadgroup != cuda_renderer.generated_flash_prefill_threads or
                             op.schedule.attention_serial_threads_per_threadgroup != 0 or
@@ -5076,7 +5076,7 @@ fn renderCudaAttentionSource(comptime kind: cuda_renderer.AttentionKernelKind) [
 fn renderCudaFlashPrefillSource(comptime kind: cuda_renderer.FlashPrefillKernelKind) []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(50_000_000);
-        var buf: [1 << 17]u8 = undefined;
+        var buf: [1 << 18]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
         const rendered = cuda_renderer.renderFlashPrefillKernel(fba.allocator(), cuda_renderer.flashPrefillPlanFor(kind)) catch
             @compileError("CUDA renderFlashPrefillKernel failed for " ++ @tagName(kind));
@@ -12675,7 +12675,7 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expect(!std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_ENABLE_DECODE_GQA_FLASH"));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_metal_decode_gqa_split_eligible("));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_metal_encode_decode_gqa_split_dispatch("));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params->q_len, params->num_kv_heads, launch->params.split_count)"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params->q_len, launch->shared_heads != 0u ? params->num_heads / launch->shared_heads : launch->head_split ? params->num_heads : params->num_kv_heads, launch->params.split_count)"));
     // One ABI macro supplies each binding to both original entry-point pairs.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_lightonocr3_gqa_split_stage)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_lightonocr3_gqa_split_reduce)"));

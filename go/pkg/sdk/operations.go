@@ -648,6 +648,8 @@ func (e *SQLExecutionError) Error() string {
 }
 
 // ExecuteSQL executes one statement without retrying ambiguous mutations.
+// Check MutationOutcome before relying on visibility. A known commit can
+// return successfully with committed_pending or committed_repair_required.
 // Result cells remain json.RawMessage so arbitrary JSON numbers retain precision.
 func (c *AntflyClient) ExecuteSQL(ctx context.Context, request SQLRequest) (*SQLResponse, error) {
 	resp, err := c.client.ExecuteSQL(ctx, request)
@@ -756,16 +758,43 @@ func validSQLCatalogReceipt(receipt SQLCatalogOperationReceipt) bool {
 }
 
 func readSQLResourceResponse(resp *http.Response) ([]byte, error) {
+	return readSQLBody(resp, false)
+}
+
+func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		body, truncated, err := readLimitedBody(resp.Body, maxErrorResponseBytes)
+		pending := acceptPending && resp.StatusCode == http.StatusAccepted
+		limit := int64(maxErrorResponseBytes)
+		if pending {
+			limit = 16 << 20
+		}
+		body, truncated, err := readLimitedBody(resp.Body, limit)
 		if err != nil {
 			return nil, fmt.Errorf("reading SQL diagnostic: %w", err)
 		}
 		var diagnostic SQLDiagnostic
-		var result SQLResponse
-		if !truncated && json.Unmarshal(body, &result) == nil && validSQLCatalogReceipt(result.CatalogReceipt) {
-			receipt := result.CatalogReceipt
+		// Inspect only the outcome here. A pending response can contain a
+		// large result set, which parseSQLResponse decodes once on success.
+		var outcome struct {
+			Mutation oapi.SQLMutationOutcome     `json:"mutation_outcome"`
+			Receipt  *SQLCatalogOperationReceipt `json:"catalog_receipt"`
+		}
+		decoded := !truncated && json.Unmarshal(body, &outcome) == nil
+		hasReceipt := decoded && outcome.Receipt != nil && validSQLCatalogReceipt(*outcome.Receipt)
+		if pending && decoded && (outcome.Mutation == oapi.SQLMutationOutcomeCommittedPending || outcome.Mutation == oapi.SQLMutationOutcomeCommittedRepairRequired) {
+			if outcome.Receipt == nil || hasReceipt && outcome.Receipt.State == "committed" {
+				return body, nil
+			}
+			if !hasReceipt {
+				return nil, errors.New("invalid catalog receipt for pending SQL mutation")
+			}
+		}
+		if int64(len(body)) > maxErrorResponseBytes {
+			return nil, fmt.Errorf("executing SQL: HTTP %d with oversized diagnostic", resp.StatusCode)
+		}
+		if hasReceipt {
+			receipt := *outcome.Receipt
 			diagnostic = receipt.Diagnostic
 			if len(diagnostic.Code) != 5 || diagnostic.Message == "" {
 				diagnostic = SQLDiagnostic{Code: "40003", Message: "SQL catalog outcome is unknown; observe the recovery token without replaying DDL", Retryable: false}
@@ -789,7 +818,7 @@ func readSQLResourceResponse(resp *http.Response) ([]byte, error) {
 }
 
 func parseSQLResponse(resp *http.Response) (*SQLResponse, error) {
-	body, err := readSQLResourceResponse(resp)
+	body, err := readSQLBody(resp, true)
 	if err != nil {
 		return nil, err
 	}

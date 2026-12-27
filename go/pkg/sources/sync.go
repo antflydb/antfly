@@ -80,7 +80,17 @@ func IdentityKey(sourceID, namespace, relativeKey, providerID string) (string, e
 		return "", fmt.Errorf("invalid source record identity")
 	}
 	digest := sha256.Sum256([]byte(namespace + "/" + relativeKey))
-	return RecordPrefix(sourceID) + hex.EncodeToString(digest[:]), nil
+	prefix := RecordPrefix(sourceID)
+	if domain, shared := strings.CutPrefix(namespace, "knowledge/v1/"); shared {
+		if len(domain) != 64 || strings.ToLower(domain) != domain {
+			return "", fmt.Errorf("invalid shared domain key")
+		}
+		if _, err := hex.DecodeString(domain); err != nil {
+			return "", fmt.Errorf("invalid shared domain key")
+		}
+		prefix += "k1/" + domain + "/"
+	}
+	return prefix + hex.EncodeToString(digest[:]), nil
 }
 
 // LegacyNamespace derives the one namespace that reproduces sourceID's

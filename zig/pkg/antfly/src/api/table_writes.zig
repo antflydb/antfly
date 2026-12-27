@@ -877,6 +877,10 @@ fn mergeDocumentArtifactTableReprocessResult(
     group_id: ?u64,
     src: db_mod.types.DocumentArtifactTableReprocessResult,
 ) !void {
+    if (src.review_preview) |preview| {
+        if (dst.review_preview == null) dst.review_preview = .{};
+        inline for (comptime std.meta.fieldNames(db_mod.types.ReviewPreview)) |f| @field(dst.review_preview.?, f) += @field(preview, f);
+    }
     dst.scanned += src.scanned;
     dst.reprocessed += src.reprocessed;
     dst.skipped += src.skipped;
@@ -926,6 +930,14 @@ fn mergeDocumentArtifactTableReprocessResult(
     }
 }
 
+// Catalog spans have an exclusive end. Artifact scans include their
+// upper bound, including when it is the first key of the next shard.
+fn resolveArtifactGroups(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) ![]u64 {
+    const end = if (req.to_key.len == 0) "" else try std.mem.concat(alloc, u8, &.{ req.to_key, "\x00" });
+    defer if (end.len != 0) alloc.free(end);
+    return resolveCatalogGroupsEventually(alloc, catalog, table_name, req.from_key, end, 5 * std.time.ns_per_s, 10);
+}
+
 fn documentArtifactReprocessRequestForCursor(
     req: db_mod.types.DocumentArtifactTableReprocessRequest,
     cursor: db_mod.types.DocumentArtifactReprocessShardResume,
@@ -935,6 +947,7 @@ fn documentArtifactReprocessRequestForCursor(
         .resume_from_key = true,
         .to_key = req.to_key,
         .selection = req.selection,
+        .reasons = req.reasons,
         .limit = if (cursor.limit != 0) cursor.limit else req.limit,
     };
 }
@@ -1228,6 +1241,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         limit: u32 = 0,
     };
     const RemoteResult = struct {
+        review_preview: ?db_mod.types.ReviewPreview = null,
         reprocess: ?[]const u8 = null,
         reprocess_status: ?[]const u8 = null,
         artifact_name: ?[]const u8 = null,
@@ -1252,8 +1266,10 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         if (failures.len > 0) alloc.free(failures);
     }
     for (parsed.value.failures, failures) |remote, *out| {
+        const key = try alloc.dupe(u8, remote.key);
+        errdefer alloc.free(key);
         out.* = .{
-            .key = try alloc.dupe(u8, remote.key),
+            .key = key,
             .error_code = try alloc.dupe(u8, remote.error_code),
         };
         initialized += 1;
@@ -1278,6 +1294,7 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
     }
 
     return .{
+        .review_preview = parsed.value.review_preview,
         .scanned = parsed.value.scanned,
         .reprocessed = parsed.value.reprocessed,
         .skipped = parsed.value.skipped,
@@ -22277,7 +22294,12 @@ pub const ProvisionedTableWriteSource = struct {
             return;
         };
         if (self.local_write_source) |source_override| {
-            if ((try source_override.batchGroupLocal(alloc, group.group_id, table_name, groupBatchRequest(group, req))) == null) return error.TableNotFound;
+            const local_req = groupBatchRequest(group, req);
+            const applied = if (self.documentBatchAdmission(group, local_req))
+                try source_override.foregroundDocumentBatch(alloc, group.group_id, table_name, local_req, cancellation)
+            else
+                try source_override.batchGroupLocal(alloc, group.group_id, table_name, local_req);
+            if (applied == null) return error.TableNotFound;
             return;
         }
         if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
@@ -22506,11 +22528,22 @@ pub const ProvisionedTableWriteSource = struct {
     fn documentBatchAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch, req: db_mod.types.BatchRequest) bool {
         const local_route = group.route_fence != null and group.route_fence.?.route.execution == .native_local;
         if ((!local_route and self.raft_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
-            req.writes.len == 0 or req.sync_level != .write) return false;
+            !isPlainDocumentBatch(req)) return false;
+        const owner = (if (local_route) self.groupLocalWriteSource() else self.local_write_source) orelse return false;
+        if (!owner.shares_group_owner_with_reads) return false;
+        return if (owner.vtable.concurrent_document_batches) |check| check(owner.ptr) else false;
+    }
+
+    pub fn isPlainDocumentBatch(req: db_mod.types.BatchRequest) bool {
+        if (req.writes.len == 0 or req.sync_level != .write) return false;
         // Only the ordinary public write shape can overlap. New private
         // controls automatically fall back to serialized operation admission.
+        // Single-group HTTP commits set reject_graph_transform_projections
+        // even for plain inserts. Preserve it on the request. Any actual
+        // transforms, graph operations or other controls still disqualify it.
         inline for (comptime std.meta.fieldNames(db_mod.types.BatchRequest)) |name| {
             if (comptime !std.mem.eql(u8, name, "writes") and !std.mem.eql(u8, name, "timestamp_ns") and
+                !std.mem.eql(u8, name, "reject_graph_transform_projections") and
                 !std.mem.eql(u8, name, "sync_level") and !std.mem.eql(u8, name, "row_policy_database") and
                 !std.mem.eql(u8, name, "row_policy_principal_proof") and !std.mem.eql(u8, name, "row_policy_admitted_at_seconds"))
             {
@@ -22522,9 +22555,7 @@ pub const ProvisionedTableWriteSource = struct {
                 }
             }
         }
-        const owner = (if (local_route) self.groupLocalWriteSource() else self.local_write_source) orelse return false;
-        if (!owner.shares_group_owner_with_reads) return false;
-        return if (owner.vtable.concurrent_document_batches) |check| check(owner.ptr) else false;
+        return true;
     }
 
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
@@ -25340,18 +25371,11 @@ pub const ProvisionedTableWriteSource = struct {
                 var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         } else {
-            const group_ids = try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
+            const group_ids = try resolveArtifactGroups(alloc, self.catalog, table_name, req);
             defer alloc.free(group_ids);
             if (group_ids.len == 0) return null;
 
@@ -25359,6 +25383,7 @@ pub const ProvisionedTableWriteSource = struct {
                 var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, req)) orelse continue;
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         }
@@ -28549,15 +28574,7 @@ pub const HostedProvisionedTableWriteSource = struct {
             for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
             break :blk ids;
         } else blk: {
-            break :blk try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
+            break :blk try resolveArtifactGroups(alloc, self.catalog, table_name, req);
         };
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
@@ -28578,7 +28595,12 @@ pub const HostedProvisionedTableWriteSource = struct {
                     .remote => |remote| blk: {
                         var client = self.httpClient(alloc);
                         var response = client.fetchGroupDocumentArtifactRangeReprocess(remote.base_uri, group_id, table_name, artifact_name, body) catch |err| switch (err) {
-                            error.NotFound, error.UnexpectedHttpStatus => continue,
+                            error.NotFound, error.UnexpectedHttpStatus => {
+                                // A mixed-version owner may reject a selective request.
+                                // Never report partial coverage as a completed pass.
+                                if (req.selection != .all) return err;
+                                continue;
+                            },
                             else => return err,
                         };
                         defer response.deinit(alloc);
@@ -28587,12 +28609,14 @@ pub const HostedProvisionedTableWriteSource = struct {
                 };
                 defer group_result.deinit(alloc);
                 handled_any = true;
+                if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
                 continue;
             }
             var group_result = (try reprocessDocumentArtifactRangeGroupLocal(ptr, alloc, group_id, table_name, artifact_name, group_req)) orelse continue;
             defer group_result.deinit(alloc);
             handled_any = true;
+            if (req.selection == .preview_review and group_result.review_preview == null) return error.InvalidDocumentExtractionManifest;
             try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
         }
         if (!handled_any) return null;
@@ -29125,7 +29149,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         var result = try cached.db.repairArtifactIssuesWithRequestOptions(alloc, req, options);
         errdefer result.deinit(alloc);
         if (result.scanned > 0 and !result.observed_only) {
-            try drainManagedDbBeforeClose(cached.db);
+            // The maintenance owner advances deferred intents and queued
+            // provider retries. Draining here can complete a repair inline
+            // or wait through unrelated backoff before returning its ticket.
+            if (!options.defer_durable_index_repair_execution) try drainManagedDbBeforeClose(cached.db);
             self.invalidateManagedCache(table_name);
         }
         return result;
@@ -30368,8 +30395,12 @@ fn catchUpManagedIndexCreate(
         return .retry;
     }
 
-    const requires_enrichment_replay = try db.core.indexRequiresEnrichmentReplay(index_name);
-    if (requires_enrichment_replay) {
+    // Text and graph admission already ran the durable producer scan. Only
+    // vector consumers need the legacy embedding catch-up below. A physical
+    // index name is not a producer name and can select an unrelated artifact.
+    const embedding = try managedIndexReplayEmbeddingAlloc(alloc, db, index_name);
+    defer if (embedding) |name| alloc.free(name);
+    if (embedding) |name| {
         // A completed managed dense generation already proves source outcome
         // coverage, durable replay convergence, physical artifact cardinality,
         // and a quiet HBC publication boundary. Re-forcing every stored source
@@ -30380,10 +30411,7 @@ fn catchUpManagedIndexCreate(
             return .complete;
         }
         if (db.enrichment_runtime != null) {
-            const appended = try db.reprocessGeneratedEnrichmentFromStoredDocsWithProgress(
-                alloc,
-                managedIndexEmbeddingArtifactName(db, index_name),
-            );
+            const appended = try db.reprocessGeneratedEnrichmentFromStoredDocsWithProgress(alloc, name);
             // No durable producer record means there is no future output edge
             // to publish. Treat empty and already-covered tables as complete
             // instead of installing a handoff that no worker can settle.
@@ -30408,7 +30436,7 @@ fn catchUpManagedIndexCreate(
         _ = try db.runDenseArtifactRebuildMaintenanceWithProgress(alloc, null, null);
         if (!try drainStandaloneManagedIndexRepairDependencies(db)) return .retry;
     }
-    if (requires_enrichment_replay) {
+    if (embedding != null) {
         const debt_remaining = try repairManagedEmbeddingArtifactsForIndex(alloc, db, index_name);
         if (debt_remaining) try markManagedIndexRepairRequired(alloc, db, index_name);
     }
@@ -30472,10 +30500,21 @@ fn drainManagedIndexReplayUntilConverged(
     return error.ManagedIndexReplayDidNotConverge;
 }
 
-fn managedIndexEmbeddingArtifactName(db: *db_mod.DB, index_name: []const u8) ?[]const u8 {
-    if (db.core.index_manager.denseEmbeddingName(index_name)) |name| return name;
-    if (db.core.index_manager.sparseEmbeddingName(index_name)) |name| return name;
-    return index_name;
+// Capture the kind and the producer in one catalog read. The replay can
+// span many pages and releases the catalog before touching storage.
+fn managedIndexReplayEmbeddingAlloc(alloc: std.mem.Allocator, db: *db_mod.DB, index_name: []const u8) !?[]u8 {
+    const manager = db.core.index_manager;
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    const cfg = manager.get(index_name) orelse return error.IndexNotFound;
+    if (cfg.kind != .dense_vector and cfg.kind != .sparse_vector) return null;
+    if (!try manager.requiresEnrichmentReplay(index_name)) return null;
+    const name = switch (cfg.kind) {
+        .dense_vector => manager.denseEmbeddingName(index_name),
+        .sparse_vector => manager.sparseEmbeddingName(index_name),
+        else => unreachable,
+    };
+    return try alloc.dupe(u8, name orelse index_name);
 }
 
 fn repairManagedEmbeddingArtifactsForIndex(
@@ -34763,7 +34802,7 @@ test "cold serving document batch acknowledges during startup preparation" {
                 defer cold_open.end(publication.ptr);
                 try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
                 var open_checks: usize = 0;
-                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
+                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write, .reject_graph_transform_projections = true }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
                 try std.testing.expect(f.acknowledged);
             }
             f.acknowledged = false;
@@ -40741,19 +40780,6 @@ fn consumerTests() type {
         }
 
         test "managed startup catch-up does not quarantine native publication contention" {
-            const lagging = [_]db_mod.DerivedReplayDebtStatus{.{
-                .index_name = "vec",
-                .kind = .dense_vector,
-                .applied_sequence = 126,
-                .target_sequence = 501,
-                .catch_up_required = true,
-            }};
-            // The final audit must reach native deferral, not return zero progress
-            // for a journal owned by a different worker. Isolated owners still repair
-            // that same durable lag; neither check changes the public watermark.
-            try std.testing.expect(!hasStartupOwnedReplayDebt(&lagging, true));
-            try std.testing.expect(hasStartupOwnedReplayDebt(&lagging, false));
-            try std.testing.expect(!hasStartupOwnedReplayDebt(&.{}, false));
             var handoff = ProvisionedTableWriteSource.StartupCatchUpResult{ .native_publication_busy = true };
             mergeLiveIndexRepairResult(&handoff, .{});
             try std.testing.expect(handoff.native_publication_busy);
@@ -43010,6 +43036,18 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings(key, decoded.value.request.from_key);
                 try std.testing.expectEqualStrings("end", decoded.value.request.to_key);
             }
+            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            catalog.expand_now.store(true, .release);
+            const target = db_mod.types.DocumentArtifactTableReprocessRequest{ .selection = .needs_review, .from_key = "doc:m", .to_key = "doc:m", .exact = true, .limit = 1 };
+            const groups = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", target);
+            defer a.free(groups);
+            try std.testing.expectEqualSlices(u64, &.{7002}, groups);
+            const raw_target = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", target);
+            defer a.free(raw_target);
+            var parsed_target = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw_target, .{});
+            defer parsed_target.deinit();
+            try std.testing.expect(parsed_target.value.request.exact);
+            try std.testing.expectEqual(.needs_review, parsed_target.value.request.selection);
             const initial = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", .{});
             defer a.free(initial);
             try std.testing.expect(std.mem.indexOf(u8, initial, "resume_from_key") == null);
@@ -43056,7 +43094,7 @@ fn implementationTests() type {
             source.deinit();
         }
 
-        fn appendDenseReplayForTest(
+        pub fn appendDenseReplayForTest(
             seed_alloc: std.mem.Allocator,
             db: *db_mod.DB,
             index_name: []const u8,
@@ -43364,7 +43402,7 @@ fn implementationTests() type {
             var cache = ProvisionedTableWriteCache.init(alloc);
             defer cache.deinit();
             var source = ProvisionedTableWriteSource.init(root, Catalog.source());
-            defer source.deinit();
+            defer deinitManagedSourceForTest(&source, &cache);
             source.write_cache = &cache;
             const namespace = doc_identity.Namespace{ .table_id = 7, .shard_id = 1, .range_id = 1 };
             var writer = (try source.leaseCachedGroupWriterWithMetadata(alloc, 1, "docs", .{
@@ -45519,6 +45557,22 @@ fn implementationTests() type {
             try std.testing.expectEqual(db_mod.types.IndexKind.full_text, statuses.items[0].stats.indexes[1].kind);
             try std.testing.expect(!statuses.items[0].stats.async_indexing.startup.active);
             try std.testing.expectEqual(@as(u64, 2), statuses.items[0].stats.async_indexing.startup.configured_indexes);
+        }
+
+        test "managed startup catch-up leaves resident replay debt to the writer" {
+            const lagging = [_]db_mod.DerivedReplayDebtStatus{.{
+                .index_name = "vec",
+                .kind = .dense_vector,
+                .applied_sequence = 126,
+                .target_sequence = 501,
+                .catch_up_required = true,
+            }};
+            // The final audit must reach native deferral, not return zero progress
+            // for a journal owned by a different worker. Isolated owners still repair
+            // that same durable lag; neither check changes the public watermark.
+            try std.testing.expect(!hasStartupOwnedReplayDebt(&lagging, true));
+            try std.testing.expect(hasStartupOwnedReplayDebt(&lagging, false));
+            try std.testing.expect(!hasStartupOwnedReplayDebt(&.{}, false));
         }
 
         test "managed startup catch-up open constructs bounded enrichment runtime without workers" {
@@ -61350,7 +61404,7 @@ fn implementationTests() type {
             try std.testing.expect(result.index_repair_attempted or result.terminalDegraded());
         }
 
-        test "managed startup catch-up defers while shared writer cache owns the table" {
+        test "managed startup catch-up defers while a foreground operation holds the cached group" {
             const alloc = std.testing.allocator;
 
             var tmp = std.testing.tmpDir(.{});
@@ -61412,10 +61466,18 @@ fn implementationTests() type {
             var cached = try write_cache.getOrOpenLocked(path, Catalog.iface(), 7001, 0, "docs");
             defer cached.deinit(alloc);
 
-            const result = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
-            try std.testing.expect(result.busy);
-            try std.testing.expect(!result.had_debt);
-            try std.testing.expect(!result.cleared_debt);
+            // A cache lease alone can be shared with maintenance. Hold the
+            // actual group operation while testing admission contention.
+            {
+                try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
+                defer source.endGroupOperation("docs", 7001);
+                const result = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
+                try std.testing.expect(result.busy);
+                try std.testing.expect(!result.had_debt);
+                try std.testing.expect(!result.cleared_debt);
+            }
+            const retried = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
+            try std.testing.expect(!retried.busy);
             try std.testing.expectEqual(@as(usize, 0), startup_write_cache.entries.items.len);
         }
 
@@ -61454,12 +61516,20 @@ fn implementationTests() type {
             var startup_write_cache = ProvisionedTableWriteCache.init(alloc);
             defer startup_write_cache.deinit();
             var source = ProvisionedTableWriteSource.init(replica_root_dir, Catalog.iface());
+            defer source.deinit();
             source.write_cache = &write_cache;
             source.startup_write_cache = &startup_write_cache;
 
+            // A dirty marker without a live writer is stale. A different
+            // group of the same table keeps it live without lending its DB
+            // to the cold group being inspected.
+            const path = try std.fmt.allocPrint(alloc, "{s}/group-7001/table-db", .{replica_root_dir});
+            defer alloc.free(path);
+            var cached = try write_cache.getOrOpenLocked(path, ProvisionedWriteCoalesceTestCatalog.iface(), 7001, 0, "docs");
+            defer cached.deinit(alloc);
             source.markWriteCacheDirty("docs");
 
-            const result = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
+            const result = try source.catchUpTableGroupBestEffort(alloc, 7002, "docs");
             try std.testing.expect(result.busy);
             try std.testing.expect(!result.had_debt);
             try std.testing.expect(!result.cleared_debt);
@@ -64614,6 +64684,10 @@ fn implementationTests() type {
             try runHostedRepairObservationFixture(.root_generation);
         }
 
+        test "hosted repair defers work without draining replay on a resumed page" {
+            try runHostedRepairObservationFixture(.deferred);
+        }
+
         test "hosted repair observes a real terminal shard without dispatching it" {
             try runHostedRepairObservationFixture(.terminal);
         }
@@ -64622,7 +64696,7 @@ fn implementationTests() type {
             try runHostedRepairObservationFixture(.parked_documents);
         }
 
-        fn runHostedRepairObservationFixture(comptime scenario: enum { root_generation, terminal, parked_documents }) !void {
+        fn runHostedRepairObservationFixture(comptime scenario: enum { root_generation, terminal, parked_documents, deferred }) !void {
             const alloc = std.testing.allocator;
 
             var tmp = std.testing.tmpDir(.{});
@@ -64661,7 +64735,7 @@ fn implementationTests() type {
                             .table_id = 7,
                             .name = "docs",
                             .placement_role = "data",
-                            .indexes_json = if (scenario == .terminal) "{\"text\":{\"type\":\"full_text\"}}" else "{\"indexes\":[]}",
+                            .indexes_json = if (scenario == .terminal or scenario == .deferred) "{\"text\":{\"type\":\"full_text\"}}" else "{\"indexes\":[]}",
                         }})[0..]),
                         .ranges = if (scenario == .parked_documents)
                             @constCast((&[_]metadata_table_manager.RangeRecord{
@@ -64811,6 +64885,46 @@ fn implementationTests() type {
                 return;
             }
 
+            if (scenario == .deferred) {
+                // A parked page reuses the current writer. Disable background
+                // progress so only a foreground drain can consume this write.
+                var runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(alloc, .{
+                    .backend = .manual,
+                    .filesystem_io = std.testing.io,
+                });
+                defer runtime.deinit();
+                defer closeHostedManagedDbCacheForRoot(replica_root_dir);
+                _ = source.withBackendRuntime(runtime.ptr());
+                const cache = try hostedManagedDbCacheForRoot(replica_root_dir);
+                var writer = try source.getOrOpenCachedDbMode(cache, path, 7001, "docs", .default);
+                defer writer.deinit(cache.write_cache.alloc);
+                try writer.db.batch(.{
+                    .writes = &.{.{ .key = "doc", .value = "{\"body\":\"pending\"}" }},
+                    .sync_level = .write,
+                });
+                const target = writer.db.core.nextDerivedSequence();
+                const before = writer.db.executor.appliedSequence("text") orelse return error.MissingTextWorker;
+                if (before >= target) return error.ExpectedPendingReplay;
+
+                var dispatched = (try source.source().repairArtifactIssuesGroupLocalControlled(alloc, 7001, "docs", .{
+                    .target = .index,
+                    .index_name = "text",
+                    .operator_initiated = true,
+                    .force = true,
+                    .repair_job_id = 1,
+                    .repair_job_created_at_ms = 1,
+                    .resume_document_repair = true,
+                }, .{ .defer_durable_index_repair_execution = true })).?;
+                defer dispatched.deinit(alloc);
+                try std.testing.expectEqual(@as(u64, 1), dispatched.in_progress);
+                try std.testing.expectEqual(before, writer.db.executor.appliedSequence("text") orelse return error.MissingTextWorker);
+                if (!try writer.db.hasPendingIndexRepairIntents(alloc)) return error.DeferredRepairRanInline;
+
+                try writer.db.runUntilIdle();
+                if ((writer.db.executor.appliedSequence("text") orelse 0) < target) return error.ReplayDidNotAdvance;
+                return;
+            }
+
             if (scenario == .terminal) {
                 const table = source.source();
                 const request: db_mod.types.ArtifactRepairRunRequest = .{
@@ -64833,7 +64947,7 @@ fn implementationTests() type {
                     const checkpoint = writer.db.async_context.index_repair_checkpoint.?;
                     var state = try repair_state.loadAt(alloc, checkpoint);
                     defer state.deinit(alloc);
-                    const existing = state.entries.items[state.findIndex("text").?];
+                    const existing = state.entries.items[state.findIndex("text") orelse return error.DeferredRepairRanInline];
                     const old = existing.intent;
                     var terminal = existing;
                     terminal.intent.phase = .terminal;

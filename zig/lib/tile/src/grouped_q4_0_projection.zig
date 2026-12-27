@@ -29,6 +29,7 @@
 //! | `q4_0_f32_{grouped,routed}_projection_64x64` | 64 x 64, each packed weight tile shared by eight SIMD groups |
 //! | `q4_0_f32_{grouped,routed}_projection_16x64` | 16 x 64 |
 //! | `q4_0_f32_{routed,dense}_pair_32x64` | 32 x 64 for two weight banks at once; the dense pair takes one linear shape instead of the plane table |
+//! | `q4_0_f32_dense_pair_f32_tile_32x64` | the dense pair with F32 weight and input tiles |
 //!
 //! Grouped kernels read plane rows contiguously from `first_row`. Routed
 //! kernels gather each input row through `route_rows` instead. The F16
@@ -39,6 +40,11 @@
 //! one F16 input tile, and accumulate two independent F32 sums per SIMD
 //! group, storing each through `store_q4_projection_tile` (direct for a
 //! full 32-row tile, through threadgroup scratch otherwise).
+//!
+//! `q4_0_f32_dense_pair_f32_tile_32x64` is the same schedule with both
+//! operands staged as F32: the activations are not rounded, and a weight is
+//! its 4-bit value times the block's F16 scale, which F32 holds exactly. Its
+//! sums are those of the one-row Q4_0 pair up to F32 summation order.
 //!
 //! This text has no entry markers: the Q4_0 simdgroup-matrix family splices
 //! it after its own kernels, followed by the route directory rendered by
@@ -224,7 +230,21 @@ pub const metal_source =
     \\        base[(index / 64u) * pitch + index % 64u] = scratch[index];
     \\}
     \\
-    \\template<bool Routed> inline void q4_0_pair_project(
+    \\inline void q4_0_decode_tile(device const antfly_block_q4_0 *block, short il, thread half4x4 &tile) {
+    \\    antfly_dequantize_q4_0_4x4_half(block, il, tile);
+    \\}
+    \\
+    \\// The same sixteen weights unrounded: a 4-bit value times an F16 scale has
+    \\// at most fifteen significant bits.
+    \\inline void q4_0_decode_tile(device const antfly_block_q4_0 *block, short il, thread float4x4 &tile) {
+    \\    const float scale = float(block->d);
+    \\    ANTFLY_FOR_UNROLL(short i = 0; i < 16; ++i) {
+    \\        const uchar packed = block->qs[i];
+    \\        tile[i / 4][i % 4] = float(int(il ? packed >> 4u : packed & 15u) - 8) * scale;
+    \\    }
+    \\}
+    \\
+    \\template<bool Routed, typename Tile = half> inline void q4_0_pair_project(
     \\    device const float *input, device const uchar *first, device const uchar *second,
     \\    device float *first_output, device float *second_output, uint in_dim, uint out_dim,
     \\    uint row_blocks, uint first_row, uint col, uint nr, device const uint *route_rows,
@@ -235,9 +255,10 @@ pub const metal_source =
     \\    const uint offset = (col + tid / 2u) * row_blocks * 18u;
     \\    device const antfly_block_q4_0 *a = (device const antfly_block_q4_0 *)(first + offset);
     \\    device const antfly_block_q4_0 *b = (device const antfly_block_q4_0 *)(second + offset);
-    \\    threadgroup half *wa = (threadgroup half *)scratch;
-    \\    threadgroup half *xx = (threadgroup half *)(scratch + 4096);
-    \\    threadgroup half *wb = (threadgroup half *)(scratch + 8192);
+    \\    // Two 64 x 32 weight tiles around one 32 x 32 input tile.
+    \\    threadgroup Tile *wa = (threadgroup Tile *)scratch;
+    \\    threadgroup Tile *xx = (threadgroup Tile *)(scratch + 2048u * sizeof(Tile));
+    \\    threadgroup Tile *wb = (threadgroup Tile *)(scratch + 4096u * sizeof(Tile));
     \\    simdgroup_float8x8 acc_a[8], acc_b[8];
     \\    for (ushort i = 0; i < 8; ++i) {
     \\        acc_a[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
@@ -245,9 +266,9 @@ pub const metal_source =
     \\    }
     \\    const short il = short(tid % 2u);
     \\    for (uint block = 0; block < row_blocks; ++block) {
-    \\        half4x4 da, db;
-    \\        antfly_dequantize_q4_0_4x4_half(a + block, il, da);
-    \\        antfly_dequantize_q4_0_4x4_half(b + block, il, db);
+    \\        matrix<Tile, 4, 4> da, db;
+    \\        q4_0_decode_tile(a + block, il, da);
+    \\        q4_0_decode_tile(b + block, il, db);
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        ANTFLY_FOR_UNROLL(short i = 0; i < 16; ++i) {
     \\            const uint slot = 64u * (8u * (2u * il + i / 8) + tid / 16u) + 8u * (i % 8) + (tid / 2u) % 8u;
@@ -255,10 +276,10 @@ pub const metal_source =
     \\            wb[slot] = db[i / 4][i % 4];
     \\        }
     \\        const uint input_slot = 64u * (4u * (tid % 4u) + tid / 32u) + 8u * ((tid / 4u) % 8u);
-    \\        *(threadgroup half2x4 *)(xx + input_slot) = (half2x4)(*(device const float2x4 *)(input_lane + block * 32u));
+    \\        *(threadgroup matrix<Tile, 2, 4> *)(xx + input_slot) = (matrix<Tile, 2, 4>)(*(device const float2x4 *)(input_lane + block * 32u));
     \\        threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        ANTFLY_FOR_UNROLL(short k = 0; k < 4; ++k) {
-    \\            simdgroup_half8x8 w[4], x[2];
+    \\            simdgroup_matrix<Tile, 8, 8> w[4], x[2];
     \\            const uint wslot = 512u * k + 256u * (simd % 2u);
     \\            const uint xslot = 256u * k + 128u * (simd / 2u);
     \\            simdgroup_barrier(mem_flags::mem_none);
@@ -307,6 +328,19 @@ pub const metal_source =
     \\        min(32u, p.rows - row), nullptr, scratch, tid, simd);
     \\}
     \\
+    \\kernel void q4_0_f32_dense_pair_f32_tile_32x64(
+    \\    device const float *input [[buffer(0)]], device const uchar *first [[buffer(1)]],
+    \\    device const uchar *second [[buffer(2)]], device float *first_output [[buffer(3)]],
+    \\    device float *second_output [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]],
+    \\    threadgroup char *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]],
+    \\    ushort simd [[simdgroup_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
+    \\    const uint row = group.y * 32u;
+    \\    if (row >= p.rows) return;
+    \\    q4_0_pair_project<false, float>(input, first, second, first_output, second_output,
+    \\        p.in_dim, p.out_dim, p.row_blocks, row, group.x * 64u,
+    \\        min(32u, p.rows - row), nullptr, scratch, tid, simd);
+    \\}
+    \\
 ;
 
 const std = @import("std");
@@ -324,6 +358,7 @@ test "grouped Q4_0 projection Metal source carries every plane-table kernel" {
         "q4_0_f32_routed_projection_16x64",
         "q4_0_f32_routed_pair_32x64",
         "q4_0_f32_dense_pair_32x64",
+        "q4_0_f32_dense_pair_f32_tile_32x64",
     };
     var cursor: usize = 0;
     inline for (kernels) |name| {

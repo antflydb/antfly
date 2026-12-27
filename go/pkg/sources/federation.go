@@ -79,7 +79,6 @@ func (e *SearchFailure) Error() string { return e.Code }
 const (
 	maxTargets = 16
 	maxWindow  = 20
-	maxCatalog = 1000
 )
 
 func (f Federation) resolve(ctx context.Context) ([]SearchTarget, string, error) {
@@ -90,7 +89,7 @@ func (f Federation) resolve(ctx context.Context) ([]SearchTarget, string, error)
 	if err != nil {
 		return nil, "", err
 	}
-	if len(targets) > maxCatalog {
+	if len(targets) > MaxProfileSources {
 		return nil, "", management.Failure(413, "catalog_too_large")
 	}
 	targets = slices.Clone(targets)

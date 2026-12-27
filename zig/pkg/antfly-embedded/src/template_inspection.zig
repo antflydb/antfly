@@ -334,6 +334,14 @@ pub fn validateRenderedTemplate(alloc: Allocator, rendered: []const u8) !void {
 /// conditional branches and subexpressions through the normal template engine.
 pub fn canReplayLocally(alloc: Allocator, source: []const u8, document: []const u8) !bool {
     if (std.mem.indexOf(u8, source, "remote") == null and std.mem.indexOf(u8, source, "transcribeAudio") == null) return true;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    return try renderLocally(arena.allocator(), source, document) != null;
+}
+
+/// Render in the caller's scratch arena. Return null if an executed branch
+/// depends on a remote helper. Never invoke a host or transport.
+pub fn renderLocally(arena: Allocator, source: []const u8, document: []const u8) !?[]const u8 {
     const Probe = struct {
         fn remote(ctx: HelperContext) anyerror!Value {
             const used: *bool = @ptrCast(@alignCast(ctx.userdata.?));
@@ -341,20 +349,18 @@ pub fn canReplayLocally(alloc: Allocator, source: []const u8, document: []const 
             return .{ .string = "" };
         }
     };
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
     var used = false;
     var helpers: hbs.HelperMap = .{};
-    try addPureHelpers(arena.allocator(), &helpers);
+    try addPureHelpers(arena, &helpers);
     for ([_][]const u8{ "remoteMedia", "remotePDF", "remoteText", "transcribeAudio" }) |name|
-        try helpers.put(arena.allocator(), name, hbs.Helper.withData(&Probe.remote, @ptrCast(&used)));
+        try helpers.put(arena, name, hbs.Helper.withData(&Probe.remote, @ptrCast(&used)));
     // Inspect exactly the executed branches with deterministic helpers, without
     // importing transport, credentials or process-global transcription state.
-    const parsed = try @import("antfly-json").parseValueLossless(arena.allocator(), document);
-    const context = try jsonToValue(arena.allocator(), parsed.value);
+    const parsed = try @import("antfly-json").parseValueLossless(arena, document);
+    const context = try jsonToValue(arena, parsed.value);
     const partials: std.StringArrayHashMapUnmanaged([]const u8) = .{};
-    _ = try hbs.render(arena.allocator(), source, context, &helpers, &partials);
-    return !used;
+    const rendered = try hbs.render(arena, source, context, &helpers, &partials);
+    return if (used) null else rendered;
 }
 
 test "leann local replay inspects executed helpers without remote work" {

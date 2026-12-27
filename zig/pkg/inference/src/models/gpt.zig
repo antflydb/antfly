@@ -231,6 +231,9 @@ pub const Config = struct {
     recurrent_device_only_state: bool = false,
     // Internal Metal-only vision admission contract; never loaded from model JSON.
     qwen35_metal_resident_vision: bool = false,
+    /// When nonzero, a page encodes at most this many merged vision tokens
+    /// (a LightOnOCR-3 page larger than its budget allows at full size).
+    qwen35_vision_page_token_cap: u32 = 0,
     qwen35_full_attention_interval: u32 = 0,
     qwen35_linear_conv_kernel_dim: u32 = 0,
     qwen35_linear_key_head_dim: u32 = 0,
@@ -502,9 +505,13 @@ pub const Config = struct {
         return false;
     }
 
+    /// Gemma 4's mixed layout: its local layers attend a window and can keep
+    /// only that window in a ring, while its global layers keep the history.
+    /// The layouts with per-layer embeddings and the routed-expert layout
+    /// both qualify.
     pub fn supportsSplitSwaGlobalKvRing(self: Config) bool {
         return self.family == .gemma and
-            self.hasPle() and
+            self.usesGemma4Channels() and
             self.sliding_window > 0 and
             self.hasMixedSlidingAndGlobalAttentionLayers();
     }

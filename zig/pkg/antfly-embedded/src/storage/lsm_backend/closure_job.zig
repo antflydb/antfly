@@ -411,10 +411,10 @@ pub const Job = struct {
                     remaining -= 1;
                     const node = self.path[self.depth - 1];
                     const rank = if (self.projection_cursor) |*cursor| blk: {
-                        const candidate = cursor.next().?;
-                        if (candidate.run.id != node.handle.run.id) continue;
+                        const candidate = cursor.next() orelse return error.CompactionPlanningStale;
+                        if (candidate.revision != node.handle.revision) continue;
                         break :blk cursor.rank - 1;
-                    } else self.directory.rankOf(node.handle.run).?;
+                    } else self.directory.resolve(node.handle) orelse return error.CompactionPlanningStale;
                     self.depth -= 1;
                     self.handles.?[self.emitted] = node.handle.retain();
                     self.indices.?[self.emitted] = rank;

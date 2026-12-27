@@ -152,6 +152,10 @@ static NSArray<NSString *> *antfly_metal_offline_compiler_flags(MTLCompileOption
     default: return nil;
     }
     NSDictionary<NSString *, NSObject *> *macros = options.preprocessorMacros;
+    // The device compiler targets the OS it runs on. A library whose headers
+    // change behavior above the language's first OS names the target it needs.
+    const long target = [[macros[@"ANTFLY_METAL_DEPLOYMENT_TARGET"] description] integerValue];
+    if (target > 0) flags[1] = [NSString stringWithFormat:@"-mmacosx-version-min=%ld.%ld", target / 10000, target / 100 % 100];
     for (NSString *key in [macros.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         [flags addObject:[NSString stringWithFormat:@"-D%@=%@", key, macros[key]]];
     }

@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Managed, single-lane Parakeet inference over normalized mono PCM.
+//! Managed Parakeet inference over normalized mono PCM. Concurrent runs
+//! share the model: their encoder forwards take the device in turn and
+//! their decodes the host decoder in turn (`native_parakeet.Model`), so one
+//! run's encoder overlaps another's decode.
 
 const std = @import("std");
 const backends = @import("../backends/backends.zig");
@@ -94,7 +97,6 @@ const Owner = struct {
     model: native.Model,
     backend_type: backends.BackendType,
     max_piece_bytes: usize = 0,
-    gate: std.atomic.Mutex = .unlocked,
 };
 
 fn owner(ptr: *anyopaque) *Owner {
@@ -133,6 +135,9 @@ fn outputInfo(_: *anyopaque) []const TensorInfo {
     return &.{
         .{ .name = "transcript", .dtype = .u8, .shape = &.{ 1, -1 } },
         .{ .name = "decode_stats", .dtype = .i64, .shape = &.{5} },
+        // One row per word: its bytes `[start, end)` of the transcript and
+        // its start and end in milliseconds from the first sample.
+        .{ .name = "word_spans", .dtype = .i64, .shape = &.{ -1, 4 } },
     };
 }
 
@@ -219,9 +224,11 @@ fn estimateRun(config: parakeet.Config, backend: backends.BackendType, samples: 
     // Byte fallback and UTF-8 replacement can expand a decoded byte into a
     // three-byte replacement character, even for a one-byte vocabulary piece.
     const max_text = try std.math.mul(usize, max_tokens, @max(max_piece_bytes, 3));
+    // A word has at least one token; its span is four integers.
+    const max_spans = try std.math.mul(usize, max_tokens, 4 * @sizeOf(i64));
     return .{
         .sequence = rows,
-        .output_bytes = try std.math.add(usize, 5 * @sizeOf(i64), max_text),
+        .output_bytes = try std.math.add(usize, 5 * @sizeOf(i64), try std.math.add(usize, max_text, max_spans)),
         .workspace_bytes = @max(conv_bytes, encoder, decode_bytes),
         .host_preprocess_bytes = host_bytes,
     };
@@ -248,13 +255,19 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
         if (inputs[2].data.len != 0) next = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
         ahead_owner = @bitCast(id.asInt64()[0]);
     }
-    try control.lockWithPoll(&self.gate, 250 * std.time.ns_per_us);
-    defer self.gate.unlock();
+    try control.check();
     var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .ahead_owner = ahead_owner });
     errdefer result.deinit(a);
     try control.check();
 
-    const output = try a.alloc(Tensor, 2);
+    const spans = try a.alloc(i64, result.words.len * 4);
+    defer a.free(spans);
+    for (result.words, 0..) |word, index| {
+        spans[index * 4 ..][0..4].* = .{ @intCast(word.start), @intCast(word.end), @intCast(word.start_ms), @intCast(word.end_ms) };
+    }
+    var word_spans = try Tensor.initInt64(a, "word_spans", &.{ @intCast(result.words.len), 4 }, spans);
+    errdefer word_spans.deinit();
+    const output = try a.alloc(Tensor, 3);
     errdefer a.free(output);
     const text_shape = try a.dupe(i64, &.{ 1, @intCast(result.text.len) });
     errdefer a.free(text_shape);
@@ -274,6 +287,9 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
         @intCast(result.timing.decode_ns),
         @intCast(result.timing.decode_steps),
     });
+    output[2] = word_spans;
+    a.free(result.words);
+    result.words = &.{};
     return output;
 }
 

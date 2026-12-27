@@ -91,6 +91,8 @@ pub const Limits = struct {
     }
 };
 pub const Read = struct {
+    /// An opt-in second full image read, never a verified edit of prior text.
+    image_selection: enum { verified_refinement, retry_incomplete } = .verified_refinement,
     reader: []const u8 = "",
     steps: []const ReadStep = &.{},
     router: ?[]const u8 = null,
@@ -219,6 +221,13 @@ pub const Definition = struct {
         }
         if (self.read) |r| {
             _ = try self.binding(r.reader, .read);
+            if (r.image_selection == .retry_incomplete) {
+                const primary = try self.binding(r.reader, .read);
+                const retry = try self.binding(r.accurate_reader orelse return error.InvalidDocumentDefinition, .read);
+                if (primary.input != .image or primary.output_origin != .transcription or retry.output_origin != .transcription or
+                    std.mem.eql(u8, primary.model, retry.model) or r.router != null or r.verification_reader != null or
+                    r.fallback_reader != null or r.table_reader != null) return error.InvalidDocumentDefinition;
+            }
             if (!std.math.isFinite(r.min_confidence) or r.min_confidence < 0 or r.min_confidence > 1)
                 return error.InvalidDocumentDefinition;
             if ((try self.binding(r.reader, .read)).input == .audio and r.table_reader != null) return error.DocumentCapabilityMismatch;

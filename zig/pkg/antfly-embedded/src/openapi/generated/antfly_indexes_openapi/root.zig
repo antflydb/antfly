@@ -37,6 +37,7 @@ pub const DerivedCoveragePolicy = types.DerivedCoveragePolicy;
 pub const DerivedCoverageStatus = types.DerivedCoverageStatus;
 pub const DerivedCoverageStatusPolicy = types.DerivedCoverageStatusPolicy;
 pub const DistanceMetric = types.DistanceMetric;
+pub const DocumentExtractionCaptioningConfig = types.DocumentExtractionCaptioningConfig;
 pub const DocumentExtractionConfig = types.DocumentExtractionConfig;
 pub const DocumentExtractionNativeTextConfig = types.DocumentExtractionNativeTextConfig;
 pub const DocumentExtractionOcrConfig = types.DocumentExtractionOcrConfig;

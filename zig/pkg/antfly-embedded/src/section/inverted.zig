@@ -964,6 +964,18 @@ pub const InvertedIndexBuilder = struct {
         positions: []const u32 = &.{},
     };
 
+    inline fn postingsForTerm(self: *InvertedIndexBuilder, term: []const u8) !*PostingAccumulator {
+        const gop = try self.terms.getOrPut(self.alloc, term);
+        if (!gop.found_existing) {
+            // getOrPut installs the caller's scratch slice. Remove it before
+            // returning an error if the arena cannot take ownership.
+            errdefer self.terms.removeByPtr(gop.key_ptr);
+            gop.key_ptr.* = try self.term_arena.allocator().dupe(u8, term);
+            gop.value_ptr.* = PostingAccumulator.init();
+        }
+        return gop.value_ptr;
+    }
+
     /// Add a document's term hits to the index.
     pub fn addDocument(self: *InvertedIndexBuilder, doc_num: u32, hits: []const TermHit) !void {
         // Introducer hits are distinct within a field contribution. Reserve
@@ -978,16 +990,10 @@ pub const InvertedIndexBuilder = struct {
         var doc_norm: u32 = 0;
         for (hits) |hit| {
             if (doc_norm == 0 or hit.norm > doc_norm) doc_norm = hit.norm;
-            const gop = try self.terms.getOrPut(self.alloc, hit.term);
-            if (!gop.found_existing) {
-                // Re-key into arena-owned storage; the HashMap copied a borrowed
-                // slice from the caller, but the arena copy will outlive the call.
-                gop.value_ptr.* = PostingAccumulator.init();
-                gop.key_ptr.* = try self.term_arena.allocator().dupe(u8, hit.term);
-            }
-            const before = gop.value_ptr.estimatedMemoryBytes();
-            try gop.value_ptr.addInline(self.alloc, doc_num, hit.freq, hit.norm, hit.positions);
-            self.postings_capacity_bytes +|= gop.value_ptr.estimatedMemoryBytes() - before;
+            const postings = try self.postingsForTerm(hit.term);
+            const before = postings.estimatedMemoryBytes();
+            try postings.addInline(self.alloc, doc_num, hit.freq, hit.norm, hit.positions);
+            self.postings_capacity_bytes +|= postings.estimatedMemoryBytes() - before;
             field_len += hit.freq;
         }
         if (doc_norm == 0) doc_norm = field_len;
@@ -998,14 +1004,10 @@ pub const InvertedIndexBuilder = struct {
 
     /// Add a single term hit for a document (used by merger).
     pub fn addDocumentSingle(self: *InvertedIndexBuilder, doc_num: u32, term: []const u8, freq: u32, norm_val: u32) !void {
-        const gop = try self.terms.getOrPut(self.alloc, term);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = PostingAccumulator.init();
-            gop.key_ptr.* = try self.term_arena.allocator().dupe(u8, term);
-        }
-        const before = gop.value_ptr.estimatedMemoryBytes();
-        try gop.value_ptr.addInline(self.alloc, doc_num, freq, norm_val, &.{});
-        self.postings_capacity_bytes +|= gop.value_ptr.estimatedMemoryBytes() - before;
+        const postings = try self.postingsForTerm(term);
+        const before = postings.estimatedMemoryBytes();
+        try postings.addInline(self.alloc, doc_num, freq, norm_val, &.{});
+        self.postings_capacity_bytes +|= postings.estimatedMemoryBytes() - before;
         try self.recordDocNorm(doc_num, norm_val);
         self.total_field_len += freq;
     }
@@ -7314,6 +7316,30 @@ fn finishStreamingSectionProfile(
 
 // Tests
 // =====================================================================}
+
+test "inverted index discards borrowed keys when copying a term fails" {
+    for ([_]bool{ false, true }) |single| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var builder = InvertedIndexBuilder.init(failing.allocator(), .{});
+        defer builder.deinit();
+        // Reserve the table so the next allocation is the arena's first page.
+        try builder.terms.ensureTotalCapacity(builder.alloc, 1);
+        failing.fail_index = failing.alloc_index;
+        var term = "hello".*;
+        const hits = [_]InvertedIndexBuilder.TermHit{.{ .term = &term, .freq = 1 }};
+        try std.testing.expectError(error.OutOfMemory, if (single)
+            builder.addDocumentSingle(0, &term, 1, 1)
+        else
+            builder.addDocument(0, &hits));
+        try std.testing.expectEqual(0, builder.terms.count());
+
+        failing.fail_index = std.math.maxInt(usize);
+        if (single) try builder.addDocumentSingle(0, &term, 1, 1) else try builder.addDocument(0, &hits);
+        @memset(&term, 'x');
+        try std.testing.expect(builder.terms.contains("hello"));
+        try std.testing.expectEqualSlices(u32, &.{0}, builder.terms.getPtr("hello").?.docIds());
+    }
+}
 
 test "build and query inverted index" {
     const alloc = std.testing.allocator;

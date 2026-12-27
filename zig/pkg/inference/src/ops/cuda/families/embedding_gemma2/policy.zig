@@ -90,8 +90,14 @@ pub const Policy = struct {
     graph_replay: bool = false,
     image_batch: bool = false,
     native_vision: bool = false,
-    /// Register-output Q64/K64 BF16 prefix-key schedule; qualification opt-in only.
+    /// Register-output Q64/K64 BF16 prefix-key schedule. Served by default
+    /// where the native BF16 code exists (`configured`); elsewhere the tiled
+    /// BF16 schedule serves unless `prefix_rf_required`.
     prefix_rf_q64_k64: bool = false,
+    /// `ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=1` was explicit: a device
+    /// without the native code refuses instead of taking the tiled schedule.
+    /// Admission only, not arithmetic: not in `arithmeticBits`.
+    prefix_rf_required: bool = false,
     media_batch: bool = false,
     fused_backbone: bool = false,
     tuned_gemm: bool = false,
@@ -123,10 +129,8 @@ pub const Policy = struct {
         return self.global_gemm or (device.qualified() and self.automatic_bits & fieldBit("global_gemm") != 0);
     }
     pub fn prefixAttentionSchedule(self: Policy, native_available: bool) !PrefixAttentionSchedule {
-        if (self.prefix_rf_q64_k64) {
-            if (!native_available) return error.CudaKernelUnavailable;
-            return .register_bf16_q64_k64;
-        }
+        if (self.prefix_rf_q64_k64 and native_available) return .register_bf16_q64_k64;
+        if (self.prefix_rf_q64_k64 and self.prefix_rf_required) return error.CudaKernelUnavailable;
         return if (self.native_vision and native_available) .online_wmma_bf16 else .tiled_bf16;
     }
     pub fn arithmeticBits(self: Policy) u32 {
@@ -180,7 +184,12 @@ pub fn configured() Policy {
         .audio_fft = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_FFT"),
         .spatial_pool = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_SPATIAL_POOL", false),
         .tuned_gemm = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_TUNED_GEMM", false),
-        .prefix_rf_q64_k64 = env.getenvBool("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION"),
+        // GB10, images of 896 and 5,600 pixels: 124 -> 72 ms and 324 -> 272 ms,
+        // 145 MiB less device memory, and cosine to PyTorch F32 0.99980 and
+        // 0.99953 (PyTorch BF16's own: 0.99978 and 0.99949).
+        // `ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=0` keeps the tiled BF16 schedule.
+        .prefix_rf_q64_k64 = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION", true),
+        .prefix_rf_required = env.getenvBool("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION"),
         .native_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_NATIVE_VISION", false),
         .media_batch = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_MEDIA_BATCH", false),
         .fused_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_FUSED_VISION", false),
@@ -335,14 +344,18 @@ test "source vision geometry records retained Lt independently of text and audio
     try std.testing.expectEqual(@as(u32, 1 << 17), padded.arithmeticBits() ^ legacy.arithmeticBits());
 }
 
-test "register BF16 Q64 K64 prefix attention is explicit and retains default routes" {
+test "register BF16 Q64 K64 prefix attention serves where its native code exists and refuses only when required" {
     try std.testing.expectEqual(PrefixAttentionSchedule.tiled_bf16, try (Policy{}).prefixAttentionSchedule(true));
     try std.testing.expectEqual(PrefixAttentionSchedule.online_wmma_bf16, try (Policy{ .native_vision = true }).prefixAttentionSchedule(true));
     try std.testing.expectEqual(PrefixAttentionSchedule.tiled_bf16, try (Policy{ .native_vision = true }).prefixAttentionSchedule(false));
     const efficient = Policy{ .prefix_rf_q64_k64 = true };
     try std.testing.expectEqual(PrefixAttentionSchedule.register_bf16_q64_k64, try efficient.prefixAttentionSchedule(true));
-    try std.testing.expectError(error.CudaKernelUnavailable, efficient.prefixAttentionSchedule(false));
+    // The default policy keeps the tiled schedule on a device without the code.
+    try std.testing.expectEqual(PrefixAttentionSchedule.tiled_bf16, try efficient.prefixAttentionSchedule(false));
+    const required = Policy{ .prefix_rf_q64_k64 = true, .prefix_rf_required = true };
+    try std.testing.expectError(error.CudaKernelUnavailable, required.prefixAttentionSchedule(false));
     try std.testing.expectEqual(@as(u32, 1) << 18, efficient.arithmeticBits() ^ (Policy{}).arithmeticBits());
+    try std.testing.expectEqual(efficient.arithmeticBits(), required.arithmeticBits());
 }
 
 test "source bias workspace preference never grows existing funding" {

@@ -622,3 +622,30 @@ failed reports, complete physical settlements and recovered resource errors.
 See [MAIL.md](MAIL.md) for the mail UI, email transport, authentication and local
 workflow. The mail example has separate deployment configs and does not change the
 database durability or qualification contract.
+
+## Tenant tools backed by the native service
+
+Use `tenant-tools.mjs` as a separate Worker entry point for
+[tenant MCP](../../docs/reference/auth.md#tenant-mcp-tools). Bind
+`ANTFLY` to a private native service that enforces the tenant profile.
+The entry point accepts only POST on `/mcp/v1/tenant`. It forwards
+the end user's Authorization header and never uses `API_TOKEN`,
+`ANTFLY_TENANTS` or the object-backed SQL engine.
+
+An agent host can import the same module. Construct a fresh set of
+functions inside each authenticated request handler. The application
+selects the table. The model can supply lookup keys or query parameters.
+
+```js
+import {tenantAgentTools} from "./tenant-tools.mjs";
+
+export async function findLabels(request, env) {
+  const tools = tenantAgentTools(request, env, "documents");
+  return tools.query({fields: ["label"]});
+}
+```
+
+For a write workflow, pass `{allowWrites: true}` as the fourth argument
+after application approval. The server also requires a live grant for
+tool writes. Keep the tools and the credential out of shared agent state.
+Run `node --test test/tenant-tools.test.mjs` for the binding tests.

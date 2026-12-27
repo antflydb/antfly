@@ -273,6 +273,10 @@ pub const Model = struct {
         try compute.initInPlace(allocator);
         errdefer compute.deinit();
         compute.wide_f32_vendor = true;
+        // `ANTFLY_DIARIZATION_CUDA_TF32=0` keeps the encoder's projections on
+        // F32 compute (SIMT GEMMs, and one thread per output below 128 rows).
+        compute.tf32_projections = compute.ctx.info.compute_major >= 8 and
+            platform.env.getenvBoolDefault("ANTFLY_DIARIZATION_CUDA_TF32", true);
         try compute.enableGraphBlas(false);
         var weight_bytes: usize = 0;
         for (names) |name| {
@@ -345,12 +349,7 @@ pub const Model = struct {
                     // The front end's constants live on the wrapped backend.
                     const session = &f.model.session;
                     var local = f.model.frontend.?;
-                    if (session.planned(cb)) {
-                        local.dft = try session.view(local.dft);
-                        local.dft_bias = try session.view(local.dft_bias);
-                        local.mel = try session.view(local.mel);
-                        local.guard = try session.view(local.guard);
-                    }
+                    if (session.planned(cb)) local = try local.viewed(session, plan_mod.Session.view);
                     const features = try local.features(cb, f.allocator, f.samples);
                     defer cb.free(features);
                     return arch.embedTensor(cb, f.allocator, f.model.config, features, f.frames);
@@ -479,8 +478,13 @@ pub const Model = struct {
     /// so memory does not grow with the recording; formats without one are
     /// decoded whole. `keep_probabilities` also keeps the activity rows.
     pub fn diarizeEncoded(self: *Model, allocator: std.mem.Allocator, bytes: []const u8, profile: ProfileName, keep_probabilities: bool) !Streamed {
+        return self.diarizeEncodedWith(allocator, bytes, .{ .profile = profile }, keep_probabilities);
+    }
+
+    /// `diarizeEncoded` with every analysis option (`min_silence_ms`, ...).
+    pub fn diarizeEncodedWith(self: *Model, allocator: std.mem.Allocator, bytes: []const u8, options: analysis.Options, keep_probabilities: bool) !Streamed {
         const providers = @import("pipelines/media_chunking_audio.zig");
-        var analyzer = try analysis.Analyzer.init(allocator, self.config, .{ .profile = profile }, self.analysisBackend());
+        var analyzer = try analysis.Analyzer.init(allocator, self.config, options, self.analysisBackend());
         defer analyzer.deinit();
         var result: Streamed = .{};
         errdefer result.deinit(allocator);
@@ -498,6 +502,7 @@ pub const Model = struct {
             try self.analyzeProvider(allocator, &analyzer, pcm.provider(), &result);
         }
         result.saturated = analyzer.saturated();
+        result.dropped = analyzer.speakersDropped();
         return result;
     }
 
@@ -523,6 +528,8 @@ pub const Streamed = struct {
     /// Length of the recording in 16 kHz samples.
     samples: u64 = 0,
     saturated: bool = false,
+    /// Speech of a voice without a slot was heard (`Analyzer.speakersDropped`).
+    dropped: bool = false,
 
     pub fn deinit(self: *Streamed, allocator: std.mem.Allocator) void {
         self.regions.deinit(allocator);
@@ -631,6 +638,7 @@ const CliOptions = struct {
     profile: ProfileName = .offline,
     format: OutputFormat = .json,
     output: ?[]const u8 = null,
+    min_silence_ms: ?u32 = null,
 };
 
 pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -657,13 +665,19 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
             opts.format = std.meta.stringToEnum(OutputFormat, try value(args, &i)) orelse return error.InvalidFormat;
         } else if (std.mem.eql(u8, arg, "--output")) {
             opts.output = try value(args, &i);
+        } else if (std.mem.eql(u8, arg, "--min-silence-ms")) {
+            const ms = std.fmt.parseInt(u32, try value(args, &i), 10) catch return error.InvalidArguments;
+            if (ms > @import("inference_chunker").diarization.max_min_silence_ms) return error.InvalidArguments;
+            opts.min_silence_ms = ms;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             std.debug.print(
                 \\Usage: antfly-inference diarize <audio>... --model <dir> [--backend native|metal|cuda]
                 \\         [--profile offline|low_latency|very_low_latency|ultra_low_latency] [--format rttm|json|probs] [--output <path>]
+                \\         [--min-silence-ms <ms>]
                 \\
                 \\Speaker diarization with Nemotron 3 Diarization. rttm and json print to stdout;
                 \\probs writes [frames, speakers] float32 probabilities (10 ms frames) as .npy to --output.
+                \\--min-silence-ms replaces the profile's merge of shorter pauses within a turn (0: none).
                 \\
             , .{});
             return;
@@ -688,7 +702,7 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
         var mapped = try c_file.MmapRegion.init(allocator, path);
         defer mapped.deinit();
         const start = platform.time.monotonicNs();
-        var result = try model.diarizeEncoded(allocator, mapped.data, opts.profile, opts.format == .probs);
+        var result = try model.diarizeEncodedWith(allocator, mapped.data, .{ .profile = opts.profile, .min_silence_ms = opts.min_silence_ms }, opts.format == .probs);
         defer result.deinit(allocator);
         const diarize_ms = msSince(start);
         const segments = try result.segmentsAlloc(allocator);
@@ -707,7 +721,7 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
                 }
             },
             .json => {
-                try out.print("{{\"file\":{f},\"speakers_saturated\":{},\"audio_seconds\":{d:.3},\"timing_ms\":{{\"load\":{d:.1},\"diarize\":{d:.1}}},\"segments\":[", .{ std.json.fmt(path, .{}), result.saturated, audio_seconds, load_ms, diarize_ms });
+                try out.print("{{\"file\":{f},\"speakers_saturated\":{},\"speakers_dropped\":{},\"audio_seconds\":{d:.3},\"timing_ms\":{{\"load\":{d:.1},\"diarize\":{d:.1}}},\"segments\":[", .{ std.json.fmt(path, .{}), result.saturated, result.dropped, audio_seconds, load_ms, diarize_ms });
                 for (segments, 0..) |segment, index| {
                     if (index != 0) try out.writeAll(",");
                     try out.print("{{\"start\":{d:.3},\"end\":{d:.3},\"speaker\":\"SPEAKER_{d:0>2}\"}}", .{

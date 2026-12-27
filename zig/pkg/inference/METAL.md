@@ -488,7 +488,8 @@ Controls:
 | Variable | Effect |
 |---|---|
 | `ANTFLY_INFERENCE_METAL_PRECOMPILED=0` | Compile every library from source |
-| `ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION=1` | Use the original Q4_0 matrix routes without packing weights for Metal 4 TensorOps |
+| `ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION=1` | Use the original Q4_0 matrix routes instead of the Metal 4 TensorOps route, which unpacks Q4_0 blocks inside the kernel and keeps no unpacked weight copy |
+| `ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=<n>` | Print every owned Metal buffer of at least `n` MiB as it is created, with its storage mode, purpose and the owned total |
 | `ANTFLY_INFERENCE_METAL_PRECOMPILED_TRACE=1` | Log each artifact hit, miss and load failure |
 
 #### Measuring cold starts
@@ -530,7 +531,8 @@ compiled under an earlier contract are retired.
 Kernel schedules do not depend on the device name. A schedule measured faster
 on one Apple GPU is the default on every Apple GPU, behind its environment
 rollback. Hardware requirements are expressed as capabilities: Apple GPU
-family 7 for SIMD-group kernels, macOS 26.1 for Metal 4 tensor operations,
+family 7 for SIMD-group kernels, macOS 26.1 for Metal 4 tensor operations
+(26.2 for the tiled Q4_0 projection, which fills a matmul input operand in registers),
 and pipeline width and threadgroup memory checks. The only device-name checks
 left reproduce Apple MPS arithmetic, which MPS chooses per chip
 (`metal_runtime.isM4Max` and `antfly_mps_bf16_matches_qualified_device`).

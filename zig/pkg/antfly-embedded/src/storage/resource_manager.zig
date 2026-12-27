@@ -750,7 +750,7 @@ const DerivedRecoverableRetryCounters = struct {
     fn record(self: *@This(), err: anyerror) void {
         _ = self.total.fetchAdd(1, .monotonic);
         switch (err) {
-            error.WriterLocked, error.WouldBlock, error.FileBusy => _ = self.writer_locked.fetchAdd(1, .monotonic),
+            error.WriterLocked, error.WouldBlock, error.FileBusy, error.LiteRetirementBacklogExceeded => _ = self.writer_locked.fetchAdd(1, .monotonic),
             error.ResourceBudgetExceeded,
             error.CapacityUnavailable,
             error.CapacityObservationStale,
@@ -1061,6 +1061,7 @@ const ReclaimerSlot = struct {
     slice: Slice = .hbc_node_metadata_cache,
     context: ?*anyopaque = null,
     reclaim: ?ReclaimerFn = null,
+    trim: ?ReclaimerFn = null,
     weight: u32 = 1,
     in_flight: u32 = 0,
     retiring: bool = false,
@@ -1071,11 +1072,15 @@ const ReclaimerInvocation = struct {
     identity: u64,
     context: *anyopaque,
     reclaim: ReclaimerFn,
+    trim: ?ReclaimerFn,
     weight: u32,
 };
 
 pub const ReclaimerOptions = struct {
     weight: u32 = 1,
+    /// Use a bounded, lease-preserving policy for voluntary idle work.
+    /// A short positive result permits another turn after checking demand.
+    trim: ?ReclaimerFn = null,
 };
 
 test "dense aggregate resource manager bounds callers and helpers together" {
@@ -1095,7 +1100,363 @@ test "dense aggregate resource manager bounds callers and helpers together" {
     manager.dense_driver_admission.assertIdle();
 }
 
+/// Shared across all indexes on this manager. These are concurrent work
+/// slots, not a count of kernel requests (mmap and read-ahead can fan out).
+/// Never hold a read slot while joining helpers or waiting on publication.
+/// A dedicated builder slot cannot consume a replay or query reservation.
+pub const StorageIo = struct {
+    pub const Class = enum { interactive, replay, checkpoint };
+    pub threadlocal var current: Class = .interactive;
+
+    // Scoped to a synchronous search arm. Helpers copy the descriptor
+    // and join before the request owner returns. Never invoke a fallible
+    // publication checkpoint or task-local callback from a queue waiter.
+    pub const Request = struct {
+        cancel: ?DenseSearchCancellation = null,
+        deadline_ns: ?u64 = null,
+
+        pub fn fromSearch(req: anytype) Request {
+            var result = Request{ .deadline_ns = req.execution_deadline_ns };
+            if (req.cancellation) |token| {
+                if (token.ptr) |ptr| if (token.is_cancelled_fn) |probe| {
+                    result.cancel = .{ .ptr = ptr, .is_cancelled = probe };
+                };
+            }
+            return result;
+        }
+
+        fn expired(raw: *const anyopaque) bool {
+            const req: *const Request = @ptrCast(@alignCast(raw));
+            if (req.deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return true;
+            return if (req.cancel) |token| token.is_cancelled(token.ptr) else false;
+        }
+    };
+    pub threadlocal var request: Request = .{};
+    const Queue = admission.Fifo(u64);
+    const Lane = struct {
+        queue: Queue = .{},
+        queued: u32 = 0,
+        active: u32 = 0,
+        waits: u64 = 0,
+        wait_ns: u64 = 0,
+    };
+    pub const Lease = struct {
+        owner: ?*StorageIo = null,
+        class: Class = .interactive,
+        pub fn release(self: *@This()) void {
+            const owner = self.owner orelse return;
+            self.owner = null;
+            lockAtomic(&owner.mutex);
+            defer owner.mutex.unlock();
+            const lane = &owner.lanes[@backingInt(self.class)];
+            std.debug.assert(lane.active != 0);
+            lane.active -= 1;
+            owner.dispatch();
+        }
+    };
+    enabled: bool = false,
+    mutex: std.atomic.Mutex = .unlocked,
+    lanes: [3]Lane = .{ .{}, .{}, .{} },
+
+    // Advisory only. The text and LSM planners may hold their own
+    // admission locks, so they must never queue behind a device permit.
+    // Count only actual waiting reads, never a checkpoint waiting on itself.
+    waiting_reads: std.atomic.Value(u32) = .init(0),
+    reported_replay_pressure: bool = false,
+    query_scoped_helpers: bool = false,
+    next_query_report_ns: u64 = 0,
+    pace_cold_replay: bool = false,
+    next_pace_report_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
+
+    pub fn readPressure(self: *const StorageIo) bool {
+        return self.enabled and self.waiting_reads.load(.monotonic) != 0;
+    }
+
+    fn limit(self: *StorageIo, class: Class) u32 {
+        const queries = &self.lanes[@backingInt(Class.interactive)];
+        return switch (class) {
+            .interactive => 6,
+            .replay => if (queries.active != 0 or queries.queued != 0) 1 else 3,
+            .checkpoint => 1,
+        };
+    }
+
+    // A replay batch already has one guaranteed participant (the caller).
+    // Optional workers must never occupy the shared helper pool while queued
+    // behind it. The snapshot bounds dispatch; recheck before each claim.
+    fn replayParallelism(self: *StorageIo, query_active: bool) usize {
+        if (!self.enabled) return std.math.maxInt(usize);
+        if (!self.mutex.tryLock()) return 1;
+        const lane = &self.lanes[@backingInt(Class.replay)];
+        const capacity = self.limit(.replay);
+        const available = if (lane.queued != 0) 1 else @max(1, capacity -| lane.active);
+        const report = capacity == 1 and !self.reported_replay_pressure;
+        if (report) self.reported_replay_pressure = true;
+        // The physical queue may be empty while a reader scores one leaf
+        // before requesting the next. Suppress only speculative fan-out.
+        // No lease spans the query and the replay caller retains its lane.
+        const suppress = query_active and available > 1;
+        const now = if (suppress) platform_time.monotonicNs() else 0;
+        const observe = suppress and now >= self.next_query_report_ns;
+        if (observe) self.next_query_report_ns = now +| std.time.ns_per_s;
+        self.mutex.unlock();
+        if (observe and !builtin.is_test)
+            std.log.info("dense replay helpers query_gap_limit=1 available={} at_ns={}", .{ available, now });
+        if (suppress) return 1;
+        // One observation per resource manager, outside the admission lock.
+        if (report and !builtin.is_test)
+            std.log.info("dense replay helpers foreground_limit=1 at_ns={}", .{platform_time.monotonicNs()});
+        return available;
+    }
+
+    fn tryReplayHelper(self: *StorageIo, query_active: bool) ?Lease {
+        if (!self.enabled) return .{};
+        if (query_active) return null;
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const lane = &self.lanes[@backingInt(Class.replay)];
+        const capacity = self.limit(.replay);
+        if (capacity <= 1 or lane.queued != 0 or lane.active >= capacity) return null;
+        lane.active += 1;
+        return .{ .owner = self, .class = .replay };
+    }
+
+    // A release in one lane can change admission in another. Dispatch
+    // foreground first, then always leave at least one lane for replay.
+    fn dispatch(self: *StorageIo) void {
+        inline for (.{ Class.interactive, Class.replay, Class.checkpoint }) |class| {
+            const lane = &self.lanes[@backingInt(class)];
+            while (lane.active < self.limit(class)) {
+                const waiter = lane.queue.pop() orelse break;
+                lane.queued -= 1;
+                if (class != .checkpoint) _ = self.waiting_reads.fetchSub(1, .monotonic);
+                lane.active += 1;
+                lane.wait_ns +|= platform_time.monotonicNs() -| waiter.payload;
+                waiter.handoff.publish();
+            }
+        }
+    }
+
+    fn acquire(self: *StorageIo, class: Class, io: ?std.Io, stop: ?DenseSearchCancellation) error{Canceled}!Lease {
+        if (!self.enabled) return .{};
+        if (stop) |token| if (token.is_cancelled(token.ptr)) return error.Canceled;
+        const lane = &self.lanes[@backingInt(class)];
+        lockAtomic(&self.mutex);
+        if (lane.queue.head == null and lane.active < self.limit(class)) {
+            lane.active += 1;
+            self.mutex.unlock();
+        } else {
+            var waiter: Queue.Waiter = .{ .payload = platform_time.monotonicNs(), .handoff = .{ .io = io } };
+            lane.queue.enqueue(&waiter);
+            lane.queued += 1;
+            if (class != .checkpoint) _ = self.waiting_reads.fetchAdd(1, .monotonic);
+            lane.waits +|= 1;
+            self.mutex.unlock();
+            waiter.handoff.wait(stop) catch {
+                lockAtomic(&self.mutex);
+                defer self.mutex.unlock();
+                if (waiter.handoff.isAdmitted()) {
+                    lane.active -= 1;
+                } else {
+                    const removed = lane.queue.remove(&waiter);
+                    std.debug.assert(removed);
+                    lane.queued -= 1;
+                    if (class != .checkpoint) _ = self.waiting_reads.fetchSub(1, .monotonic);
+                }
+                self.dispatch();
+                return error.Canceled;
+            };
+        }
+        return .{ .owner = self, .class = class };
+    }
+
+    pub fn acquireFor(manager: ?*ResourceManager, class: Class, io: ?std.Io) error{Canceled}!Lease {
+        return acquireControlled(manager, class, io, request);
+    }
+
+    /// A memory hit does not occupy an I/O slot, but must still honor
+    /// the interactive request's cancellation and deadline.
+    pub fn checkCurrent() error{Canceled}!void {
+        if (current == .interactive and Request.expired(&request)) return error.Canceled;
+    }
+
+    pub fn acquireControlled(manager: ?*ResourceManager, class: Class, io: ?std.Io, control: Request) error{Canceled}!Lease {
+        const m = manager orelse return .{};
+        if (!m.storage_io.enabled) return .{};
+        if (class == .interactive and (control.cancel != null or control.deadline_ns != null)) {
+            var lease = try m.storage_io.acquire(class, io, .{ .ptr = &control, .is_cancelled = Request.expired });
+            // The handoff and cancellation can race. Return a granted
+            // permit exactly once before reporting a late cancellation.
+            if (Request.expired(&control)) {
+                lease.release();
+                return error.Canceled;
+            }
+            return lease;
+        }
+        if (class == .checkpoint) return acquireCheckpoint(m, io, null);
+        return m.storage_io.acquire(class, io, null);
+    }
+
+    /// A single index can retire while another index still owns the
+    /// checkpoint lane. Its stop flag lives until the builder has joined.
+    pub fn acquireCheckpoint(manager: ?*ResourceManager, io: ?std.Io, local_stop: ?*const std.atomic.Value(bool)) error{Canceled}!Lease {
+        const m = manager orelse return .{};
+        if (!m.storage_io.enabled) return .{};
+        const Stop = struct {
+            manager: *const ResourceManager,
+            local: ?*const std.atomic.Value(bool),
+
+            fn stopping(raw: *const anyopaque) bool {
+                const control: *const @This() = @ptrCast(@alignCast(raw));
+                if (control.local) |stop| if (stop.load(.acquire)) return true;
+                return control.manager.physical_maintenance_stopping.load(.acquire);
+            }
+        };
+        const control = Stop{ .manager = m, .local = local_stop };
+        var lease = try m.storage_io.acquire(.checkpoint, io, .{ .ptr = &control, .is_cancelled = Stop.stopping });
+        // Admission can race the stop request. Relinquish the grant before
+        // returning so the next queued builder can proceed immediately.
+        if (Stop.stopping(&control)) {
+            lease.release();
+            return error.Canceled;
+        }
+        return lease;
+    }
+
+    pub fn ingestDelayNs(self: *const StorageIo) u64 {
+        if (!self.enabled) return 0;
+        // The caller already observed derived backlog above its watermark.
+        // A single replay worker can saturate storage without ever queuing
+        // behind another replay. Count queued searches too, excluding builders.
+        // This hint must not contend with the permit dispatch lock.
+        const queued = self.waiting_reads.load(.monotonic);
+        return @as(u64, @min(10, 1 +| queued)) * std.time.ns_per_ms;
+    }
+};
+
+test "storage io reservations pace backlogged ingestion for queued searches without replay waiters" {
+    var budget: StorageIo = .{ .enabled = true };
+    var held: [6]StorageIo.Lease = undefined;
+    for (&held) |*lease| lease.* = try budget.acquire(.interactive, null, null);
+    defer for (&held) |*lease| lease.release();
+
+    // The cancellation hook runs after enqueue without the scheduling mutex.
+    // Observe pressure while the seventh search is actually waiting, then
+    // withdraw it without requiring a timer or a second replay worker.
+    const Probe = struct {
+        budget: *StorageIo,
+        sampled: u64 = 0,
+        enqueuing: bool = true,
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.enqueuing) {
+                self.enqueuing = false;
+                return false;
+            }
+            self.sampled = self.budget.ingestDelayNs();
+            return true;
+        }
+    };
+    var probe = Probe{ .budget = &budget };
+    try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
+    try std.testing.expectError(error.Canceled, budget.acquire(.interactive, std.testing.io, .{ .ptr = &probe, .is_cancelled = Probe.stop }));
+    try std.testing.expectEqual(2 * std.time.ns_per_ms, probe.sampled);
+    try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
+    try std.testing.expect(!budget.readPressure());
+}
+
+test "storage io reservations cancel queued search and return racing permits" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    const Probe = struct {
+        calls: usize = 0,
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            return self.calls >= 2;
+        }
+    };
+    var probe = Probe{};
+    const control = StorageIo.Request{ .cancel = .{ .ptr = &probe, .is_cancelled = Probe.stop } };
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, null, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, null, control));
+    const lane = &manager.storage_io.lanes[@backingInt(StorageIo.Class.interactive)];
+    try std.testing.expectEqual(0, lane.active);
+    var held: [6]StorageIo.Lease = undefined;
+    for (&held) |*lease| lease.* = try StorageIo.acquireControlled(&manager, .interactive, null, .{});
+    defer for (&held) |*lease| lease.release();
+    probe.calls = 0;
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, std.testing.io, control));
+    try std.testing.expectEqual(0, lane.queued);
+    try std.testing.expectEqual(6, lane.active);
+    try std.testing.expect(!manager.storage_io.readPressure());
+    var replay = try StorageIo.acquireControlled(&manager, .replay, null, control);
+    replay.release();
+}
+
+test "storage io reservations preserve replay and interactive progress under checkpoint pressure" {
+    var io: StorageIo = .{};
+    var off = try io.acquire(.interactive, null, null);
+    try std.testing.expect(off.owner == null);
+    off.release();
+    io.enabled = true;
+    var cp = try io.acquire(.checkpoint, null, null);
+    defer cp.release();
+    try std.testing.expectEqual(3, io.limit(.replay));
+    var readers: [6]StorageIo.Lease = undefined;
+    for (&readers) |*r| r.* = try io.acquire(.interactive, null, null);
+    try std.testing.expectEqual(1, io.limit(.replay));
+    var replay = try io.acquire(.replay, null, null);
+    defer replay.release();
+    const Probe = struct {
+        calls: usize = 0,
+        fn cancel(raw: *const anyopaque) bool {
+            const probe: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            probe.calls += 1;
+            return probe.calls == 2;
+        }
+    };
+    var probe = Probe{};
+    try std.testing.expectError(error.Canceled, io.acquire(.replay, std.testing.io, .{ .ptr = &probe, .is_cancelled = Probe.cancel }));
+    try std.testing.expectEqual(2, probe.calls);
+    try std.testing.expectEqual(0, io.lanes[@backingInt(StorageIo.Class.replay)].queued);
+    const Job = struct {
+        budget: *StorageIo,
+        done: std.Io.Event = .unset,
+        fn run(job: *@This()) void {
+            var lease = job.budget.acquire(.replay, std.testing.io, null) catch unreachable;
+            defer lease.release();
+            job.done.set(std.testing.io);
+        }
+    };
+    var job: Job = .{ .budget = &io };
+    const thread = try std.Thread.spawn(.{}, Job.run, .{&job});
+    defer {
+        replay.release();
+        thread.join();
+    }
+    const start = platform_time.monotonicNs();
+    while (io.ingestDelayNs() == std.time.ns_per_ms) {
+        if (platform_time.monotonicNs() -| start > 2 * std.time.ns_per_s) return error.MissingReplayWaiter;
+        platform_time.yieldBriefly();
+    }
+    try std.testing.expect(io.readPressure());
+    // Releasing foreground demand must wake the queued replay reader
+    // without first draining the active replay or checkpoint.
+    for (&readers) |*r| r.release();
+    try job.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try std.testing.expectEqual(3, io.limit(.replay));
+    var next = try io.acquire(.replay, null, null);
+    next.release();
+    try std.testing.expectEqual(std.time.ns_per_ms, io.ingestDelayNs());
+    try std.testing.expect(!io.readPressure());
+}
+
 pub const ResourceManager = struct {
+    // Scheduling hint only. Includes finished builders until handoff or
+    // cancellation. Never consulted for visibility or WAL coverage.
+    dense_checkpoint_builders: @import("antfly_platform").atomic.Value(u64) = .init(0),
     dense_checkpoint_ready: @import("maintenance_signal.zig").Signal = .{},
     mutex: std.atomic.Mutex = .unlocked,
     reclaimer_mutex: std.atomic.Mutex = .unlocked,
@@ -1112,12 +1473,17 @@ pub const ResourceManager = struct {
     hbc_cache_benefit: [@typeInfo(HbcCacheClass).@"enum".field_names.len]HbcCacheBenefitState = @splat(HbcCacheBenefitState{}),
     pressure_change: PressureChange = .{},
     memory: MutableMemory,
+    // A deterministic owner can supply its awake clock before admitting
+    // work. Keep the origin of each quiet deadline and its checks identical.
+    quiet_window_io: ?std.Io = null,
     latency_sensitive_derived_replay_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     latency_sensitive_derived_replay_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     /// Permanent owner teardown. Optional physical staging can abandon its
     /// unpublished output while WAL flushes and manifest installation drain.
     physical_maintenance_stopping: std.atomic.Value(bool) = .init(false),
 
+    // The upper bit records overlap until the last caller takes a
+    // fresh clock sample. Zero still means idle to all observers.
     foreground_query_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_query_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_write_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1129,7 +1495,9 @@ pub const ResourceManager = struct {
     dense_search_active_queries: u64 = 0,
     dense_search_peak_active_queries: u64 = 0,
     dense_search_waiters: DenseSearchWaiters = .{},
-    dense_search_queued_queries: u64 = 0,
+    // All writers hold dense_search_admission_mutex. Pinned scans can
+    // sample contention without taking that mutex at every leaf.
+    dense_search_queued_queries: std.atomic.Value(u64) = .init(0),
     dense_search_peak_queued_queries: u64 = 0,
     dense_search_admissions: u64 = 0,
     dense_search_waits: u64 = 0,
@@ -1139,9 +1507,21 @@ pub const ResourceManager = struct {
     dense_rerank_admission: DenseWorkAdmission.Queue = .{},
     dense_driver_admission: DenseWorkAdmission.Queue = .{},
     dense_aggregate_admission: bool = false,
+    dense_scan_rotation: bool = false,
+    post_ingest_reclaim: bool = true,
+    trim_lock: std.atomic.Mutex = .unlocked,
+    trimmed_write_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    trim_resume_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    dense_timed_scan_rotation: bool = false,
+    dense_scan_windows: bool = false,
     dense_phase_admission: bool = false,
     dense_adjacent_leaf_reads: bool = false,
     dense_scan_prediction: bool = false,
+    dense_count_rerank_bounds: bool = false,
+    dense_compact_rerank_sort: bool = false,
+    dense_skip_stable_overflow: bool = false,
+    // Only the isolated checkpoint fixture opts in.
+    dense_refine_mask: bool = false,
     dense_fused_no_copy: bool = false,
     dense_angular_bounds: bool = false,
     dense_quantized_routing: bool = false,
@@ -1150,11 +1530,38 @@ pub const ResourceManager = struct {
     dense_global_subgroup_routing: bool = false,
     dense_compact_subgroup_routing: bool = false,
     dense_certified_subgroups: bool = false,
+    storage_io: StorageIo = .{},
+    dense_checkpoint_during_capture: bool = false,
+    dense_replay_headroom: bool = false,
+    dense_checkpoint_yield: bool = false,
+    dense_replay_slices: bool = false,
+    dense_batch_row_repack: bool = false,
+    dense_ingest_row_repack: bool = false,
+    dense_inherit_delta_scans: bool = false,
+    dense_reuse_delta_prefix: bool = false,
+    dense_delta_metadata_ranges: bool = false,
+    dense_cache_wal_nodes: bool = false,
+    dense_node_patch_budget: bool = false,
+    dense_patch_window: bool = false,
+    dense_scan_edges: bool = false,
+    dense_lease_batch_metadata: bool = false,
+    dense_repack_cache: bool = false,
+    dense_directory_cache: bool = false,
+    dense_stage_hot_rows: bool = false,
+    dense_batch_scalar_metadata: bool = false,
+    dense_trim_row_delta: bool = false,
+    dense_trim_row_wal: bool = false,
+    dense_pack_row_wal: bool = false,
+    dense_idle_row_gc: bool = false,
+    dense_defer_age_repack: bool = false,
+    dense_adaptive_row_idle: bool = false,
     dense_deferred_source_capture: bool = false,
     dense_coalesced_replay_deletes: bool = false,
     dense_reused_delete_vectors: bool = false,
     dense_stable_posting_origins: bool = false,
     dense_posting_row_deltas: bool = false,
+    dense_row_split_reuse: bool = false,
+    dense_exact_cache_enabled: bool = false,
     dense_projection_pages_enabled: bool = false,
     dense_projection_borrow_enabled: bool = false,
     dense_projection_trace_enabled: bool = false,
@@ -1162,8 +1569,13 @@ pub const ResourceManager = struct {
     dense_physical_rerank_order: bool = false,
     dense_member_bindings: bool = true,
     dense_query_snapshot: bool = false,
+    dense_append_snapshot: bool = false,
+    conservative_exact: bool = false,
+    hybrid_query_snapshot: bool = false,
     dense_scoped_query_snapshot: bool = true,
+    dense_snapshot_ordinal_ranges: bool = true,
     dense_query_snapshot_native_only: bool = false,
+    dense_replay_subtrees: bool = true,
     dense_configured_bulk_build: bool = false,
     dense_unified_fetch: bool = false,
     dense_exact_mapped: bool = true,
@@ -1247,15 +1659,27 @@ pub const ResourceManager = struct {
             .dense_rerank_admission = .{ .capacity = @intCast(cpu_count) },
             .dense_driver_admission = .{ .capacity = @intCast(cpu_count) },
             .dense_aggregate_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_AGGREGATE_ADMISSION"),
+            .conservative_exact = dense_perf.enabled("ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT"),
+            .hybrid_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_HYBRID_SNAPSHOT"),
             .dense_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT"),
+            .dense_append_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_APPEND_SNAPSHOT"),
+            .dense_snapshot_ordinal_ranges = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES", true),
             .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
             .dense_query_snapshot_native_only = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY"),
+            .dense_replay_subtrees = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES", true),
             .dense_configured_bulk_build = dense_perf.enabled("ANTFLY_EXPERIMENT_CONFIGURED_BULK_BUILD"),
             .dense_unified_fetch = dense_perf.enabled("ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH"),
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
+            .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
+            .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
+            .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
             .dense_scan_prediction = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_PREDICTION"),
+            .dense_count_rerank_bounds = dense_perf.enabled("ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS"),
+            .dense_compact_rerank_sort = dense_perf.enabled("ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT"),
+            .dense_skip_stable_overflow = dense_perf.enabled("ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW"),
             .dense_fused_no_copy = dense_perf.enabled("ANTFLY_EXPERIMENT_FUSED_NO_COPY"),
             .dense_angular_bounds = dense_perf.enabled("ANTFLY_EXPERIMENT_ANGULAR_BOUNDS"),
             .dense_quantized_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_QUANTIZED_ROUTING"),
@@ -1264,11 +1688,42 @@ pub const ResourceManager = struct {
             .dense_global_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_GLOBAL_SUBGROUP_ROUTING"),
             .dense_compact_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_COMPACT_SUBGROUP_ROUTING"),
             .dense_certified_subgroups = dense_perf.enabled("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"),
+            .storage_io = .{
+                .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO"),
+                .query_scoped_helpers = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_QUERY_SCOPE"),
+                .pace_cold_replay = dense_perf.enabled("ANTFLY_EXPERIMENT_PACE_COLD_REPLAY"),
+            },
+            .dense_checkpoint_during_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE"),
+            .dense_replay_headroom = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_HEADROOM"),
+            .dense_batch_row_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_BATCH_ROW_REPACK"),
+            .dense_ingest_row_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK"),
+            .dense_inherit_delta_scans = dense_perf.enabled("ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS"),
+            .dense_reuse_delta_prefix = dense_perf.enabled("ANTFLY_EXPERIMENT_REUSE_DELTA_PREFIX"),
+            .dense_delta_metadata_ranges = dense_perf.enabled("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES"),
+            .dense_cache_wal_nodes = dense_perf.enabled("ANTFLY_EXPERIMENT_CACHE_WAL_NODES"),
+            .dense_node_patch_budget = dense_perf.enabled("ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET"),
+            .dense_patch_window = dense_perf.enabled("ANTFLY_EXPERIMENT_PATCH_WINDOW"),
+            .dense_scan_edges = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_EDGES"),
+            .dense_lease_batch_metadata = dense_perf.enabled("ANTFLY_EXPERIMENT_LEASE_BATCH_METADATA"),
+            .dense_repack_cache = dense_perf.enabled("ANTFLY_EXPERIMENT_REPACK_CACHE"),
+            .dense_directory_cache = dense_perf.enabled("ANTFLY_EXPERIMENT_DIRECTORY_CACHE"),
+            .dense_stage_hot_rows = dense_perf.enabled("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS"),
+            .dense_batch_scalar_metadata = dense_perf.enabled("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA"),
+            .dense_trim_row_delta = dense_perf.enabled("ANTFLY_EXPERIMENT_TRIM_ROW_DELTA"),
+            .dense_trim_row_wal = dense_perf.enabled("ANTFLY_EXPERIMENT_TRIM_ROW_WAL"),
+            .dense_pack_row_wal = dense_perf.enabled("ANTFLY_EXPERIMENT_PACK_ROW_WAL"),
+            .dense_idle_row_gc = dense_perf.enabled("ANTFLY_EXPERIMENT_IDLE_ROW_GC"),
+            .dense_defer_age_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_AGE_REPACK"),
+            .dense_adaptive_row_idle = dense_perf.enabled("ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE"),
+            .dense_checkpoint_yield = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD"),
+            .dense_replay_slices = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_REPLAY_SLICES"),
             .dense_deferred_source_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"),
             .dense_coalesced_replay_deletes = dense_perf.enabled("ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES"),
             .dense_reused_delete_vectors = dense_perf.enabled("ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS"),
             .dense_stable_posting_origins = dense_perf.enabled("ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS"),
             .dense_posting_row_deltas = dense_perf.enabled("ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS"),
+            .dense_row_split_reuse = dense_perf.enabled("ANTFLY_EXPERIMENT_ROW_SPLIT_REUSE"),
+            .dense_exact_cache_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_EXACT_CACHE"),
             .dense_projection_pages_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_PAGES"),
             .dense_projection_borrow_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_BORROW"),
             .dense_projection_trace_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_TRACE"),
@@ -1316,6 +1771,36 @@ pub const ResourceManager = struct {
             // Admission relief, rather than logical payload bytes freed.
             return before - self.budget.reservation.bytes;
         }
+
+        fn trimIdle(ptr: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const budget = &self.budget;
+            if (target == 0 or !allocator_residency.Guard.allowed() or !budget.allocator_mutex.tryLock()) return 0;
+            const spare = budget.unusedCredit();
+            if (spare >= target) {
+                defer budget.allocator_mutex.unlock();
+                budget.reservation.shrink(target);
+                return target;
+            }
+            const backing = budget.backing;
+            budget.allocator_mutex.unlock();
+
+            // Cold fills may need this allocator under the lookup lock.
+            // Unmap through the page backing outside both locks. The registry
+            // pins the owner and the live charge still covers every page.
+            const freed = self.cache.trimIdleExtensions(target - spare, backing);
+            if (freed != 0) {
+                lockAtomic(&budget.allocator_mutex);
+            } else if (spare == 0 or !budget.allocator_mutex.tryLock()) return 0;
+            defer budget.allocator_mutex.unlock();
+            // Reconcile with the current balance, preserving any new credit
+            // acquired by a concurrent fill. Wake admissions once per batch.
+            budget.live_bytes -= freed;
+            const release = @min(spare + freed, budget.unusedCredit());
+            budget.reservation.shrink(release);
+            return release;
+        }
+
         fn deinit(self: *@This()) void {
             self.budget.reservation.manager.unregisterReclaimer(self.reclaimer);
             self.cache.deinit();
@@ -1344,7 +1829,7 @@ pub const ResourceManager = struct {
             .cache = undefined,
         };
         owner.cache = .{ .a = owner.budget.threadSafeAllocator(), .max_bytes = @min(max_bytes, 32 * 1024 * 1024) };
-        owner.reclaimer = self.registerReclaimer(.hbc_node_metadata_cache, owner, NativeChunks.reclaim) catch {
+        owner.reclaimer = self.registerReclaimerWithOptions(.hbc_node_metadata_cache, owner, NativeChunks.reclaim, .{ .trim = NativeChunks.trimIdle }) catch {
             owner.budget.deinit();
             metadata.release();
             std.heap.page_allocator.destroy(owner);
@@ -1356,11 +1841,25 @@ pub const ResourceManager = struct {
 
     pub fn projectionPageCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
         if (!self.dense_projection_pages_enabled) return null;
+        return self.vectorPageCache(false);
+    }
+
+    pub fn exactPayloadCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
+        if (!self.dense_exact_cache_enabled) return null;
+        return self.vectorPageCache(false);
+    }
+
+    pub fn snapshotOrdinalCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
+        if (!self.dense_snapshot_ordinal_ranges) return null;
+        return self.vectorPageCache(true);
+    }
+
+    fn vectorPageCache(self: *ResourceManager, comptime optional: bool) ?*ProjectionPageCache.Cache {
         if (self.dense_projection_pages.load(.acquire)) |cache| return cache;
         if (!self.dense_projection_pages_mutex.tryLock()) return null;
         defer self.dense_projection_pages_mutex.unlock();
         if (self.dense_projection_pages.load(.acquire)) |cache| return cache;
-        const cache = ProjectionPageCache.Cache.create(self) catch return null;
+        const cache = ProjectionPageCache.Cache.createWithAdmission(self, optional) catch return null;
         self.dense_projection_pages.store(cache, .release);
         return cache;
     }
@@ -1444,6 +1943,7 @@ pub const ResourceManager = struct {
                 .slice = slice,
                 .context = context,
                 .reclaim = reclaim,
+                .trim = options.trim,
                 .weight = @max(@as(u32, 1), options.weight),
             };
             return identity;
@@ -1456,6 +1956,7 @@ pub const ResourceManager = struct {
             .slice = slice,
             .context = context,
             .reclaim = reclaim,
+            .trim = options.trim,
             .weight = @max(@as(u32, 1), options.weight),
         });
         return identity;
@@ -1494,9 +1995,11 @@ pub const ResourceManager = struct {
         if (slot.retiring and slot.in_flight == 0) slot.* = .{};
     }
 
+    const ReclaimDebt = struct { total: u64, slice: u64 };
+
     // Callback return values can include logical slice credit. Only ledger
     // deficits establish whether both host and requester admission now fit.
-    fn allocationReclaimDebt(self: *ResourceManager, requester: Slice, additional_bytes: u64) struct { total: u64, slice: u64 } {
+    fn allocationReclaimDebt(self: *ResourceManager, requester: Slice, additional_bytes: u64) ReclaimDebt {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const memory_hard = self.memory.budget.hard_limit_bytes;
@@ -1526,7 +2029,113 @@ pub const ResourceManager = struct {
     /// logical slice relief never substitutes for required host memory relief.
     pub fn reclaimForAllocation(self: *ResourceManager, requester: Slice, additional_bytes: u64) u64 {
         if (additional_bytes == 0) return 0;
-        const targets = self.allocationReclaimDebt(requester, additional_bytes);
+        return self.reclaimToTarget(requester, additional_bytes, null);
+    }
+
+    const trim_step_bytes = 16 * 1024 * 1024;
+
+    const trim_idle_ns = 2 * std.time.ns_per_s;
+    const trim_retry_ns = 100 * std.time.ns_per_ms;
+    const trim_chunk_bytes = 256 * 1024;
+
+    // Cache pressure can outlive all physical LSM debt. Keep the scheduler
+    // armed until the manager finishes this write epoch. Status polls never
+    // take the trim lock or touch the owner registry.
+    pub fn nextTrimDelayNs(self: *const ResourceManager) ?u64 {
+        if (!self.post_ingest_reclaim or self.physical_maintenance_stopping.load(.acquire)) return null;
+        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        if (epoch == 0 or self.trimmed_write_epoch.load(.acquire) >= epoch) return null;
+        const due = @max(epoch +| trim_idle_ns, self.trim_resume_ns.load(.acquire));
+        const now = self.quietWindowNowNs();
+        if (now < due) return due - now;
+        return if (self.trimBusy(epoch)) trim_retry_ns else 0;
+    }
+
+    /// One manager owns the budgets for all its indexes. Trim retained scratch
+    /// before node caches, only after writes have quiesced, outside DB admission.
+    /// A new write re-arms the pass. Never force an active lease to be returned.
+    pub fn trimAfterIngest(self: *ResourceManager) u64 {
+        if (!self.post_ingest_reclaim) return 0;
+        return self.trimAfterIngestAt(self.quietWindowNowNs());
+    }
+
+    fn trimAfterIngestAt(self: *ResourceManager, now: u64) u64 {
+        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        if (epoch == 0 or now -| epoch < trim_idle_ns or
+            self.trimmed_write_epoch.load(.acquire) >= epoch or
+            now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
+        defer self.trim_lock.unlock();
+        if (self.trimmed_write_epoch.load(.acquire) >= epoch or
+            now < self.trim_resume_ns.load(.acquire) or self.trimBusy(epoch)) return 0;
+        // A shared manager can be polled through many DBs in one round.
+        self.trim_resume_ns.store(now +| trim_retry_ns, .release);
+        var freed: u64 = 0;
+        for ([_]Slice{ .dense_search_working_set, .hbc_node_metadata_cache, .lsm_block_table_cache }) |slice| {
+            if (self.trimBusy(epoch)) return freed;
+            // Pass the remaining budget directly. A floor derived from an
+            // earlier usage sample could grow the target on a concurrent charge.
+            freed +|= self.reclaimToTarget(slice, 0, .{ .epoch = epoch, .limit = trim_step_bytes - freed });
+            // Reclaimers can free an indivisible object larger than requested.
+            // Continue in a later turn only if this one made progress.
+            if (freed >= trim_step_bytes) return freed;
+        }
+        if (!self.trimBusy(epoch)) self.trimmed_write_epoch.store(epoch, .release);
+        return freed;
+    }
+
+    fn trimBusy(self: *const ResourceManager, epoch: u64) bool {
+        return self.physical_maintenance_stopping.load(.acquire) or
+            self.maintenancePressure() != .idle or
+            self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0 or
+            self.foreground_write_quiet_until_ns.load(.acquire) != epoch;
+    }
+
+    const Trim = struct { epoch: u64, limit: u64 };
+
+    // The host ledger is authoritative for aggregate pressure. In particular,
+    // logical slice usage includes mappings which must not be counted twice.
+    fn idleExcessLocked(self: *ResourceManager, slice: Slice) u64 {
+        const state = &self.slices[sliceIndex(slice)];
+        const local = state.budget.soft_limit_bytes;
+        const host = self.memory.budget.soft_limit_bytes;
+        const local_debt = if (local == 0) 0 else state.used_bytes -| local;
+        const host_debt = if (host == 0) 0 else self.memory.used_bytes -| host;
+        return @min(state.used_bytes, @max(local_debt, host_debt));
+    }
+
+    fn reclaimDebt(self: *ResourceManager, requester: Slice, additional_bytes: u64, trim: ?Trim) ReclaimDebt {
+        const guard = trim orelse return self.allocationReclaimDebt(requester, additional_bytes);
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        const excess = @min(self.idleExcessLocked(requester), guard.limit);
+        // A standalone cache may need one more observer for a detached
+        // batch. Prepare space while sampling debt, before any reader
+        // fence is held. Failure must not block other cache owners.
+        if (requester == .hbc_node_metadata_cache and excess != 0 and
+            self.observer_identities.map.available == 0 and self.observer_identities.count() != 0)
+            self.observer_identities.map.ensureUnusedCapacity(self.identity_allocator, 1) catch {};
+        return .{ .total = excess, .slice = excess };
+    }
+
+    // Keep exclusive cache holds short. Each callback drops its owner
+    // lock before we check for foreground traffic and remeasure pressure.
+    // The registry pins the owner throughout this bounded invocation.
+    fn trimOwner(self: *ResourceManager, invocation: ReclaimerInvocation, slice: Slice, target: u64, guard: Trim) u64 {
+        var released: u64 = 0;
+        var remaining = target;
+        const reclaim = invocation.trim orelse invocation.reclaim;
+        while (remaining != 0 and !self.trimBusy(guard.epoch)) {
+            const chunk = @min(remaining, trim_chunk_bytes);
+            const bytes = reclaim(invocation.context, chunk);
+            released +|= bytes;
+            if (bytes == 0 or released >= target or (bytes < chunk and invocation.trim == null)) break;
+            remaining = @min(target - released, self.reclaimDebt(slice, 0, guard).total);
+        }
+        return released;
+    }
+
+    fn reclaimToTarget(self: *ResourceManager, requester: Slice, additional_bytes: u64, trim: ?Trim) u64 {
+        const targets = self.reclaimDebt(requester, additional_bytes, trim);
         if (targets.total == 0) return 0;
         var debt = targets;
 
@@ -1560,7 +2169,7 @@ pub const ResourceManager = struct {
                 if (debt.slice != 0) break;
                 if (candidate_slice == requester) continue;
             }
-            if (candidate_slice == requester and
+            if (trim == null and candidate_slice == requester and
                 candidate_slice != .dense_search_working_set and
                 candidate_slice != .hbc_node_metadata_cache and
                 candidate_slice != .relational_preparation_working_set and
@@ -1600,10 +2209,13 @@ pub const ResourceManager = struct {
                         .identity = slot.identity,
                         .context = slot.context.?,
                         .reclaim = slot.reclaim.?,
+                        .trim = slot.trim,
                         .weight = slot.weight,
                     };
                     slot.in_flight += 1;
-                    const remaining_target = debt.total;
+                    // New allocations can raise measured debt during a pass.
+                    // A background trim must not chase a moving target.
+                    const remaining_target = if (trim != null) @min(debt.total, targets.total -| reclaimed) else debt.total;
                     if (pass == 0 and remaining_weight > invocation.weight) divided_target = true;
                     const fair_target = if (pass != 0 or remaining_weight <= invocation.weight)
                         remaining_target
@@ -1612,12 +2224,18 @@ pub const ResourceManager = struct {
                     remaining_weight -|= invocation.weight;
                     self.reclaimer_mutex.unlock();
 
-                    reclaimed +|= invocation.reclaim(invocation.context, fair_target);
+                    reclaimed +|= if (trim) |guard|
+                        self.trimOwner(invocation, requester, fair_target, guard)
+                    else
+                        invocation.reclaim(invocation.context, fair_target);
                     self.releaseReclaimerInvocation(invocation);
-                    debt = self.allocationReclaimDebt(requester, additional_bytes);
+                    if (trim) |guard| {
+                        if (reclaimed >= targets.total or self.trimBusy(guard.epoch)) break;
+                    }
+                    debt = self.reclaimDebt(requester, additional_bytes, trim);
                     if (debt.total == 0) break;
                 }
-                if (debt.total == 0 or reclaimed == before_pass or !divided_target) break;
+                if (debt.total == 0 or reclaimed == before_pass or !divided_target or (trim != null and reclaimed >= targets.total)) break;
             }
             if (debt.total == 0) break;
         }
@@ -1634,11 +2252,16 @@ pub const ResourceManager = struct {
         _ = self.latency_sensitive_derived_replay_sessions.fetchAdd(1, .release);
     }
 
+    fn quietWindowNowNs(self: *const ResourceManager) u64 {
+        if (self.quiet_window_io) |io| return platform_time.awakeNs(io);
+        return platform_time.monotonicNs();
+    }
+
     pub fn finishLatencySensitiveDerivedReplay(self: *ResourceManager) void {
         const previous = self.latency_sensitive_derived_replay_sessions.fetchSub(1, .acq_rel);
         std.debug.assert(previous > 0);
         if (previous == 1) {
-            const now_ns = platform_time.monotonicNs();
+            const now_ns = self.quietWindowNowNs();
             self.latency_sensitive_derived_replay_quiet_until_ns.store(
                 now_ns +| dense_replay_soft_compaction_quiet_ns,
                 .release,
@@ -1648,7 +2271,20 @@ pub const ResourceManager = struct {
 
     pub fn shouldDeferSoftCompactionForDerivedReplay(self: *const ResourceManager) bool {
         if (self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.latency_sensitive_derived_replay_quiet_until_ns.load(.acquire);
+        return self.quietWindowNowNs() < self.latency_sensitive_derived_replay_quiet_until_ns.load(.acquire);
+    }
+
+    fn replayQueryActive(self: *const ResourceManager) bool {
+        return self.storage_io.enabled and self.storage_io.query_scoped_helpers and
+            self.foreground_query_sessions.load(.acquire) != 0;
+    }
+
+    pub fn replayParallelism(self: *ResourceManager) usize {
+        return self.storage_io.replayParallelism(self.replayQueryActive());
+    }
+
+    pub fn tryReplayHelper(self: *ResourceManager) ?StorageIo.Lease {
+        return self.storage_io.tryReplayHelper(self.replayQueryActive());
     }
 
     /// Foreground searches share storage bandwidth with LSM compaction and
@@ -1659,15 +2295,42 @@ pub const ResourceManager = struct {
         _ = self.foreground_query_sessions.fetchAdd(1, .release);
     }
 
-    pub fn finishForegroundQuery(self: *ResourceManager) void {
-        const previous = self.foreground_query_sessions.fetchSub(1, .acq_rel);
-        std.debug.assert(previous > 0);
-        if (previous == 1) {
-            self.foreground_query_quiet_until_ns.store(
-                platform_time.monotonicNs() +| foreground_query_maintenance_quiet_ns,
-                .release,
-            );
+    const foreground_overlap = @as(u64, 1) << 63;
+
+    // Keep the last session visible while sampling and publishing its
+    // deadline. Otherwise an idle poll can see zero active callers and
+    // complete the previous write epoch in the middle of this release.
+    fn finishForegroundSession(self: *ResourceManager, comptime kind: enum { query, write }) void {
+        const sessions = if (kind == .write) &self.foreground_write_sessions else &self.foreground_query_sessions;
+        const deadline = if (kind == .write) &self.foreground_write_quiet_until_ns else &self.foreground_query_quiet_until_ns;
+        const delay = if (kind == .write) foreground_write_maintenance_quiet_ns else foreground_query_maintenance_quiet_ns;
+
+        var state = sessions.load(.monotonic);
+        while (true) {
+            const active = state & ~foreground_overlap;
+            std.debug.assert(active != 0);
+            if (active > 1) {
+                // Invalidate any sample already in flight, even if the
+                // active count goes from one to two and back to one.
+                const next = foreground_overlap | (active - 1);
+                state = sessions.cmpxchgWeak(state, next, .acq_rel, .monotonic) orelse return;
+                continue;
+            }
+            // Only a caller that overlapped needs to clear the bit.
+            // A lone request still uses one RMW to finish.
+            if (state != 1) {
+                if (sessions.cmpxchgWeak(state, 1, .acq_rel, .monotonic)) |changed| {
+                    state = changed;
+                    continue;
+                }
+            }
+            deadline.store(self.quietWindowNowNs() +| delay, .release);
+            state = sessions.cmpxchgStrong(1, 0, .release, .monotonic) orelse return;
         }
+    }
+
+    pub fn finishForegroundQuery(self: *ResourceManager) void {
+        self.finishForegroundSession(.query);
     }
 
     pub const ForegroundWriteLease = struct {
@@ -1675,14 +2338,7 @@ pub const ResourceManager = struct {
 
         pub fn release(self: *ForegroundWriteLease) void {
             const manager = self.manager orelse return;
-            const previous = manager.foreground_write_sessions.fetchSub(1, .acq_rel);
-            std.debug.assert(previous > 0);
-            if (previous == 1) {
-                manager.foreground_write_quiet_until_ns.store(
-                    platform_time.monotonicNs() +| foreground_write_maintenance_quiet_ns,
-                    .release,
-                );
-            }
+            manager.finishForegroundSession(.write);
             self.manager = null;
         }
     };
@@ -1717,7 +2373,7 @@ pub const ResourceManager = struct {
         while (self.dense_search_waiters.head) |head| {
             if (!self.canGrantDenseSearchLocked(head.payload.bytes)) return;
             const waiter = self.dense_search_waiters.pop().?;
-            self.dense_search_queued_queries -|= 1;
+            self.dense_search_queued_queries.store(self.dense_search_queued_queries.load(.monotonic) - 1, .release);
             self.noteDenseSearchGrantLocked(waiter.payload.bytes);
             waiter.payload.queue_ns = platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
             self.dense_search_wait_ns +|= waiter.payload.queue_ns;
@@ -1738,7 +2394,7 @@ pub const ResourceManager = struct {
         } else {
             const removed = self.dense_search_waiters.remove(waiter);
             std.debug.assert(removed);
-            self.dense_search_queued_queries -|= 1;
+            self.dense_search_queued_queries.store(self.dense_search_queued_queries.load(.monotonic) - 1, .release);
             self.dense_search_wait_ns +|= platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
         }
         self.dense_search_cancellations +|= 1;
@@ -1774,8 +2430,9 @@ pub const ResourceManager = struct {
             .handoff = .{ .io = wait_io },
         };
         self.dense_search_waiters.enqueue(&waiter);
-        self.dense_search_queued_queries += 1;
-        self.dense_search_peak_queued_queries = @max(self.dense_search_peak_queued_queries, self.dense_search_queued_queries);
+        const queued = self.dense_search_queued_queries.load(.monotonic) + 1;
+        self.dense_search_queued_queries.store(queued, .release);
+        self.dense_search_peak_queued_queries = @max(self.dense_search_peak_queued_queries, queued);
         self.dense_search_waits +|= 1;
         self.dense_search_admission_mutex.unlock();
 
@@ -1806,7 +2463,7 @@ pub const ResourceManager = struct {
             .peak_active_bytes = self.dense_search_peak_active_bytes,
             .active_queries = self.dense_search_active_queries,
             .peak_active_queries = self.dense_search_peak_active_queries,
-            .queued_queries = self.dense_search_queued_queries,
+            .queued_queries = self.dense_search_queued_queries.load(.monotonic),
             .peak_queued_queries = self.dense_search_peak_queued_queries,
             .admissions = self.dense_search_admissions,
             .waits = self.dense_search_waits,
@@ -1816,9 +2473,19 @@ pub const ResourceManager = struct {
     }
 
     pub fn shouldDeferOptionalMaintenanceForForegroundTraffic(self: *const ResourceManager) bool {
-        if (self.foreground_query_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire) or
-            self.shouldDeferPostingRefreshForForegroundWrites();
+        return self.maintenancePressure() != .idle;
+    }
+
+    pub const MaintenancePressure = @import("posting_checkpoint_pause.zig").Pressure;
+
+    // Report the highest priority reason. Query and write include their
+    // quiet intervals. A concurrent writer never masks a waiting read.
+    pub fn maintenancePressure(self: *const ResourceManager) MaintenancePressure {
+        if (self.storage_io.readPressure()) return .read_queue;
+        if (self.foreground_query_sessions.load(.acquire) != 0) return .query;
+        if (self.quietWindowNowNs() < self.foreground_query_quiet_until_ns.load(.acquire)) return .query_quiet;
+        if (self.shouldDeferPostingRefreshForForegroundWrites()) return .write;
+        return .idle;
     }
 
     /// A small posting refresh admitted through the DB's nonblocking apply
@@ -1826,7 +2493,7 @@ pub const ResourceManager = struct {
     /// interval that a steady serving workload might never provide.
     pub fn shouldDeferPostingRefreshForForegroundWrites(self: *const ResourceManager) bool {
         if (self.foreground_write_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.foreground_write_quiet_until_ns.load(.acquire);
+        return self.quietWindowNowNs() < self.foreground_write_quiet_until_ns.load(.acquire);
     }
 
     /// Soft compaction builders call this at bounded work intervals. Each
@@ -1835,6 +2502,7 @@ pub const ResourceManager = struct {
     pub fn yieldOptionalMaintenanceForForegroundQuery(self: *const ResourceManager) void {
         const deadline_ns = platform_time.monotonicNs() +| foreground_query_compaction_yield_max_ns;
         while (self.shouldDeferOptionalMaintenanceForForegroundTraffic()) {
+            if (self.physical_maintenance_stopping.load(.acquire)) return;
             if (platform_time.monotonicNs() >= deadline_ns) return;
             platform_time.yieldBriefly();
         }
@@ -2688,12 +3356,31 @@ pub const ResourceManager = struct {
         };
     }
 
+    /// Optional cache advice must not wait behind foreground accounting,
+    /// reclaim other owners, or race another builder across a soft limit.
+    pub fn tryReserveOptional(self: *ResourceManager, slice: Slice, bytes: u64) ?Reservation {
+        if (bytes == 0 or !self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (!self.optionalFitsLocked(slice, bytes)) return null;
+        return self.reserveOnceLocked(slice, bytes) catch null;
+    }
+
+    fn optionalFitsLocked(self: *const ResourceManager, slice: Slice, bytes: u64) bool {
+        const state = &self.slices[sliceIndex(slice)];
+        return pressureFor(state.budget, state.used_bytes +| bytes) == .normal and
+            pressureFor(self.memory.budget, self.memory.used_bytes +| bytes) == .normal;
+    }
+
     fn reserveOnce(self: *ResourceManager, slice: Slice, bytes: u64) !Reservation {
         if (bytes == 0) return .{ .manager = self, .identity = 0, .slice = slice, .bytes = 0 };
 
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
 
+        return self.reserveOnceLocked(slice, bytes);
+    }
+
+    fn reserveOnceLocked(self: *ResourceManager, slice: Slice, bytes: u64) !Reservation {
         const idx = sliceIndex(slice);
         const state = &self.slices[idx];
         const next = std.math.add(u64, state.used_bytes, bytes) catch {
@@ -2771,7 +3458,10 @@ pub const ResourceManager = struct {
         if (additional_bytes == 0) return;
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        try self.growReservationLocked(reservation, additional_bytes, max_hard_limit_multiple);
+    }
 
+    fn growReservationLocked(self: *ResourceManager, reservation: *Reservation, additional_bytes: u64, max_hard_limit_multiple: u64) !void {
         const owned = try self.reservationIdentityLocked(reservation);
         const state = &self.slices[sliceIndex(reservation.slice)];
         const next = std.math.add(u64, state.used_bytes, additional_bytes) catch {
@@ -3256,7 +3946,31 @@ pub const ResourceManager = struct {
         if (source == destination) return error.InvalidArgument;
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        return self.transferUsageLocked(slice, source, source_next, destination, destination_next);
+    }
 
+    /// A voluntary eviction may detach a batch only if it can move the
+    /// entire charge without waiting on foreground admission.
+    pub fn tryDetachUsage(self: *ResourceManager, slice: Slice, source: *u64, destination: *u64, bytes: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        if (source == destination or bytes > source.*) return false;
+        // A competing observer can consume the slot since the debt sample.
+        // Decline this batch instead of resizing the ledger under the gate.
+        if (destination.* == 0 and self.observer_identities.map.available == 0) return false;
+        const next = std.math.add(u64, destination.*, bytes) catch return false;
+        self.transferUsageLocked(slice, source, source.* - bytes, destination, next) catch return false;
+        return true;
+    }
+
+    fn transferUsageLocked(
+        self: *ResourceManager,
+        slice: Slice,
+        source: *u64,
+        source_next: u64,
+        destination: *u64,
+        destination_next: u64,
+    ) !void {
         const source_key = ObserverKey{ .slice = slice, .identity = @intFromPtr(source) };
         const destination_key = ObserverKey{ .slice = slice, .identity = @intFromPtr(destination) };
         const source_owned = self.observer_identities.get(source_key) orelse {
@@ -3333,6 +4047,9 @@ pub const ResourceManager = struct {
         }
         source.* = source_next;
         destination.* = destination_next;
+        // A pure handoff changes neither budget. Wake blocked admissions
+        // on the actual release, after the cache drops its reader fence.
+        if (next_total == previous_total) return;
         state.used_bytes = slice_next;
         self.memory.used_bytes = memory_next;
         state.peak_bytes = @max(state.peak_bytes, slice_next);
@@ -3344,7 +4061,9 @@ pub const ResourceManager = struct {
         self.pressure_change.advance();
     }
 
-    fn adjustUsageOnce(self: *ResourceManager, slice: Slice, current: *u64, next: u64) !void {
+    /// A speculative cache fill must not evict other users or invoke a
+    /// reclaim callback while its accounting lock is held.
+    pub fn adjustUsageOnce(self: *ResourceManager, slice: Slice, current: *u64, next: u64) !void {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         try self.reconcileUsageLocked(slice, @intFromPtr(current), current.*, next, true);
@@ -3645,7 +4364,18 @@ pub const ResourceManager = struct {
     pub fn hbcCachePolicy(self: *ResourceManager) HbcCachePolicy {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        return self.hbcCachePolicyLocked();
+    }
 
+    /// Idle eviction already holds the cache's reader fence. Let it
+    /// decline the turn if foreground accounting owns the ledger.
+    pub fn tryHbcCachePolicy(self: *ResourceManager) ?HbcCachePolicy {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        return self.hbcCachePolicyLocked();
+    }
+
+    fn hbcCachePolicyLocked(self: *const ResourceManager) HbcCachePolicy {
         const state = self.slices[sliceIndex(.hbc_node_metadata_cache)];
         const target_bytes = if (state.budget.soft_limit_bytes > 0)
             state.budget.soft_limit_bytes
@@ -3884,6 +4614,19 @@ pub const Reservation = struct {
             additional_bytes,
             max_hard_limit_multiple,
         );
+    }
+
+    /// Grow an optional cache charge in place. A declined fill keeps
+    /// the original allocation and never queues for the accounting lock.
+    pub fn tryGrowOptional(self: *Reservation, additional_bytes: u64) bool {
+        if (self.released or !self.host_charge) return false;
+        if (additional_bytes == 0) return true;
+        const manager = self.manager;
+        if (!manager.mutex.tryLock()) return false;
+        defer manager.mutex.unlock();
+        if (!manager.optionalFitsLocked(self.slice, additional_bytes)) return false;
+        manager.growReservationLocked(self, additional_bytes, 1) catch return false;
+        return true;
     }
 
     pub fn shrink(self: *Reservation, bytes: u64) void {
@@ -4379,10 +5122,14 @@ pub const BudgetedAllocator = struct {
         return self.denial_generation;
     }
 
+    fn unusedCredit(self: *const BudgetedAllocator) u64 {
+        return self.reservation.bytes -| @max(self.live_bytes - self.borrowed_bytes, @max(self.pinned_bytes, self.reservation_floor));
+    }
+
     /// Pressure reclamation must return amortized spare credit as well as
     /// freed buffers, without disturbing live bytes or an invocation's pin.
     pub fn releaseUnusedCredit(self: *BudgetedAllocator) u64 {
-        const bytes = self.reservation.bytes -| @max(self.live_bytes - self.borrowed_bytes, @max(self.pinned_bytes, self.reservation_floor));
+        const bytes = self.unusedCredit();
         self.reservation.shrink(bytes);
         return bytes;
     }
@@ -4770,6 +5517,35 @@ test "resource manager tracks reservations and releases" {
     reservation.release();
     stats = manager.snapshot();
     try std.testing.expectEqual(@as(u64, 0), stats.slices[sliceIndex(.full_text_pending_segments)].used_bytes);
+}
+
+test "resource manager grows optional cache reservations without waiting or crossing soft limits" {
+    var budgets = Options.defaultBudgets();
+    budgets[sliceIndex(.hbc_node_metadata_cache)] = .{ .soft_limit_bytes = 64 };
+    var manager = ResourceManager.init(.{ .budgets = budgets, .memory_budget = .{ .soft_limit_bytes = 80 } });
+    defer manager.deinit(std.testing.allocator);
+    var cache = manager.tryReserveOptional(.hbc_node_metadata_cache, 32).?;
+    defer cache.release();
+    const identity = cache.identity;
+    {
+        try std.testing.expect(manager.mutex.tryLock());
+        defer manager.mutex.unlock();
+        try std.testing.expect(!cache.tryGrowOptional(1));
+    }
+    var workspace = try manager.reserve(.dense_search_working_set, 32);
+    defer workspace.release();
+    try std.testing.expect(!cache.tryGrowOptional(17));
+    try std.testing.expect(cache.tryGrowOptional(16));
+    workspace.release();
+    try std.testing.expect(!cache.tryGrowOptional(17));
+    try std.testing.expect(cache.tryGrowOptional(16));
+    try std.testing.expectEqual(identity, cache.identity);
+    try std.testing.expectEqual(64, cache.bytes);
+    try std.testing.expectEqual(64, manager.snapshot().memory.used_bytes);
+    cache.release();
+    try std.testing.expect(!cache.tryGrowOptional(1));
+    try std.testing.expectEqual(0, manager.snapshot().memory.used_bytes);
+    try std.testing.expectEqual(0, manager.snapshot().memory.accounting_errors);
 }
 
 test "batch reservation is atomic across inference resource slices" {
@@ -5611,6 +6387,48 @@ test "foreground traffic defers optional maintenance through bounded quiet windo
     try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
 }
 
+test "resource manager quiet deadlines follow the supplied awake clock" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Clock = struct {
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            const ns: *const u64 = @ptrCast(@alignCast(context.?));
+            return .fromNanoseconds(ns.*);
+        }
+    };
+    var now_ns: u64 = 1;
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.quiet_window_io = .{ .vtable = &vtable, .userdata = &now_ns };
+
+    manager.beginForegroundQuery();
+    manager.beginLatencySensitiveDerivedReplay();
+    var write = manager.beginForegroundWrite();
+    write.release();
+    manager.finishForegroundQuery();
+    manager.finishLatencySensitiveDerivedReplay();
+    now_ns = foreground_write_maintenance_quiet_ns;
+    try std.testing.expect(manager.shouldDeferPostingRefreshForForegroundWrites());
+    now_ns += 1;
+    try std.testing.expect(!manager.shouldDeferPostingRefreshForForegroundWrites());
+    try std.testing.expect(manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+    try std.testing.expectEqual(ResourceManager.MaintenancePressure.query_quiet, manager.maintenancePressure());
+    now_ns = 1 + foreground_query_maintenance_quiet_ns;
+    try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+    try std.testing.expect(manager.shouldDeferSoftCompactionForDerivedReplay());
+    manager.post_ingest_reclaim = true;
+    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expect(manager.nextTrimDelayNs().? > 0);
+    now_ns = 1 + dense_replay_soft_compaction_quiet_ns;
+    try std.testing.expect(!manager.shouldDeferSoftCompactionForDerivedReplay());
+    now_ns = 1 + foreground_write_maintenance_quiet_ns + ResourceManager.trim_idle_ns;
+    try std.testing.expectEqual(0, manager.nextTrimDelayNs().?);
+    _ = manager.trimAfterIngest();
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+}
+
 test "resource manager background deferral follows slice policy" {
     var budgets = Options.defaultBudgets();
     var policies = Options.defaultPolicies();
@@ -5783,6 +6601,292 @@ test "adaptive HBC benefit retains miss cost through all-hit samples" {
     });
     const after = manager.hbc_cache_benefit[@backingInt(HbcCacheClass.vector)].score;
     try std.testing.expect(after >= before);
+}
+
+test "post-ingest trimming and snapshot ranges default on with independent overrides" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM") orelse true, manager.post_ingest_reclaim);
+    try std.testing.expectEqual(dense_perf.enabledOverride("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES") orelse true, manager.dense_snapshot_ordinal_ranges);
+}
+
+test "post-ingest trim honors a write completed during the last clock sample" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Clock = struct {
+        manager: *ResourceManager,
+        now_ns: u64 = 1,
+        overlap: bool = true,
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const sample = self.now_ns;
+            if (self.overlap) {
+                self.overlap = false;
+                self.now_ns += 3 * std.time.ns_per_s;
+                var later = self.manager.beginForegroundWrite();
+                later.release();
+            }
+            return .fromNanoseconds(sample);
+        }
+    };
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    var clock: Clock = .{ .manager = &manager };
+    manager.quiet_window_io = .{ .vtable = &vtable, .userdata = &clock };
+    manager.post_ingest_reclaim = true;
+    var first = manager.beginForegroundWrite();
+    first.release();
+    try std.testing.expectEqual(ResourceManager.trim_idle_ns + foreground_write_maintenance_quiet_ns, manager.nextTrimDelayNs().?);
+}
+
+test "post-ingest trim stays deferred until the last foreground deadline is visible" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Clock = struct {
+        manager: *ResourceManager,
+        sample: bool = true,
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const ns = 4 * std.time.ns_per_s;
+            // Schedule an idle poll as the last lease samples the clock.
+            // The prior write is old enough that this would complete its
+            // trim if the session count had already fallen to zero.
+            if (self.sample) {
+                self.sample = false;
+                _ = self.manager.trimAfterIngestAt(ns);
+            }
+            return .fromNanoseconds(ns);
+        }
+    };
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    var clock: Clock = .{ .manager = &manager };
+    manager.quiet_window_io = .{ .vtable = &vtable, .userdata = &clock };
+    manager.post_ingest_reclaim = true;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+
+    manager.beginForegroundQuery();
+    manager.beginForegroundQuery();
+    manager.finishForegroundQuery();
+    try std.testing.expect(clock.sample);
+    manager.finishForegroundQuery();
+    try std.testing.expect(!clock.sample);
+    try std.testing.expectEqual(0, manager.trimmed_write_epoch.load(.acquire));
+
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    clock.sample = true;
+    var first = manager.beginForegroundWrite();
+    var second = manager.beginForegroundWrite();
+    first.release();
+    try std.testing.expect(clock.sample);
+    second.release();
+    try std.testing.expect(!clock.sample);
+    try std.testing.expectEqual(0, manager.trimmed_write_epoch.load(.acquire));
+    try std.testing.expectEqual(ResourceManager.trim_idle_ns + foreground_write_maintenance_quiet_ns, manager.nextTrimDelayNs().?);
+}
+
+test "post-ingest trim respects active leases and aggregate soft limits across owners" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        bytes: u64 = 0,
+        pinned: bool = false,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.pinned) return 0;
+            const amount = @min(target, self.bytes);
+            self.manager.observeUsage(.hbc_node_metadata_cache, &self.bytes, self.bytes - amount);
+            return amount;
+        }
+    };
+    var budgets = Options.defaultBudgets();
+    const step = ResourceManager.trim_step_bytes;
+    budgets[sliceIndex(.hbc_node_metadata_cache)] = .{ .soft_limit_bytes = step, .hard_limit_bytes = 4 * step };
+    var manager = ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(std.testing.allocator);
+    var a = Owner{ .manager = &manager, .pinned = true };
+    var b = Owner{ .manager = &manager };
+    const key_a = try manager.registerReclaimer(.hbc_node_metadata_cache, &a, Owner.trim);
+    defer manager.unregisterReclaimer(key_a);
+    const key_b = try manager.registerReclaimer(.hbc_node_metadata_cache, &b, Owner.trim);
+    defer manager.unregisterReclaimer(key_b);
+    manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, step);
+    manager.observeUsage(.hbc_node_metadata_cache, &b.bytes, step + 11);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    var writer = manager.beginForegroundWrite();
+    var overlapping = manager.beginForegroundWrite();
+    overlapping.release();
+    try std.testing.expectEqual(ResourceManager.foreground_overlap | 1, manager.foreground_write_sessions.load(.acquire));
+    try std.testing.expectEqual(0, manager.foreground_write_quiet_until_ns.load(.acquire));
+    writer.release();
+    const epoch = manager.foreground_write_quiet_until_ns.load(.acquire);
+    var later = epoch + 3 * std.time.ns_per_s;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(2));
+    writer = manager.beginForegroundWrite();
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(later));
+    writer.release();
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(step, manager.trimAfterIngestAt(later));
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(later));
+    later += ResourceManager.trim_retry_ns;
+    try std.testing.expectEqual(11, manager.trimAfterIngestAt(later));
+    later += ResourceManager.trim_retry_ns;
+    try std.testing.expectEqual(step, a.bytes);
+    try std.testing.expectEqual(0, b.bytes);
+    manager.observeUsage(.hbc_node_metadata_cache, &b.bytes, 17);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(later));
+    manager.foreground_write_quiet_until_ns.store(2, .release);
+    try std.testing.expectEqual(17, manager.trimAfterIngestAt(later));
+    manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, 0);
+}
+
+test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        accounted: u64 = 0,
+        calls: usize = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.manager.observeUsage(.dense_search_working_set, &self.accounted, self.accounted - target);
+            var write = self.manager.beginForegroundWrite();
+            write.release();
+            return target;
+        }
+    };
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1, .hard_limit_bytes = ResourceManager.trim_step_bytes } });
+    defer manager.deinit(std.testing.allocator);
+    manager.post_ingest_reclaim = true;
+    const chunk = ResourceManager.trim_chunk_bytes;
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimer(.dense_search_working_set, &owner, Owner.trim);
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.dense_search_working_set, &owner.accounted, 3 * chunk);
+    defer manager.observeUsage(.dense_search_working_set, &owner.accounted, 0);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.nextTrimDelayNs().?);
+    try std.testing.expectEqual(chunk, manager.trimAfterIngest());
+    try std.testing.expectEqual(1, owner.calls);
+    try std.testing.expect(manager.nextTrimDelayNs().? > 0);
+    manager.post_ingest_reclaim = false;
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+}
+
+test "post-ingest trim shares a fixed budget across slices despite concurrent charges" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        slice: Slice,
+        bytes: u64 = 0,
+        released: u64 = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const amount = @min(target, self.bytes);
+            self.released += amount;
+            self.manager.observeUsage(self.slice, &self.bytes, self.bytes - amount);
+            // A competing allocation replaces each released cache block.
+            if (self.slice == .lsm_block_table_cache)
+                self.manager.observeUsage(self.slice, &self.bytes, self.bytes + amount);
+            return amount;
+        }
+    };
+    const step = ResourceManager.trim_step_bytes;
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1, .hard_limit_bytes = 4 * step } });
+    defer manager.deinit(std.testing.allocator);
+    var scratch = Owner{ .manager = &manager, .slice = .dense_search_working_set };
+    var cache = Owner{ .manager = &manager, .slice = .lsm_block_table_cache };
+    const a = try manager.registerReclaimer(scratch.slice, &scratch, Owner.trim);
+    defer manager.unregisterReclaimer(a);
+    const b = try manager.registerReclaimer(cache.slice, &cache, Owner.trim);
+    defer manager.unregisterReclaimer(b);
+    manager.observeUsage(scratch.slice, &scratch.bytes, step / 4);
+    defer manager.observeUsage(scratch.slice, &scratch.bytes, 0);
+    manager.observeUsage(cache.slice, &cache.bytes, 2 * step);
+    defer manager.observeUsage(cache.slice, &cache.bytes, 0);
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(step, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(step / 4, scratch.released);
+    try std.testing.expectEqual(3 * step / 4, cache.released);
+}
+
+test "post-ingest trim signals pressure relief only after a detached batch is freed" {
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(std.testing.allocator);
+    const slice = Slice.hbc_node_metadata_cache;
+    var cached: u64 = 0;
+    var retired: u64 = 0;
+    try manager.adjustUsage(slice, &cached, 100);
+    defer manager.observeUsage(slice, &cached, 0);
+    defer manager.observeUsage(slice, &retired, 0);
+    const before = manager.admissionDecision(slice, 0);
+    const events = manager.snapshot().memory.soft_limit_events;
+    try std.testing.expect(manager.tryDetachUsage(slice, &cached, &retired, 60));
+    try std.testing.expectEqual(before.change_epoch, manager.admissionDecision(slice, 0).change_epoch);
+    try std.testing.expectEqual(events, manager.snapshot().memory.soft_limit_events);
+    try std.testing.expectEqual(100, manager.sliceStats(slice).used_bytes);
+    manager.observeUsage(slice, &retired, 0);
+    try std.testing.expect(manager.admissionDecision(slice, 0).change_epoch != before.change_epoch);
+    try std.testing.expectEqual(40, manager.sliceStats(slice).used_bytes);
+}
+
+test "post-ingest trim never grows a full observer ledger under the cache lock" {
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(std.testing.allocator);
+    const slice = Slice.hbc_node_metadata_cache;
+    var cached: u64 = 0;
+    var retired: u64 = 0;
+    try manager.adjustUsage(slice, &cached, 100);
+    defer manager.observeUsage(slice, &cached, 0);
+    defer manager.observeUsage(slice, &retired, 0);
+    const owners = try std.testing.allocator.alloc(u64, manager.observer_identities.map.available);
+    defer std.testing.allocator.free(owners);
+    @memset(owners, 0);
+    defer for (owners) |*owner| manager.observeUsage(slice, owner, 0);
+    for (owners) |*owner| try manager.adjustUsage(slice, owner, 1);
+    // A competing admission can use the last slot after the debt sample.
+    try std.testing.expect(!manager.tryDetachUsage(slice, &cached, &retired, 60));
+    try std.testing.expectEqual(100, cached);
+    try std.testing.expectEqual(0, retired);
+    // The next sample prepares room outside the reader fence.
+    _ = manager.reclaimDebt(slice, 0, .{ .epoch = 1, .limit = 60 });
+    try std.testing.expect(manager.tryDetachUsage(slice, &cached, &retired, 60));
+    try std.testing.expectEqual(40, cached);
+    try std.testing.expectEqual(60, retired);
+}
+
+test "post-ingest trim follows aggregate debt even below individual soft limits" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        accounted: u64 = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const released = @min(target, self.accounted);
+            self.manager.observeUsage(.lsm_block_table_cache, &self.accounted, self.accounted - released);
+            return released;
+        }
+    };
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = 100, .hard_limit_bytes = 150 } });
+    defer manager.deinit(std.testing.allocator);
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimer(.lsm_block_table_cache, &owner, Owner.trim);
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.lsm_block_table_cache, &owner.accounted, 80);
+    var live = try manager.reserve(.dense_apply_working_set, 35);
+    defer live.release();
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    manager.physical_maintenance_stopping.store(false, .release);
+    try std.testing.expectEqual(15, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(65, owner.accounted);
+    try std.testing.expectEqual(100, manager.snapshot().memory.used_bytes);
+    manager.observeUsage(.lsm_block_table_cache, &owner.accounted, 0);
 }
 
 test "foreground admission reclaims cache bytes and retries atomically" {
@@ -6915,6 +8019,58 @@ test "SQL host allocator optional residency includes owned spare credit and pres
     try std.testing.expect(BudgetedAllocator.reclamationLayer(ordinary.threadSafeAllocator()) == null);
 }
 
+test "external lake native chunk reclamation lets readers run through idle page frees" {
+    const a = std.testing.allocator;
+    const FreeLockProbe = @import("test_allocator.zig").FreeLockProbe;
+    var allocator_probe = FreeLockProbe{ .backing = a };
+    var probe = FreeLockProbe{ .backing = allocator_probe.allocator() };
+    var manager = ResourceManager.init(.{ .identity_allocator = a, .memory_budget = .{ .soft_limit_bytes = 1 } });
+    defer manager.deinit(a);
+    manager.post_ingest_reclaim = true;
+    const cache = manager.nativeChunkCache(512 * 1024).?;
+    const owner = manager.native_chunks.load(.acquire).?;
+    owner.budget.backing = probe.allocator();
+    owner.budget.credit_quantum = 1;
+    const pinned = try cache.create(8192);
+    defer pinned.release();
+    const live = try pinned.item.arena.allocator().dupe(u8, "live");
+    pinned.item.payload = .{ .extension = &live[0] };
+    cache.publish(@splat(0), pinned);
+    for (1..5) |i| {
+        const lease = try cache.create(8192);
+        defer lease.release();
+        const data = try lease.item.arena.allocator().dupe(u8, "idle");
+        lease.item.payload = .{ .extension = &data[0] };
+        cache.publish(@splat(@intCast(i)), lease);
+    }
+    _ = owner.budget.releaseUnusedCredit();
+    const before = owner.budget.reservation.bytes;
+    {
+        try std.testing.expect(cache.mutex.tryLock());
+        defer cache.mutex.unlock();
+        try std.testing.expectEqual(0, ResourceManager.NativeChunks.trimIdle(owner, before));
+    }
+    const epoch = manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    probe.mutex = &cache.mutex;
+    // A miss can grow the map or free an uncached lease under the cache
+    // lock. Waiting on the allocator there would block unrelated hits.
+    allocator_probe.mutex = &owner.budget.allocator_mutex;
+    probe.charge = &owner.budget.reservation.bytes;
+    const freed = manager.trimAfterIngest();
+    try probe.expectUnlocked();
+    try allocator_probe.expectUnlocked();
+    try std.testing.expectEqual(before, probe.charge_at_free);
+    try std.testing.expectEqual(epoch + 1, manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch);
+    try std.testing.expectEqual(1, cache.entries.count());
+    try std.testing.expectEqual(before - freed, owner.budget.live_bytes);
+    try std.testing.expectEqual(owner.budget.live_bytes, owner.budget.reservation.bytes);
+    const hit = cache.lookup(@splat(0)).?;
+    defer hit.release();
+    try std.testing.expectEqual(pinned.item, hit.item);
+    try std.testing.expectEqualStrings("live", live);
+}
+
 test "external lake native chunk reclamation returns allocator credit for required admission" {
     const a = std.testing.allocator;
     for ([_]u64{ 1536 * 1024, 2 * MiB - 4096 }, 0..) |required, index| {
@@ -6931,13 +8087,19 @@ test "external lake native chunk reclamation returns allocator credit for requir
         const before = owner.budget.reservation.bytes;
         try std.testing.expect(before > owner.budget.live_bytes);
 
+        // A tiny soft excess should leave both the payload and the rest
+        // of its amortized allocation credit intact.
+        try std.testing.expectEqual(1, ResourceManager.NativeChunks.trimIdle(owner, 1));
+        try std.testing.expectEqual(before - 1, owner.budget.reservation.bytes);
+        try std.testing.expectEqual(1, cache.entries.count());
+
         // Both reservations used to fail even after payload eviction. Spare
         // credit alone serves the smaller request; the larger needs eviction.
         var query = try manager.reserve(.dense_search_working_set, required);
         defer query.release();
         try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), cache.entries.count());
         try std.testing.expectEqual(owner.budget.live_bytes, owner.budget.reservation.bytes);
-        try std.testing.expectEqual(before - owner.budget.reservation.bytes, manager.snapshot().reclaimed_bytes);
+        try std.testing.expectEqual(before - 1 - owner.budget.reservation.bytes, manager.snapshot().reclaimed_bytes);
         try std.testing.expect(manager.snapshot().memory.used_bytes <= 2 * MiB);
     }
 }

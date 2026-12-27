@@ -844,6 +844,15 @@ pub const RenderScratchGrowth = struct {
     grow_fn: *const fn (*anyopaque) usize,
 };
 
+pub const RenderDenial = struct {
+    kind: enum { scratch, shared, output },
+    limit: usize,
+    live: usize,
+    requested: usize,
+    width: u32,
+    height: u32,
+};
+
 pub const PageRenderResult = struct {
     page_number: usize,
     /// Effective encoded ceiling for this page, including failed attempts.
@@ -853,6 +862,7 @@ pub const PageRenderResult = struct {
     /// Wall-clock time spent inside the page worker's render operation. This
     /// excludes wave preparation, admission, and start-gate wait time.
     render_elapsed_ns: u64 = 0,
+    denial: ?RenderDenial = null,
 
     pub fn deinit(self: *PageRenderResult, alloc: Allocator) void {
         if (self.rendered) |*page| page.deinit(alloc);
@@ -887,6 +897,7 @@ pub const PageRasterResult = struct {
     rendered: ?RenderedPageRaster = null,
     failure: ?anyerror = null,
     render_elapsed_ns: u64 = 0,
+    denial: ?RenderDenial = null,
 
     pub fn deinit(self: *PageRasterResult, alloc: Allocator) void {
         if (self.rendered) |*page| page.deinit(alloc);

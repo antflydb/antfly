@@ -244,7 +244,7 @@ func (r *Runner) withdrawMicrosoftProtected(ctx context.Context, source Source, 
 
 func (r *Runner) withdrawMicrosoftBinding(ctx context.Context, source Source, code string) error {
 	var catalog Catalog
-	if err := loadJSON(r.CatalogPath, &catalog, 32<<20); err != nil {
+	if err := loadJSON(r.CatalogPath, &catalog, MaxCatalogBytes); err != nil {
 		return err
 	}
 	for i := range catalog.Sources {
@@ -258,7 +258,7 @@ func (r *Runner) withdrawMicrosoftBinding(ctx context.Context, source Source, co
 		binding.AcquisitionID = ""
 		binding.SyncErrorCode = code
 		store := CatalogStore{Client: r.Publisher, Table: r.Profile.CatalogTable}
-		return errors.Join(writeJSON(r.CatalogPath, catalog, 32<<20), store.Publish(ctx, NewCatalogRecord(*binding, ProviderMicrosoft365, "", *source.Permissions)))
+		return errors.Join(writeJSON(r.CatalogPath, catalog, MaxCatalogBytes), store.Publish(ctx, NewCatalogRecord(*binding, ProviderMicrosoft365, "", *source.Permissions)))
 	}
 	return ErrInvalidInput
 }

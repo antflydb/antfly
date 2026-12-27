@@ -45,6 +45,13 @@ pub const AxialRotaryTables = struct {
     coefficients: [2]CT,
     patches: usize,
     dim: usize,
+    /// The coefficients broadcast over batch and heads, built by the first
+    /// rotation and reused by every query and key rotation of the tower:
+    /// each layer otherwise rebuilt the same two planes twice.
+    /// `ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE=0` rebuilds them per call.
+    repeated: [2]?CT = .{ null, null },
+    repeated_batch: usize = 0,
+    repeated_heads: usize = 0,
 
     pub fn init(cb: *const ops.ComputeBackend, a: std.mem.Allocator, grid_x: usize, grid_y: usize, dim: usize, theta: f32) !AxialRotaryTables {
         if (grid_x == 0 or grid_y == 0 or dim == 0 or dim % 4 != 0) return error.InvalidShape;
@@ -91,11 +98,41 @@ pub const AxialRotaryTables = struct {
         return .{ .coefficients = coefficients, .patches = patches, .dim = dim };
     }
 
-    pub fn deinit(self: AxialRotaryTables, cb: *const ops.ComputeBackend) void {
+    pub fn deinit(self: *AxialRotaryTables, cb: *const ops.ComputeBackend) void {
+        self.releaseRepeated(cb);
         for (self.coefficients) |coeff| cb.free(coeff);
     }
 
-    pub fn rotate(self: AxialRotaryTables, cb: *const ops.ComputeBackend, normed: CT, batch: usize, heads: usize) !CT {
+    fn releaseRepeated(self: *AxialRotaryTables, cb: *const ops.ComputeBackend) void {
+        for (&self.repeated) |*plane| if (plane.*) |value| {
+            cb.free(value);
+            plane.* = null;
+        };
+    }
+
+    /// The broadcast coefficient plane `index` for `batch` x `heads`, owned by
+    /// the caller when `owned` is set.
+    fn repeatedPlane(self: *AxialRotaryTables, cb: *const ops.ComputeBackend, index: usize, batch: usize, heads: usize, owned: *bool) !CT {
+        const shape = [_]i64{ @intCast(batch), @intCast(self.patches), @intCast(heads), @intCast(self.dim) };
+        const coeff_shape = [_]i64{ @intCast(self.patches), @intCast(self.dim) };
+        const reuse = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE", true);
+        if (!reuse) {
+            owned.* = true;
+            return cb.primBroadcastInDim(self.coefficients[index], &shape, &.{ 1, 3 }, &coeff_shape);
+        }
+        owned.* = false;
+        if (self.repeated_batch != batch or self.repeated_heads != heads) {
+            self.releaseRepeated(cb);
+            self.repeated_batch = batch;
+            self.repeated_heads = heads;
+        }
+        if (self.repeated[index]) |plane| return plane;
+        const plane = try cb.primBroadcastInDim(self.coefficients[index], &shape, &.{ 1, 3 }, &coeff_shape);
+        self.repeated[index] = plane;
+        return plane;
+    }
+
+    pub fn rotate(self: *AxialRotaryTables, cb: *const ops.ComputeBackend, normed: CT, batch: usize, heads: usize) !CT {
         const dim = self.dim;
         const quarter = dim / 4;
         const rows = try std.math.mul(usize, batch, self.patches);
@@ -109,13 +146,13 @@ pub const AxialRotaryTables = struct {
         const swapped = try cb.concat(hi, lo, rows * heads * 2, quarter, quarter);
         defer cb.free(swapped);
         const shape = [_]i64{ @intCast(batch), @intCast(self.patches), @intCast(heads), @intCast(dim) };
-        const coeff_shape = [_]i64{ @intCast(self.patches), @intCast(dim) };
         var parts: [2]CT = undefined;
         var initialized: usize = 0;
         defer for (parts[0..initialized]) |part| cb.free(part);
-        for (self.coefficients, [_]CT{ normed, swapped }) |coeff, values| {
-            const repeated = try cb.primBroadcastInDim(coeff, &shape, &.{ 1, 3 }, &coeff_shape);
-            defer cb.free(repeated);
+        for ([_]CT{ normed, swapped }, 0..) |values, index| {
+            var owned = false;
+            const repeated = try self.repeatedPlane(cb, index, batch, heads, &owned);
+            defer if (owned) cb.free(repeated);
             const x = try cb.primReshape(values, &shape);
             defer cb.free(x);
             parts[initialized] = try publish(cb, try cb.multiply(x, repeated));
@@ -163,9 +200,20 @@ fn keyPadding(cb: *const ops.ComputeBackend, a: std.mem.Allocator, sequence: usi
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(bias, &.{@intCast(physical)}));
 }
 
+/// The probability planes of the source attention. Every path below gives the
+/// same bits (checked word for word on the invoice and a four-frame clip,
+/// which also match Transformers CUDA eager); the defaults avoid the F32
+/// score plane: the score GEMM publishes BF16 and one 1,024-thread row
+/// softmax over the valid key prefix writes BF16 probabilities in place.
+/// Without that kernel (widths up to 512 or over 3,072) the F32 plane takes
+/// the masked softmax and one direct BF16 pack. Each switch `=0` restores the
+/// earlier step: `..._COMPACT_VISION_SCORES` (BF16 scores),
+/// `..._MASKED_VISION_SOFTMAX` (padding bias rows), `..._PACKED_VISION_SOFTMAX`
+/// (round, then pack in the value GEMM).
 fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, sequence: usize, rows: usize, physical: usize) !CT {
     if (comptime !@import("build_options").enable_cuda) return error.SourceArithmeticUnavailable;
-    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES")) {
+    const env = @import("antfly_platform").env;
+    if (env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES", true)) {
         if (try @import("../ops/cuda/cuda_compute.zig").tryCompactAttentionProbabilities(cb, q, k, sequence, physical)) |probabilities| {
             if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
                 std.log.info("compact BF16 vision scores rows={d} width={d} valid={d}", .{ rows, physical, sequence });
@@ -176,7 +224,7 @@ fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT
         var scores = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = q, .rhs = k, .transpose_rhs = true } })) orelse return error.SourceArithmeticUnavailable;
         errdefer cb.free(scores);
         const cuda = @import("../ops/cuda/cuda_compute.zig");
-        const masked = sequence < physical and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX");
+        const masked = sequence < physical and env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX", true);
         if (masked and physical > 1024 and physical <= 3072 and rows / physical <= 65535) {
             try cuda.sourceMaskedSquareSoftmaxInPlace(cb, scores, sequence, physical);
         } else {
@@ -190,7 +238,7 @@ fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT
         }
         break :block scores;
     };
-    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX")) {
+    if (env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX", true)) {
         defer cb.free(normalized);
         return @import("../ops/cuda/cuda_compute.zig").packSourceBf16(cb, normalized);
     }
@@ -217,13 +265,17 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     const v = try paddedHeads(cb, a, value, batch, sequence, extent, heads, dim);
     defer cb.free(v);
     try cb.checkExecutionControl();
-    const probs = if (metal_source) probabilities: {
-        const scores = try mps.attentionDot(cb, q, k, operand_shape, operand_shape, false);
-        defer cb.free(scores);
-        break :probabilities try mps.softmaxPaddedWidth(cb, scores, extent, operand_shape[0], operand_shape[1], if (physical_mps) physical else extent);
-    } else try scoreProbabilities(cb, a, q, k, sequence, batch * heads * extent, extent);
-    defer cb.free(probs);
-    const mixed = if (metal_source) try mps.attentionDot(cb, probs, v, .{ operand_shape[0], operand_shape[1], operand_shape[1] }, operand_shape, true) else (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
+    const softmax_width = if (physical_mps) physical else extent;
+    const mixed = if (metal_source) mixed: {
+        const planes = batch * heads;
+        const chunk = scorePlaneChunk(heads, physical);
+        if (chunk >= planes) break :mixed try mpsPlanes(cb, q, k, v, operand_shape, softmax_width);
+        break :mixed try mpsPlaneChunks(cb, a, q, k, v, planes, chunk, extent, dim, softmax_width);
+    } else mixed: {
+        const probs = try scoreProbabilities(cb, a, q, k, sequence, batch * heads * extent, extent);
+        defer cb.free(probs);
+        break :mixed (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
+    };
     defer cb.free(mixed);
     const shape = [_]i64{ @intCast(batch), @intCast(heads), @intCast(extent), @intCast(dim) };
     const separated = try cb.primReshape(mixed, &shape);
@@ -237,4 +289,79 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     errdefer cb.free(result);
     for (0..batch) |b| if (!try cb.copyRows2D(a, result, b * sequence, rows, b * extent, sequence, heads * dim)) return error.SourceArithmeticUnavailable;
     return result;
+}
+
+/// Bound on the F32 score planes one Metal source attention call holds. Each
+/// call also stages its scores and probabilities on the host, so a call over
+/// every head of a 1,120-token image (sixteen 10,080-key planes) would hold
+/// about 26 GB at once. An image whose planes fit (every 280-token image:
+/// sixteen 2,520-key planes, 406 MB) keeps the single qualified call.
+pub const score_planes_bytes_limit: usize = 512 * 1024 * 1024;
+
+/// Planes (heads of one image) per Metal source attention call: all of them
+/// when one image's heads fit `score_planes_bytes_limit`, else as many as fit,
+/// at least one.
+pub fn scorePlaneChunk(heads: usize, physical: usize) usize {
+    const plane = std.math.mul(usize, std.math.mul(usize, physical, physical) catch return 1, @sizeOf(f32)) catch return 1;
+    const image = std.math.mul(usize, plane, heads) catch std.math.maxInt(usize);
+    if (image <= score_planes_bytes_limit) return std.math.maxInt(usize);
+    return @max(1, score_planes_bytes_limit / @max(plane, 1));
+}
+
+fn mpsPlanes(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, shape: [3]i64, softmax_width: usize) !CT {
+    const mps = @import("diffusion_gemma_mps_reference.zig");
+    const probs = probabilities: {
+        const scores = try mps.attentionDot(cb, q, k, shape, shape, false);
+        defer cb.free(scores);
+        break :probabilities try mps.softmaxPaddedWidth(cb, scores, @intCast(shape[1]), shape[0], shape[1], softmax_width);
+    };
+    defer cb.free(probs);
+    return mps.attentionDot(cb, probs, v, .{ shape[0], shape[1], shape[1] }, shape, true);
+}
+
+/// `mpsPlanes` over `chunk` planes at a time. Every plane's scores, softmax
+/// and value product are independent, so the chunks write disjoint rows.
+fn mpsPlaneChunks(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, v: CT, planes: usize, chunk: usize, extent: usize, dim: usize, softmax_width: usize) !CT {
+    const rows = try std.math.mul(usize, planes, extent);
+    const flat = [_]i64{ @intCast(rows), @intCast(dim) };
+    const q2 = try cb.primReshape(q, &flat);
+    defer cb.free(q2);
+    const k2 = try cb.primReshape(k, &flat);
+    defer cb.free(k2);
+    const v2 = try cb.primReshape(v, &flat);
+    defer cb.free(v2);
+    const out = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(dim) })) orelse return error.SourceArithmeticUnavailable;
+    defer cb.free(out);
+    var first: usize = 0;
+    while (first < planes) : (first += chunk) {
+        try cb.checkExecutionControl();
+        const count = @min(chunk, planes - first);
+        const shape = [3]i64{ @intCast(count), @intCast(extent), @intCast(dim) };
+        var parts: [3]CT = undefined;
+        var made: usize = 0;
+        defer for (parts[0..made]) |part| cb.free(part);
+        for ([_]CT{ q2, k2, v2 }) |source| {
+            const slice = try cb.sliceRows2D(a, source, first * extent, count * extent, dim);
+            defer cb.free(slice);
+            parts[made] = try cb.primReshape(slice, &shape);
+            made += 1;
+        }
+        const mixed = try mpsPlanes(cb, parts[0], parts[1], parts[2], shape, softmax_width);
+        defer cb.free(mixed);
+        const mixed_rows = try cb.primReshape(mixed, &.{ @intCast(count * extent), @intCast(dim) });
+        defer cb.free(mixed_rows);
+        if (!try cb.copyRows2D(a, out, first * extent, mixed_rows, 0, count * extent, dim)) return error.SourceArithmeticUnavailable;
+    }
+    return cb.primReshape(out, &.{ @intCast(planes), @intCast(extent), @intCast(dim) });
+}
+
+test "Metal source attention keeps one call for every 280-token image and splits larger budgets' heads" {
+    // 280 tokens: 2,520 patches, sixteen heads in one call at any cohort size.
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), scorePlaneChunk(16, 2520));
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), scorePlaneChunk(16, 630));
+    // 560 tokens: 5,040 patches, 101.6 MB a plane.
+    try std.testing.expectEqual(@as(usize, 5), scorePlaneChunk(16, 5040));
+    // 1,120 tokens: 10,080 patches, 406 MB a plane.
+    try std.testing.expectEqual(@as(usize, 1), scorePlaneChunk(16, 10080));
+    try std.testing.expectEqual(@as(usize, 1), scorePlaneChunk(16, 20000));
 }

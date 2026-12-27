@@ -57,6 +57,7 @@ type Request struct {
 }
 type Item struct {
 	// ContentRef is a private acquisition checkpoint, never document metadata.
+	OmittedPDFPages                                         []int  `json:",omitempty"` // Private acquisition diagnostics, never document metadata.
 	ContentRef                                              string `json:",omitempty"`
 	ID, Path, Filename, Revision, URL, SourceKind, ReadMode string
 	// RelativeKey is this item's key relative to the source's own root,

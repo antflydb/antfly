@@ -81,12 +81,18 @@ func (e GraphTemporalBindingMapping) Valid() bool {
 // Defines values for KnowledgeDeclarationMode.
 const (
 	InstanceOneAudience KnowledgeDeclarationMode = "instance_one_audience"
+	PrivateSourceTables KnowledgeDeclarationMode = "private_source_tables"
+	SharedDomainTables  KnowledgeDeclarationMode = "shared_domain_tables"
 )
 
 // Valid indicates whether the value is a known member of the KnowledgeDeclarationMode enum.
 func (e KnowledgeDeclarationMode) Valid() bool {
 	switch e {
 	case InstanceOneAudience:
+		return true
+	case PrivateSourceTables:
+		return true
+	case SharedDomainTables:
 		return true
 	default:
 		return false
@@ -631,12 +637,12 @@ type KnowledgeDeclaration struct {
 	Entities []EntityBinding `json:"entities,omitempty,omitzero"`
 	Graphs   []GraphBinding  `json:"graphs,omitempty,omitzero"`
 
-	// Mode Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported.
+	// Mode The operator isolates the instance, pins private tables, or binds shared tables to trusted domain-qualified source keys. Declarations alone grant no access. Cross-domain matching and promotion are forbidden.
 	Mode    KnowledgeDeclarationMode    `json:"mode"`
 	Version KnowledgeDeclarationVersion `json:"version"`
 }
 
-// KnowledgeDeclarationMode Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported.
+// KnowledgeDeclarationMode The operator isolates the instance, pins private tables, or binds shared tables to trusted domain-qualified source keys. Declarations alone grant no access. Cross-domain matching and promotion are forbidden.
 type KnowledgeDeclarationMode string
 
 // KnowledgeDeclarationVersion defines model for KnowledgeDeclaration.Version.
@@ -681,6 +687,8 @@ type NativeIndexDeclaration struct {
 
 // Permissions defines model for Permissions.
 type Permissions struct {
+	// Mode Omit for static readers. provider requires delegated per-item authorization with public false and no readers.
+	Mode    string   `json:"mode,omitempty,omitzero"`
 	Public  bool     `json:"public"`
 	Readers []string `json:"readers"`
 }
@@ -740,6 +748,8 @@ type RankedCatalog struct {
 
 // RankedHit defines model for RankedHit.
 type RankedHit struct {
+	// ActivityAt Optional provider activity time as RFC 3339 or an all-day calendar date (YYYY-MM-DD). Never the indexing time.
+	ActivityAt  string   `json:"activity_at,omitempty,omitzero"`
 	ItemId      string   `json:"item_id"`
 	Probability *float64 `json:"probability,omitempty"`
 	Snippet     string   `json:"snippet,omitempty,omitzero"`

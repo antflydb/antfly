@@ -54,6 +54,9 @@ pub const ModelLoadAdmissionPlan = struct {
     /// Explicit operator requests never receive a compatibility fallback.
     optional_cuda_peak_weight_bytes: usize = 0,
     optional_cuda_resident_weight_bytes: usize = 0,
+    /// The automatic CUDA plan needs no mirror bytes: its projections read
+    /// the quantized weights, so admission cannot withhold it.
+    automatic_cuda_plan_unfunded: bool = false,
 
     pub fn mappedBf16Plan(self: @This()) !@This() {
         var mapped = self;
@@ -688,6 +691,102 @@ pub fn addMetalResidentHostSource(plan: *ModelLoadAdmissionPlan, bytes: usize) !
     plan.peak.host_weight_bytes = peak_host;
 }
 
+/// Whether the default CUDA device qualifies for DiffusionGemma's resident
+/// BF16 text path. Opens the driver without creating a context.
+pub fn diffusionGemmaResidentQualified(store: @import("tensor_store.zig").TensorStore, cfg: @import("gpt.zig").Config) bool {
+    if (comptime !@import("build_options").enable_cuda) return false;
+    var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch return false;
+    defer driver.deinit();
+    const capability = driver.defaultComputeCapability() orelse return false;
+    return @import("../architectures/diffusion_gemma_arithmetic.zig").residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, capability.major, capability.minor);
+}
+
+/// DiffusionGemma's CUDA serving session uploads the routed expert banks and
+/// runs the resident BF16 text path when its device qualifies. Those banks
+/// are optional mirrors here: admission that cannot fund them loads the
+/// ordinary plan, whose experts stay in the mapped GGUF, and the session then
+/// sees `allow_automatic_plan == false` and does not select the resident path.
+pub fn diffusionGemmaLoadPlan(man: manifest_mod.ModelManifest, backend_kind: backends.BackendType, qualified: *const fn (@import("tensor_store.zig").TensorStore, @import("gpt.zig").Config) bool) !ModelLoadAdmissionPlan {
+    const block_diffusion = @import("../pipelines/block_diffusion.zig");
+    const arithmetic = @import("../architectures/diffusion_gemma_arithmetic.zig");
+    const gguf = try @import("tensor_store.zig").GgufStore.initAbsolute(man.allocator, man.gguf_path.?);
+    const store = gguf.tensorStore();
+    store.preserveFileCacheOnDeinit();
+    defer store.deinit();
+    const checkpoint = try block_diffusion.CheckpointMemory.inspect(store, backend_kind);
+    const resident: ?block_diffusion.CheckpointMemory = if (backend_kind == .cuda and
+        qualified(store, try @import("../architectures/model_definition.zig").diffusionGemmaBackboneFromStore(man.allocator, store)))
+    sized: {
+        const previous = arithmetic.setResidentText(true);
+        defer _ = arithmetic.setResidentText(previous);
+        break :sized try block_diffusion.CheckpointMemory.inspect(store, backend_kind);
+    } else null;
+    var host = checkpoint.host_weights;
+    var backend = checkpoint.backend_weights;
+    if (man.gguf_projector_path) |path| {
+        const projector = try @import("../architectures/gemma4_projector.zig").ProjectorStore.open(man.allocator, path);
+        defer projector.close();
+        projector.gguf.tensorStore().preserveFileCacheOnDeinit();
+        const sizes = try @import("../pipelines/diffusion_media.zig").projectorMemory(projector);
+        host = try std.math.add(usize, host, sizes.host);
+        backend = try std.math.add(usize, backend, sizes.backend);
+    }
+    const coherent = if (@import("build_options").enable_cuda and backend_kind == .cuda and
+        checkpoint.mapped_expert_bytes != 0 and @import("../architectures/diffusion_gemma.zig").cudaMappedBf16ExpertSources())
+    supported: {
+        var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch break :supported false;
+        defer driver.deinit();
+        break :supported driver.defaultSupportsMappedBf16Banks();
+    } else false;
+    const mirrors = if (resident) |sized| try std.math.sub(usize, sized.backend_weights, checkpoint.backend_weights) else 0;
+    const upload = if (resident) |sized| @max(checkpoint.largest_dense_upload, sized.largest_dense_upload) else checkpoint.largest_dense_upload;
+    return .{
+        .bf16_source_bytes = if (coherent) checkpoint.mapped_expert_bytes else 0,
+        .bf16_source_pages = if (coherent) checkpoint.mapped_expert_pages else 0,
+        .optional_cuda_peak_weight_bytes = mirrors,
+        .optional_cuda_resident_weight_bytes = mirrors,
+        .peak = .{
+            .host_weight_bytes = try std.math.add(usize, host, upload),
+            .backend_weight_bytes = try std.math.add(usize, try std.math.add(usize, backend, checkpoint.compact_upload), mirrors),
+        },
+        .resident = .{ .host_weight_bytes = host, .backend_weight_bytes = try std.math.add(usize, backend, mirrors) },
+    };
+}
+
+test "DiffusionGemma CUDA load plan funds the resident expert banks as optional mirrors" {
+    const env = @import("antfly_platform").env;
+    const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Qualified = struct {
+        fn yes(_: @import("tensor_store.zig").TensorStore, _: @import("gpt.zig").Config) bool {
+            return true;
+        }
+        fn no(_: @import("tensor_store.zig").TensorStore, _: @import("gpt.zig").Config) bool {
+            return false;
+        }
+    };
+    const man = manifest_mod.ModelManifest{ .allocator = a, .gguf_path = path };
+    const ordinary = try diffusionGemmaLoadPlan(man, .cuda, Qualified.no);
+    const resident = try diffusionGemmaLoadPlan(man, .cuda, Qualified.yes);
+    try std.testing.expectEqual(@as(usize, 0), ordinary.optional_cuda_resident_weight_bytes);
+    // Sixty BF16 banks (gate/up and down for 30 layers) are about 46 GB, less
+    // the compact BF16 projections' saving over their widened F32 copies.
+    std.debug.print("DiffusionGemma optional resident bytes={d} ordinary backend={d}\n", .{ resident.optional_cuda_resident_weight_bytes, ordinary.resident.backend_weight_bytes });
+    try std.testing.expect(resident.optional_cuda_resident_weight_bytes > 30 * 1024 * 1024 * 1024);
+    try std.testing.expectEqual(resident.optional_cuda_resident_weight_bytes, resident.optional_cuda_peak_weight_bytes);
+    const mandatory = resident.withoutOptionalCudaMirrors();
+    try std.testing.expectEqual(ordinary.resident.backend_weight_bytes, mandatory.resident.backend_weight_bytes);
+    try std.testing.expectEqual(ordinary.peak.backend_weight_bytes, mandatory.peak.backend_weight_bytes);
+    // The automatic selection must agree with the device: a GB10 qualifies.
+    if (comptime !@import("build_options").enable_cuda) return;
+    var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch return;
+    defer driver.deinit();
+    const capability = driver.defaultComputeCapability() orelse return;
+    if (capability.major != 12 or capability.minor != 1) return;
+    const automatic = try estimateModelLoadAdmission(path, .{ .allocator = a, .gguf_path = path, .config_model_arch = "diffusion_gemma" }, .{ .backend = .cuda }, null, false);
+    try std.testing.expectEqual(resident.optional_cuda_resident_weight_bytes, automatic.optional_cuda_resident_weight_bytes);
+}
+
 pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan) !ModelLoadAdmissionPlan {
     return withNativeAuxiliaryAdmissionForPolicy(man, backend, base, @import("../ops/cuda/families/gemma4/ple_host.zig").requested());
 }
@@ -727,6 +826,10 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
         const arch = try @import("../architectures/model_definition.zig").detectArchitectureWithGgufFile(man.allocator, root, man, store.ggufFile());
         if (arch == .gpt and (explicit or native_plan.automaticArtifact(arch.gpt, store.ggufFile()))) admitted: {
             const selected = native_plan.Geometry.resolve(arch.gpt) orelse break :admitted;
+            if (native_plan.quantizedProjections()) {
+                result.automatic_cuda_plan_unfunded = !explicit;
+                break :admitted;
+            }
             const mirrors = try selected.mirroredBf16Bytes(store.ggufFile() orelse break :admitted);
             if (!explicit) {
                 result.optional_cuda_peak_weight_bytes = mirrors;
@@ -976,37 +1079,7 @@ pub fn estimateBaseModelLoadAdmission(
     }
     if (man.isDiffusionGemmaGguf()) {
         if (backend_runtime.backend != .cuda and backend_runtime.backend != .metal) return error.UnsupportedBackend;
-        const gguf = try @import("tensor_store.zig").GgufStore.initAbsolute(man.allocator, man.gguf_path.?);
-        const store = gguf.tensorStore();
-        store.preserveFileCacheOnDeinit();
-        defer store.deinit();
-        const checkpoint = try @import("../pipelines/block_diffusion.zig").CheckpointMemory.inspect(store, backend_runtime.backend);
-        var host = checkpoint.host_weights;
-        var backend = checkpoint.backend_weights;
-        if (man.gguf_projector_path) |path| {
-            const projector = try @import("../architectures/gemma4_projector.zig").ProjectorStore.open(man.allocator, path);
-            defer projector.close();
-            projector.gguf.tensorStore().preserveFileCacheOnDeinit();
-            const sizes = try @import("../pipelines/diffusion_media.zig").projectorMemory(projector);
-            host = try std.math.add(usize, host, sizes.host);
-            backend = try std.math.add(usize, backend, sizes.backend);
-        }
-        const coherent = if (@import("build_options").enable_cuda and backend_runtime.backend == .cuda and
-            checkpoint.mapped_expert_bytes != 0 and @import("../architectures/diffusion_gemma.zig").cudaMappedBf16ExpertSources())
-        supported: {
-            var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch break :supported false;
-            defer driver.deinit();
-            break :supported driver.defaultSupportsMappedBf16Banks();
-        } else false;
-        return .{
-            .bf16_source_bytes = if (coherent) checkpoint.mapped_expert_bytes else 0,
-            .bf16_source_pages = if (coherent) checkpoint.mapped_expert_pages else 0,
-            .peak = .{
-                .host_weight_bytes = try std.math.add(usize, host, checkpoint.largest_dense_upload),
-                .backend_weight_bytes = try std.math.add(usize, backend, checkpoint.compact_upload),
-            },
-            .resident = .{ .host_weight_bytes = host, .backend_weight_bytes = backend },
-        };
+        return diffusionGemmaLoadPlan(man, backend_runtime.backend, diffusionGemmaResidentQualified);
     }
     // Inspect GLiDE before generic sizing, which opens the shard index with the
     // ordinary reader's larger metadata allowance.
@@ -1345,8 +1418,11 @@ test "automatic native load admission uses parsed inventory independent of gener
     // actual selected artifact and derive geometry/storage from its metadata.
     manifest.gguf_generator_gemma4 = false;
     const plan = try estimateModelLoadAdmission(path, manifest, .{ .backend = .cuda }, null, false);
-    try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_peak_weight_bytes);
-    try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_resident_weight_bytes);
+    // Projections on the quantized weights fund no mirror.
+    const mirrors: usize = if (native_plan.quantizedProjections()) 0 else 4508876800;
+    try std.testing.expectEqual(mirrors, plan.optional_cuda_peak_weight_bytes);
+    try std.testing.expectEqual(mirrors, plan.optional_cuda_resident_weight_bytes);
+    try std.testing.expectEqual(mirrors == 0, plan.automatic_cuda_plan_unfunded);
     const direct = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .gguf_path = manifest.gguf_path.? };
     const direct_plan = try withNativeAuxiliaryAdmissionForPolicy(direct, .cuda, .{ .peak = .{}, .resident = .{} }, false);
     try std.testing.expectEqual(plan.optional_cuda_peak_weight_bytes, direct_plan.optional_cuda_peak_weight_bytes);
@@ -1364,6 +1440,6 @@ test "automatic native load admission uses parsed inventory independent of gener
     try std.testing.expectEqual(native_plan.Projection.bf16_donors, selected.projection);
     try std.testing.expect(@import("cuda_weights.zig").nativeExecutionPlan(&prepared, .{ .allow_automatic_plan = false }) == null);
     const mandatory = plan.withoutOptionalCudaMirrors();
-    try std.testing.expect(mandatory.peak.backend_weight_bytes < plan.peak.backend_weight_bytes);
-    try std.testing.expect(mandatory.resident.backend_weight_bytes < plan.resident.backend_weight_bytes);
+    try std.testing.expectEqual(plan.peak.backend_weight_bytes - mirrors, mandatory.peak.backend_weight_bytes);
+    try std.testing.expectEqual(plan.resident.backend_weight_bytes - mirrors, mandatory.resident.backend_weight_bytes);
 }

@@ -555,3 +555,48 @@ func TestQueryRequestStageFieldsRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryIndexDistanceBoundsRoundTrip(t *testing.T) {
+	var zero float32
+	q := QueryRequest{
+		Indexes:             []string{"frames"},
+		SemanticSearch:      "headshot",
+		Profile:             true,
+		IndexDistanceBounds: map[string]IndexDistanceBounds{"frames": {MaxDistance: &zero}},
+	}
+	body, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded QueryRequest
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.Profile {
+		t.Fatalf("lost profile flag in %s", body)
+	}
+	bounds := decoded.IndexDistanceBounds["frames"]
+	if bounds.MaxDistance == nil || *bounds.MaxDistance != 0 || bounds.MinDistance != nil {
+		t.Fatalf("lost explicit zero distance bound in %s", body)
+	}
+}
+
+func TestSemanticRetrieverKeepsExplicitZeroOnOneList(t *testing.T) {
+	var zero float32
+	q := QueryRequest{Retrievers: map[string]QueryRetriever{
+		"frames": {Semantic: SemanticRetriever{Index: "frame_vectors", Text: "headshot", MaxDistance: &zero}},
+		"body":   {Semantic: SemanticRetriever{Index: "passages", Text: "headshot"}},
+	}}
+	body, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded QueryRequest
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	frames := decoded.Retrievers["frames"].Semantic
+	if frames.MaxDistance == nil || *frames.MaxDistance != 0 || decoded.Retrievers["body"].Semantic.MaxDistance != nil {
+		t.Fatalf("unexpected per-list bounds in %s", body)
+	}
+}

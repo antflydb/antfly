@@ -196,13 +196,21 @@ function Search({ context }: { context: SearchContext }) {
     navigate(searchPath(table, next, view), { preventScrollReset: true });
   };
 
-  const setForm = (form: SearchForm) => setDraft({ mode: "form", form });
+  const setForm = (form: SearchForm) => {
+    setRefused(null);
+    setDraft({ mode: "form", form });
+  };
 
   const setEditing = (editing: boolean) => {
     setRefused(null);
     if (editing) {
       if (draft.mode === "form") {
-        setDraft({ mode: "json", json: requestJson(requestOfForm(draft.form, context).request) });
+        const { request, needs, invalidThreshold } = requestOfForm(draft.form, context);
+        if (invalidThreshold) {
+          setRefused(needs);
+          return;
+        }
+        setDraft({ mode: "json", json: requestJson(request) });
       }
       return;
     }

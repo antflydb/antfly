@@ -268,7 +268,15 @@ pub const Directory = struct {
     generations: generation_index.Tree = .{},
     total_run_bytes: u64 = 0,
     memory_run_count: usize = 0,
+    // Identity only. A pinned directory never dereferences the writer tree
+    // and does not keep its mutable caches alive.
+    writer_root: usize = 0,
+    generation: u64 = 0,
     retired_next: ?*Directory = null,
+
+    pub fn samePublication(self: *const Directory, other: *const Directory) bool {
+        return self.tree.root == other.tree.root and self.writer_root == other.writer_root and self.generation == other.generation;
+    }
 
     pub fn create(allocator: std.mem.Allocator) !*Directory {
         const self = try allocator.create(Directory);
@@ -285,6 +293,8 @@ pub const Directory = struct {
         out.generations = self.generations.fork();
         out.total_run_bytes = self.total_run_bytes;
         out.memory_run_count = self.memory_run_count;
+        out.writer_root = self.writer_root;
+        out.generation = self.generation;
         return out;
     }
     pub fn destroy(self: *Directory, allocator: std.mem.Allocator) void {
@@ -380,9 +390,29 @@ pub const Directory = struct {
         return result;
     }
 
+    // Check the edited paths while the payload is still pinned. Equal tree
+    // sizes alone cannot detect a secondary index holding an older revision.
+    fn checkEdit(self: *const Directory, entry: Entry, comptime present: bool) void {
+        if (comptime @import("builtin").mode != .debug) return;
+        inline for (.{ &self.tree, &self.ids, &self.bounds, &self.ends }, .{ "read", "id", "bounds", "ends" }) |index, name| {
+            const index_count = if (index.root) |root| root.count else 0;
+            const found = @TypeOf(index.*).find(index.root, entry);
+            const matches = if (present) found != null and found.?.entry.payload == entry.payload else found == null;
+            if (index_count != self.count() or !matches) std.debug.panic("run directory {s} disagrees after {s} id={d} level={d} count={d} read_count={d}", .{
+                name, if (present) "put" else "remove", entry.run.id, entry.run.level, index_count, self.count(),
+            });
+        }
+    }
+
     pub fn put(self: *Directory, backend: anytype, run: Run) !void {
         const allocator = backend.allocator;
-        const previous = find(self.tree.root, .{ .run = &run });
+        // The journal addresses runs by ID, while the read tree also orders
+        // by level, visibility and lower bound. Moves must remove the prior
+        // key first. One ID probe also supplies the old aggregate values.
+        const previous = IdTree.find(self.ids.root, .{ .run = &run });
+        if (previous) |node| {
+            if (compare(node.entry, .{ .run = &run }) != .eq) return error.DuplicateRun;
+        }
         try self.tree.prepare(allocator);
         try self.ids.prepare(allocator);
         try self.bounds.prepare(allocator);
@@ -444,6 +474,7 @@ pub const Directory = struct {
         self.ids.putPrepared(allocator, entry);
         self.bounds.putPrepared(allocator, entry);
         self.ends.putPrepared(allocator, entry);
+        self.checkEdit(entry, true);
     }
     pub fn remove(self: *Directory, allocator: std.mem.Allocator, run: *const Run) !void {
         try self.tree.prepare(allocator);
@@ -473,6 +504,7 @@ pub const Directory = struct {
         self.ids.removePrepared(allocator, entry);
         self.bounds.removePrepared(allocator, entry);
         self.ends.removePrepared(allocator, entry);
+        self.checkEdit(entry, false);
     }
     pub fn count(self: *const Directory) usize {
         return if (self.tree.root) |root| root.count else 0;
@@ -606,9 +638,22 @@ pub const Directory = struct {
     }
 
     pub fn resolve(self: *const Directory, handle: Handle) ?usize {
-        const node = find(self.tree.root, .{ .run = handle.run }) orelse return null;
-        if (@as(*const anyopaque, node.entry.payload.?) != handle.revision) return null;
-        return self.tree.root.?.lowerBound(node.entry);
+        // Resolve rank and revision in one descent. A matching ID or sort
+        // key can also refer to a replacement with different metadata.
+        var current = self.tree.root;
+        var rank: usize = 0;
+        while (current) |node| {
+            const left = if (node.left) |child| child.count else 0;
+            switch (compare(.{ .run = handle.run }, node.entry)) {
+                .lt => current = node.left,
+                .gt => {
+                    rank += left + 1;
+                    current = node.right;
+                },
+                .eq => return if (@as(*const anyopaque, node.entry.payload.?) == handle.revision) rank + left else null,
+            }
+        }
+        return null;
     }
 
     pub fn rankOf(self: *const Directory, run: *const Run) ?usize {
@@ -945,12 +990,17 @@ pub const Directory = struct {
     pub const PlanningOrder = struct { domain: []usize, bounds: []usize };
 
     pub fn byId(self: *const Directory, id: u64) ?*const Run {
+        const handle = self.handleById(id) orelse return null;
+        return handle.run;
+    }
+
+    pub fn handleById(self: *const Directory, id: u64) ?Handle {
         var node = self.ids.root;
         while (node) |current| {
             switch (std.math.order(id, current.entry.run.id)) {
                 .lt => node = current.left,
                 .gt => node = current.right,
-                .eq => return current.entry.run,
+                .eq => return .{ .run = current.entry.run, .revision = current.entry.payload.? },
             }
         }
         return null;
@@ -1242,6 +1292,14 @@ test "run directory path copies preserve pinned epochs through inserts removals 
         }
     };
     try candidate.validateChangesSince(snapshot, Validator.validate);
+    {
+        const existing = candidate.at(0);
+        var moved = existing.run.*;
+        moved.level += 1;
+        try std.testing.expectError(error.DuplicateRun, candidate.put(&backend, moved));
+        try std.testing.expectEqual(@as(?usize, 0), candidate.resolve(existing));
+        try std.testing.expectEqual(existing.run, candidate.byId(moved.id).?);
+    }
     {
         const overlapping = try candidate.fork(allocator);
         defer overlapping.destroy(allocator);

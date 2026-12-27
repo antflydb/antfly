@@ -15,8 +15,8 @@ model name in `/ai/v1/dictate`, document audio reads, or
 use the same native CPU, CUDA, and Metal model loader.
 
 Sessions use voice activity detection and re-decode the open segment for
-partial results. Final results carry audio-window timing and estimated word
-spans. Parakeet uses the checkpoint's language coverage and omits the response
+partial results. Final results carry phrases that end at a sentence mark or a
+pause of 0.8 s, with each word timed by the frames of its own tokens. Parakeet uses the checkpoint's language coverage and omits the response
 language. Forced language and transcript conditioning are unsupported. HTTP/2
 supports incremental upload and events on `/stream`. With HTTP/1.1, use
 `/audio` appends for live partials.

@@ -1,0 +1,41 @@
+{
+  "resources": {
+    "memory": {
+      "max_bytes": 4294967296
+    },
+    "inference": {
+      "admission": {
+        "max_concurrent_requests": 2,
+        "max_work_units": 144
+      },
+      "request_limits": {
+        "max_items_per_request": 4,
+        "max_input_tokens_per_item": 8192,
+        "max_output_tokens_per_item": 8192,
+        "max_decoded_pixels_per_batch": 16000000
+      }
+    }
+  },
+  "inference": {
+    "models_dir": "./models",
+    "max_loaded_models": 2,
+    "keep_alive": "0",
+    "prompt_cache": {
+      "enabled": false
+    }
+  },
+  "readers": {
+    "document/ocr-fast": {
+      "provider": "antfly",
+      "model": "lightonai/LightOnOCR-3-0.8B:safetensors@36d8636925327c671bd8e479c517a004f7566bd9",
+      "url": "http://127.0.0.1:18971/ai/v1",
+      "max_tokens": 8192
+    },
+    "document/ocr-accurate": {
+      "provider": "antfly",
+      "model": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+      "url": "http://127.0.0.1:18971/ai/v1",
+      "max_tokens": 8192
+    }
+  }
+}

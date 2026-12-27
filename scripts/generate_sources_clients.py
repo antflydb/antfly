@@ -46,18 +46,21 @@ def typ(schema, language):
         "ts": {
             "string": "string",
             "integer": "number",
+            "number": "number",
             "boolean": "boolean",
             "object": "Record<string, unknown>",
         },
         "py": {
             "string": "str",
             "integer": "int",
+            "number": "float",
             "boolean": "bool",
             "object": "dict[str, Any]",
         },
         "rs": {
             "string": "String",
             "integer": "i64",
+            "number": "f64",
             "boolean": "bool",
             "object": "serde_json::Map<String, serde_json::Value>",
         },

@@ -40,6 +40,12 @@ const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 const prompt_rows = @import("../execution/decoder_prefill.zig");
 
+fn cudaProjectorResidency(cb: *const ComputeBackend) bool {
+    if (comptime !@import("build_options").enable_cuda) return false;
+    const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    return @import("../ops/cuda/families/gemma4/compute.zig").projectorResidencyRequested(compute);
+}
+
 fn cudaNativePlanSelected(cb: *const ComputeBackend) bool {
     if (comptime !@import("build_options").enable_cuda) return false;
     return @import("../ops/cuda/cuda_compute.zig").CudaCompute.nativePrefillPolicySelected(cb);
@@ -52,6 +58,14 @@ pub const video_tokens_per_frame: usize = 70;
 /// Maximum pooled image rows produced by the ordinary image processor.
 /// Scheduling uses the same bound before decoding or projecting the image.
 pub const default_max_image_tokens: usize = 280;
+/// The soft-token budgets the Gemma 4 image processor takes
+/// (`image_processor.max_soft_tokens`); a checkpoint's processor names one of
+/// them as its default.
+pub const image_token_budgets = [_]usize{ 70, 140, 280, 560, 1120 };
+
+pub fn isImageTokenBudget(tokens: usize) bool {
+    return std.mem.indexOfScalar(usize, &image_token_budgets, tokens) != null;
+}
 const default_max_direct_audio_tokens: usize = 16_384;
 
 pub const ProjectedImages = struct {
@@ -191,6 +205,10 @@ const Config = struct {
     spatial_merge_size: usize = default_spatial_merge_size,
     max_image_tokens: usize = default_max_image_tokens,
     position_embeddings_per_axis: usize = 0,
+    /// Score planes one attention call holds, when the Metal source
+    /// arithmetic splits a larger budget's heads (see
+    /// `diffusion_gemma_vision.scorePlaneChunk`); every head otherwise.
+    source_score_planes: usize = std.math.maxInt(usize),
 
     fn maxPatchCount(self: Config) usize {
         return self.max_image_tokens * self.spatial_merge_size * self.spatial_merge_size;
@@ -992,6 +1010,10 @@ pub const ProjectorStore = struct {
     owns_gguf: bool = true,
     diffusion_source: bool = false,
     diffusion_checkpoint: bool = false,
+    /// Soft tokens an image may take (one of `image_token_budgets`); a model
+    /// sets it from its processor's `max_soft_tokens`. Video frames keep
+    /// `video_tokens_per_frame`.
+    max_image_tokens: usize = default_max_image_tokens,
     /// Scalar clamp bounds per linear prefix, resolved on first use.
     clamp_specs: std.StringHashMapUnmanaged(ClampSpec) = .empty,
     clamp_mutex: std.atomic.Mutex = .unlocked,
@@ -1001,6 +1023,17 @@ pub const ProjectorStore = struct {
     /// copying and preparing every matrix again for each media request.
     provider_slot_sources: bool = false,
     source_identities: std.StringHashMapUnmanaged(u64) = .empty,
+    /// Set by a CUDA model that keeps this store open for its lifetime: the
+    /// source-arithmetic tower uploads each weight once (BF16 matrices as
+    /// stored, small tensors widened as before) into `resident_weights`, and
+    /// every request borrows them. The source linear packs F32 weights to
+    /// BF16 before its GEMM, so a stored BF16 matrix gives the same bits
+    /// without the widened copy. The owner calls `releaseResidentWeights`
+    /// before its device goes away.
+    cuda_resident_bf16_vision: bool = false,
+    resident_weights: std.StringHashMapUnmanaged(CT) = .empty,
+    resident_bytes: usize = 0,
+    resident_mutex: std.atomic.Mutex = .unlocked,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const gguf = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
@@ -1017,8 +1050,30 @@ pub const ProjectorStore = struct {
         return self;
     }
 
+    /// Bytes of the projector file: the bound for one device copy of its
+    /// weights as stored.
+    pub fn fileBytes(self: *const ProjectorStore) usize {
+        if (self.gguf.mmap_region) |region| return region.data.len;
+        if (self.gguf.owned_bytes) |bytes| return bytes.len;
+        return 0;
+    }
+
+    /// Free the weights `cuda_resident_bf16_vision` kept; borrowers still
+    /// alive keep their own reference until they are freed.
+    pub fn releaseResidentWeights(self: *ProjectorStore, cb: *const ComputeBackend) void {
+        var it = self.resident_weights.iterator();
+        while (it.next()) |entry| {
+            cb.free(entry.value_ptr.*);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.resident_weights.deinit(self.allocator);
+        self.resident_weights = .empty;
+        self.resident_bytes = 0;
+    }
+
     pub fn close(self: *ProjectorStore) void {
         const allocator = self.allocator;
+        std.debug.assert(self.resident_weights.count() == 0);
         var it = self.clamp_specs.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.clamp_specs.deinit(allocator);
@@ -1124,6 +1179,7 @@ const ProjectorWeights = struct {
         const owner = self.owner orelse return null;
         const gguf = self.gguf orelse return null;
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
+        if (owner.cuda_resident_bf16_vision and self.diffusionSource()) return try self.residentSourceWeight(owner, gguf, name, linear_shape);
         if (!compute.gemma4.projector_cache_enabled or owner.cache_identity == 0) return null;
         var key_buffer: [384]u8 = undefined;
         const dims = linear_shape orelse .{ 0, 0 };
@@ -1135,6 +1191,33 @@ const ProjectorWeights = struct {
             try loadWeightCt(self.cb, self.allocator, gguf, name);
         compute.retainGemma4ProjectorWeight(key, weight);
         return weight;
+    }
+
+    /// One device copy per projector tensor, kept by the model-owned store
+    /// (`cuda_resident_bf16_vision`); the request gets a borrowed view.
+    fn residentSourceWeight(self: *ProjectorWeights, owner: *ProjectorStore, gguf: *tensor_store_mod.GgufStore, name: []const u8, linear_shape: ?[2]usize) !CT {
+        if (comptime !@import("build_options").enable_cuda) unreachable;
+        const cuda = @import("../ops/cuda/cuda_compute.zig");
+        const compute: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
+        var key_buffer: [320]u8 = undefined;
+        const dims = linear_shape orelse .{ 0, 0 };
+        const key = try std.fmt.bufPrint(&key_buffer, "{d}:{d}:{s}", .{ dims[0], dims[1], name });
+        platform.sync.lockYielding(&owner.resident_mutex);
+        defer owner.resident_mutex.unlock();
+        if (owner.resident_weights.get(key)) |parent| return cuda.borrowModelConstant(compute, cuda.tensorFromCt(parent));
+        try owner.resident_weights.ensureUnusedCapacity(owner.allocator, 1);
+        const weight = if (linear_shape) |shape|
+            try loadProjectorLinearWeight(self.cb, self.allocator, gguf, name, shape[0], shape[1], true)
+        else
+            try loadWeightCt(self.cb, self.allocator, gguf, name);
+        errdefer self.cb.free(weight);
+        const owned_key = try owner.allocator.dupe(u8, key);
+        errdefer owner.allocator.free(owned_key);
+        const view = try cuda.borrowModelConstant(compute, cuda.tensorFromCt(weight));
+        owner.resident_weights.putAssumeCapacityNoClobber(owned_key, weight);
+        const tensor = cuda.tensorFromCt(weight);
+        owner.resident_bytes += tensor.elem_count * tensor.dtype.byteSize();
+        return view;
     }
 
     fn weightCt(self: *ProjectorWeights, tensor_name: []const u8) !CT {
@@ -1231,7 +1314,7 @@ const ProjectorWeights = struct {
         const mapped = tensors.mappedGgufDense(&ref) orelse return null;
         if (mapped.dtype != .bf16 or !std.mem.eql(u64, mapped.dimensions, &.{ in_dim, out_dim })) return null;
         const identity = (try owner.sourceIdentity(name)) orelse return null;
-        return try Metal.bindSourceBf16Matrix(self.cb, mapped.payload, out_dim, in_dim, identity);
+        return try Metal.bindSourceBf16Matrix(self.cb, mapped.payload, out_dim, in_dim, identity, .file_mapping);
     }
 
     fn compactBf16Projection(self: *ProjectorWeights, input: CT, name: []const u8, rows: usize, in_dim: usize, out_dim: usize) !?CT {
@@ -1267,8 +1350,7 @@ const ProjectorWeights = struct {
 
     fn cudaWeightKey(self: *const ProjectorWeights, buffer: []u8, layout: []const u8, name: []const u8) ?[]const u8 {
         const owner = self.owner orelse return null;
-        if (self.cb.kind() != .cuda or (!platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY") and
-            !cudaNativePlanSelected(self.cb))) return null;
+        if (self.cb.kind() != .cuda or (!cudaProjectorResidency(self.cb) and !cudaNativePlanSelected(self.cb))) return null;
         return std.fmt.bufPrint(buffer, "projector.weight.{d}:{s}:{s}", .{ owner.cache_identity, layout, name }) catch null;
     }
 
@@ -2299,7 +2381,8 @@ fn encodeProjectedImagesWithWeights(
     images: []const []const u8,
     resample: ?image.Resample,
 ) !ProjectedImages {
-    const cfg = try parseConfig(&store.gguf.?.parsed);
+    const cfg = if (store.owner) |owner| try storeImageConfig(owner, store.metalDiffusionSource()) else try parseConfig(&store.gguf.?.parsed);
+    const options = try budgetImageBatchOptions(cfg);
 
     var all_embeddings = std.ArrayListUnmanaged(f32).empty;
     errdefer all_embeddings.deinit(allocator);
@@ -2321,7 +2404,7 @@ fn encodeProjectedImagesWithWeights(
             item.* = try prepareImageViewWithResample(allocator, store, cfg, .{ .data = decoded.data, .width = decoded.width, .height = decoded.height, .format = .rgb8 }, resample);
             initialized += 1;
         }
-        var projected = try encodePreparedImagesWithWeights(cb, allocator, store, cfg, prepared[0..initialized], .{});
+        var projected = try encodePreparedImagesWithWeights(cb, allocator, store, cfg, prepared[0..initialized], options);
         defer projected.deinit();
         try all_embeddings.appendSlice(allocator, projected.embeddings);
         try tokens_per_image.appendSlice(allocator, projected.tokens_per_image);
@@ -4372,9 +4455,229 @@ fn validatePreparedImage(cfg: Config, prepared: PreparedImage) !void {
 }
 
 fn imageLayerScratchBytes(cfg: Config, patches: usize) !usize {
-    const attention = std.math.mul(usize, std.math.mul(usize, patches, patches) catch return error.InvalidImageBatch, cfg.head_count) catch return error.InvalidImageBatch;
+    const attention = std.math.mul(usize, std.math.mul(usize, patches, patches) catch return error.InvalidImageBatch, @min(cfg.head_count, cfg.source_score_planes)) catch return error.InvalidImageBatch;
     const activations_count = std.math.mul(usize, patches, (std.math.add(usize, std.math.mul(usize, cfg.vision_hidden, 12) catch return error.InvalidImageBatch, std.math.mul(usize, cfg.intermediate_size, 3) catch return error.InvalidImageBatch) catch return error.InvalidImageBatch)) catch return error.InvalidImageBatch;
     return std.math.mul(usize, std.math.add(usize, attention, activations_count) catch return error.InvalidImageBatch, 4) catch return error.InvalidImageBatch;
+}
+
+/// Scratch a tower layer may hold while the layer ahead of it is still in
+/// flight (see `encodePositionedBatchResidentInto`). On an M4 Max a 2,520-patch
+/// image through a 768-wide, 12-head tower (estimate 490 MB) gained 16 ms of
+/// 180 for 64 to 110 MB of peak footprint; through a 1,152-wide, 16-head
+/// tower (estimate 676 MB) it gained nothing measurable for 390 MB.
+const chained_layer_scratch_limit: usize = 512 * 1024 * 1024;
+
+fn chainedLayerFits(cfg: Config, patches: usize, batch: usize) !bool {
+    const scratch = std.math.mul(usize, try imageLayerScratchBytes(cfg, patches), batch) catch return error.InvalidImageBatch;
+    return scratch <= chained_layer_scratch_limit;
+}
+
+fn deferTowerFrameWait(cb: *const ComputeBackend) bool {
+    if (comptime !@import("build_options").enable_metal) return false;
+    return @import("../ops/metal_compute.zig").MetalCompute.deferSubmittedFrameWait(cb);
+}
+
+/// Submit a tower's last frame behind the layer still in flight and leave
+/// its wait to the runtime; a backend that cannot defer a wait is waited
+/// for here. Either way `pending` holds nothing when this returns.
+fn submitTowerTail(cb: *const ComputeBackend, tail: *Submission, pending: *PendingSubmission) !void {
+    try tail.submitWithActivationViews(pending);
+    if (deferTowerFrameWait(cb)) pending.active = false else try pending.wait();
+}
+
+test "a tower's tail frame is submitted behind the layer in flight and waited for where no wait can be deferred" {
+    const Probe = struct {
+        active: bool = false,
+        submitted: bool = false,
+        log: [8]u8 = undefined,
+        len: usize = 0,
+        fn note(self: *@This(), what: u8) void {
+            self.log[self.len] = what;
+            self.len += 1;
+        }
+        fn begin(ptr: *anyopaque) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.active = true;
+            return true;
+        }
+        fn activeFrame(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.active;
+        }
+        fn submittedFrame(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.submitted;
+        }
+        fn submit(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(self.active and !self.submitted);
+            self.active = false;
+            self.submitted = true;
+            self.note('s');
+        }
+        fn wait(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.submitted = false;
+            self.note('w');
+        }
+        fn cancel(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.active = false;
+            self.note('c');
+        }
+        fn detach(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.note('d');
+        }
+        fn backendKind(_: *anyopaque) ops.BackendKind {
+            return .native;
+        }
+    };
+    var probe = Probe{};
+    var table: ComputeBackend.VTable = undefined;
+    table.backendKind = Probe.backendKind;
+    table.regions = .{ .commands = .{ .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .submitAndWaitFrame = Probe.submit, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .hasSubmittedFrame = Probe.submittedFrame, .cancelFrame = Probe.cancel, .detachActivationViews = Probe.detach } };
+    const backend = ComputeBackend{ .ptr = &probe, .vtable = &table };
+
+    // The layer ahead is in flight; the tail holds the last layer and the
+    // projection in one open frame.
+    var layer = try Submission.beginPipelined(&backend);
+    var pending = PendingSubmission{ .backend = &backend };
+    try layer.submitInto(&pending);
+    var tail = try Submission.beginPipelined(&backend);
+    try std.testing.expect(tail.owns and pending.active);
+    try submitTowerTail(&backend, &tail, &pending);
+    // Views detached, the layer ahead waited for, the tail submitted, and
+    // (this backend defers nothing) the tail waited for.
+    try std.testing.expectEqualStrings("sdwsw", probe.log[0..probe.len]);
+    try std.testing.expect(!pending.active and !tail.owns and !probe.active and !probe.submitted);
+    tail.deinit();
+    try std.testing.expectEqualStrings("sdwsw", probe.log[0..probe.len]);
+}
+
+/// Whether a tower runs as chained one-layer frames, as far as the request
+/// decides it: the runtime's frame state is the caller's to check.
+fn chainedTowerSelected(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, patches: usize, batch: usize) !bool {
+    if (cb.kind() != .metal or store.gguf == null or store.metalDiffusionSource()) return false;
+    // A tower that groups its own frames is not chained.
+    if (cfg.embedding_gemma2_f32_attention and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null) return false;
+    return try chainedLayerFits(cfg, patches, batch) and
+        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD", true) and
+        !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE");
+}
+
+/// The first frame of a chained tower, opened before the patch projection
+/// and the position rows so that they are encoded into it. Each of them was
+/// a command buffer the host waited for (ten for one image), with the device
+/// idle between them. `ANTFLY_METAL_GEMMA4_VISION_LEAD_FRAME=0` leaves them
+/// outside the frame.
+const TowerLead = struct {
+    frame: Submission,
+
+    fn begin(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, geometry: Geometry, batch: usize) !TowerLead {
+        var lead = TowerLead{ .frame = .{ .backend = cb } };
+        if (!try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) or
+            !platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_LEAD_FRAME", true) or
+            cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
+            !cb.decoderRuntimeSetPipelinedFrames(true)) return lead;
+        errdefer _ = cb.decoderRuntimeSetPipelinedFrames(false);
+        lead.frame = try Submission.beginPipelined(cb);
+        if (!lead.frame.owns) _ = cb.decoderRuntimeSetPipelinedFrames(false);
+        return lead;
+    }
+
+    /// The tower takes the open frame as its first layer's.
+    fn take(self: *TowerLead) Submission {
+        const frame = self.frame;
+        self.frame = .{ .backend = frame.backend };
+        return frame;
+    }
+
+    /// Cancel a frame the tower never took.
+    fn deinit(self: *TowerLead) void {
+        if (!self.frame.owns) return;
+        const cb = self.frame.backend;
+        self.frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
+        _ = cb.decoderRuntimeSetPipelinedFrames(false);
+    }
+};
+
+test "a tower lead frame is cancelled once unless the tower takes it" {
+    const Probe = struct {
+        active: bool = false,
+        pipelined: bool = false,
+        starts: usize = 0,
+        cancels: usize = 0,
+        fn begin(ptr: *anyopaque) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.starts += 1;
+            self.active = true;
+            return true;
+        }
+        fn activeFrame(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.active;
+        }
+        fn submittedFrame(_: *anyopaque) bool {
+            return false;
+        }
+        fn submit(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.active = false;
+        }
+        fn wait(_: *anyopaque) !void {}
+        fn cancel(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.cancels += 1;
+            self.active = false;
+        }
+        fn setPipelined(ptr: *anyopaque, enabled: bool) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.pipelined = enabled;
+            return true;
+        }
+    };
+    var probe = Probe{};
+    var table: ComputeBackend.VTable = undefined;
+    table.regions = .{ .commands = .{ .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .submitAndWaitFrame = Probe.submit, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .hasSubmittedFrame = Probe.submittedFrame, .cancelFrame = Probe.cancel, .setPipelinedFrames = Probe.setPipelined } };
+    const backend = ComputeBackend{ .ptr = &probe, .vtable = &table };
+
+    // A setup failure before the tower: the frame is cancelled and frames
+    // stop being pipelined.
+    probe.pipelined = true;
+    var abandoned = TowerLead{ .frame = try Submission.beginPipelined(&backend) };
+    try std.testing.expect(abandoned.frame.owns and probe.active);
+    abandoned.deinit();
+    abandoned.deinit();
+    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
+    try std.testing.expect(!probe.active and !probe.pipelined);
+
+    // The tower takes the frame: the lead has nothing left to cancel, and
+    // the pipelined setting is the tower's to clear.
+    probe.pipelined = true;
+    var taken = TowerLead{ .frame = try Submission.beginPipelined(&backend) };
+    var frame = taken.take();
+    try std.testing.expect(frame.owns and !taken.frame.owns);
+    taken.deinit();
+    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
+    try std.testing.expect(probe.active and probe.pipelined);
+    try frame.finish();
+    try std.testing.expect(!probe.active);
+    try std.testing.expectEqual(@as(usize, 2), probe.starts);
+}
+
+test "a queued vision layer is bounded by its scratch estimate" {
+    // The 768-wide, 12-head generation tower at its largest image.
+    var cfg = embeddingGemma2ImageConfig();
+    try std.testing.expect(try chainedLayerFits(cfg, 2520, 1));
+    try std.testing.expect(!try chainedLayerFits(cfg, 2520, 2));
+    // The 1,152-wide, 16-head tower at the same image.
+    cfg.vision_hidden = 1152;
+    cfg.intermediate_size = 4304;
+    cfg.head_count = 16;
+    try std.testing.expect(!try chainedLayerFits(cfg, 2520, 1));
+    try std.testing.expect(try chainedLayerFits(cfg, 1024, 1));
 }
 
 fn visionLayerGroup(cfg: Config, patches: usize) !usize {
@@ -4478,6 +4781,17 @@ fn imageBatchCount(cfg: Config, prepared: []const PreparedImage, options: ImageB
     if (prepared.len == 0) return 0;
     for (prepared) |item| try validatePreparedImage(cfg, item);
     const g = prepared[0].geometry;
+    const capacity = try imageCohortCapacity(cfg, g, options, metal);
+    var count: usize = 0;
+    for (prepared[0..@min(prepared.len, capacity)]) |item| {
+        if (!std.meta.eql(g, item.geometry)) break;
+        count += 1;
+    }
+    return count;
+}
+
+/// Images of geometry `g` one tower pass takes together.
+fn imageCohortCapacity(cfg: Config, g: Geometry, options: ImageBatchOptions, metal: bool) !usize {
     const patches = std.math.mul(usize, g.grid_x, g.grid_y) catch return error.InvalidImageBatch;
     if (patches == 0) return error.InvalidImageBatch;
     // Conservative dense-attention and activation estimate; providers may use
@@ -4489,12 +4803,72 @@ fn imageBatchCount(cfg: Config, prepared: []const PreparedImage, options: ImageB
         while (capacity > 0 and try @import("../ops/embedding_vision_plan.zig").transientBytes(capacity * patches) > options.max_scratch_bytes) capacity -= 1;
     } else capacity = @min(capacity, options.max_scratch_bytes / @max(scratch, 1));
     if (capacity == 0) return error.ImageBatchBudgetExceeded;
-    var count: usize = 0;
-    for (prepared[0..@min(prepared.len, capacity)]) |item| {
-        if (!std.meta.eql(g, item.geometry)) break;
-        count += 1;
+    return capacity;
+}
+
+/// The image configuration a store's model serves: the projector metadata
+/// with the model's image budget, and on the Metal source arithmetic the
+/// score planes one attention call holds.
+fn storeImageConfig(source: *const ProjectorStore, metal_source: bool) !Config {
+    var cfg = try parseConfig(&source.gguf.parsed);
+    cfg.max_image_tokens = source.max_image_tokens;
+    if (metal_source) cfg.source_score_planes = @import("diffusion_gemma_vision.zig").scorePlaneChunk(cfg.head_count, cfg.maxPatchCount());
+    return cfg;
+}
+
+/// Cohort bounds for a budget: a budget over the default lets one image of
+/// it run alone even where it outgrows the ordinary cohort bound (a
+/// 1,120-token image's activations alone are over 1 GB); the default keeps
+/// the ordinary bounds.
+fn budgetImageBatchOptions(cfg: Config) !ImageBatchOptions {
+    var options: ImageBatchOptions = .{};
+    if (cfg.max_image_tokens <= default_max_image_tokens) return options;
+    options.max_patch_tokens = @max(options.max_patch_tokens, cfg.maxPatchCount());
+    options.max_scratch_bytes = @max(options.max_scratch_bytes, try imageScratchBytes(cfg, cfg.maxPatchCount()));
+    return options;
+}
+
+/// Model-sized geometry of a `width` x `height` image under the store's budget.
+pub fn storeImageGeometry(source: *const ProjectorStore, width: u32, height: u32) !Geometry {
+    return targetGeometry(try storeImageConfig(source, false), width, height);
+}
+
+pub const ImageCohortPlan = struct { device: usize, host: usize };
+
+/// The largest workspace one tower pass over these images needs, with the
+/// passes formed as `encodeProjectedImagesWithResample` forms them: groups of
+/// four in request order, each split into cohorts of equal geometry under the
+/// budget's bounds. The tower frees a pass's scores and activations before
+/// the next, so a request needs the largest pass, not the sum.
+/// `mps_staging` adds the Metal source attention's host and device staging.
+pub fn imageCohortPlan(source: *const ProjectorStore, geometries: []const Geometry, mps_staging: bool) !ImageCohortPlan {
+    const cfg = try storeImageConfig(source, mps_staging);
+    const options = try budgetImageBatchOptions(cfg);
+    var peak: ImageCohortPlan = .{ .device = 0, .host = 0 };
+    var start: usize = 0;
+    while (start < geometries.len) {
+        const group = geometries[start..][0..@min(geometries.len - start, 4)];
+        var offset: usize = 0;
+        while (offset < group.len) {
+            const g = group[offset];
+            const capacity = try imageCohortCapacity(cfg, g, options, true);
+            var count: usize = 0;
+            while (offset + count < group.len and count < capacity and std.meta.eql(g, group[offset + count])) count += 1;
+            const patches = g.grid_x * g.grid_y;
+            var pass: ImageCohortPlan = .{ .device = try std.math.mul(usize, count, try imageScratchBytes(cfg, patches)), .host = 0 };
+            if (mps_staging) {
+                const planes = @min(try std.math.mul(usize, count, cfg.head_count), cfg.source_score_planes);
+                const bytes = try std.math.mul(usize, try std.math.mul(usize, planes, try std.math.mul(usize, patches, patches)), 2 * @sizeOf(f32));
+                pass.host = bytes;
+                pass.device = try std.math.add(usize, pass.device, try std.math.add(usize, bytes, try diffusionRotaryTableBytes(cfg, patches)));
+            }
+            peak.device = @max(peak.device, pass.device);
+            peak.host = @max(peak.host, pass.host);
+            offset += count;
+        }
+        start += group.len;
     }
-    return count;
+    return peak;
 }
 
 /// Split only the selected source cohort by its actual full-plane footprint.
@@ -4789,8 +5163,10 @@ fn encodePreparedImageBatchResident(cb: *const ComputeBackend, allocator: std.me
         if (!std.meta.eql(geometry, item.geometry) or item.pixels.len != pixel_count) return error.IncompatibleImageBatch;
         @memcpy(pixel_values[b * pixel_count ..][0..pixel_count], item.pixels);
     }
+    var lead = try TowerLead.begin(cb, store, cfg, geometry, batch);
+    defer lead.deinit();
     const hidden = try patchEmbedBatchTensor(cb, allocator, store, cfg, pixel_values, geometry, batch);
-    return encodeVisionHiddenResident(cb, allocator, store, cfg, hidden, geometry, batch);
+    return encodeVisionHiddenResidentLed(cb, allocator, store, cfg, hidden, geometry, batch, &lead);
 }
 
 /// One bounded patch matrix. CUDA writes final row spans; Metal imports a
@@ -4900,6 +5276,10 @@ fn diffusionVisionTestStage(cb: *const ComputeBackend, a: std.mem.Allocator, sto
 }
 
 fn encodeVisionHiddenResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize) !ResidentImage {
+    return encodeVisionHiddenResidentLed(cb, allocator, store, cfg, input, geometry, batch, null);
+}
+
+fn encodeVisionHiddenResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize, lead: ?*TowerLead) !ResidentImage {
     var hidden = input;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
@@ -4912,16 +5292,20 @@ fn encodeVisionHiddenResident(cb: *const ComputeBackend, allocator: std.mem.Allo
 
     try diffusionVisionTestStage(cb, allocator, store, "positioned", hidden);
     hidden_live = false;
-    return encodePositionedBatchResident(cb, allocator, store, cfg, hidden, geometry, batch);
+    return encodePositionedBatchResidentLed(cb, allocator, store, cfg, hidden, geometry, batch, null, lead);
 }
 
 fn encodePositionedBatchResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     return encodePositionedBatchResidentInto(cb, allocator, store, cfg, positioned, geometry, batch, null);
 }
 
+fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT) !ResidentImage {
+    return encodePositionedBatchResidentLed(cb, allocator, store, cfg, positioned, geometry, batch, output, null);
+}
+
 const AxialRotaryTables = @import("diffusion_gemma_vision.zig").AxialRotaryTables;
 
-fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT) !ResidentImage {
+fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT, lead: ?*TowerLead) !ResidentImage {
     var hidden = positioned;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
@@ -4959,7 +5343,10 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
 
     // Group only our own frames. External frame owners keep their lifetime
     // boundary; stage diagnostics keep their synchronized per-layer behavior.
-    const can_group = cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
+    // A lead frame is this tower's own: it opened as the chained tower's
+    // first frame before the patch projection.
+    const led = if (lead) |open| open.frame.owns else false;
+    const can_group = !led and cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
         platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null and
         !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
@@ -4971,8 +5358,27 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_VISION") and
         cb.decoderRuntimeSetPipelinedFrames(true);
     const group = if (pipeline) @max(@as(usize, 1), admitted_layers / 2) else if (can_group) policy.layerCapacity(@intCast(geometry.width), @intCast(geometry.height), batch, admitted_layers) else 1;
+    // A generation tower keeps one frame a layer. Each layer is encoded
+    // while the device runs the one before it, and its commands queue behind
+    // that one's: waiting for a layer before encoding the next left the
+    // device idle between every two layers, and an idle device clocks down.
+    // The queued layer holds its own scratch while the one ahead still
+    // holds its, so a layer whose scratch estimate is above
+    // `chained_layer_scratch_limit` keeps the wait.
+    // ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD=0 restores the wait; the
+    // profile needs it, because it flushes at every phase.
+    const chained = led or (!can_group and try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) and
+        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame() and
+        cb.decoderRuntimeSetPipelinedFrames(true));
+    // Rows that stay on the device need no wait before this returns. The
+    // last layer's frame then stays open for the pooling and projection, so
+    // one frame is left in flight; the caller's host work runs under it, and
+    // the next frame's submit (or the next command buffer that reads the
+    // rows) waits for it. ANTFLY_METAL_GEMMA4_VISION_DEFER_WAIT=0 keeps the
+    // last layer and the projection as two frames and waits for both.
+    const defer_tail = chained and output == null and platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_DEFER_WAIT", true);
     const started = platform.time.monotonicNs();
-    var frame: Submission = .{ .backend = cb };
+    var frame: Submission = if (led) lead.?.take() else .{ .backend = cb };
     var pending: PendingSubmission = .{ .backend = cb };
     defer {
         frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
@@ -4983,6 +5389,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
             _ = cb.decoderRuntimeSetPipelinedFrames(false);
             cb.releaseFrameActivationViews() catch {};
         }
+        if (chained) _ = cb.decoderRuntimeSetPipelinedFrames(false);
     }
     const resident_tower = if (store.huggingface and cb.kind() == .cuda)
         if (source_sequence) |physical| try cb.runEmbeddingGemma2SourceVisionTower(hidden, geometry.grid_x * geometry.grid_y, physical, geometry.grid_x, geometry.grid_y, batch) else try cb.runEmbeddingGemma2VisionTower(hidden, geometry.grid_x * geometry.grid_y, geometry.grid_x, geometry.grid_y, batch)
@@ -4993,19 +5400,25 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         hidden = tower;
     } else {
         if (source_sequence != null) return error.SourceStorageUnavailable;
-        const rotary: ?AxialRotaryTables = if (store.diffusionSource() or store.metalDiffusionSource())
+        var rotary: ?AxialRotaryTables = if (store.diffusionSource() or store.metalDiffusionSource())
             try AxialRotaryTables.init(cb, allocator, geometry.grid_x, geometry.grid_y, cfg.vision_hidden / cfg.head_count, cfg.rope_theta)
         else
             null;
-        defer if (rotary) |tables| tables.deinit(cb);
+        defer if (rotary) |*tables| tables.deinit(cb);
         for (0..cfg.block_count) |layer| {
             try cb.checkExecutionControl();
-            if (can_group and !frame.owns) frame = if (pipeline) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, rotary);
+            if ((can_group or chained) and !frame.owns) frame = if (pipeline or chained) try Submission.beginPipelined(cb) else try Submission.begin(cb);
+            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, if (rotary) |*tables| tables else null);
             cb.free(hidden);
             hidden = next;
             if (frame.owns and ((layer + 1) % group == 0 or layer + 1 == cfg.block_count)) {
-                if (pipeline and layer + 1 < cfg.block_count) {
+                if (chained) cb.decoderRuntimeStreamFrameAhead();
+                // A chained tower's last layer stays in flight under the
+                // pooling and projection that follow it: streamed and still
+                // open when they share its frame, submitted otherwise.
+                if (defer_tail and layer + 1 == cfg.block_count) {
+                    // Streamed above; the projection is encoded behind it.
+                } else if (chained or (pipeline and layer + 1 < cfg.block_count)) {
                     try frame.submitWithActivationViews(&pending);
                 } else {
                     try pending.wait();
@@ -5025,7 +5438,11 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         }
     }
     if (can_group and !pipeline) policy.layerCompleted(@intCast(geometry.width), @intCast(geometry.height), batch, group, cfg.block_count, platform.time.monotonicNs() - started);
-    var projector_frame = try beginVisionBoundary(cb, store, cfg);
+    var projector_frame = if (defer_tail and frame.owns) tail: {
+        const open = frame;
+        frame = .{ .backend = cb };
+        break :tail open;
+    } else if (chained) try Submission.beginPipelined(cb) else try beginVisionBoundary(cb, store, cfg);
     defer projector_frame.deinit();
     // Preserve the source GEMM's physical reduction extent until pooling.
     const source_bf16 = store.diffusionSource() or (sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear)));
@@ -5067,7 +5484,15 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     } else try projectSpatialTensor(cb, allocator, normed_pooled, projection_w, output, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.text_hidden, source_bf16);
     errdefer if (output == null) cb.free(projected);
     try diffusionVisionTestStage(cb, allocator, store, "embeddings", projected);
-    try projector_frame.finishWithActivationViews();
+    if (chained) {
+        cb.decoderRuntimeStreamFrameAhead();
+        if (defer_tail and projector_frame.owns) {
+            try submitTowerTail(cb, &projector_frame, &pending);
+        } else {
+            try pending.wait();
+            try projector_frame.finish();
+        }
+    } else try projector_frame.finishWithActivationViews();
     if (store.gguf == null) try embeddingGemma2StageTensor(cb, allocator, "image_projected", projected);
 
     return .{
@@ -8238,7 +8663,7 @@ fn encoderBlockBatch(
     geometry: Geometry,
     layer: usize,
     batch: usize,
-    rotary: ?AxialRotaryTables,
+    rotary: ?*AxialRotaryTables,
 ) !CT {
     const total = batch * geometry.grid_x * geometry.grid_y;
     var buf: [128]u8 = undefined;
@@ -8302,7 +8727,7 @@ fn selfAttentionBatch(
     buf: *[128]u8,
     batch: usize,
     profile: *VisionProfile,
-    rotary: ?AxialRotaryTables,
+    rotary: ?*AxialRotaryTables,
 ) !CT {
     const sequence = geometry.grid_x * geometry.grid_y;
     const total = batch * sequence;
@@ -8314,7 +8739,9 @@ fn selfAttentionBatch(
         var count: usize = 0;
         defer for (projected[0..count]) |t| cb.free(t);
         const projections = [_][]const u8{ "attn_q", "attn_k", "attn_v" };
-        const shared = if (platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT"))
+        // One packed input serves the three projections (same bits; `=0`
+        // packs it per projection).
+        const shared = if (platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT", true))
             try tryUnclippedSourceProjections(3, cb, allocator, store, input, total, cfg.vision_hidden, cfg.vision_hidden, layer, projections)
         else
             null;
@@ -8572,7 +8999,7 @@ fn tryUnclippedSourceProjections(
         const name = try std.fmt.bufPrint(&weight_buf, "{s}.weight", .{prefix});
         weight.* = try projectorLinearWeightCt(cb, allocator, store, name, width, columns);
     }
-    const cache_workspace = platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", true);
+    const cache_workspace = @import("diffusion_gemma_arithmetic.zig").cacheCudaVisionLinearWorkspace();
     const result = try @import("../ops/cuda/cuda_compute.zig").sourceLinearSharedInput(count, cb, input, weights, rows, width, columns, cache_workspace);
     if (result != null and platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
         std.log.info("shared BF16 vision input projections={d} rows={d}", .{ count, rows });
@@ -8582,7 +9009,8 @@ fn tryUnclippedSourceProjections(
 // The CUDA paired BF16 path packs the shared input once for both GEMMs.
 fn tryVisionGateUpPair(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, total: usize, layer: usize) !?ops.LinearNoBiasPairResult {
     if (store.diffusionSource()) {
-        if (!platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT")) return null;
+        // Same bits as two separate projections; `=0` packs the input twice.
+        if (!platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT", true)) return null;
         const pair = (try tryUnclippedSourceProjections(2, cb, allocator, store, input, total, cfg.vision_hidden, cfg.intermediate_size, layer, .{ "ffn_gate", "ffn_up" })) orelse return null;
         return .{ .first = pair[0], .second = pair[1] };
     }
@@ -9210,15 +9638,21 @@ fn linearNoBiasMaybeClippedInternal(
     if (store.diffusionSource()) {
         const spec = (try store.owner.?.clampSpec(prefix)) orelse return error.UnsupportedDiffusionVisionBounds;
         const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
-        return (try cb.tryBf16SourceOperation(&.{ .linear = .{
-            .input = input,
-            .weight = weight,
-            .rows = rows,
-            .width = in_dim,
-            .columns = out_dim,
-            .input_bounds = .{ .min = spec.input_min, .max = spec.input_max },
-            .epilogue = .{ .bounds = .{ .min = spec.output_min, .max = spec.output_max } },
-        } })) orelse error.SourceArithmeticUnavailable;
+        return (try cb.tryBf16SourceOperation(&.{
+            .linear = .{
+                .input = input,
+                .weight = weight,
+                // The packed operands and vendor workspace come from the ordinary
+                // temporary cache: otherwise every tower linear allocated and freed
+                // its own (two driver calls each, about 190 a request).
+                .cache_workspace = @import("diffusion_gemma_arithmetic.zig").cacheCudaVisionLinearWorkspace(),
+                .rows = rows,
+                .width = in_dim,
+                .columns = out_dim,
+                .input_bounds = .{ .min = spec.input_min, .max = spec.input_max },
+                .epilogue = .{ .bounds = .{ .min = spec.output_min, .max = spec.output_max } },
+            },
+        })) orelse error.SourceArithmeticUnavailable;
     }
     if (!audioHostOps().clamp) {
         const scalar_spec = if (store.owner) |owner| try owner.clampSpec(prefix) else if (store.huggingface and cb.kind() == .cuda) resident: {

@@ -385,3 +385,20 @@ func TestCollaborationRunnerPublishesAttachmentsAndProtectsRevokedInventory(t *t
 	require.Len(t, backend.records, 1)
 	backend.mu.Unlock()
 }
+
+func TestAttachmentPDFWarningBelongsToAttachment(t *testing.T) {
+	requireDriveTextTools(t)
+	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace}
+	req := Request{SourceNamespace: "job/id"}
+	ref := collaborationRef{Resource: "gmail", Container: "me", ID: "message"}
+	material := collaborationMaterial{Title: "parent mail", Text: []byte("message body"), Files: []collaborationFile{
+		{ID: "attachment", Name: "child.pdf", MIME: "application/pdf", Data: pdfWithLastDrawing(t, "50 50 100 100 re f")},
+	}}
+	inputs, err := c.materialItems(t.Context(), req, CollaborationConfig{Attachments: true}, ref, material)
+	require.NoError(t, err)
+	require.Len(t, inputs, 2)
+	require.Empty(t, inputs[0].OmittedPDFPages)
+	require.Equal(t, "child.pdf", inputs[1].Filename)
+	require.Equal(t, []int{15}, inputs[1].OmittedPDFPages)
+	require.Contains(t, string(inputs[1].Bytes), "Ordinary page 1")
+}

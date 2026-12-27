@@ -485,6 +485,7 @@ const ArtifactRecipes = struct {
                 if (source.object.get("artifact")) |name| if (name == .string) try self.checkArtifact(a, next, name.string, checked);
             };
         };
+        if (config.object.get("artifact_name")) |name| if (name == .string) try self.checkArtifact(a, next, name.string, checked);
         if (config.object.get("embedding_name")) |name| if (name == .string) try self.checkArtifact(a, next, name.string, checked);
         if (config.object.get("enrichments")) |definitions| if (definitions == .array) {
             for (definitions.array.items) |definition| if (definition == .object) {
@@ -658,6 +659,22 @@ pub fn parseBoundQuery(a: A, root: V, bytes: []const u8) !V {
     return query;
 }
 
+// Named text lists are application labels, even if a catalog alias has
+// the same spelling. Only vector-list keys name embedding indexes.
+fn textListKey(query: V, name: []const u8, single: []const u8) bool {
+    if (query.object.get("full_text_search")) |text| {
+        if (text != .null and std.mem.eql(u8, name, single)) return true;
+    }
+    const lists = query.object.get("_full_text_queries") orelse return false;
+    if (lists != .array or lists.array.items.len > 16) return false;
+    for (lists.array.items) |item| {
+        if (item != .object) continue;
+        const label = item.object.get("name") orelse continue;
+        if (label == .string and std.mem.eql(u8, label.string, name)) return true;
+    }
+    return false;
+}
+
 /// Rewrite only structural index names. Never descend into filters, documents,
 /// prompts, or embedding values, which may contain arbitrary user keys.
 pub fn bindQuery(a: A, root: V, query: *V) !void {
@@ -674,6 +691,20 @@ pub fn bindQuery(a: A, root: V, query: *V) !void {
         }
         if (name != .string or incarnation.* != .integer or incarnation.integer < 0) return error.InvalidQueryRequest;
     }
+    if (query.object.getPtr("hierarchy")) |hierarchy| if (hierarchy.* == .object) {
+        if (hierarchy.object.getPtr("children")) |children| if (children.* == .object) {
+            if (children.object.get("index_alias")) |alias| {
+                const level = children.object.get("level") orelse return error.InvalidQueryRequest;
+                if (level != .string or !std.mem.eql(u8, level.string, "unit") or alias != .string or
+                    !validName(alias.string) or children.object.contains("artifact")) return error.InvalidQueryRequest;
+                const target = try bindName(a, root, alias.string, &fences);
+                if (std.mem.eql(u8, target, alias.string)) return error.InvalidQueryRequest;
+                const producer = try unitProducer(a, root, root.object.get(target).?);
+                _ = children.object.orderedRemove("index_alias");
+                try children.object.put(a, "artifact", .{ .string = try a.dupe(u8, producer) });
+            }
+        };
+    };
     if (query.object.getPtr("full_text_index")) |name| {
         if (name.* != .null) {
             if (name.* != .string) return error.InvalidQueryRequest;
@@ -687,14 +718,17 @@ pub fn bindQuery(a: A, root: V, query: *V) !void {
             name.* = .{ .string = try a.dupe(u8, try bindName(a, root, name.string, &fences)) };
         }
     };
-    for ([_][]const u8{ "embeddings", "sparse_embeddings" }) |field| {
+    for ([_][]const u8{ "embeddings", "sparse_embeddings", "index_distance_bounds", "_embedding_limits", "_list_filters" }) |field| {
         if (query.object.getPtr(field)) |values| {
             if (values.* == .null) continue;
             if (values.* != .object) return error.InvalidQueryRequest;
             var replacement = std.json.ObjectMap{};
             var it = values.object.iterator();
             while (it.next()) |entry| {
-                const name = try bindName(a, root, entry.key_ptr.*, &fences);
+                const name = if (std.mem.eql(u8, field, "_list_filters") and textListKey(query.*, entry.key_ptr.*, "$full_text_results"))
+                    entry.key_ptr.*
+                else
+                    try bindName(a, root, entry.key_ptr.*, &fences);
                 if (replacement.contains(name)) return error.InvalidQueryRequest;
                 try replacement.put(a, try a.dupe(u8, name), entry.value_ptr.*);
             }
@@ -708,7 +742,10 @@ pub fn bindQuery(a: A, root: V, query: *V) !void {
             var replacement: std.json.ObjectMap = .{};
             var it = weights.object.iterator();
             while (it.next()) |entry| {
-                const name = try bindName(a, root, entry.key_ptr.*, &fences);
+                const name = if (textListKey(query.*, entry.key_ptr.*, "full_text"))
+                    entry.key_ptr.*
+                else
+                    try bindName(a, root, entry.key_ptr.*, &fences);
                 if (replacement.contains(name)) return error.InvalidQueryRequest;
                 try replacement.put(a, try a.dupe(u8, name), entry.value_ptr.*);
             }
@@ -726,6 +763,96 @@ pub fn bindQuery(a: A, root: V, query: *V) !void {
         if (query.object.getPtr(field)) |metric| try bindIndexFields(a, root, metric, &fences);
     }
     if (fences.array.items.len != 0) try query.object.put(a, "_index_alias_fences", fences);
+}
+
+// Bind a page reader to the same physical incarnation as the search alias.
+// Walk only declared inputs. Inline enrichments may include unrelated producers.
+fn unitProducer(a: A, root: V, index: V) ![]const u8 {
+    if (index != .object) return error.InvalidQueryRequest;
+    const sources = index.object.get("sources");
+    if (sources != null and sources.? != .array) return error.InvalidQueryRequest;
+    const recipes = try ArtifactRecipes.init(a, root);
+    var selected: ?[]const u8 = null;
+    // The catalog retains the single-source shorthand even when the public
+    // index resource has normalized it to a sources array.
+    if (index.object.get("artifact_name")) |input| {
+        if (input != .string) return error.InvalidQueryRequest;
+        if (input.string.len != 0) selected = try resolveUnitInput(a, recipes, input.string);
+    }
+    if (sources) |list| for (list.array.items) |source| {
+        if (source != .object) return error.InvalidQueryRequest;
+        const input = source.object.get("artifact") orelse return error.InvalidQueryRequest;
+        if (input != .string) return error.InvalidQueryRequest;
+        const resolved = try resolveUnitInput(a, recipes, input.string);
+        if (selected) |prior| if (!std.mem.eql(u8, prior, resolved)) return error.InvalidQueryRequest;
+        selected = resolved;
+    };
+    return selected orelse error.InvalidQueryRequest;
+}
+
+fn resolveUnitInput(a: A, recipes: ArtifactRecipes, input: []const u8) ![]const u8 {
+    var name = input;
+    var remaining = recipes.declarations.count();
+    while (true) {
+        if (remaining == 0) return error.InvalidQueryRequest;
+        remaining -= 1;
+        const definition = recipes.declarations.get(name) orelse return error.InvalidQueryRequest;
+        if (definition.object.get("source_artifact_name")) |upstream| {
+            if (upstream != .string) return error.InvalidQueryRequest;
+            if (upstream.string.len != 0) {
+                name = upstream.string;
+                continue;
+            }
+        }
+        const raw = definition.object.get("producer") orelse definition.object.get("producer_json") orelse return error.InvalidQueryRequest;
+        const producer = if (raw == .string) try std.json.parseFromSliceLeaky(V, a, raw.string, .{}) else raw;
+        if (producer != .object) return error.InvalidQueryRequest;
+        const kind = producer.object.get("type") orelse return error.InvalidQueryRequest;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "document_extraction")) return error.InvalidQueryRequest;
+        return name;
+    }
+}
+
+test "index alias unit traversal rejects cyclic, missing and ambiguous sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.json.parseFromSliceLeaky(V, a,
+        \\{"enrichments":[{"name":"a","source_artifact_name":"b"},{"name":"b","source_artifact_name":"a"},{"name":"p1","producer":{"type":"document_extraction"}},{"name":"p2","producer":{"type":"document_extraction"}}]}
+    , .{});
+    for ([_][]const u8{
+        \\{"artifact_name":"a"}
+        ,
+        \\{"artifact_name":"gone"}
+        ,
+        \\{"sources":[{"artifact":"p1"},{"artifact":"p2"}]}
+        ,
+    }) |raw| {
+        const index = try std.json.parseFromSliceLeaky(V, a, raw, .{});
+        try std.testing.expectError(error.InvalidQueryRequest, unitProducer(a, root, index));
+    }
+}
+
+test "index alias unit traversal selects one upstream producer and fences it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.json.parseFromSliceLeaky(V, a,
+        \\{"_index_aliases":{"live":{"index":"text"}},"text":{"type":"full_text","_index_incarnation":9,"sources":[{"artifact":"chunks"}],"enrichments":[{"name":"chunks","kind":"chunk","source_artifact_name":"pages"},{"name":"pages","kind":"asset","producer":{"type":"document_extraction"}}]}}
+    , .{});
+    const body =
+        \\{"hierarchy":{"children":{"level":"unit","index_alias":"live","parent":{"level":"source","id":"doc"}}}}
+    ;
+    var query = try std.json.parseFromSliceLeaky(V, a, body, .{});
+    try bindQuery(a, root, &query);
+    const children = query.object.get("hierarchy").?.object.get("children").?;
+    try std.testing.expectEqualStrings("pages", children.object.get("artifact").?.string);
+    try std.testing.expect(!children.object.contains("index_alias"));
+    try std.testing.expectEqual(@as(i64, 9), query.object.get("_index_alias_fences").?.array.items[0].object.get("incarnation").?.integer);
+    for ([_][]const u8{ try std.mem.replaceOwned(u8, a, body, "live", "text"), try std.mem.replaceOwned(u8, a, body, "unit", "member") }) |invalid| {
+        var bad = try std.json.parseFromSliceLeaky(V, a, invalid, .{});
+        try std.testing.expectError(error.InvalidQueryRequest, bindQuery(a, root, &bad));
+    }
 }
 
 fn bindName(a: A, root: V, name: []const u8, fences: *V) ![]const u8 {
@@ -784,10 +911,11 @@ test "alias cutover binds names to one immutable catalog and fences deletion" {
     const new = try std.json.parseFromSliceLeaky(V, s, second, .{});
     try std.testing.expectEqualStrings("a", try resolve(old, "live"));
     try std.testing.expectEqualStrings("b", try resolve(new, "live"));
-    var query = try std.json.parseFromSliceLeaky(V, s, "{\"indexes\":[\"live\"],\"embeddings\":{\"live\":[1,2]},\"filter_query\":{\"term\":{\"live\":\"live\"}}}", .{});
+    var query = try std.json.parseFromSliceLeaky(V, s, "{\"indexes\":[\"live\"],\"embeddings\":{\"live\":[1,2]},\"index_distance_bounds\":{\"live\":{\"max_distance\":0.3}},\"filter_query\":{\"term\":{\"live\":\"live\"}}}", .{});
     try bindQuery(s, old, &query);
     try std.testing.expectEqualStrings("a", query.object.get("indexes").?.array.items[0].string);
     try std.testing.expect(query.object.get("embeddings").?.object.contains("a"));
+    try std.testing.expect(query.object.get("index_distance_bounds").?.object.contains("a"));
     try std.testing.expect(query.object.get("filter_query").?.object.get("term").?.object.contains("live"));
     const rollback = try put(s, second, "live", .{ .index = "a", .expected_index = "b", .idempotency_key = "3" }, ready, 3);
     const replay_after_rollback = try put(s, rollback, "live", .{ .index = "b", .expected_index = "a", .idempotency_key = "2" }, .null, 4);
@@ -1127,4 +1255,33 @@ test "index alias physical configuration equality ignores only declaration execu
     const changed = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
     defer a.free(changed);
     try std.testing.expect(!try configurationEqual(a, stable, changed));
+}
+
+test "index alias binding preserves unrelated text filters and weights alongside bounded vectors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.json.parseFromSliceLeaky(V, a,
+        \\{"v":{"type":"embeddings"},"_index_aliases":{"live":{"index":"v"},"frames":{"index":"v"},"full_text":{"index":"v"}}}
+    , .{});
+    const bound = try parseBoundQuery(a, root,
+        \\{"indexes":["frames"],"_full_text_queries":[{"name":"live"},{"name":"body"}],
+        \\ "_list_filters":{"live":{"doc_id":["b"]},"frames":{"doc_id":["a"]}},
+        \\ "index_distance_bounds":{"frames":{"max_distance":0.3}},"_embedding_limits":{"frames":8},
+        \\ "merge_config":{"weights":{"live":1,"frames":0.5}}}
+    );
+    for ([_][]const u8{ "index_distance_bounds", "_embedding_limits", "_list_filters" }) |key_name| {
+        const map = bound.object.get(key_name).?.object;
+        try std.testing.expect(map.contains("v") and !map.contains("frames"));
+    }
+    try std.testing.expect(bound.object.get("_list_filters").?.object.contains("live"));
+    const weights = bound.object.get("merge_config").?.object.get("weights").?.object;
+    try std.testing.expect(weights.contains("v") and weights.contains("live"));
+
+    const single = try parseBoundQuery(a, root,
+        \\{"indexes":["full_text"],"full_text_search":{"query":"water"},
+        \\ "_list_filters":{"full_text":{"doc_id":["a"]}},"merge_config":{"weights":{"full_text":1}}}
+    );
+    try std.testing.expect(single.object.get("_list_filters").?.object.contains("v"));
+    try std.testing.expect(single.object.get("merge_config").?.object.get("weights").?.object.contains("full_text"));
 }

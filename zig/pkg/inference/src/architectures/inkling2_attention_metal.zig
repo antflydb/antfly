@@ -34,19 +34,22 @@ pub const Layer = struct {
     kv_groups: ?[2]Tensor = null,
     weights: [@typeInfo(Weight).@"enum".field_names.len]?Tensor = @splat(null),
 
-    pub fn load(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const checkpoint.Checkpoint, layer: usize) !Layer {
-        return loadTensors(a, runtime, source, source.config.value.text_config, layer);
+    /// `q8_blocks` stores the BF16 checkpoint's projections as GGUF Q8_0
+    /// blocks (`layout.quantizeQ8Blocks`), their only resident copy, and
+    /// takes the same Q8 projection programs as a GGUF load.
+    pub fn load(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const checkpoint.Checkpoint, layer: usize, q8_blocks: bool) !Layer {
+        return loadFrom(a, runtime, source, source.config.value.text_config, layer, q8_blocks);
     }
 
     pub fn loadTensors(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: anytype, text: checkpoint.TextConfig, layer: usize) !Layer {
-        return loadFrom(a, runtime, source, text, layer);
+        return loadFrom(a, runtime, source, text, layer, false);
     }
 
     pub fn loadGguf(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const GgufModel, layer: usize) !Layer {
-        return loadFrom(a, runtime, source, source.text, layer);
+        return loadFrom(a, runtime, source, source.text, layer, false);
     }
 
-    fn loadFrom(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: anytype, text: checkpoint.TextConfig, layer: usize) !Layer {
+    fn loadFrom(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: anytype, text: checkpoint.TextConfig, layer: usize, quantize: bool) !Layer {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const local = try layout.isLocal(text, layer);
@@ -56,7 +59,7 @@ pub const Layer = struct {
         const q8_0 = if (@TypeOf(source) == *const GgufModel) check: {
             for (keys) |key| if ((try source.attentionView(layer, key)).conversion != .q8_to_bf16) break :check false;
             break :check true;
-        } else false;
+        } else quantize;
         var result: Layer = .{ .local = local, .projections = try allocateProjection(a, runtime, elements, q8_0) };
         errdefer result.deinit();
         var offset: usize = 0;
@@ -67,6 +70,8 @@ pub const Layer = struct {
             errdefer destination.deinit();
             try destination.uploadBytes(if (@TypeOf(source) == *const GgufModel and q8_0)
                 try (try source.attentionView(layer, key)).metalProjection(scratch.allocator(), hidden)
+            else if (q8_0)
+                try quantizedProjection(scratch.allocator(), try payload(source, scratch.allocator(), layer, key, local), hidden)
             else
                 try payload(source, scratch.allocator(), layer, key, local));
             result.weights[@backingInt(key)] = destination;
@@ -85,6 +90,15 @@ pub const Layer = struct {
             result.kv_groups = .{ key_group, value_group };
         }
         for ([_]Weight{ .out, .q_scale, .r_scale, .k_taps, .v_taps }) |key| {
+            if (@TypeOf(source) != *const GgufModel and key == .out and quantize) {
+                const bf16 = try payload(source, scratch.allocator(), layer, key, local);
+                var weight = try allocateProjection(a, runtime, bf16.len / 2, true);
+                errdefer weight.deinit();
+                try weight.uploadBytes(try quantizedProjection(scratch.allocator(), bf16, layout.projectionWidth(text, .q)));
+                _ = scratch.reset(.free_all);
+                result.weights[@backingInt(key)] = weight;
+                continue;
+            }
             if (@TypeOf(source) == *const GgufModel and key == .out) {
                 const view = try source.attentionView(layer, key);
                 if (view.conversion == .q8_to_bf16) {
@@ -485,6 +499,12 @@ pub const RequestWorkspace = struct {
     }
 };
 
+fn quantizedProjection(a: std.mem.Allocator, bf16: []const u8, width: usize) ![]const u8 {
+    const blocks = try a.alloc(u8, bf16.len / (layout.q8_block_values * 2) * layout.q8_block_bytes);
+    try layout.quantizeQ8Blocks(bf16, blocks);
+    return @import("inkling2_gguf.zig").interleaveQ8Blocks(a, blocks, width);
+}
+
 fn projectionBytes(elements: usize, q8_0: bool) usize {
     return if (q8_0) elements / 32 * 34 else elements * 2;
 }
@@ -750,11 +770,12 @@ test "Inkling Metal grouped decoder projections match separate released weights"
         initialized += 1;
     }
 
-    for ([_]bool{ true, false }) |local| {
+    // Q8 block projections (the serving default) and the BF16 bits.
+    for ([_]bool{ true, false }) |q8_blocks| for ([_]bool{ true, false }) |local| {
         const index = for (0..checkpoint.layer_count) |i| {
             if ((try layout.isLocal(text, i)) == local) break i;
         } else return error.InvalidInkling2Layer;
-        var layer = try Layer.load(a, runtime, &source, index);
+        var layer = try Layer.load(a, runtime, &source, index, q8_blocks);
         defer layer.deinit();
 
         const plan = try RequestWorkspace.Plan.init(text, rows, rows, rows);
@@ -795,7 +816,7 @@ test "Inkling Metal grouped decoder projections match separate released weights"
                 try std.testing.expectEqualSlices(u8, expected, actual);
             }
         }
-        if (!local) {
+        if (!local and !q8_blocks) {
             const key_taps = layer.get(.k_dynamic) orelse return error.MissingWeight;
             const raw = try source.layerTensor(index, layout.tensorName(.k_dynamic, false));
             const actual = try a.alloc(u8, raw.len);
@@ -803,5 +824,5 @@ test "Inkling Metal grouped decoder projections match separate released weights"
             try key_taps.downloadBytesInto(actual);
             try std.testing.expectEqualSlices(u8, raw, actual);
         }
-    }
+    };
 }

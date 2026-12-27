@@ -170,6 +170,9 @@ const IngestSummary = struct {
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.c_allocator;
     const cfg = try parseArgs(init.minimal.args);
+    if (init.environ_map.get("ANTFLY_DENSE_FIXTURE_DIR")) |path| {
+        return @import("dense_replay_fixture.zig").run(init, path, cfg.dims, cfg.batch_size);
+    }
     const dataset = if (cfg.workload == .explicit_dense) try makeDataset(alloc, cfg) else try alloc.alloc(f32, 0);
     const queries = try makeQueries(alloc, dataset, cfg);
     defer alloc.free(queries);

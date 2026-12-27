@@ -1,0 +1,257 @@
+# Content-aware PDF OCR
+
+Set `ocr.content_aware` to true on an automatic PDF reader. Omit the field to preserve the previous producer and catalog requirements. The feature changes the extraction recipe, so qualify a separate artifact before replacing a serving generation.
+
+```json
+{
+  "ocr": {
+    "mode": "auto",
+    "content_aware": true,
+    "reader": {"provider": "antfly", "model": "lightonai/LightOnOCR-3-0.8B"}
+  }
+}
+```
+
+## Decision and evidence
+
+Native extraction still runs first. A page whose only trigger is `too_short` can use this path. Forced OCR and visual descriptions use independent configurations. Setting the option to true with either mode is invalid. Standalone images, corrupted text, reader recovery, retries of previously failed pages and degraded renders retain the original reader path.
+
+| Decision | Requirement | Observable outcome |
+| --- | --- | --- |
+| covered | Complete, aligned text-only native evidence, direct mappings and spans covering every substantive byte. Exclude hidden runs, identifier-only pages and possible redactions. | Native text retained, `skipped_covered` |
+| blank | No native runs or substantive text and an entirely opaque white raster | `skipped_blank` with unknown text quality |
+| region | A compact interior envelope around **all** nonwhite pixels, including faint marks. Keep padding and decline extreme aspect ratios. | One standard reader request with `ink_region:left:top:right:bottom` in the trigger reasons |
+| uncertain | Any remaining case, including ambiguous photographs, transparent pixels, excessive size and unsupported codecs | Original page sent to the configured reader |
+
+A crop contains all disconnected marks together to preserve order and table structure. The detector never estimates a negative from downsampled pixels. It does not infer the absence of text on a photograph. An optional learned detector can provide complementary evidence. There is no requirement to install a second reader.
+
+Page dimensions remain those of the original render. Validate reader region boxes in crop coordinates and translate them before the normal page rotation and grounding checks. Discard untyped aggregate crop boxes. Keep native review overlays, recovery and captions independent. Both skips count as OCR not applicable and do not claim an inference attempt.
+
+Detection runs within admitted render windows before compacting reader batches. A borrowed raster is cropped in place. For PNG, decode one page at a time under the window allocator, cap analysis at 4 Mi pixels and cap replacement bytes at the original wire size. WebP falls back to the full reader. Content-aware producers avoid speculative single-page reads and cross-producer window sharing. A deployment can therefore see **lower** throughput on dense workloads. The default path keeps these optimizations.
+
+The existing unit fingerprint includes extraction status and trigger reasons. Only units with grounded evidence use the extended fingerprint. Ordered catalogs containing the option, even explicit false, require effect protocol 26. Upgrade replicas before writing the new recipe.
+
+## Qualification
+
+Enable `ANTFLY_INFERENCE_READ_PROFILE=1`. Compare `phase=ocr_route` and `phase=ocr_batch` for the same source fingerprints. Route logs report detector elapsed time, original pixels and reader pixels. Sum completed batches and count skips separately. Use wall time for throughput because render and inference overlap.
+
+Run identical pinned pages with and without the switch, using the same hardware, models, budgets and warmup. Include Grepstein-like photographs with Bates numbers, small signs, rotated labels, ruled forms, scans, blank pages and mixed pages. Keep protected originals and labels outside the repository. The synthetic geometry cases run in `ocr_routing.zig`. Include dense controls and verify visual grounding manually before activation.
+
+Write one sorted JSONL row per page per run with unique `id`, PDF `sha256`, `text`, `failed`, actual reader `calls`, input `pixels` and measured `gpu_ms`. Supply independently checked `reference` text on baseline rows. Count recovery work and account for shared GPU batches only once. Never infer GPU time from pixel counts.
+
+```sh
+python3 scripts/bench/ocr_routing.py baseline.jsonl candidate.jsonl --baseline-seconds 120 --candidate-seconds 110
+```
+
+The comparison rejects unpaired pages, new failures and newly missing reference words per page. It is a recall screen. Also check reordered text, numeric identifiers, false additions and citations. Do not enable by default without quality and throughput evidence.
+
+## Grounding and rollout
+
+The detector decides which pixels reach the reader. It cannot tell a photo from a scan. Do not use an empty detection or a model-generated description as proof that text is absent. The candidate for mixed pages is one LightOnOCR-3 0.8B grounding pass with selective 4B recovery. Compare it with ordinary transcription plus independent captioning before adding a separate detector. Both models accept the exact prompt `grounding`. Their [model documentation](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) describes normalized 0–1000 coordinates.
+
+Keep a single read result bound to its page and producer. Project text blocks to literal evidence, image descriptions to generated evidence and chart interpretations to a separate derived structure. Preserve continuation labels, original byte offsets and page coordinates. Accept inline and standalone markers. Reject malformed, ambiguous or truncated output before publishing. Reconcile native identifiers independently, preserve reviewed text and retry only the affected task. Sending the raw grounding string to a literal index would mix model descriptions with quotations. The current visual reader selects descriptions independently. This change does not combine the two producers or select a new model.
+
+For a reader-only smoke test, run the following with a pinned local model and DejaVu Sans installed.
+
+```sh
+uv run --no-project --with pillow python scripts/bench/ocr_sign.py --antfly ./zig/zig-out/bin/antfly --model "$MODEL_DIR"
+```
+
+On one CUDA host, a synthetic 1200×1600 sign gave the following warm means in milliseconds (one warmup and three reads per frame, 256 tokens). All three lines were present in both frames. These are isolated CLI timings from a pre-existing binary, excluding PDF rendering, detection and network overhead. Profiling differed between modes. They are not GPU kernel times or an end-to-end speedup.
+
+| Reader | Whole frame | Padded crop |
+| --- | ---: | ---: |
+| 0.8B transcription | 1418 | 186 |
+| 0.8B grounding | 2544 | 343 |
+| 4B grounding | 3812 | 1399 |
+
+The pixel detector declined to crop or skip any of 11 sampled Grepstein first pages. On two separately saved failure pages at a 2048-token cap, both grounded readers preserved both native identifiers. Plain 0.8B transcription truncated on one. The grounded readers differed on an additional footer block. Identifier agreement alone does not establish complete recall. Require independently checked literal and visual labels, measured GPU usage and end-to-end throughput before changing automatic defaults. Preserve existing producer identities on upgrades.
+
+## Detection and unified page routing
+
+The enrichment runtime owns routing and publication. Inference owns model loading, preprocessing, execution and decoding. A reader alone remains sufficient. To add independent detection, install a detector on the inference host and configure its reader separately. Use a local detector and a remote primary by configuring the primary's API URL independently.
+
+```sh
+antfly inference pull hf:PaddlePaddle/PP-OCRv5_mobile_det_onnx --models-dir models/readers
+```
+
+The v6 tiny and small alternatives are `hf:PaddlePaddle/PP-OCRv6_tiny_det_onnx` and `hf:PaddlePaddle/PP-OCRv6_small_det_onnx`. Use the installed detector ID in the recipe. Their probability threshold is 0.2. Use `ANTFLY_PROFILE_DB_THRESHOLD=0.2` for the reference test.
+
+The v5 mobile managed pull pins revision `e6f4fa85f00e168c862bc462aebca69eef9b3d3d` and verifies the ONNX file. The installed metadata selects detection-only preprocessing and decoding. The native backend runs the graph without Python or ONNX Runtime.
+
+```json
+{
+  "ocr": {
+    "mode": "auto",
+    "detector": {"provider": "antfly", "model": "PaddlePaddle/PP-OCRv5_mobile_det_onnx"},
+    "reader": {"provider": "antfly", "model": "lightonai/LightOnOCR-3-0.8B"},
+    "prompt": "grounding"
+  }
+}
+```
+
+Use installed model IDs. To use a different recovery reader, pin both the primary and `ocr.recovery_model` to immutable revisions and set a positive `max_ocr_recovery_regions` execution budget. Enabling a detector implies content-aware routing. Forced reads and explicit `content_aware: false` reject a detector.
+
+The database requests the typed image task `detect` through the [shared reader contract](../inference/shared-document-throughput.md#text-detection-and-composition). Its per-call view disables recognition, ordering and layout without modifying the shared model. A detector returns empty text, image-pixel boxes in top-left coordinates and confidence scores. An invalid, empty or unavailable detection cannot authorize a skip. The database keeps the original coordinate frame for detector comparisons. Opaque blank and fully covered native pages can still bypass inference. Without grounding, high-confidence boxes corroborated by trusted native spans can avoid another read. With grounding, a visual page still needs a reader even if its only detected text is a stamp.
+
+A content-aware reader using `grounding` can produce literal text and generated evidence from one response. The literal projection goes through ordinary quality checks. The versioned `grounded_page_json` field on the unit retains generated blocks, geometry, model attribution, missing regions and recovery candidates. This evidence participates in the unit fingerprint. Consumers can index descriptions separately and must keep generated descriptions out of quotations. Missing coverage can trigger padded recovery crops. Candidate text requires review before replacing primary evidence. Keep existing independent caption producers for applications that require a separate description model.
+
+If a joint response has valid literal blocks and a clearly delimited image with an inverted or empty box, discard the entire invalid image block. Record `rejected_visual`, flag the page for review and mark captioning partial or failed according to the surviving descriptions. Evaluate literal coverage independently. Ambiguous boundaries, invalid literal boxes and malformed visual-only responses still fail.
+
+### Graph profiling and reference tools
+
+Run the optional inference test with `ANTFLY_PROFILE_DB_MODEL` pointing to the detector graph, `ANTFLY_PROFILE_DB_INPUT` to a contiguous 1×3×512×384 float32 tensor and `ANTFLY_PROFILE_DB_REF` to the corresponding 512×384 float32 reference. Run from zig with `zig build inference-test -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dtest-filter="native detector"`. Check repeated outputs, maximum absolute error and threshold crossings. Use `ANTFLY_GRAPH_OP_PROFILE=1` separately for attribution. Compare warmed graph execution at identical input resolution, thread budgets and load. Report preprocessing and end-to-end time separately.
+
+The Python coordinator and ONNX Runtime comparison live only under `scripts/bench`. They are reference tools. For example, run the decoded-image benchmark with a compatible RapidOCR export.
+
+```sh
+PYTHONPATH=py/packages/sdk/src uv run --no-project --with ./py/packages/sdk \
+  --with rapidocr==3.10.1 --with onnxruntime python scripts/bench/paddle_detection.py \
+  mobile.onnx pages/*.png --side 512 --threads 4
+```
+
+A future optional multimodal classifier could prioritize ambiguous pages using a small CPU vision encoder. It must be able to abstain and cannot authorize evidence deletion. Defer training until measured gaps on labeled pages justify it.
+
+### Contact sheets
+
+A single grounded response can describe multiple photographs. Keep distinct boxes even if two descriptions are identical. Coalesce exact duplicate box and description pairs. Retain at most 64 visual regions and the previous aggregate budget of 16 KiB plus seven newline bytes. Each description still has a 2,048-byte limit. Reject over-budget output atomically so a truncated prefix cannot appear complete. Printed captions and labels stay in the literal projection. An all-text response can abstain from captioning. Neither the recovery budget nor the number of user-selected windows limits how many pictures can appear in one window.
+
+### Coverage and reuse
+
+A successful description can contain quotations that never appear in the transcript. In a pinned mixed-page test, an independent OCR pass found two visible lines quoted only in a discarded image description. Keep the description out of the literal index. When a detector finds an uncovered region, allow the bounded recovery reader to submit a review candidate even if the primary transcript was empty or the output contained a generated figure. Keep the original description, the source box, and the transcript. Check for a conflicting identifier before routing. Only a review can establish the missing words as evidence. A previously accepted page that loses searchable words must block rollout until it is reconciled.
+
+A caption can succeed while OCR remains partial. In a ten-page mixed-image failure sample, six grounded responses contained image descriptions and a matching footer while omitting visible writing. Compare the literal spans with positive detector evidence. Mark uncovered regions for review even on a completed no-text response. Never count a description as a quotation or treat detector silence as a reason to skip uncertain text.
+
+Check coverage against the **retained** literal bytes after quality selection. Map detections from the original raster to PDF points with the page rotation. Require a meaningful, in-bounds text span and a matching region. Apply this rule to transcription and grounding. Order detected regions outside every valid literal span first, then ambiguous overlaps in detector order. An overlap alone cannot clear a region. A generated block that quotes missing words can supply a lower-priority recovery box, even if detection missed the sign. Its words never become literal evidence. A clean response without text can still complete when no contrary evidence exists.
+
+For eligible review pages with stored missing regions, prefer a bounded recovery-only retry. Match the source digest, page, geometry and pinned readers first. Retain the transcript, descriptions and any prior candidates. A conflicting identifier or a previous attempt must not cause an automatic overwrite. Copy, charge and release the complete evidence with the unit at every staging and cache boundary.
+
+The unit stores detections and rendered dimensions for durable page recovery. An enrichment runtime can also reuse validated detection responses across work on the same raster. Its cache has 64 direct-mapped entries of at most 64 KiB each. A versioned digest binds exact trusted input bytes, MIME type, dimensions, immutable detector model revision and configuration. Bump the domain version when preprocessing or decoding changes. Mutable model references, untrusted media, oversized responses and contention bypass caching. Entries never outlive the runtime. A miss falls back to normal detection. Reader and caption changes always require a new coverage decision.
+
+For qualification, track calls avoided, reasons for each skip, detector errors, missing boxes, crop count, model revisions and elapsed time by stage. Measure decode, preprocessing, graph execution and postprocessing separately from transport and end-to-end time. Compare recall on small labels, handwriting, tables, photographed text and redactions. Keep a learned classifier optional until it improves the measured cost at the same recall.
+
+### CPU qualification
+
+Build the inference test binary from `zig/` with `zig build inference-test -Doptimize=ReleaseFast -Dmetal=false -Dstrip=true '-Dtest-filter=native detector'`. Use the emitted test executable containing `native detector ONNX conformance`. From the repository root run the following against the pinned exports and a preprocessed, little-endian F32 tensor in 1 × 3 × 512 × 384 order.
+
+```sh
+uv run --no-project --python 3.12 --with ./py/packages/sdk --with onnxruntime==1.32.0 --with numpy \
+  python scripts/bench/paddle_compare.py "$TEST_BINARY" "$INPUT_F32" \
+  --v5-mobile "$MOBILE" --v6-tiny "$TINY" --v6-small "$SMALL"
+```
+
+The offline comparator verifies weight digests, freezes the input bytes, and runs Antfly, ORT, ORT and Antfly in that order. Each block discards three warmups and measures thirteen calls. Report median graph latency for each model and thread budget. Require all finite values, maximum absolute heatmap error below 0.0001, zero score-threshold crossings and lower latency than the reference in **every** cell. A single miss returns a nonzero exit code. Repeat on an idle host with the deployed CPU, allocator and BLAS. Warm graph time excludes image preparation, decoding, request admission and transport. Measure those independently before choosing a hosted route.
+
+Compare detector coverage against reviewed pages at the intended image resolution before changing the default. Small labels and page stamps can disappear on resize. An empty detector response cannot establish that a page contains no text.
+
+### Replaying real pages
+
+Run the optional `native detector pinned image replay` test with `ANTFLY_PROFILE_DB_MODEL` set to a pinned ONNX export and `ANTFLY_TEST_DETECTION_IMAGES` set to the absolute path of a JSON array of 1–256 local image paths. Use absolute paths and include warmup images first. It generates the same metadata as model pull, opens the native reader once, and prints `detector-image` rows containing the input ordinal, elapsed nanoseconds and typed regions. The interval covers image decode through reader result construction. Keep logs private.
+
+For the storage test `content aware OCR replays paired detector and grounded reader evidence`, set `ANTFLY_TEST_PAIRED_GROUNDING` to a private JSON array of rows with `detector`, `width`, `height`, `detection_response`, `reader_response` and `known_omission`. The two response strings each encode a single-element JSON array from the same raster. Match source bytes and dimensions before pairing. Mark only independently confirmed omissions. The test requires those pages to stay partial and have a bounded recovery plan. It replays the responses locally without running a recovery model or publishing documents.
+
+### Mixed-page qualification results
+
+On 19 historical problem pages the native v6 tiny, v6 small and v5 mobile readers overlapped 633, 638 and 632 of 651 high-confidence lines from an independent OCR engine at the default 960-pixel limit. Use the configured model thresholds and require one box to cover at least half the line. A common 0.5 confidence floor reduces those counts to 630, 632 and 632. Page stamps and short tokens were excluded. The sample contains many dense numeric rows. This only measures spatial overlap and cannot establish recognition accuracy. Median warm local PNG-to-regions times with four threads on the M4 Max were 55.1, 91.8 and 67.3 ms respectively, after two warmup pages under variable load.
+
+Pairing both v6 outputs with ten saved grounding responses from the same image bytes routed all six known omissions to detector recovery. Three of the other four pages also had unmatched regions. At four crops per page, tiny planned 34 crops and small planned 27 across the ten pages. No alternate reader ran during replay. Compare actual recovered words, verification outcomes, 4B time and total calls on a separate candidate artifact before enabling bulk processing. Include accepted pages and true negatives to measure unnecessary retries.
+
+### Table evidence and optional recovery
+
+A successful grounding pass may still omit words. Compare the detected
+regions to literal spans, excluding generated descriptions. A retained
+rectangular HTML table can account for a group of cell detections only
+when its grid and the geometry agree. Keep uncertain cells in the
+unresolved evidence and flag the page for review. A coarse table box alone
+cannot localize missing text to a particular cell. Plan recovery for
+independent uncovered regions outside the table, and keep unrelated
+quality reasons intact. Replay retained cases by setting
+`ANTFLY_TEST_RETAINED_GRIDS` to a local grid fixture when running the
+`content aware OCR` enrichment tests.
+
+With content-aware routing, speculative detector and photograph detail
+reads share a 120-second deadline per page, subject to the earlier owner
+deadline. Each read uses at most 1024 output tokens and honors smaller
+limits. The primary and ordinary full-page recovery retain their own
+configured limits. A description or a detector miss alone cannot establish
+complete transcription.
+
+If a contact sheet with at least four numbered photo filenames truncates
+and the band planner finds no safe split, a configured detector can still
+identify labels for review. Require matching detector and render geometry.
+Prioritize uncovered boxes over ambiguous overlaps at confidence 0.8 or
+above. Keep the failure and native transcript, and store suggestions
+separately. Apply the detail limits after planning, including when a page
+retry narrows to a photograph.
+
+### Preserving grounded evidence
+
+In auto mode a pinned content-aware reader using the grounding prompt can
+produce a good description with only a footer, garbled text or a table
+fragment. Mark literal OCR partial even when captioning succeeded. With a
+configured alternate reader and a nonzero region budget, allow one plain
+full-page transcription on the same raster. Preserve the primary text,
+geometry and descriptions. Keep a distinct, bounded suggestion for review
+only if the reference agrees. Reject figure markup, incompatible reader or
+raster identity and responses over 8192 bytes. A page with no readable text
+and no positive evidence of an omission can still abstain. Localized
+omissions continue to use crops.
+
+For an incomplete-only literal PDF retry, reconcile all saved pages against
+the same source and recipe, even when every OCR call failed. Retain successful
+and native-only units. Compare each replacement against the original failed
+page before publication. The failed status can coexist with searchable text
+and tables. Reload that page by its descriptor after batched inference so
+the comparison holds only one previous payload at a time. If literal evidence
+is lost, stop with `OcrEvidenceRegression` and retain the prior generation.
+
+An explicit review retry reuses the published primary only after verifying
+the source bytes, position and geometry. Match the saved route, pinned
+alternate and logical invocation count. Retry a transient failed crop at its
+own position. If the detail budget expired between calls, start at the next
+position. Carry forward earlier candidates. Truncation, disagreement,
+cancellation and invalid receipts do not authorize a crop replay. Hosted
+readers request bounded startup waits during activation. A retryable
+`INFERENCE_STARTING` response carries a capacity delay, separate from time
+spent executing a read.
+
+For an explicit full content-aware auto OCR refresh of the same PDF, compare
+each candidate to the corresponding stored unit before publication. Require
+the prior page binding, literal tokens in order and unchanged table evidence.
+A new failure, unverifiable binding or lost evidence stops the refresh with
+`OcrEvidenceRegression` and leaves the preceding generation in place.
+Use an isolated producer to investigate intentional changes. A different
+source digest represents a new document version. Comparing separate
+producers and authorizing a search alias change remain caller decisions.
+
+Grepstein keeps explicit whole-page verification in its private review
+journal, separate from fragment decisions. Bind each decision to the
+immutable source, original page, physical producer, published generation,
+manifest, literal transcript and fragment head. Only the current,
+unrevoked decision can clear a reviewable literal flag at qualification.
+The serving-alias comparison still checks identifiers, ordering, repeated
+words and table values. Verification cannot add text or mask a regression.
+
+The optional `ANTFLY_TEST_GROUNDED_REVIEW` fixture is a JSON array of
+`primary` and `alternate` model references, a native `unit` and an
+`expected` decision (`plain`, `retry_crop` or `retain`). Replay exercises route
+selection and receipt validation without contacting inference. Keep source
+material outside version control.
+
+### Restoring legacy PDF page digests
+
+Use `selection: "page_digests"` on the artifact reprocess endpoint for a
+completed PDF whose manifest already records the original PDF digest.
+Reopen the source and verify its bytes, document, producer, source locator,
+fingerprint, ordered page identities, stored payload fingerprints and page
+geometry. Stream verified pages through the normal publication path with
+the original text and the verified digest. The repair has no reader
+fallback. A failed page, incompatible review, missing required evidence
+or inconsistent binding stops repair. Already-bound pages can be
+republished, so target only records that require repair.
+
+A checksummed `ARD1` intent requires a matching stamped selective receipt
+even after restart or retry. Legacy `ARP1` intents keep their existing
+meaning. Ordered deployments require the content-aware protocol floor
+before accepting repair. Wait for publication of the new generation,
+then verify page text and citations against the saved baseline.

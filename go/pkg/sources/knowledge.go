@@ -91,7 +91,7 @@ func nativeGraphResolvers(g GraphBinding, idx nativeSearchIndex) []nativeKnowled
 	return values
 }
 func nativeEntityMatches(e EntityBinding, r nativeKnowledgeResolver) bool {
-	return r.Name == e.Resolver && r.Table == e.Table && r.SourceArtifact == e.SourceArtifact && r.ResolutionArtifact == e.ResolutionArtifact && r.CandidateKeyPrefix == e.Namespace
+	return r.Name == e.Resolver && r.Table == e.Table && r.SourceArtifact == e.SourceArtifact && r.ResolutionArtifact == e.ResolutionArtifact && r.CandidateKeyPrefix == declarations.RecipePrefix(e)
 }
 
 // Entity-only discovery has no graph-query admission step to perform this
@@ -161,6 +161,9 @@ func ValidateKnowledgeProcessing(k *KnowledgeDeclaration, plan *ProcessingDeclar
 // reconciled declarations without treating their backfill as complete. Metadata
 // fanout, time and memory use share the discovery observer's fixed budgets.
 func ValidateInstalledKnowledge(ctx context.Context, client SearchIndexClient, b Binding, audience string) error {
+	if err := checkPrivateOwner(b); err != nil {
+		return err
+	}
 	if err := ValidateKnowledge(b.Knowledge, audience); err != nil {
 		return err
 	}
@@ -206,7 +209,7 @@ func ObserveSource(ctx context.Context, client SearchIndexClient, b Binding, aud
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	metadata := b
-	if ValidateKnowledge(b.Knowledge, audience) != nil {
+	if checkPrivateOwner(b) != nil || ValidateKnowledge(b.Knowledge, audience) != nil {
 		metadata.Knowledge = nil
 	}
 	cache, failures := observeSearchIndexes(ctx, client, metadata)
@@ -218,6 +221,9 @@ func knowledgeStatusFromIndexes(b Binding, audience string, cache map[string]nat
 		return out
 	}
 	err := ValidateKnowledge(b.Knowledge, audience)
+	if err == nil {
+		err = checkPrivateOwner(b)
+	}
 	if err == nil {
 		out.Mode = string(b.Knowledge.Mode)
 		out.Audience = audience
@@ -280,6 +286,9 @@ func BuildKnowledgeQuery(b Binding, request KnowledgeRequest, audience string) (
 	if err := ValidateKnowledge(b.Knowledge, audience); err != nil {
 		return nil, err
 	}
+	if err := checkPrivateOwner(b); err != nil {
+		return nil, err
+	}
 	var graph *GraphBinding
 	for i := range b.Knowledge.Graphs {
 		if b.Knowledge.Graphs[i].Name == request.Graph {
@@ -309,6 +318,9 @@ func BuildKnowledgeQuery(b Binding, request KnowledgeRequest, audience string) (
 	if !canonicalID(b.ID) {
 		return nil, fmt.Errorf("knowledge traversal requires a source identity")
 	}
+	if b.Knowledge.Mode == management.SharedDomainTables && request.Entity == "" {
+		return nil, fmt.Errorf("shared graph requires domain-qualified entity starts")
+	}
 	start := map[string]any{"keys": request.Start}
 	if request.Entity != "" {
 		if !containsString(graph.Entities, request.Entity) {
@@ -328,6 +340,12 @@ func BuildKnowledgeQuery(b Binding, request KnowledgeRequest, audience string) (
 		}
 	}
 	filter := map[string]any{"properties": []any{map[string]any{"field": "/metadata/source_id", "op": "eq", "value": b.ID}}}
+	if b.Knowledge.Mode == management.SharedDomainTables {
+		filter["properties"] = append(filter["properties"].([]any), map[string]any{"field": "/metadata/security_domain", "op": "eq", "value": declarations.SharedDigest(audience)})
+	}
+	if b.Knowledge.Mode == management.PrivateSourceTables {
+		filter["properties"] = append(filter["properties"].([]any), map[string]any{"field": "/metadata/security_domain", "op": "eq", "value": declarations.AudiencePrefix(audience)})
+	}
 	for field, v := range map[string]string{"valid_at": request.ValidAt, "known_at": request.KnownAt} {
 		if v != "" {
 			if len(v) > 64 {
@@ -342,9 +360,9 @@ func BuildKnowledgeQuery(b Binding, request KnowledgeRequest, audience string) (
 	return json.Marshal(map[string]any{"limit": 0, "graph_queries": map[string]any{"source_knowledge": map[string]any{"index": graph.Index, "traverse": map[string]any{"start": start, "max_depth": request.Depth, "limit": request.Limit, "include_paths": true, "deduplicate_nodes": false, "include_documents": false, "edge_filter": filter}}}})
 }
 
-// QueryKnowledge requires an operator-provided audience. That is a deployment
-// assertion, not a claim that row ACLs can secure a mixed-audience graph. The
-// native/gateway policy still authorizes current access, including historical queries.
+// Administrative graph inspection requires the operator-approved deployment
+// audience or private source domain. All data in a table shares that audience.
+// Native policy still authorizes access, including historical queries.
 type KnowledgeQueryClient = IndexedSearchClient
 
 // IndexedSearchClient supplies scoped native queries with bounded index inspection.
@@ -474,12 +492,18 @@ func knowledgeVersions(audience string) []int {
 // paths carry no credentials or access grants; clients authorize native reads
 // and curation independently. Redirect revisions/suppression remain native.
 func EntityResources(b Binding, name string) (map[string]string, error) {
+	if err := checkPrivateOwner(b); err != nil {
+		return nil, err
+	}
 	if b.Knowledge == nil || !validBindingName(b.Table) {
 		return nil, fmt.Errorf("unknown entity binding")
 	}
 	for _, e := range b.Knowledge.Entities {
 		if e.Name == name {
 			base := tablePath(b.Table) + "/resolvers/" + url.PathEscape(e.Resolver)
+			if b.Knowledge.Mode == management.SharedDomainTables {
+				return map[string]string{"resolver": base, "entity_table": tablePath(e.Table)}, nil
+			}
 			return map[string]string{"resolver": base, "render": base + ":render", "resolve": base + ":resolve", "redirects": base + "/redirects", "suppressions": base + "/suppressions", "reviews": base + "/reviews", "entity_table": tablePath(e.Table)}, nil
 		}
 	}
@@ -491,6 +515,9 @@ func EntityResources(b Binding, name string) (map[string]string, error) {
 // the namespace, including coexisting recipe generations. Native authorization
 // and revision-fenced mutation semantics remain authoritative.
 func EntityCurationResources(b Binding, name, key string) (map[string]string, error) {
+	if err := checkPrivateOwner(b); err != nil {
+		return nil, err
+	}
 	if b.Knowledge == nil {
 		return nil, fmt.Errorf("unknown entity binding")
 	}

@@ -352,6 +352,44 @@ pub const Cache = struct {
         removed.value.cached = false;
         if (removed.value.refs == 0) removed.value.destroy(self);
     }
+    /// Native chunk extensions are self-contained arenas. The owner supplies
+    /// its thread-safe page backing and debits the returned byte count only
+    /// after the batch has been freed. Composite items stay on the locked path.
+    pub fn trimIdleExtensions(self: *Cache, target: u64, backing: A) u64 {
+        if (target == 0 or !self.mutex.tryLock()) return 0;
+        var keys: [16][32]u8 = undefined;
+        var retired: [keys.len]*Item = undefined;
+        var count: usize = 0;
+        var bytes: u64 = 0;
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            const item = entry.value_ptr.*;
+            if (item.refs != 0 or item.payload != .extension or item.extension_deinit != null or
+                item.dependency != null or item.dependencies.len != 0 or item.foreign_dependencies.len != 0 or
+                item.budget.admission != null) continue;
+            keys[count] = entry.key_ptr.*;
+            count += 1;
+            bytes += @sizeOf(Item) + item.budget.live;
+            if (bytes >= target or count == keys.len) break;
+        }
+        for (keys[0..count], 0..) |key, i| {
+            const item = self.entries.fetchRemove(key).?.value;
+            self.bytes -= item.footprint();
+            item.cached = false;
+            retired[i] = item;
+        }
+        if (count != 0) _ = self.eviction_epoch.fetchAdd(1, .monotonic);
+        self.mutex.unlock();
+        for (retired[0..count]) |item| {
+            // create() charges the item and its entire private arena to
+            // self.a. Free both through the same underlying page allocator
+            // without reentering the owner's accounting lock for each page.
+            std.debug.assert(item.budget.backing.ptr == self.a.ptr and item.budget.backing.vtable == self.a.vtable);
+            item.budget.backing = backing;
+            item.destroy(self);
+        }
+        return bytes;
+    }
     /// Pressure reclamation never waits for queries or discards pinned values.
     pub fn reclaim(self: *Cache, target: u64) u64 {
         if (!self.mutex.tryLock()) return 0;

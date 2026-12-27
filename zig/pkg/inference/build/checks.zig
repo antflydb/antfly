@@ -42,6 +42,8 @@ pub fn createCodegen(ctx: Context) CreateCodegenResult {
             .root_source_file = ctx.path("src/quant_kernel_codegen_main.zig"),
             .target = b.graph.host,
             .optimize = .safe,
+            // Both --check and file-generating runs use the same host tool.
+            .strip = false,
             .link_libc = true,
         }),
     });

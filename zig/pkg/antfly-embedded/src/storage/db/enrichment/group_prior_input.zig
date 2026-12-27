@@ -27,7 +27,35 @@ const keys = @import("../../internal_keys.zig");
 const requests = @import("enrichment_types.zig");
 const Store = @import("../../docstore.zig").DocStore;
 const A = std.mem.Allocator;
+// Prior invalidation advances the unit's own horizon. A local consumer
+// can recheck this fixed-size witness without rescanning the conversation.
+pub const Epoch = struct {
+    horizon: u16,
+    digest: groups.Digest,
+
+    fn init(horizon: u16, row: ?[]const u8) Epoch {
+        var digest: groups.Digest = @splat(0);
+        if (row) |value| std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
+        return .{ .horizon = horizon, .digest = digest };
+    }
+
+    pub fn read(a: A, txn: anytype, document: []const u8, horizon: u16) !Epoch {
+        const key = try identity.unitHorizonEpochKey(a, document, horizon);
+        defer a.free(key);
+        return init(horizon, txn.get(key) catch |err| if (err == error.NotFound) null else return err);
+    }
+
+    pub fn bind(self: Epoch, source: groups.Digest) groups.Digest {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly:local-prior-context:v1\x00");
+        hash.update(&source);
+        hash.update(&self.digest);
+        return hash.finalResult();
+    }
+};
+
 pub const Input = struct {
+    epoch: Epoch,
     arena: std.heap.ArenaAllocator,
     text: []const u8,
     fingerprint: groups.Digest,
@@ -82,5 +110,5 @@ pub fn capture(a: A, store: *Store, request: requests.GeneratedEnrichmentRequest
     const current = prior.Position{ .ordinal = ordinal.integer, .segment = segment.string };
     const candidates = try @import("../group_prior_scan.zig").collect(owned, &reader, group, current, config);
     const selected = try prior.select(owned, config, group.key, current, candidates, renderer);
-    return .{ .arena = arena, .text = selected.text, .fingerprint = selected.fingerprint };
+    return .{ .arena = arena, .epoch = Epoch.init(config.horizon_segments, epoch), .text = selected.text, .fingerprint = selected.fingerprint };
 }

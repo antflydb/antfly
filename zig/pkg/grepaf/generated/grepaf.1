@@ -5,6 +5,8 @@ grepaf \- native exact and decision source search
 .nf
 Usage: grepaf [OPTIONS] PATTERN [PATH ...]
        grepaf --ask QUESTION --model MODEL [OPTIONS] [PATH ...]
+       grepaf source add NAME URL | source list | source remove NAME
+       grepaf --source NAME [--json] PATTERN
        grepaf --source NAME --ask QUESTION [--answer] [--allow-live]
        grepaf workspace serve [DISCOVERY OPTIONS] [PATH ...]
 
@@ -55,6 +57,8 @@ Use '-' for stdin; '--' ends option parsing.
       --all-artifacts       Search every configured text/artifact stream
       --source-principal ID Additional local reader identity (repeatable)
       --catalog FILE Portable source profile
+      source add NAME URL    Register a public /grep.json for --source NAME
+      source list | source remove NAME  Manage public registrations
       sources                 List connected sources (also --json)
       doctor                  Check the connection and source readiness
       --search TEXT        Ranked top results from selected sources (requires a source service)
@@ -65,6 +69,7 @@ Use '-' for stdin; '--' ends option parsing.
       --table NAME         Select a configured table (repeatable)
       --table-filter JSON  Server-side structured filter
       --require-complete  Reject incomplete artifact coverage before searching
+      --allow-incomplete  Use match exit status for stable partial coverage
       --max-index-documents N  Exact scan document budget (default 100000)
       --decision-batch-wait-ms N  Cross-file gather window (default 1ms; 0 disables)
       --max-spill-bytes N     Ranked/inventory scratch cap (default 1GiB)
@@ -138,6 +143,9 @@ See grepaf --help and the package README for semantics.
 See grepaf --help and the package README for semantics.
 .TP
 .B --all-artifacts
+See grepaf --help and the package README for semantics.
+.TP
+.B --allow-incomplete
 See grepaf --help and the package README for semantics.
 .TP
 .B --allow-live

@@ -45,6 +45,19 @@ pub fn manifestHasDebt(bytes: []const u8) !bool {
 
 /// Checksummed maintenance metadata, readable without touching scoring pages.
 /// It describes this exact leaf/origin/revision, never aggregate index debt.
+/// Identify a discardable data frame only after checking its checksum,
+/// incarnation and durable key. Preserve unknown or indirect representations.
+pub fn dataOwner(bytes: []const u8, incarnation: u64, serial: u64) !?u64 {
+    if (bytes.len < 4) return null;
+    const origin = std.mem.eql(u8, bytes[0..4], "AFRO");
+    if (!origin and !std.mem.eql(u8, bytes[0..4], "AFRC")) return null;
+    try validateFrame(bytes, if (origin) "AFRO" else "AFRC");
+    const identity = readIdentity(bytes);
+    if (!identity.valid() or identity.incarnation != incarnation or
+        (if (origin) identity.origin else get(u64, bytes, 40)) != serial) return null;
+    return identity.leaf;
+}
+
 pub const ManifestStats = struct {
     identity: Identity,
     revision: u64,
@@ -52,10 +65,19 @@ pub const ManifestStats = struct {
     rows: u64,
     runs: usize,
     chunks: usize,
+    base_live_rows: u64 = 0,
     physical_rows: u64,
     physical_bytes: u64,
 
     pub const Layout = struct { identity: Identity, serial: u64, revision: u64, rows: u64, bytes: u64 };
+
+    /// Walk the durable reference list without materializing scoring planes.
+    /// One origin is shared by every run, even after deletes split a chunk.
+    pub fn visitReferences(bytes: []const u8, visitor: anytype) !void {
+        const stats = try decode(bytes);
+        visitor.mark(stats.identity.origin);
+        for (0..stats.runs) |i| visitor.mark(get(u64, bytes, manifest_header_len + i * run_len));
+    }
 
     /// The newest compact physical base named by this manifest. Reading this
     /// descriptor does not resolve or fault any scoring payload.
@@ -78,7 +100,17 @@ pub const ManifestStats = struct {
     pub fn withLayoutDebt(stats: ManifestStats, bytes: []const u8, layout: ?Layout) ManifestStats {
         const compact = layout orelse return stats;
         if (!std.meta.eql(stats.identity, compact.identity) or stats.revision < compact.revision) return stats;
+        // A tail repack leaves the older, unredirected first chunk in
+        // place. A manifest already naming the exact compact target and
+        // a complete prefix has no outstanding translation for that prefix.
+        // Keep the original age of its packing debt. Older WAL manifests
+        // without this target still take the conservative redirect path.
+        const prefix_retained = stats.runs >= 2 and stats.physical_rows == stats.rows and
+            get(u64, bytes, manifest_header_len) <= std.math.maxInt(u63) and
+            get(u64, bytes, manifest_header_len + 8) < compact.revision and
+            get(u64, bytes, manifest_header_len + run_len) == compact.serial;
         for (0..stats.runs) |i| {
+            if (i == 0 and prefix_retained) continue;
             const off = manifest_header_len + i * run_len;
             if (get(u64, bytes, off) == compact.serial or get(u64, bytes, off + 8) > compact.revision) continue;
             var result = stats;
@@ -93,7 +125,7 @@ pub const ManifestStats = struct {
     pub fn decode(bytes: []const u8) !ManifestStats {
         try validateFrame(bytes, "AFRM");
         if (bytes.len < manifest_header_len) return error.InvalidPostingRows;
-        const result: ManifestStats = .{
+        var result: ManifestStats = .{
             .identity = readIdentity(bytes),
             .revision = get(u64, bytes, 40),
             .first_debt_revision = get(u64, bytes, 72),
@@ -108,12 +140,23 @@ pub const ManifestStats = struct {
             result.physical_bytes > Policy.hard_bytes or result.rows > result.physical_rows or
             bytes.len != manifest_header_len + result.runs * run_len or get(u32, bytes, 100) != 0 or
             (result.first_debt_revision != 0) != (result.chunks > 1 or result.physical_rows > result.rows)) return error.InvalidPostingRows;
+        // The oldest surviving chunk is the base. Deletions can split
+        // it into several runs. Count those runs without opening payloads.
+        if (result.chunks > 1) {
+            const base = get(u64, bytes, manifest_header_len);
+            for (0..result.runs) |i| {
+                const off = manifest_header_len + i * run_len;
+                if (get(u64, bytes, off) == base) result.base_live_rows += get(u32, bytes, off + 32);
+            }
+            if (result.base_live_rows > result.rows) return error.InvalidPostingRows;
+        }
         return result;
     }
 
     pub fn needsRepack(self: ManifestStats, policy: Policy, age_ns: u64) bool {
         const removed = self.physical_rows -| self.rows;
         return self.runs > policy.soft_runs or self.chunks > policy.soft_chunks or
+            policy.tailDue(self.rows, self.base_live_rows) or
             (self.first_debt_revision != 0 and self.physical_bytes > policy.soft_bytes) or
             (removed != 0 and removed *| 100 >= self.physical_rows *| policy.tombstone_percent) or
             (self.first_debt_revision != 0 and age_ns >= policy.max_age_ns);
@@ -300,6 +343,10 @@ pub const Origin = struct {
         return self;
     }
 
+    pub fn encodedSize(dims: u64) u64 {
+        return header_len +| dims *| @sizeOf(f32);
+    }
+
     pub fn build(alloc: Allocator, identity: Identity, set: *const proto.RaBitQuantizedVectorSet) !*Origin {
         if (@backingInt(set.metric) < 0 or @backingInt(set.metric) > 2) return error.InvalidPostingRows;
         const size = try std.math.add(usize, header_len, try std.math.mul(usize, set.centroid.len, 4));
@@ -366,6 +413,10 @@ pub const Chunk = struct {
     /// contains IDs and scoring columns only; AFRO must be durable in the same
     /// transaction/reference closure before this chunk can be published.
     pub fn open(alloc: Allocator, bytes: []const u8, backing: Backing, origin: *Origin) !*Chunk {
+        return openImpl(alloc, bytes, backing, origin, true);
+    }
+
+    fn openImpl(alloc: Allocator, bytes: []const u8, backing: Backing, origin: *Origin, comptime check_ids: bool) !*Chunk {
         const identity = try originIdentity(bytes);
         if (!std.meta.eql(identity, origin.identity) or get(u32, bytes, 72) != origin.checksum)
             return error.PostingScoringOriginMismatch;
@@ -409,9 +460,11 @@ pub const Chunk = struct {
             .ex_codes = ex_codes,
             .ex_factors = takeColumn(f32, bytes, &cursor, if (ex_bits != 0) count * 2 else 0),
         };
-        var ids = std.AutoHashMapUnmanaged(u64, void).empty;
-        defer ids.deinit(alloc);
-        for (view.member_ids) |id| if ((try ids.getOrPut(alloc, id)).found_existing) return error.DuplicatePostingVector;
+        if (check_ids) {
+            var ids = std.AutoHashMapUnmanaged(u64, void).empty;
+            defer ids.deinit(alloc);
+            for (view.member_ids) |id| if ((try ids.getOrPut(alloc, id)).found_existing) return error.DuplicatePostingVector;
+        }
         const self = try alloc.create(Chunk);
         origin.retain();
         self.* = .{
@@ -558,6 +611,73 @@ fn copyExRows(alloc: Allocator, set: *proto.RaBitQuantizedVectorSet, runs: []con
         offset = end;
     }
 }
+
+/// One bounded arena owned by the search cache. Keep the original run
+/// boundaries, including gaps and repeated references, so promotion cannot
+/// affect scoring or tie order. No generation or mapping leases escape into
+/// the eviction list. Readers borrow the image only through a scoring lease.
+pub const ResidentImage = struct {
+    buffer: []align(8) u8,
+    snapshot: *const Snapshot,
+    members: []const u64,
+
+    pub fn size(source: *const Snapshot) ?usize {
+        // Avoid quadratic work on exceptionally fragmented leaves.
+        if (source.runs.len == 0 or source.runs.len > 64) return null;
+        const origin = source.runs[0].chunk.origin;
+        // Round up the individual allocations that can end on a u32 column.
+        const total = @sizeOf(std.heap.FixedBufferAllocator) + @sizeOf(Snapshot) + @sizeOf(Origin) + 32 +|
+            origin.bytes.len +| source.physical_bytes +|
+            source.chunk_count *| (@sizeOf(Chunk) + 8) +| source.runs.len *| @sizeOf(Run) +|
+            source.row_count *| @sizeOf(u64);
+        if (total > 1024 * 1024) return null;
+        return @intCast(total);
+    }
+
+    pub fn init(source: *const Snapshot, len: usize) !ResidentImage {
+        if (len != (size(source) orelse return error.InvalidPostingRows)) return error.InvalidPostingRows;
+        const bytes = try std.heap.page_allocator.alignedAlloc(u8, .@"8", len);
+        errdefer std.heap.page_allocator.free(bytes);
+        const arena: *std.heap.FixedBufferAllocator = @ptrCast(bytes.ptr);
+        arena.* = .init(bytes[@sizeOf(std.heap.FixedBufferAllocator)..]);
+        const alloc = arena.allocator();
+        const out = try alloc.create(Snapshot);
+        out.* = source.*;
+        out.alloc = alloc;
+        out.runs = try alloc.dupe(Run, source.runs);
+        const members = try alloc.alloc(u64, source.row_count);
+        const origin = try Origin.decode(alloc, source.runs[0].chunk.origin.bytes);
+        defer origin.release();
+        var offset: usize = 0;
+        for (out.runs, 0..) |*run, i| {
+            const original = run.chunk;
+            // A tombstone can split one chunk into many runs. Reuse its
+            // verified copy once per image without a separately charged map.
+            run.chunk = for (source.runs[0..i], 0..) |prior, j| {
+                if (prior.chunk == original) {
+                    out.runs[j].chunk.retain();
+                    break out.runs[j].chunk;
+                }
+            } else blk: {
+                const frame = try alloc.alignedAlloc(u8, .@"8", original.bytes.len);
+                @memcpy(frame, original.bytes);
+                // The pinned source already validated ID uniqueness. Only
+                // bypass that scratch hash table for the identical frame.
+                const copy = try Chunk.openImpl(alloc, frame, .{ .owned = .@"8" }, origin, false);
+                if (copy.checksum != original.checksum) return error.PostingRowChecksumMismatch;
+                break :blk copy;
+            };
+            @memcpy(members[offset..][0..run.len], run.scan().member_ids);
+            offset += run.len;
+        }
+        return .{ .buffer = bytes, .snapshot = out, .members = members };
+    }
+
+    pub fn deinit(self: *ResidentImage) void {
+        std.heap.page_allocator.free(self.buffer);
+        self.* = undefined;
+    }
+};
 
 /// This is a bounded leaf view, not a chain of full predecessor snapshots.
 /// Retaining old queries/durable manifests retains only referenced chunks.
@@ -762,6 +882,45 @@ pub const Snapshot = struct {
         return result;
     }
 
+    /// Coalesce only complete, consecutive append runs allocated by this
+    /// uncommitted capture. The last private serial names the combined frame.
+    /// The caller must verify ownership before replacing its staged bytes.
+    /// Published chunks, checkpoint serials and sliced runs stay untouched.
+    pub fn packPrivateTail(self: *const Snapshot, first: Allocation, budget: *usize) !?Snapshot {
+        if (first.incarnation != self.identity.incarnation or first.serial == 0 or self.runs.len < 2) return null;
+        const last = self.runs[self.runs.len - 1].chunk;
+        if (last.serial != self.revision or last.serial > std.math.maxInt(u63)) return null;
+        var start = self.runs.len;
+        var rows: usize = 0;
+        var bytes: usize = 0;
+        var previous: u64 = std.math.maxInt(u64);
+        while (start > 0) {
+            const run = self.runs[start - 1];
+            const chunk = run.chunk;
+            if (chunk.serial < first.serial or chunk.serial >= previous or chunk.revision != chunk.serial or
+                run.start != 0 or run.len != chunk.view.count or chunk.view.ex_bits != last.view.ex_bits or
+                chunk.view.omitted_l2_centroid_dots != last.view.omitted_l2_centroid_dots) break;
+            bytes += chunk.bytes.len;
+            if (bytes > @min(budget.*, 1024 * 1024)) return null;
+            previous = chunk.serial;
+            rows += run.len;
+            start -= 1;
+        }
+        if (self.runs.len - start < 2) return null;
+        // Bound extra work even if a merge attempt fails under pressure.
+        budget.* -= bytes;
+        const compact = try Repack.packRuns(self.alloc, self.runs[start..], rows, last.serial, self.revision);
+        defer compact.release();
+        if (compact.bytes.len >= bytes) return null;
+        const runs = try self.alloc.alloc(Run, start + 1);
+        defer self.alloc.free(runs);
+        @memcpy(runs[0..start], self.runs[0..start]);
+        runs[start] = .{ .chunk = compact, .start = 0, .len = @intCast(rows) };
+        var next = try initValidated(self.alloc, self.identity, self.revision, self.coverage, runs, false, false);
+        if (next.first_debt_revision != 0) next.first_debt_revision = self.first_debt_revision;
+        return next;
+    }
+
     /// Self-framed, checksummed manifest suitable for a committed posting-WAL
     /// value. No chunk payload is embedded or copied here, including at restart.
     pub fn encode(self: *const Snapshot) ![]u8 {
@@ -846,14 +1005,27 @@ pub const Policy = struct {
     pub const hard_chunks = 256;
     pub const hard_bytes = 64 * 1024 * 1024;
     soft_runs: usize = 128,
-    soft_chunks: usize = 16,
+    // One base plus up to three incremental blocks. This policy only
+    // affects the experimental row-manifest representation.
+    soft_chunks: usize = 4,
+    max_tail_percent: ?u8 = 25,
     soft_bytes: u64 = 8 * 1024 * 1024,
-    tombstone_percent: u8 = 25,
+    tombstone_percent: u8 = 20,
     max_age_ns: u64 = 30 * std.time.ns_per_s,
 
+    fn tailDue(self: Policy, rows: u64, base: u64) bool {
+        const percent = self.max_tail_percent orelse return false;
+        return base != 0 and (rows -| base) *| 100 > base *| percent;
+    }
+
     pub fn needsRepack(self: Policy, view: *const Snapshot, debt_age_ns: u64) bool {
+        var base: u64 = 0;
+        if (view.chunk_count > 1) for (view.runs) |run| {
+            if (run.chunk.serial == view.runs[0].chunk.serial) base += run.len;
+        };
         const removed = view.physical_rows -| view.row_count;
         return view.runs.len > self.soft_runs or view.chunk_count > self.soft_chunks or
+            self.tailDue(view.row_count, base) or
             ((view.chunk_count > 1 or removed != 0) and view.physical_bytes > self.soft_bytes) or
             (removed != 0 and removed *| 100 >= view.physical_rows *| self.tombstone_percent) or
             (view.chunk_count > 1 or removed != 0) and debt_age_ns >= self.max_age_ns;
@@ -912,25 +1084,79 @@ pub const Repack = struct {
         return bytes;
     }
 
+    pub const Checkpoint = struct {
+        // Only this set of inputs receives redirects. A retained prefix
+        // stays addressable under its original physical chunk serial.
+        replaced: Repack,
+        published: Snapshot,
+        retained_bytes: usize,
+
+        pub fn deinit(self: *@This()) void {
+            self.published.deinit();
+            self.replaced.deinit();
+            self.* = undefined;
+        }
+    };
+
+    // The caller has already determined a repack is due. Only a young,
+    // append-only leaf over the soft chunk limit may keep its base. A
+    // second compaction of the same tail must flatten it rather than
+    // building another level of redirects. Never reset the debt clock.
+    fn retainPrefix(base: *const Snapshot, age_ns: u64) bool {
+        const policy = Policy{};
+        if (age_ns >= policy.max_age_ns or base.physical_bytes > policy.soft_bytes or
+            base.chunk_count <= policy.soft_chunks or base.runs.len > policy.soft_runs or
+            base.chunk_count != base.runs.len or base.physical_rows != base.row_count or
+            policy.tailDue(base.row_count, base.runs[0].len)) return false;
+        for (base.runs) |run| {
+            if (run.start != 0 or run.len != run.chunk.view.count or
+                run.chunk.serial > std.math.maxInt(u63)) return false;
+        }
+        return true;
+    }
+
+    pub fn prepareCheckpoint(base: *const Snapshot, serial: u64, age_ns: u64, allow_tail: bool) !Checkpoint {
+        if (!allow_tail or !retainPrefix(base, age_ns)) {
+            var all = try prepare(base, serial);
+            errdefer all.deinit();
+            return .{ .replaced = all, .published = try all.rebase(base), .retained_bytes = 0 };
+        }
+        const prefix = base.runs[0];
+        if (prefix.chunk.serial == serial) return error.PostingChunkIdentityConflict;
+        var tail = try Snapshot.initValidated(base.alloc, base.identity, base.revision, base.coverage, base.runs[1..], false, false);
+        defer tail.deinit();
+        var replacement = try prepare(&tail, serial);
+        errdefer replacement.deinit();
+        const chunk = replacement.compact orelse return error.InvalidPostingRows;
+        var published = try Snapshot.initValidated(base.alloc, base.identity, base.revision, base.coverage, &.{
+            prefix, .{ .chunk = chunk, .start = 0, .len = @intCast(tail.row_count) },
+        }, false, false);
+        published.first_debt_revision = base.first_debt_revision;
+        return .{ .replaced = replacement, .published = published, .retained_bytes = prefix.chunk.bytes.len };
+    }
+
     pub fn prepare(base: *const Snapshot, serial: u64) !Repack {
         var pinned = try base.clone();
         errdefer pinned.deinit();
         for (base.runs) |run| if (run.chunk.serial == serial) return error.PostingChunkIdentityConflict;
         if (base.row_count == 0) return .{ .base = pinned, .compact = null };
-        const a = base.alloc;
-        const origin = base.runs[0].chunk.view;
+        return .{ .base = pinned, .compact = try packRuns(base.alloc, base.runs, base.row_count, serial, base.revision) };
+    }
+
+    fn packRuns(a: Allocator, runs: []const Run, count: usize, serial: u64, revision: u64) !*Chunk {
+        const origin = runs[0].chunk.view;
         var set: proto.RaBitQuantizedVectorSet = .{ .metric = @fromBackingInt(origin.metric), .centroid_norm = origin.centroid_norm };
         defer set.deinit(a);
         set.centroid = try a.dupe(f32, origin.centroid);
-        set.codes = .{ .count = @intCast(base.row_count), .width = @intCast(origin.width), .data = try a.alloc(u64, base.row_count * origin.width) };
-        set.code_counts = try a.alloc(u32, base.row_count);
-        set.centroid_distances = try a.alloc(f32, base.row_count);
-        set.quantized_dot_products = try a.alloc(f32, base.row_count);
-        if (!origin.omitted_l2_centroid_dots) set.centroid_dot_products = try a.alloc(f32, base.row_count);
-        const ids = try a.alloc(u64, base.row_count);
+        set.codes = .{ .count = @intCast(count), .width = @intCast(origin.width), .data = try a.alloc(u64, count * origin.width) };
+        set.code_counts = try a.alloc(u32, count);
+        set.centroid_distances = try a.alloc(f32, count);
+        set.quantized_dot_products = try a.alloc(f32, count);
+        if (!origin.omitted_l2_centroid_dots) set.centroid_dot_products = try a.alloc(f32, count);
+        const ids = try a.alloc(u64, count);
         defer a.free(ids);
         var offset: usize = 0;
-        for (base.runs) |run| {
+        for (runs) |run| {
             if (!sameOrigin(origin, run.chunk.view) or origin.omitted_l2_centroid_dots != run.chunk.view.omitted_l2_centroid_dots)
                 return error.PostingScoringOriginMismatch;
             const scan = run.scan();
@@ -944,8 +1170,8 @@ pub const Repack = struct {
             if (set.centroid_dot_products.len != 0) @memcpy(set.centroid_dot_products[offset..end], source.centroid_dot_products);
             offset = end;
         }
-        try copyExRows(a, &set, base.runs, base.row_count, origin.centroid.len);
-        return .{ .base = pinned, .compact = try Chunk.buildWithOrigin(a, base.runs[0].chunk.origin, serial, base.revision, ids, &set) };
+        try copyExRows(a, &set, runs, count, origin.centroid.len);
+        return Chunk.buildWithOrigin(a, runs[0].chunk.origin, serial, revision, ids, &set);
     }
 
     pub fn deinit(self: *Repack) void {
@@ -1059,6 +1285,40 @@ fn expectIds(view: *const Snapshot, expected: []const u64) !void {
     }
 }
 
+test "posting row reference walk checks origin, repeated live runs and frame identity" {
+    const alloc = std.testing.allocator;
+    const chunk = try testChunk(alloc, 12, 12, &.{ 1, 2, 3, 4 }, .cosine);
+    defer chunk.release();
+    var base = try Snapshot.init(alloc, test_identity, 12, 10, &.{.{ .chunk = chunk, .start = 0, .len = 4 }});
+    defer base.deinit();
+    var changed = try base.mutate(12, 13, 11, &.{.{ .chunk = 12, .row = 1 }}, null);
+    defer changed.deinit();
+    const encoded = try changed.encode();
+    defer alloc.free(encoded);
+    const Visit = struct {
+        seen: [3]u64 = @splat(0),
+        n: usize = 0,
+        pub fn mark(self: *@This(), id: u64) void {
+            self.seen[self.n] = id;
+            self.n += 1;
+        }
+    };
+    var visited = Visit{};
+    try ManifestStats.visitReferences(encoded, &visited);
+    try std.testing.expectEqualSlices(u64, &.{ 11, 12, 12 }, &visited.seen);
+    try std.testing.expectEqual(@as(?u64, 2), try dataOwner(chunk.bytes, 71, 12));
+    try std.testing.expectEqual(@as(?u64, 2), try dataOwner(chunk.origin.bytes, 71, 11));
+    try std.testing.expect(try dataOwner(chunk.bytes, 72, 12) == null);
+    try std.testing.expect(try dataOwner(chunk.origin.bytes, 71, 12) == null);
+    try std.testing.expect(try dataOwner("AFRR", 71, 12) == null);
+    encoded[encoded.len - 1] ^= 1;
+    try std.testing.expectError(error.PostingRowChecksumMismatch, ManifestStats.visitReferences(encoded, &visited));
+    const bad = try alloc.dupe(u8, chunk.bytes);
+    defer alloc.free(bad);
+    bad[bad.len - 1] ^= 1;
+    try std.testing.expectError(error.PostingRowChecksumMismatch, dataOwner(bad, 71, 12));
+}
+
 test "posting row allocator and recovery debt are authenticated without loading chunks" {
     var encoded = (Allocation{ .incarnation = 7, .serial = 42 }).encode();
     try std.testing.expectEqualDeep(Allocation{ .incarnation = 7, .serial = 42 }, try Allocation.decode(&encoded));
@@ -1111,6 +1371,88 @@ test "posting row deltas preserve revision identity and old query leases" {
         defer deleted_new.deinit();
         try expectIds(&deleted_new, &.{ 10, 30, 40, 50 });
     }
+}
+
+test "posting row append checkpoint keeps prefix and resolves newer WAL through tail redirects" {
+    const a = std.testing.allocator;
+    var ids: [20]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = i + 1;
+    const first = try testChunk(a, 1, 1, ids[0..16], .cosine);
+    defer first.release();
+    var leaf = try Snapshot.init(a, test_identity, 1, 100, &.{.{ .chunk = first, .start = 0, .len = 16 }});
+    defer leaf.deinit();
+    for (2..6) |serial| {
+        const extra = try testChunk(a, serial, serial, ids[14 + serial ..][0..1], .cosine);
+        defer extra.release();
+        const next = try leaf.mutate(serial - 1, serial, 99 + serial, &.{}, extra);
+        leaf.deinit();
+        leaf = next;
+    }
+    const target = (@as(u64, 1) << 63) | 100;
+    const Attempt = struct {
+        fn run(alloc: Allocator, source: *const Snapshot) !void {
+            var borrowed = try Snapshot.initValidated(alloc, source.identity, source.revision, source.coverage, source.runs, false, false);
+            defer borrowed.deinit();
+            var candidate = try Repack.prepareCheckpoint(&borrowed, target, 0, true);
+            defer candidate.deinit();
+            try std.testing.expect(candidate.retained_bytes != 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Attempt.run, .{@as(*const Snapshot, &leaf)});
+    try std.testing.expectError(error.PostingChunkIdentityConflict, Repack.prepareCheckpoint(&leaf, first.serial, 0, true));
+    var checkpoint = try Repack.prepareCheckpoint(&leaf, target, 0, true);
+    defer checkpoint.deinit();
+    try std.testing.expectEqual(first.bytes.len, checkpoint.retained_bytes);
+    try std.testing.expectEqual(leaf.first_debt_revision, checkpoint.published.first_debt_revision);
+    try std.testing.expectEqual(@as(usize, 2), checkpoint.published.chunk_count);
+    try std.testing.expectEqual(first, checkpoint.published.runs[0].chunk);
+    try expectIds(&checkpoint.published, &ids);
+    const publication = try checkpoint.published.encode();
+    defer a.free(publication);
+    const descriptor = try ManifestStats.decode(publication);
+    const after = descriptor.withLayoutDebt(publication, try ManifestStats.compactLayout(publication));
+    try std.testing.expectEqualDeep(descriptor, after);
+    try std.testing.expectEqual(@as(u64, 2), after.first_debt_revision);
+    try std.testing.expectError(error.PostingRowsSuperseded, checkpoint.replaced.encodeRedirect(first));
+    var expired = try Repack.prepareCheckpoint(&leaf, target, (Policy{}).max_age_ns, true);
+    defer expired.deinit();
+    try std.testing.expectEqual(@as(usize, 0), expired.retained_bytes);
+    try std.testing.expectEqual(@as(usize, 1), expired.published.chunk_count);
+    try std.testing.expect(checkpoint.replaced.compact.?.bytes.len < expired.replaced.compact.?.bytes.len);
+
+    const last = try testChunk(a, 6, 6, &.{21}, .cosine);
+    defer last.release();
+    var newer = try leaf.mutate(5, 6, 105, &.{ .{ .chunk = 1, .row = 0 }, .{ .chunk = 3, .row = 0 } }, last);
+    defer newer.deinit();
+    try std.testing.expect(!Repack.retainPrefix(&newer, 0));
+    const encoded = try newer.encode();
+    defer a.free(encoded);
+    const Resolver = struct {
+        prefix: *Chunk,
+        compact: *Chunk,
+        extra: *Chunk,
+        redirects: [4][]u8 = undefined,
+        pub fn get(self: *const @This(), serial: u64) !?*Chunk {
+            for ([_]*Chunk{ self.prefix, self.compact, self.extra }) |chunk| if (chunk.serial == serial) return chunk;
+            return null;
+        }
+        pub fn redirect(self: *const @This(), serial: u64) !?Redirect {
+            if (serial < 2 or serial > 5) return null;
+            return try Redirect.init(self.redirects[serial - 2]);
+        }
+    };
+    var resolver = Resolver{ .prefix = first, .compact = checkpoint.replaced.compact.?, .extra = last };
+    var built: usize = 0;
+    defer for (resolver.redirects[0..built]) |bytes| a.free(bytes);
+    for (leaf.runs[1..], 0..) |run, i| {
+        resolver.redirects[i] = try checkpoint.replaced.encodeRedirect(run.chunk);
+        built += 1;
+    }
+    var recovered = try Snapshot.decode(a, encoded, &resolver);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(u64, 105), recovered.coverage);
+    try expectIds(&recovered, &.{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21 });
+    try expectIds(&leaf, &ids);
 }
 
 test "posting row durable redirects preserve repacking across newer manifests" {
@@ -1806,6 +2148,53 @@ fn testExChunk(alloc: Allocator, serial: u64, revision: u64, ids: []const u64, b
     return Chunk.build(alloc, test_identity, serial, revision, ids, &set);
 }
 
+test "capture coalescing retains private scoring rows and old leases" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            const old = try testExChunk(a, 10, 10, &.{ 1, 2, 3 }, 4);
+            defer old.release();
+            const one = try testExChunk(a, 11, 11, &.{4}, 4);
+            defer one.release();
+            const two = try testExChunk(a, 13, 13, &.{ 5, 6 }, 4);
+            defer two.release();
+            var source = try Snapshot.init(a, test_identity, 13, 42, &.{
+                .{ .chunk = old, .start = 1, .len = 2 },
+                .{ .chunk = one, .start = 0, .len = 1 },
+                .{ .chunk = two, .start = 0, .len = 2 },
+            });
+            defer source.deinit();
+            source.first_debt_revision = 10;
+            var first = Allocation{ .incarnation = test_identity.incarnation, .serial = 12 };
+            var budget: usize = 4096;
+            try std.testing.expect(try source.packPrivateTail(first, &budget) == null);
+            first.serial = 11;
+            var small: usize = 1;
+            try std.testing.expect(try source.packPrivateTail(first, &small) == null);
+            var result = (try source.packPrivateTail(first, &budget)).?;
+            defer result.deinit();
+            try std.testing.expectEqual(2, result.runs.len);
+            try std.testing.expect(result.runs[0].chunk == old);
+            try std.testing.expectEqual(1, result.runs[0].start);
+            try std.testing.expectEqual(10, result.first_debt_revision);
+            try std.testing.expectEqual(42, result.coverage);
+            try std.testing.expectEqual(13, result.revision);
+            try std.testing.expectEqual(13, result.runs[1].chunk.serial);
+            try std.testing.expect(result.physical_bytes < source.physical_bytes);
+            try std.testing.expectEqualSlices(u64, &.{ 4, 5, 6 }, result.runs[1].scan().member_ids);
+            try std.testing.expectEqualSlices(u64, &.{ 5, 6 }, source.runs[2].scan().member_ids);
+            var before = try source.materialize(a);
+            defer before.deinit(a);
+            var after = try result.materialize(a);
+            defer after.deinit(a);
+            try std.testing.expectEqualSlices(u64, before.codes.data, after.codes.data);
+            try std.testing.expectEqualSlices(u64, before.ex_codes, after.ex_codes);
+            try std.testing.expectEqualSlices(f32, before.ex_factors, after.ex_factors);
+            try std.testing.expectEqualSlices(f32, before.quantized_dot_products, after.quantized_dot_products);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
 test "posting row chunks carry extended codes through scans, repacks and scoring" {
     const a = std.testing.allocator;
     const chunk = try testExChunk(a, 1, 1, &.{ 10, 20, 30, 40, 50 }, 4);
@@ -1866,4 +2255,58 @@ test "posting row chunks carry extended codes through scans, repacks and scoring
     try std.testing.expectEqual(@as(usize, 4), sink.count);
     try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 0 }, sink.rows[0..4]);
     try std.testing.expectEqualSlices(bool, &.{ true, true, true, false }, sink.ex[0..4]);
+}
+
+test "incremental row policy bounds tail runs and tombstones" {
+    const policy: Policy = .{};
+    var stats: ManifestStats = .{ .identity = test_identity, .revision = 5, .first_debt_revision = 2, .rows = 125, .base_live_rows = 100, .runs = 4, .chunks = 4, .physical_rows = 125, .physical_bytes = 1024 };
+    try std.testing.expect(!stats.needsRepack(policy, 0));
+    stats.chunks = 5;
+    stats.runs = 5;
+    try std.testing.expect(stats.needsRepack(policy, 0));
+    stats.chunks = 2;
+    stats.runs = 2;
+    stats.base_live_rows = 99;
+    try std.testing.expect(stats.needsRepack(policy, 0));
+    stats.rows = 101;
+    try std.testing.expect(!stats.needsRepack(policy, 0));
+    stats.rows = 100;
+    try std.testing.expect(stats.needsRepack(policy, 0));
+}
+
+test "resident posting rows retain repeated runs and charge a scoring lease" {
+    const a = std.testing.allocator;
+    const chunk = try testChunk(a, 12, 12, &.{ 1, 2, 3, 4 }, .cosine);
+    defer chunk.release();
+    var base = try Snapshot.init(a, test_identity, 12, 10, &.{.{ .chunk = chunk, .start = 0, .len = 4 }});
+    defer base.deinit();
+    var changed = try base.mutate(12, 13, 11, &.{.{ .chunk = 12, .row = 1 }}, null);
+    defer changed.deinit();
+    var cache = directory.HotRows.init(1024 * 1024);
+    defer cache.deinit();
+    try std.testing.expect(try cache.borrow(&changed) == null);
+    const hot = (try cache.borrow(&changed)).?;
+    defer hot.lease.release();
+    try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, hot.member_ids);
+    const rows = hot.row_snapshot.?;
+    try expectIds(rows, &.{ 1, 3, 4 });
+    try std.testing.expectEqual(2, rows.runs.len);
+    try std.testing.expectEqual(rows.runs[0].chunk, rows.runs[1].chunk);
+    try std.testing.expect(chunk.bytes.ptr != rows.runs[0].chunk.bytes.ptr);
+    try std.testing.expectEqualSlices(u8, chunk.bytes, rows.runs[0].chunk.bytes);
+    try std.testing.expect(chunk.origin != rows.runs[0].chunk.origin);
+    const another = (try cache.borrow(&changed)).?;
+    defer another.lease.release();
+    try std.testing.expectEqual(rows, another.row_snapshot.?);
+    var tiny = directory.HotRows.init(1);
+    defer tiny.deinit();
+    for (0..3) |_| try std.testing.expect(try tiny.borrow(&changed) == null);
+    var corrupt = directory.HotRows.init(1024 * 1024);
+    defer corrupt.deinit();
+    try std.testing.expect(try corrupt.borrow(&changed) == null);
+    const data = @constCast(chunk.bytes);
+    data[data.len - 1] ^= 1;
+    defer data[data.len - 1] ^= 1;
+    try std.testing.expectError(error.PostingRowChecksumMismatch, corrupt.borrow(&changed));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, hot.member_ids);
 }

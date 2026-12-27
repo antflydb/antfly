@@ -74,6 +74,7 @@ pub const Evaluation = struct {
         self.settings = try settings.View.capture(alloc, .{ .ptr = &owner, .load = SettingOwner.load }, .{ .principal = setting_principal, .database = scope.database }, overlay);
         errdefer self.settings.deinit();
         try self.settings.pinSqlUser(caller);
+        try self.settings.pinPolicyTenant(self.principal.value.tenant_id);
         var policy_owner: PolicyOwner = .{ .bytes = bytes, .principal = setting_principal };
         self.policies = try policies.View.capture(alloc, .{ .ptr = &policy_owner, .load = PolicyOwner.load }, table, header.value.schema_digest, &self.settings);
         errdefer self.policies.deinit();
@@ -112,6 +113,18 @@ pub const Evaluation = struct {
         const row: catalog.Row = .{ .id = key, .version = 0, .value = value };
         for (evaluator.required_columns) |ordinal| {
             const column = self.table.columns[ordinal];
+            if (self.table.storage_mode == .document) {
+                if (value != .object or column.type != .string) return false;
+                const field = switch (column.document_path.len) {
+                    0 => column.path,
+                    1 => column.document_path[0],
+                    else => return error.RowPolicyUnsupported,
+                };
+                const image = value.object.get(field) orelse return false;
+                if (image != .string) return false;
+                cells[ordinal] = .json(image);
+                continue;
+            }
             var cell = try row.cell(column.path);
             if (column.type == .json and cell.value == .null) for (json_null_fields) |field| {
                 if (std.mem.eql(u8, field, column.path)) {

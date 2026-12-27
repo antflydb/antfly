@@ -23,6 +23,7 @@ import {
   BUCKET_AGGREGATIONS,
   CALENDAR_INTERVALS,
   METRIC_AGGREGATIONS,
+  maxDistance,
   newAggregationRow,
   newOrderRow,
   newRangeRow,
@@ -375,7 +376,14 @@ export function SearchFormFields({
           <>
             <MultiSelect
               value={form.vectorIndexes}
-              onValueChange={(vectorIndexes) => set({ vectorIndexes })}
+              onValueChange={(vectorIndexes) =>
+                set({
+                  vectorIndexes,
+                  thresholds: Object.fromEntries(
+                    Object.entries(form.thresholds).filter(([name]) => vectorIndexes.includes(name))
+                  ),
+                })
+              }
             >
               <MultiSelectTrigger
                 id={vectorId}
@@ -398,6 +406,42 @@ export function SearchFormFields({
           </>
         )}
       </div>
+
+      {vectorIndexes.map(({ name, metric }) => {
+        if (!metric || !form.vectorIndexes.includes(name)) return null;
+        const value = Object.hasOwn(form.thresholds, name) ? form.thresholds[name] : "";
+        const cosine = metric === "cosine";
+        const distance = maxDistance(metric, value);
+        const label = cosine ? "Similarity above" : "Distance below";
+        return (
+          <RowField key={name} label={`${label} for ${name}`}>
+            {(id) => (
+              <>
+                <Input
+                  id={id}
+                  inputMode="decimal"
+                  value={value}
+                  placeholder="No cutoff"
+                  aria-describedby={`${id}-hint`}
+                  onChange={(event) =>
+                    set({ thresholds: { ...form.thresholds, [name]: event.target.value } })
+                  }
+                />
+                <p id={`${id}-hint`} className="text-xs text-muted-foreground">
+                  {cosine
+                    ? distance === null
+                      ? "Cosine similarity ranges from −1 to 1."
+                      : `Cosine distance below ${distance}.`
+                    : metric === "inner_product"
+                      ? "Inner product distance can be negative."
+                      : "Use squared L2 distance."}{" "}
+                  This cutoff applies only to this index, before results are merged.
+                </p>
+              </>
+            )}
+          </RowField>
+        );
+      })}
 
       {fullTextIndexes.length > 0 ? (
         <FormField label="Full-text index" htmlFor={fullTextId}>

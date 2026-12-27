@@ -245,15 +245,21 @@ pub const Recorder = struct {
         const self: *Recorder = @ptrCast(@alignCast(p));
         const value = try self.inner.get(alloc, key);
         errdefer if (value) |v| alloc.free(v);
+        try self.recordRead(key, value);
+        return value;
+    }
+
+    /// An existing scan snapshot can supply the same precondition as a
+    /// point read without copying or re-reading its bytes from a newer view.
+    pub fn recordRead(self: *Recorder, key: []const u8, value: ?[]const u8) !void {
         const a = self.arena.allocator();
         const seen = try self.seen.getOrPut(a, key);
-        if (seen.found_existing) return value;
+        if (seen.found_existing) return;
         seen.key_ptr.* = try a.dupe(u8, key);
         try self.reads.append(a, .{
             .key = try hexAlloc(a, key),
             .digest = if (value) |v| try hexAlloc(a, &valueDigest(v)) else "",
         });
-        return value;
     }
 
     const ScanState = struct {
@@ -292,11 +298,11 @@ pub const Recorder = struct {
     /// recorder's arena; encode before deinit).
     pub fn commandAlloc(self: *Recorder, plan: *const store.Plan) !Command {
         const a = self.arena.allocator();
-        if (plan.puts.items.len + plan.deletes.items.len > max_effects or self.readCount() > max_reads) return error.ContextBudgetExceeded;
-        const puts = try a.alloc(Command.Put, plan.puts.items.len);
-        for (plan.puts.items, puts) |e, *o| o.* = .{ .key = try hexAlloc(a, e.key), .value = try hexAlloc(a, e.value) };
-        const deletes = try a.alloc([]const u8, plan.deletes.items.len);
-        for (plan.deletes.items, deletes) |k, *o| o.* = try hexAlloc(a, k);
+        if (plan.puts.count() + plan.deletes.count() > max_effects or self.readCount() > max_reads) return error.ContextBudgetExceeded;
+        const puts = try a.alloc(Command.Put, plan.puts.count());
+        for (plan.puts.keys(), plan.puts.values(), puts) |key, value, *o| o.* = .{ .key = try hexAlloc(a, key), .value = try hexAlloc(a, value) };
+        const deletes = try a.alloc([]const u8, plan.deletes.count());
+        for (plan.deletes.keys(), deletes) |k, *o| o.* = try hexAlloc(a, k);
         return .{ .puts = puts, .deletes = deletes, .reads = self.reads.items, .scans = self.scans.items };
     }
 };

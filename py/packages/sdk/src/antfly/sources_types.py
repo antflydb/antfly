@@ -36,6 +36,7 @@ class Capabilities(TypedDict):
     knowledge_versions: NotRequired[list[int]]
     knowledge_audience: NotRequired[str]
     revision_preconditions: NotRequired[bool]
+    federated_search: NotRequired[bool]
 
 
 class SourceIdentity(TypedDict):
@@ -94,6 +95,7 @@ class Error(TypedDict):
 
 
 class Permissions(TypedDict):
+    mode: NotRequired[str]
     public: bool
     readers: list[str]
 
@@ -219,7 +221,7 @@ class ProcessingJobRequest(TypedDict):
 
 class KnowledgeDeclaration(TypedDict):
     version: Literal[1]
-    mode: Literal["instance_one_audience"]
+    mode: Literal["instance_one_audience", "private_source_tables", "shared_domain_tables"]
     audience: str
     entities: NotRequired[list[EntityBinding]]
     graphs: NotRequired[list[GraphBinding]]
@@ -281,3 +283,92 @@ class SubstringSchemaPlan(TypedDict):
     full_text_rebuild_candidates: NotRequired[list[str]]
     if_match: NotRequired[str]
     schema: NotRequired[dict[str, Any]]
+
+
+class RankedSource(TypedDict):
+    id: str
+    name: str
+    provider: str
+    mode: str
+    status: str
+    methods: NotRequired[list[str]]
+    filters: NotRequired[list[str]]
+    last_sync: NotRequired[int]
+
+
+class RankedCatalog(TypedDict):
+    revision: str
+    data: list[RankedSource]
+    next_cursor: NotRequired[str]
+
+
+class RankedRequest(TypedDict):
+    sources: list[str]
+    text: str
+    revision: str
+    limit: NotRequired[int]
+    allow_live: NotRequired[bool]
+    require_snapshot: NotRequired[bool]
+    method: NotRequired[str]
+    filters: NotRequired[dict[str, Any]]
+    task: NotRequired[str]
+    threshold: NotRequired[float]
+    decider: NotRequired[str]
+    generator: NotRequired[str]
+
+
+class RankedHit(TypedDict):
+    source_id: str
+    activity_at: NotRequired[str]
+    item_id: str
+    title: str
+    uri: NotRequired[str]
+    snippet: NotRequired[str]
+    probability: NotRequired[float]
+
+
+class RankedOutcome(TypedDict):
+    source_id: str
+    status: str
+    observed_at: int
+    method: NotRequired[str]
+    consistency: NotRequired[str]
+    truncated: NotRequired[bool]
+    retry_after: NotRequired[int]
+
+
+class RankedResponse(TypedDict):
+    hits: list[RankedHit]
+    outcomes: list[RankedOutcome]
+    partial: bool
+    truncated: bool
+    answer: NotRequired[str]
+    answer_status: NotRequired[str]
+
+
+class SourceModel(TypedDict):
+    provider: str
+    model: str
+    api_key_ref: NotRequired[str]
+
+
+class InferenceSettings(TypedDict):
+    generators: dict[str, Any]
+    deciders: dict[str, Any]
+    decider: NotRequired[str]
+    generator: NotRequired[str]
+    threshold: NotRequired[float]
+    allow_live_inference: NotRequired[bool]
+
+
+class InferenceChange(TypedDict):
+    action: str
+    name: NotRequired[str]
+    provider: NotRequired[str]
+    model: NotRequired[str]
+    api_key_ref: NotRequired[str]
+    decider: NotRequired[str]
+    generator: NotRequired[str]
+    threshold: NotRequired[float]
+    allow_live_inference: NotRequired[bool]
+    value: NotRequired[str]

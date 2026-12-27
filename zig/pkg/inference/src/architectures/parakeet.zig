@@ -56,6 +56,9 @@ pub const TranscribeOptions = struct {
     /// Whether a chunk's host decode overlaps the next chunk's encoder
     /// forward; null takes `ANTFLY_PARAKEET_ENCODE_AHEAD`, else true.
     encode_ahead: ?bool = null,
+    /// Layer-0 input projections of tokens this decoder has emitted before
+    /// (`PredictorInputMemo`). Host greedy TDT only; one caller at a time.
+    predictor_memo: ?*PredictorInputMemo = null,
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
         if (self.max_tokens) |limit| if (count >= limit) return error.InferenceOutputTokensExceeded;
@@ -1412,6 +1415,39 @@ fn argmax(values: []const f32) usize {
     return best;
 }
 
+/// The first LSTM layer's input projection, `weight_ih_l0 * embedding[token]`,
+/// depends on the token alone. A host decoder keeps the rows of the tokens
+/// it has emitted, up to `capacity`, and a later step of the same token
+/// reads its row instead of the embedding and a 4h x h product: the same
+/// bits, since the row is that product's own result.
+/// `ANTFLY_PARAKEET_PREDICTOR_MEMO=0` computes every step.
+pub const PredictorInputMemo = struct {
+    pub const capacity = 512;
+    allocator: std.mem.Allocator,
+    rows: std.AutoHashMapUnmanaged(u32, []f32) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) PredictorInputMemo {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *PredictorInputMemo) void {
+        var it = self.rows.valueIterator();
+        while (it.next()) |row| self.allocator.free(row.*);
+        self.rows.deinit(self.allocator);
+    }
+
+    fn enabled() bool {
+        return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_PREDICTOR_MEMO", true);
+    }
+
+    /// Keep a copy of `row` for `token`; a full memo keeps what it has.
+    fn remember(self: *PredictorInputMemo, token: u32, row: []const f32) void {
+        if (self.rows.count() >= capacity) return;
+        const copy = self.allocator.dupe(f32, row) catch return;
+        self.rows.put(self.allocator, token, copy) catch self.allocator.free(copy);
+    }
+};
+
 /// LSTM prediction network state plus the projected output for the last
 /// emitted token.
 const Predictor = struct {
@@ -1423,6 +1459,7 @@ const Predictor = struct {
     output: []f32,
     /// `bias_ih + bias_hh` per layer, `[layers, 4h]`.
     biases: []f32,
+    memo: ?*PredictorInputMemo = null,
 
     fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !Predictor {
         const h: usize = config.decoder_hidden_size;
@@ -1461,16 +1498,32 @@ const Predictor = struct {
         const cb = self.cb;
         const h: usize = self.config.decoder_hidden_size;
         var w = Weights{ .cb = cb };
-        const table = try w.get("decoder.embedding.weight", .{});
-        defer cb.free(table);
-        var x = try cb.embeddingLookup(table, &.{@as(i64, token)}, 1, h);
-        defer cb.free(x);
+        const memo = if (self.memo) |value| (if (PredictorInputMemo.enabled()) value else null) else null;
+        const memoized: ?[]const f32 = if (memo) |value| value.rows.get(token) else null;
+        // A memoized token needs no embedding: only layer 0 reads it.
+        var x: ?CT = if (memoized != null) null else embed: {
+            const table = try w.get("decoder.embedding.weight", .{});
+            defer cb.free(table);
+            break :embed try cb.embeddingLookup(table, &.{@as(i64, token)}, 1, h);
+        };
+        defer if (x) |value| cb.free(value);
         for (0..self.config.num_decoder_layers) |layer| {
             const state = try cb.fromFloat32Shape(self.hidden[layer * h ..][0..h], &shapeI32(.{ 1, h }));
             defer cb.free(state);
-            const w_ih = try w.get("decoder.lstm.weight_ih_l{d}", .{layer});
-            defer cb.free(w_ih);
-            const from_input = try cb.linearNoBias(x, w_ih, 1, h, 4 * h);
+            const from_input = if (layer == 0 and memoized != null)
+                try cb.fromFloat32Shape(memoized.?, &shapeI32(.{ 1, 4 * h }))
+            else projected: {
+                const w_ih = try w.get("decoder.lstm.weight_ih_l{d}", .{layer});
+                defer cb.free(w_ih);
+                const value = try cb.linearNoBias(x.?, w_ih, 1, h, 4 * h);
+                if (layer == 0) if (memo) |kept| {
+                    errdefer cb.free(value);
+                    const row = try cb.toFloat32(value, self.allocator);
+                    defer self.allocator.free(row);
+                    if (row.len == 4 * h) kept.remember(token, row);
+                };
+                break :projected value;
+            };
             defer cb.free(from_input);
             const w_hh = try w.get("decoder.lstm.weight_hh_l{d}", .{layer});
             defer cb.free(w_hh);
@@ -1494,10 +1547,10 @@ const Predictor = struct {
                 hidden[j] = o_gate * std.math.tanh(cell[j]);
             }
             const next = try cb.fromFloat32Shape(hidden, &shapeI32(.{ 1, h }));
-            cb.free(x);
+            if (x) |value| cb.free(value);
             x = next;
         }
-        const projected = try w.linear(x, 1, h, h, true, "decoder.decoder_projector", .{});
+        const projected = try w.linear(x.?, 1, h, h, true, "decoder.decoder_projector", .{});
         defer cb.free(projected);
         const out = try cb.toFloat32(projected, self.allocator);
         defer self.allocator.free(out);
@@ -1592,6 +1645,7 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 
     var predictor = try Predictor.init(cb, allocator, config);
     defer predictor.deinit();
+    predictor.memo = options.predictor_memo;
     var mark = now();
     try predictor.step(config.blank_token_id);
     var predictor_ns: u64 = now() -| mark;

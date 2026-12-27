@@ -89,7 +89,6 @@ const kernel_owner_client = @import("../storage/kernel_owner_client.zig");
 const kernel_owner_descriptor = @import("../storage/kernel_owner_descriptor.zig");
 const data_apply_client = @import("../storage/data_raft_apply_client.zig");
 const index_manager_mod = @import("antfly_local_sources").storage_db_catalog_index_manager;
-const change_journal_mod = @import("antfly_local_sources").storage_db_derived_change_journal;
 const doc_identity = @import("antfly_local_sources").storage_db_doc_identity;
 const range_state_mod = @import("antfly_local_sources").storage_db_range_state;
 const data_raft_batch = @import("raft_batch.zig");
@@ -772,6 +771,7 @@ const IndexRepairRoutingIndex = struct {
 
 const CliConfig = struct {
     quepaxa_data: bool = false,
+    quorum_ranked_sql: bool = false,
     raft_return_authorizations: ?[]const u8 = null,
     stage_raft_return: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
@@ -3216,6 +3216,7 @@ pub const HealthSource = struct {
     fn checkReady(ptr: *anyopaque) bool {
         const self: *HealthSource = @ptrCast(@alignCast(ptr));
         return (self.supervisor == null or self.supervisor.?.currentState() == .ready) and
+            !self.data_server.hasInvalidManifest() and
             self.data_server.http_server != null and
             self.data_server.listener != null and
             self.data_server.publicListenerHealthy() and
@@ -5027,6 +5028,7 @@ pub const DataServerConfig = struct {
     raft_bind_port: u16 = 0,
     enable_data_raft: bool = true,
     quepaxa_peer_key: ?[32]u8 = null,
+    quorum_ranked_sql: bool = false,
     native_raft_returns: []const antfly.raft.return_admission.NativeAuthorization = &.{},
     data_raft_state_backend: antfly.raft.ReplicaStateBackend = .wal,
     replica_root_dir: []const u8,
@@ -5361,6 +5363,7 @@ const HotStandbyStandbyReplicationErrorCode = enum(u8) {
     PayloadCrcMismatch,
     MetadataHABindingBusy,
     Other,
+    UnknownHostName,
 };
 
 fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplicationErrorCode {
@@ -5383,6 +5386,7 @@ fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplica
         error.AddressUnavailable => .AddressUnavailable,
         error.TemporaryNameServerFailure => .TemporaryNameServerFailure,
         error.NameServerFailure => .NameServerFailure,
+        error.UnknownHostName => .UnknownHostName,
         error.InvalidInternalReplicationRequest => .InvalidInternalReplicationRequest,
         error.InternalReplicationEndpointNotFound => .InternalReplicationEndpointNotFound,
         error.UnsupportedOperation => .UnsupportedOperation,
@@ -5445,6 +5449,7 @@ fn hotStandbyStandbyReplicationErrorName(code: HotStandbyStandbyReplicationError
         .AddressUnavailable => "AddressUnavailable",
         .TemporaryNameServerFailure => "TemporaryNameServerFailure",
         .NameServerFailure => "NameServerFailure",
+        .UnknownHostName => "UnknownHostName",
         .InvalidInternalReplicationRequest => "InvalidInternalReplicationRequest",
         .InternalReplicationEndpointNotFound => "InternalReplicationEndpointNotFound",
         .UnsupportedOperation => "UnsupportedOperation",
@@ -5511,6 +5516,8 @@ fn isRetryableControlPlaneTransportError(err: anyerror) bool {
         .AddressUnavailable,
         .TemporaryNameServerFailure,
         .NameServerFailure,
+        // A headless service can lose a pod's DNS record between incarnations.
+        .UnknownHostName,
         .NotListening,
         => true,
         else => false,
@@ -6501,6 +6508,7 @@ pub const DataServer = struct {
     provisioned_startup_catch_up_started: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_completed: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_failed: std.atomic.Value(u64) = .init(0),
+    manifest_health: @import("manifest_health.zig") = .{},
     provisioned_startup_catch_up_last_group_count: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_last_groups_with_debt: std.atomic.Value(u64) = .init(0),
     provisioned_startup_catch_up_last_groups_cleared: std.atomic.Value(u64) = .init(0),
@@ -6685,6 +6693,7 @@ pub const DataServer = struct {
     lsm_maintenance_mutex: std.atomic.Mutex = .unlocked,
     lsm_maintenance_future: ?std.Io.Future(void) = null,
     dense_publication_future: ?std.Io.Future(void) = null,
+    publication_exit_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void = if (@import("builtin").is_test) .init(false) else {},
     dense_publication_rounds: std.atomic.Value(u64) = .init(0),
     lsm_maintenance_stop: std.atomic.Value(bool) = .init(false),
     lsm_maintenance_wake: std.atomic.Value(bool) = .init(false),
@@ -8939,13 +8948,43 @@ pub const DataServer = struct {
         return selected.group_id;
     }
 
+    const ContextTableRead = struct {
+        catalog: antfly.public_api.table_catalog.CatalogSource,
+        deadline_ns: ?u64 = null,
+
+        fn read(self: @This(), arena: std.mem.Allocator) ![]const antfly.public_api.context_host.TableInfo {
+            const budget = self.catalog.budget(self.deadline_ns);
+            // A routing generation omits index definitions. Maintenance
+            // needs the catalog but must never fall back to a blocking read.
+            if (self.deadline_ns != null and self.catalog.vtable.admin_snapshot_with_budget == null)
+                return error.CatalogRoutingUnavailable;
+            var snapshot = if (self.deadline_ns != null)
+                try self.catalog.adminSnapshotWithBudget(budget)
+            else
+                try self.catalog.adminSnapshot();
+            defer self.catalog.freeAdminSnapshot(&snapshot);
+            const out = try arena.alloc(antfly.public_api.context_host.TableInfo, snapshot.tables.len);
+            for (snapshot.tables, out, 0..) |t, *o, index| {
+                try budget.checkpointIndex(index);
+                o.* = .{
+                    .table_id = t.table_id,
+                    .name = try arena.dupe(u8, t.name),
+                    .indexes_json = try arena.dupe(u8, t.indexes_json),
+                };
+            }
+            try budget.checkpoint();
+            return out;
+        }
+    };
+
     fn contextTables(ptr: *anyopaque, a: std.mem.Allocator) anyerror![]const antfly.public_api.context_host.TableInfo {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        var snapshot = try self.write_source.catalog.adminSnapshot();
-        defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
-        const out = try a.alloc(antfly.public_api.context_host.TableInfo, snapshot.tables.len);
-        for (snapshot.tables, out) |t, *o| o.* = .{ .table_id = t.table_id, .name = try a.dupe(u8, t.name), .indexes_json = try a.dupe(u8, t.indexes_json) };
-        return out;
+        return (ContextTableRead{ .catalog = self.write_source.catalog }).read(a);
+    }
+
+    fn contextSourcesForSweep(self: *DataServer, deadline_ns: u64) bool {
+        const source = ContextTableRead{ .catalog = self.write_source.catalog, .deadline_ns = deadline_ns };
+        return self.context_host.?.anyContextSourcesFrom(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s, source, ContextTableRead.read) catch true;
     }
 
     fn contextReads(ptr: *anyopaque) antfly.public_api.TableReadSource {
@@ -8988,21 +9027,21 @@ pub const DataServer = struct {
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.context_host == null) return;
-        // Skip the per-group sweep while no table declares context sources
-        // (checked against a cached catalog digest at most once a second),
-        // but only after one full sweep without any: that sweep refreshes
-        // every group's topology (clearing dependents a removal or a restart
-        // left behind) and drains what they staged.
-        if (!self.context_sweep_needed) {
-            const any = self.context_host.?.anyContextSources(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s) catch true;
-            if (!any) return;
-            self.context_sweep_needed = true;
-        }
         if (self.context_maintenance_running.swap(true, .acq_rel)) return;
         var scheduled = false;
         defer if (!scheduled) self.context_maintenance_running.store(false, .release);
         const catalog = self.write_source.catalog;
         const deadline = self.context_maintenance_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
+        // Skip the per-group sweep while no table declares context sources
+        // (checked against a cached catalog digest at most once a second),
+        // but only after one full sweep without any: that sweep refreshes
+        // every group's topology (clearing dependents a removal or a restart
+        // left behind) and drains what they staged.
+        const was_idle = !self.context_sweep_needed;
+        if (was_idle) {
+            if (!self.contextSourcesForSweep(deadline)) return;
+            self.context_sweep_needed = true;
+        }
         for (0..8) |_| {
             const visit = (try self.context_maintenance_sweep.next(self.alloc, catalog, deadline)) orelse {
                 if (self.context_idle_sweep) self.context_sweep_needed = false;
@@ -9010,7 +9049,7 @@ pub const DataServer = struct {
                 return;
             };
             if (self.context_maintenance_sweep.cursor == 1) {
-                self.context_idle_sweep = !(self.context_host.?.anyContextSources(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s) catch true);
+                self.context_idle_sweep = !was_idle and !self.contextSourcesForSweep(deadline);
             }
             if (self.data_raft) |raft| {
                 lockAtomic(&self.data_raft_mutex);
@@ -9483,10 +9522,7 @@ pub const DataServer = struct {
         }
         _ = self.read_source.withSecretStore(api_server_cfg.secret_store);
         _ = self.write_source.withSecretStore(api_server_cfg.secret_store);
-        _ = self.write_source.withDestinationAuthorization(.{
-            .manager = api_server_cfg.user_manager,
-            .auth_enabled = api_server_cfg.auth_enabled,
-        });
+        _ = self.write_source.withDestinationAuthorization(api_server_cfg.destinationAuthorizer());
         const restore_network_io = if (self.backend_runtime) |runtime| runtime.apiNetworkIo() else null;
         const restore_filesystem_io = if (self.backend_runtime) |runtime| runtime.apiFilesystemIo() else null;
         _ = self.write_source.withRestoreAccess(api_server_cfg.node_config, restore_network_io, restore_filesystem_io);
@@ -9559,10 +9595,7 @@ pub const DataServer = struct {
                 apply_sm.attachKernelOwnerSource(self.kernel_owner_source.?);
             }
             _ = apply_sm.write_source.withSecretStore(api_server_cfg.secret_store);
-            _ = apply_sm.write_source.withDestinationAuthorization(.{
-                .manager = api_server_cfg.user_manager,
-                .auth_enabled = api_server_cfg.auth_enabled,
-            });
+            _ = apply_sm.write_source.withDestinationAuthorization(api_server_cfg.destinationAuthorizer());
             _ = apply_sm.write_source.withRestoreAccess(api_server_cfg.node_config, restore_network_io, restore_filesystem_io);
             _ = apply_sm.write_source.withRemoteContent(api_server_cfg.remote_content);
             _ = try apply_sm.write_source.withHotStandbyWriteGate(replication_write_gate);
@@ -12921,7 +12954,12 @@ pub const DataServer = struct {
     }
 
     pub fn stopPhysicalMaintenance(self: *DataServer) void {
-        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        const manager = &self.provisioned_storage.resource_manager;
+        manager.physical_maintenance_stopping.store(true, .release);
+        // Publication can be asleep indefinitely, even after every producer
+        // has stopped. Advance the epoch after the stop flag so a concurrent
+        // wait either observes the stop or wakes to recheck it.
+        manager.dense_checkpoint_ready.notify();
         if (comptime linked_storage) {
             if (self.storage_kernel_context) |context| {
                 context.stopPhysicalMaintenance();
@@ -12932,17 +12970,24 @@ pub const DataServer = struct {
         }
     }
 
-    /// Publish every long-lived DataServer owner stop without joining it.
-    /// A deployment using one borrowed deterministic scheduler calls this,
-    /// drives the scheduler to quiescence, and only then calls `deinit`.
-    pub fn beginTeardown(self: *DataServer) void {
-        self.stopPhysicalMaintenance();
+    // Stop all producers before the first blocking join. A worker being
+    // joined may depend on a reservation currently held by another owner.
+    fn signalBackgroundShutdown(self: *DataServer) void {
         self.background_jobs_shutdown.store(true, .release);
         self.store_report_cancellation.cancel();
         self.replicated_transition_action_shutdown.store(true, .release);
         self.provisioned_index_repair_shutdown.store(true, .release);
         self.lsm_maintenance_stop.store(true, .release);
         self.lsm_maintenance_wake.store(true, .release);
+        self.provisioned_storage.resource_manager.dense_checkpoint_ready.notify();
+    }
+
+    /// Publish every long-lived DataServer owner stop without joining it.
+    /// A deployment using one borrowed deterministic scheduler calls this,
+    /// drives the scheduler to quiescence, and only then calls `deinit`.
+    pub fn beginTeardown(self: *DataServer) void {
+        self.stopPhysicalMaintenance();
+        self.signalBackgroundShutdown();
         if (self.distributed_read_http_executor) |executor| executor.beginShutdown();
         if (self.kernel_owner_source) |source| source.beginApplyControlShutdown();
         self.write_source.beginTeardown();
@@ -12986,6 +13031,14 @@ pub const DataServer = struct {
         self: *DataServer,
         deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
     ) void {
+        self.quiesceBackgroundTracked(deadline, null);
+    }
+
+    fn quiesceBackgroundTracked(
+        self: *DataServer,
+        deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
+        supervisor: ?*antfly.common.runtime_lifecycle.RuntimeSupervisor,
+    ) void {
         if (self.background_work_quiesced) return;
         self.background_work_quiesced = true;
         self.stopPhysicalMaintenance();
@@ -12993,14 +13046,21 @@ pub const DataServer = struct {
         lockAtomic(&self.background_worker_mutex);
         self.background_worker_closing = true;
         self.background_worker_mutex.unlock();
+        self.signalBackgroundShutdown();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_report);
         self.stopStoreReportWorker();
         self.unregisterMetadataLocalProviders();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_maintenance);
         self.stopLsmMaintenanceBackground();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_jobs);
         self.stopDataServerBackgroundJobs();
         if (self.maintenance_worker_lease) |*lease| lease.release();
         self.maintenance_worker_lease = null;
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_index_repair);
         self.stopProvisionedIndexRepair();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_transitions);
         self.stopReplicatedTransitionActions();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_http);
         self.clearProvisionedStartupCatchUpTarget();
         if (self.http_server) |*http_server| http_server.deinit();
         self.http_server = null;
@@ -13027,10 +13087,19 @@ pub const DataServer = struct {
         self: *DataServer,
         deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
     ) !void {
+        return self.quiesceProviderTracked(deadline, null);
+    }
+
+    pub fn quiesceProviderTracked(
+        self: *DataServer,
+        deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
+        supervisor: ?*antfly.common.runtime_lifecycle.RuntimeSupervisor,
+    ) !void {
         if (self.external_provider_users_quiesced) return;
         var native_shutdown_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer native_shutdown_arena.deinit();
-        self.quiesceBackgroundWorkWithDeadline(deadline);
+        self.quiesceBackgroundTracked(deadline, supervisor);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_relations);
         if (self.quepaxa_shards) |host| {
             const groups = try host.mountedGroups(native_shutdown_arena.allocator());
             for (groups) |group| host.retire(group);
@@ -13038,14 +13107,17 @@ pub const DataServer = struct {
         // Existing live sources retire before Boot closes native admission;
         // their exact TEMP retirement jobs may still need ready-image controls.
         const native_drain = self.beginNativeRelationShutdown(native_shutdown_arena.allocator(), deadline);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_writers);
         self.write_source.quiesce();
         if (self.data_raft_apply) |apply_sm| apply_sm.write_source.quiesce();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_kernel);
         self.provisioned_storage.detachWriteSourceRuntimeHooks();
         var native_abandoned = false;
         if (comptime linked_storage) {
             if (self.kernel_owner_source) |owner_source|
-                native_abandoned = try owner_source.quiesceWithDeadline(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), deadline) == .abandoned;
+                native_abandoned = try owner_source.quiesceTracked(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), deadline, supervisor) == .abandoned;
         }
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_relation_finish);
         if (native_abandoned or self.sql_shutdown_incomplete) {
             // Destruction joined idle owners but did not discharge their
             // durable debt. Keep metadata Boot dirty/draining across restart.
@@ -13058,7 +13130,9 @@ pub const DataServer = struct {
         // Native owner close joins transaction-recovery callbacks. They may
         // still need the Raft listener and progress driver to finish a local
         // proposal, so retire the listener only after owners are drained.
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_raft);
         if (self.data_raft) |raft| raft.stop();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_stores);
         try self.provisioned_storage.quiesceExternalProviderUsers();
         self.external_provider_users_quiesced = true;
     }
@@ -13153,6 +13227,7 @@ pub const DataServer = struct {
         }
         self.provisioned_index_repair_group_ages.deinit(self.alloc);
         self.schema_repair_schedule.deinit(self.alloc);
+        self.manifest_health.deinit(self.alloc);
         self.provisioned_startup_catch_up_tables.deinit(self.alloc);
         self.provisioned_index_repair_terminal_log_groups.deinit(self.alloc);
         self.provisioned_index_repair_cancel_groups.deinit(self.alloc);
@@ -13332,15 +13407,40 @@ pub const DataServer = struct {
         try self.startLsmMaintenanceWorker();
     }
 
+    fn wakeLinkedCheckpointConsumer(ptr: *anyopaque) callconv(.c) void {
+        const manager: *resource_manager_mod.ResourceManager = @ptrCast(@alignCast(ptr));
+        manager.dense_checkpoint_ready.notify();
+    }
+
+    fn detachLinkedCheckpointConsumer(self: *DataServer) void {
+        if (comptime linked_storage) {
+            if (self.storageKernelContextHandle()) |handle| {
+                const context: StorageKernelContext = .{ .handle = handle };
+                context.detachCheckpointRelay(&self.provisioned_storage.resource_manager);
+            }
+        }
+    }
+
     fn startLsmMaintenanceWorker(self: *DataServer) !void {
         lockAtomic(&self.lsm_maintenance_mutex);
         defer self.lsm_maintenance_mutex.unlock();
+        // A request admitted before teardown may outlive the join.
+        if (self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire)) return;
         if (self.lsm_maintenance_future == null) {
             const io = try self.ensureBackgroundWorkerIo(.maintenance);
             self.lsm_maintenance_stop.store(false, .release);
             const signal = &self.provisioned_storage.resource_manager.dense_checkpoint_ready;
             try signal.bind(io);
             errdefer signal.unbind();
+            // The linked kernel produces completion edges on its own manager.
+            // Bind before starting the worker so a preexisting edge survives.
+            if (comptime linked_storage) {
+                if (self.storageKernelContextHandle()) |handle| {
+                    const context: StorageKernelContext = .{ .handle = handle };
+                    try context.attachCheckpointRelay(&self.provisioned_storage.resource_manager, wakeLinkedCheckpointConsumer);
+                }
+            }
+            errdefer self.detachLinkedCheckpointConsumer();
             self.dense_publication_future = try io.concurrent(densePublicationWorkerMain, .{self});
             errdefer {
                 self.lsm_maintenance_stop.store(true, .release);
@@ -13438,6 +13538,7 @@ pub const DataServer = struct {
             self.lsm_maintenance_obsolete_reclaim_due_ns.store(0, .release);
             return true;
         }
+        if (self.provisioned_storage.resource_manager.nextTrimDelayNs() == 0) return true;
         if (self.densePostingMaintenanceDue(now_ns)) return true;
         if (self.vectorBlockMaintenanceDue(now_ns)) return true;
         const obsolete_due_ns = self.lsm_maintenance_obsolete_reclaim_due_ns.load(.monotonic);
@@ -13467,6 +13568,7 @@ pub const DataServer = struct {
             self.lsm_maintenance_future = null;
             self.dense_publication_future.?.cancel(io);
             self.dense_publication_future = null;
+            self.detachLinkedCheckpointConsumer();
             signal.unbind();
         }
         self.lsm_maintenance_active.store(false, .release);
@@ -13499,7 +13601,8 @@ pub const DataServer = struct {
 
     fn resourcePressureDefersMaintenanceWake(self: *DataServer, now_ns: u64) bool {
         return self.resourcePressureDefersBackgroundMaintenance() and
-            !self.vectorBlockMaintenanceDue(now_ns);
+            !self.vectorBlockMaintenanceDue(now_ns) and
+            self.provisioned_storage.resource_manager.nextTrimDelayNs() != 0;
     }
 
     fn deferLsmMaintenance(self: *DataServer, now_ns: u64, delay_ns: u64) void {
@@ -13515,10 +13618,11 @@ pub const DataServer = struct {
     }
 
     fn densePublicationWorkerMain(self: *DataServer) void {
+        defer if (@import("builtin").is_test) self.publication_exit_test.store(true, .release);
         const signal = &self.provisioned_storage.resource_manager.dense_checkpoint_ready;
         var completion_epoch: u64 = 0;
         var completion_pending = false;
-        while (!self.lsm_maintenance_stop.load(.acquire)) {
+        while (!self.lsmMaintenanceWorkerStopping()) {
             const observed = signal.snapshot();
             if (observed != completion_epoch) {
                 completion_epoch = observed;
@@ -13528,6 +13632,8 @@ pub const DataServer = struct {
             // Do not put its ownership-checked handoff behind optional LSM
             // pressure, maintenance backoff, or the one-second vector timer.
             if (completion_pending and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+                // The observed epoch can itself be the stop notification.
+                if (self.lsmMaintenanceWorkerStopping()) break;
                 const publication = self.liveRuntimeWriteSource().publishCompletedDensePostingCheckpointsBestEffort() catch |err| blk: {
                     std.log.warn("dense checkpoint completion publication failed: {}", .{err});
                     break :blk antfly.db.types.NativePublicationResult{ .deferred = true };
@@ -13539,7 +13645,7 @@ pub const DataServer = struct {
                     self.markStoreStatusDirtyImmediate();
                 }
             }
-            if (self.lsm_maintenance_stop.load(.acquire)) break;
+            if (self.lsmMaintenanceWorkerStopping()) break;
             const timeout: std.Io.Timeout = if (completion_pending)
                 .{ .duration = .{ .raw = .fromNanoseconds(lsm_maintenance_worker_retry_sleep_ns), .clock = .awake } }
             else
@@ -13608,6 +13714,9 @@ pub const DataServer = struct {
                 }
             }
             if (self.lsmMaintenanceWorkerStopping()) break;
+            // Aggregate pressure may itself block compaction. Give idle
+            // caches a chance to release it before reserving LSM workspace.
+            _ = self.provisioned_storage.resource_manager.trimAfterIngest();
             if (self.resourcePressureDefersBackgroundMaintenance()) {
                 self.deferLsmMaintenance(now_ns, lsm_maintenance_worker_pressure_defer_ns);
                 _ = self.lsm_maintenance_capacity_denied.fetchAdd(1, .monotonic);
@@ -16683,7 +16792,13 @@ pub const DataServer = struct {
         const Receipt = antfly.public_api.row_policy_install.Response;
         try context.ensureActive();
         try antfly.public_api.row_policy_install.validate(request, group_id);
+        const quepaxa: ?*@import("quepaxa_table.zig").TableHost = if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| mounted,
+            .unavailable => return error.GroupLeaderUnavailable,
+            .raft => null,
+        } else null;
         const leader = blk: {
+            if (quepaxa != null) break :blk null;
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse break :blk null;
@@ -16691,7 +16806,9 @@ pub const DataServer = struct {
             const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
             break :blk @as(?u64, status.hard.current_term);
         };
-        if (leader != null) {
+        if (quepaxa) |mounted| {
+            try mounted.readSafetyBarrier().waitReadSafeControlled(group_id, "row-policy-install", .{ .timeout_ms = 30_000, .cancellation = context.cancellation });
+        } else if (leader != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "row-policy-install", 30_000, context.cancellation);
         } else {
             if (self.api_server_cfg.deployment_mode != .standalone or
@@ -16711,9 +16828,9 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
-        // The request is a scope only. This owner leader obtains the exact
+        // The request is a scope only. This owner obtains the exact
         // immutable metadata decision itself. The canonical bytes then travel
-        // in the data Raft entry: follower apply must never depend on metadata
+        // in the replicated entry. Follower apply must never depend on metadata
         // IO, its current availability, or a different metadata read cut.
         const snapshot = fetchRowPolicyInstallSnapshot(self, scratch, request) catch |err| {
             std.log.warn("row policy owner snapshot failed table_id={} err={s}", .{ request.table_id, @errorName(err) });
@@ -16769,7 +16886,20 @@ pub const DataServer = struct {
         // After this proposal starts, a disconnect is an unknown outcome. Do
         // not cancel the visibility wait or issue a different generation;
         // retries read the durable receipt before proposing again.
-        if (leader) |term| {
+        if (quepaxa) |mounted| {
+            const catalog = self.write_source.catalog;
+            var budget = catalog.budget(null);
+            budget.deadline_ns = @min(
+                budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64),
+                budget.nowNs() +| 5 * std.time.ns_per_s,
+            );
+            budget.cancellation = context.cancellation;
+            var fence = try captureQuePaxaWriteFence(scratch, catalog, group_id, table_name, budget);
+            fence.admission_deadline_ns = budget.deadline_ns;
+            fence.admission_deadline_io = budget.io;
+            fence.admission_cancellation = context.cancellation;
+            try mounted.installPolicy(scratch, fence, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, context.cancellation);
+        } else if (leader) |term| {
             try self.proposeRaftBatchGroup(alloc, group_id, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, .{
                 .discovery = .cached,
                 .required_local_term = term,
@@ -19226,6 +19356,14 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.content_aware_ocr_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_content_aware_ocr_protocol_version);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.caption_selection_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_caption_selection_protocol_version);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.visual_description_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_visual_description_protocol_version);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.ocr_recovery_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_ocr_recovery_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.document_reader_provenance_protocol))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_document_reader_provenance_protocol_version);
         if (req.split_transition) |transition| if (transition.kind == .cancel) {
@@ -20041,7 +20179,10 @@ pub const DataServer = struct {
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
-        if (comptime kind == .owner) try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context);
+        // A retired voter keeps a local fence against reopening its old
+        // storage. It can still coordinate transactions through the current
+        // QuePaxa roster. Never treat this marker as a Raft fallback.
+        const remote_only = kind == .owner and try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context) == .unmounted;
         const observed: struct { local: bool, node: u64, leader: ?u64, hosted: bool } = blk: {
             try self.lockHistoryRaftOwner(context);
             defer self.data_raft_mutex.unlock();
@@ -20049,6 +20190,7 @@ pub const DataServer = struct {
             const host = raft.host.http_host.host;
             break :blk .{ .local = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = host.leaderId(group), .hosted = host.raftStatus(group) != null };
         };
+        if (remote_only and (observed.local or observed.hosted)) return error.StorageReadTemporarilyUnavailable;
         if (observed.local) return switch (kind) {
             .control => historyControlOperation(self, alloc, fence, table, input, context),
             .page => historyPageOperation(self, alloc, fence, table, input, context),
@@ -20079,7 +20221,9 @@ pub const DataServer = struct {
         const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
         const peers = try metadata.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
-        const target = if (kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+        const quepaxa_probe = kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group);
+        if (remote_only and !quepaxa_probe) return error.StorageReadTemporarilyUnavailable;
+        const target = if (quepaxa_probe)
             try peers.quepaxaHistoryProbeVoter(group, observed.node)
         else
             try peers.historyControlLeader(group, observed.node, observed.leader, observed.hosted);
@@ -20143,13 +20287,15 @@ pub const DataServer = struct {
         return self.historyLocalRead(alloc, fence, table, .owner, input, context);
     }
 
-    fn qualifyQuePaxaHistoryOwner(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, context: antfly.public_api.operation.RequestContext) !void {
-        const host = self.quepaxa_shards orelse return;
+    const HistoryOwnerRoute = enum { raft, unmounted };
+
+    fn qualifyQuePaxaHistoryOwner(self: *DataServer, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, context: antfly.public_api.operation.RequestContext) !HistoryOwnerRoute {
+        const host = self.quepaxa_shards orelse return .raft;
         const group = fence.route.group_id;
         const mounted = switch (host.route(group)) {
             .mounted => |value| value,
-            .unavailable => return error.StorageReadTemporarilyUnavailable,
-            .raft => return,
+            .unavailable => return .unmounted,
+            .raft => return .raft,
         };
         // Ordinary 2PC may proceed after a mounted voter confirms the exact
         // route and a fresh quorum. This profile cannot publish certificates.
@@ -20247,7 +20393,8 @@ pub const DataServer = struct {
         fence.admission_deadline_ns = context.deadline_ns;
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
-        if (comptime kind == .owner) try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context);
+        if (kind == .owner and try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context) == .unmounted)
+            return error.StorageReadTemporarilyUnavailable;
         while (true) {
             try context.ensureActive();
             var result = (switch (kind) {
@@ -28487,6 +28634,7 @@ pub const DataServer = struct {
             // remote metadata. A failed read cannot publish a partial report;
             // the worker keeps the dirty bit and retries from a fresh snapshot.
             error.ReadFailed,
+            error.StoreReportBasisDenied,
             error.StaleLocalGroupStatusGeneration,
             => {},
             error.UnknownStore => {
@@ -28644,6 +28792,11 @@ pub const DataServer = struct {
         metadata_runtime_status_protocol.projectGraphRelationDrops(
             runtime_statuses,
             snapshot.status.runtime_status_graph_relation_drops_supported,
+            snapshot.status.runtime_status_protocol_ready_version,
+        );
+        metadata_runtime_status_protocol.projectIndexCapacity(
+            runtime_statuses,
+            snapshot.status.runtime_status_index_capacity_supported,
             snapshot.status.runtime_status_protocol_ready_version,
         );
         overlayLiveRuntimeGroupFacts(group_statuses, runtime_statuses);
@@ -30765,12 +30918,22 @@ pub const DataServer = struct {
 
     fn readCanonicalStoreReportBasis(self: *DataServer, store_id: u64, budget: ?antfly.metadata_http_client.RequestBudget) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
         if (store_id == 0) return error.InvalidStoreStatusRequest;
-        const bytes = try self.status_source.systemCatalog(self.alloc, .{
+        const bytes = self.status_source.systemCatalog(self.alloc, .{
             .setting_admin = true,
             .deadline_ns = if (budget) |value| value.deadline_ns else null,
             .deadline_io = if (budget) |value| if (value.io) |*clock| runtime_io_abi.Borrow.init(clock) else null else null,
             .cancellation = if (budget) |value| if (value.cancellation) |signal| signal.token() else .none else .none,
-        }, .{ .store_report_basis = store_id });
+        }, .{ .store_report_basis = store_id }) catch |err| switch (err) {
+            // During rotation the metadata leader may still verify this
+            // body-bound read with the previous key. Keep the last confirmed
+            // cursor and let the report worker retry after its cooldown.
+            // Never infer an empty basis or acknowledge the rejected update.
+            error.Forbidden => return error.StoreReportBasisDenied,
+            // A catalog read across unavailable peers can exhaust its shared
+            // deadline before the worker's HTTP transport times out.
+            error.DeadlineExceeded => return error.Timeout,
+            else => return err,
+        };
         defer self.alloc.free(bytes);
         const parsed = try std.json.parseFromSlice(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, self.alloc, bytes, .{});
         defer parsed.deinit();
@@ -32064,7 +32227,7 @@ pub const DataServer = struct {
                 std.log.warn("provisioned cache warmup invalid donor group={d} err={}", .{ merge.donor_group_id, err });
                 continue;
             };
-            if (eligible and self.warmProvisionedGroup(merge.donor_group_id, merge.table_contract.table_name))
+            if (eligible and self.warmProvisionedGroup(merge.donor_group_id, merge.table_contract.table_name, .retained_donor))
                 stats.warmed_group_count += 1;
         }
         self.requestRuntimeStatusRefresh() catch |err| std.log.warn("provisioned cache warmup runtime status refresh deferred err={}", .{err});
@@ -32080,7 +32243,7 @@ pub const DataServer = struct {
         for (snapshot.ranges) |range| {
             if (!all_local and !containsSortedU64(groups, range.group_id)) continue;
             const table = findTableById(snapshot.tables, range.table_id) orelse continue;
-            if (self.warmProvisionedGroup(range.group_id, table.name)) warmed += 1;
+            if (self.warmProvisionedGroup(range.group_id, table.name, .serving)) warmed += 1;
         }
         return warmed;
     }
@@ -32098,8 +32261,17 @@ pub const DataServer = struct {
         return true;
     }
 
-    fn warmProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8) bool {
+    pub fn hasInvalidManifest(self: *const DataServer) bool {
+        return self.manifest_health.degraded();
+    }
+
+    fn warmProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8, role: enum { serving, retained_donor }) bool {
         self.warmExistingProvisionedGroup(group_id, table_name) catch |err| {
+            // Retained merge donors have no serving range to retry.
+            if (role == .serving and err == error.InvalidManifest) {
+                self.manifest_health.record(self.alloc, group_id);
+                self.provisioned_startup_catch_up_dirty.store(true, .release);
+            }
             if (err != error.FileNotFound)
                 std.log.warn("provisioned cache warmup failed table={s} group={d} err={}", .{ table_name, group_id, err });
             return false;
@@ -32142,6 +32314,7 @@ pub const DataServer = struct {
         for (snapshot.ranges, 0..) |range, i| {
             if (!containsSortedU64(local_group_ids, range.group_id)) continue;
             const table_route = tables.get(range.table_id) orelse continue;
+            const manifest_retry = self.manifest_health.needsRetry(range.group_id);
             const table_index = table_route.index;
             const table = snapshot.tables[table_index];
             const route: Route = .{ .group_id = range.group_id, .range_index = i, .table_index = table_index };
@@ -32152,7 +32325,7 @@ pub const DataServer = struct {
                     .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(range.group_id),
                     .ownership_generation = ownership_generation,
                 });
-            } else if (full_scan or dirty_tables.contains(table.name) or containsSortedDeferredStartupCatchUpGroup(deferred_groups, range.group_id)) {
+            } else if (full_scan or manifest_retry or dirty_tables.contains(table.name) or containsSortedDeferredStartupCatchUpGroup(deferred_groups, range.group_id)) {
                 try ordinary.append(self.alloc, route);
             }
         }
@@ -32168,8 +32341,9 @@ pub const DataServer = struct {
 
     fn runProvisionedStartupCatchUp(self: *DataServer) ProvisionedStartupCatchUpStats {
         const started_epoch = self.provisioned_startup_catch_up_epoch.load(.acquire);
+        const untracked_manifest = self.manifest_health.begin();
         const requested_full_scan_epoch = self.provisioned_startup_catch_up_full_scan_epoch.load(.acquire);
-        const full_scan = requested_full_scan_epoch !=
+        const full_scan = untracked_manifest or requested_full_scan_epoch !=
             self.provisioned_startup_catch_up_completed_full_scan_epoch.load(.acquire);
         // Consume the work that launched this pass. Producers only raise this
         // level-triggered bit, so work published while the scan is running
@@ -32229,7 +32403,7 @@ pub const DataServer = struct {
         };
         defer self.alloc.free(retained_deferred_groups);
         @memset(retained_deferred_groups, false);
-        if (!full_scan and deferred_groups.len == 0 and dirty_tables.count() == 0) {
+        if (!full_scan and deferred_groups.len == 0 and dirty_tables.count() == 0 and !self.hasInvalidManifest()) {
             inspection_complete = true;
             return stats;
         }
@@ -32332,7 +32506,10 @@ pub const DataServer = struct {
                     group_id,
                 )) {
                     .attempt => {},
-                    .skip_nonlocal => continue,
+                    .skip_nonlocal => {
+                        self.manifest_health.resolved(group_id);
+                        continue;
+                    },
                     .retry_unknown => {
                         stats.debt_remaining = true;
                         stats.unparked_debt_remaining = true;
@@ -32412,14 +32589,19 @@ pub const DataServer = struct {
                     },
                 }) catch |err| {
                     _ = self.provisioned_startup_catch_up_failed.fetchAdd(1, .monotonic);
+                    if (err == error.InvalidManifest) {
+                        self.manifest_health.record(self.alloc, group_id);
+                    } else {
+                        stats.full_scan_retry_required = true;
+                    }
                     std.log.warn("provisioned startup catch-up failed group={} table={s} err={}", .{ group_id, table.name, err });
                     stats.debt_remaining = true;
                     stats.unparked_debt_remaining = true;
-                    stats.full_scan_retry_required = true;
                     continue;
                 };
             };
             stats.group_count += 1;
+            if (!result.busy and !result.quarantined) self.manifest_health.resolved(group_id);
             if (schema_index_name != null) {
                 const complete = !result.busy and !result.index_repair_pending and !result.index_repair_paused and !result.restore_repair_pending and (!result.had_debt or result.cleared_debt) and !result.terminalDegraded() and (SchemaRepairFence.current(&schema_fence) catch false);
                 const retry_at_ms = if (result.index_repair_retry_at_ms != 0) indexRepairMonotonicDeadlineMs(result.index_repair_retry_at_ms, self.backgroundRealtimeMs(), started_at_ms) else if (result.index_repair_paused or result.terminalDegraded()) started_at_ms +| 30_000 else if (result.busy) started_at_ms +| 100 else 0;
@@ -32525,6 +32707,12 @@ pub const DataServer = struct {
                 self.liveRuntimeWriteSource().clearDeferredStartupCatchUpGroupIfUnchanged(deferred);
             }
         }
+        // Routes cover all local ranges even on targeted passes. Prune
+        // failures for removed groups only if the topology stayed current.
+        if (requested_full_scan_epoch == self.provisioned_startup_catch_up_full_scan_epoch.load(.acquire)) {
+            self.manifest_health.finish(full_scan and !stats.full_scan_retry_required and stats.busy_groups == 0);
+        }
+        if (self.hasInvalidManifest()) stats.debt_remaining = true;
         if (stats.full_scan_retry_required and !full_scan) {
             // An exact retry can graduate into replay/restore/quarantine debt
             // after it acquires the shard. Re-arm broad discovery because the
@@ -34936,6 +35124,7 @@ pub const DataServer = struct {
         remote_metadata.setting_authority_secret = if (setting_authority) |authority| authority.secret else null;
         remote_metadata.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
         remote_metadata.local_node_id = if (cfg.store_registration) |registration| registration.node_id else 0;
+        remote_metadata.sql_snapshot_floor = if (cfg.quorum_ranked_sql) 2 else if (cfg.quepaxa_peer_key != null) 1 else 0;
         errdefer remote_metadata.deinit();
 
         var data_raft_store: ?*raft_engine.core.MemoryStorage = null;
@@ -35113,6 +35302,23 @@ pub const DataServer = struct {
     }
 };
 
+// Proposal routing consults the shard host and write catalog before Raft
+// admission. Select the Raft path with no leader or metadata owner available.
+const RaftAdmissionFixture = struct {
+    fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+        return error.UnexpectedMetadataLookup;
+    }
+
+    fn server(self: *@This()) DataServer {
+        return DataServer.initFromLocalMetadataSources(
+            std.testing.allocator,
+            .{ .replica_root_dir = "." },
+            antfly.public_api.table_catalog.emptyCatalogSource(),
+            .{ .ptr = self, .vtable = &.{ .status = status } },
+        );
+    }
+};
+
 // These tests inspect private apply/admission state and belong to the physical
 // implementation partition, not to both linked test inventories.
 const activation_admission_tests = if (@import("builtin").is_test and implementation_tests_only) struct {
@@ -35211,7 +35417,9 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try bound.validate();
         const source_admit: antfly.db.types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = bound } } };
         try std.testing.expect(onlineMergeRaftBatchRequiresArtifactBarrier(source_admit));
-        var server: DataServer = undefined;
+        var fixture = RaftAdmissionFixture{};
+        var server = fixture.server();
+        defer server.deinit();
         try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, server.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             2,
@@ -36158,6 +36366,7 @@ const RemoteMetadataSource = struct {
     /// Private restore authority is scoped to the actual registered data node.
     /// It is never inferred from an untrusted restore request body.
     local_node_id: u64 = 0,
+    sql_snapshot_floor: u8 = 0,
     // Mutations discover the current leader by trying every configured
     // endpoint. Keep that authority affinity separate from ordinary reads:
     // a successful read from a reachable-but-lagging follower must not steer
@@ -36399,10 +36608,11 @@ const RemoteMetadataSource = struct {
         var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(bounded.cancellation);
         const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = try requestDeadlineOnClock(bounded, self.awakeNs(), 5 * std.time.ns_per_s), .cancellation = &cancellation, .io = self.io };
         var last_error: anyerror = error.ReadUnavailable;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
             try bounded.ensureActive();
             try ensureBudgetActive(budget);
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            const index = endpoints.index(attempt);
             var client = self.metadataClient(alloc);
             const command = client.authorizeSourceScopeIntent(self.base_uris[index], intent, bounded) catch |err| switch (err) {
                 error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.ChangefeedCapabilityUnsupported => {
@@ -36470,24 +36680,34 @@ const RemoteMetadataSource = struct {
         return @intCast(@divTrunc(now_ns, std.time.ns_per_ms));
     }
 
-    fn metadataApiIndexForAttempt(self: *RemoteMetadataSource, attempt: usize) usize {
+    // Take one snapshot per pass. A probe miss or a concurrent request
+    // can move affinity for the next pass without repeating or skipping
+    // peers on the current one. The mutex is never held during I/O.
+    const EndpointOrder = struct {
+        first: usize,
+        count: usize,
+
+        fn index(self: EndpointOrder, attempt: usize) usize {
+            return (self.first + attempt) % self.count;
+        }
+    };
+
+    fn metadataAuthorityOrder(self: *RemoteMetadataSource) EndpointOrder {
         lockAtomic(&self.cache_mutex);
-        const start = self.preferred_authority_uri_index % self.base_uris.len;
-        self.cache_mutex.unlock();
-        return (start + attempt) % self.base_uris.len;
+        defer self.cache_mutex.unlock();
+        return .{ .first = self.preferred_authority_uri_index, .count = self.base_uris.len };
     }
 
-    fn metadataReadApiIndexForAttemptWithBudget(self: *RemoteMetadataSource, attempt: usize, budget: ?antfly.metadata_http_client.RequestBudget) !usize {
+    fn metadataReadOrderWithBudget(self: *RemoteMetadataSource, budget: ?antfly.metadata_http_client.RequestBudget) !EndpointOrder {
         try self.lockWithBudget(&self.cache_mutex, budget);
         defer self.cache_mutex.unlock();
-        return (self.preferred_read_uri_index + attempt) % self.base_uris.len;
+        return .{ .first = self.preferred_read_uri_index, .count = self.base_uris.len };
     }
 
-    fn metadataReadApiIndexForAttempt(self: *RemoteMetadataSource, attempt: usize) usize {
+    fn metadataReadOrder(self: *RemoteMetadataSource) EndpointOrder {
         lockAtomic(&self.cache_mutex);
-        const start = self.preferred_read_uri_index % self.base_uris.len;
-        self.cache_mutex.unlock();
-        return (start + attempt) % self.base_uris.len;
+        defer self.cache_mutex.unlock();
+        return .{ .first = self.preferred_read_uri_index, .count = self.base_uris.len };
     }
 
     fn noteMetadataAuthoritySuccess(self: *RemoteMetadataSource, index: usize) void {
@@ -37264,12 +37484,33 @@ const RemoteMetadataSource = struct {
         return parsed.value;
     }
 
+    // Exercise the actual authorized cast path with a short, independent
+    // budget. The presence of a user-defined cast is immaterial.
+    fn rankedSqlReady(ptr: *anyopaque, a: std.mem.Allocator) !bool {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        const casts = @import("../system_catalog/casts.zig");
+        const request: casts.SnapshotRequest = .{
+            .database = "default",
+            .pair = .{ .source = .{ .scalar = .text }, .target = .{ .scalar = .jsonb } },
+        };
+        const bytes = try self.readSystemCatalog(a, .{
+            .setting_admin = true,
+            .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+        }, .{ .sql_cast_snapshot = request });
+        defer a.free(bytes);
+        const snapshot = try std.json.parseFromSlice(casts.Snapshot, a, bytes, .{});
+        defer snapshot.deinit();
+        try snapshot.value.validate(request);
+        return true;
+    }
+
     fn statusSource(self: *RemoteMetadataSource) antfly.public_api.http_server.StatusSource {
         return .{
             .ptr = self,
             .routing = self.catalogSource().routingSource() catch unreachable,
             .changefeeds = .{ .ptr = self, .read_fn = remoteChangefeedRead, .mutate_fn = remoteChangefeedMutate, .authority_fn = remoteChangefeedAuthority },
             .pg_publications = self.pgPublicationPort(),
+            .ranked_sql_ready = if (self.sql_snapshot_floor != 0) rankedSqlReady else null,
             .vtable = &.{
                 .system_catalog = remoteSystemCatalog,
                 .table_record = remoteTableRecord,
@@ -37352,10 +37593,11 @@ const RemoteMetadataSource = struct {
             .io = self.io,
         };
         var last_error: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
             try request.ensureActive();
             try ensureBudgetActive(budget);
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var client = self.metadataClient(alloc);
             var response = client.fetchRestoreStagingAuthority(self.base_uris[index], authority_request, budget) catch |err| {
                 switch (err) {
@@ -37495,10 +37737,10 @@ const RemoteMetadataSource = struct {
 
     fn withMetadataApiClientBudget(self: *RemoteMetadataSource, comptime T: type, comptime callFn: anytype, ctx: anytype, budget: ?antfly.metadata_http_client.RequestBudget) !T {
         var last_err: anyerror = error.MissingMetadataApi;
-        const start = self.metadataApiIndexForAttempt(0);
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
             try ensureBudgetActive(budget);
-            const index = (start + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             // Reserve a share for every remaining peer. Both discovery and
             // publication consume this same endpoint budget, so one stalled
             // route cannot starve a reachable leader on every worker turn.
@@ -37573,13 +37815,13 @@ const RemoteMetadataSource = struct {
         // Snapshot the starting preference once. Other metadata requests can
         // update affinity while this discovery is in flight; they must not
         // make it skip an endpoint or probe the same endpoint twice.
-        const start_index = self.metadataApiIndexForAttempt(0);
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
             if (request) |control| try control.ensureActive();
             const now_ns = self.awakeNs();
             if (now_ns >= deadline_ns)
                 return replay_proof_error;
-            const index = (start_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             // A slow or unavailable topology endpoint cannot consume the whole
             // mutation budget. Give every remaining endpoint a turn and
             // reserve one share for delivery to the discovered authority.
@@ -37775,9 +38017,10 @@ const RemoteMetadataSource = struct {
         };
         var last_err: anyerror = error.MissingMetadataApi;
         var unsupported_count: usize = 0;
+        const endpoints = self.metadataReadOrder();
         endpoint_attempts: for (0..self.base_uris.len) |attempt| {
             try request.ensureActive();
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             const attempt_now_ns = self.awakeNs();
             if (self.linearizableSnapshotCapabilitySuppressed(index, attempt_now_ns)) {
                 unsupported_count += 1;
@@ -37854,8 +38097,10 @@ const RemoteMetadataSource = struct {
         budget: ?antfly.metadata_http_client.RequestBudget,
     ) !antfly.metadata_api.MetadataHead {
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            try ensureBudgetActive(budget);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -37878,8 +38123,9 @@ const RemoteMetadataSource = struct {
     fn remoteStatus(ptr: *anyopaque) !antfly.metadata_api.MetadataStatus {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataReadOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -37911,9 +38157,10 @@ const RemoteMetadataSource = struct {
 
     fn fetchProvisioningSnapshotForHeadWithBudget(self: *RemoteMetadataSource, expected: antfly.metadata_api.MetadataHead, node_id: u64, budget: antfly.metadata_http_client.RequestBudget) !std.json.Parsed(@import("../metadata/restore_staging.zig").ProvisioningSnapshot) {
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
             try ensureBudgetActive(budget);
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            const index = endpoints.index(attempt);
             var client = self.metadataClient(self.alloc);
             var parsed = client.fetchProvisioningSnapshot(self.base_uris[index], node_id, budget) catch |err| {
                 if (err == error.UnsupportedOperation) return err;
@@ -37998,8 +38245,10 @@ const RemoteMetadataSource = struct {
 
     fn fetchSnapshotRemoteViewWithBudget(self: *RemoteMetadataSource, expected_head: antfly.metadata_api.MetadataHead, budget: ?antfly.metadata_http_client.RequestBudget, view: ControlView) !antfly.metadata_api.AdminSnapshot {
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         for (0..self.base_uris.len) |attempt| {
-            const index = try self.metadataReadApiIndexForAttemptWithBudget(attempt, budget);
+            try ensureBudgetActive(budget);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -38380,13 +38629,13 @@ const RemoteMetadataSource = struct {
     fn fetchAuthoritativeRoutingToken(self: *RemoteMetadataSource, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !?antfly.metadata_api.CatalogRoutingChangeToken {
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         const end = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        const first_index = try self.metadataReadApiIndexForAttemptWithBudget(0, .{ .deadline_ns = end, .io = self.io, .cancellation = &signal });
+        const endpoints = try self.metadataReadOrderWithBudget(.{ .deadline_ns = end, .io = self.io, .cancellation = &signal });
         var last_err: anyerror = error.MissingMetadataApi;
         var unsupported = false;
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
             const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), end, self.base_uris.len - attempt), .io = self.io, .cancellation = &signal };
-            const index = (first_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var client = self.metadataClient(arena.allocator());
@@ -38607,12 +38856,12 @@ const RemoteMetadataSource = struct {
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         const deadline_ns = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
         const outer_budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = deadline_ns, .io = self.io, .cancellation = &signal };
-        const first_index = try self.metadataReadApiIndexForAttemptWithBudget(0, outer_budget);
+        const endpoints = try self.metadataReadOrderWithBudget(outer_budget);
         var last_err: anyerror = error.MissingMetadataApi;
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return if (err == error.Cancelled or err == error.Canceled) error.Canceled else error.CatalogRoutingSnapshotTimeout;
-            const index = (first_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline_ns, self.base_uris.len - attempt), .io = self.io, .cancellation = &signal };
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
@@ -38657,7 +38906,7 @@ const RemoteMetadataSource = struct {
         const incarnation = head.metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
         var input = unbound;
         input.bind(head.metadata_group_id, incarnation);
-        const first = try self.metadataReadApiIndexForAttemptWithBudget(0, budget);
+        const endpoints = try self.metadataReadOrderWithBudget(budget);
         var last_error: anyerror = error.MissingMetadataApi;
         // A mutation gets exactly one selected peer. An unknown outcome must
         // return to the durable owner for reconciliation, never peer failover.
@@ -38665,7 +38914,7 @@ const RemoteMetadataSource = struct {
         for (0..attempts) |attempt| {
             try request.ensureActive();
             try ensureBudgetActive(budget);
-            const index = (first + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             var attempt_request = request;
             if (!mutation) attempt_request.deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), request.deadline_ns.?, attempts - attempt);
             var client = self.metadataClient(a);
@@ -38780,9 +39029,10 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| .{ .deadline_ns = deadline, .io = self.io } else null;
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
         for (0..self.base_uris.len) |attempt| {
             ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             const budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt), .io = self.io } else null;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
@@ -38860,12 +39110,12 @@ const RemoteMetadataSource = struct {
         defer legacy_endpoints.deinit(self.alloc);
         // Other requests may update shared affinity while this one probes.
         // Pin this request's order so each endpoint gets exactly one turn.
-        const start_index = self.metadataReadApiIndexForAttemptWithBudget(0, outer_budget) catch |err|
+        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch |err|
             return normalizeCatalogRoutingSnapshotError(err);
         for (0..self.base_uris.len) |attempt| {
             try budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
-            const index = (start_index + attempt) % self.base_uris.len;
+            const index = endpoints.index(attempt);
             const attempt_budget: antfly.metadata_http_client.RequestBudget = .{
                 .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt + legacy_endpoints.items.len),
                 .io = self.io,
@@ -38967,10 +39217,11 @@ const RemoteMetadataSource = struct {
         else
             null;
         var last_err: anyerror = error.MissingMetadataApi;
+        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
-            const index = self.metadataReadApiIndexForAttemptWithBudget(attempt, outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
+            const index = endpoints.index(attempt);
             const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| blk: {
                 const now_ns = self.awakeNs();
                 break :blk .{ .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline, self.base_uris.len - attempt), .io = self.io, .cancellation = &signal };
@@ -39337,7 +39588,7 @@ const RemoteMetadataSource = struct {
         const probe_deadline_ns = catalogRoutingProbeDeadline(now_ns, deadline_ns, probe_interval_ns);
         const final_probe = probe_deadline_ns == deadline_ns;
         const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = probe_deadline_ns, .io = self.io };
-        const index = self.metadataReadApiIndexForAttempt(0);
+        const index = self.metadataReadOrder().first;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var metadata_client = self.metadataClient(arena.allocator());
@@ -39401,10 +39652,11 @@ const RemoteMetadataSource = struct {
         const request = antfly.metadata_api.CatalogRouteResolveRequest{ .query = routeQueryForWire(table_name, query) };
         var legacy_count: usize = 0;
         var incompatible_count: usize = 0;
+        const endpoints = self.metadataReadOrderWithBudget(.{ .deadline_ns = deadline_ns, .io = self.io }) catch return .timed_out;
         for (0..self.base_uris.len) |attempt| {
             const now_ns = self.awakeNs();
             if (now_ns >= deadline_ns) return .timed_out;
-            const index = self.metadataReadApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             const budget = antfly.metadata_http_client.RequestBudget{
                 .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline_ns, self.base_uris.len - attempt),
                 .io = self.io,
@@ -39557,8 +39809,9 @@ const RemoteMetadataSource = struct {
     ) !bool {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.NotLeader;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -39578,8 +39831,9 @@ const RemoteMetadataSource = struct {
     ) !bool {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.NotLeader;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -39599,8 +39853,9 @@ const RemoteMetadataSource = struct {
     ) !antfly.metadata_api.CatalogGroupRetirementValidation {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         var last_err: anyerror = error.NotLeader;
+        const endpoints = self.metadataAuthorityOrder();
         for (0..self.base_uris.len) |attempt| {
-            const index = self.metadataApiIndexForAttempt(attempt);
+            const index = endpoints.index(attempt);
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
@@ -39630,13 +39885,13 @@ const RemoteMetadataSource = struct {
         // Pin the endpoint order for each pass. Concurrent successful calls
         // may change affinity, but must not cause this read to skip a peer.
         while (true) {
-            const first = self.metadataApiIndexForAttempt(0);
+            const endpoints = self.metadataAuthorityOrder();
             var terminal_error: ?anyerror = null;
             for (0..self.base_uris.len) |attempt| {
                 try request.ensureActive();
                 const remaining_ns = deadline -| self.awakeNs();
                 if (remaining_ns == 0) return error.DeadlineExceeded;
-                const index = (first + attempt) % self.base_uris.len;
+                const index = endpoints.index(attempt);
                 var client = self.metadataClient(alloc);
                 var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
                 const attempt_ms: u32 = @intCast(@min(
@@ -39644,6 +39899,12 @@ const RemoteMetadataSource = struct {
                     @max(1, remaining_ns / std.time.ns_per_ms),
                 ));
                 const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
+                    // Legacy selectors and an unavailable capability proof
+                    // both pause this read. Neither is a DDL admission result.
+                    if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability()) switch (err) {
+                        error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return error.SqlStatementReadUnavailable,
+                        else => {},
+                    };
                     // The coordinator can retry this optional selector as a
                     // plain read. Preserve its remaining budget for that read.
                     if (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) switch (err) {
@@ -39678,6 +39939,10 @@ const RemoteMetadataSource = struct {
                     terminal_error = err;
                     continue;
                 };
+                // A predecessor may answer locally without checking its peers.
+                // A successful body alone cannot qualify the read on QuePaxa.
+                if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability() and read.sql_snapshot_version < self.sql_snapshot_floor)
+                    return error.SqlStatementReadUnavailable;
                 self.noteMetadataAuthoritySuccess(index);
                 if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
                 return read.body;
@@ -40562,99 +40827,7 @@ const RemoteMetadataSource = struct {
     }
 };
 
-const OwnedRestoreProgressSync = struct {
-    upserts: []antfly.metadata.table_manager.RestoreProgressRecord,
-    removals: []antfly.metadata.table_manager.RestoreProgressIdentity,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        alloc.free(self.upserts);
-        alloc.free(self.removals);
-        self.* = undefined;
-    }
-};
-
-fn restoreProgressIdentity(
-    record: antfly.metadata.table_manager.RestoreProgressRecord,
-) antfly.metadata.table_manager.RestoreProgressIdentity {
-    return .{
-        .table_id = record.table_id,
-        .node_id = record.node_id,
-        .group_id = record.group_id,
-    };
-}
-
-fn deriveRestoreProgressSync(
-    alloc: std.mem.Allocator,
-    local_node_id: u64,
-    local: []const antfly.metadata.table_manager.RestoreProgressRecord,
-    projected: []const antfly.metadata.table_manager.RestoreProgressRecord,
-) !OwnedRestoreProgressSync {
-    const Identity = antfly.metadata.table_manager.RestoreProgressIdentity;
-    var projected_by_identity = std.AutoHashMapUnmanaged(Identity, usize).empty;
-    defer projected_by_identity.deinit(alloc);
-    var projected_local_count: usize = 0;
-    for (projected) |record| {
-        if (record.node_id == local_node_id) projected_local_count += 1;
-    }
-    try projected_by_identity.ensureTotalCapacity(alloc, @intCast(projected_local_count));
-    for (projected, 0..) |record, index| {
-        if (record.node_id != local_node_id) continue;
-        const entry = projected_by_identity.getOrPutAssumeCapacity(restoreProgressIdentity(record));
-        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
-        entry.value_ptr.* = index;
-    }
-
-    var local_identities = std.AutoHashMapUnmanaged(Identity, void).empty;
-    defer local_identities.deinit(alloc);
-    try local_identities.ensureTotalCapacity(alloc, @intCast(local.len));
-    var upserts = std.ArrayListUnmanaged(antfly.metadata.table_manager.RestoreProgressRecord).empty;
-    errdefer upserts.deinit(alloc);
-    try upserts.ensureTotalCapacity(alloc, local.len);
-    for (local) |record| {
-        const identity = restoreProgressIdentity(record);
-        const entry = local_identities.getOrPutAssumeCapacity(identity);
-        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
-        const unchanged = if (projected_by_identity.get(identity)) |index|
-            restoreProgressEquivalent(projected[index], record)
-        else
-            false;
-        if (!unchanged) upserts.appendAssumeCapacity(record);
-    }
-
-    // Once metadata clears a restore intent, the durable local marker is
-    // intentionally absent from the next collection. Retire the former
-    // observation as well; otherwise completed distributed restores leak one
-    // replicated progress row per placement forever.
-    var removals = std.ArrayListUnmanaged(Identity).empty;
-    errdefer removals.deinit(alloc);
-    try removals.ensureTotalCapacity(alloc, projected_by_identity.count());
-    for (projected) |record| {
-        if (record.node_id != local_node_id) continue;
-        const identity = restoreProgressIdentity(record);
-        if (!local_identities.contains(identity)) removals.appendAssumeCapacity(identity);
-    }
-    const owned_upserts = try upserts.toOwnedSlice(alloc);
-    errdefer alloc.free(owned_upserts);
-    const owned_removals = try removals.toOwnedSlice(alloc);
-    return .{ .upserts = owned_upserts, .removals = owned_removals };
-}
-
-fn restoreProgressEquivalent(
-    left: antfly.metadata.table_manager.RestoreProgressRecord,
-    right: antfly.metadata.table_manager.RestoreProgressRecord,
-) bool {
-    return std.mem.eql(u8, left.backup_id, right.backup_id) and
-        std.mem.eql(u8, left.artifact_backup_id, right.artifact_backup_id) and
-        std.mem.eql(u8, left.location, right.location) and
-        std.mem.eql(u8, left.snapshot_path, right.snapshot_path) and
-        std.mem.eql(u8, left.artifact_sha256, right.artifact_sha256) and
-        left.native_manifest_size_bytes == right.native_manifest_size_bytes and
-        std.mem.eql(u8, left.native_manifest_sha256, right.native_manifest_sha256) and
-        left.primary_restored == right.primary_restored and
-        left.runtime_repair_complete == right.runtime_repair_complete and
-        std.mem.eql(u8, left.phase, right.phase) and
-        std.mem.eql(u8, left.last_error, right.last_error);
-}
+const deriveRestoreProgressSync = antfly.metadata.table_manager.deriveRestoreProgressSync;
 
 fn remoteTableLifecycleMatches(
     snapshot: *const antfly.metadata_api.AdminSnapshot,
@@ -42994,6 +43167,7 @@ pub fn runFromIterator(
     else
         null;
     defer if (return_authorizations) |*owned| owned.deinit();
+    if (cli.quorum_ranked_sql and !cli.quepaxa_data) return error.InvalidConfiguration;
     const quepaxa_peer_key: ?[32]u8 = if (cli.quepaxa_data or cli.stage_raft_return != null) blk: {
         const encoded = (try resolveTrustedPrincipalConfigValue(alloc, if (secret_store_initialized) &secret_store else null, "antfly.quepaxa.peer_key")) orelse return error.MissingQuePaxaPeerKey;
         defer {
@@ -43166,6 +43340,10 @@ pub fn runFromIterator(
         if (secret_store_initialized) &secret_store else null,
     );
     defer if (trusted_principal_issuer) |value| alloc.free(value);
+    if (loaded_config) |cfg| {
+        if (cfg.tenant_isolation != null and (!auth_enabled or trusted_principal_secret == null or trusted_principal_secret.?.len < 32 or
+            trusted_principal_issuer == null or trusted_principal_issuer.?.len == 0 or internal_service_rollout_mode == .migration)) return error.InvalidConfig;
+    }
     var sql_preparation_authority = try antfly.common.sql_preparation_authority_config.loadRuntime(alloc, setup_io.io(), if (secret_store_initialized) &secret_store else null, false);
     defer if (sql_preparation_authority) |*authority| authority.deinit(alloc);
 
@@ -43206,6 +43384,7 @@ pub fn runFromIterator(
         .bind_port = cli.bind_port orelse 0,
         .raft_bind_host = cli.raft_bind_host orelse "127.0.0.1",
         .raft_bind_port = cli.raft_bind_port orelse 0,
+        .quorum_ranked_sql = cli.quorum_ranked_sql,
         .quepaxa_peer_key = if (cli.quepaxa_data) quepaxa_peer_key else null,
         .data_raft_listener_external = cli.stage_raft_return != null,
         .native_raft_returns = if (return_authorizations) |owned| owned.entries else &.{},
@@ -43341,7 +43520,7 @@ pub fn runFromIterator(
     // Owner close joins recovery callbacks that can still propose through
     // data-Raft. Drain them while the progress driver and its wake target are
     // alive; the earlier DataServer deinit remains the final resource owner.
-    defer data_server.quiesceExternalProviderUsersWithDeadline(supervisor.deadline()) catch |err| {
+    defer data_server.quiesceProviderTracked(supervisor.deadline(), &supervisor) catch |err| {
         std.log.err("data server provider shutdown barrier failed err={s}", .{@errorName(err)});
         @panic("data server provider shutdown barrier failed");
     };
@@ -43529,6 +43708,10 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         if (std.mem.eql(u8, arg, "--stage-raft-return")) {
             if (cfg.stage_raft_return != null) return error.InvalidArguments;
             cfg.stage_raft_return = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--quorum-ranked-sql")) {
+            cfg.quorum_ranked_sql = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--quepaxa-data")) {
@@ -43860,6 +44043,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --node-id <id>                 Register this split data process as metadata node <id>
         \\  --store-id <id>                Register this split data process as metadata store <id>
         \\  --quepaxa-data                 Serve assigned QuePaxa table replicas
+        \\  --quorum-ranked-sql             Require activated QuePaxa catalog snapshots
         \\  --raft-return-authorizations <path>  Read approved native Raft return plans
         \\  --stage-raft-return <dir>      Stage the signed return offline and exit
         \\  --store-role <role>            Registered store role (default: data)
@@ -46251,6 +46435,13 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime !linked_storage)
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
 
+    // Isolate speculative warmup from the independent startup scan. A cold
+    // inspection can legitimately keep an owner when storage reports busy.
+    // Start with no outstanding scan, then request one after the first read.
+    if (comptime linked_storage) server.provisioned_startup_catch_up_completed_full_scan_epoch.store(
+        server.provisioned_startup_catch_up_full_scan_epoch.load(.acquire),
+        .release,
+    );
     try server.requestProvisionedCacheWarmup();
     server.drainDataServerBackgroundJobs();
 
@@ -46260,9 +46451,9 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
         const owner_cache = owner_source.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-        // Startup catch-up inspects this cold group once. The
-        // speculative warmup must never open its writable owner.
-        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_completed.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
     } else {
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
@@ -46281,9 +46472,6 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
     }
 
-    // Closing the transient catch-up owner can invalidate the first status.
-    // Observe the next refresh after that lifecycle change.
-    if (comptime linked_storage) try server.requestRuntimeStatusRefresh();
     var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) orelse return error.MissingWarmupRuntimeStatus;
     defer snapshot_statuses.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
@@ -46309,7 +46497,14 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
         const owner_cache = owner_source.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+
+        try server.requestProvisionedStartupCatchUpNow();
+        server.drainDataServerBackgroundJobs();
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_failed.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
+        try std.testing.expectEqual(owner_cache.miss_count, owner_source.cacheStats().miss_count);
     } else {
         const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
@@ -46325,7 +46520,7 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime linked_storage) {
         const owner_cache = server.kernel_owner_source.?.cacheStats();
         try std.testing.expect(owner_cache.hit_count > hits_before_batch);
-        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
     } else {
         const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
@@ -49216,6 +49411,7 @@ fn consumerTests() type {
                 error.AddressUnavailable,
                 error.TemporaryNameServerFailure,
                 error.NameServerFailure,
+                error.UnknownHostName,
                 error.NotListening,
             }) |err| {
                 try std.testing.expect(isHotStandbyStandbyUpstreamTransportError(err));
@@ -49262,6 +49458,7 @@ fn consumerTests() type {
                 error.AddressUnavailable,
                 error.TemporaryNameServerFailure,
                 error.NameServerFailure,
+                error.UnknownHostName,
                 error.NotListening,
             }) |err| {
                 try std.testing.expect(isRetryableControlPlaneTransportError(err));
@@ -49878,6 +50075,41 @@ fn consumerTests() type {
             var topology = try PlacementTopologyIndex.init(std.testing.allocator, &partial);
             defer topology.deinit();
             try std.testing.expect(topology.initialVoters(704) == null);
+        }
+
+        test "context maintenance catalog capture shares the sweep deadline and never blocks on legacy readers" {
+            const catalog = antfly.public_api.table_catalog;
+            const Probe = struct {
+                deadline: ?u64 = null,
+
+                fn admin(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    return error.UnexpectedUnboundedRead;
+                }
+                fn bounded(raw: *anyopaque, budget: catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.deadline = budget.deadline_ns;
+                    return error.Timeout;
+                }
+                fn free(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {
+                    unreachable;
+                }
+            };
+            var probe = Probe{};
+            var source = catalog.CatalogSource{
+                .ptr = &probe,
+                .vtable = &.{ .admin_snapshot = Probe.admin, .free_admin_snapshot = Probe.free },
+            };
+            const deadline = source.budget(null).nowNs() +| 10 * std.time.ns_per_s;
+            var reader = DataServer.ContextTableRead{ .catalog = source, .deadline_ns = deadline };
+            try std.testing.expectError(error.CatalogRoutingUnavailable, reader.read(std.testing.allocator));
+            source.vtable = &.{
+                .admin_snapshot = Probe.admin,
+                .admin_snapshot_with_budget = Probe.bounded,
+                .free_admin_snapshot = Probe.free,
+            };
+            reader.catalog = source;
+            try std.testing.expectError(error.Timeout, reader.read(std.testing.allocator));
+            try std.testing.expectEqual(deadline, probe.deadline.?);
         }
 
         test "restore progress synchronization derives linear-time exact delta" {
@@ -54126,6 +54358,20 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 2), targeted.len);
             try std.testing.expectEqual(@as(u64, 11), targeted[0].group_id);
             try std.testing.expectEqual(@as(u64, 33), targeted[1].group_id);
+            // With no other work pending, retry just the failed shard.
+            defer server.manifest_health.deinit(alloc);
+            server.manifest_health.record(alloc, 22);
+            try std.testing.expect(!server.manifest_health.begin());
+            var clean = queue.take();
+            defer clean.deinit(alloc);
+            const retry = try server.collectStartupCatchUpRoutes(snapshot, &.{ 11, 22, 33 }, deferred[0..0], &clean, false, 0);
+            defer alloc.free(retry);
+            try std.testing.expectEqual(@as(usize, 1), retry.len);
+            try std.testing.expectEqual(@as(u64, 22), retry[0].group_id);
+            server.manifest_health.resolved(22);
+            server.manifest_health.finish(false);
+            try std.testing.expect(!server.hasInvalidManifest());
+
             const broad = try server.collectStartupCatchUpRoutes(snapshot, &.{ 11, 22, 33 }, &deferred, &dirty, true, 0);
             defer alloc.free(broad);
             try std.testing.expectEqual(@as(usize, 3), broad.len);
@@ -58703,9 +58949,11 @@ fn consumerTests() type {
             var mixed = request;
             mixed.writes = &.{.{ .key = "row", .value = "{}" }};
             try std.testing.expectEqual(data_raft_batch.index_owner_control_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, mixed));
-            // This rejection must happen before consulting any host, leader,
+            // This rejection must happen before consulting any Raft host, leader,
             // protocol activation cache or remote metadata state.
-            var server: DataServer = undefined;
+            var fixture = RaftAdmissionFixture{};
+            var server = fixture.server();
+            defer server.deinit();
             for ([_]antfly.db.types.BatchRequest{ request, mixed }) |batch_request| {
                 try std.testing.expectError(error.UnsupportedNativeIndexOwner, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", batch_request, .{ .discovery = .cached }, 0));
             }
@@ -61182,6 +61430,42 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, admin_status.body, "\"replication_failures_total\":1") != null);
         }
 
+        test "data runtime lsm maintenance shutdown signals every producer before blocking joins" {
+            const alloc = std.testing.allocator;
+            const catalog = antfly.public_api.table_catalog.emptyCatalogSource();
+            var server: DataServer = .{
+                .alloc = alloc,
+                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
+                .read_source = antfly.public_api.ProvisionedTableReadSource.init("", catalog, antfly.raft.read_gate.alreadyReadSafeBarrier()),
+                .write_source = antfly.public_api.ProvisionedTableWriteSource.init("", catalog),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.deinit();
+            // Hold the first worker join open. A serial stop-and-join loop
+            // cannot reach the repair, transition or maintenance signals.
+            const thread = blk: {
+                lockAtomic(&server.store_report_worker_mutex);
+                errdefer server.store_report_worker_mutex.unlock();
+                break :blk try std.Thread.spawn(.{ .stack_size = 16 * 1024 * 1024 }, DataServer.quiesceBackgroundWork, .{&server});
+            };
+            const deadline = platform_time.monotonicNs() + 2 * std.time.ns_per_s;
+            while (!server.lsm_maintenance_wake.load(.acquire) and platform_time.monotonicNs() < deadline)
+                platform_time.sleepNs(std.time.ns_per_ms);
+            const signalled = server.background_jobs_shutdown.load(.acquire) and
+                server.provisioned_index_repair_shutdown.load(.acquire) and
+                server.replicated_transition_action_shutdown.load(.acquire) and
+                server.store_report_cancellation.isCancelled() and
+                server.lsm_maintenance_stop.load(.acquire) and
+                server.lsm_maintenance_wake.load(.acquire);
+            server.store_report_worker_mutex.unlock();
+            thread.join();
+            try std.testing.expect(signalled);
+            try std.testing.expect(server.background_work_quiesced);
+        }
+
         test "data runtime lsm maintenance shutdown releases the reservation before posting repair" {
             const alloc = std.testing.allocator;
             const catalog = antfly.public_api.table_catalog.emptyCatalogSource();
@@ -61271,6 +61555,12 @@ fn consumerTests() type {
             // starve the separately-accounted exact-vector readiness lane.
             server.vector_block_maintenance_next_eligible_ns.store(101, .release);
             try std.testing.expect(server.resourcePressureDefersMaintenanceWake(100));
+            const manager = &server.provisioned_storage.resource_manager;
+            manager.post_ingest_reclaim = true;
+            manager.foreground_write_quiet_until_ns.store(1, .release);
+            try std.testing.expect(!server.resourcePressureDefersMaintenanceWake(100));
+            _ = manager.trimAfterIngest();
+            try std.testing.expect(server.resourcePressureDefersMaintenanceWake(100));
             server.vector_block_maintenance_next_eligible_ns.store(100, .release);
             try std.testing.expect(!server.resourcePressureDefersMaintenanceWake(100));
 
@@ -61286,7 +61576,21 @@ fn consumerTests() type {
                 if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
                 try std.testing.io.sleep(.fromMilliseconds(1), .awake);
             }
+            // Standalone stops physical maintenance before joining HTTP
+            // and background owners. No producer needs to finish another
+            // checkpoint to let an idle publication consumer exit.
+            server.stopPhysicalMaintenance();
+            const stop_deadline = platform_time.monotonicNs() +| 2 * std.time.ns_per_s;
+            while (!server.publication_exit_test.load(.acquire)) {
+                if (platform_time.monotonicNs() >= stop_deadline) return error.PublicationStillWaitingAfterPhysicalStop;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
             server.stopLsmMaintenanceBackground();
+            try std.testing.expect(server.lsm_maintenance_future == null);
+            try std.testing.expect(server.dense_publication_future == null);
+            // A requester can pass the outer stop check and reach the
+            // worker mutex only after the previous futures were joined.
+            try server.startLsmMaintenanceWorker();
             try std.testing.expect(server.lsm_maintenance_future == null);
             try std.testing.expect(server.dense_publication_future == null);
             try std.testing.expect(server.maintenance_worker_lease != null);
@@ -61855,48 +62159,34 @@ fn consumerTests() type {
             const second_reader = try source.acquireControlReadGeneration(.{});
             try std.testing.expect(retained == second_reader);
             second_reader.release();
-            var server: DataServer = undefined;
-            server.data_raft = null;
-            server.backend_runtime = backend_runtime.ptr();
+            var server = DataServer.initFromLocalMetadataSources(
+                alloc,
+                .{ .replica_root_dir = ".", .backend_runtime = backend_runtime.ptr() },
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                source.statusSource(),
+            );
+            defer server.deinit();
             server.remote_metadata = &source;
+            defer server.remote_metadata = null; // Borrowed from this test.
             const forwarding_clone_count = source.test_faults.snapshot_result_clones;
             // The production preflight only needs peer freshness and a control
             // wake. A host sentinel is never dereferenced by this path.
             var host_sentinel: antfly.raft.ManagedHttpHostService = undefined;
             server.data_raft = &host_sentinel;
-            server.data_raft_metadata_sync_requested = .init(false);
-            // `refreshDataRaftMetadataForBatchWithBudget` builds its own
-            // routing clock from `self.dataRaftIo()`, which is null here
-            // (backend_runtime is never set in this test) and so checks the
-            // deadline against `platform_time.monotonicNs()` -- a different
-            // clock, on a different epoch, than `source.io`'s "awake" clock
-            // that `source.awakeNs()` reads. A deadline computed from one
-            // and checked against the other is not "too tight under load",
-            // it is simply wrong on every run; only widening the budget
-            // happened to mask it when the two epochs started close
-            // together. This call means to test success, not timing, so
-            // give it a deadline that cannot expire under either clock
-            // instead of trying to translate between them.
-            try server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), null);
+            defer server.data_raft = null;
+            const deadline = server.dataRaftMonotonicNs() + std.time.ns_per_s;
+            try server.refreshDataRaftMetadataForBatchWithBudget(deadline, null);
             try std.testing.expect(server.data_raft_metadata_sync_requested.load(.acquire));
             try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
             server.data_raft_metadata_sync_requested.store(false, .release);
             try std.testing.expectError(error.Timeout, server.refreshDataRaftMetadataForBatchWithBudget(0, null));
             var canceled_preflight: antfly.raft.transport.http_common.RequestCancellation = .{};
             canceled_preflight.cancel();
-            // Cancellation is checked before the deadline (RouteBudget.check),
-            // so the clock mismatch above cannot mask this assertion -- but
-            // use the same non-expiring deadline for consistency with the
-            // success case above.
-            try std.testing.expectError(error.Cancelled, server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), &canceled_preflight));
+            try std.testing.expectError(error.Cancelled, server.refreshDataRaftMetadataForBatchWithBudget(deadline, &canceled_preflight));
             try std.testing.expect(!server.data_raft_metadata_sync_requested.load(.acquire));
             server.data_raft = null;
             for ([_]DataRaftMutationDiscovery{ .catalog, .cached }) |discovery| {
-                // Same clock mismatch as above: dataApiUriForNode ->
-                // acquireDataForwardingPeers also builds its routing clock
-                // from self.dataRaftIo() (null, backend_runtime unset), not
-                // source.io.
-                const endpoint = (try server.dataApiUriForNode(alloc, 2, .{ .discovery = discovery }, std.math.maxInt(u64))).?;
+                const endpoint = (try server.dataApiUriForNode(alloc, 2, .{ .discovery = discovery }, deadline)).?;
                 defer alloc.free(endpoint);
                 try std.testing.expectEqualStrings("http://new", endpoint);
                 try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
@@ -62843,6 +63133,52 @@ fn consumerTests() type {
             try std.testing.expectEqualSlices(usize, &[_]usize{9}, leaderless_discovery.fallbacks());
         }
 
+        test "remote metadata source pins read affinity for a whole pass" {
+            const a = std.testing.allocator;
+            const Stub = struct {
+                source: *RemoteMetadataSource = undefined,
+                calls: [2]usize = .{ 0, 0 },
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const first = std.mem.startsWith(u8, req.uri, "http://first.invalid/");
+                    self.calls[@intFromBool(!first)] += 1;
+                    const incarnation = "11111111111111111111111111111111".*;
+                    if (std.mem.endsWith(u8, req.uri, antfly.metadata_http_routes.Routes.head)) {
+                        if (first) {
+                            // A concurrent success moved the shared cursor while
+                            // this read lost its connection to a restarting peer.
+                            self.source.noteMetadataReadSuccess(1);
+                            return error.InvalidResponse;
+                        }
+                        const head: antfly.metadata_api.MetadataHead = .{ .metadata_group_id = 9, .metadata_incarnation = incarnation, .metadata_epoch = 7 };
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, head, .{}) };
+                    }
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, antfly.metadata_http_routes.Routes.internal_await_route));
+                    const reply: antfly.metadata_api.CatalogRouteResolveResult = .{
+                        .disposition = if (first) .timed_out else .not_found,
+                        .token = .{ .metadata_group_id = 9, .metadata_incarnation = incarnation, .revision = 7 },
+                    };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, reply, .{}) };
+                }
+            };
+            var stub: Stub = .{};
+            const executor: antfly.common.http.RequestExecutor = .{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } };
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://first.invalid", "http://second.invalid" }, &.{executor}, std.Io.Threaded.global_single_threaded.io());
+            defer source.deinit();
+            stub.source = &source;
+            for (source.routing_protocol_states) |*state| state.* = .{ .protocol = .compact_v2, .checked_at_ns = source.awakeNs() };
+            // A timeout moves affinity for future reads only. The second
+            // peer's authoritative miss must still reach this caller.
+            const result = try source.awaitRemoteRoute(a, "orders", .table, source.awakeNs() + std.time.ns_per_s, std.time.ns_per_ms, .linearizable);
+            try std.testing.expect(result == .publication_not_observed);
+            try std.testing.expectEqual([_]usize{ 1, 1 }, stub.calls);
+            source.noteMetadataReadSuccess(0);
+            const head = try source.fetchRemoteHead(null);
+            try std.testing.expectEqual(7, head.metadata_epoch);
+            try std.testing.expectEqual([_]usize{ 2, 2 }, stub.calls);
+        }
+
         test "remote metadata source retains mutation authority across cache invalidation" {
             var backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(std.testing.allocator, .{});
             defer backend_runtime.deinit();
@@ -62854,20 +63190,20 @@ fn consumerTests() type {
             defer source.deinit();
 
             source.noteMetadataAuthoritySuccess(2);
-            try std.testing.expectEqual(@as(usize, 2), source.metadataApiIndexForAttempt(0));
-            try std.testing.expectEqual(@as(usize, 2), source.metadataReadApiIndexForAttempt(0));
-            try std.testing.expectEqual(@as(usize, 0), source.metadataApiIndexForAttempt(1));
-            try std.testing.expectEqual(@as(usize, 1), source.metadataApiIndexForAttempt(2));
+            try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
+            try std.testing.expectEqual(@as(usize, 2), source.metadataReadOrder().first);
+            try std.testing.expectEqual(@as(usize, 0), source.metadataAuthorityOrder().index(1));
+            try std.testing.expectEqual(@as(usize, 1), source.metadataAuthorityOrder().index(2));
 
             source.cached_head = .{ .metadata_group_id = 9, .metadata_epoch = 17 };
             source.invalidateCache();
             try std.testing.expectEqual(@as(u64, 1), source.snapshot_fence_generation);
-            try std.testing.expectEqual(@as(usize, 2), source.metadataApiIndexForAttempt(0));
+            try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
             try std.testing.expect(source.statusSource().vtable.linearizable_snapshot != null);
 
             source.noteMetadataReadSuccess(1);
-            try std.testing.expectEqual(@as(usize, 2), source.metadataApiIndexForAttempt(0));
-            try std.testing.expectEqual(@as(usize, 1), source.metadataReadApiIndexForAttempt(0));
+            try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
+            try std.testing.expectEqual(@as(usize, 1), source.metadataReadOrder().first);
         }
 
         test "remote metadata snapshot refresh waiters share publication and retain their budgets" {
@@ -66434,6 +66770,9 @@ fn implementationTests() type {
             defer alloc.free(replica_root_dir);
 
             var vopr_io = try @import("vopr").vopr_io.VoprIo.init(.{
+                // A rebase runs the signed catalog read on the report worker's
+                // stack, including the HTTP executor and grant verification.
+                .tasks = .{ .stack_size = thread_config.minimum_partitioned_stack_size },
                 .required = .of(&.{ .clock_read, .synchronization }),
                 .monotonic_ns = 100 * 365 * 24 * 60 * 60 * std.time.ns_per_s,
             });
@@ -66455,6 +66794,8 @@ fn implementationTests() type {
                 update_probes: usize = 0,
                 fallback_reports: usize = 0,
                 stall_report: bool = false,
+                reject_update: bool = false,
+                denied_basis_reads: usize = 0,
                 stall_uri: ?[]const u8 = null,
                 stall_head: bool = true,
 
@@ -66490,6 +66831,18 @@ fn implementationTests() type {
                     try std.testing.expectEqual(antfly.common.http.Method.POST, request.method);
                     const timeout_ms = request.timeout_ms orelse return error.UnboundedStoreReport;
                     try std.testing.expect(timeout_ms <= 2000);
+                    if (std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog")) {
+                        const authority = @import("../system_catalog/setting_authority.zig");
+                        try std.testing.expect(self.reject_update);
+                        try std.testing.expect(std.mem.indexOf(u8, request.body, "store_report_basis") != null);
+                        try std.testing.expect(request.header(internal_service_auth.header_name) != null);
+                        const grant = request.header(authority.header_name) orelse return error.MissingGrant;
+                        const now = @divFloor(platform_time.realtimeNs(), std.time.ns_per_s);
+                        try authority.verify("new-root", "cluster", .admin, request.body, @intCast(now), grant);
+                        try std.testing.expectError(error.Forbidden, authority.verify("old-root", "cluster", .admin, request.body, @intCast(now), grant));
+                        self.denied_basis_reads += 1;
+                        return .{ .status = 403, .body = try response_alloc.dupe(u8, "invalid setting authority grant") };
+                    }
                     if (self.stall_report) {
                         self.vopr_io.monotonic_ns += @as(i96, timeout_ms) * std.time.ns_per_ms;
                         return error.Timeout;
@@ -66502,6 +66855,7 @@ fn implementationTests() type {
                     }
                     try std.testing.expect(std.mem.endsWith(u8, request.uri, "/status/update"));
                     self.update_probes += 1;
+                    if (self.reject_update) return .{ .status = 409, .body = try response_alloc.dupe(u8, "base mismatch") };
                     if (!self.updates_supported) return .{ .status = 404, .body = try response_alloc.dupe(u8, "unsupported") };
                     var update = try std.json.parseFromSlice(store_report_update.Update, response_alloc, request.body, .{});
                     defer update.deinit();
@@ -66632,7 +66986,7 @@ fn implementationTests() type {
             metadata_transport.delayed_error = null;
             server.setRemoteMetadataFetchErrorForTest(null);
             for ([_]bool{ true, false }) |registered| {
-                for ([_]anyerror{ error.NotLeader, error.ConnectionResetByPeer, error.SocketUnconnected }) |transport_error| {
+                for ([_]anyerror{ error.NotLeader, error.ConnectionResetByPeer, error.SocketUnconnected, error.UnknownHostName }) |transport_error| {
                     server.clearMetadataBootstrapRetry();
                     server.store_registration_confirmed = registered;
                     server.store_status_dirty.store(true, .release);
@@ -66692,6 +67046,46 @@ fn implementationTests() type {
             try RuntimeRound.run(&server, &vopr_io);
             try std.testing.expectEqual(probes_before + 2, metadata_transport.update_probes);
             try std.testing.expect(server.store_report_publisher.cursor != null);
+            // A rolling change can leave the metadata leader verifying grants
+            // with the previous root during a store report rebase.
+            _ = remote_metadata.withInternalServiceAuth("internal-service-test-credential", "cluster");
+            remote_metadata.setting_authority_secret = "new-root";
+            remote_metadata.setting_authority_issuer = "cluster";
+            try std.testing.expectError(error.Timeout, server.readCanonicalStoreReportBasis(19, .{
+                .deadline_ns = remote_metadata.awakeNs(),
+                .io = vopr_io.io(),
+            }));
+            const cursor = server.store_report_publisher.cursor.?;
+            const reported_at = server.last_store_status_report_at_ms.load(.acquire);
+            const committed = metadata_transport.reports;
+            metadata_transport.reject_update = true;
+            vopr_io.monotonic_ns += std.time.ns_per_ms;
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(@as(usize, 1), metadata_transport.denied_basis_reads);
+            try std.testing.expectEqual(committed, metadata_transport.reports);
+            try std.testing.expectEqual(@as(usize, 3), metadata_transport.fallback_reports);
+            try std.testing.expectEqualDeep(cursor, server.store_report_publisher.cursor.?);
+            try std.testing.expectEqual(reported_at, server.last_store_status_report_at_ms.load(.acquire));
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            const retry_ms = server.store_report_update_retry_at_ms;
+            try std.testing.expect(retry_ms > server.backgroundMonotonicMs());
+            const before_retry = metadata_transport.requests;
+            remote_metadata.cached_snapshot_at_ms = remote_metadata.awakeMs();
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(before_retry, metadata_transport.requests);
+            metadata_transport.reject_update = false;
+            vopr_io.monotonic_ns = @as(i96, retry_ms) * std.time.ns_per_ms;
+            remote_metadata.cached_snapshot_at_ms = remote_metadata.awakeMs();
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(committed + 1, metadata_transport.reports);
+            try std.testing.expect(server.last_store_status_report_at_ms.load(.acquire) > reported_at);
+            // The early wake queued a capture and requested a fresh observation.
+            // Publishing the queued report must not erase the later wake.
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(committed + 2, metadata_transport.reports);
+            try std.testing.expect(!server.store_status_dirty.load(.acquire));
+            try std.testing.expectError(error.Forbidden, server.handleStoreStatusReportError(error.Forbidden));
             // A stalled publication consumes one transport quantum and then
             // yields to backoff, retaining a dirty observation for recovery.
             metadata_transport.stall_report = true;
@@ -70428,16 +70822,10 @@ fn implementationTests() type {
             try std.testing.expect(saw_78);
         }
 
-        test "data runtime provisioned startup catch-up clears replay debt for local groups" {
-            const alloc = std.testing.allocator;
-
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-
-            const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-startup-catch-up", .{tmp.sub_path});
-            defer alloc.free(replica_root_dir);
-            const db_path = try std.fmt.allocPrint(alloc, "{s}/group-77/table-db", .{replica_root_dir});
-            defer alloc.free(db_path);
+        // Seed a real index generation and use its exact public definition
+        // during reconciliation. A hand-written journal record without the
+        // catalog incarnation can get replaced on open, bypassing replay.
+        fn seedStartupReplay(alloc: std.mem.Allocator, db_path: []const u8) !struct { applied: u64, sequence: u64, indexes_json: []u8 } {
             const public_index_json = "{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}";
             var parsed_public_index = try std.json.parseFromSlice(std.json.Value, alloc, public_index_json, .{});
             defer parsed_public_index.deinit();
@@ -70448,6 +70836,7 @@ fn implementationTests() type {
             );
             defer alloc.free(stored_index_json);
 
+            var applied: u64 = 0;
             var appended_sequence: u64 = 0;
             var coverage_incarnation: u64 = 0;
             {
@@ -70469,18 +70858,27 @@ fn implementationTests() type {
                 coverage_incarnation = configs[0].coverage_generation;
                 try std.testing.expect(coverage_incarnation != 0);
 
+                const doc = "{\"title\":\"alpha\",\"_embeddings\":{\"dv_v1\":[1,0]}}";
                 try db.batch(.{
-                    .writes = &.{.{
-                        .key = "doc:a",
-                        .value = "{\"title\":\"alpha\",\"embedding\":[1,0]}",
-                    }},
-                    .sync_level = .write,
+                    .writes = &.{.{ .key = "doc:a", .value = doc }},
+                    .sync_level = .full_index,
                 });
+                // A normal write can settle synchronously. Append one durable
+                // change without starting a worker so there is real replay
+                // outstanding when the leadership check runs.
+                appended_sequence = try antfly.public_api.table_writes.implementation_tests.appendDenseReplayForTest(
+                    alloc,
+                    &db,
+                    "dv_v1",
+                    "doc:a",
+                    doc,
+                    &.{ 1, 0 },
+                );
                 const seeded_stats = try db.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, seeded_stats);
-                appended_sequence = seeded_stats.indexes[0].replay_target_sequence;
-                try std.testing.expect(appended_sequence != 0);
-                try std.testing.expectEqual(@as(u64, 0), seeded_stats.indexes[0].replay_applied_sequence);
+                applied = seeded_stats.indexes[0].replay_applied_sequence;
+                try std.testing.expect(applied < appended_sequence);
+                try std.testing.expectEqual(appended_sequence, seeded_stats.indexes[0].replay_target_sequence);
             }
 
             const indexes_json = try std.fmt.allocPrint(
@@ -70488,6 +70886,22 @@ fn implementationTests() type {
                 "{{\"dv_v1\":{{\"type\":\"embeddings\",\"external\":true,\"dimension\":2,\"_coverage_incarnation\":{d}}}}}",
                 .{coverage_incarnation},
             );
+            return .{ .applied = applied, .sequence = appended_sequence, .indexes_json = indexes_json };
+        }
+
+        test "data runtime provisioned startup catch-up clears replay debt for local groups" {
+            const alloc = std.testing.allocator;
+
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+
+            const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-startup-catch-up", .{tmp.sub_path});
+            defer alloc.free(replica_root_dir);
+            const db_path = try std.fmt.allocPrint(alloc, "{s}/group-77/table-db", .{replica_root_dir});
+            defer alloc.free(db_path);
+            const seed = try seedStartupReplay(alloc, db_path);
+            const appended_sequence = seed.sequence;
+            const indexes_json = seed.indexes_json;
             defer alloc.free(indexes_json);
 
             const FakeStatus = struct {
@@ -70576,7 +70990,7 @@ fn implementationTests() type {
                 const stats = try before.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, stats);
                 try std.testing.expectEqual(@as(usize, 1), stats.indexes.len);
-                try std.testing.expectEqual(@as(u64, 0), stats.indexes[0].replay_applied_sequence);
+                try std.testing.expectEqual(seed.applied, stats.indexes[0].replay_applied_sequence);
                 try std.testing.expectEqual(appended_sequence, stats.indexes[0].replay_target_sequence);
                 try std.testing.expect(stats.indexes[0].replay_catch_up_required);
             }
@@ -71023,58 +71437,17 @@ fn implementationTests() type {
             defer alloc.free(replica_root_dir);
             const db_path = try std.fmt.allocPrint(alloc, "{s}/group-77/table-db", .{replica_root_dir});
             defer alloc.free(db_path);
-            const indexes_json = "{\"indexes\":[{\"name\":\"dv_v1\",\"type\":\"embeddings\",\"config\":{\"field\":\"embedding\",\"dims\":2}}]}";
-
-            var appended_sequence: u64 = 0;
-            {
-                var db = try antfly.db.DB.open(alloc, db_path, .{
-                    .start_index_workers = false,
-                    .ttl_cleanup = .{ .enabled = false },
-                });
-                defer db.close();
-
-                try db.addIndex(.{
-                    .name = "dv_v1",
-                    .kind = .dense_vector,
-                    .config_json = "{\"field\":\"embedding\",\"dims\":2}",
-                });
-
-                const stored_key = try antfly.db.internal_keys.documentKeyAlloc(alloc, "doc:a");
-                defer alloc.free(stored_key);
-                try db.core.store.putBatch(&.{
-                    .{ .key = stored_key, .value = "{\"title\":\"alpha\"}" },
-                }, &.{});
-
-                const artifact_key = try antfly.db.internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:a", "dv_v1");
-                defer alloc.free(artifact_key);
-                const payload = try antfly.db.enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &[_]f32{ 1, 0 });
-                defer alloc.free(payload);
-                try db.core.store.put(artifact_key, payload);
-
-                var dense_embeddings = try alloc.alloc(antfly.db.derived_types.DerivedDenseEmbeddingWrite, 1);
-                var batch = antfly.db.derived_types.DerivedBatch{
-                    .dense_embeddings = dense_embeddings,
-                };
-                defer antfly.db.derived_types.deinitDerivedBatch(alloc, &batch);
-                dense_embeddings[0] = .{
-                    .index_name = try alloc.dupe(u8, "dv_v1"),
-                    .doc_key = try alloc.dupe(u8, "doc:a"),
-                    .artifact_key = try alloc.dupe(u8, artifact_key),
-                    .vector = try alloc.dupe(f32, &[_]f32{ 1, 0 }),
-                };
-
-                appended_sequence = db.core.store.nextReplaySequence(1);
-                var record = try change_journal_mod.recordFromDerivedBatch(alloc, batch, appended_sequence);
-                defer change_journal_mod.deinitRecord(alloc, &record);
-                const encoded = try change_journal_mod.encodeRecord(alloc, record);
-                defer alloc.free(encoded);
-                try db.core.store.appendReplayOpaque(alloc, appended_sequence, encoded);
-            }
+            const seed = try seedStartupReplay(alloc, db_path);
+            const appended_sequence = seed.sequence;
+            const indexes_json = seed.indexes_json;
+            defer alloc.free(indexes_json);
 
             const FakeStatus = struct {
-                fn iface() antfly.public_api.http_server.StatusSource {
+                tables: [1]antfly.metadata.table_manager.TableRecord,
+
+                fn iface(self: *@This()) antfly.public_api.http_server.StatusSource {
                     return .{
-                        .ptr = undefined,
+                        .ptr = self,
                         .vtable = &.{
                             .status = status,
                             .admin_snapshot = adminSnapshot,
@@ -71090,15 +71463,11 @@ fn implementationTests() type {
                     return .{ .metadata_group_id = 1, .metrics = .{} };
                 }
 
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                fn adminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
                     return .{
                         .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                        .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{.{
-                            .table_id = 7,
-                            .name = "docs",
-                            .placement_role = "data",
-                            .indexes_json = indexes_json,
-                        }})[0..]),
+                        .tables = self.tables[0..],
                         .ranges = @constCast((&[_]antfly.metadata.table_manager.RangeRecord{.{
                             .group_id = 77,
                             .table_id = 7,
@@ -71146,9 +71515,11 @@ fn implementationTests() type {
             };
 
             const FakeCatalog = struct {
-                fn iface() antfly.public_api.table_catalog.CatalogSource {
+                status_source: *FakeStatus,
+
+                fn iface(self: *@This()) antfly.public_api.table_catalog.CatalogSource {
                     return .{
-                        .ptr = undefined,
+                        .ptr = self,
                         .vtable = &.{
                             .admin_snapshot = adminSnapshot,
                             .free_admin_snapshot = freeAdminSnapshot,
@@ -71159,8 +71530,9 @@ fn implementationTests() type {
                     };
                 }
 
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return try FakeStatus.adminSnapshot(undefined);
+                fn adminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return try FakeStatus.adminSnapshot(self.status_source);
                 }
 
                 fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
@@ -71194,12 +71566,20 @@ fn implementationTests() type {
                 const stats = try before.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, stats);
                 try std.testing.expectEqual(@as(usize, 1), stats.indexes.len);
-                try std.testing.expectEqual(@as(u64, 0), stats.indexes[0].replay_applied_sequence);
+                try std.testing.expectEqual(seed.applied, stats.indexes[0].replay_applied_sequence);
                 try std.testing.expectEqual(appended_sequence, stats.indexes[0].replay_target_sequence);
                 try std.testing.expect(stats.indexes[0].replay_catch_up_required);
             }
 
             var leadership = LeadershipHarness{ .local_leader = false };
+
+            var fake_status = FakeStatus{ .tables = .{.{
+                .table_id = 7,
+                .name = "docs",
+                .placement_role = "data",
+                .indexes_json = indexes_json,
+            }} };
+            var fake_catalog = FakeCatalog{ .status_source = &fake_status };
 
             var server: DataServer = .{
                 .alloc = alloc,
@@ -71213,14 +71593,14 @@ fn implementationTests() type {
                 .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
                 .read_source = antfly.public_api.ProvisionedTableReadSource.init(
                     replica_root_dir,
-                    FakeCatalog.iface(),
+                    fake_catalog.iface(),
                     antfly.raft.read_gate.alreadyReadSafeBarrier(),
                 ),
                 .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
                     replica_root_dir,
-                    FakeCatalog.iface(),
+                    fake_catalog.iface(),
                 ),
-                .status_source = FakeStatus.iface(),
+                .status_source = fake_status.iface(),
                 .api_server_cfg = .{},
                 .query_async_limit = .limited(8),
                 .listener_cfg = undefined,
@@ -71247,7 +71627,7 @@ fn implementationTests() type {
                 defer mid.close();
                 const stats = try mid.stats(alloc);
                 defer antfly.db.types.freeDBStats(alloc, stats);
-                try std.testing.expectEqual(@as(u64, 0), stats.indexes[0].replay_applied_sequence);
+                try std.testing.expectEqual(seed.applied, stats.indexes[0].replay_applied_sequence);
                 try std.testing.expectEqual(appended_sequence, stats.indexes[0].replay_target_sequence);
                 try std.testing.expect(stats.indexes[0].replay_catch_up_required);
             }

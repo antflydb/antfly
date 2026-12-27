@@ -60,6 +60,26 @@ pub const layer_tensors: std.EnumArray(Layer, Tensor) = .init(.{
     .down_bias = .{ .name = "mlp.c_proj.bias", .shape = &.{width} },
 });
 
+/// Bytes of the tower's BF16 weights as stored and uploaded, one copy.
+pub fn weightBytes() usize {
+    var elements: usize = 0;
+    for (std.enums.values(Weight)) |key| elements += tensorElements(model_tensors.get(key).shape);
+    for (std.enums.values(Layer)) |key| elements += layers * tensorElements(layer_tensors.get(key).shape);
+    return elements * 2;
+}
+
+fn tensorElements(shape: []const i64) usize {
+    var count: usize = 1;
+    for (shape) |axis| count *= @intCast(axis);
+    return count;
+}
+
+test "Inkling 2 vision weight bytes count every stored BF16 tensor once" {
+    // About 607 MiB on the GB10 in the 2026-12-25 memory measurement.
+    const bytes = weightBytes();
+    try std.testing.expect(bytes > 500 << 20 and bytes < 700 << 20);
+}
+
 pub const Geometry = struct {
     grid_x: u32,
     grid_y: u32,
@@ -141,6 +161,109 @@ pub const WorkspacePlan = struct {
 };
 
 pub const max_image_side = 4096;
+
+/// The released checkpoint for released-weight tests: `variable` when set,
+/// else `thinkingmachines/Inkling-2-Mini` in the shared model store when it
+/// holds a config, so hosts that keep the checkpoint run them by default.
+pub fn releasedCheckpointDir(a: std.mem.Allocator, variable: [:0]const u8) !?[]u8 {
+    if (@import("antfly_platform").env.getenv(variable)) |dir| return try a.dupe(u8, dir);
+    const models = try @import("../host/runtime_paths.zig").defaultModelsDirForDataDirAlloc(a, "");
+    defer a.free(models);
+    const dir = try std.fs.path.join(a, &.{ models, "thinkingmachines", "Inkling-2-Mini" });
+    errdefer a.free(dir);
+    const config = try std.fs.path.join(a, &.{ dir, "config.json" });
+    defer a.free(config);
+    if (!@import("../util/c_file.zig").fileExists(a, config)) {
+        a.free(dir);
+        return null;
+    }
+    return dir;
+}
+
+/// Test fixture for the 64-wide-head bidirectional attention stage: BF16
+/// query, key and value rows of `width` columns from a fixed generator, and
+/// the F64 reference softmax(q k^T / 8) v per head.
+pub const AttentionFixture = struct {
+    rows: u32,
+    q: []u16,
+    k: []u16,
+    v: []u16,
+    expected: []f64,
+
+    fn bf16(x: f32) u16 {
+        const bits: u32 = @bitCast(x);
+        return @intCast((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+    }
+
+    fn value(bits: u16) f64 {
+        return @as(f32, @bitCast(@as(u32, bits) << 16));
+    }
+
+    pub fn init(a: std.mem.Allocator, rows: u32, seed: u64) !AttentionFixture {
+        const count = @as(usize, rows) * width;
+        var result: AttentionFixture = .{ .rows = rows, .q = try a.alloc(u16, count), .k = undefined, .v = undefined, .expected = undefined };
+        errdefer a.free(result.q);
+        result.k = try a.alloc(u16, count);
+        errdefer a.free(result.k);
+        result.v = try a.alloc(u16, count);
+        errdefer a.free(result.v);
+        result.expected = try a.alloc(f64, count);
+        errdefer a.free(result.expected);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        // Scores spread over several units so the softmax is neither flat nor one-hot.
+        for (result.q, result.k, result.v) |*q, *k, *v| {
+            q.* = bf16((random.float(f32) - 0.5) * 3);
+            k.* = bf16((random.float(f32) - 0.5) * 3);
+            v.* = bf16((random.float(f32) - 0.5) * 4);
+        }
+        const scores = try a.alloc(f64, rows);
+        defer a.free(scores);
+        for (0..width / 64) |head| for (0..rows) |i| {
+            var peak = -std.math.inf(f64);
+            for (0..rows) |j| {
+                var dot: f64 = 0;
+                for (0..64) |d| dot += value(result.q[i * width + head * 64 + d]) * value(result.k[j * width + head * 64 + d]);
+                scores[j] = dot / 8;
+                peak = @max(peak, scores[j]);
+            }
+            var total: f64 = 0;
+            for (scores) |*score| {
+                score.* = @exp(score.* - peak);
+                total += score.*;
+            }
+            for (0..64) |d| {
+                var sum: f64 = 0;
+                for (0..rows) |j| sum += scores[j] * value(result.v[j * width + head * 64 + d]);
+                result.expected[i * width + head * 64 + d] = sum / total;
+            }
+        };
+        return result;
+    }
+
+    pub fn deinit(self: AttentionFixture, a: std.mem.Allocator) void {
+        a.free(self.q);
+        a.free(self.k);
+        a.free(self.v);
+        a.free(self.expected);
+    }
+
+    /// The largest error over the BF16 output in units of its own rounding
+    /// step at the reference value (half a step is a correctly rounded result).
+    pub fn maxError(self: AttentionFixture, actual: []const u16) f64 {
+        var worst: f64 = 0;
+        for (actual, self.expected) |bits, expected| {
+            const magnitude = @max(@abs(expected), 1e-3);
+            const step = std.math.pow(f64, 2, @floor(std.math.log2(magnitude)) - 7);
+            worst = @max(worst, @abs(value(bits) - expected) / step);
+        }
+        return worst;
+    }
+
+    /// Rows that exercise one query, a partial query block, a partial key
+    /// tile and several of each.
+    pub const row_counts = [_]u32{ 1, 33, 65, 130 };
+};
 
 test "Inkling image grid pads each dimension to complete merge blocks" {
     const rgb: [41 * 79 * 3]u8 = undefined;

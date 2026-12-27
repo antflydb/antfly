@@ -36,6 +36,9 @@ type completedPublication struct {
 // acquired generation. It never acquires content or extends its access expiry.
 // A configuration or destination mismatch requires a normal source run.
 func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) error {
+	if err := r.KnowledgeDomains.validate(r.Profile, r.KnowledgeAudience); err != nil {
+		return err
+	}
 	if r.Publisher == nil {
 		return fmt.Errorf("discovery publication requires a publisher")
 	}
@@ -44,7 +47,7 @@ func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) er
 	}
 	return r.withStateLock(ctx, func() error {
 		var catalog Catalog
-		if err := loadJSON(r.CatalogPath, &catalog, 32<<20); err != nil {
+		if err := loadJSON(r.CatalogPath, &catalog, MaxCatalogBytes); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
@@ -68,7 +71,7 @@ func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) er
 			if source.ID != sourceID {
 				continue
 			}
-			if err := ValidateKnowledgeProcessing(source.Knowledge, source.Processing, r.KnowledgeAudience); err != nil {
+			if err := ValidateKnowledgeProcessing(source.Knowledge, source.Processing, r.KnowledgeDomains.audience(source.ID, r.KnowledgeAudience)); err != nil {
 				return err
 			}
 			if source.Permissions == nil {
@@ -119,7 +122,7 @@ func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) er
 				if err := (CatalogStore{Client: r.Publisher, Table: r.Profile.CatalogTable}).Publish(ctx, record); err != nil {
 					return err
 				}
-				return writeJSON(r.CatalogPath, catalog, 32<<20)
+				return writeJSON(r.CatalogPath, catalog, MaxCatalogBytes)
 			}
 		}
 		return nil

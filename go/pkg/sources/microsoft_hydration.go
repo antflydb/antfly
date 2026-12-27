@@ -47,7 +47,7 @@ func (c *CollaborationConnector) microsoftContentKey(r Request, item Item) strin
 
 // All bytes are private and content addressed. A different extraction version
 // or selection is a cache miss; corrupt bytes and mismatched identities fail.
-func (c *CollaborationConnector) microsoftRetainedText(ctx context.Context, r Request, item Item, ref string, exact bool) ([]byte, bool, error) {
+func (c *CollaborationConnector) microsoftRetainedText(ctx context.Context, r Request, item *Item, ref string, exact bool) ([]byte, bool, error) {
 	if c.ContentStore == nil || !ValidContentRef(ref) {
 		return nil, false, ErrInvalidInput
 	}
@@ -70,9 +70,10 @@ func (c *CollaborationConnector) microsoftRetainedText(ctx context.Context, r Re
 		return nil, false, nil
 	}
 	input := envelope.Inputs[0]
-	if !microsoftSameContent(item, input.Item) || (exact && (input.Revision != item.Revision || input.Path != item.Path || input.Filename != item.Filename || input.URL != item.URL || input.Size != item.Size)) || input.ReadError != nil || input.Size != int64(len(input.Bytes)) || len(input.Bytes) > maxImportSourceObjectBytes || !utf8.Valid(input.Bytes) || bytes.IndexByte(input.Bytes, 0) >= 0 {
+	if !microsoftSameContent(*item, input.Item) || (exact && (input.Revision != item.Revision || input.Path != item.Path || input.Filename != item.Filename || input.URL != item.URL || input.Size != item.Size)) || input.ReadError != nil || input.Size != int64(len(input.Bytes)) || len(input.Bytes) > maxImportSourceObjectBytes || !utf8.Valid(input.Bytes) || bytes.IndexByte(input.Bytes, 0) >= 0 {
 		return nil, false, ErrInvalidInput
 	}
+	item.OmittedPDFPages = input.OmittedPDFPages
 	return input.Bytes, true, nil
 }
 
@@ -114,7 +115,11 @@ func (c *CollaborationConnector) microsoftRetainText(ctx context.Context, r Requ
 // A direct restart needs only the normalized size. Key it to the exact
 // inventory revision and recheck the current Graph grant before reuse.
 func (c *CollaborationConnector) microsoftHydrateDirect(ctx context.Context, r Request, config CollaborationConfig, item Item) (Item, error) {
-	key := "direct/v1/" + c.microsoftContentKey(r, item) + "/" + acquisitionKey(item.Revision)
+	key := "direct/v2/" + c.microsoftContentKey(r, item) + "/" + acquisitionKey(item.Revision)
+	var saved struct {
+		Size            *int64
+		OmittedPDFPages []int `json:",omitempty"`
+	}
 	var size int64
 	var hit bool
 	if c.Cache != nil {
@@ -123,24 +128,25 @@ func (c *CollaborationConnector) microsoftHydrateDirect(ctx context.Context, r R
 			return Item{}, err
 		}
 		if found {
-			var saved *int64
-			if json.Unmarshal(raw, &saved) != nil || saved == nil || *saved < 0 || *saved > maxImportSourceObjectBytes {
+			if json.Unmarshal(raw, &saved) != nil || saved.Size == nil || *saved.Size < 0 || *saved.Size > maxImportSourceObjectBytes {
 				return Item{}, ErrInvalidInput
 			}
 			if err := c.microsoftVerifyHydrationItem(ctx, r, config, item); err != nil {
 				return Item{}, err
 			}
-			size, hit = *saved, true
+			size, hit = *saved.Size, true
+			item.OmittedPDFPages = saved.OmittedPDFPages
 		}
 	}
 	if !hit {
-		text, err := c.readMicrosoftCurrent(ctx, r, config, item)
+		text, err := c.readMicrosoftCurrent(item.captureOmittedPDFPages(ctx), r, config, item)
 		if err != nil {
 			return Item{}, err
 		}
 		size = int64(len(text))
 		if c.Cache != nil {
-			raw, _ := json.Marshal(size)
+			saved.Size, saved.OmittedPDFPages = &size, item.OmittedPDFPages
+			raw, _ := json.Marshal(saved)
 			if err := c.Cache.Save(ctx, key, raw); err != nil {
 				return Item{}, err
 			}
@@ -184,7 +190,7 @@ func (c *CollaborationConnector) microsoftHydrateItem(ctx context.Context, r Req
 		if err = c.microsoftVerifyHydrationItem(ctx, r, config, item); err != nil {
 			return Item{}, err
 		}
-		text, found, err = c.microsoftRetainedText(ctx, r, item, candidate, false)
+		text, found, err = c.microsoftRetainedText(ctx, r, &item, candidate, false)
 		if err != nil {
 			return Item{}, err
 		}
@@ -203,7 +209,7 @@ func (c *CollaborationConnector) microsoftHydrateItem(ctx context.Context, r Req
 	}
 	if !found {
 		var err error
-		text, err = c.readMicrosoftCurrent(ctx, r, config, item)
+		text, err = c.readMicrosoftCurrent(item.captureOmittedPDFPages(ctx), r, config, item)
 		if err != nil {
 			return Item{}, err
 		}
@@ -220,6 +226,11 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 	if err != nil || (c.ContentStore == nil && !r.Preview && !c.MicrosoftDirectHydration) {
 		return inventory, err
 	}
+	// A streaming consumer may already have received chunks under this revision.
+	return c.hydrateMicrosoftInventory(ctx, r, config, inventory, c.OnAcquired == nil && inventory.Authoritative)
+}
+
+func (c *CollaborationConnector) hydrateMicrosoftInventory(ctx context.Context, r Request, config CollaborationConfig, inventory Inventory, allowRescan bool) (Inventory, error) {
 	prior := map[string]Item{}
 	if c.Baseline != nil {
 		for _, item := range c.Baseline.Objects {
@@ -236,6 +247,7 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 	inventory.Coverage = &CoverageReport{Complete: inventory.Authoritative, Selection: c.hydrationSelection(r), RunKey: inventory.SourceRevision, CheckedAt: time.Now().Unix()}
 	var total int64
 	var included []Item
+	rescan := false
 	chunks := newMicrosoftAcquisitionChunks(c, r, config, inventory)
 	for _, item := range inventory.Objects {
 		previous, exists := prior[item.ID]
@@ -269,6 +281,14 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 		}
 		normalized, err := c.microsoftHydrateItem(ctx, r, config, item, baseline)
 		if err != nil {
+			// A first download can change an Office file's stored representation.
+			// Finish visiting this inventory so several such files need only one
+			// fresh scan. Never publish this pass or relax the pinned read checks.
+			var changed *RevisionChangedError
+			if allowRescan && errors.As(err, &changed) {
+				rescan = true
+				continue
+			}
 			var failure *microsoftItemFailure
 			if !errors.As(err, &failure) {
 				return Inventory{}, err
@@ -301,6 +321,16 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 		if r.Preview && len(included) >= 3 {
 			break
 		}
+	}
+	if rescan {
+		fresh, err := c.scanMicrosoftInventory(ctx, r, config, true, true)
+		if err != nil {
+			return Inventory{}, err
+		}
+		if !fresh.Authoritative {
+			return Inventory{}, ErrInventoryIncomplete
+		}
+		return c.hydrateMicrosoftInventory(ctx, r, config, fresh, false)
 	}
 	inventory.Objects = included
 	if len(inventory.Coverage.Entries) > 0 {
@@ -337,7 +367,7 @@ func (c *CollaborationConnector) readMicrosoft(ctx context.Context, r Request, c
 				return append([]byte(nil), input.Bytes...), nil
 			}
 		} else if c.ContentStore != nil {
-			text, found, err := c.microsoftRetainedText(ctx, r, item, item.ContentRef, true)
+			text, found, err := c.microsoftRetainedText(ctx, r, &item, item.ContentRef, true)
 			if err != nil {
 				return nil, err
 			}

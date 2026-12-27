@@ -224,6 +224,8 @@ pub const Owner = struct {
             var expected: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(text.query, &expected, .{});
             if (owned.view.text_filter_digest == null or !std.mem.eql(u8, &expected, &owned.view.text_filter_digest.?)) return error.UnsupportedSqlExecution;
+        } else if (query.tenant_vector) |vector| {
+            if (!std.meta.eql(owned.view.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
         }
         try types.sql_view_index_requirements.requireDigest(input.required_sql_indexes, owned.view.required_indexes_digest);
         const token = try self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = owned, .kind = .cursor, .close = Cursor.close, .cancellation = &owned.cancelled });
@@ -281,7 +283,7 @@ pub const Owner = struct {
             parsed = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk parsed.?.value;
         };
-        if (query.text_filter != null) return error.UnsupportedSqlExecution;
+        if (query.text_filter != null or query.tenant_vector != null) return error.UnsupportedSqlExecution;
         if (query.schema_version) |version| if (version != scope.schema_version) return error.RetainedReadScopeChanged;
         if (query.index != null or query.auto_index) return error.SqlStatementSnapshotRequired;
         query.schema_version = scope.schema_version;

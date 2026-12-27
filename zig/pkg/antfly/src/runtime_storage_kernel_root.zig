@@ -35,6 +35,14 @@ pub const lsm_backend = runtime_impl.lsm_backend;
 
 const restore_staging_exports = @import("standalone/restore_staging_exports.zig");
 
+fn recordReplication(raft: u64, checkpoint: u64, quepaxa: u64) callconv(.c) void {
+    @import("storage/wal_runtime.zig").recordReplication(raft, checkpoint, quepaxa);
+}
+
+fn processWriteTotals(out: *@import("antfly_local_sources").storage_write_amplification_trace.Process.Totals) callconv(.c) void {
+    out.* = @import("antfly_local_sources").storage_write_amplification_trace.Process.snapshot();
+}
+
 const storage_kernel_exports = @import("capi/server_owner.zig");
 comptime {
     exportInternal(&storage_kernel_exports.storageQueryExecutionIssue, "antfly_storage_query_execution_v1");
@@ -53,7 +61,8 @@ fn liteEntry(context: *const bridge.Context) callconv(.c) c_int {
     return runtimeEntry(context, "lite", runLite);
 }
 
-fn runStorage(init: std.process.Init, _: []const u8, args: *std.process.Args.Iterator) !void {
+fn runStorage(init: std.process.Init, command: []const u8, args: *std.process.Args.Iterator) !void {
+    if (std.mem.eql(u8, command, "doctor")) return @import("cmd/storage.zig").runDoctor(init, args);
     return @import("cmd/storage.zig").runFromIterator(init, args);
 }
 
@@ -83,6 +92,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerContextCreate, "antfly_storage_context_create");
     exportInternal(&storage_kernel_exports.storageOwnerContextCreateWithRuntime, "antfly_storage_context_create_with_runtime");
     exportInternal(&storage_kernel_exports.storageOwnerContextDestroy, "antfly_storage_context_destroy");
+    exportInternal(&storage_kernel_exports.storageOwnerContextCheckpointRelay, "antfly_storage_context_checkpoint_relay");
     exportInternal(&storage_kernel_exports.storageOwnerContextStopPhysicalMaintenance, "antfly_storage_context_stop_physical_maintenance");
     exportInternal(&storage_kernel_exports.storageContextAttachInferenceProvider, "antfly_storage_context_attach_inference_provider");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureSecrets, "antfly_storage_context_configure_secrets");
@@ -295,6 +305,9 @@ comptime {
     exportInternal(&storage_kernel_exports.storageWalTruncateSuffix, "antfly_storage_wal_truncate_suffix");
     exportInternal(&storage_kernel_exports.storageWalIterate, "antfly_storage_wal_iterate");
     exportInternal(&storage_kernel_exports.storageWalRead, "antfly_storage_wal_read");
+    exportInternal(&recordReplication, "antfly_replication_bytes_v1");
+    exportInternal(&@import("storage/wal_runtime.zig").recordRaftEvent, "antfly_raft_event_v1");
+    exportInternal(&processWriteTotals, "antfly_process_write_totals_v2");
     exportInternal(&storage_kernel_exports.storageWalStatsSnapshot, "antfly_storage_wal_stats_snapshot");
     exportInternal(&storage_kernel_exports.storageWalLastLsn, "antfly_storage_wal_last_lsn");
     exportInternal(&storage_kernel_exports.storageOwnerBufferDestroy, "antfly_storage_owner_buffer_destroy");

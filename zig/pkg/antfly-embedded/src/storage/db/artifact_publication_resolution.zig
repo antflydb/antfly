@@ -369,7 +369,7 @@ pub fn prepareResolution(alloc: std.mem.Allocator, command: publication.Command,
     const changed = try owned.alloc([]const u8, command.mutations.len);
     for (command.mutations, 0..) |mutation, i| {
         if (mutation.family != .resolution or !keys.isResolutionArtifactKey(mutation.key)) return error.InvalidBatchRequest;
-        var authorized = false;
+        var approved_prefix: ?[]const u8 = null;
         for (command.artifact_sources) |source| {
             if (source.source_index != mutation.source_index) continue;
             var parsed = (try runtime.parseSourceArtifactKeyAlloc(owned, source.key)) orelse continue;
@@ -378,10 +378,10 @@ pub fn prepareResolution(alloc: std.mem.Allocator, command: publication.Command,
             const expected = try keys.resolutionArtifactKeyAlloc(owned, parsed.resolution_scope_key, config.resolution_artifact);
             if (!std.mem.eql(u8, expected, mutation.key)) continue;
             if (mutation.value != null and source.content_digest == null) return error.InvalidBatchRequest;
-            authorized = true;
+            approved_prefix = (try @import("resolver_domain.zig").bind(owned, config.candidate_key_prefix, config.key_template, parsed.doc_key)).prefix;
             break;
         }
-        if (!authorized) return error.InvalidBatchRequest;
+        const prefix = approved_prefix orelse return error.InvalidBatchRequest;
         if (mutation.value) |raw| {
             var result = resolver_lib.parseResolution(owned, raw) catch return error.InvalidBatchRequest;
             defer result.deinit();
@@ -389,7 +389,10 @@ pub fn prepareResolution(alloc: std.mem.Allocator, command: publication.Command,
             // advances the effective resolution generation without changing that
             // identity; the catalog digest fences both in this transaction.
             if (result.config_generation != config.effectiveGeneration()) return error.InvalidBatchRequest;
-            for (result.entities) |entity| if (!std.mem.eql(u8, entity.doc_ref.table, config.table)) return error.InvalidBatchRequest;
+            for (result.entities) |entity| {
+                if (!std.mem.eql(u8, entity.doc_ref.table, config.table)) return error.InvalidBatchRequest;
+                @import("resolver_domain.zig").validateEntity(prefix, config.table, entity) catch return error.InvalidBatchRequest;
+            }
         }
         changed[i] = try owned.dupe(u8, mutation.key);
     }

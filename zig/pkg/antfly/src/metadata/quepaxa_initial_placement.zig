@@ -174,7 +174,7 @@ const Capture = struct {
 /// Replicas may compute the same pure plan. Only the proposer whose complete
 /// observed prefix remains current may publish. Any loss of authority leaves
 /// the next round free to plan from the durable projection.
-pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
+pub fn run(group: anytype, previous: ?u64, backend: initial.Backend, profile: ?@import("antfly_local_sources").common_config.TenantProfile) !?u64 {
     const cfg = group.peer.log.config;
     var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
     defer arena.deinit();
@@ -208,7 +208,8 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
     }
     var topology = manager.TableManager.init(a);
     try topology.replaceTopology(capture.tables, capture.ranges);
-    const planner = placement.PlacementPlanner.init(a);
+    var planner = placement.PlacementPlanner.init(a);
+    planner.tenant_profile = profile;
     const intents = try planner.planAllIntentsWithPrivate(
         &topology,
         node_ids,

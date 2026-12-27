@@ -21,6 +21,8 @@ const decoder = @import("inkling2_decoder_cuda.zig");
 const dspark = @import("inkling2_dspark_cuda.zig");
 const vision = @import("inkling2_vision_cuda.zig");
 const images = @import("../pipelines/image.zig");
+const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
+const clock = @import("antfly_platform").time;
 const generation = @import("../pipelines/generation.zig");
 const backends = @import("../backends/backends.zig");
 const Manifest = @import("../models/manifest.zig").ModelManifest;
@@ -35,6 +37,8 @@ pub const ChatOptions = chat.ChatOptions;
 const StepScheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
 const Embeddings = vision.Embeddings;
 const sync = @import("antfly_platform").sync;
+/// Labels device allocations for `ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN`.
+const memory_site = @import("../ops/cuda/allocation_ledger.zig");
 
 pub const max_active_requests = decoder.decode_batch_rows;
 
@@ -73,7 +77,12 @@ pub const Runtime = struct {
     allocator: std.mem.Allocator,
     ctx: Context,
     model: decoder.Decoder,
-    encoder: vision.Vision,
+    /// Loaded by the first request with an image (`loadEncoder`) and kept
+    /// until close: a text-only server never holds the tower's weights.
+    /// `ANTFLY_INKLING2_EAGER_VISION=1` loads it with the model instead.
+    encoder: ?vision.Vision,
+    config_path: []u8,
+    shard_path: []u8,
     draft: ?dspark.Draft = null,
     eos: u32,
     fast_matvec: bool,
@@ -101,6 +110,11 @@ pub const Runtime = struct {
         const self = try allocator.create(Runtime);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
+        self.encoder = null;
+        self.config_path = try allocator.dupe(u8, manifest.config_path.?);
+        errdefer allocator.free(self.config_path);
+        self.shard_path = try allocator.dupe(u8, manifest.inkling2_shard_path.?);
+        errdefer allocator.free(self.shard_path);
         self.execution_gate = .unlocked;
         self.steps = .{};
         self.batch_lock = .unlocked;
@@ -116,14 +130,18 @@ pub const Runtime = struct {
         self.draft = null;
         const draft_config = source.config.value.mtp_config;
         const has_draft = draft_config != null and manifest.inkling2_draft_path != null;
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
         self.model = try decoder.Decoder.load(allocator, &self.ctx, &source, .{
             .pack_attention_weights = self.fast_matvec,
+            .attention_pack_mode = decoder.Decoder.servingAttentionPackMode(),
             .prepare_greedy = true,
             .retain_raw_head = has_draft,
         });
         errdefer self.model.deinit();
-        self.encoder = try vision.Vision.load(&self.ctx, &source);
-        errdefer self.encoder.deinit();
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_EAGER_VISION"))
+            self.encoder = try vision.Vision.load(&self.ctx, &source);
+        errdefer if (self.encoder) |*encoder| encoder.deinit();
         if (has_draft) self.draft = try dspark.Draft.loadWeights(
             allocator,
             &self.ctx,
@@ -157,6 +175,25 @@ pub const Runtime = struct {
         try self.steps.enter(waiter, &self.execution_gate, control);
         errdefer StepScheduler.leave(waiter);
         try self.ctx.makeCurrent();
+    }
+
+    /// The vision tower, read from the checkpoint on first use. The caller
+    /// holds the execution gate, so one request loads it and the rest wait.
+    fn loadEncoder(self: *Runtime) !*vision.Vision {
+        if (self.encoder) |*encoder| return encoder;
+        var source = try checkpoint.Checkpoint.openFiles(self.allocator, self.config_path, self.shard_path);
+        defer source.deinit();
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
+        self.encoder = try vision.Vision.load(&self.ctx, &source);
+        self.resident_bytes = self.ctx.device_allocations.snapshot().physical_live;
+        return &self.encoder.?;
+    }
+
+    /// Device bytes a request must still admit for the tower: its weights
+    /// until the first image request has loaded them.
+    fn pendingEncoderBytes(self: *const Runtime) usize {
+        return if (self.encoder == null) @import("inkling2_vision.zig").weightBytes() else 0;
     }
 
     fn enterCleanup(self: *Runtime) void {
@@ -295,9 +332,11 @@ pub const Runtime = struct {
         self.ctx.makeCurrent() catch {};
         if (self.planner) |planner| planner.destroy(self.allocator);
         if (self.draft) |*draft| draft.deinit();
-        self.encoder.deinit();
+        if (self.encoder) |*encoder| encoder.deinit();
         self.model.deinit();
         self.ctx.deinit();
+        self.allocator.free(self.config_path);
+        self.allocator.free(self.shard_path);
         self.allocator.destroy(self);
     }
 };
@@ -341,6 +380,7 @@ pub const Pipeline = struct {
         errdefer prompt.deinit(allocator);
         if (input_limit) |limit| if (prompt.count() > limit) return error.InferenceInputTokensExceeded;
         const context = try chat.contextCapacity(prompt.count(), config.max_tokens, model.model.text.model_max_length);
+        if (config.prompt_lookup and config.speculation_requested) return error.ConflictingDraftSources;
         const speculation_requested = config.speculation_requested and config.speculation_policy != .off;
         const block_verification = decoder.speculativeBlockContextSupported(model.model.text, context);
         const auto_context_disabled = speculation_requested and config.speculation_policy == .auto and
@@ -429,7 +469,7 @@ pub const Pipeline = struct {
             const capacity = @min(self.prefill_rows, request.append_capacity);
             const contested = capacity > decoder.prefill_chunk_rows and
                 (self.model.active_decodes.load(.acquire) != 0 or StepScheduler.hasPeer(&turn));
-            const rows = decoder.prefillRowsAtPosition(request.position(), if (contested) decoder.prefill_chunk_rows else capacity);
+            const rows = if (contested) decoder.prefill_chunk_rows else capacity;
             const count = @min(rows, input.len - offset);
             var tokens: [decoder.max_prefill_chunk_rows]u32 = undefined;
             for (input[offset..][0..count], tokens[0..count]) |id, *token| token.* = @intCast(id);
@@ -467,7 +507,8 @@ pub const Pipeline = struct {
         var turn: StepScheduler.Waiter = .{};
         try self.model.enterStep(&turn, self.control);
         defer StepScheduler.leave(&turn);
-        return observation.callOperation(self.session.invocation_diagnostics, .encoder, vision.Vision.encodeRgb, .{ &self.model.encoder, &self.model.model.blas, rgb.data, rgb.width, rgb.height });
+        const encoder = try self.model.loadEncoder();
+        return observation.callOperation(self.session.invocation_diagnostics, .encoder, vision.Vision.encodeRgb, .{ encoder, &self.model.model.blas, rgb.data, rgb.width, rgb.height });
     }
 
     fn prefillImage(self: *Pipeline, request: *decoder.Request, image: Prompt.Image, progress: ?*diagnostics.PrefillProgress) !void {
@@ -522,6 +563,7 @@ pub const Pipeline = struct {
 
     fn decode(self: *Pipeline, config: generation.GenerationConfig, callback_ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
         try self.check();
+        const started = clock.monotonicNs();
         const model = self.model;
         const session = self.session.withAdmissionControl(self.control);
         var image_pixels: usize = 0;
@@ -531,6 +573,7 @@ pub const Pipeline = struct {
             image_pixels = @max(image_pixels, pixels);
             image_workspace = @max(image_workspace, try vision.requestWorkspaceBytes(item.image.width, item.image.height));
         }
+        if (self.prompt.media.len != 0) image_workspace = try std.math.add(usize, image_workspace, model.pendingEncoderBytes());
         const media_host = try std.math.mul(usize, image_pixels, 11);
         const preferred = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
         const capacity = std.mem.alignForward(usize, self.context_tokens, preferred.kv.layout.page_tokens);
@@ -538,13 +581,40 @@ pub const Pipeline = struct {
             matching.requested(.relative_bf16_d128, self.prompt.count() - 1, capacity, model.model.text.rel_extent)
         else
             null;
-        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host, image_workspace + if (plan) |p| p.extraBytes() else 0);
+        var lookup = try Lookup.init(config, @min(dspark.proposal_rows, self.chunk_rows - 1), if (!usesGreedy(config))
+            "non_greedy"
+        else if (self.prompt.media.len != 0)
+            "multimodal"
+        else if (plan != null)
+            "attention_matching"
+        else if (!decoder.speculativeBlockContextSupported(model.model.text, self.context_tokens))
+            "inkling_speculative_context_limit"
+        else if (!model.fast_matvec or self.chunk_rows < 2 or preferred.shortlist_bytes == 0)
+            "target_verification_unavailable"
+        else
+            null);
+        defer lookup.deinit(self.allocator);
+        const verification_bytes = if (lookup.enabled()) decoder.verificationHistoryBytes(model.model.text) else 0;
+        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host + lookup.hostBytes(self.context_tokens + 1), image_workspace + verification_bytes + if (plan) |p| p.extraBytes() else 0);
         defer admitted.permit.deinit();
 
+        const previous_site = memory_site.enterSite(.kv_cache);
+        defer _ = memory_site.enterSite(previous_site);
         var request: decoder.Request = undefined;
         const draft: ?*dspark.Draft = if (self.speculate) &model.draft.? else null;
         try self.initializeRequest(&request, admitted.plan, draft);
         defer self.deinitializeRequest(&request, draft);
+        if (lookup.enabled()) {
+            if (request.canBatchGreedy()) {
+                var turn: StepScheduler.Waiter = .{};
+                try model.enterStep(&turn, self.control);
+                defer StepScheduler.leave(&turn);
+                try request.prepareBlockVerification();
+            } else {
+                lookup.stats.?.fallback_reason = "target_verification_unavailable";
+                lookup.stats.?.speculation_policy_decision = .disabled_unavailable;
+            }
+        }
         if (plan) |p| {
             var turn: StepScheduler.Waiter = .{};
             try model.enterStep(&turn, self.control);
@@ -554,7 +624,10 @@ pub const Pipeline = struct {
             request.replay_enabled = false;
         }
         const after = self.prompt.suffix;
+        try lookup.start(self.allocator, after, @intCast(config.max_tokens));
+        _ = memory_site.enterSite(.prompt_prefill);
         try self.publishPrefill(&request, after[0 .. after.len - 1]);
+        _ = memory_site.enterSite(.generation);
         if (plan) |p| {
             {
                 var turn: StepScheduler.Waiter = .{};
@@ -599,10 +672,12 @@ pub const Pipeline = struct {
         var stats: generation.SpeculativeDecodeStats = .{ .speculation_policy = config.speculation_policy, .speculation_policy_decision = if (config.speculation_policy == .force) .forced else .active, .mtp_enabled = draft != null };
         var last = try self.next(&request, config, &history, @intCast(after[after.len - 1]));
         request.use_native_prefill = false;
+        const decoded_at = clock.monotonicNs();
         decode_loop: while (true) {
             try self.check();
             if (!config.ignore_eos and (last == model.eos or (channels == null and last == turn_end))) break;
             try output.append(last);
+            lookup.commit(last);
             const remaining = limit - output.tokens.items.len;
             if (remaining == 0) break;
             if (draft) |active| {
@@ -623,10 +698,26 @@ pub const Pipeline = struct {
                     continue;
                 }
             }
+            if (lookup.pending()) |pending| {
+                last = pending;
+                continue;
+            }
+            if (lookup.propose(remaining)) |proposed| {
+                var turn: StepScheduler.Waiter = .{};
+                try model.enterStep(&turn, self.control);
+                defer StepScheduler.leave(&turn);
+                const verified = try observation.callOperation(session.invocation_diagnostics, .decode_step, decoder.Request.verifyTarget, .{ &request, last, proposed });
+                try lookup.verified(proposed, verified.ids[0..verified.count]);
+                last = lookup.pending().?;
+                continue;
+            }
+            const before = lookup.ordinaryStart(output.tokens.items.len);
             last = try self.next(&request, config, &history, last);
+            lookup.ordinaryEnd(before);
         }
         var result = try output.finalize(self.options, self.prompt.count(), limit);
-        result.speculative = if (draft != null) stats else if (self.speculation_context_disabled) .{
+        result.timing_ms = .{ .prefill = (decoded_at -| started) / std.time.ns_per_ms, .decode = (clock.monotonicNs() -| decoded_at) / std.time.ns_per_ms };
+        result.speculative = if (lookup.stats) |value| value else if (draft != null) stats else if (self.speculation_context_disabled) .{
             .speculation_policy = config.speculation_policy,
             .speculation_policy_decision = .disabled_unavailable,
             .mtp_disabled_reason = "inkling_speculative_context_limit",

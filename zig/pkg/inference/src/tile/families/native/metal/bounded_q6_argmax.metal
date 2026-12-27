@@ -102,3 +102,16 @@ kernel void antfly_q6_k_argmax_refine(
         survivors &= survivors - 1u;
     }
 }
+
+// Counts the rows the refine step kept for exact scores into the token's
+// slot. Dispatched only when counting is on (ANTFLY_METAL_TRACE_Q6_SCREEN=1
+// or a test).
+kernel void antfly_q6_k_argmax_survivors(
+    device const float *scores [[buffer(0)]], device atomic_uint *counts [[buffer(1)]],
+    constant uint2 &slot_rows [[buffer(3)]],
+    ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {
+    const uint id = group * 32u + lane;
+    const bool kept = id < slot_rows.y && scores[id] != -INFINITY;
+    const uint n = popcount(simd_or(kept ? (1u << lane) : 0u));
+    if (lane == 0u && n != 0u) atomic_fetch_add_explicit(&counts[slot_rows.x], n, memory_order_relaxed);
+}

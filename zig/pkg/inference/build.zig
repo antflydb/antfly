@@ -130,7 +130,10 @@ pub fn build(b: *std.Build) void {
         .{};
     const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
-    const strip = b.option(bool, "strip", "Omit debug information from release artifacts") orelse false;
+    const strip_policy = @import("antfly_platform").strip_policy;
+    const strip_override = strip_policy.option(b);
+    const strip = strip_policy.resolve(optimize, strip_override);
+    defer strip_policy.apply(b, strip);
     const shared_lib_root = resolveSharedLibRoot(b);
 
     // Backend options
@@ -254,6 +257,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .wasm_strip = strip_override orelse false,
         .paths = runtime_config.paths,
         .backend = runtime_config.backend,
         .graph = runtime_graph,

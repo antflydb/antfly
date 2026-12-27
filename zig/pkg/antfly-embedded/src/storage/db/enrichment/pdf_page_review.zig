@@ -57,8 +57,32 @@ pub fn pageBox(display: [4]f64, page: [4]f64, rotation: i32) ?[4]f64 {
 
 /// The caller owns the unit through an arena. Its previous allocations are
 /// kept until the synchronous sink returns. Retry replaces the same suffix.
+pub fn replayOwned(a: Allocator, r: Review, generation: u64, unit: *extraction.Unit) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var copy = unit.*;
+    try replay(arena.allocator(), r, generation, &copy);
+    const text = try a.dupe(u8, copy.text);
+    errdefer a.free(text);
+    const regions = try a.dupe(extraction.TextRegion, copy.text_regions);
+    errdefer a.free(regions);
+    const review = if (copy.page_review) |value| try value.clone(a) else null;
+    a.free(unit.text);
+    a.free(unit.text_regions);
+    if (unit.page_review) |old| a.free(old.reviewer);
+    unit.text = text;
+    unit.text_regions = regions;
+    unit.page_review = review;
+}
+
 pub fn apply(a: Allocator, r: Review, generation: u64, unit: *extraction.Unit) !void {
-    if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) return error.InvalidDocumentExtractionState;
+    if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") and extraction.pageQuality(unit.*).status != .needs_review) return error.InvalidDocumentExtractionState;
+    return replay(a, r, generation, unit);
+}
+
+/// Caller has authenticated the prior decision against the exact PDF hash.
+pub fn replay(a: Allocator, r: Review, generation: u64, unit: *extraction.Unit) !void {
+    if (std.mem.startsWith(u8, unit.method, "visual_")) return error.InvalidDocumentExtractionState;
     const base_text = if (unit.page_review) |prior| prior.base_text_bytes else unit.text.len;
     const base_regions = if (unit.page_review) |prior| prior.base_region_count else unit.text_regions.len;
     if (base_text > unit.text.len or base_regions > unit.text_regions.len) return error.InvalidDocumentExtractionState;

@@ -94,7 +94,7 @@ describe("the fields and indexes of a table", () => {
 
   it("names a vector index with its model", () => {
     expect(vectorIndexes(INDEXES)).toEqual([
-      { name: "by_meaning", label: "by_meaning (all-minilm)" },
+      { name: "by_meaning", label: "by_meaning (all-minilm)", metric: "l2_squared" },
     ]);
     expect(fullTextIndexes(INDEXES)).toEqual([
       { name: "full_text_index_v1", label: "full_text_index_v1" },
@@ -116,6 +116,42 @@ describe("the request of the form", () => {
   it("is a match of every document when the form is empty", () => {
     expect(requestOfForm(form(), CONTEXT)).toEqual({ request: { limit: 10 }, needs: null });
     expect(searchKind(form())).toBe("browse");
+  });
+
+  it("keeps each cutoff with its index through JSON and the address", () => {
+    const context = {
+      ...CONTEXT,
+      indexes: [
+        ...INDEXES,
+        {
+          config: { name: "frames", type: "embeddings", distance_metric: "cosine" },
+        } as unknown as IndexStatus,
+      ],
+    };
+    const draft = form({
+      query: "headshot",
+      vectorIndexes: ["frames", "by_meaning"],
+      thresholds: { frames: "0.70" },
+    });
+    const { request, needs } = requestOfForm(draft, context);
+    expect(needs).toBeNull();
+    expect(request.index_distance_bounds).toEqual({ frames: { max_distance: 0.3 } });
+    expect(searchOnlyReadsServer(request)).toBe(true);
+    const restored = formOfRequest(request, context);
+    expect(restored.form?.thresholds).toEqual({ frames: "0.7" });
+    const fromLink = readSearchDraft(searchParamsOfDraft({ mode: "form", form: draft }));
+    expect(fromLink?.mode === "form" && fromLink.form.thresholds).toEqual(draft.thresholds);
+    expect(
+      requestOfForm({ ...draft, thresholds: { frames: "1", by_meaning: "0" } }, context).request
+        .index_distance_bounds
+    ).toEqual({ frames: { max_distance: 0 }, by_meaning: { max_distance: 0 } });
+    expect(requestOfForm({ ...draft, thresholds: { frames: "1.1" } }, context).needs).toContain(
+      "frames"
+    );
+    expect(
+      requestOfForm({ ...draft, vectorIndexes: ["by_meaning"] }, context).request
+        .index_distance_bounds
+    ).toBeUndefined();
   });
 
   it("is a full-text search with a query, and a semantic search with a vector index", () => {

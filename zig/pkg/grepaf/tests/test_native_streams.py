@@ -36,6 +36,7 @@ class NativeStreams(unittest.TestCase):
         self.incarnation = "index-1"
         self.binary = False
         self.revision = 1
+        self.lag = 0
         self.index_timestamp = {"indexed_at": 1793740000}
         self.wrong_field = False
         self.requests = []
@@ -104,7 +105,7 @@ class NativeStreams(unittest.TestCase):
                             else "pending",
                             "incarnation": owner.incarnation,
                             "target_revision": owner.revision,
-                            "published_revision": owner.revision,
+                            "published_revision": owner.revision - owner.lag,
                             "sources": [
                                 {
                                     "artifact": artifact,
@@ -936,6 +937,49 @@ class NativeStreams(unittest.TestCase):
         self.assertEqual(coverage["observation"]["field"], "text")
         self.assertTrue(events[-1]["stats"]["complete"])
         self.assertNotIn("incomplete extraction coverage", result.stderr)
+
+    def test_allow_incomplete_detects_source_change_while_index_lags(self):
+        self.revision = 2
+        self.lag = 1
+        self.complete = False
+        handler = self.server.RequestHandlerClass
+        post = handler.do_POST
+
+        def change(request):
+            post(request)
+            self.complete = True
+
+        handler.do_POST = change
+        result = self.run_grep("Tuesday", "--allow-incomplete")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("observation_changed", result.stdout)
+
+    def test_allow_incomplete_preserves_coverage_and_rejects_drift(self):
+        self.complete = False
+        for pattern, code in [("Tuesday", 0), ("absent", 1)]:
+            result = self.run_grep(pattern, "--allow-incomplete")
+            self.assertEqual(result.returncode, code, result.stderr)
+            stats = json.loads(result.stdout.splitlines()[-1])["stats"]
+            self.assertTrue(stats["scan_complete"])
+            self.assertFalse(stats["coverage_complete"])
+            self.assertFalse(stats["complete"])
+        self.assertEqual(
+            self.run_grep(
+                "Tuesday", "--allow-incomplete", "--require-complete"
+            ).returncode,
+            2,
+        )
+        handler = self.server.RequestHandlerClass
+        post = handler.do_POST
+
+        def change(request):
+            post(request)
+            self.revision += 1
+
+        handler.do_POST = change
+        result = self.run_grep("Tuesday", "--allow-incomplete")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("observation_changed", result.stdout)
 
     def test_available_content_is_searched_with_incomplete_coverage(self):
         self.complete = False

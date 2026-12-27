@@ -31,7 +31,9 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
         .sql_catalog_outcome => {
             if (!context.setting_admin) return error.Forbidden;
         },
-        .sql_trigger_snapshot => |request| {
+        // A cast can resolve to a catalog routine, even on a read-only
+        // statement. Authorize and validate before the quorum read.
+        inline .sql_cast_snapshot, .sql_routine_snapshot, .sql_trigger_snapshot => |request| {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
             try request.validate();
@@ -84,6 +86,8 @@ pub fn project(
             .metadata_epoch = try store.writeValidationRevision(group),
         }, .{}),
         .write_validation => |name| store.tableWriteValidation(a, group, name),
+        .sql_cast_snapshot => |request| store.sqlCastSnapshot(a, group, request, context),
+        .sql_routine_snapshot => |request| store.sqlRoutineSnapshot(a, group, request, context),
         .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
         .sql_index_annotations => |request| store.getSqlIndexAnnotations(a, group, request),
         .sql_catalog_outcome => |request| store.sqlCatalogOutcome(a, group, request),

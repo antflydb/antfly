@@ -1,0 +1,369 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestTenantFrameSize(t *testing.T) {
+	const overhead = 28
+	const largest = int(^uint(0) >> 1)
+	size, err := tenantFrameSize(maxLogFrame-overhead, overhead)
+	if err != nil || size != maxLogFrame {
+		t.Fatalf("maximum frame: %d %v", size, err)
+	}
+	for _, lengths := range [][2]int{{maxLogFrame - overhead + 1, overhead}, {largest, overhead}, {1, largest}, {-1, 0}, {0, -1}} {
+		if _, err := tenantFrameSize(lengths[0], lengths[1]); err != errTenantBackup {
+			t.Fatalf("accepted invalid frame lengths %v", lengths)
+		}
+	}
+}
+
+type tenantFrameWrites [][]byte
+
+func (w *tenantFrameWrites) Write(p []byte) (int, error) {
+	*w = append(*w, bytes.Clone(p))
+	return len(p), nil
+}
+
+func TestTenantFrameLengthPrefix(t *testing.T) {
+	aead, err := tenantBackupCipher(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes tenantFrameWrites
+	w := tenantSegmentWriter{w: &writes, aead: aead}
+	raw := json.RawMessage(`"` + strings.Repeat("x", 256) + `"`)
+	if err := w.frame(raw, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 1 {
+		t.Fatalf("got %d writes for one frame", len(writes))
+	}
+	frame := writes[0]
+	want := len(raw) + aead.Overhead()
+	if len(frame) != 4+want || binary.BigEndian.Uint32(frame) != uint32(want) {
+		t.Fatalf("expected a four-byte length prefix followed by %d encrypted bytes, got %x", want, frame)
+	}
+}
+
+func TestTenantSnapshotSegments(t *testing.T) {
+	ctx := t.Context()
+	key := bytes.Repeat([]byte{7}, 32)
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	id := func(i int) string { return fmt.Sprintf("t/dDA/k%06d", i) }
+	original := json.RawMessage(`{"owner":"t0","id":9007199254740993}`)
+	changed := json.RawMessage(`{"owner":"t0","label":"updated"}`)
+	base := func(count int, doc json.RawMessage) []byte {
+		var buf bytes.Buffer
+		w := tenantSegmentWriter{w: &buf, aead: aead, header: aead.Seal(nil, nil, nil, []byte(streamDomain+"docs"))}
+		if err := w.write(w.header); err != nil {
+			t.Fatal(err)
+		}
+		p := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "grant", WholeTenant: true, Rows: make(map[string]json.RawMessage)}
+		var pos uint64
+		for at := 0; at < count; at += 73 {
+			for i := at; i < min(count, at+73); i++ {
+				p.Next = id(i * 2)
+				p.Rows[p.Next] = doc
+			}
+			if err := w.frame(p, pos); err != nil {
+				t.Fatal(err)
+			}
+			clear(p.Rows)
+			pos++
+		}
+		p.Next = ""
+		if err := w.frame(p, pos); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	segment := func(raw []byte, entries ...TenantLogEntry) []byte {
+		_, s, sum, err := snapshotSegmentBase(ctx, bytes.NewReader(raw), aead, "t0", "docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		w := tenantSegmentWriter{w: &buf, aead: aead, checksum: sum}
+		if err := w.begin(s.Cursor.After + uint64(len(entries))); err != nil {
+			t.Fatal(err)
+		}
+		for i := range entries {
+			if err := w.entry(&entries[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return buf.Bytes()
+	}
+	apply := func(base, seg []byte, after uint64) []byte {
+		var out bytes.Buffer
+		cursor, err := ApplyTenantSnapshotSegment(ctx, &out, bytes.NewReader(base), bytes.NewReader(seg), "t0", "docs", key, dir)
+		if err != nil || cursor != (TenantLogCursor{Scope: "grant", After: after}) {
+			t.Fatal(cursor, err)
+		}
+		return out.Bytes()
+	}
+	checkEmpty := func() {
+		t.Helper()
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+			t.Fatal("leaked scratch", files, err)
+		}
+	}
+	// Original rows use even keys. Descending inserts, deletes and later
+	// overwrites span multiple encrypted runs and both sides of page boundaries.
+	const n = 10000
+	raw := base(n, original)
+	var entries []TenantLogEntry
+	for hi := 2 * n; hi > 0; hi -= 128 {
+		seq := uint64(len(entries) + 1)
+		e := TenantLogEntry{Sequence: seq, First: seq, Last: seq, Inserts: map[string]json.RawMessage{}}
+		for i := hi - 1; i >= max(hi-128, 0); i-- {
+			if i%4 == 0 {
+				e.Deletes = append(e.Deletes, id(i))
+			} else if i%4 != 2 {
+				e.Inserts[id(i)] = changed
+			}
+		}
+		entries = append(entries, e)
+	}
+	end := uint64(len(entries) + 1)
+	entries = append(entries, TenantLogEntry{Sequence: end, First: end, Last: end, Inserts: map[string]json.RawMessage{id(0): original, id(1): original, id(2 * n): changed}, Deletes: []string{id(3)}})
+	seg := segment(raw, entries...)
+	next := apply(raw, seg, end)
+	checkEmpty()
+	info, err := readTenantSnapshot(ctx, bytes.NewReader(next), aead, "t0", "docs", nil, func(_ int, p *TenantExportPage) error {
+		for k, v := range p.Rows {
+			var num int
+			if _, err := fmt.Sscanf(k, "t/dDA/k%d", &num); err != nil {
+				t.Fatal(err)
+			}
+			want := changed
+			switch {
+			case num <= 1 || num%4 == 2:
+				want = original
+			case num == 3 || num%4 == 0 && num != 2*n:
+				t.Fatal("resurrected", k)
+			}
+			if !bytes.Equal(v, want) {
+				t.Fatal("wrong image", k, string(v))
+			}
+		}
+		return nil
+	})
+	if err != nil || info.cursor.After != end || info.rows != 15001 {
+		t.Fatal(info, err)
+	}
+	// Regenerating an intermediate snapshot with fresh nonces must work
+	// with the next increment, even if the original intermediate was lost.
+	reconstructed := apply(raw, seg, end)
+	if bytes.Equal(reconstructed, next) {
+		t.Fatal("expected fresh encryption")
+	}
+	follow := segment(next, TenantLogEntry{Sequence: end + 1, First: end + 1, Last: end + 1, Inserts: map[string]json.RawMessage{}, Deletes: []string{id(1)}})
+	last := apply(reconstructed, follow, end+1)
+	for _, tc := range []struct {
+		input []byte
+		after uint64
+	}{{base(0, nil), 0}, {last, end + 1}} {
+		input := tc.input
+		idle := apply(input, segment(input), tc.after)
+		_, _, before, err := snapshotSegmentBase(ctx, bytes.NewReader(input), aead, "t0", "docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, after, err := snapshotSegmentBase(ctx, bytes.NewReader(idle), aead, "t0", "docs")
+		if err != nil || before != after {
+			t.Fatal("idle replay changed snapshot", err)
+		}
+	}
+	badOwner := TenantLogEntry{Sequence: 1, First: 1, Last: 1, Inserts: map[string]json.RawMessage{id(0): json.RawMessage(`{"owner":"t1"}`)}}
+	foreign := TenantLogEntry{Sequence: 1, First: 1, Last: 1, Inserts: map[string]json.RawMessage{}, Deletes: []string{"t/dDE/k000001"}}
+	damaged := bytes.Clone(seg)
+	damaged[len(damaged)-1] ^= 1
+	for _, bad := range []struct{ base, increment []byte }{
+		{raw, segment(raw, badOwner)}, {raw, segment(raw, foreign)}, {base(n, changed), seg}, {raw, follow},
+		{next, seg}, {raw, seg[:len(seg)-1]}, {raw, damaged}, {raw, append(bytes.Clone(seg), 0)}, {raw[:len(raw)-1], seg},
+	} {
+		var out bytes.Buffer
+		cursor, err := ApplyTenantSnapshotSegment(ctx, &out, bytes.NewReader(bad.base), bytes.NewReader(bad.increment), "t0", "docs", key, dir)
+		if err == nil || out.Len() != 0 || cursor != (TenantLogCursor{}) {
+			t.Fatal("accepted invalid snapshot or segment", cursor, err)
+		}
+		checkEmpty()
+	}
+	// Simulate losing the base reader on pass two after staging the
+	// log. Even if the sink contains data it must lack the terminal frame.
+	var partial bytes.Buffer
+	lost := &interruptedTenantSnapshot{Reader: bytes.NewReader(raw), end: int64(len(raw) / 2)}
+	if cursor, err := ApplyTenantSnapshotSegment(ctx, &partial, lost, bytes.NewReader(seg), "t0", "docs", key, dir); err == nil || cursor != (TenantLogCursor{}) || partial.Len() <= aead.Overhead() {
+		t.Fatal("lost base second pass", err)
+	}
+	if _, err := readTenantSnapshot(ctx, &partial, aead, "t0", "docs", nil, nil); err == nil {
+		t.Fatal("partial recovery is restorable")
+	}
+	checkEmpty()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ApplyTenantSnapshotSegment(cancelled, io.Discard, bytes.NewReader(raw), bytes.NewReader(seg), "t0", "docs", key, dir); err != context.Canceled {
+		t.Fatal(err)
+	}
+}
+
+func TestTenantSnapshotIncrementPageBytes(t *testing.T) {
+	key := bytes.Repeat([]byte{3}, 32)
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	frames, err := newTenantStreamWriter(&buf, aead, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := tenantSnapshotPageWriter{writer: frames, page: TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "grant", WholeTenant: true, Rows: make(map[string]json.RawMessage)}}
+	// JSON encoding expands each '<' into six bytes. Two images cannot
+	// share a page, even though their unescaped sizes would fit together.
+	makeDoc := func(n int) json.RawMessage {
+		v := append([]byte(`{"owner":"t0","text":"`), bytes.Repeat([]byte("<"), n)...)
+		return append(v, '"', '}')
+	}
+	for _, k := range []string{"t/dDA/a", "t/dDA/b"} {
+		if err := out.put(t.Context(), k, makeDoc(100000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := out.put(t.Context(), "t/dDA/c", makeDoc(200000)); err == nil {
+		t.Fatal("oversize row accepted")
+	}
+	// Last page and terminal frame.
+	for range 2 {
+		if err := out.flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := readTenantSnapshot(t.Context(), &buf, aead, "t0", "docs", nil, nil)
+	if err != nil || info.rows != 2 || out.ordinal != 3 {
+		t.Fatal(info, err)
+	}
+}
+
+func TestTenantEncryptedDeltaRuns(t *testing.T) {
+	d := tenantDeltas{dir: t.TempDir()}
+	defer d.close()
+	for i := range 7 {
+		d.pending = map[string]json.RawMessage{"t/dDA/private": json.RawMessage(fmt.Sprintf(`{"value":%d}`, i))}
+		if err := d.flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := d.finish(t.Context())
+	if err != nil || r.count != 1 || !bytes.Equal(r.row.Doc, []byte(`{"value":6}`)) {
+		t.Fatal("merge order", err)
+	}
+	raw, err := os.ReadFile(r.file.Name())
+	if err != nil || bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("value")) {
+		t.Fatal("scratch encryption", err)
+	}
+	if _, err := r.file.WriteAt([]byte{raw[5] ^ 1}, 5); err != nil {
+		t.Fatal(err)
+	}
+	r.offset = 0
+	if err := r.next(); err == nil {
+		t.Fatal("accepted corrupted scratch")
+	}
+}
+
+// Run a single iteration with a low GOMEMLIMIT to exercise an encrypted
+// base larger than the Go heap. Neither input nor output uses a byte slice
+// proportional to the snapshot. Measure resident memory separately.
+func BenchmarkApplyTenantSnapshotSegment(b *testing.B) {
+	dir := b.TempDir()
+	f, err := os.CreateTemp(dir, "base-*")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	key := bytes.Repeat([]byte{11}, 32)
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	w, err := newTenantStreamWriter(f, aead, "docs")
+	if err != nil {
+		b.Fatal(err)
+	}
+	p := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "grant", WholeTenant: true, Rows: make(map[string]json.RawMessage)}
+	doc, err := json.Marshal(map[string]string{"owner": "t0", "body": string(bytes.Repeat([]byte("a"), 1024))})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const pages = 1024
+	for page := range pages {
+		for i := range maxSnapshotPageRows {
+			p.Next = fmt.Sprintf("t/dDA/k%08d", page*maxSnapshotPageRows+i)
+			p.Rows[p.Next] = doc
+		}
+		if err := w.frame(p, uint64(page)); err != nil {
+			b.Fatal(err)
+		}
+		clear(p.Rows)
+	}
+	p.Next = ""
+	if err := w.frame(p, pages); err != nil {
+		b.Fatal(err)
+	}
+	size, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(size)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		b.Fatal(err)
+	}
+	_, _, sum, err := snapshotSegmentBase(b.Context(), f, aead, "t0", "docs")
+	if err != nil {
+		b.Fatal(err)
+	}
+	var buf bytes.Buffer
+	seg := tenantSegmentWriter{w: &buf, aead: aead, checksum: sum}
+	if err := seg.begin(1); err != nil {
+		b.Fatal(err)
+	}
+	if err := seg.entry(&TenantLogEntry{Sequence: 1, First: 1, Last: 1, Inserts: map[string]json.RawMessage{"t/dDA/extra": doc}, Deletes: []string{"t/dDA/k00000000"}}); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		end, err := ApplyTenantSnapshotSegment(b.Context(), io.Discard, f, bytes.NewReader(buf.Bytes()), "t0", "docs", key, dir)
+		if err != nil || end.After != 1 {
+			b.Fatal(end, err)
+		}
+	}
+	b.ReportMetric(float64(size)/(1<<20), "MiB-base")
+}

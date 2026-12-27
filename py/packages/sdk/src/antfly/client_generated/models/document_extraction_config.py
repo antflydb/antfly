@@ -11,6 +11,7 @@ from ..models.document_extraction_config_route_preset import DocumentExtractionC
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.document_extraction_captioning_config import DocumentExtractionCaptioningConfig
     from ..models.document_extraction_native_text_config import DocumentExtractionNativeTextConfig
     from ..models.document_extraction_ocr_config import DocumentExtractionOcrConfig
     from ..models.document_extraction_route import DocumentExtractionRoute
@@ -63,6 +64,10 @@ class DocumentExtractionConfig:
             native_text (DocumentExtractionNativeTextConfig | Unset): Native document text policy and quality assessment. No
                 OCR model is required. Native quality diagnostics are recorded independently of extraction completion and OCR
                 availability.
+            captioning (DocumentExtractionCaptioningConfig | Unset): Independent generated visual evidence for PDF pages.
+                Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named
+                <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each
+                artifact independently after creation.
             ocr (DocumentExtractionOcrConfig | Unset): Reads scanned pages and images. Name exactly one of `reader` or
                 `generator`. Readers run their own OCR task; generators receive a transcription instruction.
             transcription (DocumentExtractionTranscriptionConfig | Unset): Transcribes audio units.
@@ -86,6 +91,7 @@ class DocumentExtractionConfig:
     credentials: str | Unset = UNSET
     html_strip_tags: bool | Unset = True
     native_text: DocumentExtractionNativeTextConfig | Unset = UNSET
+    captioning: DocumentExtractionCaptioningConfig | Unset = UNSET
     ocr: DocumentExtractionOcrConfig | Unset = UNSET
     transcription: DocumentExtractionTranscriptionConfig | Unset = UNSET
     route_preset: DocumentExtractionConfigRoutePreset | Unset = DocumentExtractionConfigRoutePreset.MIXED_FILES
@@ -120,6 +126,10 @@ class DocumentExtractionConfig:
         native_text: dict[str, Any] | Unset = UNSET
         if not isinstance(self.native_text, Unset):
             native_text = self.native_text.to_dict()
+
+        captioning: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.captioning, Unset):
+            captioning = self.captioning.to_dict()
 
         ocr: dict[str, Any] | Unset = UNSET
         if not isinstance(self.ocr, Unset):
@@ -165,6 +175,8 @@ class DocumentExtractionConfig:
             field_dict["html_strip_tags"] = html_strip_tags
         if native_text is not UNSET:
             field_dict["native_text"] = native_text
+        if captioning is not UNSET:
+            field_dict["captioning"] = captioning
         if ocr is not UNSET:
             field_dict["ocr"] = ocr
         if transcription is not UNSET:
@@ -178,6 +190,7 @@ class DocumentExtractionConfig:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.document_extraction_captioning_config import DocumentExtractionCaptioningConfig
         from ..models.document_extraction_native_text_config import DocumentExtractionNativeTextConfig
         from ..models.document_extraction_ocr_config import DocumentExtractionOcrConfig
         from ..models.document_extraction_route import DocumentExtractionRoute
@@ -222,6 +235,13 @@ class DocumentExtractionConfig:
         else:
             native_text = DocumentExtractionNativeTextConfig.from_dict(_native_text)
 
+        _captioning = d.pop("captioning", UNSET)
+        captioning: DocumentExtractionCaptioningConfig | Unset
+        if isinstance(_captioning, Unset):
+            captioning = UNSET
+        else:
+            captioning = DocumentExtractionCaptioningConfig.from_dict(_captioning)
+
         _ocr = d.pop("ocr", UNSET)
         ocr: DocumentExtractionOcrConfig | Unset
         if isinstance(_ocr, Unset):
@@ -264,6 +284,7 @@ class DocumentExtractionConfig:
             credentials=credentials,
             html_strip_tags=html_strip_tags,
             native_text=native_text,
+            captioning=captioning,
             ocr=ocr,
             transcription=transcription,
             route_preset=route_preset,

@@ -173,6 +173,16 @@ needed. From the repository root, use `make zig-test` or `make zig-unit-test`.
 Use `-Dtest-filter="pattern"` for compile-time selection; arguments after `--`
 are forwarded to the selected executable or runtime test runner.
 
+Native binaries, benchmarks, and tests omit debug information and error return
+traces by default in all release modes (`safe`, `fast`, and `small`). Debug builds
+retain both. Safe builds still perform runtime safety checks.
+Use `-Dstrip=false` to profile an optimized build or `-Dstrip=true` to strip
+a Debug build. The top-level optimization mode sets the default for the whole
+native build graph so shared modules and their consumers agree on error tracing.
+For WASM debugging, use `-Dwasm-strip=false` for the embedded bundle or
+`-Dserverless-debug=true` for the serverless host. Inference WASM retains
+debug information unless you explicitly pass `-Dstrip=true`.
+
 Linux unit CI uses `-Dunit-test-cache-release=true` (also supported for local macOS runs) to release each completed
 test artifact after every selected test run and inventory reader has exited.
 This retains Debug checks and symbols while bounding retained disk usage by

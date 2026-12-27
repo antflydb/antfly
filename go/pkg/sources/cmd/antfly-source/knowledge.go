@@ -34,6 +34,8 @@ func knowledgeCommand(args []string) error {
 	entity := flags.String("entity", "", "entity binding for namespaced canonical start keys")
 	graph := flags.String("graph", "", "graph binding")
 	start := flags.String("start", "", "exact native node key")
+	private := flags.String("knowledge-domains", "", "operator-controlled domain bindings JSON for private or shared knowledge tables")
+	profilePath := flags.String("config", "", "approved source profile for pinned domains")
 	audience := flags.String("knowledge-audience", "", "operator assertion of one native instance audience")
 	valid := flags.String("valid-at", "", "relationship valid instant (RFC3339)")
 	known := flags.String("known-at", "", "knowledge instant (RFC3339; current retained metadata only)")
@@ -52,11 +54,11 @@ func knowledgeCommand(args []string) error {
 		return err
 	}
 	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, (32<<20)+1))
+	raw, err := io.ReadAll(io.LimitReader(file, sources.MaxCatalogBytes+1))
 	if err != nil {
 		return err
 	}
-	if len(raw) > 32<<20 {
+	if len(raw) > sources.MaxCatalogBytes {
 		return fmt.Errorf("catalog exceeds budget")
 	}
 	var catalog sources.Catalog
@@ -70,8 +72,26 @@ func knowledgeCommand(args []string) error {
 	defer cancel()
 	for _, binding := range catalog.Sources {
 		if binding.ID == *source {
+			approved := *audience
+			if *private != "" || binding.Knowledge != nil && (binding.Knowledge.Mode == "private_source_tables" || binding.Knowledge.Mode == "shared_domain_tables") {
+				if approved != "" || *profilePath == "" || *private == "" {
+					return fmt.Errorf("pinned domains require --config and --knowledge-domains")
+				}
+				domains, err := loadKnowledgeDomains(*private)
+				if err != nil {
+					return err
+				}
+				profile, err := loadProfile(*profilePath)
+				if err != nil {
+					return err
+				}
+				approved, err = domains.CatalogAudience(profile, catalog.Endpoint, binding)
+				if err != nil {
+					return err
+				}
+			}
 			p := &sources.Publisher{Endpoint: catalog.Endpoint, Token: os.Getenv(*token)}
-			out, err := p.QueryKnowledge(ctx, binding, sources.KnowledgeRequest{Graph: *graph, Entity: *entity, Start: []string{*start}, Depth: *depth, Limit: *limit, ValidAt: *valid, KnownAt: *known, RequireSnapshot: *snapshot}, *audience)
+			out, err := p.QueryKnowledge(ctx, binding, sources.KnowledgeRequest{Graph: *graph, Entity: *entity, Start: []string{*start}, Depth: *depth, Limit: *limit, ValidAt: *valid, KnownAt: *known, RequireSnapshot: *snapshot}, approved)
 			if err != nil {
 				return err
 			}

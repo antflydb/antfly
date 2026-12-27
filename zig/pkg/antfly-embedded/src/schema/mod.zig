@@ -519,16 +519,11 @@ test "relational index system NOT VALID CHECK enforces writes without historical
     defer storage_schema.freeSchema(a, current);
     try std.testing.expectEqual(storage_schema.storage_format_version, current.decoded_format_version);
     try std.testing.expect(current.requires_deferred_constraints);
-    // UUID, clock, range and temporal-key support append independent reader
-    // bits after v32. Keep explicit v32/v31 witnesses without relabeling or
-    // retaining any of those newer fields in the historical frame.
-    try std.testing.expectEqual(storage_schema.storage_format_version, current.decoded_format_version);
+    // v39 added per-column type IDs and a registry. Produce the real
+    // v32 layout instead of trimming bytes from today's frame.
     try std.testing.expect(!current.requires_uuid_defaults);
-    const later_reader_bits = storage_schema.storage_format_version - 32;
-    try std.testing.expect(std.mem.allEqual(u8, current_bytes[current_bytes.len - later_reader_bits ..], 0));
-    const bytes = try a.dupe(u8, current_bytes[0 .. current_bytes.len - later_reader_bits]);
+    const bytes = try storage_schema.Testing.serializeFormat(a, runtime, 32);
     defer a.free(bytes);
-    std.mem.writeInt(u32, bytes[4..8], 32, .little);
     const restored = try storage_schema.deserializeSchema(a, bytes);
     defer storage_schema.freeSchema(a, restored);
     try std.testing.expect(restored.requires_deferred_constraints);
@@ -553,6 +548,9 @@ test "relational index system NOT VALID CHECK enforces writes without historical
     try std.testing.expect(!legacy.requires_deferred_constraints);
     var projection_only = runtime;
     projection_only.requires_deferred_constraints = false;
+    const v31 = try storage_schema.Testing.serializeFormat(a, projection_only, 31);
+    defer a.free(v31);
+    try std.testing.expectEqualSlices(u8, v31, legacy_bytes);
     const old_projection = try storage_schema.serializeTextProjectionSchema(a, projection_only);
     defer a.free(old_projection);
     const next_projection = try storage_schema.serializeTextProjectionSchema(a, runtime);

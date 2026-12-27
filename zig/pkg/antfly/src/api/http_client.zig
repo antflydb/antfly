@@ -825,6 +825,7 @@ pub const ApiHttpClient = struct {
         sql_lock_query_json: []const u8 = "",
         restore_staging_scope: ?[32]u8 = null,
         restore_staging_plan_id: ?[16]u8 = null,
+        credential_filter_json: []const u8 = "",
         include_primary_digest: bool = false,
         include_json_null_fields: bool = false,
         row_policy_principal_proof: []const u8 = "",
@@ -856,10 +857,10 @@ pub const ApiHttpClient = struct {
         const restore_staging_plan_id = options.restore_staging_plan_id;
         const include_primary_digest = options.include_primary_digest;
         const authority = @import("../usermgr/mod.zig").row_policy_authority;
+        const document_policy = options.row_policy_principal_proof.len != 0 and !db_mod.types.supportsIntegrityReadProof(include_primary_digest, relational_integrity_jobs_json);
         if ((options.row_policy_principal_proof.len == 0) != (options.row_policy_database.len == 0) or
             options.row_policy_principal_proof.len > authority.maximum_token_bytes or
-            options.row_policy_database.len > authority.maximum_name_bytes or
-            (options.row_policy_principal_proof.len != 0 and !db_mod.types.supportsIntegrityReadProof(include_primary_digest, relational_integrity_jobs_json))) return error.InvalidArgument;
+            options.row_policy_database.len > authority.maximum_name_bytes) return error.InvalidArgument;
         for (options.row_policy_principal_proof) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != ':' and byte != '.' and byte != '-' and byte != '_') return error.InvalidArgument;
         const policy_database = if (options.row_policy_principal_proof.len != 0) try percentEncodePathComponent(self.alloc, options.row_policy_database) else null;
         defer if (policy_database) |value| self.alloc.free(value);
@@ -872,12 +873,16 @@ pub const ApiHttpClient = struct {
             break :encoded try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
         } else null;
         defer if (route_header) |value| self.alloc.free(value);
-        var headers: [4]http_common.RequestHeader = undefined;
+        var headers: [5]http_common.RequestHeader = undefined;
         var route_timeout_buffer: [16]u8 = undefined;
         var header_count: usize = 0;
         if (options.row_policy_principal_proof.len != 0) {
             @memcpy(headers[0..2], &policy_headers);
             header_count = 2;
+            if (document_policy) {
+                headers[header_count] = .{ .name = document_policy_header, .value = "lookup" };
+                header_count += 1;
+            }
         }
         if (route_header) |encoded| {
             headers[header_count] = .{ .name = route_metadata_api.catalog_route_fence_header, .value = encoded };
@@ -898,7 +903,7 @@ pub const ApiHttpClient = struct {
         // Routing uses the actual logical key, including empty first-range
         // boundaries. Only the already-routed HTTP path needs a placeholder.
         // A seed plan addresses its documents in the body; the key only routed it.
-        const key_in_body = options.seed_plan_json.len == 0 and (documentKeyNeedsBody(key) or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(relational_topology_json));
+        const key_in_body = options.seed_plan_json.len == 0 and (options.credential_filter_json.len != 0 or documentKeyNeedsBody(key) or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(relational_topology_json));
         const encoded_key = try percentEncodePathComponent(self.alloc, if (key_in_body) "" else if (special and (key.len == 0 or options.seed_plan_json.len != 0)) "\x00relational_control" else key);
         defer self.alloc.free(encoded_key);
         const encoded_consistency = try percentEncodePathComponent(self.alloc, read_consistency);
@@ -973,7 +978,7 @@ pub const ApiHttpClient = struct {
         const plan_path = if (options.seed_plan_json.len != 0) try std.fmt.allocPrint(self.alloc, "{s}&_seed_plan=true", .{view_path orelse policy_path orelse privacy_path orelse typed_path}) else null;
         defer if (plan_path) |value| self.alloc.free(value);
         const legacy_path = plan_path orelse view_path orelse policy_path orelse privacy_path orelse typed_path;
-        const body = if (key_in_body) try @import("http_routes.zig").DocumentReadRequest.encode(self.alloc, .lookup, key, legacy_path[(std.mem.indexOfScalar(u8, legacy_path, '?') orelse return error.InvalidArgument) + 1 ..], "") else null;
+        const body = if (key_in_body) try @import("http_routes.zig").DocumentReadRequest.encodeWithFilter(self.alloc, .lookup, key, legacy_path[(std.mem.indexOfScalar(u8, legacy_path, '?') orelse return error.InvalidArgument) + 1 ..], "", options.credential_filter_json) else null;
         defer if (body) |value| self.alloc.free(value);
         const target = if (key_in_body) try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}/document-read", .{ routes.Routes.internal_groups_prefix, group_id, routes.Routes.tables_prefix, encoded_table_name }) else null;
         defer if (target) |value| self.alloc.free(value);
@@ -1008,6 +1013,8 @@ pub const ApiHttpClient = struct {
             else => return error.UnexpectedHttpStatus,
         }
         if (route_header != null and !std.mem.eql(u8, resp.header(route_metadata_api.catalog_route_fence_ack_header) orelse "", route_metadata_api.catalog_route_fence_ack_value)) return error.CatalogRouteFenceUnsupported;
+        if (document_policy and !std.mem.eql(u8, resp.header(document_policy_ack) orelse "", "1")) return error.InvalidResponse;
+        if (options.credential_filter_json.len != 0 and !std.mem.eql(u8, resp.header("X-Antfly-Credential-Filter-Applied") orelse "", "1")) return error.InvalidResponse;
         const version = for (resp.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "X-Antfly-Version")) break try self.alloc.dupe(u8, header.value);
         } else null;
@@ -1791,6 +1798,32 @@ pub const ApiHttpClient = struct {
         cancellation: ?*const http_common.RequestCancellation,
         downstream: http_common.StreamWriter,
     ) !?bool {
+        return self.fetchGroupScanStreamWithPolicy(base_uri, group_id, table_name, body, timeout_ms, cancellation, downstream, .{});
+    }
+
+    pub fn fetchGroupScanStreamWithPolicy(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: ?[]const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+        downstream: http_common.StreamWriter,
+        options: db_mod.types.ScanOptions,
+    ) !?bool {
+        const authority = @import("../usermgr/mod.zig").row_policy_authority;
+        const proof = options.row_policy_principal_proof;
+        if ((proof.len == 0) != (options.row_policy_database.len == 0) or
+            proof.len > authority.maximum_token_bytes or options.row_policy_database.len > authority.maximum_name_bytes) return error.InvalidArgument;
+        for (proof) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != ':' and byte != '.' and byte != '-' and byte != '_') return error.InvalidArgument;
+        const database = if (proof.len != 0) try percentEncodePathComponent(self.alloc, options.row_policy_database) else null;
+        defer if (database) |value| self.alloc.free(value);
+        const policy_headers = [_]http_common.RequestHeader{
+            .{ .name = authority.principal_header, .value = proof },
+            .{ .name = authority.database_header, .value = database orelse "" },
+            .{ .name = document_policy_header, .value = if (options.include_documents and options.include_all_fields) "all" else "scan" },
+        };
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
@@ -1806,6 +1839,7 @@ pub const ApiHttpClient = struct {
             alloc: std.mem.Allocator,
             downstream: http_common.StreamWriter,
             status: u16 = 0,
+            protected: bool,
             privacy_version: ?[64]u8 = null,
             error_body: std.ArrayListUnmanaged(u8) = .empty,
 
@@ -1817,6 +1851,11 @@ pub const ApiHttpClient = struct {
                 const adapter: *@This() = @ptrCast(@alignCast(raw));
                 adapter.status = response.status;
                 if (response.status == 200) {
+                    if (adapter.protected) {
+                        for (response.headers) |header| {
+                            if (std.ascii.eqlIgnoreCase(header.name, document_policy_ack) and std.mem.eql(u8, header.value, "1")) break;
+                        } else return error.InvalidResponse;
+                    }
                     try requirePrivacyAck(response, adapter.privacy_version);
                     try adapter.downstream.start(response_alloc, response);
                 }
@@ -1843,10 +1882,11 @@ pub const ApiHttpClient = struct {
                 } };
             }
         };
-        var status_writer = StatusWriter{ .alloc = self.alloc, .downstream = downstream, .privacy_version = try privacyVersionFromBody(self.alloc, body) };
+        var status_writer = StatusWriter{ .protected = proof.len != 0, .alloc = self.alloc, .downstream = downstream, .privacy_version = try privacyVersionFromBody(self.alloc, body) };
         defer status_writer.deinit();
         const handled = (try self.executeRequestStream(.{
             .method = .POST,
+            .headers = if (proof.len != 0) &policy_headers else &.{},
             .uri = uri,
             .content_type = if (body != null) "application/json" else null,
             .body = body orelse "",
@@ -2346,6 +2386,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            400 => return if (std.mem.eql(u8, resp.body, "invalid text stats request")) error.InvalidQueryRequest else remotePreflightError(resp.body),
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
@@ -6347,6 +6388,8 @@ fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
     return error.UnexpectedHttpStatus;
 }
 
+pub const document_policy_header = "X-Antfly-Document-Policy";
+pub const document_policy_ack = "X-Antfly-Document-Policy-Applied";
 const privacy_ack_header = "X-Antfly-Privacy-Fence";
 
 pub fn privacyVersionFromBody(a: std.mem.Allocator, body: ?[]const u8) !?[64]u8 {
@@ -6790,6 +6833,12 @@ fn consumerTests() type {
             remote.status = 500;
             remote.body = "internal server error";
             try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
+            // An older peer can return an HTTP success while ignoring new
+            // headers. No downstream callback may see its unconfirmed bytes.
+            remote.status = 200;
+            remote.body = "unconfirmed";
+            try std.testing.expectError(error.InvalidResponse, client.fetchGroupScanStreamWithPolicy("http://owner", 7, "rows", "{}", null, null, sink, .{ .row_policy_principal_proof = "opaque.capability", .row_policy_database = "default" }));
+            try std.testing.expectError(error.InvalidArgument, client.fetchGroupScanStreamWithPolicy("http://owner", 7, "rows", "{}", null, null, sink, .{ .row_policy_principal_proof = "opaque.capability" }));
         }
 
         test "api http client preserves remote graph edge budget exhaustion" {
@@ -6958,6 +7007,42 @@ fn consumerTests() type {
                 "title,owner&admin",
             );
             defer response.deinit(std.testing.allocator);
+        }
+
+        test "remote credential-filtered lookup requires owner acknowledgement" {
+            const filter = "{\"term\":{\"tenant\":\"sample\"}}";
+            const Fixture = struct {
+                acknowledge: bool = false,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(http_common.Method.POST, req.method);
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, "/internal/v1/groups/7/tables/docs/document-read"));
+                    const request = try std.json.parseFromSlice(@import("http_routes.zig").DocumentReadRequest, alloc, req.body, .{});
+                    defer request.deinit();
+                    try request.value.requireShape();
+                    try std.testing.expectEqualStrings(filter, request.value.credential_filter_json.?);
+                    const key = try request.value.decodeKey(alloc);
+                    defer alloc.free(key);
+                    try std.testing.expectEqualStrings("a", key);
+                    var res: http_common.HttpResponse = .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
+                    if (self.acknowledge) {
+                        const headers = try alloc.alloc(http_common.Header, 1);
+                        headers[0] = .{ .name = try alloc.dupe(u8, "X-Antfly-Credential-Filter-Applied"), .value = try alloc.dupe(u8, "1") };
+                        res.headers = headers;
+                    }
+                    return res;
+                }
+            };
+
+            var fixture: Fixture = .{};
+            const a = std.testing.allocator;
+            var client = ApiHttpClient.init(a, .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } });
+            try std.testing.expectError(error.InvalidResponse, client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter }));
+            fixture.acknowledge = true;
+            var result = try client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter });
+            defer result.deinit(a);
+            try std.testing.expectEqualStrings("{}", result.body);
         }
 
         test "api http client sends large DAG activation cursors in private POST bodies" {

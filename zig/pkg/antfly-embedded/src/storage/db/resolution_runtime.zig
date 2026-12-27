@@ -272,6 +272,8 @@ pub fn resolveExtraction(
     candidates: []const []const resolver_lib.Candidate,
 ) !?ResolutionOutput {
     const cfg = resolverForArtifact(resolvers, artifact_name) orelse return null;
+    // This convenience entry point has no trusted primary document.
+    if (@import("resolver_domain.zig").isShared(cfg.candidate_key_prefix)) return error.InvalidResolverConfig;
     const sibling_excludes = try siblingClaimedLabelsAlloc(gpa, resolvers, cfg);
     defer freeSiblingClaimedLabels(gpa, sibling_excludes);
 
@@ -505,6 +507,9 @@ fn processChangedExtractionWithConfigOptions(
     defer parsed.deinit(gpa);
     if (!resolverMatchesArtifact(cfg, parsed.source_artifact_kind, parsed.artifact_name)) return null;
 
+    var binding_arena = std.heap.ArenaAllocator.init(gpa);
+    defer binding_arena.deinit();
+    const binding = try @import("resolver_domain.zig").bind(binding_arena.allocator(), cfg.candidate_key_prefix, cfg.key_template, parsed.doc_key);
     const candidate_batch = if (candidate_source) |source| try source.beginBatch(gpa, &.{cfg.table}) else null;
     defer if (candidate_batch) |batch| batch.deinit(gpa);
     var receiving_source = if (candidate_batch) |batch| batch.source.receive() else null;
@@ -515,13 +520,13 @@ fn processChangedExtractionWithConfigOptions(
     var resolver = try resolver_lib.Resolver.initFromParts(
         gpa,
         cfg.table,
-        cfg.key_template,
+        binding.template,
         .{ .labels = cfg.labels, .exclude_labels = sibling_excludes, .min_confidence = cfg.min_confidence orelse 0 },
         cfg.type_must_match,
         cfg.scorer_json,
     );
     defer resolver.deinit();
-    resolver.candidate_key_prefix = cfg.candidate_key_prefix;
+    resolver.candidate_key_prefix = binding.prefix;
     const compiled_policy = if (query_policy == null or !query_policy.?.replaces_configured_policy) try resolver_lib.policy_cache.acquire(cfg.aliases, cfg.merges, cfg.suppress_json, cfg.curation_json) else null;
     defer if (compiled_policy) |lease| lease.release();
     if (compiled_policy) |lease| {
@@ -537,8 +542,8 @@ fn processChangedExtractionWithConfigOptions(
     // Candidate blocking: if configured and the caller didn't supply a provider,
     // look up the rendered canonical key as a candidate so the scorer can link
     // to an existing entity instead of always minting.
-    var exact_provider = ExactKeyCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table, .key_prefix = cfg.candidate_key_prefix };
-    var prefix_provider = PrefixCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table, .candidate_limit = candidateLimit(cfg), .key_prefix = cfg.candidate_key_prefix };
+    var exact_provider = ExactKeyCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table, .key_prefix = binding.prefix };
+    var prefix_provider = PrefixCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table, .candidate_limit = candidateLimit(cfg), .key_prefix = binding.prefix };
     var source_provider: SourceCandidateProvider = undefined;
     const effective_strategy = if (resolver.scorer == null) "exact_key" else cfg.candidate_search;
     const blocked_provider = provider orelse blk: {
@@ -553,7 +558,7 @@ fn processChangedExtractionWithConfigOptions(
                     .mode = mode,
                     .ann_index_name = annIndexName(cfg),
                     .candidate_limit = candidateLimit(cfg),
-                    .key_prefix = cfg.candidate_key_prefix,
+                    .key_prefix = binding.prefix,
                     .cache_vectors = retain_work and cfg.retain_work == .full,
                 };
                 break :blk source_provider.provider();
@@ -570,7 +575,7 @@ fn processChangedExtractionWithConfigOptions(
     // into a per-mention ANN or prefix scan.
     var alias_source: SourceCandidateProvider = undefined;
     const alias_provider = if (batch_source) |src| blk: {
-        alias_source = .{ .source = src, .resolver = &resolver, .table = cfg.table, .mode = .exact_key, .ann_index_name = "", .candidate_limit = 1, .key_prefix = cfg.candidate_key_prefix };
+        alias_source = .{ .source = src, .resolver = &resolver, .table = cfg.table, .mode = .exact_key, .ann_index_name = "", .candidate_limit = 1, .key_prefix = binding.prefix };
         break :blk alias_source.provider();
     } else exact_provider.provider();
     const needs_ann = std.mem.eql(u8, effective_strategy, "ann");
@@ -668,7 +673,7 @@ fn processChangedExtractionWithConfigOptions(
         .work_retention = cfg.retain_work,
         .max_work_bytes = cfg.max_work_bytes,
         .embedding_dependency = if (revisions.embedding) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.name_embedding_dims }) else null,
-        .candidate_dependency = if (revisions.candidates) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.table, cfg.key_template, effective_strategy, annIndexName(cfg), candidateLimit(cfg), cfg.candidate_key_prefix, vector_fields }) else null,
+        .candidate_dependency = if (revisions.candidates) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.table, binding.template, effective_strategy, annIndexName(cfg), candidateLimit(cfg), binding.prefix, vector_fields }) else null,
         .embedder = stage_embedder,
         .require_embedding = require_embedding,
         .embedding_cache = if (batch_source) |source| if (source.vtable.embedding_cache_get != null and source.vtable.embedding_cache_put != null) .{ .ptr = source.ptr, .get = source.vtable.embedding_cache_get.?, .put = source.vtable.embedding_cache_put.? } else null else null,
@@ -6058,5 +6063,64 @@ test "SourceCandidateProvider refreshes retained candidates on lexical revision 
         try testing.expectEqual(expected, parsed.entities[0].decision);
         source.epoch += 1;
         configs[0].config_generation += 1;
+    }
+}
+
+test "incremental resolution binds shared candidate ranges before top-k for exact prefix and ANN" {
+    const tenant = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const record = "source://job/11111111-1111-4111-8111-111111111111/records/k1/" ++ tenant ++ "/" ++ tenant;
+    const prefix = "knowledge/v1/facts/" ++ tenant ++ "/";
+    const recipe = "knowledge/v1/facts/{domain}/";
+    const Remote = struct {
+        points: usize = 0,
+        scans: usize = 0,
+        probes: usize = 0,
+        fn get(ptr: *anyopaque, _: Allocator, _: []const u8, key: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try testing.expect(std.mem.startsWith(u8, key, prefix));
+            self.points += 1;
+            return null;
+        }
+        fn scan(ptr: *anyopaque, _: Allocator, _: []const u8, range: []const u8, opts: CandidateSource.ScanOptions, _: *anyopaque, _: CandidateSource.Consume) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try testing.expectEqualStrings(prefix ++ "person/", range);
+            try testing.expectEqual(1, opts.limit);
+            self.scans += 1;
+        }
+        fn nearest(ptr: *anyopaque, _: Allocator, _: []const u8, q: CandidateSource.NearestQuery, ctx: *anyopaque, consume: CandidateSource.Consume) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try testing.expectEqualStrings(prefix, q.key_prefix);
+            try testing.expectEqual(1, q.k);
+            self.probes += 1;
+            // Even a misrouted response with a perfect score cannot win.
+            try consume(ctx, "knowledge/v1/facts/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/person/foreign",
+                \\{"label":"person","canonical_name":"Foreign","name_embedding":[1,0]}
+            );
+        }
+    };
+    const a = testing.allocator;
+    for ([_][]const u8{ "exact_key", "prefix", "ann" }) |strategy| {
+        var remote: Remote = .{};
+        const candidates: CandidateSource = .{ .ptr = &remote, .vtable = &.{ .get = Remote.get, .scan_prefix = Remote.scan, .nearest = Remote.nearest } };
+        const cfg: ResolverConfig = .{ .name = "facts", .table = "entities", .source_artifact = "kg", .resolution_artifact = "out", .candidate_search = strategy, .candidate_limit = 1, .candidate_ann_index = "vec", .candidate_key_prefix = recipe, .key_template = recipe ++ "{{ slug _entity.label }}/{{ slug _entity.text }}", .scorer_json =
+            \\{"comparisons":[{"name":"emb","left":"name_embedding","right":"name_embedding","levels":[{"when":"cosine > 0.9","weight":8.0},{"else":true,"weight":-6.0}]}],"decision":{"match":0.9}}
+        };
+        var map = MapStore{ .alloc = a };
+        defer map.deinit();
+        const key = try internal_keys.artifactNamedPrefixAlloc(a, record, "asset", "kg");
+        defer a.free(key);
+        try map.store().put(key,
+            \\{"entities":[{"id":"a","label":"person","text":"Alice","embedding":[1,0]}]}
+        );
+        const result = (try processChangedExtraction(a, &.{cfg}, map.store(), null, key, candidates, null)).?;
+        defer a.free(result.resolution_key);
+        const raw = (try map.store().get(a, result.resolution_key)).?;
+        defer a.free(raw);
+        var parsed = try resolver_lib.parseResolution(a, raw);
+        defer parsed.deinit();
+        try testing.expectEqualStrings(prefix ++ "person/alice", parsed.entities[0].doc_ref.key);
+        if (std.mem.eql(u8, strategy, "exact_key")) try testing.expect(remote.points > 0);
+        if (std.mem.eql(u8, strategy, "prefix")) try testing.expect(remote.scans > 0);
+        if (std.mem.eql(u8, strategy, "ann")) try testing.expect(remote.probes > 0);
     }
 }

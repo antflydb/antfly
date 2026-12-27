@@ -1162,6 +1162,15 @@ pub const Runtime = struct {
         self.native_generate_lock.unlock();
     }
 
+    /// End a generation run that held the lock. The lock still excludes this
+    /// model's device work, so what the backend keeps for the next run is
+    /// recorded before another one can start. Reads the session, unlike the
+    /// plain unlock.
+    pub fn finishNativeGenerationRun(self: *LoadedModel) void {
+        self.session.publishRetainedRunWorkspace();
+        self.unlockNativeGeneration();
+    }
+
     pub fn nativeGenerationMutex(self: *LoadedModel) *std.atomic.Mutex {
         return &self.native_generate_lock;
     }

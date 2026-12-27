@@ -174,7 +174,24 @@ test "posting row selection preserves scoring origin and is allocation safe" {
 /// lookup and copy from the flat-directory search path. The source generation
 /// remains authoritative: adapters decline this view as soon as any leaf
 /// membership, posting state, or quantized payload is shadowed by a delta.
+/// One scoring scope owns the lease. Helpers borrow the scan view.
+pub const NativeLeafLease = struct {
+    refill: @import("mapped_checksum_read.zig").Hint = .{},
+    ctx: ?*anyopaque = null,
+    release_fn: *const fn (*anyopaque) void = undefined,
+
+    pub fn release(self: @This()) void {
+        if (self.ctx) |ctx| self.release_fn(ctx);
+        var hint = self.refill;
+        hint.release();
+    }
+};
+
 pub const NativeLeafScanView = struct {
+    /// Borrowed a ready directory image before entering storage admission.
+    /// Excludes the scan that constructed it and independent row images.
+    directory_reused: bool = false,
+    lease: NativeLeafLease = .{},
     member_ids: []const u64,
     quantized: QuantizedSet,
     /// Native base/delta rows under the same complete generation lease. When
@@ -298,6 +315,8 @@ pub const NativeProjectionBuildSource = struct {
 
 pub const WriteProfile = struct {
     bulk_build_store_ns: u64 = 0,
+    appended_run_count: u64 = 0,
+    appended_run_rows: u64 = 0,
     bulk_build_tree_ns: u64 = 0,
     bulk_spool_partition_bytes: u64 = 0,
     bulk_spool_partition_read_bytes: u64 = 0,
@@ -455,6 +474,7 @@ pub const BatchVectorLookup = struct {
 };
 
 pub const BatchInsertOptions = struct {
+    append_replay_subtree: bool = false,
     /// Share one authoritative transformed leaf matrix between centroid and
     /// payload refresh on eager batch deletes. Does not defer either refresh.
     reuse_delete_vectors: bool = false,
@@ -861,6 +881,10 @@ pub fn cacheMetadata(self: anytype, vector_id: u64, metadata: []const u8) ![]con
 }
 
 pub fn acquireSearchScratch(self: anytype) !ScratchHandle {
+    return acquireSearchScratchForConfig(self, &self.metadata);
+}
+
+pub fn acquireSearchScratchForConfig(self: anytype, geometry: anytype) !ScratchHandle {
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch) |scratch| {
         self.cached_scratch = null;
@@ -876,9 +900,9 @@ pub fn acquireSearchScratch(self: anytype) !ScratchHandle {
     }
     self.scratch_mu.unlock();
 
-    const dims: usize = @intCast(self.metadata.dims);
-    const branching_factor: usize = @intCast(self.metadata.branching_factor);
-    const leaf_size: usize = @intCast(self.metadata.leaf_size);
+    const dims: usize = @intCast(geometry.dims);
+    const branching_factor: usize = @intCast(geometry.branching_factor);
+    const leaf_size: usize = @intCast(geometry.leaf_size);
     const initial_bytes = try SearchScratch.initialBytes(dims, branching_factor, leaf_size);
     const pre_admitted = comptime @hasDecl(Index, "admitNewSearchScratchBytes") and
         @hasDecl(Index, "releaseSearchScratchBytes");
@@ -952,14 +976,15 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
 }
 
 fn deinitReleasedSearchScratch(self: anytype, handle: *ScratchHandle) void {
-    var scratch = handle.scratch;
+    // An overflow handle can own a full query's worth of storage. Keep
+    // the charge until all its allocations have actually been freed.
+    handle.scratch.deinit(self.alloc);
     const Index = @TypeOf(self.*);
     if (comptime @hasDecl(Index, "releaseSearchScratchBytes")) {
         self.releaseSearchScratchBytes(handle.accounted_bytes);
     } else if (comptime @hasDecl(Index, "observeSearchWorkspaceBytes")) {
         self.observeSearchWorkspaceBytes(self.search_workspace_bytes_accounted -| handle.accounted_bytes);
     }
-    scratch.deinit(self.alloc);
 }
 
 pub fn transformVector(self: anytype, original: []const f32, transformed: []f32) []const f32 {

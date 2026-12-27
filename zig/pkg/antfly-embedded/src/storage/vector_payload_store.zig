@@ -188,6 +188,7 @@ pub const Store = struct {
     last_copy_ns: u64 = 0,
     rescue_reappends: bool = false,
     shared_catalog: bool = false,
+    source_base_filter: bool = false,
     independent_scan: bool = false,
     incremental_inventory: bool = false,
     delta_inventory: bool = false,
@@ -557,7 +558,19 @@ pub const Store = struct {
         // every segment's metadata for each bounded batch makes lease creation
         // grow with the entire table instead of the requested vectors.
         if (self.shared_catalog or self.usesPublishedReads()) {
-            try opened.prepareSourceSegmentCatalog(if (opened == &self.opened) null else &self.opened);
+            const measure = opened.shared_catalog == null and opened.readers.len != 0 and experimentEnabled("ANTFLY_BENCH_METRICS");
+            const started = if (measure) time.monotonicNs() else 0;
+            try opened.prepareSourceCatalogWithBase(if (opened == &self.opened) null else &self.opened, self.source_base_filter);
+            if (measure) {
+                const elapsed = time.monotonicNs() -| started;
+                const filter_bytes = if (opened.shared_catalog) |catalog|
+                    if (catalog.membership) |membership| membership.bytes() else 0
+                else
+                    0;
+                std.log.info("antfly_bench_source_catalog base_filter={} segments={} shards={} filter_bytes={} prepare_ns={}", .{
+                    self.source_base_filter, opened.readers.len, if (opened.store.manifest) |m| m.shard_count else 0, filter_bytes, elapsed,
+                });
+            }
         }
         // Even without published readers, the first writer needs a successor.
         try opened.shareRecoveredWal();
@@ -1351,6 +1364,7 @@ pub const Store = struct {
             self.publishReadView(try self.prepareReadPublication(&self.opened));
             return;
         }
+        self.source_base_filter = experimentEnabled("ANTFLY_EXPERIMENT_SOURCE_BASE_FILTER");
         self.unlocked_checkpoint = experimentEnabled("ANTFLY_SOURCE_VECTOR_UNLOCKED_CHECKPOINT");
         self.positional_batch_reads = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_POSITIONAL_BATCH_READS", true);
         self.coalesce_directory = experimentEnabled("ANTFLY_SOURCE_VECTOR_COALESCE_DIRECTORY");
@@ -1510,16 +1524,18 @@ pub const Store = struct {
         if (restart_trace) |*trace| trace.mark("source_directory");
         if (profile_open) {
             const directory_end = time.monotonicNs();
+            var metadata_blocks: usize = 0;
             var compact_blocks: usize = 0;
             var compact_bytes: u64 = 0;
             for (result.opened.readers) |reader| {
+                if (reader.compact.len != 0) metadata_blocks += 1;
                 const bytes = reader.compact.len + reader.residentDigestBytes();
                 if (bytes == 0) continue;
                 compact_blocks += 1;
                 compact_bytes += bytes;
             }
-            std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={}", .{
-                result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes,
+            std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={} metadata_blocks={}", .{
+                result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes, metadata_blocks,
             });
         }
         return result;
@@ -4665,7 +4681,7 @@ test "source vector payloads retain online consolidation output for serving" {
         fn record(_: *anyopaque, intent: io.AtomicWriteCacheIntent) void {
             switch (intent) {
                 .normal => normal += 1,
-                .cold_sequential => cold += 1,
+                .cold_sequential, .cold_sequential_small => cold += 1,
                 .cached_sequential => cached += 1,
             }
         }
@@ -8809,5 +8825,124 @@ test "source checkpoint foreground write latency benchmark incremental payload s
     if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_INCREMENTAL_SHARING")) return error.SkipZigTest;
     for ([_]SharingDistribution{ .unique, .repeated, .mixed }) |distribution| {
         for ([_]bool{ false, true, true, false }) |sharing| try measureSharingCheckpoint(std.heap.smp_allocator, if (distribution == .mixed) 65536 else 8192, distribution, sharing, true);
+    }
+}
+
+test "source checkpoint foreground write latency benchmark cold source admission" {
+    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_COLD_SOURCE")) return error.SkipZigTest;
+    const alloc = std.heap.smp_allocator;
+    const io = std.testing.io;
+    const device = @import("benchmark_device_io.zig");
+    var disk = try lsm.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    const storage = disk.storage();
+    defer native.test_use_metadata = false;
+    if (native.metadataEnabled()) return error.InvalidBenchmarkCombination;
+    const interval = 4096;
+    const rows = 5 * interval;
+    const batch = try alloc.alloc(payload.Prepared, rows);
+    defer alloc.free(batch);
+    var count: usize = 0;
+    defer for (batch[0..count]) |item| alloc.free(item.artifact);
+    var coords: [1536]f32 = @splat(0.5);
+    for (batch, 0..) |*item, i| {
+        coords[0] = @floatFromInt(i);
+        const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, i + 1, &coords);
+        item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("checkpoint", artifact) };
+        count += 1;
+    }
+    // Build each arm from an empty directory. Switching only at reopen
+    // would not charge the compact reader for constructing its metadata.
+    var reference_digest: ?[32]u8 = null;
+    // The last arm models the retained 1M + 250K boundary. The old 80%
+    // has no sidecars and must still be admitted through native validation.
+    for ([_]usize{ rows, 0, 0, rows, 4 * interval }) |legacy_rows| {
+        const compact = legacy_rows < rows;
+        native.test_use_metadata = legacy_rows == 0;
+        var directory = try @import("../common/test_directory.zig").TestDirectory.init("source-admission");
+        defer directory.cleanup();
+        var paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (paths.items) |path| alloc.free(path);
+            paths.deinit(alloc);
+        }
+        var checkpoint_ns: u64 = 0;
+        var prepare_ns: u64 = 0;
+        var block_bytes: u64 = 0;
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var image_bytes: u64 = 0;
+        {
+            var source = try Store.open(alloc, storage, directory.path(), false);
+            defer source.deinit();
+            source.append_only = true;
+            source.background_checkpoint = false;
+            const initial = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+            const start = time.monotonicNs();
+            var pos: usize = 0;
+            while (pos < rows) : (pos += 128) {
+                native.test_use_metadata = pos >= legacy_rows;
+                const began = time.monotonicNs();
+                try Store.prepare(&source, batch[pos..][0..128]);
+                prepare_ns += time.monotonicNs() - began;
+                if ((pos + 128) % interval == 0) {
+                    const started = time.monotonicNs();
+                    try source.checkpointOnline();
+                    checkpoint_ns += time.monotonicNs() - started;
+                    if (!native.test_use_metadata) continue;
+                    const path = try std.fmt.allocPrint(alloc, "{s}/metadata-{d}.afvmeta", .{ directory.path(), source.opened.store.manifest.?.latest_generation });
+                    errdefer alloc.free(path);
+                    image_bytes += try storage.fileSize(path);
+                    try paths.append(alloc, path);
+                }
+            }
+            const build_ns = time.monotonicNs() - start;
+            const usage = try (try device.Device.sample() orelse return error.MissingBenchmarkDevice).difference(initial);
+            std.debug.print("source_build compact={} legacy_rows={} rows={} dims={} checkpoints={} build_ns={} prepare_ns={} checkpoint_ns={} reads={} read_bytes={} writes={} written={} image_bytes={}\n", .{ compact, legacy_rows, rows, coords.len, rows / interval, build_ns, prepare_ns, checkpoint_ns, usage.reads, usage.bytes, usage.writes.?, usage.written.?, image_bytes });
+            for (source.opened.store.manifest_segments) |s| {
+                const path = try native.checkpointBlockPathAlloc(alloc, directory.path(), s.generation, s.shard_id);
+                errdefer alloc.free(path);
+                var block = try storage.mapDirectImmutableArtifact(alloc, path);
+                defer block.deinit();
+                block_bytes += block.bytes.len;
+                digest.update(block.bytes);
+                try paths.append(alloc, path);
+            }
+        }
+        const actual_digest = digest.finalResult();
+        if (reference_digest) |expected| try std.testing.expectEqualSlices(u8, &expected, &actual_digest);
+        reference_digest = actual_digest;
+        std.debug.print("source_fixture compact={} files={} block_bytes={} image_bytes={}\n", .{ compact, paths.items.len, block_bytes, image_bytes });
+        var pages: usize = 0;
+        for (paths.items) |path| {
+            var mapping = try storage.mapDirectImmutableArtifact(alloc, path);
+            defer mapping.deinit();
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            try file.sync(io);
+            pages += try device.evictSyncedFixture(alloc, file, mapping.bytes);
+        }
+        const before = try device.Device.baseline() orelse return error.MissingBenchmarkDevice;
+        const began = time.monotonicNs();
+        var reopened = try Store.open(alloc, storage, directory.path(), false);
+        defer reopened.deinit();
+        const elapsed = time.monotonicNs() - began;
+        const after = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+        var admitted: usize = 0;
+        var covered: usize = 0;
+        for (reopened.opened.readers) |reader| {
+            admitted += reader.count;
+            if (reader.compact.len != 0) covered += reader.count;
+        }
+        try std.testing.expectEqual(rows, admitted);
+        try std.testing.expectEqual(rows - legacy_rows, covered);
+        for (0..32) |i| {
+            const item = batch[i * (rows / 32)];
+            const actual = try Store.resolveFrom(&reopened.opened, alloc, "checkpoint", item.reference);
+            defer alloc.free(actual);
+            try std.testing.expectEqualSlices(u8, item.artifact, actual);
+        }
+        const wave_ns = time.monotonicNs() - began;
+        const end = try device.Device.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("source_admission compact={} blocks={} pages={} covered={} open_ns={} reads={} bytes={} through_queries_ns={} through_reads={} through_bytes={}\n", .{ compact, reopened.opened.readers.len, pages, covered, elapsed, after.reads - before.reads, after.bytes - before.bytes, wave_ns, end.reads - before.reads, end.bytes - before.bytes });
     }
 }

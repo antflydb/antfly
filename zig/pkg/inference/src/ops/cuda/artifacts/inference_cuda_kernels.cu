@@ -2949,6 +2949,7 @@ extern "C" __global__ void antfly_paged_values_f16_q4_c256_f32(ANTFLY_CUDA_PAGED
 }
 
 #endif
+
 // tile-codegen:end attention.direct.36 family
 
 
@@ -6312,7 +6313,7 @@ static constexpr unsigned kWarps = kThreads / 32u;
 // The shared ABI retains the existing L4 envelope. Host dispatch further
 // restricts the expanded SM12 image to the physically qualified GB10 target.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
-static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 131072u : 4096u;
+static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 262144u : kKvHeads != 1u ? 131072u : 4096u;
 #else
 static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 32768u : 4096u;
 #endif
@@ -6623,34 +6624,50 @@ static __device__ void flash_prefill_body(
         constexpr bool supports_visibility = kHeads == 16u && kKvHeads == 8u && HeadDim == 256 && SlidingWindow == 1024;
         const bool masked = supports_visibility && mask_len != 0u && visibility != nullptr;
         const unsigned end = masked ? kv_seq_len : min(kv_seq_len, first_pos + valid_rows);
-        for (unsigned key_begin = begin / 16u * 16u; key_begin < end; key_begin += 16u) {
-            if (tid < 16u) physical[tid] = key_begin + tid < kv_seq_len ? physical_token(key_begin + tid, block_table, block_count, page_size_tokens, physical_token_capacity) : kInvalidToken;
-            __syncthreads();
-            // Eight adjacent halves share one aligned load/store. Keep the
-            // scalar route for the ABI's valid two-byte-aligned pointers.
-            if (pointer_aligned(k, 16u) && pointer_aligned(v, 16u)) {
-                for (unsigned vector = tid; vector < 16u * HeadDim / 8u; vector += kThreads) {
-                    const unsigned i = vector * 8u;
-                    const unsigned token = physical[i / HeadDim];
-                    const unsigned index = (i / HeadDim) * pitch + ((i % HeadDim) ^ (((i / HeadDim) % 8u) * 8u));
-                    const size_t column_bytes = (kv_head * HeadDim + i % HeadDim) * sizeof(half);
-                    const uint4 key = token != kInvalidToken ? *reinterpret_cast<const uint4*>(k + size_t(token) * key_row_bytes + column_bytes) : make_uint4(0,0,0,0);
-                    const uint4 value = token != kInvalidToken ? *reinterpret_cast<const uint4*>(v + size_t(token) * value_row_bytes + column_bytes) : make_uint4(0,0,0,0);
-                    *reinterpret_cast<uint4*>(kv_shared + index) = key;
-                    *reinterpret_cast<uint4*>(v_shared + index) = value;
+        // A key tile is fetched while the tile before it accumulates values,
+        // and a value tile while its keys are scored: each asynchronous copy
+        // group is awaited only where its tile is first read.
+        const bool vector_rows = pointer_aligned(k, 16u) && pointer_aligned(v, 16u);
+        const auto fetch_tile = [&](const unsigned char* rows, unsigned row_bytes, half* tile, unsigned key_begin) {
+            if (vector_rows) {
+                constexpr unsigned vectors_per_thread = 16u * HeadDim / 8u / kThreads;
+        #pragma unroll
+                for (unsigned step = 0; step < vectors_per_thread; ++step) {
+                    const unsigned i = (tid + step * kThreads) * 8u;
+                    const unsigned row = i / HeadDim;
+                    const unsigned token = key_begin + row < kv_seq_len ? physical_token(key_begin + row, block_table, block_count, page_size_tokens, physical_token_capacity) : kInvalidToken;
+                    half* const destination = tile + row * pitch + ((i % HeadDim) ^ ((row % 8u) * 8u));
+                    if (token != kInvalidToken) {
+                        const unsigned char* const source = rows + size_t(token) * row_bytes + (kv_head * HeadDim + i % HeadDim) * sizeof(half);
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(static_cast<unsigned>(__cvta_generic_to_shared(destination))), "l"(source) : "memory");
+                    } else {
+                        *reinterpret_cast<uint4*>(destination) = make_uint4(0, 0, 0, 0);
+                    }
                 }
             } else {
+                // The ABI also admits two-byte-aligned rows.
                 for (unsigned i = tid; i < 16u * HeadDim; i += kThreads) {
-                    const unsigned token = physical[i / HeadDim];
-                    const unsigned index = (i / HeadDim) * pitch + ((i % HeadDim) ^ (((i / HeadDim) % 8u) * 8u));
-                    kv_shared[index] = token != kInvalidToken ? reinterpret_cast<const half*>(k + size_t(token) * key_row_bytes)[kv_head * HeadDim + i % HeadDim] : __float2half_rn(0.0f);
-                    v_shared[index] = token != kInvalidToken ? reinterpret_cast<const half*>(v + size_t(token) * value_row_bytes)[kv_head * HeadDim + i % HeadDim] : __float2half_rn(0.0f);
+                    const unsigned row = i / HeadDim;
+                    const unsigned token = key_begin + row < kv_seq_len ? physical_token(key_begin + row, block_table, block_count, page_size_tokens, physical_token_capacity) : kInvalidToken;
+                    tile[row * pitch + ((i % HeadDim) ^ ((row % 8u) * 8u))] = token != kInvalidToken ? reinterpret_cast<const half*>(rows + size_t(token) * row_bytes)[kv_head * HeadDim + i % HeadDim] : __float2half_rn(0.0f);
                 }
             }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        };
+        const unsigned first_key = begin / 16u * 16u;
+        if (first_key < end) fetch_tile(k, key_row_bytes, kv_shared, first_key);
+        for (unsigned key_begin = first_key; key_begin < end; key_begin += 16u) {
+            if (tid < 16u) physical[tid] = key_begin + tid < kv_seq_len ? physical_token(key_begin + tid, block_table, block_count, page_size_tokens, physical_token_capacity) : kInvalidToken;
+            fetch_tile(v, value_row_bytes, v_shared, key_begin);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
             __syncthreads();
             float alpha[2], beta[2];
             float scores[2][4] = {};
-            if (output_half == 0u) {
+            {
+                // Each warp of a query group scores one half of the key tile.
+                // The second warp hands its scores to the first through the
+                // probability tile, which is rewritten only after the barrier.
+                float own[4] = {};
         #pragma unroll
                 for (unsigned dim = 0; dim < HeadDim; dim += 16u) {
                     unsigned qa[4];
@@ -6658,18 +6675,24 @@ static __device__ void flash_prefill_body(
                     load_half_fragments(q_shared + q_index, qa);
                     unsigned q_low[4];
                     if constexpr (compensate) load_half_fragments(q_residual + q_index, q_low);
-        #pragma unroll
-                    for (unsigned half = 0; half < 2u; ++half) {
-                        unsigned kb[2];
-                        const unsigned kb_addr = __cvta_generic_to_shared(kv_shared + (half * 8u + lane % 8u) * pitch + ((dim + ((lane / 8u) % 2u) * 8u) ^ ((lane % 8u) * 8u)));
-                        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(kb[0]),"=r"(kb[1]) : "r"(kb_addr));
-                        accumulate_half_product(qa, kb, scores[half]);
-                        if constexpr (compensate) accumulate_half_product(q_low, kb, scores[half]);
-                    }
+                    unsigned kb[2];
+                    const unsigned kb_addr = __cvta_generic_to_shared(kv_shared + (output_half * 8u + lane % 8u) * pitch + ((dim + ((lane / 8u) % 2u) * 8u) ^ ((lane % 8u) * 8u)));
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(kb[0]),"=r"(kb[1]) : "r"(kb_addr));
+                    accumulate_half_product(qa, kb, own);
+                    if constexpr (compensate) accumulate_half_product(q_low, kb, own);
                 }
+                float* exchange = reinterpret_cast<float*>(probabilities) + (query_group * 32u + lane) * 4u;
+                if (output_half != 0u) {
+        #pragma unroll
+                    for (unsigned e = 0; e < 4u; ++e) exchange[e] = own[e];
+                }
+                __syncthreads();
+                if (output_half == 0u) {
+        #pragma unroll
+                    for (unsigned e = 0; e < 4u; ++e) { scores[0][e] = own[e]; scores[1][e] = exchange[e]; }
+                }
+                __syncthreads();
             }
-            // The probability residual reuses the key tile after every warp finishes QK.
-            if constexpr (compensate) __syncthreads();
             if (output_half == 0u) {
         #pragma unroll
                 for (unsigned r = 0; r < 2u; ++r) {
@@ -6718,7 +6741,13 @@ static __device__ void flash_prefill_body(
                     }
                 }
             }
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
+            // The compensated schedule keeps its probability residual in the
+            // key tile until the values are accumulated.
+            if constexpr (!compensate) {
+                if (key_begin + 16u < end) fetch_tile(k, key_row_bytes, kv_shared, key_begin + 16u);
+            }
     #pragma unroll
             for (unsigned r = 0; r < 2; ++r) {
                 const unsigned row = query_group * 16u + lane / 4u + r * 8u;
@@ -6745,6 +6774,9 @@ static __device__ void flash_prefill_body(
                 for (unsigned e = 0; e < 4u; ++e) output[f][e] = output[f][e] * alpha[e / 2u] + tile[e] * beta[e / 2u];
             }
             __syncthreads();
+            if constexpr (compensate) {
+                if (key_begin + 16u < end) fetch_tile(k, key_row_bytes, kv_shared, key_begin + 16u);
+            }
         }
     #pragma unroll
         for (unsigned f = 0; f < fragments; ++f) {
@@ -7225,6 +7257,9 @@ static __device__ void reference_prefill_body(
 //
 // Candidate algorithm:
 //   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * the 64-row schedule fetches its 16-key K and V tiles asynchronously,
+//     each while the block computes on the other, and scores a key tile's
+//     two halves on the two warps of a query group;
 //   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
 //   * causal/SWA masking and online softmax are evaluated per query row;
 //   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
@@ -7233,6 +7268,7 @@ static __device__ void reference_prefill_body(
 // Supported contracts are deliberately narrow:
 //   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
 //   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * sixteen query heads: q2..2048 chunks through 256K on SM12, 4K elsewhere;
 //   * HD256 with sliding_window=512, or HD512 with global attention;
 //   * contiguous F32 Q and paged F16 K/V, F32 output;
 //   * 16-token pages, either null/identity or explicit page tables.
@@ -7392,6 +7428,9 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 //
 // Candidate algorithm:
 //   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * the 64-row schedule fetches its 16-key K and V tiles asynchronously,
+//     each while the block computes on the other, and scores a key tile's
+//     two halves on the two warps of a query group;
 //   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
 //   * causal/SWA masking and online softmax are evaluated per query row;
 //   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
@@ -7400,6 +7439,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // Supported contracts are deliberately narrow:
 //   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
 //   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * sixteen query heads: q2..2048 chunks through 256K on SM12, 4K elsewhere;
 //   * HD256 with sliding_window=512, or HD512 with global attention;
 //   * contiguous F32 Q and paged F16 K/V, F32 output;
 //   * 16-token pages, either null/identity or explicit page tables.
@@ -7560,6 +7600,9 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 //
 // Candidate algorithm:
 //   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * the 64-row schedule fetches its 16-key K and V tiles asynchronously,
+//     each while the block computes on the other, and scores a key tile's
+//     two halves on the two warps of a query group;
 //   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
 //   * causal/SWA masking and online softmax are evaluated per query row;
 //   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
@@ -7568,6 +7611,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // Supported contracts are deliberately narrow:
 //   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
 //   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * sixteen query heads: q2..2048 chunks through 256K on SM12, 4K elsewhere;
 //   * HD256 with sliding_window=512, or HD512 with global attention;
 //   * contiguous F32 Q and paged F16 K/V, F32 output;
 //   * 16-token pages, either null/identity or explicit page tables.
@@ -7728,6 +7772,9 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 //
 // Candidate algorithm:
 //   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * the 64-row schedule fetches its 16-key K and V tiles asynchronously,
+//     each while the block computes on the other, and scores a key tile's
+//     two halves on the two warps of a query group;
 //   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
 //   * causal/SWA masking and online softmax are evaluated per query row;
 //   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
@@ -7736,6 +7783,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // Supported contracts are deliberately narrow:
 //   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
 //   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * sixteen query heads: q2..2048 chunks through 256K on SM12, 4K elsewhere;
 //   * HD256 with sliding_window=512, or HD512 with global attention;
 //   * contiguous F32 Q and paged F16 K/V, F32 output;
 //   * 16-token pages, either null/identity or explicit page tables.
@@ -7895,6 +7943,9 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 //
 // Candidate algorithm:
 //   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * the 64-row schedule fetches its 16-key K and V tiles asynchronously,
+//     each while the block computes on the other, and scores a key tile's
+//     two halves on the two warps of a query group;
 //   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
 //   * causal/SWA masking and online softmax are evaluated per query row;
 //   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
@@ -7903,6 +7954,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // Supported contracts are deliberately narrow:
 //   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
 //   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * sixteen query heads: q2..2048 chunks through 256K on SM12, 4K elsewhere;
 //   * HD256 with sliding_window=512, or HD512 with global attention;
 //   * contiguous F32 Q and paged F16 K/V, F32 output;
 //   * 16-token pages, either null/identity or explicit page tables.
@@ -8063,6 +8115,9 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 //
 // Candidate algorithm:
 //   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * the 64-row schedule fetches its 16-key K and V tiles asynchronously,
+//     each while the block computes on the other, and scores a key tile's
+//     two halves on the two warps of a query group;
 //   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
 //   * causal/SWA masking and online softmax are evaluated per query row;
 //   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
@@ -8071,6 +8126,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // Supported contracts are deliberately narrow:
 //   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
 //   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * sixteen query heads: q2..2048 chunks through 256K on SM12, 4K elsewhere;
 //   * HD256 with sliding_window=512, or HD512 with global attention;
 //   * contiguous F32 Q and paged F16 K/V, F32 output;
 //   * 16-token pages, either null/identity or explicit page tables.
@@ -9730,6 +9786,300 @@ template <unsigned HeadDim> __device__ __forceinline__ void antfly_gqa_attention
         partial_meta[partial * 2 + 1] = merged_denom;
     }
 }
+
+// F16 decode, staged KV-group schedule: one CTA per KV head and key chunk.
+// The CTA copies each tile of keys and values (8 KiB of each) into shared
+// memory once with cp.async, two tiles in flight, and every query head of the
+// KV head reads it there, so a key or value row leaves device memory once
+// rather than once per query head. 8 / Group warps serve a query head; a warp
+// keeps its F32 query and accumulator slices in registers (eight contiguous
+// dimensions per 256), scores its keys of the tile with F32 products reduced
+// by a fixed butterfly, applies the online softmax a tile at a time and
+// accumulates F32 probabilities times the value rows. A head's warps merge in
+// warp order. Emits the split-attention partial ABI of the per-head warp
+// schedule, so stage two is unchanged.
+__device__ __forceinline__ void antfly_cp_async_16_zero_fill(void* shared, const void* global, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned address = (unsigned)__cvta_generic_to_shared(shared);
+    const int bytes = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(address), "l"(global), "r"(bytes));
+#else
+    *reinterpret_cast<uint4*>(shared) = valid ? *reinterpret_cast<const uint4*>(global) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
+__device__ __forceinline__ void antfly_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int Pending> __device__ __forceinline__ void antfly_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(Pending));
+#endif
+}
+
+__device__ __forceinline__ void antfly_half8_to_f32(const uint4 raw, float out[8]) {
+    const half2* pairs = reinterpret_cast<const half2*>(&raw);
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(pairs[i]);
+        out[2 * i] = f.x;
+        out[2 * i + 1] = f.y;
+    }
+}
+
+struct AntflyStagedGroupDecodeShared {
+    static constexpr unsigned kStages = 2;
+    static constexpr unsigned kTileBytes = 8192;
+    // Two stages of key and value tiles; the merge of a head's warps reuses it.
+    __align__(16) unsigned char bytes[kStages * 2 * kTileBytes];
+};
+
+template <unsigned HeadDim, unsigned Group> __device__ __forceinline__ void antfly_gqa_attention_decode_f16_staged_group_stage1_body(
+    float* partial_acc,
+    float* partial_meta,
+    const float* q,
+    const unsigned char* k,
+    const unsigned char* v,
+    const unsigned int* block_table,
+    unsigned int kv_seq_len,
+    unsigned int query_position_offset,
+    unsigned int kv_position_offset,
+    unsigned int sliding_window,
+    unsigned int key_row_bytes,
+    unsigned int value_row_bytes,
+    unsigned int block_count,
+    unsigned int page_size_tokens,
+    unsigned int physical_token_capacity,
+    unsigned int chunk_size,
+    unsigned int chunk_count,
+    AntflyStagedGroupDecodeShared& shared
+) {
+    constexpr unsigned kStages = AntflyStagedGroupDecodeShared::kStages;
+    constexpr unsigned kTile = AntflyStagedGroupDecodeShared::kTileBytes / (HeadDim * 2);
+    constexpr unsigned kHeadWarps = 8 / Group;
+    constexpr unsigned kWarpKeys = kTile / kHeadWarps;
+    constexpr unsigned kSegments = HeadDim / 256;
+    constexpr unsigned kPieces = HeadDim / 8;
+    constexpr unsigned kInvalid = 0xffffffffu;
+    static_assert(8 % Group == 0 && kTile % kHeadWarps == 0 && kWarpKeys <= 32, "a tile splits evenly over a head's warps");
+    static_assert(kHeadWarps == 1 || 8 * HeadDim * 4 + 64 <= sizeof(shared.bytes), "the merge fits in the tile storage");
+    half* key_tiles = reinterpret_cast<half*>(shared.bytes);
+    half* value_tiles = key_tiles + kStages * kTile * HeadDim;
+    // Preserve the per-head schedule's runtime reciprocal square root.
+    float score_scale;
+    asm volatile("rsqrt.approx.f32 %0, %1;" : "=f"(score_scale) : "f"(float(HeadDim)));
+    const float neg_inf = -3.402823466e+38f;
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
+    const unsigned kv_head = blockIdx.x, chunk = blockIdx.y;
+    unsigned key_start = 0, key_end = 0;
+    if (kv_seq_len && query_position_offset >= kv_position_offset) {
+        key_end = min(kv_seq_len, query_position_offset - kv_position_offset + 1);
+        if (sliding_window && query_position_offset + 1 > sliding_window) {
+            const unsigned window_start = query_position_offset + 1 - sliding_window;
+            if (window_start > kv_position_offset) key_start = min(key_end, window_start - kv_position_offset);
+        }
+    }
+    const unsigned begin = (unsigned)min((unsigned long long)key_end, (unsigned long long)key_start + (unsigned long long)chunk * chunk_size);
+    const unsigned end = begin + min(chunk_size, key_end - begin);
+    const unsigned head_warp = warp % kHeadWarps, head = kv_head * Group + warp / kHeadWarps;
+    float query[kSegments][8], acc[kSegments][8];
+#pragma unroll
+    for (unsigned s = 0; s < kSegments; ++s) {
+        const float* row = q + (size_t)head * HeadDim + s * 256 + lane * 8;
+        const float4 lo = *reinterpret_cast<const float4*>(row), hi = *reinterpret_cast<const float4*>(row + 4);
+        query[s][0] = lo.x; query[s][1] = lo.y; query[s][2] = lo.z; query[s][3] = lo.w;
+        query[s][4] = hi.x; query[s][5] = hi.y; query[s][6] = hi.z; query[s][7] = hi.w;
+#pragma unroll
+        for (unsigned e = 0; e < 8; ++e) acc[s][e] = 0.0f;
+    }
+    float maximum = neg_inf, denom = 0.0f;
+    const unsigned tiles = (end - begin + kTile - 1) / kTile;
+    const size_t head_bytes = (size_t)kv_head * HeadDim * 2;
+    // Unmapped pages and keys past the chunk are zero-filled and masked.
+    auto fetch = [&](unsigned tile) {
+        if (tile < tiles) {
+            const unsigned stage = tile % kStages;
+#pragma unroll
+            for (unsigned piece = threadIdx.x; piece < kTile * kPieces; piece += 256) {
+                const unsigned r = piece / kPieces, column = piece % kPieces;
+                const unsigned token = begin + tile * kTile + r;
+                const unsigned physical = token < end ? antfly_tq_physical_token(token, block_table, block_count, page_size_tokens, physical_token_capacity) : kInvalid;
+                const bool mapped = physical != kInvalid;
+                const size_t row = mapped ? (size_t)physical : 0;
+                antfly_cp_async_16_zero_fill(key_tiles + (stage * kTile + r) * HeadDim + column * 8, k + row * key_row_bytes + head_bytes + column * 16, mapped);
+                antfly_cp_async_16_zero_fill(value_tiles + (stage * kTile + r) * HeadDim + column * 8, v + row * value_row_bytes + head_bytes + column * 16, mapped);
+            }
+        }
+        antfly_cp_async_commit();
+    };
+#pragma unroll
+    for (unsigned stage = 0; stage + 1 < kStages; ++stage) fetch(stage);
+    for (unsigned tile = 0; tile < tiles; ++tile) {
+        antfly_cp_async_wait<kStages - 2>();
+        __syncthreads();
+        fetch(tile + kStages - 1);
+        const unsigned stage = tile % kStages;
+        const unsigned first = tile * kTile + head_warp * kWarpKeys;
+        const unsigned own_token = begin + first + lane;
+        const unsigned live = __ballot_sync(0xffffffffu, lane < kWarpKeys && own_token < end &&
+            antfly_tq_physical_token(own_token, block_table, block_count, page_size_tokens, physical_token_capacity) != kInvalid);
+        float score[kWarpKeys];
+#pragma unroll
+        for (unsigned i = 0; i < kWarpKeys; ++i) {
+            const half* key = key_tiles + (stage * kTile + head_warp * kWarpKeys + i) * HeadDim;
+            float dot = 0.0f;
+#pragma unroll
+            for (unsigned s = 0; s < kSegments; ++s) {
+                float x[8];
+                antfly_half8_to_f32(*reinterpret_cast<const uint4*>(key + s * 256 + lane * 8), x);
+#pragma unroll
+                for (unsigned e = 0; e < 8; ++e) dot = fmaf(query[s][e], x[e], dot);
+            }
+            score[i] = dot;
+        }
+#pragma unroll
+        for (unsigned offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+            for (unsigned i = 0; i < kWarpKeys; ++i) score[i] += __shfl_xor_sync(0xffffffffu, score[i], offset);
+        }
+        float tile_max = neg_inf;
+#pragma unroll
+        for (unsigned i = 0; i < kWarpKeys; ++i) {
+            score[i] = (live >> i) & 1u ? score[i] * score_scale : neg_inf;
+            tile_max = fmaxf(tile_max, score[i]);
+        }
+        const float next = fmaxf(maximum, tile_max);
+        const float alpha = denom > 0.0f ? expf(maximum - next) : 0.0f;
+        float sum = 0.0f;
+#pragma unroll
+        for (unsigned i = 0; i < kWarpKeys; ++i) {
+            score[i] = score[i] > neg_inf * 0.5f ? expf(score[i] - next) : 0.0f;
+            sum += score[i];
+        }
+        denom = denom * alpha + sum;
+        maximum = next;
+#pragma unroll
+        for (unsigned s = 0; s < kSegments; ++s)
+#pragma unroll
+            for (unsigned e = 0; e < 8; ++e) acc[s][e] *= alpha;
+#pragma unroll
+        for (unsigned i = 0; i < kWarpKeys; ++i) {
+            const half* value = value_tiles + (stage * kTile + head_warp * kWarpKeys + i) * HeadDim;
+#pragma unroll
+            for (unsigned s = 0; s < kSegments; ++s) {
+                float x[8];
+                antfly_half8_to_f32(*reinterpret_cast<const uint4*>(value + s * 256 + lane * 8), x);
+#pragma unroll
+                for (unsigned e = 0; e < 8; ++e) acc[s][e] = fmaf(score[i], x[e], acc[s][e]);
+            }
+        }
+    }
+    antfly_cp_async_wait<0>();
+    const size_t partial = (size_t)head * chunk_count + chunk;
+    if constexpr (kHeadWarps == 1) {
+#pragma unroll
+        for (unsigned s = 0; s < kSegments; ++s) {
+            float* dst = partial_acc + partial * HeadDim + s * 256 + lane * 8;
+            *reinterpret_cast<float4*>(dst) = make_float4(acc[s][0], acc[s][1], acc[s][2], acc[s][3]);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[s][4], acc[s][5], acc[s][6], acc[s][7]);
+        }
+        if (lane == 0) {
+            partial_meta[partial * 2] = maximum;
+            partial_meta[partial * 2 + 1] = denom;
+        }
+    } else {
+        __syncthreads();
+        float* merge = reinterpret_cast<float*>(shared.bytes);
+        float* merge_max = merge + 8 * HeadDim;
+        float* merge_denom = merge_max + 8;
+#pragma unroll
+        for (unsigned s = 0; s < kSegments; ++s)
+#pragma unroll
+            for (unsigned e = 0; e < 8; ++e) merge[warp * HeadDim + s * 256 + lane * 8 + e] = acc[s][e];
+        if (lane == 0) {
+            merge_max[warp] = maximum;
+            merge_denom[warp] = denom;
+        }
+        __syncthreads();
+        if (head_warp == 0) {
+            float merged_max = neg_inf, merged_denom = 0.0f, scales[kHeadWarps];
+#pragma unroll
+            for (unsigned w = 0; w < kHeadWarps; ++w) merged_max = fmaxf(merged_max, merge_max[warp + w]);
+#pragma unroll
+            for (unsigned w = 0; w < kHeadWarps; ++w) {
+                scales[w] = merge_denom[warp + w] > 0.0f ? expf(merge_max[warp + w] - merged_max) : 0.0f;
+                merged_denom += merge_denom[warp + w] * scales[w];
+            }
+#pragma unroll
+            for (unsigned s = 0; s < kSegments; ++s) {
+                float out[8];
+#pragma unroll
+                for (unsigned e = 0; e < 8; ++e) {
+                    float value = 0.0f;
+#pragma unroll
+                    for (unsigned w = 0; w < kHeadWarps; ++w) value += merge[(warp + w) * HeadDim + s * 256 + lane * 8 + e] * scales[w];
+                    out[e] = value;
+                }
+                float* dst = partial_acc + partial * HeadDim + s * 256 + lane * 8;
+                *reinterpret_cast<float4*>(dst) = make_float4(out[0], out[1], out[2], out[3]);
+                *reinterpret_cast<float4*>(dst + 4) = make_float4(out[4], out[5], out[6], out[7]);
+            }
+            if (lane == 0) {
+                partial_meta[partial * 2] = merged_max;
+                partial_meta[partial * 2 + 1] = merged_denom;
+            }
+        }
+    }
+}
+
+// tile-codegen:begin attention.direct.37 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void __launch_bounds__(256, 3) antfly_gqa_attention_decode_f16_staged_group_stage1_f32(
+    float* partial_acc,
+    float* partial_meta,
+    const float* q,
+    const unsigned char* k,
+    const unsigned char* v,
+    const unsigned int* block_table,
+    unsigned int kv_seq_len,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int query_position_offset,
+    unsigned int kv_position_offset,
+    unsigned int sliding_window,
+    unsigned int key_row_bytes,
+    unsigned int value_row_bytes,
+    unsigned int block_count,
+    unsigned int page_size_tokens,
+    unsigned int format,
+    unsigned int value_format,
+    unsigned int physical_token_capacity,
+    const unsigned int* decode_scalars,
+    unsigned int chunk_size,
+    unsigned int chunk_count
+) {
+    if (decode_scalars) {
+        kv_seq_len = decode_scalars[2];
+        query_position_offset = decode_scalars[1];
+        kv_position_offset = decode_scalars[4];
+    }
+    if (format != 2 || value_format != 2 || blockDim.x != 256 || num_kv_heads == 0 || num_heads % num_kv_heads ||
+        blockIdx.x >= num_kv_heads || blockIdx.y >= chunk_count || !chunk_size || (key_row_bytes | value_row_bytes) % 16) return;
+    const unsigned group = num_heads / num_kv_heads;
+    __shared__ AntflyStagedGroupDecodeShared shared;
+#define ANTFLY_STAGED_GROUP_STAGE1(D, G) antfly_gqa_attention_decode_f16_staged_group_stage1_body<D, G>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, physical_token_capacity, chunk_size, chunk_count, shared)
+    if (head_dim == 256 && group == 2) ANTFLY_STAGED_GROUP_STAGE1(256, 2);
+    else if (head_dim == 256 && group == 4) ANTFLY_STAGED_GROUP_STAGE1(256, 4);
+    else if (head_dim == 256 && group == 8) ANTFLY_STAGED_GROUP_STAGE1(256, 8);
+    else if (head_dim == 512 && group == 2) ANTFLY_STAGED_GROUP_STAGE1(512, 2);
+    else if (head_dim == 512 && group == 4) ANTFLY_STAGED_GROUP_STAGE1(512, 4);
+    else if (head_dim == 512 && group == 8) ANTFLY_STAGED_GROUP_STAGE1(512, 8);
+#undef ANTFLY_STAGED_GROUP_STAGE1
+}
+// tile-codegen:end attention.direct.37 family
 
 // tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_gqa_attention_decode_f16_warp_stage1_f32(
@@ -19524,7 +19874,7 @@ extern "C" __global__ __launch_bounds__(256) void antfly_gliner_encoder_attentio
 }
 
 // tile-codegen:end attention.direct.28 family
-// tile-codegen:begin attention.direct.37 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin attention.direct.38 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 extern "C" __global__ __launch_bounds__(256) void antfly_sdpa_bshd_bf16_m16n128_reverse(
     float* dst,
@@ -19540,7 +19890,7 @@ extern "C" __global__ __launch_bounds__(256) void antfly_sdpa_bshd_bf16_m16n128_
 #include "../kernels/vision_bf16_attention_m32n16.cuh"
 }
 #endif
-// tile-codegen:end attention.direct.37 family
+// tile-codegen:end attention.direct.38 family
 
 // Wider direct boundary attention for sequences of at least 512 tokens.
 // Query/key fragments stay in registers; 16-column relative tiles scatter

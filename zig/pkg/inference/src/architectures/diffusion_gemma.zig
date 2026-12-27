@@ -1450,10 +1450,37 @@ pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?Layer
     const current = try canvas.shape(cb);
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     if (q[1] != current[1]) return error.InvalidShape;
+    if (try flashCanvasAttention(cb, query, prefix, canvas)) |mixed| return mixed;
     const cached = prefix orelse return attendJoined(cb, query, canvas.key, canvas.value, null);
     const operands = try cached.joined(cb, canvas);
     defer operands.deinit(cb);
     return attendJoined(cb, query, operands.key, operands.value, null);
+}
+
+/// A refinement's canvas rows see the whole prefix and every canvas key.
+/// On CUDA they attend through the grouped flash kernels (widths 256 and
+/// 512), reading the cached prefix and the canvas as two spans with no
+/// concatenation, instead of materializing `rows x keys` scores per head; the scores
+/// and probabilities stay F32 inside the kernel (the probabilities enter the
+/// value product as F16), and the output is published at the same BF16
+/// boundary as the materialized product.
+/// `ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_CANVAS_ATTENTION=0` keeps the
+/// materialized path.
+fn flashCanvasAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?LayerKv, canvas: LayerKv) !?CT {
+    if (comptime !@import("build_options").enable_cuda) return null;
+    if (cb.kind() != .cuda or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_CANVAS_ATTENTION", true)) return null;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    var segments: [2]cuda.KvSegment = undefined;
+    var count: usize = 0;
+    if (prefix) |cached| {
+        segments[0] = .{ .key = cached.key, .value = cached.value };
+        count = 1;
+    }
+    segments[count] = .{ .key = canvas.key, .value = canvas.value };
+    count += 1;
+    // DiffusionGemma sets the QK scale to one for both attention types.
+    const mixed = (try cuda.headMajorUnmaskedFlashAttention(cb, query, segments[0..count], 1.0)) orelse return null;
+    return try publishBf16(cb, mixed);
 }
 
 /// Return token-major hidden states ready for the decoder's post-attention norm.
@@ -1570,12 +1597,166 @@ fn attentionProduct(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, q: [3]i64, 
     return cb.primReshape(product, &.{ k[0], groups * q[1], if (values) k[2] else k[1] });
 }
 
+/// Bytes the materialized attention of one query block may hold: F32
+/// scores, the broadcast mask and the masked copy, the probabilities and
+/// their BF16 copies, about 24 bytes a score in all.
+pub const attention_block_bytes: usize = 4 << 30;
+const attention_bytes_per_score: usize = 24;
+
+/// Query rows of one materialized attention block over `keys` keys. A
+/// long prompt's prefill attends block by block, so its score planes are
+/// bounded by `attention_block_bytes` rather than growing with the square of
+/// the prompt.
+pub fn attentionBlockRows(heads: usize, rows: usize, keys: usize) usize {
+    const budget = if (@import("builtin").is_test) test_attention_block_bytes orelse attention_block_bytes else attention_block_bytes;
+    const per_row = @max(1, heads *| keys *| attention_bytes_per_score);
+    return @max(1, @min(rows, budget / per_row));
+}
+
+threadlocal var test_attention_block_bytes: ?usize = null;
+
+test "DiffusionGemma blocked attention matches one block bit for bit" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    const heads = 4;
+    const kv_heads = 2;
+    const dim = 8;
+    const rows = 37;
+    defer test_attention_block_bytes = null;
+    for ([_]bool{ false, true }) |resident| {
+        const previous = arithmetic.setResidentText(resident);
+        defer _ = arithmetic.setResidentText(previous);
+        if (resident) try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+        // A fresh prompt, a prompt after a prefix, and canvas rows over a prefix.
+        for ([_]usize{ rows, rows + 23, rows + 23 }, [_]?u32{ 0, 5, null }) |keys, window| {
+            const q_values = try a.alloc(f32, heads * rows * dim);
+            defer a.free(q_values);
+            const k_values = try a.alloc(f32, kv_heads * keys * dim);
+            defer a.free(k_values);
+            const v_values = try a.alloc(f32, kv_heads * keys * dim);
+            defer a.free(v_values);
+            for ([_][]f32{ q_values, k_values, v_values }) |values| {
+                for (values) |*x| x.* = random.floatNorm(f32);
+            }
+            const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ heads, rows, dim }));
+            defer cb.free(query);
+            const key = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ kv_heads, @intCast(keys), dim }));
+            defer cb.free(key);
+            const value = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ kv_heads, @intCast(keys), dim }));
+            defer cb.free(value);
+            const mask: ?CausalTextMask = if (window) |w| .{ .allocator = a, .window = w } else null;
+            test_attention_block_bytes = std.math.maxInt(usize);
+            const whole = try attendJoined(cb, query, key, value, mask);
+            defer cb.free(whole);
+            // Six rows a block: the last block is partial.
+            test_attention_block_bytes = 6 * heads * keys * attention_bytes_per_score;
+            try std.testing.expectEqual(@as(usize, 6), attentionBlockRows(heads, rows, keys));
+            const blocked = try attendJoined(cb, query, key, value, mask);
+            defer cb.free(blocked);
+            const expected = try cb.toFloat32(whole, a);
+            defer a.free(expected);
+            const actual = try cb.toFloat32(blocked, a);
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, expected, actual);
+        }
+    }
+}
+
+/// Each query row's scores, mask, softmax and rounding are those of the
+/// unblocked computation: a block takes exactly the keys its rows can see
+/// (`CausalTextMask` places a row's visible end at `keys - rows + row`), so
+/// it changes the extent of each GEMM and never its reduction. Image spans
+/// may look ahead of a row and keep one block.
+/// Prompt rows of a text prompt from which causal attention streams through
+/// the CUDA flash prefill kernels rather than materializing its scores. The
+/// kernels serve 512-row packets and up; shorter prompts keep the
+/// materialized path, whose cost there is small.
+pub const flash_text_attention_min_rows: usize = 512;
+
+/// A text prompt's causal attention through the paged F16 flash kernels of
+/// the sixteen-query-head Gemma 4 geometry (width 256 with eight KV heads and
+/// a 1,024-key window, width 512 with two KV heads and none). The scores and
+/// probabilities stay F32 inside the kernel, so they are not the
+/// materialized path's: the output is published at the same BF16 boundary.
+/// `ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_TEXT_ATTENTION=0` keeps the
+/// materialized path.
+fn flashTextAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: u32) !?CT {
+    if (comptime !@import("build_options").enable_cuda) return null;
+    if (cb.kind() != .cuda or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_TEXT_ATTENTION", true)) return null;
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    if (q[1] < flash_text_attention_min_rows) return null;
+    // DiffusionGemma sets the QK scale to one for both attention types.
+    const mixed = (try @import("../ops/cuda/cuda_compute.zig").headMajorCausalFlashAttention(cb, query, key, value, window, 1.0)) orelse return null;
+    return try publishBf16(cb, mixed);
+}
+
+/// A media prompt's causal attention, its image (or frame) spans seeing
+/// themselves both ways, through the grouped flash kernels with visible
+/// spans instead of a materialized score plane: a row inside a span sees
+/// the span's later keys. Every layer takes the spans, as the materialized
+/// mask does; a span longer than a sliding window keeps the materialized
+/// path (the kernels keep the window below a row, the mask does not).
+/// `ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_MEDIA_ATTENTION=0` keeps it always.
+fn flashMediaAttention(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, query: CT, key: CT, value: CT, mask: CausalTextMask) !?CT {
+    if (comptime !@import("build_options").enable_cuda) return null;
+    if (cb.kind() != .cuda or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_MEDIA_ATTENTION", true)) return null;
+    const spans = try allocator.alloc([2]u32, mask.vision.starts.len);
+    defer allocator.free(spans);
+    for (spans, mask.vision.starts, mask.vision.counts) |*span, start, count| span.* = .{ std.math.cast(u32, start) orelse return null, std.math.cast(u32, start + count) orelse return null };
+    const mixed = (try @import("../ops/cuda/cuda_compute.zig").headMajorCausalFlashAttentionSpans(cb, query, key, value, mask.window, 1.0, spans)) orelse return null;
+    return try publishBf16(cb, mixed);
+}
+
 fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
     const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
     if (!std.mem.eql(i64, &k, &v) or q[0] <= 0 or q[1] <= 0 or q[2] <= 0 or
         k[0] <= 0 or @mod(q[0], k[0]) != 0 or k[1] < q[1] or k[2] != q[2]) return error.InvalidShape;
+    const rows: usize = @intCast(q[1]);
+    const keys: usize = @intCast(k[1]);
+    const vision = if (causal) |mask| mask.vision.starts.len != 0 else false;
+    if (causal) |mask| if (!vision) if (try flashTextAttention(cb, query, key, value, mask.window)) |flash| return flash;
+    if (causal) |mask| if (vision) if (try flashMediaAttention(cb, mask.allocator, query, key, value, mask)) |flash| return flash;
+    const block = attentionBlockRows(@intCast(q[0]), rows, keys);
+    if (block >= rows or vision or cb.vtable.copyRows2D == null) return attendRows(cb, query, key, value, causal);
+    const width: usize = @intCast(q[0] * q[2]);
+    const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return error.UnsupportedBackendOp;
+    errdefer cb.free(output);
+    const stride = [3]i64{ 1, 1, 1 };
+    var first: usize = 0;
+    while (first < rows) : (first += block) {
+        const count = @min(block, rows - first);
+        // Causal rows see keys up to their own position; the window keeps
+        // the last `window` of them. Cross attention rows see every key.
+        const end = if (causal != null) keys - rows + first + count else keys;
+        const start = if (causal) |mask| (if (mask.window == 0) 0 else (keys - rows + first + 1) -| mask.window) else 0;
+        const q_block = try cb.primSlice(query, &.{ 0, @intCast(first), 0 }, &.{ q[0], @intCast(first + count), q[2] }, &stride, &q);
+        defer cb.free(q_block);
+        const k_block = try cb.primSlice(key, &.{ 0, @intCast(start), 0 }, &.{ k[0], @intCast(end), k[2] }, &stride, &k);
+        defer cb.free(k_block);
+        const v_block = try cb.primSlice(value, &.{ 0, @intCast(start), 0 }, &.{ v[0], @intCast(end), v[2] }, &stride, &v);
+        defer cb.free(v_block);
+        const part = try attendRows(cb, q_block, k_block, v_block, causal);
+        defer cb.free(part);
+        const flat = try cb.primReshape(part, &.{ @intCast(count), @intCast(width) });
+        defer cb.free(flat);
+        if (!try cb.copyRows2D(std.heap.page_allocator, output, first, flat, 0, count, width)) return error.UnsupportedBackendOp;
+    }
+    const shaped = try cb.primReshape(output, &.{ q[1], q[0], q[2] });
+    cb.free(output);
+    return shaped;
+}
+
+fn attendRows(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
+    const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
     const key_count = std.math.cast(u32, k[1]) orelse return error.InvalidShape;
     // Adjacent query heads share one KV head. Fold them into the matrix rows
     // so neither the prefix nor the canvas KV is repeated across query heads.
@@ -2446,7 +2627,37 @@ pub const TextModel = struct {
         return self.encodePrompt(cb, ids, cache, control, null);
     }
 
+    /// A text prompt longer than this runs through the layers in chunks of
+    /// this many rows, each extending the encoder cache, so the routed
+    /// experts' activations stay bounded while each chunk still amortizes
+    /// one pass over the expert banks. Media prompts run as one chunk.
+    pub const prompt_chunk_rows: usize = 8192;
+
     pub fn encodePrompt(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control, vision: ?VisionPrompt) !void {
+        return self.encodePromptChunks(cb, ids, cache, control, vision, prompt_chunk_rows);
+    }
+
+    fn encodePromptChunks(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control, vision: ?VisionPrompt, chunk_rows: usize) !void {
+        if (vision != null or ids.len <= chunk_rows) return self.encodePromptRows(cb, ids, cache, control, vision);
+        if (cache.len != self.layers.len or cache.len == 0) return error.InvalidShape;
+        // Commit every chunk together, as one prompt, so a failed request
+        // can retry from its old prefix.
+        const next = try self.allocator.alloc(EncoderLayerCache, cache.len);
+        defer self.allocator.free(next);
+        @memset(next, .{});
+        defer for (next) |*entry| entry.deinit(cb);
+        for (cache, next) |previous, *pending| {
+            pending.positions = previous.positions;
+            if (previous.prefix) |p| pending.prefix = try p.suffix(cb, (try p.shape(cb))[1]);
+        }
+        var first: usize = 0;
+        while (first < ids.len) : (first += chunk_rows)
+            try self.encodePromptRows(cb, ids[first..@min(ids.len, first + chunk_rows)], next, control, null);
+        if (control) |c| try c.check();
+        for (cache, next) |*previous, *pending| std.mem.swap(EncoderLayerCache, previous, pending);
+    }
+
+    fn encodePromptRows(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control, vision: ?VisionPrompt) !void {
         if (cache.len != self.layers.len or cache.len == 0) return error.InvalidShape;
         var hidden = try self.embed(cb, ids);
         defer cb.free(hidden);
@@ -2710,6 +2921,12 @@ test "DiffusionGemma Metal reference scratch includes packed projections and ran
     try std.testing.expectEqual(@as(usize, 13 + 2 * (2816 * 262144 + 256 * 2816 + 256 * 262144)), estimate.scratch_bytes);
     try std.testing.expectEqual(@as(usize, 17 + 256 * 2816 * 8 * 4), estimate.host_metadata_bytes);
     try std.testing.expectEqual(@as(usize, 9), estimate.kv_bytes);
+    // A long media prompt adds its packed hidden rows and ranked experts,
+    // never prompt-row logits.
+    var long = Estimate{ .prompt_tokens = 2370, .retained_tokens = 2626, .kv_bytes = 0, .kv_tier = .backend, .scratch_bytes = 0, .scratch_tier = .backend };
+    mps_reference.reserveWorkspace(&long, 2816, 262144, 8);
+    try std.testing.expectEqual(@as(usize, 2 * (2816 * 262144 + 2370 * 2816 + 256 * 262144)), long.scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 2370 * 2816 * 8 * 4), long.host_metadata_bytes);
 }
 
 test "DiffusionGemma whole text model first refinement from real prompt and canvas IDs" {
@@ -2824,6 +3041,66 @@ fn compareCommittedBlocks(cb: *const ops.ComputeBackend, fixture: []const u8) !v
     }
 }
 
+test "DiffusionGemma chunked prompt prefill fills the encoder cache of one chunk" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a);
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    const gguf = try stores.GgufStore.initAbsolute(a, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const weights = try TextModel.loadGguf(cb, a, gguf.tensorStore());
+    defer weights.deinit(cb);
+    // Past a sliding window (1,024) so trimmed prefixes cross chunk edges.
+    const ids = try a.alloc(i64, 1500);
+    defer a.free(ids);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (ids, 0..) |*id, i| id.* = if (i == 0) 2 else 1000 + @as(i64, prng.random().uintLessThan(u32, 200_000));
+    var caches: [2][]EncoderLayerCache = undefined;
+    for (&caches, [_]usize{ ids.len, 512 }) |*cache, chunk| {
+        cache.* = try a.alloc(EncoderLayerCache, weights.layers.len);
+        @memset(cache.*, .{});
+        try weights.encodePromptChunks(cb, ids, cache.*, null, null, chunk);
+    }
+    defer for (caches) |cache| {
+        for (cache) |*entry| entry.deinit(cb);
+        a.free(cache);
+    };
+    for (caches[0], caches[1], 0..) |whole, chunked, layer| {
+        try std.testing.expectEqual(whole.positions, chunked.positions);
+        try std.testing.expectEqual(ids.len, chunked.positions);
+        var max_error: f32 = 0;
+        var sum_squares: f64 = 0;
+        var reference_squares: f64 = 0;
+        var count: usize = 0;
+        for ([_]CT{ whole.prefix.?.key, whole.prefix.?.value }, [_]CT{ chunked.prefix.?.key, chunked.prefix.?.value }) |x, y| {
+            const expected = try cb.toFloat32(x, a);
+            defer a.free(expected);
+            const actual = try cb.toFloat32(y, a);
+            defer a.free(actual);
+            try std.testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |e, v| {
+                max_error = @max(max_error, @abs(e - v));
+                sum_squares += @as(f64, e - v) * (e - v);
+                reference_squares += @as(f64, e) * e;
+            }
+            count += expected.len;
+        }
+        const relative = @sqrt(sum_squares / @max(reference_squares, 1e-30));
+        std.debug.print("DiffusionGemma chunked prefill layer {d} KV max difference {d} relative rms {d}\n", .{ layer, max_error, relative });
+        // Layer 0's K/V are each row's own projection at its position: a
+        // wrong offset or rotary position would show here. Layer 1 attends
+        // over the chunked prefix, which must agree up to GEMM rounding (a
+        // chunk changes the row extent of each GEMM, never its reduction).
+        // Deeper layers inherit routing flips at near-tied experts, which
+        // grow on random tokens (about 0.6 relative by layer 29 at 1,500).
+        if (layer == 0) try std.testing.expectEqual(@as(f32, 0), max_error);
+        if (layer == 1) try std.testing.expect(relative < 1e-3);
+    }
+}
+
 test "DiffusionGemma real text request refines two blocks and commits the first into every layer" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMMITTED_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareCommittedBlocks);
@@ -2916,6 +3193,251 @@ fn projectFixtureImage(cb: *const ops.ComputeBackend, allocator: std.mem.Allocat
     const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
     defer store.close();
     return vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{bytes}, .torchvision_bicubic);
+}
+
+test "DiffusionGemma projects the committed invoice and counting clip on the device" {
+    const allocator = std.testing.allocator;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    try checkOnDevice(projector, projectCommittedMedia);
+}
+
+/// Shapes and timestamps the checkpoint's processor gives these inputs: 270
+/// rows for the 1,200 x 360 invoice, four 64-row frames at whole seconds for
+/// the 256 x 256 clip. Values are checked finite; agreement with the
+/// checkpoint is the fixture tests' job.
+fn projectCommittedMedia(cb: *const ops.ComputeBackend, projector: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const vision = @import("gemma4_projector.zig");
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+    defer store.close();
+    var image = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{@embedFile("../models/testdata/lightonocr3/invoice.png")}, .torchvision_bicubic);
+    defer image.deinit();
+    try std.testing.expectEqualSlices(usize, &.{270}, image.tokens_per_image);
+    try std.testing.expectEqual(@as(usize, 2816), image.hidden_size);
+    try std.testing.expectEqual(@as(usize, 270 * 2816), image.embeddings.len);
+    for (image.embeddings) |v| try std.testing.expect(std.math.isFinite(v));
+    var video = try @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, @embedFile("../testdata/video/counting-1fps-4s.mp4"));
+    defer video.deinit();
+    try std.testing.expectEqualSlices(i64, &.{ 0, 1_000_000, 2_000_000, 3_000_000 }, video.timestamps_us);
+    try std.testing.expectEqualSlices(usize, &.{ 64, 64, 64, 64 }, video.images.tokens_per_image);
+    const data = try cb.toFloat32(video.images.embeddings, allocator);
+    defer allocator.free(data);
+    try std.testing.expectEqual(@as(usize, 4 * 64 * 2816), data.len);
+    for (data) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "DiffusionGemma Metal source tower projects an image at each budget and charges a request its largest pass" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const env = @import("antfly_platform").env;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    const vision = @import("gemma4_projector.zig");
+    const media = @import("../pipelines/diffusion_media.zig");
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+    defer store.close();
+    store.gguf.tensorStore().preserveFileCacheOnDeinit();
+    const image_bytes = if (env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE")) |path|
+        try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 << 20))
+    else
+        try allocator.dupe(u8, @embedFile("../models/testdata/lightonocr3/invoice.png"));
+    defer allocator.free(image_bytes);
+
+    // Accounting: equal images share one pass, so 8 charge what 1 does.
+    for ([_]usize{ 280, 1120 }) |budget| {
+        store.max_image_tokens = budget;
+        const plan = try media.imagePlan(store, image_bytes, .metal_mps);
+        const geometries: [8]vision.Geometry = @splat(plan.geometry);
+        const one = try media.imagesWorkspace(store, geometries[0..1], .metal_mps);
+        const eight = try media.imagesWorkspace(store, &geometries, .metal_mps);
+        std.debug.print("DiffusionGemma image budget {d}: {d} rows, pass workspace {d} MiB device {d} MiB host; 8 images {d} MiB (summed per image {d} MiB)\n", .{ budget, plan.tokens, one.device >> 20, one.host >> 20, eight.device >> 20, (8 * plan.workspace) >> 20 });
+        try std.testing.expectEqual(one.device, plan.workspace);
+        try std.testing.expectEqual(one.device, eight.device);
+        try std.testing.expectEqual(one.host, eight.host);
+    }
+
+    const budgets_text = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_IMAGE_BUDGETS") orelse return;
+    const metal = @import("../ops/metal_compute.zig");
+    var weights = @import("../ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
+    defer weights.lazy_weights.deinit(allocator);
+    var compute = try metal.MetalCompute.init(allocator, &weights, null);
+    defer compute.deinit();
+    var provider = (try mps_reference.Provider.openConfigured(allocator, .{ .path = "builtin", .use_qualified_defaults = true })) orelse return error.SkipZigTest;
+    defer provider.close();
+    try provider.activate();
+    const cb = compute.computeBackend();
+    var budgets = std.mem.tokenizeScalar(u8, budgets_text, ',');
+    while (budgets.next()) |text| {
+        const budget = try std.fmt.parseInt(usize, text, 10);
+        store.max_image_tokens = budget;
+        const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+        var projected = try vision.encodeProjectedImagesWithResample(&cb, allocator, store, &.{image_bytes}, .torchvision_bicubic);
+        defer projected.deinit();
+        const elapsed = std.Io.Clock.awake.now(std.testing.io).nanoseconds - start;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(projected.embeddings), &digest, .{});
+        std.debug.print("DiffusionGemma Metal source tower budget {d}: {d} rows x {d}, {d} ms, embeddings_sha256={x}\n", .{ budget, projected.tokens_per_image[0], projected.hidden_size, @divTrunc(elapsed, std.time.ns_per_ms), &digest });
+        for (projected.embeddings) |v| try std.testing.expect(std.math.isFinite(v));
+        if (env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_DUMP_DIR")) |dir| {
+            const path = try std.fmt.allocPrint(allocator, "{s}/embeddings-{d}-{d}x{d}.f32", .{ dir, budget, projected.tokens_per_image[0], projected.hidden_size });
+            defer allocator.free(path);
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(projected.embeddings) });
+        }
+    }
+}
+
+test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights, BF16 score planes and shared inputs" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    try checkOnDevice(projector, compareSourceVisionOptions);
+}
+
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+const SourceVisionRows = struct {
+    image: []f32,
+    video: []f32,
+
+    fn deinit(self: SourceVisionRows, allocator: std.mem.Allocator) void {
+        allocator.free(self.image);
+        allocator.free(self.video);
+    }
+};
+
+/// The committed invoice and the four-second counting clip (or
+/// `ANTFLY_GEMMA4_VIDEO_TEST_CLIP`) through the source-arithmetic tower.
+fn projectSourceVision(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: *@import("gemma4_projector.zig").ProjectorStore) !SourceVisionRows {
+    const vision = @import("gemma4_projector.zig");
+    var image = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{@embedFile("../models/testdata/lightonocr3/invoice.png")}, .torchvision_bicubic);
+    defer image.deinit();
+    const clip = if (@import("antfly_platform").env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP")) |path|
+        try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(16 * 1024 * 1024))
+    else
+        try allocator.dupe(u8, @embedFile("../testdata/video/counting-1fps-4s.mp4"));
+    defer allocator.free(clip);
+    var video = try @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, clip);
+    defer video.deinit();
+    const video_rows = try cb.toFloat32(video.images.embeddings, allocator);
+    errdefer allocator.free(video_rows);
+    return .{ .image = try allocator.dupe(f32, image.embeddings), .video = video_rows };
+}
+
+/// Words that differ from `expected` and the relative L2 of the difference.
+fn wordDifference(actual: []const f32, expected: []const f32) struct { different: usize, relative_l2: f64 } {
+    std.debug.assert(actual.len == expected.len);
+    var different: usize = 0;
+    var delta: f64 = 0;
+    var norm: f64 = 0;
+    for (actual, expected) |x, y| {
+        if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) different += 1;
+        const d = @as(f64, x) - y;
+        delta += d * d;
+        norm += @as(f64, y) * y;
+    }
+    return .{ .different = different, .relative_l2 = if (norm == 0) 0 else @sqrt(delta / norm) };
+}
+
+fn reportSourceVision(name: []const u8, actual: SourceVisionRows, baseline: SourceVisionRows) bool {
+    const image = wordDifference(actual.image, baseline.image);
+    const video = wordDifference(actual.video, baseline.video);
+    std.debug.print("DiffusionGemma source vision {s}: invoice {d}/{d} words differ (relative L2 {d:.6}), clip {d}/{d} (relative L2 {d:.6})\n", .{ name, image.different, actual.image.len, image.relative_l2, video.different, actual.video.len, video.relative_l2 });
+    if (@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_REFERENCE")) |path| reference: {
+        var reader = @import("../models/safetensors.zig").MMapReader.openFileAbsolute(std.testing.allocator, path) catch break :reference;
+        defer reader.deinit();
+        var expected = reader.readTensor("embeddings") catch break :reference;
+        defer expected.deinit();
+        if (expected.asFloat32().len == actual.image.len)
+            std.debug.print("DiffusionGemma source vision {s}: invoice against the checkpoint reference, relative L2 {d:.6}\n", .{ name, wordDifference(actual.image, expected.asFloat32()).relative_l2 });
+    }
+    return image.different == 0 and video.different == 0;
+}
+
+/// The source vision tower's default-on attention and projection switches.
+/// The baseline turns them all off; the test turns each off alone.
+const source_vision_options = [_][:0]const u8{
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT",
+};
+
+/// The tower with resident BF16 matrices (first request uploads, second
+/// borrows) must give the per-request F32 path's bits exactly. Each attention
+/// switch is reported against the same baseline.
+fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const vision = @import("gemma4_projector.zig");
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const previous = arithmetic.setResidentText(true);
+    defer _ = arithmetic.setResidentText(previous);
+    var saved: [source_vision_options.len]?[:0]u8 = @splat(null);
+    defer for (source_vision_options, saved) |name, value| {
+        if (value) |owned| {
+            _ = setenv(name.ptr, owned.ptr, 1);
+            allocator.free(owned);
+        }
+    };
+    for (source_vision_options, &saved) |name, *value| {
+        if (@import("antfly_platform").env.getenv(name.ptr)) |current| value.* = try allocator.dupeSentinel(u8, current, 0);
+        _ = unsetenv(name.ptr);
+    }
+    defer for (source_vision_options) |name| {
+        _ = unsetenv(name.ptr);
+    };
+
+    // The baseline is the tower before this change: per-request F32 weights,
+    // broadcast rotary planes rebuilt at every rotation and per-call linear
+    // workspaces.
+    const baseline = baseline: {
+        _ = setenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE", "0", 1);
+        defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE");
+        _ = setenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", "0", 1);
+        defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE");
+        // And the F32 score plane: padding bias rows, softmax, round, then the
+        // pack in the value GEMM; each projection packs its own input.
+        for (source_vision_options) |name| _ = setenv(name.ptr, "0", 1);
+        defer for (source_vision_options) |name| {
+            _ = unsetenv(name.ptr);
+        };
+        const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+        defer store.close();
+        try std.testing.expect(store.diffusion_source);
+        break :baseline try projectSourceVision(cb, allocator, store);
+    };
+    defer baseline.deinit(allocator);
+    _ = reportSourceVision("per-request F32 weights (baseline)", baseline, baseline);
+
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+    defer store.close();
+    defer store.releaseResidentWeights(cb);
+    store.cuda_resident_bf16_vision = true;
+    for ([_][]const u8{ "resident BF16 weights, first request", "resident BF16 weights, second request" }, 0..) |name, request| {
+        const uploads = compute.stats.device_alloc_calls;
+        const rows = try projectSourceVision(cb, allocator, store);
+        defer rows.deinit(allocator);
+        try std.testing.expect(reportSourceVision(name, rows, baseline));
+        std.debug.print("DiffusionGemma source vision {s}: {d} resident tensors, {d} MiB, {d} device allocations\n", .{ name, store.resident_weights.count(), store.resident_bytes >> 20, compute.stats.device_alloc_calls - uploads });
+        if (request == 0) try std.testing.expect(store.resident_bytes > 1 << 30);
+    }
+    const resident = store.resident_weights.count();
+    // Each default turned off alone keeps the bits too.
+    for (source_vision_options) |name| {
+        _ = setenv(name.ptr, "0", 1);
+        defer _ = unsetenv(name.ptr);
+        const rows = try projectSourceVision(cb, allocator, store);
+        defer rows.deinit(allocator);
+        var label: [96]u8 = undefined;
+        try std.testing.expect(reportSourceVision(try std.fmt.bufPrint(&label, "{s}=0", .{name}), rows, baseline));
+    }
+    // Later requests borrowed every weight the first one uploaded.
+    try std.testing.expectEqual(resident, store.resident_weights.count());
 }
 
 test "DiffusionGemma image conditioned first refinement" {

@@ -385,6 +385,13 @@ pub fn renderLayerNorm(comptime ln: norm.LayerNorm, comptime lang: Lang) []const
 
 pub fn renderAttention(comptime att: attention.Attention, comptime lang: Lang) []const u8 {
     comptime {
+        // Extended descriptions (layouts, masks, schedules) have their own
+        // renderer; this body is the original schedule only.
+        if (!att.isOriginal()) return switch (lang) {
+            .metal => @import("attention_gpu.zig").renderKernel(att, .metal),
+            .cuda => @import("attention_gpu.zig").renderKernel(att, .cuda),
+            .opencl => @compileError("extended attention descriptions render for Metal and CUDA"),
+        };
         const l: L = .{ .lang = lang };
         const u = l.uint();
         if (att.head_dim % 32 != 0) @compileError("attention head_dim must be a multiple of 32");

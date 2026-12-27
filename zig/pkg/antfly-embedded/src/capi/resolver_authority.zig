@@ -336,7 +336,10 @@ fn prepareProfileCaches(a: A, inputs: []const Consumer) ![]const Consumer {
 }
 
 fn profileScope(a: A, store: native.Store, selected: []const Consumer, template: []const u8, key: []const u8, into: ?[]const u8) !native.Snapshot {
-    if (into) |target| if (!policy.keyInNamespace(template, target)) return error.InvalidResolverCurationRequest;
+    if (into) |target| {
+        policy.requireSameDomain(key, target) catch return error.InvalidResolverCurationRequest;
+        if (!policy.keyInNamespace(template, target)) return error.InvalidResolverCurationRequest;
+    }
     var static_aliases: std.ArrayList(@import("antfly_resolver").KeyAlias) = .empty;
     for (try consumerProfiles(a, selected, template)) |profile| try static_aliases.appendSlice(a, profile.aliases);
     return (try store.componentWithAliases(template, if (into) |target| &.{ key, target } else &.{key}, static_aliases.items)) orelse error.ResolverNotFound;
@@ -616,7 +619,10 @@ pub fn proposals(root: *h.Handle, a: A, operation: Operation, table: []const u8,
     const key = if (existing) |proposal| proposal.key else if (creation) |request| request.key else return error.NotFound;
     selected = try ownedConsumers(a, store, db, selected, table, key);
     if (selected.len == 0 and creation != null) return error.ResolverNotFound;
-    if (creation) |request| if (request.into) |target| for (selected) |source| if (!policy.keyInNamespace(source.cfg.key_template, target)) return error.InvalidResolverCurationRequest;
+    if (creation) |request| if (request.into) |target| {
+        policy.requireSameDomain(key, target) catch return error.InvalidResolverCurationRequest;
+        for (selected) |source| if (!policy.keyInNamespace(source.cfg.key_template, target)) return error.InvalidResolverCurationRequest;
+    };
     if (operation == .decide and existing.?.state != .open) {
         const proposal = existing.?;
         const decision = try std.json.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{});

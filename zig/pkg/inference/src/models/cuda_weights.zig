@@ -130,7 +130,9 @@ pub fn resolveCudaA4bGptInferenceConfig(
         (if (std.mem.eql(u8, scope, "off")) 0 else backend_contracts.resident_expert_prefill_planes_mb)
     else
         0;
-    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse backend_contracts.resident_expert_prefill_weights_mb + planes_mb, 64 * 1024));
+    // The mirrors exist only without the int8 activation tiles.
+    const mirrors_mb: u32 = if (@import("../execution/gemma4_native_plan.zig").quantizedProjections()) 0 else backend_contracts.resident_expert_prefill_weights_mb;
+    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse mirrors_mb + planes_mb, 64 * 1024));
     const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb, prefill_weights_mb);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }
@@ -1039,8 +1041,11 @@ pub fn prepareWithOptions(
     const dense_gemma4 = cuda_profile == .gemma4 and host_weights_owner.architecture == .gpt and
         host_weights_owner.architecture.gpt.usesGemma4Channels() and
         !host_weights_owner.architecture.gpt.usesMoe() and !host_weights_owner.architecture.gpt.gemma4_mtp_assistant;
+    const gemma4_ple_host = @import("../ops/cuda/families/gemma4/ple_host.zig");
     try cuda_compute.configureGemma4Dense(dense_gemma4, dense_gemma4 and
-        @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(host_weights_owner.architecture.gpt));
+        gemma4_ple_host.e4bConfig(host_weights_owner.architecture.gpt));
+    cuda_compute.gemma4.ple_host_enabled = dense_gemma4 and gemma4_ple_host.requested() and
+        gemma4_ple_host.eligibleConfig(host_weights_owner.architecture.gpt);
     if (cuda_compute.gemma4.ple_host_lease != null and !cuda_compute.gemma4.ple_host_enabled)
         return error.InvalidCudaState;
     if (cuda_profile == .gemma4 and host_weights_owner.architecture == .gpt) {
@@ -1108,6 +1113,10 @@ pub fn prepareWithOptions(
     cuda_compute.glide.multimodal_bf16 = multimodal_bf16;
     if (preserve_bf16 and (!model_manifest.decider_joint or glide_fp32 or glide_nf4 or cuda_compute.ctx.info.compute_major < 8)) return error.IncompatibleGlidePrecision;
     cuda_compute.glide.cuda = model_manifest.glide_declared;
+    // Readout requests reuse their per-layer temporaries under their own
+    // in-use peak (`request_high_water.zig`).
+    cuda_compute.request_high_water.enabled = model_manifest.glide_declared and
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
     cuda_compute.glide.grouped_chunk16 = model_manifest.decider_joint and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.glide.stream_mapped_upload = c_file.supports_posix_file_advice and (model_manifest.glide_midloop or model_manifest.decider_joint) and !glide_fp32;
@@ -1186,6 +1195,19 @@ pub fn prepareWithOptions(
     cuda_compute.gliner.boundary_inference = cuda_profile == .gliner25_boundary;
     if (cuda_compute.gliner.boundary_inference or cuda_compute.qualified_decide_fp32) cuda_compute.runtime_policy.workspace_bytes = gliner_specialty.cuda_matmul_workspace_bytes;
     cuda_compute.gliner.mixed_attention = cuda_compute.gliner.encoder_attention and ((model_manifest.glide_declared and !glide_fp32) or gliner_precision == .fp16 or gliner_precision == .bf16);
+    // F32 boundary models (GLiNER2.5) take the F16 tensor-core boundary
+    // attention and TF32 projections. GB10: 4,096 words 2,680 -> 297 ms in a
+    // Debug build, entity F1 1.000 against PyTorch F32 on the sweep's rows.
+    // `ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION=0` keeps the
+    // F32 per-query kernel, `ANTFLY_INFERENCE_CUDA_GLINER_TF32=0` F32 compute.
+    // Decision and specialty bundles keep their qualified F32 arithmetic.
+    const reduced_boundary = cuda_compute.gliner.boundary_inference and !experimental_deberta_bf16 and
+        host_weights_owner.decision_identity == null and !cuda_compute.qualified_span_fp32 and !cuda_compute.qualified_decide_fp32 and
+        cuda_compute.ctx.info.compute_major >= 8;
+    cuda_compute.gliner.tensor_core_boundary_attention = reduced_boundary and
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", true);
+    if (reduced_boundary and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TF32", true)) cuda_compute.tf32_projections = true;
+    if (cuda_compute.gliner.boundary_inference) std.log.info("gliner_boundary_cuda_arithmetic tensor_core_attention={any} tf32_projections={any}", .{ cuda_compute.gliner.tensor_core_boundary_attention, cuda_compute.tf32_projections });
     cuda_compute.gliner.q8_f16_mirrors = cuda_compute.qualified_decide_q8 or (cuda_compute.gliner.encoder_attention and
         host_weights_owner.decision_identity != null and !host_weights_owner.decision_identity.?.inventory.all_f32 and
         platform.env.getenvBool("ANTFLY_CUDA_GLINER_1B_Q8_F16_MIRRORS"));
@@ -1204,9 +1226,26 @@ pub fn prepareWithOptions(
             cfg.attention_head_dim == 256 and cfg.num_global_key_value_heads == 1 and
             cfg.global_head_dim == 512 and cfg.sliding_window == 1024;
     };
-    cuda_compute.kernels.f16_gqa16_warp_split_enabled = (a4b_inference != null or dense_q16) and
-        cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT");
+    // A4B's decode attention is partitioned by key range on the GB10. The
+    // score-prework route's value consumer walks an eighth of the keys on one
+    // warp: a step was 65.9 ms at 63,515 tokens of context where the
+    // partitioned kernels take 23.0 and llama.cpp 20.0, and the two are level
+    // from 81 to 3,485 tokens (docs/design/inference/plan-execution.md,
+    // "Gemma 4 at maximum context on CUDA"). The dense 16-head model stays
+    // opt-in.
+    const a4b_partitioned = a4bPartitionedDecode(
+        a4b_inference != null,
+        cuda_compute.ctx.info.compute_major,
+        cuda_compute.ctx.info.compute_minor,
+        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") != null) platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") else null,
+    );
+    cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_partitioned or
+        (dense_q16 and gb10 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT"));
+    if (a4b_partitioned) cuda_compute.kernels.gqa_score_prework_mode = @import("../ops/cuda/kernels.zig").scorePreworkModeForPartitionedDecode(
+        cuda_compute.kernels.gqa_score_prework_mode,
+        cuda_compute.kernels.gqa_score_prework_consumer_mode,
+        true,
+    );
     var resident_uploads: std.ArrayListUnmanaged(CudaResidentUpload) = .empty;
     defer resident_uploads.deinit(allocator);
     var deferred: ?struct { key: []const u8, table: *const Tensor } = null;
@@ -1274,6 +1313,7 @@ pub fn prepareWithOptions(
     else
         .{};
     defer staging.deinit(cuda_compute);
+    const release_uploaded_pages = cuda_compute_mod.releaseUploadedPages();
     if (!packed_glide) for (resident_uploads.items) |upload| {
         if (load_control) |active| try active.check();
         const research_bf16 = model_manifest.memorilla_profile != null and memorilla_bf16_matrices and
@@ -1298,12 +1338,15 @@ pub fn prepareWithOptions(
             try uploadSeq2seqCudaWeight(cuda_compute, upload.key, upload.loaded, cuda_compute.runtime_policy.seq2seq.projections)
         else
             try uploadGlinerCudaWeight(cuda_compute, upload.key, upload.loaded, gliner_precision);
-        if (cuda_compute.glide.stream_mapped_upload) {
-            if (upload.mmap_bytes) |bytes| try c_file.MmapRegion.releaseMappedPages(bytes);
-        }
-        // Upload completion fences all host readers; expert caches retain their own policy.
-        if (cuda_compute.gemma4.e4b_sm89_qualified and a4b_inference == null) {
-            if (upload.mmap_bytes) |bytes| c_file.MmapRegion.adviseBytesDontNeed(bytes);
+        // The bounded upload window requires a successful release. Other
+        // uploads can discard mapped pages on a best-effort basis once
+        // the copy has fenced all host readers.
+        if (upload.mmap_bytes) |bytes| {
+            if (cuda_compute.glide.stream_mapped_upload) {
+                try c_file.MmapRegion.releaseMappedPages(bytes);
+            } else if (release_uploaded_pages or (cuda_compute.gemma4.e4b_sm89_qualified and a4b_inference == null)) {
+                c_file.MmapRegion.adviseBytesDontNeed(bytes);
+            }
         }
     };
     if (glide_nf4) {
@@ -1742,4 +1785,16 @@ test "GLiDE CUDA compact projections recognize encoder and wrapped decoder names
     try std.testing.expectEqual(@as(?TensorDType, .f16), glidePackedDestination(merged, 2, .f16));
     try std.testing.expect(glidePackedDestination(merged, 2, .f32) == null);
     try std.testing.expect(glidePackedDestination("model.language_model.norm.weight", 1, .f16) == null);
+}
+
+fn a4bPartitionedDecode(a4b: bool, compute_major: i32, compute_minor: i32, configured: ?bool) bool {
+    return a4b and compute_major == 12 and compute_minor == 1 and (configured orelse true);
+}
+
+test "A4B decode attention is partitioned by key range on the GB10 unless it is switched off" {
+    try std.testing.expect(a4bPartitionedDecode(true, 12, 1, null));
+    try std.testing.expect(a4bPartitionedDecode(true, 12, 1, true));
+    try std.testing.expect(!a4bPartitionedDecode(true, 12, 1, false));
+    try std.testing.expect(!a4bPartitionedDecode(true, 8, 9, null));
+    try std.testing.expect(!a4bPartitionedDecode(false, 12, 1, true));
 }
