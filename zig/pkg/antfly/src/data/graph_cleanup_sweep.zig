@@ -64,6 +64,14 @@ pub const Sweep = struct {
         return catalog.RoutingGeneration.create(alloc, snapshot.value, source.budget(deadline));
     }
 
+    /// Inspect the retained generation without consuming a visit or
+    /// refreshing a potentially different generation at a slice boundary.
+    pub fn nextBelongsTo(self: *const Sweep, table_id: u64) bool {
+        const generation = self.generation orelse return false;
+        const ranges = generation.indexed.snapshot.value.ranges;
+        return self.cursor < ranges.len and ranges[self.cursor].table_id == table_id;
+    }
+
     /// Release the generation at a dispatch boundary after the caller has
     /// finished using its last borrowed visit. A full slice ending exactly
     /// at the last range should not require a separate empty dispatch.
@@ -137,7 +145,10 @@ test "graph endpoint cleanup routing retains one capture for ten thousand groups
     defer alloc.free(seen);
     @memset(seen, false);
     var count: usize = 0;
+    try std.testing.expect(!sweep.nextBelongsTo(7));
     while (try sweep.next(alloc, source, null)) |visit| {
+        try std.testing.expectEqual(count + 1 < ranges.len, sweep.nextBelongsTo(7));
+        try std.testing.expect(!sweep.nextBelongsTo(8));
         try std.testing.expectEqualStrings("facts", visit.table.?.name);
         const index = visit.range.group_id - 1;
         try std.testing.expect(!seen[index]);
@@ -154,6 +165,7 @@ test "graph endpoint cleanup routing retains one capture for ten thousand groups
     try std.testing.expectEqualStrings("new", next.table.?.name);
     try std.testing.expectEqual(@as(usize, 2), provider.captures);
     // The single replacement range fills a dispatch exactly.
+    try std.testing.expect(!sweep.nextBelongsTo(next.range.table_id));
     try std.testing.expect(sweep.finishIfExhausted());
     try std.testing.expect(!sweep.finishIfExhausted());
     try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));

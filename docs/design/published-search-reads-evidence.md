@@ -9,6 +9,36 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2110py2 passed 119 offline comparison and statement checks plus
+  six selected participant-loss checks. The posted-response timer
+  stops before decoding and validating the proof. The official clock
+  still includes those checks. Attempts with no response have a separate
+  failure duration. Compare scheduled and issued shares per reader type
+  so missed forced scans cannot silently change the mix.
+- Run 2109 at `4682a7c107` produced no qualifying server timings.
+  Both ranked cohorts passed (15 and 98). Embedded storage passed
+  115/116, including empty cuts on both engines and pinned traversal
+  during a concurrent replacement. Replica-local temporal replacement
+  failed with `IndexArtifactCleanupPending` after removal at replay 2/2.
+  The follower persisted the same cleanup reservation as the leader but
+  never signaled its worker. A still-running startup pass could consume
+  it, masking the missing wake. Drain startup before deletion in the
+  regression. Require cleanup to finish without polling admission, a
+  fresh write or a restart. The separate worktree cache failure was a
+  manifest referencing an absent local query archive. Do not count
+  dependent suites that failed to link as executed checks.
+- Debug runs 2108matrix, 2108floor and 2108d used server `425ab6d9c2`.
+  A cold 16-range table used the maintained histogram and agreed with
+  the pinned exact scan at 0, 5000, 10000 and 12000 documents. The four
+  live and restarted minimum-revision cases passed. During 100 replacements
+  the skewed medium fixture returned 1014 correct reads, including 806
+  materialized, one stale-index fallback and 207 forced scans. All
+  decisions drained. Concurrent compilers invalidated the timing run.
+  Of 4102 close attempts, 1675 were admitted and 1670 encountered
+  sufficient coverage. Catalog work used 2.70 s of 4.73 s of cumulative
+  close time, including descriptors and projection loading. These
+  observations motivate separating costs. They cannot establish a
+  throughput or p99 improvement.
 - Run 2108 on `425ab6d9c2` used the serial component commands in
   `scripts/ci/zig-statement-ladder.sh`, with terminal tracing, fault hooks,
   fresh tables and stripped Debug artifacts. The Raft and data filters
@@ -11397,3 +11427,43 @@ fixture blocks. Main mixed LSM and Lite went from 52,524 and 43,917
 queries/s to 51,675 and 41,880. On v0.3.x they went from 28,549 and
 19,010 to 27,464 and 25,958. Shared machine load varied substantially.
 This establishes the allocation and correctness properties only.
+
+### Prior main checkpoints
+
+- Run 2109py5 passed 116 offline checks. Six more checks covered
+  participant diagnostics and lost replies. Failed attempts count toward
+  client latency. Incomplete native samples cannot qualify admission.
+  Unidentified routes invalidate materialized timing. A pending receipt,
+  a partial sample or a write-only run cannot qualify indexed commit. Debug runs cover the
+  original and balanced layouts, async resource sampling, paced readers
+  and the isolated serial control. Repeat the timings in ReleaseFast on
+  a quiet host before attributing a performance change.
+- Run 2101 verified that an indexed wait drains only through its
+  confirmed transaction. The Lake reopen case failed and is recorded in
+  the [experiment archive](published-search-reads-evidence.md). All 95
+  native repository tests passed after the storage path fix in Run 2102.
+- Main `6f5734db1f` passed 286 of 286 build steps in Run 2099.
+  Fifteen suite summaries recorded 441 passes with zero skips or leaks.
+  The linked consumer ran the relational cancellation case and the catalog
+  router cases. The implementation suite ran graph cursor cleanup. Run
+  2098 had rejected a consumer filter in the implementation suite.
+  QuePaxa advanced a second group during a ten-second storage hold.
+  The pinned projection tests covered nested fields and numeric fallback.
+  Reproduce from `zig/` on an isolated host with
+  `zig build statement-admission-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-frontier-worker-test antfly-statement-frontier-test lite-reclamation-test quepaxa-mounted-table-test raft-mounted-batch-writer-test quepaxa-shard-http-test source-vector-contract-test antfly -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstatement-test-faults=true -Dstrip=true -j1 --summary all`.
+  The fault-enabled binary is for local qualification only.
+- Run 2099q passed disjoint QuePaxa participant resolution during
+  index replacement on `6f5734db1f` with a frontend outside both voter
+  groups. Run 2099r passed the Raft index replacement case. The earlier
+  intermittent voter and timeout failures below remain open.
+- Run 2097 passed 181 of 181 build steps on main at `c8f9739d8a`.
+  The 81 cohort, 67 retained-reader and 43 admission cases reported no
+  skips or leaks. They cover the first owner wait, lost decisions, fresh
+  creation, restart recovery and cancellation during capture. Build from
+  `zig/` with `zig build statement-admission-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-frontier-worker-test antfly-statement-frontier-test -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstrip=true -j1 --summary all`.
+- Main `813157cab5` passed `GOWORK=off GOMAXPROCS=2 go test -p 1 -count=1 ./...`
+  from `go/pkg/sources`. The catalog reports temporary indexed failures
+  separately from permission failures and malformed responses.
+- Local runs 2091 and 2092 checked final delivery after revocation
+  and live discovery during an indexed outage. The broader run passed
+  80 tests using PostgreSQL with simulated provider responses.

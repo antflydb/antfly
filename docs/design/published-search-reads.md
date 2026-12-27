@@ -62,10 +62,29 @@ workloads and report outliers separately from correctness failures.
   checks. Both cohort suites passed, including sparse refresh, tied
   frontiers and cancellation. The QuePaxa mounted suite passed all 52
   tests. Across all suites 488 tests passed, two failed and none leaked.
-- [ ] Fix the two empty-shard comparisons on LSM and Lite. Check
-  equivalent date bounds in the index and pinned scan before and after
-  the first write. A cold distributed table must materialize all 16
-  ranges, including the 12 that remain empty at 5k, 10k and 12k rows.
+- [x] Run 2108matrix used materializations on all 16 ranges and
+  matched exact scans at 0, 5k, 10k and 12k rows. The skewed fixture
+  leaves 12 ranges empty. All four decision-floor checks passed.
+- [x] Run 2110py2 passed 119 offline benchmark tests and six related
+  participant checks. The client measures delivery and proof validation
+  independently while keeping both in the end-to-end result.
+- [x] Run 2109 passed the LSM and Lite empty-cut checks, pinned
+  identity traversal during replacement and both reader cohort suites.
+  The replica replacement test failed before readmission. Missing cached
+  output also prevented several dependent suites from linking.
+- [ ] Recheck replica retirement with the startup cleanup job already
+  drained. Require immediate reuse after the scheduled job finishes.
+  Keep graph replacement and resolver notifications authority-only.
+- [ ] Require identical source paths for accelerated and exact reads,
+  including index aliases, dotted keys and typed or JSON Pointer filters.
+  Compare visible ordinals over immutable runs, tombstones and inserts.
+- [ ] Qualify a completion owner once before ReadIndex. Require the same
+  binding and applied prefix through the final read. Reject a changed
+  binding and preserve the original deadline.
+- [ ] Validate owner cooldowns across ranges, terminal failure and
+  cancellation. Verify slow catalog admission leaves time for repair
+  within the original deadline. Check that a fast close sweep reuses
+  its projection and a slow one yields without dropping a dirty floor.
 - [ ] Recheck selective wakeups, mixed remote refresh failures and
   cancellation with two pinned cursors. One applied change can trigger
   another probe but cannot certify a cut.
@@ -78,6 +97,8 @@ workloads and report outliers separately from correctness failures.
   reuse, time aligning readers, critical shard CPU and queue delay.
   Keep the original layout and the balanced control separate. Include
   normal requests that fell back to a scan in the end-to-end p99.
+  Report missed slots by reader type alongside the four latency targets.
+  Run 2108d passed the content oracle but failed host isolation.
 - [ ] Verify a stationary local prefix defers only redundant captures.
   Expiration, replay and minimum reads must still get a full probe.
   Check the same pinned identity directory over 32 pages with a concurrent
@@ -94,46 +115,12 @@ workloads and report outliers separately from correctness failures.
   repair debt, a single wake after overlapping structural leases and no
   early retry of actual failures. Return unused capacity on partial
   retirement dispatch even when inline work is canceled.
-- [x] Run 2109py5 passed 116 offline checks. Six more checks covered
-  participant diagnostics and lost replies. Failed attempts count toward
-  client latency. Incomplete native samples cannot qualify admission.
-  Unidentified routes invalidate materialized timing. A pending receipt,
-  a partial sample or a write-only run cannot qualify indexed commit. Debug runs cover the
-  original and balanced layouts, async resource sampling, paced readers
-  and the isolated serial control. Repeat the timings in ReleaseFast on
-  a quiet host before attributing a performance change.
-- [x] Run 2101 verified that an indexed wait drains only through its
-  confirmed transaction. The Lake reopen case failed and is recorded in
-  the [experiment archive](published-search-reads-evidence.md). All 95
-  native repository tests passed after the storage path fix in Run 2102.
 - [ ] Exercise single-range restart and opaque minimum revisions on real
   replicated owners. Compare clipped grouped counts with pinned exact
   scans, including pending corrections and sparse groups.
-- [x] Main `6f5734db1f` passed 286 of 286 build steps in Run 2099.
-  Fifteen suite summaries recorded 441 passes with zero skips or leaks.
-  The linked consumer ran the relational cancellation case and the catalog
-  router cases. The implementation suite ran graph cursor cleanup. Run
-  2098 had rejected a consumer filter in the implementation suite.
-  QuePaxa advanced a second group during a ten-second storage hold.
-  The pinned projection tests covered nested fields and numeric fallback.
-  Reproduce from `zig/` on an isolated host with
-  `zig build statement-admission-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-frontier-worker-test antfly-statement-frontier-test lite-reclamation-test quepaxa-mounted-table-test raft-mounted-batch-writer-test quepaxa-shard-http-test source-vector-contract-test antfly -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstatement-test-faults=true -Dstrip=true -j1 --summary all`.
-  The fault-enabled binary is for local qualification only.
-- [x] Run 2099q passed disjoint QuePaxa participant resolution during
-  index replacement on `6f5734db1f` with a frontend outside both voter
-  groups. Run 2099r passed the Raft index replacement case. The earlier
-  intermittent voter and timeout failures below remain open.
-- [x] Run 2097 passed 181 of 181 build steps on main at `c8f9739d8a`.
-  The 81 cohort, 67 retained-reader and 43 admission cases reported no
-  skips or leaks. They cover the first owner wait, lost decisions, fresh
-  creation, restart recovery and cancellation during capture. Build from
-  `zig/` with `zig build statement-admission-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-frontier-worker-test antfly-statement-frontier-test -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstrip=true -j1 --summary all`.
-- [x] Main `813157cab5` passed `GOWORK=off GOMAXPROCS=2 go test -p 1 -count=1 ./...`
-  from `go/pkg/sources`. The catalog reports temporary indexed failures
-  separately from permission failures and malformed responses.
-- [x] Local runs 2091 and 2092 checked final delivery after revocation
-  and live discovery during an indexed outage. The broader run passed
-  80 tests using PostgreSQL with simulated provider responses.
+- [x] Earlier [component and integration evidence](published-search-reads-evidence.md#prior-main-checkpoints)
+  covers native repository recovery, both consensus drivers and simulated
+  provider revocation. Repeat on the release candidate before rollout.
 - [ ] Reproduce [Run 2063](published-search-reads-evidence.md#implementation-and-qualification-evidence)
   on a single candidate. The first full-index seed returned pending after
   an HTTP 500 at 5.011 seconds. A second run left five of six QuePaxa

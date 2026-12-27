@@ -109,6 +109,7 @@ if [[ "$stage" == release ]]; then
         "opaque read session ranked reader survives publication across the compiled boundary"
         "opaque read session document reader crosses native owner and retires bounded windows"
         "opaque read session relational snapshot pages retain exact values after close"
+        "owner descriptor admission budgets scheduled repairs after the last catalog read"
         "owner descriptor admission reuses a split source and reopens its persisted namespace"
         "owner descriptor admission refreshes stale point captures once before execution"
         "dense replacement publishes a vector acknowledged after its build snapshot"
@@ -182,10 +183,12 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     -Dtest-filter="data runtime indexed acknowledgement " \
     -Dtest-filter="data runtime repair " \
     -Dtest-filter="data runtime preserves causal repair handoff" \
+    -Dtest-filter="graph endpoint cleanup routing" \
     -Dtest-filter="data runtime background worker capacity" \
     -Dtest-filter="published Raft prefix survives driver contention" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
+    -Dtest-filter="data raft ordered history local submission" \
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
@@ -204,6 +207,7 @@ for required in \
     "data runtime indexed acknowledgement schedules a full report without structural refresh" \
     "data runtime repair backoff allows discovery alongside parked debt" \
     "data runtime repair queue rotates a retained head and resumes only interrupted debt" \
+    "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" \
     "data runtime background worker capacity attributes completed and interrupted owner visits" \
     "data runtime background worker capacity never defers duplicate retirement without durable recovery" \
     "data runtime background worker capacity is reserved and closes with its owner" \
@@ -243,6 +247,7 @@ for required in \
     "aggregation completeness over pinned ranked rows keeps matching non-scalar dates out of exact bins" \
     "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" \
     "data raft read safety barrier tracker failure cannot unlock the next publication owner" \
+    "data raft ordered history local submission confirms through real Raft and ReadIndex" \
     "data raft read safety barrier parks a published reader only until its own applied epoch changes" \
     "retained read client search cohort preserves hot ranges across slower idle closes" \
     "retained read client search cohort closes rejected remote replacements once and orders mixed refresh failures" \
@@ -290,6 +295,7 @@ for required in \
     "paired row filters share one projection for exact ranges and exclusions" \
     "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" \
     "aggregation completeness over pinned ranked rows schedules the fifth reader while the first is held" \
+    "retained read client search cohort spends owner cooldown on unvisited ranges" \
     "retained read client search cohort advances past a blocked owner and unwinds holes" \
     "retained read client search cohort recognizes partial advances of a tied frontier" \
     "retained read client search cohort preserves idle close wakes across control rounds" \
@@ -298,10 +304,13 @@ for required in \
     "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback" \
     "time series projected batches share the hourly range instant only with its histogram field" \
     "statement repair rejects invalid live cursors and closes on ordered lookup failure" \
+    "statement repair recognizes only complete canonical primary rows for projected scans" \
     "statement repair advances one pinned live cursor across page resets and reseeks across gaps" \
     "statement repair cancels and retries paired primary and live cursors across persisted LSM pages" \
     "statement repair resumes replica local temporal replacement at replay 2 of 2 without a new write" \
     "statement repair reports observed primary and replay capture conflicts separately" \
+    "statement repair requires the exact histogram source path for temporal substitution" \
+    "statement repair checks typed source paths even when a JSON conjunct supplies the temporal range" \
     "statement repair folds untouched temporal owners on their original empty cut" \
     "statement repair folds untouched temporal owners on their original empty cut on Lite" \
     "time series RFC3339 fields preserve signed instants and reject nondecimal bytes" \

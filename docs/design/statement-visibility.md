@@ -448,6 +448,11 @@ An absent or foreign window on an activated route is a hard failure.
 The admission profile counts busy captures across all workers and records
 the subset that could not establish a prefix. A busy pin, an owner
 remount and a failed validation each have separate accounting.
+Distinguish contention in the owner registry, a descriptor transition
+and a cold-open reservation from failure to enter the primary or replay
+gate. During pinning, distinguish a native miss from an applied prefix
+that cannot cover the pinned cut. Gate samples are observational and
+cannot grant a lease or replace a proof.
 
 This path bypasses the table-wide capture queue. Keep overlapping fences
 on legacy routes even if a participant unexpectedly returns a window.
@@ -459,6 +464,13 @@ immutable windows. Release its rejected reader, fence and unused remote
 preparation before reusing the participant. Never retry a changed
 lineage or a wrong owner as contention. Bound both attempts and total
 elapsed time by the original admission budget.
+
+Each worker services untouched ranges before retrying a busy one.
+Park only the slot and its next eligible attempt time. Visits to other
+ranges consume the cooldown. Once all slots have an owner, retry in
+first-in, first-out order within each worker. A terminal failure stops
+deferred work. Join in-flight attempts and release every completed pin,
+including those after a gap in the original range order.
 
 An untouched range may have no visibility summary. Establish emptiness
 through the pinned ordinal head and the absence of both primary and
@@ -472,6 +484,12 @@ a later batch. Keep one scratch arena per active reduction, bound copied
 payload bytes before allocating and fold in keyspace order. A permission
 or storage error takes precedence over a recoverable transfer decline.
 A declined reduction may only scan rows from the same statement.
+Before using maintained counts, resolve the time field, grouping keys,
+filters and measures to the exact source paths read by the scan. The
+configured algebraic name alone cannot establish equivalence. A predicate
+on the JSON Pointer /event/ts can select the nested path event.ts, while
+/event.ts selects one literal key. Unrepresentable selectors require
+evaluation on pinned rows.
 Flat scalar objects can supply borrowed columns for the current row.
 Nested objects and escaped strings use the ordinary projection machinery.
 A partial decode never enters an accumulator.
@@ -506,6 +524,20 @@ admission or during repair. Its final release wakes only the interrupted
 generation. Preserve recent deliveries, removals and durable retry
 deadlines. Charge failure backoff only for genuine failures. An
 unrelated cancellation still requires independent error handling.
+
+A replica that removes a local index retires its storage through the
+same durable cleanup queue as any other catalog removal. Atomically
+reserve the retired name at deletion and wake cleanup after leaving
+the apply section. An idle startup worker cannot substitute for this
+wake. Admission must respect the reservation until cleanup finalizes
+it. Do not start resolver backfills or invalidate graph replacements
+on behalf of a follower.
+
+For scheduled repair of an unstaged owner, start the work slice after
+the final descriptor check under group admission. Include both catalog
+lookups in the outer deadline. Check cancellation and foreground demand
+again before touching storage. A slow lookup must neither consume the
+entire repair slice before it starts nor extend the operation deadline.
 
 A replica without the maintenance assignment may rebuild an index only
 from local committed data. Fixed schema-bound timestamp counts qualify
@@ -768,8 +800,14 @@ between follower cleanup and coordinator retirement still requires a
 durable retirement proof or coordinated retention. Keep activation off
 until the recovery worker can finish that case after a fresh election.
 
-The gated maintenance worker visits up to eight ranges per turn with
-a 100 ms admission budget. Its cursor is only a discovery hint. Share
+The maintenance worker admits eight range visits per turn within
+100 ms. A fast batch can use a second slice with the same projection.
+Before each extra visit require that the next range belongs to the
+same table, less than half the budget has elapsed and fewer than
+sixteen visits have started. Yield at the first failed check. Keep the
+cursor and dirty target across yields, releasing the projection at
+the dispatch boundary. Count projection loads and measure their time as
+a subset of catalog work. The cursor is only a discovery hint. Share
 one authoritative point projection across that table's batch, including
 the initial owner lookup. Check the issuing catalog and reject a compact
 or eventual projection as a source of physical descriptors. The ordinary

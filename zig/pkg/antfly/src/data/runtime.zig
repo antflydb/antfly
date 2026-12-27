@@ -10407,6 +10407,9 @@ const StatementStats = struct {
         close_hint_accepted,
         close_suppressed,
         close_descriptor_reuses,
+        close_projection_loads,
+        close_projection_ns,
+        close_slice_reuses,
         close_deferred_busy,
         close_deferred_clock,
         close_deferred_prefix,
@@ -12185,9 +12188,15 @@ pub const DataServer = struct {
             if (self.background_jobs_shutdown.load(.acquire)) return;
             const now = self.dataRaftMonotonicNs();
             if (now >= deadline) return;
-            if (attempted == Schedule.slice_attempts) {
-                self.statement_closes.yieldSlice(now);
-                return;
+            if (attempted >= Schedule.slice_attempts) {
+                // Do not give an extension to a new table. The projection
+                // is owned by this dispatch and never survives a yield.
+                const same_table = if (batch) |*projection| self.statement_sweep.nextBelongsTo(projection.table_id) else false;
+                if (!Schedule.canReuseSlice(attempted, now -| dispatch_ns, same_table)) {
+                    self.statement_closes.yieldSlice(now);
+                    return;
+                }
+                if (attempted == Schedule.slice_attempts) self.statement_stats.add(.close_slice_reuses, 1);
             }
             // Capturing the shared catalog is prerequisite to every visit.
             // Preserve its independent budget even on a cold directory.
@@ -13257,6 +13266,13 @@ pub const DataServer = struct {
             }
         }
         if (batch.* == null) {
+            // A subset of close_catalog_ns, including failed loads. Do
+            // not charge route lookup or descriptor assembly to this timer.
+            const load_start = self.dataRaftMonotonicNs();
+            defer {
+                self.statement_stats.add(.close_projection_ns, self.dataRaftMonotonicNs() -| load_start);
+                self.statement_stats.add(.close_projection_loads, 1);
+            }
             var fresh = try routes.authoritativeTableRoutingSnapshot(self.alloc, catalog, table, until) orelse return;
             if (fresh.table_id != table_id or !fresh.coversKeyspace()) {
                 fresh.deinit(self.alloc);
@@ -74512,7 +74528,57 @@ fn consumerTests() type {
                 progress.stopped.store(true, .release);
                 worker.await(std.testing.io) catch {};
             }
+            const LatePublicationFence = struct {
+                const Barrier = antfly.raft.read_gate.ReadSafetyBarrier;
+                inner: Barrier,
+                validations: usize = 0,
+                fn wait(ptr: *anyopaque, group: u64, ctx: []const u8) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return self.inner.waitReadSafe(group, ctx);
+                }
+                fn controlled(ptr: *anyopaque, group: u64, ctx: []const u8, controls: Barrier.Controls) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return self.inner.waitReadSafeControlled(group, ctx, controls);
+                }
+                fn capture(ptr: *anyopaque, group: u64) !Barrier.FrozenProof {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return self.inner.vtable.capture_frozen.?(self.inner.ptr, group);
+                }
+                fn validate(ptr: *anyopaque, group: u64, proof: Barrier.FrozenProof, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try self.inner.vtable.validate_frozen.?(self.inner.ptr, group, proof, deadline, cancellation);
+                    self.validations += 1;
+                    if (self.validations == 2) return error.NotLeader;
+                }
+                fn barrier(self: *@This()) Barrier {
+                    return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = controlled, .capture_frozen = capture, .validate_frozen = validate } };
+                }
+            };
             const route = try antfly.public_api.table_catalog.routedGroupIdSnapshotUntil(a, catalog, "docs", 601, null);
+            {
+                // There is no history policy before enrollment. A lost leader
+                // after this native read must not certify an ordinary producer.
+                const original_barrier = server.dataReadSafetyBarrier();
+                var admission_loss: LatePublicationFence = .{ .inner = original_barrier };
+                _ = owner.withReadSafetyBarrier(admission_loss.barrier());
+                defer _ = owner.withReadSafetyBarrier(original_barrier);
+                const binding = @import("../metadata/changefeed_control.zig").tableBinding((try Catalog.snapshot(&catalog_context)).tables[0]);
+                const until = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+                while (true) {
+                    if (platform_time.monotonicNs() >= until) return error.Timeout;
+                    admission_loss.validations = 0;
+                    _ = owner.captureCompletionOwnerRouted(a, route.fence().?, "docs", binding, .{ .deadline_ns = until }) catch |err| switch (err) {
+                        error.ReadUnavailable => {
+                            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                            continue;
+                        },
+                        error.NotLeader => break,
+                        else => return err,
+                    };
+                    return error.TestUnexpectedResult;
+                }
+                try std.testing.expectEqual(@as(usize, 2), admission_loss.validations);
+            }
             var namespace: [24]u8 = undefined;
             std.mem.writeInt(u64, namespace[0..8], 7, .big);
             std.mem.writeInt(u64, namespace[8..16], 601, .big);
@@ -75572,32 +75638,6 @@ fn consumerTests() type {
                 scoped_publication_fence.admission_cancellation = .{ .ptr = &publication_query, .check_fn = ExpiredPublicationScope.check, .is_cancelled_fn = ExpiredPublicationScope.cancelled };
                 try std.testing.expectError(error.DeadlineExceeded, owner.orderedHistoryPublicationRouted(a, scoped_publication_fence, "docs", publication_query));
                 {
-                    const Barrier = antfly.raft.read_gate.ReadSafetyBarrier;
-                    const LatePublicationFence = struct {
-                        inner: Barrier,
-                        validations: usize = 0,
-                        fn wait(ptr: *anyopaque, group: u64, ctx: []const u8) !void {
-                            const self: *@This() = @ptrCast(@alignCast(ptr));
-                            return self.inner.waitReadSafe(group, ctx);
-                        }
-                        fn controlled(ptr: *anyopaque, group: u64, ctx: []const u8, controls: Barrier.Controls) !void {
-                            const self: *@This() = @ptrCast(@alignCast(ptr));
-                            return self.inner.waitReadSafeControlled(group, ctx, controls);
-                        }
-                        fn capture(ptr: *anyopaque, group: u64) !Barrier.FrozenProof {
-                            const self: *@This() = @ptrCast(@alignCast(ptr));
-                            return self.inner.vtable.capture_frozen.?(self.inner.ptr, group);
-                        }
-                        fn validate(ptr: *anyopaque, group: u64, proof: Barrier.FrozenProof, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
-                            const self: *@This() = @ptrCast(@alignCast(ptr));
-                            try self.inner.vtable.validate_frozen.?(self.inner.ptr, group, proof, deadline, cancellation);
-                            self.validations += 1;
-                            if (self.validations == 2) return error.NotLeader;
-                        }
-                        fn barrier(self: *@This()) Barrier {
-                            return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = controlled, .capture_frozen = capture, .validate_frozen = validate } };
-                        }
-                    };
                     const original_barrier = server.dataReadSafetyBarrier();
                     var late_fence: LatePublicationFence = .{ .inner = original_barrier };
                     _ = owner.withReadSafetyBarrier(late_fence.barrier());

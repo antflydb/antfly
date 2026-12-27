@@ -344,6 +344,13 @@ pub const CloseSchedule = struct {
     next_sweep_ns: std.atomic.Value(u64) = .init(0),
     sweep_physical_ns: ?u64 = null,
     pub const slice_attempts = 8;
+
+    /// Reuse one warm table projection for at most one extra slice.
+    /// Preserve the ordinary yield under load, checking the elapsed
+    /// budget before each additional visit. This never extends a deadline.
+    pub fn canReuseSlice(attempted: usize, elapsed: u64, same_table: bool) bool {
+        return same_table and attempted < 2 * slice_attempts and elapsed < quantum / 2;
+    }
     pub const visit_attempts = 3;
     pub const busy_retry_ns = std.time.ns_per_ms;
 
@@ -596,6 +603,14 @@ fn checkParkedControlWake() !void {
 
 pub fn checkControlWake() !void {
     try checkParkedControlWake();
+    const n = CloseSchedule.slice_attempts;
+    const half = CloseSchedule.quantum / 2;
+    try std.testing.expect(CloseSchedule.canReuseSlice(n, 0, true));
+    try std.testing.expect(CloseSchedule.canReuseSlice(2 * n - 1, half - 1, true));
+    try std.testing.expect(!CloseSchedule.canReuseSlice(2 * n, 0, true));
+    try std.testing.expect(!CloseSchedule.canReuseSlice(n, half, true));
+    try std.testing.expect(!CloseSchedule.canReuseSlice(n + 1, half, true));
+    try std.testing.expect(!CloseSchedule.canReuseSlice(n, 0, false));
     var control: ControlWake = .{ .io = std.testing.io };
     var schedule: CloseSchedule = .{ .control = &control };
     schedule.dispatch(0);

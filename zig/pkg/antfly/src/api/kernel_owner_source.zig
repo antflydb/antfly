@@ -20,6 +20,7 @@
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const std = @import("std");
 const request_operation = @import("antfly_local_sources").api_operation;
+const CaptureConflict = @import("antfly_local_sources").api_query_contract.operation_trace.CaptureConflict;
 const platform_sync = @import("antfly_platform").sync;
 const platform_time = @import("antfly_platform").time;
 const abi = @import("kernel_owner_abi");
@@ -5336,7 +5337,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             .grant => table_write_source.history_consumer.GrantIdentity,
             .resolution => table_write_source.history_resolution_wire.Request,
             .publication => completion_history.CompletionPublicationQuery,
-            .admission => completion_admission.Query,
+            // Only the local preflight creates this pair. Never accept a
+            // borrowed owner qualification from the caller or the wire.
+            .admission => struct {
+                query: completion_admission.Query,
+                descriptor: descriptor_contract.Descriptor,
+            },
             .decision => completion_decision.Query,
         };
     }
@@ -5434,18 +5440,25 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer descriptor.deinit(alloc);
         const owner = try @import("completion_owner_admission.zig").capture(alloc, self.catalog, table_name, bounded, descriptor.view(), context);
         if (!std.mem.eql(u8, &owner.table_binding, &expected_table_binding)) return error.TopologyChanged;
-        const observation = try self.historyReadRouted(alloc, bounded, table_name, .admission, completion_admission.Query{ .owner = owner });
+        const observation = try self.historyReadRouted(alloc, bounded, table_name, .admission, .{
+            .query = .{ .owner = owner },
+            .descriptor = descriptor.view(),
+        });
         try context.ensureActive();
         return .{ .owner = owner, .observation = observation };
     }
 
-    fn historyReadRouted(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: HistoryReadKind, request: HistoryReadInput(kind)) !HistoryReadResult(kind) {
+    fn historyReadRouted(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: HistoryReadKind, input: HistoryReadInput(kind)) !HistoryReadResult(kind) {
         if (self.online_source_authority != .raft) return error.ChangefeedCapabilityUnsupported;
         const barrier = self.read_safety_barrier;
         const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const validate = barrier.vtable.validate_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const group = fence.route.group_id;
-        try self.validateRoutedRead(alloc, fence, group, table_name);
+        // Admission has just validated the route and captured a qualified
+        // owner from this descriptor in the same operation. Other callers
+        // supply an expected owner and still need the initial qualification.
+        const request = if (comptime kind == .admission) input.query else input;
+        if (comptime kind != .admission) try self.validateRoutedRead(alloc, fence, group, table_name);
         const identity = fence.route.identity_namespace;
         var namespace: [24]u8 = undefined;
         std.mem.writeInt(u64, namespace[0..8], identity.table_id, .big);
@@ -5477,11 +5490,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             break :routed current;
         } else {};
-        var publication_descriptor: ?LoadedDescriptor = if (comptime kind == .publication or kind == .admission or kind == .decision) try self.loadCompletionDescriptor(alloc, group, table_name, context) else null;
+        var publication_descriptor: ?LoadedDescriptor = if (comptime kind == .publication or kind == .decision) try self.loadCompletionDescriptor(alloc, group, table_name, context) else null;
         defer if (publication_descriptor) |*owned| owned.deinit(alloc);
+        const owner_descriptor = switch (kind) {
+            .publication, .decision => publication_descriptor.?.view(),
+            .admission => input.descriptor,
+            else => {},
+        };
         if (comptime kind == .publication or kind == .admission or kind == .decision) {
             try request.validate();
-            try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, publication_descriptor.?.view(), requested_owner, context);
+            if (comptime kind != .admission) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
         }
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
         const proof = try capture(barrier.ptr, group);
@@ -5489,6 +5507,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (kind != .admission or proof.quepaxa == null) return error.ReadUnavailable;
             // A quorum-confirmed empty QuePaxa prefix cannot contain a retained
             // grant. A later grant activation still fences non-history BEGIN.
+            if (comptime kind == .admission) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
             try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
             try self.validateRoutedRead(alloc, fence, group, table_name);
             return error.ChangefeedCapabilityUnsupported;
@@ -5550,16 +5569,28 @@ pub const ProvisionedKernelOwnerSource = struct {
             // and owner validation reject concurrent commits or replacement.
             .resolution => try lease.owner().historyResolution(alloc, table_name, request),
             .publication => try lease.owner().historyPublication(alloc, table_name, request),
-            .admission => try lease.owner().historyAdmission(alloc, table_name, request),
+            // Absence selects the ordinary commit protocol or triggers policy
+            // provisioning. Qualify it under the same fences as a retained cut.
+            .admission => observed: {
+                const reply: ?completion_admission.Reply = lease.owner().historyAdmission(alloc, table_name, request) catch |err| switch (err) {
+                    error.ChangefeedCapabilityUnsupported => null,
+                    else => return err,
+                };
+                break :observed reply;
+            },
             .decision => try lease.owner().historyDecision(alloc, table_name, request),
         };
         errdefer if (comptime kind == .page or kind == .bootstrap or kind == .decision) result.deinit();
-        if (comptime kind == .publication or kind == .admission or kind == .decision) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, publication_descriptor.?.view(), requested_owner, context);
+        // History admission checks namespace and root generation on the
+        // actual owner. Re-read the authoritative catalog and revalidate
+        // the frozen prefix and route before accepting either observation.
+        if (comptime kind == .publication or kind == .admission or kind == .decision) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
         try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
         try self.validateRoutedRead(alloc, fence, group, table_name);
         // Preserve the actual persisted native cut. Quorum progress is a
         // separate proof and must never be relabelled as a native mutation.
         // Return only after every final owner and quorum fence passes.
+        if (comptime kind == .admission) return result orelse error.ChangefeedCapabilityUnsupported;
         if (comptime kind == .resolution) return table_write_source.history_resolution_wire.Reply.init(request, result.cut, result.resolution);
         if (comptime kind == .publication) return completion_history.CompletionPublicationObservation.initWithRelease(request, result.cut, result.publication, result.release);
         return result;
@@ -6610,11 +6641,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn begin(self: *@This()) !bool {
             self.reader_conflict = false;
             if (self.options.cancelled()) return error.Canceled;
-            if (self.options.yield_check) |check| if (check.requested()) return self.declined("foreground_waiter");
+            // Scheduled repair has already checked pressure before lookup.
+            // try_begin checks foreground waiters under the group lock. Its
+            // build timer is not valid until the final catalog read finishes.
+            if (self.options.descriptor_admitted == null) {
+                if (self.options.yield_check) |check| if (check.requested()) return self.declined("foreground_waiter");
+            }
             const fence = self.options.startup_publication.?;
             if (!fence.try_begin(fence.ptr)) return self.declined("group_admission");
             if (!try self.currentCatalog()) return false;
             if (self.lease) |pin| if (self.tryPromote(pin)) |reason| return self.declined(reason);
+            return true;
+        }
+
+        fn admitUnstaged(self: *@This()) !bool {
+            if (self.options.startup_publication != null and !try self.begin()) return false;
+            if (self.options.cancelled()) return error.Canceled;
+            if (self.options.descriptor_admitted) |callback| callback.begin(callback.ptr);
+            if (self.options.yield_check) |check| if (check.requested()) return self.declined("foreground_waiter");
             return true;
         }
 
@@ -6681,7 +6725,6 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
         var descriptor = try self.loadDescriptorWithDeadline(self.alloc, group_id, table_name, repair_options.admission_deadline_ns);
         defer descriptor.deinit(self.alloc);
-        if (repair_options.descriptor_admitted) |callback| callback.begin(callback.ptr);
         const can_stage = !repair_options.replica_local_only and repair_options.startup_publication != null and descriptor.catalog_observation != null and
             !advance_index_repair and target_index_name == null and descriptor.schema_json.len != 0 and OpeningLookup.ordinary(descriptor.view());
         var shared: ?Lease = if (can_stage) self.tryPinStartupOwner(group_id, table_name, descriptor.view()) else null;
@@ -6705,6 +6748,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             .options = repair_options,
             .trace_id = trace_id,
         };
+        if (!advance_index_repair) {
+            if (publication.options.descriptor_admitted) |callback| callback.begin(callback.ptr);
+            publication.options.descriptor_admitted = null;
+        }
         if (can_stage and shared == null and concurrentDocumentBatches(self)) {
             const fence = repair_options.startup_publication.?;
             if (fence.cold_open) |open| {
@@ -6754,12 +6801,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                 return .{ .result = .{ .state = .busy } };
             }
             std.debug.assert(pin.exclusive or publication.inspect_configured);
-        } else if (repair_options.startup_publication != null and !try publication.begin()) {
+        } else if (!try publication.admitUnstaged()) {
             return .{ .result = .{ .state = .busy } };
-        }
-        if (staged_result == null) {
-            if (repair_options.cancelled()) return error.Canceled;
-            if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
         }
         report(trace_id, group_id, "acquire");
         const configured = if (advance_index_repair)
@@ -12202,7 +12245,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         const controls = try self.prepareDescriptorControls(descriptor, input);
         var lease = self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, controls) catch |err| switch (err) {
             error.StorageKernelOwnerStaleDescriptor => return err,
-            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => if (controls.statement_capture) return error.Backpressured else try self.acquireDescriptorAfterTransition(
+            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => if (controls.statement_capture) {
+                // Attribute the miss here, before the public retry class
+                // collapses all three. A query's transition wait does not
+                // itself indicate saturation of either storage gate.
+                const reason: CaptureConflict = switch (err) {
+                    error.StorageKernelOwnerRegistryContended => .owner_registry,
+                    error.StorageKernelOwnerTransitionRequired => .owner_transition,
+                    error.StorageKernelColdSlotBusy => .owner_cold_slot,
+                    else => unreachable,
+                };
+                reason.record();
+                return error.Backpressured;
+            } else try self.acquireDescriptorAfterTransition(
                 group_id,
                 table_name,
                 path,
@@ -13834,13 +13889,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             else
                 try self.snapshotAuthority();
             try validateLocal(self);
-            const native = try self.native.captureRanked(alloc, input);
+            const native = self.native.captureRanked(alloc, input) catch |err| {
+                if (err == error.ReadUnavailable or err == error.Backpressured) CaptureConflict.record(.pin_native);
+                return err;
+            };
             errdefer native.deinit();
             if (self.published) {
                 const window = native.visibility_window orelse return error.CatalogGenerationChanged;
                 const timeline = self.route.statement_timeline orelse return error.CatalogGenerationChanged;
                 if (!std.meta.eql(window.lineage, timeline.lineage)) return error.CatalogGenerationChanged;
-                authority.published = try coveringPublishedPrefix(self.source.read_safety_barrier, self.group, authority.published, window.applied_position);
+                authority.published = coveringPublishedPrefix(self.source.read_safety_barrier, self.group, authority.published, window.applied_position) catch |err| {
+                    if (err == error.ReadUnavailable or err == error.Backpressured) CaptureConflict.record(.pin_prefix);
+                    return err;
+                };
             }
             try validateLocal(self);
             var owner = self.owner.cloneRead();
@@ -14378,6 +14439,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // a busy native gate. The cohort will validate the route again
             // under its original budget, locally or through capture RPC.
             error.Backpressured, error.StorageReadTemporarilyUnavailable => {
+                if (err == error.StorageReadTemporarilyUnavailable) CaptureConflict.record(.owner_unavailable);
                 if (trace) |*t| t.outcome = .busy;
                 return null;
             },
@@ -19554,6 +19616,99 @@ test "startup promotion accounts for deferred apply releases but fences active r
     try std.testing.expect(publication.tryPromote(&pin) == null);
     try std.testing.expect(pin.exclusive);
     try std.testing.expectEqual(@as(usize, 1), entry.active_users);
+}
+
+test "owner descriptor admission budgets scheduled repairs after the last catalog read" {
+    const Source = ProvisionedKernelOwnerSource;
+    const ms = std.time.ns_per_ms;
+    const Fixture = struct {
+        clock: PublicationWaitTest = .{},
+        reads: usize = 0,
+        first_ms: i96,
+        cancel: bool = false,
+        pressure: bool = false,
+        slice_end: i96 = 25 * ms,
+        started: bool = false,
+
+        const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{}" }};
+        const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
+        fn capture(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            f.reads += 1;
+            f.clock.now_ns += if (f.reads == 1) f.first_ms * ms else 30 * ms;
+            return .{ .metadata_group_id = 11, .catalog_revision = 42, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+        }
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn admit(_: *anyopaque) bool {
+            return true;
+        }
+        fn start(ptr: *anyopaque) void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!f.started);
+            f.started = true;
+            f.slice_end = @min(100 * ms, f.clock.now_ns + 25 * ms);
+        }
+        fn cancelled(ptr: *anyopaque) bool {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            return f.cancel and f.reads == 2;
+        }
+        fn yieldRequested(ptr: *anyopaque) bool {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            return (f.pressure and f.reads == 2) or f.clock.now_ns >= f.slice_end;
+        }
+    };
+    var f: Fixture = .{ .first_ms = 0 };
+    var io_vtable: std.Io.VTable = undefined;
+    var vtable = table_catalog.emptyCatalogSource().vtable.*;
+    vtable.table_routing_snapshot = Fixture.capture;
+    vtable.free_routing_snapshot = Fixture.freeRouting;
+    var source = Source.init(std.testing.allocator, "/unused", .{
+        .ptr = &f,
+        .vtable = &vtable,
+        .io = table_catalog.RoutingBudget.initIo(null, f.clock.io(&io_vtable)).io,
+    }, read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const Case = struct { first_ms: i96, cancel: bool = false, pressure: bool = false };
+    for ([_]Case{
+        .{ .first_ms = 0 },
+        .{ .first_ms = 60 },
+        .{ .first_ms = 75 },
+        .{ .first_ms = 20, .cancel = true },
+        .{ .first_ms = 30, .pressure = true },
+    }) |case| {
+        const first_ms = case.first_ms;
+        f = .{ .first_ms = first_ms, .cancel = case.cancel, .pressure = case.pressure };
+        var descriptor = try source.loadDescriptorWithDeadline(std.testing.allocator, 2, "docs", 100 * ms);
+        defer descriptor.deinit(std.testing.allocator);
+        var publication: Source.StartupOwnerPublication = .{
+            .source = &source,
+            .group = 2,
+            .table = "docs",
+            .descriptor = &descriptor,
+            .trace_id = null,
+            .options = .{
+                .replica_local_only = true,
+                .admission_deadline_ns = 100 * ms,
+                .startup_publication = .{ .ptr = &f, .try_begin = Fixture.admit },
+                .descriptor_admitted = .{ .ptr = &f, .begin = Fixture.start },
+                .cancel_check = .{ .ptr = &f, .is_requested = Fixture.cancelled },
+                .yield_check = .{ .ptr = &f, .is_requested = Fixture.yieldRequested },
+            },
+        };
+        if (f.cancel) {
+            try std.testing.expectError(error.Canceled, publication.admitUnstaged());
+            try std.testing.expect(!f.started);
+        } else if (f.pressure) {
+            try std.testing.expect(!try publication.admitUnstaged());
+        } else if (f.clock.now_ns + 30 * ms >= 100 * ms) {
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, publication.admitUnstaged());
+            try std.testing.expect(!f.started);
+        } else {
+            try std.testing.expect(try publication.admitUnstaged());
+            try std.testing.expectEqual(@min(100 * ms, (first_ms + 55) * ms), f.slice_end);
+        }
+        try std.testing.expectEqual(2, f.reads);
+    }
 }
 
 test "scheduled repair admission yields to readers and reuses exact configured generation" {

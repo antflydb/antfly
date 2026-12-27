@@ -427,16 +427,24 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
     };
     const width = @min(pool.width, count);
     if (width == 0) return;
+    // A slot stays with one worker once claimed. Store its retry timer
+    // beside the completion bit so the queue needs no mutex or heap nodes.
+    const Task = struct {
+        retry: WindowRetry = .{},
+        next: ?usize = null,
+        ready: bool = false,
+    };
     const Work = struct {
         parts: []const Participant(Pin),
         destinations: []Reader(Pin),
         selected: CaptureSet,
-        ready: []bool,
+        tasks: []Task,
         next: std.atomic.Value(usize),
+        rejected: std.atomic.Value(bool) = .init(false),
 
         fn claim(self: *@This()) ?usize {
             const i = self.next.fetchAdd(1, .monotonic);
-            return if (i < self.ready.len) i else null;
+            return if (i < self.tasks.len) i else null;
         }
     };
     const Lane = struct {
@@ -456,6 +464,9 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
             local.capture_turn = &lane.turn;
             var index = first;
             var queued = submitted;
+            var head: ?usize = null;
+            var tail: ?usize = null;
+            var draining = false;
             while (true) {
                 const slot = switch (work.selected) {
                     .open => index,
@@ -470,12 +481,19 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                 const backoff = lane.turn.capture_wait_ns;
                 if (profile) lane.turn.phase_start = start;
                 lane.turn.enter(.admit, part.group_id);
-                capture(part, &work.destinations[slot], work.selected == .refresh, local, a) catch |err| {
+                const task = &work.tasks[index];
+                task.ready = capture(&task.retry, part, &work.destinations[slot], work.selected == .refresh, local, a) catch |err| failed: {
                     lane.failure = err;
                     lane.failed_index = slot;
-                    // Already assigned work must join, including the other
-                    // initial lanes. No unclaimed range needs a new lease.
-                    work.next.store(work.ready.len, .monotonic);
+                    // No unclaimed range needs a new lease. The join still
+                    // owns cleanup for every successful capture in this wave.
+                    work.next.store(work.tasks.len, .monotonic);
+                    // A terminal error already prevents admission. Join the
+                    // running attempts for cleanup and error precedence, but
+                    // never drain another lane's parked retries on its behalf.
+                    if (captureFailurePriority(&lane.turn, err) >= 3)
+                        work.rejected.store(true, .release);
+                    break :failed false;
                 };
                 if (profile) {
                     lane.turn.stopPhase();
@@ -492,15 +510,35 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                     queued = lane.finished;
                 }
                 if (lane.failure != null) return;
-                work.ready[index] = true;
-                index = work.claim() orelse return;
+                if (!task.ready) {
+                    // Each pass over a lane's pending slots is in original
+                    // attempt order. Backoff starts at the failed attempt,
+                    // so independent work consumes the cooldown.
+                    if (tail) |prev| work.tasks[prev].next = index else head = index;
+                    tail = index;
+                }
+                // Claims only advance. Once the fresh work is gone,
+                // retries stay local even if many owners are still busy.
+                if (!draining) {
+                    if (work.claim()) |fresh| {
+                        index = fresh;
+                        continue;
+                    }
+                    draining = true;
+                }
+                index = head orelse return;
+                if (work.rejected.load(.acquire)) return;
+                head = work.tasks[index].next;
+                work.tasks[index].next = null;
+                if (head == null) tail = null;
             }
         }
 
-        fn capture(part: Participant(Pin), dest: *Reader(Pin), refresh: bool, config: Options, a: std.mem.Allocator) !void {
+        fn capture(retry: *WindowRetry, part: Participant(Pin), dest: *Reader(Pin), refresh: bool, config: Options, a: std.mem.Allocator) !bool {
             try config.check();
-            if (refresh) return replaceReader(Pin, a, part, dest, config, false);
-            dest.* = try captureWindow(Pin, a, part, config, config.required_lineage == null, true);
+            const reader = (try retry.step(Pin, a, part, config, !refresh and config.required_lineage == null, !refresh or !part.recapturable)) orelse return false;
+            if (refresh) try installReplacement(Pin, dest, reader) else dest.* = reader;
+            return true;
         }
     };
     const profile = if (opts.capture_turn) |turn| turn.phase_start != null else false;
@@ -509,11 +547,11 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         opts.capture_turn.?.phase_start = time.monotonicNs();
     };
     const a = pool.memory.allocator();
-    var inline_ready: [64]bool = undefined;
-    const ready = if (count <= inline_ready.len) inline_ready[0..count] else try a.alloc(bool, count);
-    defer if (count > inline_ready.len) a.free(ready);
-    @memset(ready, false);
-    var work = Work{ .parts = participants, .destinations = readers, .selected = selection, .ready = ready, .next = .init(width) };
+    var inline_tasks: [64]Task = undefined;
+    const tasks = if (count <= inline_tasks.len) inline_tasks[0..count] else try a.alloc(Task, count);
+    defer if (count > inline_tasks.len) a.free(tasks);
+    @memset(tasks, .{});
+    var work = Work{ .parts = participants, .destinations = readers, .selected = selection, .tasks = tasks, .next = .init(width) };
     var lanes: [4]Lane = @splat(.{});
     var group: std.Io.Group = .init;
     for (lanes[0..width], 0..) |*lane, i| {
@@ -527,8 +565,8 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
     // A canceled initial capture can leave holes. During refresh the
     // outer unwind already owns every slot, including unclaimed ones.
     var completed: usize = 0;
-    for (ready, 0..) |ok, i| {
-        if (!ok) continue;
+    for (tasks, 0..) |task, i| {
+        if (!task.ready) continue;
         if (selection == .open and completed != i) readers[completed] = readers[i];
         completed += 1;
     }
@@ -1279,21 +1317,32 @@ test "retained read client search cohort counts work against retry cadence" {
 // Admission and proof acquisition spend one bounded attempt budget.
 // Transient owner pressure can be local to one range. A changed route,
 // denial, or ambiguous remote operation still unwinds the entire cohort.
-fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool, initial_admission: bool) !Reader(Pin) {
-    const budget = opts.replay_budget orelse return captureAttempt(Pin, alloc, part, opts, defer_proof, initial_admission) catch |err|
-        return if (err == error.PublishedOwnerDisplaced) error.ReadUnavailable else err;
-    var delay: u64 = std.time.ns_per_ms;
-    var admit = initial_admission;
-    var local_turn: CaptureQueue.Turn = .{};
-    const turn = opts.capture_turn orelse &local_turn;
-    var config = opts;
-    config.capture_turn = turn;
-    for (0..12) |attempt| {
+const WindowRetry = struct {
+    retries: u4 = 0,
+    readmit: bool = false,
+    resume_ns: u64 = 0,
+
+    // A null result defers this owner only. The caller can make progress
+    // on other owners before the next attempt. Never retain a fence, pin
+    // in construction or a reference to the previous lane's turn here.
+    fn step(self: *@This(), comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool, initial_admission: bool) !?Reader(Pin) {
+        const budget = opts.replay_budget orelse return captureAttempt(Pin, alloc, part, opts, defer_proof, initial_admission) catch |err|
+            return if (err == error.PublishedOwnerDisplaced) error.ReadUnavailable else err;
+        const turn = opts.capture_turn.?;
         try opts.check();
         try budget.checkpoint();
-        if (attempt != 0) turn.window_retries +|= 1;
+        if (self.retries != 0) {
+            const left = self.resume_ns -| budget.nowNs();
+            if (left != 0) {
+                _ = try opts.sleep(budget, left, .capture, null);
+                try opts.check();
+                try budget.checkpoint();
+            }
+            turn.window_retries +|= 1;
+        }
         const start = budget.nowNs();
-        return captureAttempt(Pin, alloc, part, config, defer_proof, admit) catch |err| {
+        const admit = if (self.retries == 0) initial_admission else self.readmit;
+        return captureAttempt(Pin, alloc, part, opts, defer_proof, admit) catch |err| {
             turn.capture_failures[@backingInt(turn.phase)] +|= 1;
             // Keep the same split as the overlapping fence path. Empty or
             // busy captures count as misses. ReadUnavailable is the subset
@@ -1312,24 +1361,39 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
             if (turn.phase == .admit and opts.required_lineage == null) return err;
             const remount = err == error.StorageReadTemporarilyUnavailable and
                 (turn.phase == .admit or turn.phase == .fence);
-            if (attempt == 11 or (!remount and err != error.ReadUnavailable and err != error.Backpressured)) return err;
+            if (self.retries == 11 or (!remount and err != error.ReadUnavailable and err != error.Backpressured)) return err;
             const now = budget.nowNs();
+            const delay = @as(u64, std.time.ns_per_ms) << @min(self.retries, 3);
             const wait = retryRemaining(delay, start, now);
             if (budget.deadline_ns) |end| if (end -| now <= wait) return err;
             if (opts.deadline_ns) |end| if (end -| time.monotonicNs() <= wait) return err;
             // Only a local owner that rechecks its route on capture may
             // reuse admission, and only before a pin or remount.
-            admit = remount or !part.recapturable or turn.phase != .fence;
-            if (wait != 0) _ = try opts.sleep(budget, wait, .capture, null);
-            delay = @min(8 * std.time.ns_per_ms, delay * 2);
-            continue;
+            self.readmit = remount or !part.recapturable or turn.phase != .fence;
+            self.resume_ns = now +| wait;
+            self.retries += 1;
+            return null;
         };
     }
-    unreachable;
+};
+
+fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool, initial_admission: bool) !Reader(Pin) {
+    var local_turn: CaptureQueue.Turn = .{};
+    var config = opts;
+    config.capture_turn = opts.capture_turn orelse &local_turn;
+    var retry: WindowRetry = .{};
+    while (true) {
+        if (try retry.step(Pin, alloc, part, config, defer_proof, initial_admission)) |reader| return reader;
+    }
 }
 
 fn replaceReader(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), entry: *Reader(Pin), opts: Options, defer_proof: bool) !void {
-    var replacement = try captureWindow(Pin, alloc, part, opts, defer_proof, !defer_proof and !part.recapturable);
+    const replacement = try captureWindow(Pin, alloc, part, opts, defer_proof, !defer_proof and !part.recapturable);
+    try installReplacement(Pin, entry, replacement);
+}
+
+fn installReplacement(comptime Pin: type, entry: *Reader(Pin), issued: Reader(Pin)) !void {
+    var replacement = issued;
     var cleanup: Cleanup = .{ .remaining = 1 };
     errdefer releaseReader(Pin, &replacement, &cleanup);
     try validateReplacement(Pin, entry.proof, &replacement);
@@ -3387,6 +3451,108 @@ test "retained read client search cohort closes rejected remote replacements onc
         for (&states, &probes, 0..) |*state, *probe, i| {
             try std.testing.expectEqual(0, state.pinned + state.held);
             for (probe.leases[0..state.total_pins]) |*lease| try lease.check(i == 2, true);
+        }
+    }
+}
+
+test "retained read client search cohort spends owner cooldown on unvisited ranges" {
+    const Clock = struct {
+        now_ns: std.atomic.Value(u64) = .init(0),
+        slept_ns: std.atomic.Value(u64) = .init(0),
+        serial: bool,
+        second_retried: bool = false,
+        fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{ .nanoseconds = self.now_ns.load(.monotonic) };
+        }
+        fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (timeout != .duration or timeout.duration.clock != .awake) return error.Canceled;
+            const ns: u64 = @intCast(timeout.duration.raw.nanoseconds);
+            _ = self.now_ns.fetchAdd(ns, .monotonic);
+            _ = self.slept_ns.fetchAdd(ns, .monotonic);
+        }
+    };
+    const Probe = struct {
+        owner: Fixture.Owner,
+        clock: *Clock,
+        deny: bool,
+
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            const owner = Fixture.Owner.get(raw);
+            const self: *@This() = @fieldParentPtr("owner", owner);
+            owner.probed += 1;
+            if (owner.id == 65) {
+                // Cover half the first cooldown. A single lane must sleep
+                // the remaining half once, never once per owner.
+                _ = self.clock.now_ns.fetchAdd(500 * std.time.ns_per_us, .monotonic);
+            } else if (owner.probed == 1) {
+                return null;
+            } else if (self.deny and owner.id == 3) {
+                return error.PermissionDenied;
+            } else if (self.clock.serial) {
+                if (owner.id == 1) {
+                    if (owner.probed == 2) return null;
+                    try std.testing.expect(self.clock.second_retried);
+                }
+                if (owner.id == 2) self.clock.second_retried = true;
+            }
+            return Fixture.Owner.capture(raw, a);
+        }
+    };
+    const a = std.testing.allocator;
+    var ops = std.Io.failing.vtable.*;
+    ops.now = Clock.now;
+    ops.sleep = Clock.sleep;
+    for ([_]usize{ 1, 4 }) |width| {
+        const pool = try ParallelCapture.create(a, std.testing.io, width);
+        defer pool.destroy();
+        for ([_]bool{ false, true }) |deny| {
+            var clock: Clock = .{ .serial = width == 1 };
+            var states: [65]Fixture = @splat(.{ .independent = true, .width = 1 });
+            var probes: [65]Probe = undefined;
+            var parts: [65]Participant(Fixture.Pin) = undefined;
+            var readers: [65]Reader(Fixture.Pin) = undefined;
+            for (&parts, &probes, &states, 1..) |*part, *probe, *state, id| {
+                const window = visibility_clock.Window.init(@splat(1), @splat(@intCast(id)), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(8) }, 5, 6);
+                state.windows = .{ window, window };
+                probe.* = .{ .owner = .{ .state = state, .id = id }, .clock = &clock, .deny = deny };
+                part.* = probe.owner.participant("", null);
+                part.capture = Probe.capture;
+                part.recapturable = true;
+            }
+            var opts = Fixture.options;
+            var turn: CaptureQueue.Turn = .{};
+            opts.capture_turn = &turn;
+            opts.required_lineage = @splat(1);
+            opts.replay_budget = .initIo(null, .{ .userdata = &clock, .vtable = &ops });
+            var pinned: usize = 0;
+            {
+                defer releaseReaders(Fixture.Pin, readers[0..pinned]);
+                const result = captureIndependentWindows(Fixture.Pin, .{ .open = &pinned }, &parts, &readers, opts, pool);
+                if (deny) {
+                    try std.testing.expectError(error.PermissionDenied, result);
+                    try std.testing.expectEqual(3, turn.group);
+                    try std.testing.expectEqual(0, states[2].pinned);
+                } else {
+                    try result;
+                    try std.testing.expectEqual(65, pinned);
+                    try std.testing.expectEqual(@as(usize, if (width == 1) 65 else 64), turn.window_retries);
+                    for (readers, 1..) |reader, id| try std.testing.expectEqual(id, reader.proof.group_id);
+                }
+                // The serial lane sees the second miss on owner 1
+                // before owner 3 can deny, even on the rejection path.
+                try std.testing.expectEqual(@as(usize, if (width == 1) 65 else 64), turn.fence_misses);
+                try std.testing.expectEqual(1, states[64].pinned);
+                if (width == 1) {
+                    const expected_us: u64 = if (deny) 500 else 2500;
+                    try std.testing.expectEqual(expected_us * std.time.ns_per_us, clock.slept_ns.load(.monotonic));
+                }
+            }
+            for (states) |state| {
+                try std.testing.expectEqual(1, state.admitted);
+                try std.testing.expectEqual(0, state.held + state.pinned);
+            }
         }
     }
 }
