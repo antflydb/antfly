@@ -26755,6 +26755,7 @@ pub const DB = struct {
         if (local_digest) |expected| if (!std.mem.eql(u8, &expected, &(guard.expected.value orelse return null))) return null;
         if (self.local_execution.artifact_publication_dispatcher != null) {
             const binding = req.model_binding orelse return error.InvalidArgument;
+            try @import("artifact_producer_baseline.zig").requireStableInput(&read, guard.expected.input);
             try guard.selectInvocation(&binding);
         }
         return guard;
@@ -27012,7 +27013,7 @@ pub const DB = struct {
             var guard: ?ModelReplayGuard = null;
             if (effective_req.model_binding != null) {
                 guard = self.selectModelReplay(scratch.allocator(), if (selection_cut) |*read| read else null, replay_generation, doc_key, artifact_name, direct_rotation, effective_req) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
+                    error.OutOfMemory, error.ArtifactPublicationPending => return err,
                     else => {
                         result.failed += 1;
                         try appendArtifactReprocessFailure(alloc, &failures, doc_key, err);

@@ -21834,6 +21834,21 @@ fn recordAssetProducerFailure(runtime: *EnrichmentRuntime, window: *GeneratedRep
         return FailureScope.assetPublicationFailure(scope, save_err);
 }
 
+// A legacy wire command omits model provenance. Bind only the local
+// retry to the actual dispatch, rendered input and output preconditions.
+// Never assign those fields to a legacy publication or its durable proof.
+fn directSubmissionDigest(item: *const AssetProducerBatchItem) ?[32]u8 {
+    const token = if (item.producer_context) |*context| context else return null;
+    var input = token.inputCommand();
+    if (input.invocation_digest == null) {
+        if (token.effect_protocol >= @import("../artifact_inventory.zig").model_rotation_protocol or item.state_value.len < 32) return null;
+        input.invocation_digest = item.invocation_digest orelse return null;
+        input.invocation_input = item.state_value[0..32].*;
+    }
+    if (input.invocation_input == null) return null;
+    return input.inputDigest();
+}
+
 /// Share retries of the same rendered input within one assignment. Catalog
 /// activation may change without invalidating that assignment. A worker that
 /// loses ownership and later regains it must not re-author its old output.
@@ -21852,9 +21867,10 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) ?[32]u8 {
     // Ordered commands already bind the rendered input, model, source
     // and output revisions. Avoid hashing large source parts a second time.
     const bound = if (item.producer_context) |*token| blk: {
-        if (token.invocation_digest == null or token.invocation_input == null) break :blk false;
+        const digest = directSubmissionDigest(item) orelse break :blk false;
+        hash.update(&.{@intFromBool(token.invocation_digest != null)});
         hash.update(&token.namespace);
-        hash.update(&token.inputCommand().inputDigest());
+        hash.update(&digest);
         break :blk true;
     } else false;
     hash.update(&.{ @intFromBool(bound), @intCast(@backingInt(item.producer_type)) });
@@ -21877,7 +21893,8 @@ fn trackDirectSubmission(runtime: *EnrichmentRuntime, item: *const AssetProducer
     if (comptime builtin.os.tag == .freestanding) return false;
     const dispatcher = runtime.artifact_publication_dispatcher orelse return false;
     const token = if (item.producer_context) |*context| context else return false;
-    if (token.invocation_digest == null) return false;
+    if (token.invocation_digest == null and
+        (token.effect_protocol >= @import("../artifact_inventory.zig").model_rotation_protocol or item.invocation_digest == null)) return false;
     if (token.work_token != null) return dispatcher.enqueue_owned_status != null;
     return dispatcher.enqueue_tracked_status != null;
 }
@@ -41520,6 +41537,11 @@ fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_
     try intent_guard.check(&read, source_owner);
     if (try ordered_publication.authority(&read) == null) {
         if (try work.require() != null) return error.ArtifactPublicationPending;
+        // An ordered owner may have installed the recipe before its
+        // authority. Do not race a local invocation against activation.
+        if (runtime.artifact_publication_dispatcher != null and
+            try @import("../../source_authority.zig").externalPublicationNamespace(&read) != null)
+            return error.ArtifactPublicationPending;
         return null;
     }
     var plan = try runtime.index_manager.acquireWritePlanSnapshot();
@@ -41528,6 +41550,10 @@ fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_
     if (work == .granted) {
         if (captured) |*token| token.work_token = work.granted;
     }
+    errdefer if (captured) |*token| token.deinit();
+    if (runtime.artifact_publication_dispatcher != null) if (captured) |*token| {
+        try @import("../artifact_producer_baseline.zig").requireStableInput(&read, token.source.input_position);
+    };
     return captured;
 }
 
@@ -57982,7 +58008,15 @@ test "content aware OCR ordered artifact inventory model replay distinguishes ex
     try testOrderedAssetLifecycle(true, false, .rotate);
 }
 
-fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { retire, delete, rotate }) !void {
+test "content aware OCR ordered artifact inventory model replay waits for the initial Raft revision" {
+    try testOrderedAssetLifecycle(true, false, .enroll);
+}
+
+test "content aware OCR ordered artifact inventory model replay admission retries the page through enrollment" {
+    try testOrderedAssetLifecycle(true, false, .admit);
+}
+
+fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { retire, delete, rotate, enroll, admit }) !void {
     const delete_live = scenario == .delete;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const alloc = std.testing.allocator;
@@ -58058,15 +58092,20 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
     const asset_body = if (graph) "{\"type\":\"mentions\",\"target\":\"other\"}" else "hello";
     const document = try std.json.Stringify.valueAlloc(alloc, .{ .body = asset_body }, .{});
     defer alloc.free(document);
-    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = document }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 1 });
+    // Exercise both the pre-activation baseline and the normal write path.
+    const insert: types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = document }}, .timestamp_ns = 100 };
+    const before_activation = scenario == .enroll or scenario == .admit;
+    const offset: u64 = @intFromBool(before_activation);
+    if (before_activation) try server_test_adapter.applyOrdered(&db, insert, .{ .term = 1, .index = 1 });
     var catalog = try db.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
     catalog.binding.effect_protocol = 15;
-    try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 2 });
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 + offset });
     var activation: ordered_publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
-    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 3 });
-    if (scenario == .rotate) {
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 + offset });
+    if (!before_activation) try server_test_adapter.applyOrdered(&db, insert, .{ .term = 1, .index = 3 });
+    if (scenario == .rotate or scenario == .admit) {
         // A model-only update changes the operational overlay. The reader
         // floor must advance even though the frozen recipe bytes do not.
         definition.execution = .{ .invocation_model = types.ExecutionModelName.init("replacement"), .model_generation = 1 };
@@ -58086,6 +58125,22 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
     } } else null });
     const runtime = db.enrichment_runtime orelse return error.TestUnexpectedResult;
     try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    if (scenario == .admit) {
+        var posted: db_mod.DB.DeferredReplays = .{};
+        defer posted.deinit(alloc);
+        // The coordinator must retry the unchanged page. Neither a row
+        // failure nor a stale accepted target can be recovered by advancing.
+        try std.testing.expectError(error.ArtifactPublicationPending, db.reprocessArtifactPage(alloc, "copy", .{}, &posted));
+        try std.testing.expect(posted.probe == null and harness.calls == 0);
+        var baseline = (try @import("../artifact_producer_baseline.zig").prepareRaft(alloc, db.core.store)).?;
+        defer baseline.deinit();
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = baseline.command }, .{ .term = 1, .index = 5 });
+        var result = try db.reprocessArtifactPage(alloc, "copy", .{}, &posted);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(1, result.reprocessed);
+        try std.testing.expect(posted.probe != null and harness.calls == 1);
+        return;
+    }
     var plan = try db.core.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
     var request = for (plan.plan().generated_templates) |candidate| {
@@ -58105,6 +58160,38 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { reti
     var scope: FailureScope = .{};
     const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc", "asset", "copy");
     defer alloc.free(key);
+    if (scenario == .enroll) {
+        // A producer that runs before Raft assigns the initial source
+        // position leaves a receipt that the baseline itself invalidates.
+        try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, request, &batch, &prepared_sources, &window, &scope));
+        try std.testing.expectEqual(0, batch.items.items.len);
+        try std.testing.expectEqual(0, harness.provider_calls);
+        var baseline = (try @import("../artifact_producer_baseline.zig").prepareRaft(alloc, db.core.store)).?;
+        defer baseline.deinit();
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = baseline.command }, .{ .term = 1, .index = 4 });
+
+        // A pre-rotation catalog has no invocation fields on the wire.
+        // It still needs one dispatch across retries and receipt polling.
+        runtime.artifact_publication_dispatcher.?.enqueue_tracked_status = Harness.tracked;
+        runtime.artifact_publication_dispatcher.?.applied_fn = Harness.applied;
+        for (0..4) |i| {
+            harness.pressure = i < 2;
+            try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+            try std.testing.expectError(error.ArtifactPublicationPending, batch.flush(runtime, &window, &scope));
+            try std.testing.expectEqual(1, harness.provider_calls);
+        }
+        try std.testing.expectEqual(1, harness.calls);
+        var first = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+        defer first.deinit();
+        try std.testing.expect(first.command.sources[0].input_position != null);
+        try std.testing.expect(first.command.invocation_digest == null and first.command.invocation_input == null);
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = first.command }, .{ .term = 1, .index = 5 });
+        harness.accepted = true;
+        try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectEqual(0, batch.items.items.len);
+        try std.testing.expectEqual(1, harness.provider_calls);
+        return;
+    }
     if (scenario == .rotate) {
         // Finish a call captured before the change. Its proof must survive
         // ordered apply without a context-source intent.
