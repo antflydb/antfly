@@ -20,6 +20,7 @@ import json
 import os
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -111,8 +112,9 @@ def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
             timeout_s=90,
         )
         assert topology, cluster.debug_logs()
-        _, (group,) = topology
-        _assert_restore_report_routes(cluster, table_id, group)
+        catalog_id, (group,) = topology
+        assert catalog_id == int(table_id)
+        _assert_restore_report_routes(cluster, catalog_id, group)
         updated = session.put(
             catalog() + path + "/schema", json=RECOVERY_SCHEMA, timeout=30
         )
@@ -162,8 +164,19 @@ def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
                 assert deleted.status_code == 201, deleted.text
             else:
                 owner = cluster.wait_for_metadata_work_owner()
+                # Internal mutations use the catalog's physical name. The
+                # application resolves a public name in its database scope.
+                snapshot = cluster.metadata_snapshot(owner, request_timeout_s=5)
+                (physical,) = [
+                    entry["name"]
+                    for entry in snapshot["tables"]
+                    if int(entry["table_id"]) == catalog_id
+                ]
                 deleted = requests.delete(
-                    cluster.metadata_admin_urls[owner] + "/internal/v1" + path + suffix,
+                    cluster.metadata_admin_urls[owner]
+                    + "/internal/v1/tables/"
+                    + quote(physical, safe=":")
+                    + suffix,
                     headers=backups.internal_service_headers(),
                     timeout=30,
                 )
