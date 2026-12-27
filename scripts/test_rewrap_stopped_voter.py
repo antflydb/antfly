@@ -760,6 +760,94 @@ def test_rotation_requires_generation_cleanup_to_finish(voter):
     assert not voter.writes
 
 
+def released_restore(voter):
+    scope = bytes(range(32))
+    group = voter.paths[1].parent
+    name = "table-db.restore-source-" + scope.hex()
+    sources = (group / name, group / (name + ".materializing"))
+    for source in sources:
+        source.mkdir()
+        (source / "restore-source.released").write_bytes(scope)
+        for control in (".lock", "-prepare.lock"):
+            (group / (source.name + ".antfly-generation" + control)).touch()
+        (group / (source.name + ".antfly-generation-cleanup-v1")).mkdir()
+    return sources
+
+
+def test_rewrap_resumes_after_restore_release_and_exports_only_live_keys(voter):
+    released_restore(voter)
+    assert rotate.run(voter.command[: voter.command.index("--plan")]) == json.loads(
+        voter.plan.read_text()
+    )
+    assert rotate.run([*voter.command, "--max-envelopes", "1"])["pending"]
+    assert rotate.run([*voter.command, "--max-envelopes", "4"])["phase"] == "rewrapped"
+    inventory = rotate.run([*voter.command, "--inventory-profile", "active"])
+    assert {
+        Path(row["path"]).parent
+        for row in inventory["copies"]
+        if row["format"] == "directory_key"
+    } == set(voter.paths)
+    assert voter.writes == voter.paths
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "partial",
+        "active",
+        "scope",
+        "link",
+        "spool",
+        "stage",
+        "cleanup",
+        "lock",
+        "intent",
+    ],
+)
+def test_rewrap_requires_completed_restore_release_before_more_writes(voter, fault):
+    source, work = released_restore(voter)
+    assert rotate.run([*voter.command, "--max-envelopes", "1"])["pending"]
+    marker = work / "restore-source.released"
+    if fault == "partial":
+        marker.unlink()
+        work.rmdir()
+    elif fault == "active":
+        marker.rename(work / "restore-source.scope")
+    elif fault == "scope":
+        marker.write_bytes(bytes(32))
+    elif fault == "link":
+        marker.unlink()
+        marker.symlink_to(source / "restore-source.released")
+    elif fault == "spool":
+        (work / "source.spool.key").touch()
+    elif fault == "stage":
+        source.with_name(source.name + ".restore-stage-1-2").mkdir()
+    elif fault == "cleanup":
+        cleanup = source.with_name(source.name + ".antfly-generation-cleanup-v1")
+        (cleanup / "pending").touch()
+    elif fault == "lock":
+        work.with_name(work.name + ".antfly-generation.lock").write_bytes(b"payload")
+    elif fault == "intent":
+        source.with_name(source.name + ".antfly-generation-publication-v2").touch()
+    with pytest.raises(rotate.InvalidRotation):
+        rotate.run([*voter.command, "--max-envelopes", "4"])
+    assert voter.writes == voter.paths[:1]
+
+
+def test_restore_release_is_pinned_between_envelope_writes(voter, monkeypatch):
+    source, _ = released_restore(voter)
+    rewrap = rotate.rewrap
+
+    def change_scope(*args):
+        rewrap(*args)
+        (source / "restore-source.released").write_bytes(bytes(32))
+
+    monkeypatch.setattr(rotate, "rewrap", change_scope)
+    with pytest.raises(rotate.InvalidRotation):
+        rotate.run([*voter.command, "--max-envelopes", "5"])
+    assert voter.writes == voter.paths[:1]
+
+
 @pytest.mark.parametrize("fault", [None, "symlink", "payload", "directory", "unknown"])
 def test_completed_checkpoint_lock_files_are_metadata_only(voter, fault):
     group = voter.paths[1].parent

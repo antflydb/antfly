@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+from itertools import islice
 from pathlib import Path
 
 from collect_vector_inventory import ReplicaIndexes
@@ -51,6 +52,7 @@ from recovery.evidence import (
 )
 from recovery.generations import current_generations, recovery_generation
 from recovery.retained_inventory import (
+    RESTORE_SOURCE,
     directory_envelope_members,
     inventory,
     retained_table_envelopes,
@@ -84,6 +86,45 @@ def frozen_sibling(member):
     )
 
 
+def pin_restore_release(member, generations):
+    # releaseSourceAt publishes only a scope tombstone at each of the
+    # decoder and materialization paths. Old trees must have finished GC.
+    name, sep, suffix = member.name.partition(".antfly-generation")
+    match = RESTORE_SOURCE.fullmatch(name)
+    require(match, "separate staged or invalid restore generation")
+    info = member.lstat()
+    generations[member] = file_generation(info)
+    if not sep:
+        marker = member / "restore-source.released"
+        require(
+            stat.S_ISDIR(info.st_mode)
+            and list(islice(member.iterdir(), 2)) == [marker],
+            "unreleased restore source",
+        )
+        info = marker.lstat()
+        generations[marker] = file_generation(info)
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_size == 32
+            and pin_inventory_file(marker, generations[marker], {})[0]
+            == bytes.fromhex(match[1]),
+            "invalid restore release scope",
+        )
+    elif suffix == "-cleanup-v1":
+        require(
+            stat.S_ISDIR(info.st_mode) and not any(member.iterdir()),
+            "unresolved restore generation cleanup",
+        )
+    else:
+        require(
+            suffix in (".lock", "-prepare.lock")
+            and stat.S_ISREG(info.st_mode)
+            and info.st_size == 0,
+            "invalid restore generation control",
+        )
+    return member.with_name(name.removesuffix(".materializing"))
+
+
 def voter_roster(root, groups, *, allow_history=False):
     # Enumerate explicitly so a failed directory read cannot silently
     # remove a group from the inventory. A publication lock is metadata,
@@ -92,6 +133,7 @@ def voter_roster(root, groups, *, allow_history=False):
     tables_expected = {root / f"group-{group}" for group in groups}
     enrolled = set()
     tables = set()
+    releases = set()
     for directory in root.iterdir():
         if not directory.name.startswith("group-"):
             continue
@@ -106,6 +148,9 @@ def voter_roster(root, groups, *, allow_history=False):
                 enrolled.add(directory)
             elif member.name == "table-db":
                 tables.add(directory)
+            elif member.name.startswith("table-db.restore-source-"):
+                require(directory in tables_expected, "unexpected restore group")
+                releases.add(pin_restore_release(member, generations))
             elif member.name == "table-db.antfly-generation-cleanup-v1":
                 # Native cleanup removes acknowledged intents and fsyncs
                 # the directory, leaving it in place after an exchange.
@@ -126,6 +171,12 @@ def voter_roster(root, groups, *, allow_history=False):
                     generation_lock(member),
                     "separate staged or frozen table generation",
                 )
+    for source in releases:
+        require(
+            source in generations
+            and source.with_name(source.name + ".materializing") in generations,
+            "incomplete restore release",
+        )
     require(
         enrolled == tables == tables_expected,
         "table enrollment differs from group roster",
