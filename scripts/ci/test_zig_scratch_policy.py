@@ -4659,19 +4659,19 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             (
                 "raft/storage/wal_replica_state.zig",
                 "openOwner",
-                "isEnrolled",
+                "inspectWriter",
                 "requireManagedDirectory",
             ),
             (
                 "raft/storage/wal_replica_state.zig",
                 "openOwner",
-                "requirePlaintext",
+                "inspectWriter",
                 "WAL.open",
             ),
             (
                 "quepaxa/replica_wal.zig",
                 "openWithPolicy",
-                "requirePlaintext",
+                "inspectWriter",
                 "WAL.open",
             ),
             ("quepaxa/replica_wal.zig", "readRetained", "isEnrolled", "WAL.open"),
@@ -4688,6 +4688,19 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                 self.assertLess(
                     flow.index(f"Journal.{admission}("), flow.index(f"{use}(")
                 )
+
+        # A call inside only the unkeyed branch would skip inspection for
+        # managed voters, including provisioning of replacement journals.
+        writer = function_flow(
+            (src / "quepaxa/replica_wal.zig").read_text(), "openWithPolicy"
+        )
+        self.assertLess(
+            writer.index("bindJournal("), writer.index("Journal.inspectWriter(")
+        )
+        self.assertIn(
+            "if(access!=.retained)_=tryprotection.Journal.inspectWriter(io,std.mem.span(path),&options)",
+            writer,
+        )
 
     def test_hosted_backup_does_not_require_scheduler_io(self):
         src = ROOT / "antfly-embedded/src/capi/database_backup.zig"

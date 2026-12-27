@@ -44,10 +44,8 @@ fn openWithPolicy(io: std.Io, path: [*:0]const u8, config: anytype, comptime pur
     var options: wal.WalOptions = .{ .backend = .lsm, .read_only = access == .retained };
     if (try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING")) |keyring_path| {
         try bindJournal(&options, &buffer, config, purpose, keyring_path, access);
-    } else {
-        if (access == .retained) return error.LsmDirectoryKeyRequired;
-        try protection.Journal.requirePlaintext(io, std.mem.span(path));
-    }
+    } else if (access == .retained) return error.LsmDirectoryKeyRequired;
+    if (access != .retained) _ = try protection.Journal.inspectWriter(io, std.mem.span(path), &options);
     return wal.WAL.open(path, options);
 }
 

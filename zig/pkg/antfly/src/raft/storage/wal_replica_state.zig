@@ -534,16 +534,13 @@ pub const WalReplicaState = struct {
         errdefer alloc.free(log_dir);
         const snapshot_dir = try alloc.dupe(u8, layout.snapshot_dir);
         errdefer alloc.free(snapshot_dir);
-        var enrolled = false;
+        const enrolled = try Journal.inspectWriter(io_impl.io(), wal_dir, &cfg.wal);
         if (managed_wal) {
-            enrolled = try Journal.isEnrolled(io_impl.io(), wal_dir, if (cfg.wal.directory_keyring.?.create_if_missing) .provision else .recover);
             if (!enrolled) try snapshot_payload_store.requireManagedDirectory(io_impl.io(), layout.snapshot_dir, false);
             if (std.Io.Dir.cwd().openFile(io_impl.io(), applied_watermark_path, .{})) |f| {
                 f.close(io_impl.io());
                 return error.InvalidReplicaState;
             } else |err| if (err != error.FileNotFound) return err;
-        } else {
-            try Journal.requirePlaintext(io_impl.io(), wal_dir);
         }
         var wal = try wal_mod.WAL.open(wal_dir_z.ptr, cfg.wal);
         errdefer wal.close();

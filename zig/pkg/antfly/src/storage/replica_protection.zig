@@ -363,16 +363,20 @@ pub const Journal = union(enum) {
         return try enrollment(io, dir, access) != null;
     }
 
-    /// Before opening a writer without a keyring, reject both complete and
-    /// interrupted enrollment. Only a new or released plaintext WAL can use
-    /// that path. The storage engine still checks the contents under its lock.
-    pub fn requirePlaintext(io: std.Io, path: []const u8) !void {
-        const dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return,
+    /// Inspect both writer paths before WAL.open. A new QuePaxa journal
+    /// may not have a directory yet. Never treat a missing recovery root
+    /// or a half-published envelope as a request to provision a writer.
+    /// A false result describes the files only, not permission to remove
+    /// the binding. LSM still authenticates the manifest under its lease.
+    pub fn inspectWriter(io: std.Io, path: []const u8, options: anytype) !bool {
+        const keys = options.directory_keyring;
+        const provision = if (keys) |binding| binding.create_if_missing else false;
+        const enrolled = isEnrolled(io, path, if (provision) .provision else .recover) catch |err| switch (err) {
+            error.FileNotFound => if (keys == null or provision) return false else return err,
             else => return err,
         };
-        defer dir.close(io);
-        if (try enrollment(io, dir, .recover) != null) return error.LsmDirectoryKeyRequired;
+        if (keys == null and enrolled) return error.LsmDirectoryKeyRequired;
+        return enrolled;
     }
 
     pub fn forQuePaxa(config: anytype, comptime role: QuePaxa.Role) !Journal {
@@ -469,15 +473,16 @@ test "replica protection distinguishes interrupted enrollment from immutable pla
     defer std.testing.allocator.free(path);
     const modes = [_]Access{ .provision, .recover, .retained };
     for (modes) |mode| try std.testing.expect(!try Journal.isEnrolled(io, path, mode));
-    try Journal.requirePlaintext(io, path);
+    const plaintext = .{ .directory_keyring = @as(?struct { create_if_missing: bool }, null) };
+    try std.testing.expect(!try Journal.inspectWriter(io, path, &plaintext));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "directory.key", .data = "envelope" });
-    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.requirePlaintext(io, path));
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &plaintext));
     try std.testing.expect(try Journal.enrollment(io, tmp.dir, .provision) == null);
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .recover));
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .retained));
     try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = "tag" });
-    try std.testing.expectError(error.LsmDirectoryKeyRequired, Journal.requirePlaintext(io, path));
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, Journal.inspectWriter(io, path, &plaintext));
     for (modes) |mode| {
         try std.testing.expect(try Journal.isEnrolled(io, path, mode));
         const files = (try Journal.enrollment(io, tmp.dir, mode)).?;
@@ -485,10 +490,39 @@ test "replica protection distinguishes interrupted enrollment from immutable pla
         try std.testing.expectEqual(3, files.marker.size);
     }
     try tmp.dir.deleteFile(io, "directory.key");
-    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.requirePlaintext(io, path));
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &plaintext));
     for (modes) |mode| try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, mode));
     try tmp.dir.createDir(io, "directory.key", .default_dir);
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.enrollment(io, tmp.dir, .provision));
+}
+
+test "replica protection shares writer enrollment across provisioning and rejoin" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "journal" });
+    defer alloc.free(path);
+    const Options = struct { directory_keyring: ?struct { create_if_missing: bool } = null };
+    const provision = Options{ .directory_keyring = .{ .create_if_missing = true } };
+    const recover = Options{ .directory_keyring = .{ .create_if_missing = false } };
+
+    try std.testing.expect(!try Journal.inspectWriter(io, path, &provision));
+    try std.testing.expectError(error.FileNotFound, Journal.inspectWriter(io, path, &recover));
+    try tmp.dir.createDir(io, "journal", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal/directory.key", .data = "envelope" });
+    try std.testing.expect(!try Journal.inspectWriter(io, path, &provision));
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &recover));
+    try tmp.dir.createDir(io, "journal/wal.protection", .default_dir);
+    for ([_]Options{ provision, recover }) |options| {
+        try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.inspectWriter(io, path, &options));
+    }
+    try tmp.dir.deleteDir(io, "journal/wal.protection");
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal/wal.protection", .data = "tag" });
+    try std.testing.expect(try Journal.inspectWriter(io, path, &recover));
+    try std.testing.expect(try Journal.inspectWriter(io, path, &provision));
 }
 
 test "replica protection rejects dangling and redirected enrollment files" {
