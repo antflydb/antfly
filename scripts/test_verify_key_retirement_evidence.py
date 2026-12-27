@@ -13449,6 +13449,64 @@ def test_standby_snapshot_scopes_mandatory_in_version_nine(standby_plan, standby
         evidence.reconcile(write(binary), lambda: now, antfly=binary)
 
 
+@pytest.mark.parametrize(
+    "change", [None, "both", "archive", "checkpoint", "enrollments", "swapped"]
+)
+def test_standby_mirrors_agree_before_dispatch(
+    standby_plan, standby_cli, monkeypatch, change
+):
+    import subprocess
+
+    plan, document, write, now, checkpoint, archive = standby_plan
+    binary, report = standby_cli
+    first = document["copies"][0]
+    second = dict(first, ref="seed-b")
+    for role, source in (("checkpoint", checkpoint), ("archive", archive)):
+        target = source.with_name("second-" + source.name)
+        payload = source.read_bytes()
+        if change in (role, "both"):
+            payload += b"other"
+        elif change == "swapped":
+            payload = (archive if source == checkpoint else checkpoint).read_bytes()
+        target.write_bytes(payload)
+        second[role] = target.name
+        second[role + "_sha256"] = hashlib.sha256(payload).hexdigest()
+    if change == "enrollments":
+        second.update(enrollments=2, pq_verifiers=2)
+    document["copies"].append(second)
+    path = write(binary)
+    plan["standby_recovery"]["refs"].append(second["ref"])
+    path.write_text(json.dumps(plan))
+    calls = []
+
+    def verify(args, **kwargs):
+        # Even if every report agrees with its own row, the pairings in
+        # the independent roster must be possible for AFVER001.
+        row = document["copies"][len(calls)]
+        calls.append(args)
+        digest = row["checkpoint_sha256"]
+        observed = dict(
+            report,
+            checkpoint_sha256=digest,
+            output_sha256=digest,
+            size_bytes=(checkpoint.parent / row["checkpoint"]).stat().st_size,
+            enrollments=row["enrollments"],
+            pq_verifiers=row["pq_verifiers"],
+        )
+        return subprocess.CompletedProcess(args, 0, json.dumps(observed).encode())
+
+    monkeypatch.setattr(subprocess, "run", verify)
+    result = evidence.reconcile(
+        path, lambda: now, antfly=binary, dependency_manifest=True
+    )
+    if change in (None, "both"):
+        assert result["status"] == evidence.DEPENDENCY
+        assert result["fleet"]["standby_recovery"]["copy_count"] == len(calls) == 2
+    else:
+        _assert_standby_blocks_retirement(result)
+        assert not calls
+
+
 def test_standby_recovery_rejects_hardlinked_archive(standby_plan, standby_cli):
     plan, document, write, now, checkpoint, archive = standby_plan
     binary, _ = standby_cli

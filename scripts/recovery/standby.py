@@ -90,6 +90,7 @@ def _copies(pin, raw):
         "pq_verifiers",
     }
     copies = {}
+    bindings = {}
     for row in doc["copies"]:
         if (
             not isinstance(row, dict)
@@ -109,6 +110,18 @@ def _copies(pin, raw):
             or row["pq_verifiers"] != row["enrollments"]
         ):
             raise ValueError("invalid or duplicate standby checkpoint")
+        # verifier_archive.zig writes AFVER001, the checkpoint digest and
+        # its ordered public rows. Physical mirrors may differ in path or
+        # provider, but neither digest can change roles, peers or counts.
+        checkpoint = row["checkpoint_sha256"]
+        archive = row["archive_sha256"]
+        for role, digest, peer in (
+            ("checkpoint", checkpoint, archive),
+            ("archive", archive, checkpoint),
+        ):
+            binding = (role, peer, row["enrollments"])
+            if bindings.setdefault(digest, binding) != binding:
+                raise ValueError("conflicting standby checkpoint or archive binding")
         copies[row["ref"]] = row
     if copies.keys() != set(pin["refs"]):
         raise ValueError("standby checkpoint roster differs from plan")
