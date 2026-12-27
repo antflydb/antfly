@@ -107,16 +107,22 @@ def zig_lib_dir(zig: str) -> Path:
     return Path(ast.literal_eval(match.group(1)))
 
 
-def zig_version(zig: str) -> tuple[int, int, int]:
-    output = subprocess.check_output([zig, "version"], text=True).strip()
+def zig_version(zig: str) -> str:
+    return subprocess.check_output([zig, "version"], text=True).strip()
+
+
+def version_numbers(output: str) -> tuple[int, int, int]:
     match = re.match(r"^(\d+)\.(\d+)\.(\d+)", output)
     if match is None:
         raise RuntimeError(f"could not parse `zig version` output: {output!r}")
     return tuple(int(component) for component in match.groups())
 
 
-def prepare_build_runner(zig: str, destination: Path) -> Path | None:
-    if zig_version(zig) >= (0, 17, 0):
+def prepare_build_runner(
+    zig: str, destination: Path, version: tuple[int, int, int] | None = None
+) -> Path | None:
+    version = version or version_numbers(zig_version(zig))
+    if version >= (0, 17, 0):
         return None
     source = zig_lib_dir(zig) / "compiler" / "build_runner.zig"
     try:
@@ -126,7 +132,7 @@ def prepare_build_runner(zig: str, destination: Path) -> Path | None:
         # In that case retain --maxrss and let the toolchain use its stock
         # runner. The known affected release remains fail-closed if its exact
         # loop cannot be recognized.
-        if zig_version(zig) <= (0, 16, 0):
+        if version <= (0, 16, 0):
             raise
         return None
     return destination
@@ -241,14 +247,38 @@ def main() -> int:
         )
 
     with tempfile.TemporaryDirectory(prefix="antfly-zig-build-runner-") as temporary:
+        version = zig_version(args.zig)
         patched_runner = prepare_build_runner(
             args.zig,
             Path(temporary) / "build_runner.zig",
+            version_numbers(version),
         )
-        return execute_build(
-            build_command(args.zig, build_arguments, patched_runner, max_rss),
-            args.report,
-        )
+        command = build_command(args.zig, build_arguments, patched_runner, max_rss)
+        if (
+            sys.platform in ("darwin", "linux")
+            and build_arguments[0] == "build"
+            and version == "0.17.0"
+            and os.environ.get("ANTFLY_ZIG_CACHE_GC", "1") in ("1", "dry-run")
+            and not has_build_option(build_arguments, "-Drecord-compiler-outputs")
+            and not has_build_option(build_arguments, "--watch")
+            and not has_build_option(build_arguments, "--help")
+            and not has_build_option(build_arguments, "--build-file")
+            and not has_build_option(build_arguments, "-h")
+        ):
+            import zig_cache_gc
+
+            cache = zig_cache_gc.cache_for(build_arguments)
+            if (
+                cache is not None
+                and (Path.cwd() / "build_support/antfly/cache_records.zig").is_file()
+            ):
+                command.insert(2, "-Drecord-compiler-outputs=true")
+                return zig_cache_gc.run(
+                    args.zig,
+                    lambda: execute_build(command, args.report),
+                    cache=cache,
+                )
+        return execute_build(command, args.report)
 
 
 if __name__ == "__main__":
