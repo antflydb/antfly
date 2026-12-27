@@ -2142,6 +2142,147 @@ floating-point instruction sequence; `row_gemv` gained NVFP4 and MXFP8
 formats over repacked 32-value blocks, rendered only where an entry uses
 them.
 
+### Inkling 2 DSpark drafter on ComputeBackend ops, 2026-12-26
+
+Before this, DSpark (the released `mtp.safetensors` block drafter) ran only
+on CUDA, inside the resident decoder (`inkling2_dspark_cuda.zig` attached
+to `inkling2_decoder_cuda.Request`): non-plan code. Its block verifier
+(eight target rows in one pass) diverged from greedy decoding on a GB10
+because cuBLASLt and the prefill kernels reduce in another order than the
+one-row decode, so production verifies row by row
+(`ANTFLY_INFERENCE_INKLING_BATCHED_SPECULATION=1` opts into blocks), which
+cannot beat greedy decoding: every accepted token still costs one target
+step, plus the drafter. Metal had no drafter.
+
+Now the drafter and its verifier run on `ComputeBackend` ops on both
+backends:
+
+- `inkling2_ops.stepRows` runs up to eight input rows as one step. The
+  residual stack, prelude and bank are laid out `[slots, rows, hidden]`
+  for the step's row count; stacked projections split into per-part
+  projections over rows of the stacked weight; attention runs one
+  `pagedRelativeAttention` call per row, each the call a one-row step at
+  that position makes (`ANTFLY_INKLING2_VERIFY_ATTENTION=rows` asks for one
+  call over all rows). `Rows.commit(k)` keeps a prefix: `commitPrefix` on
+  the paged KV and, for every stencil, the history from rows `k .. k + 3`
+  of `[previous history; step inputs]`, kept in two alternating
+  sequence-owned windows so a partially committed history is a view the
+  next step does not overwrite. `stepRowsPlanned` is the same step through
+  `PlanCompute` (the key carries the row count); `step`/`stepPlanned` are
+  its one-row case. The step copies the drafter's target features: the
+  open residual block entering visits 5, 23 and 41 and the final
+  normalized hidden state.
+- `inkling2_dspark_ops.zig` is the drafter on ops: context keys and values
+  from the four mixed features per committed row, an eight-row block
+  (anchor embedding then `mask_embed`) through three dense layers, base
+  logits through the target's BF16 head, and the rank-256 Markov head
+  whose argmax feeds the next row's previous token on the device. It reads
+  the proposal back once per block. On the ops path the target already
+  holds its head in BF16, so the drafter needs no raw head copy (the
+  resident CUDA decoder keeps one beside its packed head).
+- New block decoder ops, mechanism-named: `weightedRowsRms`,
+  `residualAddRms`, `headRmsRope`, `swigluBf16`, `blockGqaAttention`,
+  `lowRankRecurrentGate`, `indexedRowGather`, `softcappedSumArgmax`, and a
+  BF16 `bias` on `bf16Linear`. Metal renders them from the lib/tile
+  description `zig/lib/tile/src/block_decoder_bf16.zig` (family
+  `decoder.block_bf16`, one generic dispatch in `metal_kernels.m`); CUDA
+  launches the same entries of the existing standalone image
+  `block_decoder_bf16` (`ops/cuda/block_decoder_ops.zig`). The CUDA image
+  itself is still the hand-written prototype `.cu`; moving it to a lib/tile
+  CUDA rendering needs a PTX regeneration on the GB10.
+- `inkling2-ops <model> <prompt> --dspark [--rounds N] [--prefill-rows R]
+  [--speculative-k K] [--verify-rowwise] [--plan]` runs greedy and
+  speculative arms in one process and fails unless their ids match;
+  `--check-rows N` compares every row of several-row steps (with varying
+  committed prefixes) against one-row steps bit for bit.
+
+Row invariance (measured). Metal: `--check-rows 8` on the released
+checkpoint, 26 positions, 45 rows of eight-row steps committing 1, 8, 7, 4
+and 2 rows: 0 mismatched rows, max |diff| 0 (Debug, M4 Max laptop). The
+dense projections reuse each weight load across four rows with each row's
+FMA order unchanged (`antfly_dense_bf16_projection_reuse4` against
+`simd4`), the norms, mixes, convolutions and controllers compute rows
+independently, and attention runs row by row. CUDA: the same check gives
+45 of 45 rows different (max |diff| 8.3, 6 argmax changes), because
+cuBLASLt picks other kernels for eight rows than for one.
+`ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT=1` projects up to eight rows one at
+a time (row-invariant, without the weight reuse); `--verify-rowwise`
+verifies one row a step on any backend.
+
+Greedy equality (measured, `--dspark`, Debug): "Write a Python function
+that checks whether a number is prime." (27 prompt tokens, 48 generated):
+the speculative ids equal greedy on Metal and on CUDA, with the same
+proposals on both backends (61 proposed, 39 accepted, 63.9%, 5.33 tokens
+per target pass, 9 passes instead of 48). The CUDA match there is not
+guaranteed by construction (see row invariance).
+
+Debug timings of that run (not a speed qualification: Debug host code,
+and the Metal laptop was swapping 15 to 30 GB for other tenants during
+the greedy arm, whose prefill took 3,992 s):
+
+| Backend, ops path, eager, Debug | Greedy tok/s | DSpark tok/s | Target passes | Acceptance |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA (GB10, shared) | 26.47 | 39.64 | 48 → 9 | 39 / 61 (63.9%) |
+| Metal (M4 Max laptop, swapping) | 0.08 (thrashed) | 8.05 | 48 → 9 | 39 / 61 (63.9%) |
+
+CUDA, ReleaseFast, ops path eager (no graph replay), GB10 shared, 28
+prompt tokens, 128 generated, `--dspark --rounds 2 --prefill-rows 8`
+(each round greedy then DSpark in one process; medians equal both rounds
+to 0.3 tok/s):
+
+| Prompt | Projections | Greedy tok/s | DSpark tok/s | Passes | Accepted / proposed | Ids equal greedy |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Prime-number code | cuBLASLt (default) | 26.46 | 32.35 | 30 | 98 / 204 (48.0%) | no |
+| Prime-number code | one row at a time (`ROW_INVARIANT=1`) | 26.13 / 26.39 | 15.76 / 15.81 | 31 | 97 / 207 (46.9%) | yes, both rounds |
+| Lighthouse story | cuBLASLt (default) | 26.46 | 13.65 | 73 | 55 / 489 (11.2%) | no |
+| Lighthouse story | one row at a time | 26.36 | 6.13 | 79 | 49 / 536 (9.1%) | no |
+
+The CUDA check-rows with one-row projections still differs from the
+first row (position 0, where attention sees one key: max |diff| 2.1, 7
+argmax changes over 45 rows), so another CUDA op also computes several
+rows differently from one; which one is not yet bisected. On prose the
+drafter's acceptance is low enough that DSpark is slower than greedy
+decoding on any verifier.
+
+References: llama.cpp (`~/ref/llama.cpp`, v1.2.0 build) runs the same
+drafter as `--spec-type draft-dspark` from a GGUF its converter exports
+from `mtp.safetensors` (`convert_hf_to_gguf.py <checkpoint> --dspark
+--outtype bf16`, now at
+`~/.antfly/inference/models/thinkingmachines/Inkling-2-Mini-DSpark-GGUF/Inkling-2-Mini-DSpark-BF16.gguf`,
+737 MB). vLLM serves DSpark with seven speculative tokens; its GB10
+numbers are in CUDA.md (61.86 tok/s on the code prompt and 28.40 on the
+story, against 37.0 to 37.4 greedy).
+
+Memory (measured on the laptop): the ops-path process holds 19 GB with the
+drafter loaded (target and drafter weights plus a 128-token request). The
+drafter's weights are its three BF16 layers (523 MB), `markov_w1` and the
+folded head (102 MB each) and the Markov projection (8 MB); a request adds
+12 KB of draft keys and values per context token and four
+`[8, 2304]` feature planes. The resident CUDA decoder's 2.2 GB for draft
+plus raw head includes a second BF16 head that the ops path does not need.
+
+Not done:
+
+- ReleaseFast timings on Metal and CUDA at short and long contexts with
+  alternating rounds (`--rounds`), against llama.cpp with and without
+  `draft-dspark` on Metal and vLLM with DSpark on CUDA. The runs are
+  scripted (`--dspark --rounds 2 --prefill-rows 8 --prompt-file`) but the
+  laptop swapped for hours under other sessions' builds and the GB10's GPU
+  queue did not reach them in this session.
+- Exact block verification on CUDA without giving up the weight reuse: a
+  row-invariant small-row BF16 projection (each output's reduction fixed
+  for one to eight rows, like Metal's `reuse4`/`simd4` pair) in place of
+  cuBLASLt for decode and verification. Until then CUDA is exact with
+  `--verify-rowwise` only; `ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT=1` is
+  not enough (see above) and the remaining CUDA op must be found first.
+- The drafter runs eagerly (its ops are plannable; `headRmsRope.start` and
+  `blockGqaAttention.key_count` are declared step operands), the serving
+  sessions (`inkling2_session*.zig`) still use the resident decoders, and
+  the resident CUDA DSpark path is not yet deleted.
+- Debug tests: `test-tile-kernels` passed on the laptop; the new op test
+  (`block decoder ops match host references on Metal` / `on CUDA`) and the
+  ops-path checks above ran only through `inkling2-ops`.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
