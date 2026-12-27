@@ -57925,9 +57925,15 @@ test "CUDA reduced multi-row Q/K/V stages its input once and matches three separ
     var w: [3]CT = undefined;
     for (&w, names, &weights) |*handle, name, *plane| handle.* = try uploadRowPairTestWeight(&compute, name, width, width, plane);
     defer for (w) |handle| cb.free(handle);
-    const qb = try cb.fromFloat32Shape(&biases[0], &.{width});
+    // Slots take resident weights and biases.
+    const bias_shape = [_]i64{width};
+    for (&biases, [_][]const u8{ "q.bias", "v.bias" }) |*plane, name| {
+        const tensor = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(plane), .dtype = .f32, .shape = &bias_shape, .name = name, .allocator = compute.allocator, .owns_data = false, .owns_shape = false };
+        try compute.insertWeightFromTensor(try compute.allocator.dupe(u8, name), &tensor);
+    }
+    const qb = try cb.getWeight("q.bias");
     defer cb.free(qb);
-    const vb = try cb.fromFloat32Shape(&biases[1], &.{width});
+    const vb = try cb.getWeight("v.bias");
     defer cb.free(vb);
     // Whisper's key projection has no bias.
     const q_slot = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w[0], .bias = qb, .in_dim = width, .out_dim = width })) orelse return error.ExpectedLinearSlot;
