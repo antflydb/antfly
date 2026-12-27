@@ -86,6 +86,17 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
     return requested_max_tokens < generation.gemma4MtpAutoMinGenerationTokens();
 }
 
+/// A Gemma 4 assistant on the planned route (`generation.plannedSpeculationRequested`)
+/// drafts only as opted-in planned rounds; otherwise the request decodes as planned
+/// greedy steps and the assistant is not loaded at all.
+fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
+    if (!draft_cfg.gemma4_mtp_assistant or generation.plannedSpeculationOptIn()) return false;
+    if (opts.backend != .metal and opts.backend != .cuda) return false;
+    if (!std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1")) return false;
+    if (opts.temperature > 0 or opts.repetition_penalty != 1.0) return false;
+    return opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null;
+}
+
 const Options = struct {
     model_dir: []const u8,
     prompt: []const u8,
@@ -345,12 +356,17 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (try selectsDiffusionGemma(allocator, opts.model_dir)) return runDiffusionText(allocator, io, opts);
 
     var preflight_draft_gpt_config: ?gpt_mod.Config = null;
-    const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal and opts.speculation_policy == .auto) blk: {
+    const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal or opts.backend == .cuda) blk: {
         const draft_model_dir = opts.draft_model orelse break :blk null;
-        var draft_manifest = try manifest_mod.loadFromDir(allocator, draft_model_dir);
+        const metal_auto = opts.backend == .metal and opts.speculation_policy == .auto;
+        // Outside Metal auto the draft's config only decides the planned
+        // route; a draft it cannot read is loaded as before.
+        var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
-        const draft_cfg = try session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest);
-        if (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant)) {
+        const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
+        if ((metal_auto and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+            shouldSkipPlannedRouteDraftLoad(opts, draft_cfg))
+        {
             preflight_draft_gpt_config = draft_cfg;
             break :blk null;
         }
