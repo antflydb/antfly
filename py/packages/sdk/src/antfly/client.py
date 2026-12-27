@@ -1081,6 +1081,7 @@ class AntflyClient:
         path: str,
         *,
         _max_response_bytes: int | None = None,
+        _max_error_response_bytes: int | None = None,
         _expected_status: int | None = None,
         _backup: bool = False,
         _response_headers: dict[str, str] | None = None,
@@ -1106,11 +1107,14 @@ class AntflyClient:
             ):
                 if path.startswith("/ai/v1/"):
                     _raise_inference_error(response)
-                body, truncated = _read_limited_response(response, self.max_error_response_bytes)
+                error_limit = self.max_error_response_bytes
+                if _max_error_response_bytes is not None:
+                    error_limit = min(error_limit, _max_error_response_bytes)
+                body, truncated = _read_limited_response(response, error_limit)
                 if truncated:
                     msg = (
                         f"{response.reason_phrase or f'HTTP {response.status_code}'} "
-                        f"(response body exceeded {self.max_error_response_bytes} bytes)"
+                        f"(response body exceeded {error_limit} bytes)"
                     )
                 else:
                     text = body.decode("utf-8", errors="replace")
@@ -2152,6 +2156,7 @@ class AntflyClient:
             json=request,
             _include_status=True,
             _max_response_bytes=ARTIFACT_MODEL_MAX_RESPONSE_BYTES,
+            _max_error_response_bytes=ARTIFACT_MODEL_MAX_RESPONSE_BYTES,
             follow_redirects=False,
         )
         return artifact_model_reply(status, body)

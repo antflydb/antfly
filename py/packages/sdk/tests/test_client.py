@@ -1247,6 +1247,21 @@ def test_replace_artifact_model_rejects_invalid_success(status: int, body: bytes
     assert calls == 1
 
 
+@pytest.mark.parametrize(("configured", "limit"), [(8 << 20, 1 << 20), (128, 128)])
+def test_replace_artifact_model_caps_refusals(configured: int, limit: int) -> None:
+    class Refusal(ChunkStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield from super().__iter__()
+            raise AssertionError("read beyond the first oversized chunk")
+
+    stream = Refusal([b"x" * limit, b"!"])
+    client = AntflyClient(base_url="http://test", max_error_response_bytes=configured)
+    install_transport(client, httpx.MockTransport(lambda request: httpx.Response(503, stream=stream)))
+    with client, pytest.raises(AntflyException, match=f"response body exceeded {limit} bytes"):
+        client.replace_artifact_model("docs", "advice", {"provider": "openai", "model": "next"})
+    assert stream.closed
+
+
 def test_replace_artifact_model_ignores_transport_redirect_default() -> None:
     client = AntflyClient(base_url="http://localhost:8080")
     calls = 0
