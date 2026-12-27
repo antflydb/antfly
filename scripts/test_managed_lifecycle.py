@@ -1461,6 +1461,51 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     later.write_bytes(original)
     save = lifecycle._save
 
+    def lost_intent(path, directory, progress, secret, prior, *guards):
+        generation = save(path, directory, progress, secret, prior, *guards)
+        if progress["operation"] == "migrate" and progress["phase"] == "planned":
+            raise OSError("lost member intent reply")
+        return generation
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lost_intent)
+        with pytest.raises(OSError, match="lost member intent reply"):
+            migrate()
+    # A planned receipt alone cannot substitute for a verified native copy.
+    first_source = tmp_path / "source0.aflite"
+    first_bytes = first_source.read_bytes()
+    first_source.unlink()
+    pending = migrate("--dry-run")
+    assert pending["targets"][0]["requires_native_stage_check"] is True
+    approval = private("retry.json", json.dumps(pending).encode())
+    with pytest.raises(af.AntflyError):
+        migrate("--expect-progress", str(approval))
+    assert migrate("--dry-run") == pending
+    first_source.write_bytes(first_bytes)
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        migrate("--expect-progress", str(approval))
+
+    def lost_native_reply(path, directory, progress, secret, prior, *guards):
+        if progress["operation"] == "migrate" and progress["phase"] == "staged":
+            raise OSError("lost native reply")
+        return save(path, directory, progress, secret, prior, *guards)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lost_native_reply)
+        with pytest.raises(OSError, match="lost native reply"):
+            migrate()
+    first_source.unlink()
+    pending = migrate("--dry-run")
+    assert pending["targets"][0]["progress"]["phase"] == "planned"
+    assert pending["targets"][0]["requires_native_stage_check"] is True
+    assert "requires_native_stage_check" not in pending["targets"][1]
+    later.write_bytes(original[:-1])
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="fleet migration source changed"):
+            migrate(*flags)
+    later.write_bytes(original)
+    assert json.loads(approval.read_bytes()) == pending
+
     def lost_stage(path, directory, progress, secret, prior, *guards):
         if progress["operation"] == "fleet" and progress["phase"] == "running":
             raise OSError("lost staging reply")
@@ -1469,8 +1514,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", lost_stage)
         with pytest.raises(OSError, match="lost staging reply"):
-            migrate()
-    (tmp_path / "source0.aflite").unlink()
+            migrate("--expect-progress", str(approval))
     # The fleet still says planned. Only the first source is dispensable.
     later.write_bytes(original[:-1])
     for flags in (("--dry-run",), ()):

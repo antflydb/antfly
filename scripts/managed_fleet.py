@@ -374,6 +374,8 @@ def run(argv=None):
         ):
             raise ValueError("unexpected fleet checkpoint phase")
 
+        deferred_source = None
+
         def preview(receipts):
             return dict(
                 lifecycle.action_preview(
@@ -387,6 +389,11 @@ def run(argv=None):
                         store=canonical_json_sha256(m.store.identity),
                         plan_sha256=canonical_json_sha256(m.plan),
                         checkpoint=str(m.checkpoint.relative_to(state)),
+                        **(
+                            {"requires_native_stage_check": True}
+                            if m is deferred_source
+                            else {}
+                        ),
                         progress=None
                         if receipt is None
                         else {
@@ -413,13 +420,20 @@ def run(argv=None):
         if not resuming:
             check_initial()
 
-        def check_sources(remaining):
-            # Validate the whole roster before the first intent. A lost
-            # coordinator reply can leave member zero durably staged while
-            # the fleet still says planned. Only its authenticated receipt
-            # permits skipping that source on resume.
+        def check_sources(remaining, *, retry=None):
+            nonlocal deferred_source
             for member in remaining:
-                pins = pin_file(Path(member.plan["source"]))
+                try:
+                    pins = pin_file(Path(member.plan["source"]))
+                except FileNotFoundError:
+                    if member is not retry:
+                        raise
+                    # Native staging may have committed before the member's
+                    # staged receipt was saved. A planned retry can only run
+                    # stage_only. Without the source it must authenticate a
+                    # verified native reservation before it can advance.
+                    deferred_source = member
+                    continue
                 observed.extend(pins)
                 with open_pinned(pins) as (stream, _):
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -476,21 +490,31 @@ def run(argv=None):
         phase = progress["phase"]
         with lifecycle.admit_checkpoint_set(child, info, dry_run=args.dry_run):
             peers, receipts = _admit_members(members, progress, cancel=args.cancel)
-        if (
-            kind == "migrate"
-            and resuming
-            and (phase == "planned" or (phase == "running" and args.dry_run))
-        ):
+        if kind == "migrate" and resuming and phase in {"planned", "running"}:
             # A preview must still validate the unprocessed suffix. Execution
             # checks each source natively as it stages, avoiding a quadratic
             # scan of large exports over the course of the rollout.
             current = receipts[cursor]
             staged = current is not None and current["phase"] in {"staged", "complete"}
-            check_sources(members[cursor + int(staged) :])
+            retry = current is not None and current["phase"] == "planned"
+            if phase == "planned" or args.dry_run:
+                check_sources(
+                    members[cursor + int(staged) :],
+                    retry=members[cursor] if retry else None,
+                )
+            elif retry:
+                check_sources([members[cursor]], retry=members[cursor])
         # Only a successful locked publication may advance the active pin.
         active = peers[cursor] if cursor < len(members) else None
 
         def check_inputs():
+            if deferred_source is not None:
+                try:
+                    Path(deferred_source.plan["source"]).stat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError("fleet migration source reappeared")
             if info is None:
                 if child.exists() or child.is_symlink():
                     raise ValueError("fleet member directory changed")
