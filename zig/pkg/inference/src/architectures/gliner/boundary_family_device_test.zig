@@ -160,6 +160,19 @@ fn parity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
     try deviceParity(checkpoint, .metal, false);
 }
 
+/// A CUDA session over the pinned checkpoint with exact F32 arithmetic: the
+/// pinned captures are F32, and F32 boundary models otherwise take the F16
+/// tensor-core boundary attention and TF32 projections
+/// (`cuda_weights.zig`), whose outputs differ past these tolerances.
+fn exactF32CudaSession(a: std.mem.Allocator, directory: []const u8) !@import("../../backends/session.zig").Session {
+    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
+    for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
+    defer for (names) |name| {
+        _ = unsetenv(name);
+    };
+    return @import("../session_factory.zig").createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+}
+
 fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device: enum { metal, cuda }, comptime planned: bool) !void {
     if (device == .metal) {
         if (comptime !build_options.enable_metal) return error.SkipZigTest;
@@ -206,7 +219,7 @@ fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device:
     defer if (device == .metal) metal.deinitSharedNativeProvider(&store);
     var backend: metal.MetalCompute = if (device == .metal) try metal.MetalCompute.init(a, &store, null) else undefined;
     defer if (device == .metal) backend.deinit();
-    const session: ?@import("../../backends/session.zig").Session = if (device == .cuda) try factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32) else null;
+    const session: ?@import("../../backends/session.zig").Session = if (device == .cuda) try exactF32CudaSession(a, directory) else null;
     defer if (session) |value| value.close();
     if (session) |value| try std.testing.expectEqual(.cuda, value.backend());
     var direct = if (device == .metal) backend.computeBackend() else try factory.getComputeBackend(session.?, a);

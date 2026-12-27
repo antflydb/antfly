@@ -133,6 +133,21 @@ test "gliner boundary device Metal pinned multi full inference pipeline parity" 
     try parity("multi", "ANTFLY_GLINER25_MULTI_MODEL_DIR", "pipeline_cases_multi.json");
 }
 
+/// A CUDA session over the pinned checkpoint with exact F32 arithmetic: the
+/// pinned captures are F32, and F32 boundary models otherwise take the F16
+/// tensor-core boundary attention and TF32 projections
+/// (`cuda_weights.zig`), whose outputs differ past these tolerances.
+fn exactF32CudaSession(a: std.mem.Allocator, directory: []const u8) !@import("../../backends/session.zig").Session {
+    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
+    for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
+    defer for (names) |name| {
+        _ = unsetenv(name);
+    };
+    return @import("../session_factory.zig").createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+}
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
 fn cudaParity(comptime variant: []const u8, comptime environment: [:0]const u8, comptime fixture_name: []const u8, comptime transformers_wrapper: bool) !void {
     return cudaParityOn(variant, environment, fixture_name, transformers_wrapper, false);
 }
@@ -175,7 +190,7 @@ fn cudaParityOn(comptime variant: []const u8, comptime environment: [:0]const u8
     defer a.free(encoder_bytes);
     const config = try model.parseConfig(a, config_bytes, encoder_bytes);
     const factory = @import("../session_factory.zig");
-    const session = try factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+    const session = try exactF32CudaSession(a, directory);
     defer session.close();
     try std.testing.expectEqual(.cuda, session.backend());
     // Offline evidence gathering uses the same CUDA session and device pipeline;
@@ -345,7 +360,7 @@ test "gliner boundary device CUDA pinned base allow overlap original reference" 
     defer tokenizer.tokenizer().deinitTokenizer();
     const config = try model.parseConfig(a, config_bytes, encoder_bytes);
     const factory = @import("../session_factory.zig");
-    const session = try factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+    const session = try exactF32CudaSession(a, directory);
     defer session.close();
     try std.testing.expectEqual(.cuda, session.backend());
     var cb = try factory.getComputeBackend(session, a);
