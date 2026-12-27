@@ -5824,11 +5824,33 @@ def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_clust
     cluster = three_by_three_backup_cluster
     incarnation = cluster.metadata_snapshot(0)["status"]["metadata_incarnation"]
     proof = cluster._store_root_proof(cluster.data_node_ids[0], incarnation)
-    with requests.Session() as session:
-        _enroll_store_root_once(session, cluster.data_api_urls[0], proof)
+
+    class LostReply(requests.Session):
+        lost = False
+
+        def post(self, url, **kwargs):
+            mutation = url.endswith("/store-roots/enroll")
+            assert not (mutation and self.lost), "replayed an uncertain enrollment"
+            response = super().post(url, **kwargs)
+            if mutation and response.ok:
+                assert response.json() == proof["identity"]
+                self.lost = True
+                raise requests.ReadTimeout("lost enrollment reply")
+            return response
+
+    # Drop a real, successful reply, then use a different gateway for the
+    # observation. Verify the same immutable identity after a cold quorum.
+    with LostReply() as session:
+        _enroll_store_root_once(
+            session,
+            None,
+            proof,
+            resolve_api_url=lambda _: cluster.data_api_urls[int(session.lost)],
+        )
+        assert session.lost
         cluster.restart_cold_majority(metadata=True)
         response = session.post(
-            cluster.data_api_urls[1] + "/store-roots/enrollment-status",
+            cluster.data_api_urls[2] + "/store-roots/enrollment-status",
             json=proof["identity"],
             auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
             timeout=15,
