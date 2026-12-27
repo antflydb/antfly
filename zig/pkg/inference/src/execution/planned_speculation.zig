@@ -84,6 +84,10 @@ pub const Round = struct {
     drafts: [max_rows - 1]i64 = undefined,
     /// The drafts' device tokens, detached from the plan; read after it ends.
     draft_tokens: [max_rows - 1]?CT = @splat(null),
+    /// The target's choices as device tokens (the planned greedy step's
+    /// argmax), detached from the plan; read after it ends. Null where the
+    /// backend has no device argmax and `choices` was read in the round.
+    choice_tokens: [max_rows]?CT = @splat(null),
     /// Leading drafts that equal the target's choices.
     matched: usize = 0,
     /// Final-norm hidden state of the row that chose the token after the
@@ -134,6 +138,7 @@ pub fn round(
                 target.free(out.activation);
                 if (out.verify_hidden) |t| target.free(t);
                 for (out.draft_tokens) |token| if (token) |t| target.free(t);
+                for (out.choice_tokens) |token| if (token) |t| target.free(t);
                 break :blk err;
             };
             return finish(target, allocator, config.*, &out, k);
@@ -179,6 +184,7 @@ fn roundForward(
     defer backend.free(lm_w);
     var out = Round{ .rows = rows, .activation = undefined };
     errdefer for (out.draft_tokens) |token| if (token) |t| plan.inner.free(t);
+    errdefer for (out.choice_tokens) |token| if (token) |t| plan.inner.free(t);
 
     // The newest token: one row, as the planned greedy step runs it.
     var newest_view = cache.*;
@@ -238,8 +244,20 @@ fn roundForward(
         verify_logits = try backend.linearNoBias(verify_hidden.?, lm_w, k, hidden_size, vocab);
     }
 
-    try greedyRows(backend, allocator, newest_logits, 1, vocab, suppress, out.choices[0..1]);
-    if (verify_logits) |logits| try greedyRows(backend, allocator, logits, k, vocab, suppress, out.choices[1..rows]);
+    // The choices stay on the device, so the round ends no segment before
+    // its last call; `finish` reads them with the drafts.
+    if (try backend.argmaxTokenTensor(newest_logits, vocab, suppress)) |token| {
+        out.choice_tokens[0] = try plan.detach(token);
+        for (1..rows) |row| {
+            const logits_row = try backend.sliceRows2D(allocator, verify_logits.?, row - 1, 1, vocab);
+            defer backend.free(logits_row);
+            const chosen = (try backend.argmaxTokenTensor(logits_row, vocab, suppress)) orelse return error.UnsupportedBackend;
+            out.choice_tokens[row] = try plan.detach(chosen);
+        }
+    } else {
+        try greedyRows(backend, allocator, newest_logits, 1, vocab, suppress, out.choices[0..1]);
+        if (verify_logits) |logits| try greedyRows(backend, allocator, logits, k, vocab, suppress, out.choices[1..rows]);
+    }
     for (0..k) |i| {
         out.draft_tokens[i] = try plan.detach(tokens[i + 1].?);
         tokens[i + 1] = null;
@@ -283,6 +301,15 @@ fn finish(target: *const ComputeBackend, allocator: std.mem.Allocator, config: g
     defer for (&out.draft_tokens) |*token| if (token.*) |t| {
         target.free(t);
         token.* = null;
+    };
+    defer for (&out.choice_tokens) |*token| if (token.*) |t| {
+        target.free(t);
+        token.* = null;
+    };
+    for (0..k + 1) |i| if (out.choice_tokens[i]) |device| {
+        const token = gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, device) catch |err| return stage("choice token read", err);
+        if (token >= config.vocab_size) return error.InvalidModelOutput;
+        out.choices[i] = @intCast(token);
     };
     for (0..k) |i| {
         const token = gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, out.draft_tokens[i].?) catch |err| return stage("draft token read", err);
