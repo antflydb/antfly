@@ -7416,6 +7416,7 @@ def _check_vector_probes(
     apis=None,
     fixture_seed=None,
     previous_hits=None,
+    retired_sources=(),
     timeout_s=45,
     loaded_profiles=None,
 ):
@@ -7467,6 +7468,9 @@ def _check_vector_probes(
             observations.append(
                 f"unexpected sparse result count or identity ({len(hits)})"
             )
+            return False
+        if retired_sources and any(_source_id(hit) in retired_sources for hit in hits):
+            observations.append("retired source in ranking")
             return False
         if hits and _source_id(hits[0]) == expected:
             return True
@@ -7569,6 +7573,36 @@ def test_mixed_profile_probe_waits_for_skip_coverage_then_checks_rank(monkeypatc
         loaded_profiles=32,
     )
     assert calls == ["status", "status", "rank"]
+
+
+@pytest.mark.parametrize(
+    "retired",
+    [{"_id": "old"}, {"_id": "chunk", "hierarchy": {"parent_doc_key": "old"}}],
+)
+def test_mixed_profile_probe_rejects_retired_runner_up(monkeypatch, retired):
+    from types import SimpleNamespace
+
+    hits = [{"_id": "current"}, retired]
+
+    def rank(*args, **kwargs):
+        reply = requests.Response()
+        reply.status_code = 200
+        reply._content = json.dumps({"responses": [{"hits": {"hits": hits}}]}).encode()
+        return reply
+
+    def poll(fn, *, timeout_s):
+        assert not fn()
+        hits[1] = {"_id": "other"}
+        return fn()
+
+    monkeypatch.setitem(_check_vector_probes.__globals__, "wait_until", poll)
+    _check_vector_probes(
+        SimpleNamespace(data_api_urls=["api"]),
+        SimpleNamespace(post=rank),
+        "table",
+        [("profiles", [0.0], "current")],
+        retired_sources={"old"},
+    )
 
 
 def _verify_vector_files(binary, primary, owner, ring, *additional):
@@ -9185,28 +9219,31 @@ def test_encrypted_vector_lost_volume(
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "backend",
+    "backend,kind",
     [
-        "raft",
         pytest.param(
-            "quepaxa",
+            backend,
+            kind,
+            id=backend if kind == "chunked" else f"{backend}-{kind}",
             marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
                 reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
             ),
-        ),
+        )
+        for backend in ("raft", "quepaxa")
+        for kind in ("chunked", "mixed")
     ],
 )
 def test_encrypted_chained_replacement(
-    request, monkeypatch, rate_limited_openai_embedder, backend
+    request, monkeypatch, rate_limited_openai_embedder, backend, kind
 ):
-    """Move a generated index through two replacements without regenerating it."""
+    """Interrupt the second replacement and cold-open both index generations."""
     _run_vector_replacement(
         request,
         monkeypatch,
         rate_limited_openai_embedder,
         backend,
-        kind="chunked",
+        kind=kind,
         outage=False,
         chained=True,
     )
@@ -9541,6 +9578,8 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         else []
     )
     profile_probes = []
+    profile_rows = {}
+    retired_profiles = set()
     if leann:
         if not generated:
             provider.deny_requests()
@@ -9579,6 +9618,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             for i in (7, len(profile_keys) - 1)
         ]
 
+        for i in (7, len(profile_keys) - 1):
+            profile_rows[profile_keys[i]] = {"body": _leann_doc("profiles", i)["body"]}
+
     def check(voters, expected, *, initial=False):
         apis = [cluster.data_api_urls[n - 4] for n in voters]
         _assert_local_rows_at(
@@ -9586,7 +9628,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             cluster.last_metadata_snapshots[0],
             [cluster.data_urls[n - 4] for n in voters],
             topology,
-            expected,
+            expected | profile_rows,
             replay_logs=dict(
                 zip(cluster.data_urls, cluster.data_log_paths, strict=True)
             ),
@@ -9601,6 +9643,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             table,
             probes + profile_probes,
             apis=apis,
+            retired_sources=retired_profiles,
             timeout_s=180 if initial and mixed else 45,
         )
         if mixed:
@@ -9682,18 +9725,41 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
                 "profiles",
                 replicated=cluster.backend == "quepaxa",
             )
+        assert_voter_no_cleartext(replica.parent, node, markers)
         if not generated:
-            _assert_markers_absent(replica, markers)
             return []
-        pending = verify_dense_postings(
+        return verify_dense_postings(
             cluster.cli_binary,
             primary,
             owner,
             cluster.voter_primary_keyrings.get(node, ring),
             "generated",
         )
-        _assert_markers_absent(replica, markers)
-        return pending
+
+    def replace_profile(api, offline=()):
+        # Replace the same vector under a fresh identity. A stale graph can
+        # still rank the new winner first while retaining the deleted runner-up.
+        previous = profile_keys[7]
+        winner = secrets.token_hex(24)
+        row = _leann_doc("profiles", 7)
+        result = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={winner: row},
+            deletes=(previous,),
+            api_url=api,
+            offline_data=offline,
+            sync_level="full_index",
+            timeout_s=60,
+        )
+        assert result is not None and result["inserted"] == 1
+        profile_keys[7] = winner
+        profile_rows[previous] = None
+        profile_rows[winner] = {"body": row["body"]}
+        retired_profiles.add(previous)
+        profile_probes[0] = ("profiles", _leann_vector(7), winner)
+        markers.extend(embedded_markers(winner.encode()))
 
     if chained:
         (catalog_id,) = {
@@ -9835,19 +9901,24 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             current = members
             assert check(current, expected) == chunks
             assert provider.stats() == cut
-            # Make the next seal include a write served by the new voter.
-            # No embedding field is present on this independent document.
-            extra = {secrets.token_hex(24): {"title": terms[epoch + 1]}}
-            _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts=extra,
-                api_url=cluster.data_api_urls[added - 4],
-                timeout_s=60,
-            )
-            expected.update(extra)
-            markers.extend(_retained_row_markers(next(iter(extra.values()))))
+            # Each incoming voter serves a mutation without new inference.
+            # The first must survive the interrupted handoff and the second
+            # must survive a cold start with both former voters unavailable.
+            api = cluster.data_api_urls[added - 4]
+            if leann:
+                replace_profile(api)
+            else:
+                extra = {secrets.token_hex(24): {"title": terms[epoch + 1]}}
+                _batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    inserts=extra,
+                    api_url=api,
+                    timeout_s=60,
+                )
+                expected.update(extra)
+                markers.extend(_retained_row_markers(next(iter(extra.values()))))
             assert check(current, expected) == chunks
             assert provider.stats() == cut
 
@@ -9857,6 +9928,10 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             proc.wait(timeout=10)
         for node in current:
             audit(node)
+        # Retired roots can keep older graphs, transfer payloads and partial
+        # staging files even when they no longer have a serving table.
+        for node in original - current:
+            assert_voter_no_cleartext(cluster.data_volumes[node - 4], node, markers)
         if quepaxa:
             _audit_quepaxa_archives(
                 cluster,
@@ -10092,21 +10167,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         if leann:
             # Replace a graph member on the new majority. Both the offline
             # survivor and the rewrapped voters must learn the new winner.
-            winner = secrets.token_hex(24)
-            result = _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts={winner: _leann_doc("profiles", 7)},
-                deletes=(profile_keys[7],),
-                api_url=writer,
-                offline_data=offline,
-                sync_level="full_index",
-                timeout_s=60,
-            )
-            assert result is not None and result["inserted"] == 1
-            profile_probes[0] = ("profiles", _leann_vector(7), winner)
-            markers.extend(embedded_markers(winner.encode()))
+            replace_profile(writer, offline)
             updated = check(majority, docs | fresh)
             assert provider.stats() == cut
         if generated:
