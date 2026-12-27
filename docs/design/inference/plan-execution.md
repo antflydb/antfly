@@ -15656,6 +15656,165 @@ GLiDE-0.4B is a ModernBERT encoder and does not use this forward. GLiDE-27B
 - Metal past 65,536 tokens (131,072 would need about twice 65,536's 14 GB
   footprint next to the mapped weights) and GLiDE-27B were not run.
 
+## Speculative decoding drafters, 2026-12-26
+
+What each generator's publisher ships for speculative decoding, what the
+references run, and what ours does on each backend.
+
+### Inventory
+
+| Generator | Publisher's drafter | llama.cpp v1.2.0 | vLLM 0.35 | Ours today |
+| --- | --- | --- | --- | --- |
+| Gemma 4 E2B | `google/gemma-4-E2B-it-assistant` and `-qat-q4_0-unquantized-assistant` (4-layer assistant, hidden 256, ordered embeddings over 2,048 centroids) | `--spec-type draft-mtp` with the assistant converted to GGUF (`convert_hf_to_gguf.py`, `Gemma4AssistantModel`); full head, the centroid screen is dropped | `gemma4_mtp` (keeps the centroid screen) | Metal and CUDA, non-plan (`speculative` region, dedicated verify runtime) |
+| Gemma 4 E4B | `google/gemma-4-E4B-it-assistant`, QAT variant (same shape) | same | same | same |
+| Gemma 4 26B-A4B | `google/gemma-4-26B-A4B-it-assistant`, QAT variant (hidden 1,024, no ordered embeddings) | same | same | Neither backend drafts: Metal turns it off (`a4b_metal_speculative_verify_unqualified`), CUDA refuses the request (KV budget, below) |
+| Gemma 4 31B, 12B | `-assistant` checkpoints exist | same | same | Not run: no 31B or 12B target in the model store |
+| DiffusionGemma | none (block diffusion, not autoregressive) | n/a | n/a | n/a |
+| Inkling 2 | DSpark drafter (`mtp.safetensors`) | `draft-dspark` | | Owned by another agent; not touched here |
+| Qwen4 35B-A3B | one MTP layer in the safetensors (`mtp_num_hidden_layers: 1`); the ggml-org Q4_K_M GGUF drops it | `qwen4exp` has nextn tensors (needs a GGUF that keeps them) | `Qwen4ExpMTP` | Prompt lookup only; no MTP |
+| Qwen3 0.6B | none | `draft-simple` needs a smaller Qwen3 (0.6B is the smallest) | | Prompt lookup only |
+| LightOnOCR-3 0.8B/4B | none shipped (`mtp_num_hidden_layers: 0`); community Ashain/LightOnOCR-3-0.8B-W8A16-MTP (one layer, KL-distilled from Qwen3.5-0.8B's MTP) and prithivMLmods `-MTP-Repacked` GGUFs | `draft-mtp` with the repacked GGUFs | `qwen3_5_mtp` | Owned by the `plan-2106-locrmtp` agent |
+
+Checkpoints added to the store (sha256 checked against the Hub's LFS
+ids): the E2B and E4B QAT assistants on glowworm, wolfspider and the
+laptop, the A4B QAT assistant on wolfspider; BF16 GGUF conversions of all
+three next to them as `<repo>-bf16-gguf` on glowworm and wolfspider.
+
+### The ordered-embedding head as a tile description
+
+The E2B and E4B assistants pick their draft token from 32 of 2,048 token
+clusters. Metal ran this through a hand-written fixed library (four
+`mtp_*` kernels, two opt-in switches, a host token read); CUDA through six
+`gemma4_mtp_*` selectors in the selection family. Both are replaced by
+`zig/lib/tile/src/cluster_screened_argmax.zig`, one description for Metal
+and CUDA reached through a new top-level entry,
+`ComputeBackend.clusterScreenedArgmaxTensor`, which returns the token as a
+device tensor and is deferrable under a plan (d371be4d86).
+
+Checked on the E2B assistant's real weights (BF16 head 262,144 x 256 and
+centroids), four random hidden rows: the CPU reference, Metal (M4 Max) and
+CUDA (GB10) give the same token, the same cluster ids and the same 2,048
+centroid scores bit for bit. Cost: 30 µs on Metal (back to back), 19 µs on
+CUDA, against reading the whole 128 MiB head each draft step (about 0.33
+ms on the M4 Max and 0.5 ms on the GB10 at full bandwidth, inferred). The
+screen stays opt-in (`ANTFLY_GEMMA4_MTP_ENABLE_MASKED_EMBEDDING=1`) until
+the draft round is fixed (below); turning it on changes only which token
+is drafted, never the output.
+
+### Ours against llama.cpp
+
+Greedy, 256 tokens with `--ignore-eos`, the chat template, short prompt
+(31 tokens) and long prompt (18,291 tokens). Ours: the `generate` CLI,
+ReleaseFast, branch head 727b523324 (before the screen change),
+`--speculation-policy force`. llama.cpp: `llama-server -fa on -c 32768`,
+`--spec-type draft-mtp --spec-draft-n-max k`. Decode tokens/s; acceptance
+is accepted over drafted. Every row of ours is the non-plan path: no
+Gemma 4 speculative round runs under a plan.
+
+#### CUDA (GB10)
+
+The GPU was shared with other agents' runs; E2B's greedy rows varied
+(90-126 tok/s short, 47-97 long between back-to-back runs), E4B's and
+A4B's did not. Medians of two (ours) or three (llama.cpp) requests.
+
+| Model, prompt | Ours greedy | Ours MTP k=2 / 3 / 4 | Ours acceptance k=2 / 3 / 4 | llama.cpp greedy | llama.cpp MTP k=2 / 3 / 4 | llama.cpp acceptance k=2 / 3 / 4 |
+| --- | ---: | --- | --- | ---: | --- | --- |
+| E2B, 31 | 108 (90-126) | 27.8 / 27.5 / 20.6 | 0.31 / 0.23 / 0.18 | 116.8 | 164.8 / 170.0 / 148.9 | 0.46 / 0.37 / 0.29 |
+| E2B, 18,291 | 72 (47-97) | 19.8 / 16.6 / 22.5 | 0.35 / 0.26 / 0.20 | 100.6 | 177.4 / 203.2 / 200.4 | 0.72 / 0.69 / 0.59 |
+| E4B, 31 | 68.3 | 23.2 / 22.6 / 21.9 | 0.32 / 0.24 / 0.20 | 67.8 | 115.2 / 115.5 / 115.5 | 0.54 / 0.40 / 0.33 |
+| E4B, 18,291 | 59.8 | 18.2 / 18.9 / 18.4 | 0.41 / 0.33 / 0.26 | 57.1 | 111.6 / 126.8 / 119.2 | 0.71 / 0.66 / 0.50 |
+| A4B, 31 | 80.0 | refused (KV budget) | | 77.0 | 89.9 / 89.5 / 77.1 | 0.64 / 0.60 / 0.47 |
+| A4B, 18,291 | 67.2 | refused (KV budget) | | 63.5 | 91.4 / 94.8 / 95.6 | 0.89 / 0.85 / 0.81 |
+
+Memory with the assistant: ours (process maximum RSS, unified memory) E2B
+2,670 → 2,734 MB, E4B 3,261 → 3,261 MB; llama.cpp (nvidia-smi process
+memory) E2B 1,951 → 2,102 MiB, E4B 3,713 → 3,864 MiB, A4B 15,177 → 15,980
+MiB.
+
+Token equality, CUDA: ours, E2B 64 tokens, the speculative ids leave the
+greedy ids at token 8 (below). llama.cpp's speculative text differs from
+its greedy text on E2B (both prompts) and E4B (both prompts, except k=4
+long).
+
+#### Metal (wolfspider, M4 Max)
+
+| Model, prompt | Ours greedy | Ours MTP k=2 / 3 / 4 | Ours acceptance k=2 / 3 / 4 | llama.cpp greedy | llama.cpp MTP k=2 / 3 / 4 | llama.cpp acceptance k=2 / 3 / 4 |
+| --- | ---: | --- | --- | ---: | --- | --- |
+| E2B, 31 | 160.6 | 76.0 / 71.0 / 61.4 | 0.47 / 0.39 / 0.33 | 147.4 | 170.6 / 169.1 / 156.3 | 0.46 / 0.37 / 0.30 |
+| E2B, 18,291 | 134.3 | did not finish in 10.5 and 20 min (k=2, k=3) | | 122.6 | 158.5 / 168.3 / 162.4 | 0.72 / 0.69 / 0.59 |
+| E4B, 31 | 89.4 | 53.9 / 49.2 / 46.7 | 0.44 / 0.40 / 0.34 | 85.9 | 128.4 / 126.2 / 124.8 | 0.58 / 0.43 / 0.36 |
+| E4B, 18,291 | 79.7 | did not finish in 11 min (k=3) | | 75.4 | 110.2 / 113.8 / 113.2 | 0.67 / 0.59 / 0.51 |
+| A4B, 31 | 101.1 | off: `a4b_metal_speculative_verify_unqualified` (76.0 / 76.8 tok/s, nothing drafted) | | 105.2 | 111.9 / 108.8 / 99.5 | 0.64 / 0.58 / 0.50 |
+| A4B, 18,291 | 84.5 | refused (KV budget, 13.7 GB against 7.2 GB) | | 85.5 | 100.6 / 100.2 / 97.8 | 0.88 / 0.81 / 0.75 |
+
+Memory with the assistant: ours (peak footprint) E2B 894 → 1,214 MB, E4B
+1,114 → 1,437 MB, A4B 810 → 907 MB; llama.cpp (peak RSS, which counts the
+mapped GGUF) E2B 3,828 → 4,088 MB, E4B 5,996 → 6,260 MB, A4B 15,844 →
+16,777 MB.
+
+Token equality, Metal: ours, the speculative ids equal the greedy ids in
+every finished row (E2B and E4B, k=2 to 4, short prompt; hashes 5aa9f64b
+and 98eb6ced). llama.cpp's speculative text equals its greedy text except
+E2B short and A4B long k=3.
+
+### What failed
+
+- **CUDA: speculative output differs from greedy.** E2B, 64 tokens: the
+  speculative token ids leave the non-speculative ones at token 8. The
+  verify forward runs three rows through the prefill-shaped kernels while
+  greedy decode runs the one-row kernels, so a near tie resolves
+  differently. llama.cpp's speculative output also differs from its own
+  greedy output on E2B and E4B (text hashes in the table). Metal's
+  speculative ids equal its greedy ids in every row measured.
+- **CUDA: the round costs three to four decode steps.** E2B, k=2, 32
+  rounds (`ANTFLY_GEMMA4_MTP_PROFILE=1`): verify 31 ms a round (995 ms),
+  the hidden-state materialization forward 10.8 ms a round (344 ms), 64
+  draft steps 3.2 ms each (assistant 2.2 ms, head 1.0 ms), against 8.2 ms
+  for a greedy step. Verify takes no graph replay
+  (`mtp_graph_replay=disabled_unsafe`) and every round pays a separate
+  forward for the hidden state of the accepted row
+  (`commit_forwards_required=32`).
+- **A4B with its assistant is refused on both backends** at 256 generated
+  tokens (measured): the KV reservation is 9,122,611,200 bytes against the
+  CUDA load plan's 8 GiB `workspace_kv` (31-token prompt), and 13,683,916,800
+  against Metal's 7,247,757,312 `kv_total` (18,291 tokens). A 4-token
+  request with the assistant loads on CUDA. Inferred cause: a draft model
+  turns off the split sliding-window ring (`decoder_storage.cudaWindowEligible`
+  rejects `request.draft` and `request.speculation`), so the sliding layers
+  reserve full history. The assistant reads only the
+  last sliding layer's window and the global layers, so a ring with `k + 1`
+  rows of margin would serve it; not changed (inferred, not tested). On
+  Metal the short request loads but the round is gated off
+  (`a4b_metal_speculative_verify_unqualified`), yet the request decodes
+  25% slower than without the assistant (76 against 101 tok/s), nothing
+  drafted. Inferred: a loaded draft model takes the target off its usual
+  decode route (the CLI's live whole-model route requires
+  `draft_model == null`).
+- **Metal at 18,291 tokens: one speculative request did not finish in 10
+  minutes** (the greedy request takes about 11 s). A sample shows the main
+  thread waiting on `antfly_metal_decode_runtime_attention_paged_slot_device`
+  command buffers: the assistant's and verify's attention over the long
+  cache run a synchronous paged kernel per call.
+
+### Not done
+
+- Draft and verify as planned steps. The planned Gemma 4 step
+  (`ANTFLY_GPT_PLAIN_KV=1`) runs one row; a verify step needs `k + 1` rows
+  over the plain KV views (`PlainKvCache.attend` already takes several
+  query rows) whose per-row arithmetic equals the one-row step's, so
+  greedy and speculative output agree. The draft forward runs on the
+  assistant's own backend and reads the target's KV; under a plan that
+  needs the target's views adopted as foreign tensors in the draft plan.
+  Both are designed, not written.
+- Qwen4 MTP (needs a GGUF or safetensors path that keeps `mtp.*`),
+  Gemma 4 31B and 12B (no target checkpoints in the store), Qwen3 draft
+  model (no smaller Qwen3).
+- vLLM speculative rows: vLLM supports `gemma4_mtp`, but needs the BF16
+  targets (`google/gemma-4-E2B-it` etc.), which are not in the store.
+- The CUDA screen kernels are in the source and the artifact source; the
+  portable PTX and fatbin are regenerated on glowworm, then the screen is
+  measured in situ on both backends.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
