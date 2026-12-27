@@ -33262,13 +33262,13 @@ pub const ApiHttpServer = struct {
             break :blk try artifact_reprocess_jobs.ModelChange.stillInstalled(self.alloc, table.indexes_json, artifact_name, binding);
         } else true;
         const begin = try self.artifact_reprocess_job_store.beginAdvance(self.alloc, state);
-        defer self.alloc.free(begin.encoded);
+        defer begin.deinit(self.alloc);
         var parsed_running = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, self.alloc, begin.encoded, .{ .ignore_unknown_fields = true }) catch {
             return try publicOperationTextResponse(self.alloc, 500, "invalid job state");
         };
         defer parsed_running.deinit();
         const running_state = parsed_running.value;
-        if (!begin.started) {
+        if (!begin.started()) {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, if (artifact_reprocess_jobs.isTerminalPhase(running_state.phase)) 200 else 202, begin.encoded);
         }
 
