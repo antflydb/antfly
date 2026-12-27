@@ -37,7 +37,7 @@ behavior.
   and operator observations before retiring any key.
 - [ ] Verify required hybrid TLS on each deployed client, proxy, peer,
   object storage and KMS connection. Record negotiation and rejection results.
-- [ ] Keep AWS recovery checks available for offline testing. Defer hosted
+- [x] Keep AWS recovery checks available for offline testing. Defer hosted
   AWS runs and Colony rollout until separately authorized.
 
 ## Feature and performance coverage
@@ -2450,3 +2450,173 @@ compares ZIP size and member paths, lengths and digests across mirrors
 with identical bytes. Conflicting mirrors block the retirement manifest.
 These local checks do not establish hosted identity, retention or TLS
 behavior.
+
+## December 27 recovery and access checks
+
+All packaged cases in this section ran on macOS arm64 with disposable
+APFS storage. Both CLI builds used Zig 0.17.0 Debug, `-Dstrip=true`,
+`-Dmetal=false`, `-Dcuda=false` and one build job. The hexadecimal
+prefixes identify the SHA-256 of the executable. The test changes and
+their commits are listed separately.
+
+### Voter and key changes
+
+- The `443c7f4d3a3c` CLI passed the four relational index merge cases
+  covering Raft and QuePaxa with three and five voters. Both rolling
+  catalog rotations at `c9edf7038f` also passed. Each checked three
+  voters, six protected directory roots, and nine envelopes, including
+  separate account keys, predecessor rejection and cold majority reads.
+- The `851b5cb105d7` CLI passed the chained mixed-index Raft replacement.
+  The QuePaxa lost-volume case reached the audit, then a serving voter
+  advanced its application checkpoint during publication. At `7f84546667`
+  the drill preserves the rejected output, resamples the full fleet from
+  the last acknowledged checkpoint and writes to a fresh path. It never
+  uses the rejected file to resume. The full mixed cold recovery passed
+  in 420 seconds. QuePaxa chained replacement on this binary timed out
+  reading the generated vector after handoff. A lost-volume pass alone
+  does not establish chained replacement.
+
+### Query and proof boundaries
+
+- The three-group graph traversal and MATCH cases at `c717b80946` passed
+  on both consensus engines. The `851b5cb105d7` CLI passed all five
+  managed-grant tests, including shared and separate relational roles,
+  and all three standby promotion cases for ranked graph results, context
+  vectors and artifact sources. The tests at `0c40f4255d` exercised role
+  changes during buffered and streaming generation on Raft, QuePaxa and
+  encrypted volume storage. All three cases rejected in-flight answers
+  after a membership change, even when access returned before delivery.
+  An unaffected reader continued to see the same ranked hit.
+- Fresh enrollment at `3d4502b82b` and `410d6de6e4` requires an ML-DSA-87
+  verifier fingerprint. Status lookups still accept released identities.
+  The OpenAPI contract tests, generated Zig checks and focused Go SDK
+  tests passed. These checks use the repository clients.
+
+### Retirement and external inventories
+
+With the `851b5cb105d7` CLI and local embedded library, the verifier,
+managed lifecycle and rolling recovery suites passed 2,899 tests at
+`7f84546667`. They include policy changes between inventory reads,
+interrupted rewrap and recovery after a lost publication reply.
+At `0a4ed1924c` the provider and retirement suites passed 3,213 tests
+and 278 subtests. The two runs overlap. They cover GCS bucket recreation,
+object generation and deletion chronology, native mirrors, S3 versions
+and conflicting KMS targets using local fixtures. They provide no
+evidence about hosted credentials, deployed TLS sessions or production
+retention policies.
+
+### Protected graph generations and replay
+
+In the macOS arm64 stripped Debug tests at `7407b18adc`, all 103 server
+database and 53 LEANN storage cases passed. The graph accepts committed
+source bindings during shadow installation. The installed graph cannot
+issue a projection certificate until the replicated record covers those
+bindings. The tests exercise restart, rejection after an unjournaled
+source change, and a second vector committed after activation. A proof of
+historical graph coverage alone grants no provenance to a source vector
+that predates activation.
+
+At `c47fdb6adc` three focused tests verified a single graph publication
+per completed replay window, pinning of native files, and writer identity
+on both sides of a mode change. The native and Python scanners require
+`leann.store` to authenticate as writer 0 and `leann.replica` as writer 1.
+A rename cannot change this identity. The inventory and retained-key suites
+passed 1,084 tests with the `584bcbec7840` CLI and local embedded library.
+That CLI predates the native scanner change. The Zig tests used the new
+scanner directly.
+
+### Rolling recovery and transport
+
+At `cbaa81359f`, 4,149 packaged and offline tests passed across retirement,
+managed lifecycle, rolling recovery, frozen inventory and retained backups.
+They used the `584bcbec7840` CLI. A restart now requires two fresh roster
+observations around the mounted-file and approval checks. Controller and
+disk positions advance independently but must agree at each common
+QuePaxa prefix. A split's temporary index tree remains a dependency of
+its table directory key even if the split was interrupted.
+
+The local and offline transport suites and simulated AWS checks passed
+842 tests and 278 subtests at `b1f22846c4`, using the `851b5cb105d7` CLI.
+The transport verifier rejects different ML-DSA parameter sets claimed
+for one pinned public key, including across client, server and active
+issuer roles. The 16 direct replica protection cases at `51a2241741`
+exercise the shared admission rules for Raft and QuePaxa metadata.
+The 108 runtime boundary tests at `528986b8c4` include the local shuffle
+worker routing signal. The latter two runs used Zig 0.17.0 Debug with
+`-fstrip`. They did not exercise a deployed transport or a live cluster.
+
+### Protected repair, retained generations and activation
+
+These runs used Zig 0.17.0 Debug, stripped, one job per Mac, with Metal
+and CUDA disabled. The second arm64 host also used `-Dcpu=baseline`.
+Counts for different filters overlap.
+
+- At `22f7fb13aa` an empty, clean text or LEANN checkpoint waits for
+  the first replay. A document predating the journal still requires a
+  verified rebuild. At `74c32dcbbc`, a receiver can finish ordered
+  completions independently for each document and producer pass. A
+  receipt grants no authority for a different digest. The tests also
+  read an older shared receipt and check atomic removal after discharge.
+- At `57254de187` the index owner must supply an enrolled, named scope
+  before opening text, sparse, HBC or LEANN storage. The primary change
+  journal has a fixed name. The filtered linked storage run passed 243
+  local and six server cases, including cancellation, restart, historical
+  replay and both graph writer roles.
+- At `474ff86789` a native restore retry checks the exact generation,
+  source sequence, index config and posting authority. The v1 pointer
+  written during construction cannot certify a v2 generation. The
+  focused run passed 21 cases including interrupted publication in both
+  directions, encrypted reopen and a released LEANN wrapper.
+- At `311aa61fe7` an idle encrypted shadow streams its candidate graph
+  to a private atomic writer before blocking the live index. Publication
+  rechecks the source, replay sequence, prior graph and intended seal.
+  A later replay discards the candidate and publishes the updated graph.
+  The LEANN run passed 96 local and seven linked cases. The server
+  integration run passed 104 cases, including historical encrypted
+  full-text and both LEANN roles. These assertions establish which
+  publication path ran. They do not measure its latency.
+
+### Live reads and replacement drills
+
+The `584bcbec7840` CLI and the active-generation checks at `6ff5840a9e`
+passed the Raft mixed chained replacement and the QuePaxa mixed cold
+lost-volume case. The graph check authenticates the pointer, the selected
+generation and its writer role. The QuePaxa chained case failed during
+coverage polling. With `0c75117eea23` it reached the generated index read
+after replacement and timed out. Both builds predate the independent
+completion receipts.
+
+The tests at `5f63aee01e` passed two encrypted distributed shuffle cases
+on `0c75117eea23`. They changed the right-side grants twice and checked
+exact matches and an unaffected reader over 80 orders. Three grouped
+search cases on `584bcbec7840` exercised revocation during reranking on
+Raft and both QuePaxa fixtures. A new request after regrant had to
+return the expected passage.
+
+### Proof policy and lifecycle checks
+
+At `e26899c89c` all 62 managed proof tests passed. The replacement
+fixture uses signed three-voter cohorts with one new member and three
+cold reopens. It requires fresh votes from surviving members, rejects
+the departed verifier, and checks the durable floor and receipt cleanup.
+This is a store-level simulation. Managed cohorts have no public live
+roster-change command. Replacing a failed disk for the same voter does
+not establish a change of signing membership.
+
+At `dd2f50c97f` the native activation and metadata scope tests passed
+five and 82 cases respectively, including the exact hybrid predecessor
+after a lost reply, a pending restart cursor, and the distinction between
+historical restore replay and fresh submission. Native provision files
+first appeared in `d27f72234f` and are absent from the v0.3.10, v0.3.11
+and v0.3.12 release trees.
+
+The `584bcbec7840` CLI and local embedded library passed 319 lifecycle
+tests at `d9d243732f` and 2,632 provider and retirement tests at
+`4f11b23b42`. A migration confirms catalog visibility after checking
+the active generation, and completed operations reject cancellation.
+GCS, S3 and kind apply shared checks to archive and Lite key claims.
+At `38e246dc11` stopped restore siblings retain their WAL and index
+dependencies even while live peers advance. The corresponding inventory,
+recovery and architecture run on `0c75117eea23` with the local library
+passed 2,308 tests and 924 subtests. Cloud provider results in this
+section use offline fixtures.
