@@ -138,6 +138,10 @@ def replica_coverage(snapshot, groups):
             indexes = {}
             for index in status.get("indexes", []):
                 if index.get("name") in ("counts", "replacement_counts"):
+                    if index["name"] in indexes:
+                        # Two generation reports cannot prove which one serves.
+                        indexes[index["name"]] = {}
+                        continue
                     indexes[index["name"]] = {
                         key: value
                         for key, value in index.items()
@@ -165,7 +169,12 @@ def replacements_ready(snapshot, voters, floors):
     # while the serving replacement is still being built.
     expected = {(node, group) for group, nodes in voters.items() for node in nodes}
     seen = set()
-    if not expected or floors.keys() != voters.keys():
+    if (
+        not expected
+        or floors.keys() != voters.keys()
+        or any(not nodes for nodes in voters.values())
+        or any(type(floor) is not int or floor < 0 for floor in floors.values())
+    ):
         return False
     for key, entries in replica_coverage(snapshot, voters):
         if key not in expected:
@@ -178,7 +187,9 @@ def replacements_ready(snapshot, voters, floors):
         if (
             state.get("backfill_active") is not False
             or state.get("replay_catch_up_required") is not False
+            or state.get("complete", True) is not True
             or type(applied) is not int
+            or type(state.get("replay_target_sequence")) is not int
             or applied < floors[key[1]]
             or applied != state.get("replay_target_sequence")
         ):
@@ -215,6 +226,15 @@ def test_replacement_requires_all_voters_and_their_own_statement_floor():
     assert not ready(store(6, 42, 7))
     assert not ready(store(6, 42, 8, replay_target_sequence=9))
     assert not ready(store(6, 42, 8, replay_catch_up_required=True))
+    assert not ready(store(6, 42, 8, complete=False))
+    duplicate = store(6, 42, 8)
+    duplicate["runtime_statuses"][0]["indexes"] *= 2
+    assert not ready(duplicate)
+    one = dict(stores=[store(6, 42, 1, replay_target_sequence=True)])
+    assert not replacements_ready(one, {42: {6}}, {42: 1})
+    one = dict(stores=[store(6, 42, 1)])
+    assert not replacements_ready(one, {42: {6}}, {42: True})
+    assert not replacements_ready(one, {42: {6}, 43: set()}, {42: 1, 43: 1})
 
 
 def report_recovery_work(cluster):
@@ -244,6 +264,7 @@ def test_pending_indexed_seed_preserves_delivery_evidence(tmp_path, capsys):
 
     path = tmp_path / "owner.log"
     path.write_text(
+        "transaction resolution failed group_id=19011 err=CatalogRoutingSnapshotTimeout mapped=DeadlineExceeded\n"
         '{"event":"slow_operation","operation":"transaction_commit",'
         '"wall_ns":600,"commit":{"delivery_projection_ns":513},'
         '"body":"private-body"}\n'
@@ -257,6 +278,8 @@ def test_pending_indexed_seed_preserves_delivery_evidence(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "indexed seed failed" in output
     assert "commit_delivery_projection_ns': 513" in output
+    assert "resolution_CatalogRoutingSnapshotTimeout" in output
+    assert "group_id=19011" not in output
     assert "private-body" not in output
     reply.status_code = 201
     reply._content = b'{"status":"committed"}'

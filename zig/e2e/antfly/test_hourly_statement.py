@@ -829,6 +829,25 @@ def test_slow_storage_turns_separate_projection_and_native():
     ) == {"projection": (2, 501), "native": (1, 701)}
 
 
+def test_delivery_diagnostics_keep_ambiguity_separate_from_deadlines():
+    prefix = "warning: transaction resolution failed group_id=17 err="
+    assert admission_wait_counts(
+        [
+            prefix + "CatalogRoutingSnapshotTimeout mapped=DeadlineExceeded\r\n",
+            prefix + "Timeout mapped=DeadlineExceeded",
+            prefix + "RaftBatchWriteOutcomeUnknown mapped=RaftBatchWriteOutcomeUnknown",
+            prefix + "PrivateFailure mapped=Internal",
+            prefix + "Timeout mapped=DeadlineExceeded body=private",
+            prefix + "Other mapped=PrivateFailure",
+        ]
+    ) == {
+        "resolution_CatalogRoutingSnapshotTimeout": 1,
+        "resolution_Timeout": 1,
+        "resolution_outcome_unknown": 1,
+        "resolution_unclassified": 1,
+    }
+
+
 def test_recovery_trace_counts_only_known_stages():
     assert admission_wait_counts(
         [
@@ -924,6 +943,26 @@ def admission_wait_counts(lines):
                 counts["apply_budget_below_ms"] += 1
             if " backlog_available=false" in line:
                 counts["apply_backlog_unavailable"] += 1
+        # Resolution warnings may have a logger prefix. Count only known
+        # categories, never a group ID, transaction identifier or raw payload.
+        if "transaction resolution failed " in line:
+            resolution = re.search(
+                r"transaction resolution failed group_id=[0-9]{1,20} "
+                r"err=([A-Za-z0-9_]{1,96}) mapped=(DeadlineExceeded|RaftBatchWriteOutcomeUnknown|Internal)$",
+                line.rstrip("\r\n"),
+            )
+            if resolution:
+                cause, mapped = resolution.groups()
+                if mapped == "DeadlineExceeded" and cause in {
+                    "DeadlineExceeded",
+                    "Timeout",
+                    "CatalogRoutingSnapshotTimeout",
+                }:
+                    counts["resolution_" + cause] += 1
+                elif mapped == "RaftBatchWriteOutcomeUnknown" and cause == mapped:
+                    counts["resolution_outcome_unknown"] += 1
+                else:
+                    counts["resolution_unclassified"] += 1
         if line.startswith("statement_recovery "):
             stage = re.fullmatch(
                 r"statement_recovery phase=(?:begun|prepared|committed|aborted) "
