@@ -9556,6 +9556,10 @@ pub const KernelModule = struct {
     pub fn launchFlashRows(self: *KernelModule, comptime desc: tile_attention.Attention, function: driver_mod.CUfunction, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize) driver_mod.Error!void {
         _ = self;
         const row = try toU32(heads * 64);
+        // The tile reads K/V as float4 and Q/output pairs as float2.
+        if (comptime desc.schedule.matrix_tile.vector == 4) {
+            if ((q.ptr | k.ptr | v.ptr | dst.ptr) % 16 != 0) return error.InvalidCudaState;
+        }
         var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = 0.125 };
         const geometry = tile_attention.launch(desc, p);
         var q_ptr = q.ptr;

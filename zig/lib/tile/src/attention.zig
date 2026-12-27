@@ -219,6 +219,11 @@ pub const QueryTile = struct {
     queries: u32 = 8,
     key_tile: u32 = 32,
     max_keys: u32 = 256,
+    /// Nonzero: the kernel serves exactly this many keys (a multiple of
+    /// `key_tile`, at most `max_keys`) and returns for any other length, so
+    /// its key loops have constant trip counts, as the original fixed-length
+    /// kernels did.
+    fixed_keys: u32 = 0,
 };
 
 /// `shared`: WMMA (CUDA) or simdgroup matrices (Metal) with the output tile
@@ -247,6 +252,11 @@ pub const MatrixTile = struct {
     warps: u32 = 8,
     skew: u32 = 8,
     accumulate: MatrixAccumulate = .shared,
+    /// F32 elements per global access in a `warp_rows` tile: 1, or 4 (K/V
+    /// staged as `float4`, query pairs and output pairs as `float2`). Width 4
+    /// needs F32 Q/K/V, a head width divisible by 4, 16-byte aligned buffers
+    /// and leading dimensions divisible by 4; the values are unchanged.
+    vector: u32 = 1,
 };
 
 pub const Schedule = union(enum) {
@@ -346,6 +356,9 @@ pub const ValidationError = error{
     /// `Dot.lanes = .strided` serves the row-block warp dot, with the scale
     /// on the score.
     StridedLanes,
+    /// `MatrixTile.vector = 4` is a `warp_rows` tile over F32 Q/K/V with a
+    /// head width divisible by 4.
+    MatrixVector,
     OptionalBias,
     FragmentsShape,
     WarpRowsShape,
@@ -361,6 +374,11 @@ pub fn validate(att: Attention) ValidationError!void {
     if (att.mask.ragged and att.layout != .token_major) return error.RaggedLayout;
     if (att.mask.query_padding and att.mask.key_padding == null) return error.QueryPaddingWithoutMask;
     if (att.key_order == .columns and att.layout != .head_major) return error.KeyColumnsLayout;
+    if (att.schedule == .matrix_tile and att.schedule.matrix_tile.vector != 1) {
+        const m = att.schedule.matrix_tile;
+        const f32_io = att.storage.q == .f32 and att.storage.k == .f32 and att.storage.v == .f32;
+        if (m.vector != 4 or m.accumulate != .warp_rows or !f32_io or att.head_dim % 4 != 0) return error.MatrixVector;
+    }
     if (att.dot.lanes == .strided) {
         const row_warp = att.schedule == .row_block and att.schedule.row_block.dot == .warp_per_key;
         if (!row_warp or att.scale.apply == .query or att.dot.accumulate == .separate_rn) return error.StridedLanes;
@@ -384,6 +402,7 @@ pub fn validate(att: Attention) ValidationError!void {
         },
         .query_tile => |t| {
             if (t.queries == 0 or t.queries > 32 or t.key_tile == 0 or t.max_keys == 0) return error.QueryTileShape;
+            if (t.fixed_keys != 0 and (t.fixed_keys % t.key_tile != 0 or t.fixed_keys > t.max_keys)) return error.QueryTileShape;
             if (att.split != null) return error.QueryTileSplit;
             if (att.softmax.reduce == .tree and (att.softmax.tree_threads < 32 or att.softmax.tree_threads % 32 != 0 or !std.math.isPowerOfTwo(att.softmax.tree_threads))) return error.TreeThreads;
         },

@@ -222,7 +222,7 @@ pub const exact_rows: attention.Attention = .{
 pub fn exactQueryTile(comptime queries: u32) attention.Attention {
     var d = exact_rows;
     d.name = @import("std").fmt.comptimePrint("antfly_attention_exact_query_tile{d}_f32_d64", .{queries});
-    d.schedule = .{ .query_tile = .{ .queries = queries, .key_tile = 32, .max_keys = 256 } };
+    d.schedule = .{ .query_tile = .{ .queries = queries, .key_tile = 32, .max_keys = 256, .fixed_keys = 256 } };
     return d;
 }
 
@@ -273,7 +273,7 @@ pub fn flashRows(comptime warps: u32) attention.Attention {
     return .{
         .name = @import("std").fmt.comptimePrint("antfly_attention_flash_rows_f16_d64_w{d}", .{warps}),
         .head_dim = 64,
-        .schedule = .{ .matrix_tile = .{ .query_rows = 16 * warps, .key_cols = 64, .warps = warps, .skew = 8, .accumulate = .warp_rows } },
+        .schedule = .{ .matrix_tile = .{ .query_rows = 16 * warps, .key_cols = 64, .warps = warps, .skew = 8, .accumulate = .warp_rows, .vector = 4 } },
         .storage = .{ .operand = .f16, .probabilities = .f16 },
         .mask = .{ .causal = .none },
         .scale = .{ .source = .param, .apply = .query },

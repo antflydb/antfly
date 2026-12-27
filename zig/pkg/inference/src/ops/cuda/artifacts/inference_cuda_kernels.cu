@@ -21197,8 +21197,9 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_exact_query_t
     const unsigned int i = tg.x * 8u + sg;
     if (h >= p.heads || b >= p.batch) return;
     const unsigned int g = h;
+    if (p.tk != 256u) return;
     const unsigned int q_len = p.tq;
-    const unsigned int k_len = p.tk;
+    const unsigned int k_len = 256u;
     (void)g; (void)k_len;
     if (k_len > 256u) return;
     const bool row_live = i < q_len;
@@ -21219,7 +21220,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_exact_query_t
             tile[n][c] = key < k_len ? k[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
         }
         __syncthreads();
-        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+        #pragma unroll
+        for (unsigned int n = 0u; n < 32u; ++n) {
             const unsigned int j = key_start + n;
             float part = 0.0f;
             part = __fmul_rn(qv[0], tile[n][lane + 0u]);
@@ -21261,7 +21263,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_exact_query_t
             tile[n][c] = key < k_len ? v[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
         }
         __syncthreads();
-        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+        #pragma unroll
+        for (unsigned int n = 0u; n < 32u; ++n) {
             const float w = scores[sg][key_start + n];
             acc[0] += w * tile[n][lane + 0u];
             acc[1] += w * tile[n][lane + 32u];
@@ -21293,8 +21296,9 @@ extern "C" __global__ void __launch_bounds__(512) antfly_attention_exact_query_t
     const unsigned int i = tg.x * 16u + sg;
     if (h >= p.heads || b >= p.batch) return;
     const unsigned int g = h;
+    if (p.tk != 256u) return;
     const unsigned int q_len = p.tq;
-    const unsigned int k_len = p.tk;
+    const unsigned int k_len = 256u;
     (void)g; (void)k_len;
     if (k_len > 256u) return;
     const bool row_live = i < q_len;
@@ -21315,7 +21319,8 @@ extern "C" __global__ void __launch_bounds__(512) antfly_attention_exact_query_t
             tile[n][c] = key < k_len ? k[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
         }
         __syncthreads();
-        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+        #pragma unroll
+        for (unsigned int n = 0u; n < 32u; ++n) {
             const unsigned int j = key_start + n;
             float part = 0.0f;
             part = __fmul_rn(qv[0], tile[n][lane + 0u]);
@@ -21357,7 +21362,8 @@ extern "C" __global__ void __launch_bounds__(512) antfly_attention_exact_query_t
             tile[n][c] = key < k_len ? v[((b * p.heads + g) * p.tk + key) * 64u + c] : 0.0f;
         }
         __syncthreads();
-        for (unsigned int n = 0u; n < 32u && key_start + n < k_len; ++n) {
+        #pragma unroll
+        for (unsigned int n = 0u; n < 32u; ++n) {
             const float w = scores[sg][key_start + n];
             acc[0] += w * tile[n][lane + 0u];
             acc[1] += w * tile[n][lane + 32u];
@@ -22132,22 +22138,38 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f1
     unsigned int qa[4][4];
     {
         __half2 pair;
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair); }
     }
     float o[8][4];
     #pragma unroll
@@ -22157,12 +22179,20 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f1
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 4096u; i += 128u) {
-            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
+        for (unsigned int i = tid; i < 1024u; i += 128u) {
+            const unsigned int row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
             const bool ok = key < k_len;
-            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
-            ks[row * 72u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
+            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (ok) {
+                kv = *reinterpret_cast<const float4 *>(k + (b * p.tk + key) * p.ld_k + g * 64u + col);
+                vv = *reinterpret_cast<const float4 *>(v + (b * p.tk + key) * p.ld_v + g * 64u + col);
+            }
+            *reinterpret_cast<__half2 *>(ks + row * 72u + col) = __floats2half2_rn(kv.x, kv.y);
+            *reinterpret_cast<__half2 *>(ks + row * 72u + col + 2u) = __floats2half2_rn(kv.z, kv.w);
+            vt[(col + 0u) * 72u + row] = __float2half_rn(vv.x);
+            vt[(col + 1u) * 72u + row] = __float2half_rn(vv.y);
+            vt[(col + 2u) * 72u + row] = __float2half_rn(vv.z);
+            vt[(col + 3u) * 72u + row] = __float2half_rn(vv.w);
         }
         __syncthreads();
         float sc[8][4];
@@ -22239,10 +22269,8 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_flash_rows_f1
     #pragma unroll
     for (unsigned int n = 0u; n < 8u; ++n) {
         const unsigned int col = n * 8u + c;
-        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col] = o[n][0] * i0;
-        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col + 1u] = o[n][1] * i0;
-        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col] = o[n][2] * i1;
-        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col + 1u] = o[n][3] * i1;
+        if (r0 < q_len) *reinterpret_cast<float2 *>(out + (b * p.tq + r0) * p.ld_o + h * 64u + col) = make_float2(o[n][0] * i0, o[n][1] * i0);
+        if (r1 < q_len) *reinterpret_cast<float2 *>(out + (b * p.tq + r1) * p.ld_o + h * 64u + col) = make_float2(o[n][2] * i1, o[n][3] * i1);
     }
 #endif
 }
@@ -22281,22 +22309,38 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f1
     unsigned int qa[4][4];
     {
         __half2 pair;
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 1u)] * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 9u)] * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 1u)] * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 9u)] * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 1u)] * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 9u)] * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 1u)] * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r0 < q_len ? (q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 8u)] * p.scale) : 0.0f), (r1 < q_len ? (q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 9u)] * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (8u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (24u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (40u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? *reinterpret_cast<const float2 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (56u + c)) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair); }
     }
     float o[8][4];
     #pragma unroll
@@ -22306,12 +22350,20 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f1
     unsigned int tile_end = k_len;
     for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
         __syncthreads();
-        for (unsigned int i = tid; i < 4096u; i += 256u) {
-            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
+        for (unsigned int i = tid; i < 1024u; i += 256u) {
+            const unsigned int row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
             const bool ok = key < k_len;
-            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
-            ks[row * 72u + col] = __float2half_rn(ok ? k[k_at] : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? v[v_at] : 0.0f);
+            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (ok) {
+                kv = *reinterpret_cast<const float4 *>(k + (b * p.tk + key) * p.ld_k + g * 64u + col);
+                vv = *reinterpret_cast<const float4 *>(v + (b * p.tk + key) * p.ld_v + g * 64u + col);
+            }
+            *reinterpret_cast<__half2 *>(ks + row * 72u + col) = __floats2half2_rn(kv.x, kv.y);
+            *reinterpret_cast<__half2 *>(ks + row * 72u + col + 2u) = __floats2half2_rn(kv.z, kv.w);
+            vt[(col + 0u) * 72u + row] = __float2half_rn(vv.x);
+            vt[(col + 1u) * 72u + row] = __float2half_rn(vv.y);
+            vt[(col + 2u) * 72u + row] = __float2half_rn(vv.z);
+            vt[(col + 3u) * 72u + row] = __float2half_rn(vv.w);
         }
         __syncthreads();
         float sc[8][4];
@@ -22388,10 +22440,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_attention_flash_rows_f1
     #pragma unroll
     for (unsigned int n = 0u; n < 8u; ++n) {
         const unsigned int col = n * 8u + c;
-        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col] = o[n][0] * i0;
-        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col + 1u] = o[n][1] * i0;
-        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col] = o[n][2] * i1;
-        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col + 1u] = o[n][3] * i1;
+        if (r0 < q_len) *reinterpret_cast<float2 *>(out + (b * p.tq + r0) * p.ld_o + h * 64u + col) = make_float2(o[n][0] * i0, o[n][1] * i0);
+        if (r1 < q_len) *reinterpret_cast<float2 *>(out + (b * p.tq + r1) * p.ld_o + h * 64u + col) = make_float2(o[n][2] * i1, o[n][3] * i1);
     }
 #endif
 }

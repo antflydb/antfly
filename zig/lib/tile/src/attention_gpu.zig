@@ -370,11 +370,16 @@ fn Exprs(comptime att: Attention, comptime d: Dialect) type {
         }
 
         /// Batch lengths and the kv head.
+        fn fixedKeys() u32 {
+            return if (att.schedule == .query_tile) att.schedule.query_tile.fixed_keys else 0;
+        }
         fn prologue() []const u8 {
             const u = d.uint();
             var s: []const u8 = "    const " ++ u ++ " g = " ++ (if (att.kv_group == 1) "h" else fmt("h / {d}u", .{att.kv_group})) ++ ";\n";
             s = s ++ if (att.mask.ragged)
                 "    const " ++ u ++ " seq_begin = seq_starts[b];\n    const " ++ u ++ " q_len = seq_starts[b + 1u] - seq_begin;\n    const " ++ u ++ " k_len = q_len;\n"
+            else if (fixedKeys() != 0)
+                fmt("    if (p.tk != {d}u) return;\n    const {s} q_len = p.tq;\n    const {s} k_len = {d}u;\n", .{ fixedKeys(), u, u, fixedKeys() })
             else
                 "    const " ++ u ++ " q_len = p.tq;\n    const " ++ u ++ " k_len = p.tk;\n";
             return s ++ "    (void)g; (void)k_len;\n";
@@ -738,7 +743,9 @@ fn renderQueryTile(comptime att: Attention, comptime d: Dialect) []const u8 {
         }
     }.f;
     s = s ++ fmt("    for ({s} key_start = 0u; key_start < k_len; key_start += {d}u) {{\n", .{ u, qt.key_tile }) ++ stage(att, d, X.kValue);
-    s = s ++ fmt("        for ({s} n = 0u; n < {d}u && key_start + n < k_len; ++n) {{\n            const {s} j = key_start + n;\n", .{ u, qt.key_tile, u });
+    // Fixed key counts fill every tile: the bound is the tile alone.
+    const tile_bound = if (qt.fixed_keys != 0) "" else " && key_start + n < k_len";
+    s = s ++ fmt("        for ({s} n = 0u; n < {d}u{s}; ++n) {{\n            const {s} j = key_start + n;\n", .{ u, qt.key_tile, tile_bound, u });
     // The lane dot reads the staged tile in place of K.
     const staged = struct {
         fn f(comptime e: []const u8) []const u8 {
@@ -765,7 +772,7 @@ fn renderQueryTile(comptime att: Attention, comptime d: Dialect) []const u8 {
     s = s ++ fmt("    float acc[{d}];\n", .{X.lanes});
     for (0..X.lanes) |t| s = s ++ fmt("    acc[{d}] = 0.0f;\n", .{t});
     s = s ++ fmt("    for ({s} key_start = 0u; key_start < k_len; key_start += {d}u) {{\n", .{ u, qt.key_tile }) ++ stage(att, d, X.vValue);
-    s = s ++ fmt("        for ({s} n = 0u; n < {d}u && key_start + n < k_len; ++n) {{\n            const float w = ", .{ u, qt.key_tile }) ++ X.probability("scores[sg][key_start + n]") ++ ";\n";
+    s = s ++ fmt("        for ({s} n = 0u; n < {d}u{s}; ++n) {{\n            const float w = ", .{ u, qt.key_tile, tile_bound }) ++ X.probability("scores[sg][key_start + n]") ++ ";\n";
     for (0..X.lanes) |t| s = s ++ "            " ++ (if (X.tails) "if (" ++ X.laneOk(t) ++ ") " else "") ++ fmt("acc[{d}] += w * tile[n][lane + {d}u];\n", .{ t, 32 * t });
     s = s ++ "        }\n        " ++ d.barrier() ++ "\n    }\n    if (!row_live) return;\n";
     for (0..X.lanes) |t| s = s ++ (if (X.tails) "    if (" ++ X.laneOk(t) ++ ")\n" else "") ++ storeRows(att, d, fmt("acc[{d}]", .{t}), "row_sum", "max_score", fmt("lane + {d}u", .{32 * t}), "    ");
@@ -985,7 +992,19 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
     }.f;
     s = s ++ fmt("    unsigned int qa[{d}][4];\n", .{QS});
     s = s ++ "    {\n        __half2 pair;\n";
-    for (0..QS) |step| {
+    if (m.vector == 4) {
+        // Column pairs (c, c + 1) and (c + 8, c + 9) load as float2.
+        const scale_q = if (att.scale.apply == .query) " * " ++ X.scale() else "";
+        for (0..QS) |step| {
+            for ([_][2][]const u8{ .{ "r0", "0" }, .{ "r1", "1" }, .{ "r0", "2" }, .{ "r1", "3" } }) |e| {
+                const off: usize = if (e[1][0] == '2' or e[1][0] == '3') 8 else 0;
+                const col = fmt("({d}u + c)", .{step * 16 + off});
+                const col_ok = if (pad) " && " ++ col ++ " < " ++ X.D else "";
+                s = s ++ "        { const float2 x = " ++ e[0] ++ " < q_len" ++ col_ok ++ " ? *reinterpret_cast<const float2 *>(q + " ++ X.qIdx(e[0], col) ++ ") : make_float2(0.0f, 0.0f);\n";
+                s = s ++ fmt("          pair = __floats2half2_rn(x.x{s}, x.y{s}); qa[{d}][{s}] = *reinterpret_cast<unsigned int *>(&pair); }}\n", .{ scale_q, scale_q, step, e[1] });
+            }
+        }
+    } else for (0..QS) |step| {
         const c0 = fmt("({d}u + c)", .{step * 16});
         const c1 = fmt("({d}u + c + 1u)", .{step * 16});
         const c8 = fmt("({d}u + c + 8u)", .{step * 16});
@@ -1002,11 +1021,22 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
     if (att.mask.causal != .none) s = s ++ fmt("    if ({s} && p.q_offset + start + {d}u < tile_end) tile_end = p.q_offset + start + {d}u;\n", .{ X.causalOn(), M, M });
     if (att.mask.window) s = s ++ fmt("    if (p.window < k_len) {{\n        const unsigned int first = p.q_offset + start;\n        tile_begin = first > p.window ? ((first - p.window) / {d}u) * {d}u : 0u;\n        if (first + {d}u + p.window < tile_end) tile_end = first + {d}u + p.window;\n    }}\n", .{ KT, KT, M, M });
     s = s ++ fmt("    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += {d}u) {{\n        __syncthreads();\n", .{KT});
-    s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = i % {d}u, key = key0 + row;\n", .{ KT * DP, T, DP, DP });
-    s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
-    s = s ++ "            const unsigned int k_at = " ++ X.kIdx("key", "col") ++ ", v_at = " ++ X.vIdx("key", "col") ++ ";\n";
-    s = s ++ fmt("            ks[row * {d}u + col] = __float2half_rn(ok ? ", .{KP}) ++ d.load(att.storage.k, "k[k_at]") ++ " : 0.0f);\n";
-    s = s ++ fmt("            vt[col * {d}u + row] = __float2half_rn(ok ? ", .{VP}) ++ d.load(att.storage.v, "v[v_at]") ++ " : 0.0f);\n        }\n        __syncthreads();\n";
+    if (m.vector == 4) {
+        // Four head columns per thread: float4 loads, half2 stores (each
+        // half rounds as __float2half_rn does).
+        s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = (i % {d}u) * 4u, key = key0 + row;\n", .{ KT * DP / 4, T, DP / 4, DP / 4 });
+        s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
+        s = s ++ "            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n";
+        s = s ++ "            if (ok) {\n                kv = *reinterpret_cast<const float4 *>(k + " ++ X.kIdx("key", "col") ++ ");\n                vv = *reinterpret_cast<const float4 *>(v + " ++ X.vIdx("key", "col") ++ ");\n            }\n";
+        s = s ++ fmt("            *reinterpret_cast<__half2 *>(ks + row * {d}u + col) = __floats2half2_rn(kv.x, kv.y);\n            *reinterpret_cast<__half2 *>(ks + row * {d}u + col + 2u) = __floats2half2_rn(kv.z, kv.w);\n", .{ KP, KP });
+        s = s ++ fmt("            vt[(col + 0u) * {d}u + row] = __float2half_rn(vv.x);\n            vt[(col + 1u) * {d}u + row] = __float2half_rn(vv.y);\n            vt[(col + 2u) * {d}u + row] = __float2half_rn(vv.z);\n            vt[(col + 3u) * {d}u + row] = __float2half_rn(vv.w);\n        }}\n        __syncthreads();\n", .{ VP, VP, VP, VP });
+    } else {
+        s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = i % {d}u, key = key0 + row;\n", .{ KT * DP, T, DP, DP });
+        s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
+        s = s ++ "            const unsigned int k_at = " ++ X.kIdx("key", "col") ++ ", v_at = " ++ X.vIdx("key", "col") ++ ";\n";
+        s = s ++ fmt("            ks[row * {d}u + col] = __float2half_rn(ok ? ", .{KP}) ++ d.load(att.storage.k, "k[k_at]") ++ " : 0.0f);\n";
+        s = s ++ fmt("            vt[col * {d}u + row] = __float2half_rn(ok ? ", .{VP}) ++ d.load(att.storage.v, "v[v_at]") ++ " : 0.0f);\n        }\n        __syncthreads();\n";
+    }
     s = s ++ fmt("        float sc[{d}][4];\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;\n", .{ NS, NS });
     s = s ++ fmt("            for (unsigned int step = 0u; step < {d}u; ++step) {{\n                unsigned int frag[2];\n                const half *kp = ks + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ QS, KP });
     s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(kp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);\n";
@@ -1056,10 +1086,17 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
     s = s ++ fmt("    for (unsigned int n = 0u; n < {d}u; ++n) {{\n        const unsigned int col = n * 8u + c;\n", .{NO});
     const col_ok0 = if (pad) " && col < " ++ X.D else "";
     const col_ok1 = if (pad) " && col + 1u < " ++ X.D else "";
-    s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r0", "col") ++ "] = " ++ X.store(norm("o[n][0]", "0")) ++ ";\n";
-    s = s ++ "        if (r0 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r0", "col + 1u") ++ "] = " ++ X.store(norm("o[n][1]", "0")) ++ ";\n";
-    s = s ++ "        if (r1 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r1", "col") ++ "] = " ++ X.store(norm("o[n][2]", "1")) ++ ";\n";
-    s = s ++ "        if (r1 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r1", "col + 1u") ++ "] = " ++ X.store(norm("o[n][3]", "1")) ++ ";\n    }\n";
+    if (m.vector == 4 and att.storage.out == .f32) {
+        // Column pairs store as float2 (a pair is wholly inside or outside a
+        // head width divisible by 4).
+        s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r0", "col") ++ ") = make_float2(" ++ norm("o[n][0]", "0") ++ ", " ++ norm("o[n][1]", "0") ++ ");\n";
+        s = s ++ "        if (r1 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r1", "col") ++ ") = make_float2(" ++ norm("o[n][2]", "1") ++ ", " ++ norm("o[n][3]", "1") ++ ");\n    }\n";
+    } else {
+        s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r0", "col") ++ "] = " ++ X.store(norm("o[n][0]", "0")) ++ ";\n";
+        s = s ++ "        if (r0 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r0", "col + 1u") ++ "] = " ++ X.store(norm("o[n][1]", "0")) ++ ";\n";
+        s = s ++ "        if (r1 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r1", "col") ++ "] = " ++ X.store(norm("o[n][2]", "1")) ++ ";\n";
+        s = s ++ "        if (r1 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r1", "col + 1u") ++ "] = " ++ X.store(norm("o[n][3]", "1")) ++ ";\n    }\n";
+    }
     return s ++ "#endif\n}\n";
 }
 
