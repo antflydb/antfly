@@ -56,7 +56,7 @@ class TestProbe(unittest.TestCase):
             )
         return lines
 
-    def check(self, lines, *, release=False, transient=False):
+    def check(self, lines, *, release=False, transient=False, construction=False):
         with patch.object(
             probe,
             "transition_summary",
@@ -68,7 +68,29 @@ class TestProbe(unittest.TestCase):
                 owners=True,
                 release=release,
                 transient=transient,
+                construction=construction,
             )
+
+    def test_require_construction_slab_use_and_report_capacity_fallbacks(self):
+        def lines(peak=32768, fallbacks=0):
+            return self.records() + [
+                "memory_construction_slabs "
+                + json.dumps(dict(peak=peak, fallbacks=fallbacks))
+            ]
+
+        result = self.check(lines(fallbacks=3), construction=True)
+        self.assertEqual(result["construction_slabs"]["fallbacks"], 3)
+        with self.assertRaises(ValueError):
+            self.check(lines())
+        for invalid in (
+            self.records(),
+            lines(0),
+            lines(1),
+            lines(2**30),
+            lines(fallbacks=-1),
+        ):
+            with self.assertRaises(ValueError):
+                self.check(invalid, construction=True)
 
     def test_consistent(self):
         result = self.check(self.records())

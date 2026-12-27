@@ -24,6 +24,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const Self = @This();
+pub const ConstructionPool = @import("construction_slab_pool.zig");
 
 // Eight initial sizes at 8-byte intervals, then four evenly spaced
 // sizes per power of two. There are at most 24 small and 20 larger
@@ -91,6 +92,7 @@ const Bin = struct {
 
 pages: Allocator,
 fallback: Allocator,
+construction: ?*ConstructionPool = null,
 bins: [class_count]Bin = @splat(.{}),
 // Count page backing only. It overlaps requested bytes in the linked probe.
 committed: std.atomic.Value(usize) = .init(0),
@@ -106,15 +108,33 @@ pub fn backingOf(a: Allocator) ?Allocator {
 pub fn allocator(self: *Self) Allocator {
     return .{ .ptr = self, .vtable = &vtable };
 }
+
+/// Enable only before the first allocation. An unavailable reservation
+/// leaves the caller free to use its ordinary allocator.
+pub fn useConstructionPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c) u8) !void {
+    std.debug.assert(self.construction == null and self.committed.load(.monotonic) == 0);
+    const pool = try std.heap.page_allocator.create(ConstructionPool);
+    errdefer std.heap.page_allocator.destroy(pool);
+    pool.* = try ConstructionPool.init(bytes, physical);
+    self.construction = pool;
+    self.pages = pool.allocator();
+}
+
 fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
+    if (self.construction) |pool| {
+        if (len > max_size or !pool.building()) return self.fallback.rawAlloc(len, alignment, ra);
+    }
     const c = Class.of(len, alignment) orelse return self.fallback.rawAlloc(len, alignment, ra);
     const bin = &self.bins[c.index];
     bin.lock();
     defer bin.mutex.unlock();
     const slab = bin.head orelse blk: {
         const s = bin.spare orelse create: {
-            const raw = self.pages.rawAlloc(c.bytes(), .fromByteUnits(c.bytes()), ra) orelse return null;
+            const raw = self.pages.rawAlloc(c.bytes(), .fromByteUnits(c.bytes()), ra) orelse {
+                if (self.construction != null) return self.fallback.rawAlloc(len, alignment, ra);
+                return null;
+            };
             _ = self.committed.fetchAdd(c.bytes(), .monotonic);
             break :create @as(*Slab, @ptrCast(@alignCast(raw)));
         };
@@ -139,6 +159,12 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
 }
 fn changeSize(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize, comptime may_move: bool) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
+    if (self.construction) |pool| {
+        if (!pool.owns(buf.ptr)) {
+            if (may_move) return self.fallback.rawRemap(buf, alignment, n, ra);
+            return if (self.fallback.rawResize(buf, alignment, n, ra)) buf.ptr else null;
+        }
+    }
     const to = Class.of(n, alignment);
     const old = Class.of(buf.len, alignment) orelse {
         // Free routes by size, so a change of owner needs a fresh allocation.
@@ -156,6 +182,9 @@ fn remap(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) 
 }
 fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
     const self: *Self = @ptrCast(@alignCast(ctx));
+    if (self.construction) |pool| {
+        if (!pool.owns(buf.ptr)) return self.fallback.rawFree(buf, alignment, ra);
+    }
     const c = Class.of(buf.len, alignment) orelse return self.fallback.rawFree(buf, alignment, ra);
     const bin = &self.bins[c.index];
     const slab: *Slab = @ptrFromInt(std.mem.alignBackward(usize, @intFromPtr(buf.ptr), c.bytes()));
@@ -202,6 +231,11 @@ pub fn releaseSpares(self: *Self) void {
 pub fn deinit(self: *Self) void {
     // Join every owner worker before calling this.
     self.releaseSpares();
+    if (self.construction) |pool| {
+        if (self.committed.load(.acquire) != 0) @panic("construction slabs still in use at owner shutdown");
+        pool.deinit();
+        std.heap.page_allocator.destroy(pool);
+    }
     std.debug.assert(self.committed.load(.monotonic) == 0);
 }
 
@@ -320,4 +354,74 @@ test "lifetime scratch owner slabs race optional trimming with workers" {
     worker.join();
     owner.releaseSpares();
     try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+}
+
+test "construction buffers stay with their original allocator across workers and scopes" {
+    const Probe = @import("linked_allocation_probe.zig").Probe;
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    try owner.useConstructionPool(128 * 1024, null);
+    defer owner.deinit();
+    const pool = owner.construction.?;
+    const a = owner.allocator();
+    const scope = Probe.enter(.dense_replay);
+    defer scope.leave();
+    const built = try a.alloc(u8, 128);
+    try std.testing.expect(pool.owns(built.ptr));
+    built[0] = 98;
+    const scratch = blk: {
+        const query = Probe.enter(.query);
+        defer query.leave();
+        break :blk try a.alloc(u8, 128);
+    };
+    try std.testing.expect(!pool.owns(scratch.ptr));
+    a.free(scratch);
+    const Worker = struct {
+        fn run(alloc_: Allocator, old: []u8) void {
+            const query = Probe.enter(.query);
+            defer query.leave();
+            const bytes = alloc_.realloc(old, 511) catch @panic("query realloc");
+            defer alloc_.free(bytes);
+            if (bytes[0] != 98) @panic("lost constructed data");
+        }
+    };
+    if (!@import("builtin").single_threaded) {
+        const worker = try std.Thread.spawn(.{}, Worker.run, .{ a, built });
+        worker.join();
+    } else Worker.run(a, built);
+    owner.releaseSpares();
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+}
+
+test "construction pool respects capacity, alignment and fallback ownership" {
+    const Probe = @import("linked_allocation_probe.zig").Probe;
+    const Physical = struct {
+        fn origin() callconv(.c) u8 {
+            return @backingInt(Probe.Origin.checkpoint);
+        }
+    };
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    try std.testing.expectError(error.InvalidPoolSize, owner.useConstructionPool(12, null));
+    try owner.useConstructionPool(128 * 1024, &Physical.origin);
+    defer owner.deinit();
+    const a = owner.allocator();
+    const pool = owner.construction.?;
+    var blocks: [4][]u8 = undefined;
+    for (&blocks, 0..) |*block, i| {
+        block.* = try a.alignedAlloc(u8, .fromByteUnits(4096), 32768);
+        @memset(block.*, @intCast(i));
+        try std.testing.expectEqual(i < 3, pool.owns(block.*.ptr));
+        try std.testing.expectEqual(0, @intFromPtr(block.*.ptr) % 4096);
+    }
+    try std.testing.expectEqual(1, pool.misses.load(.monotonic));
+    for (blocks[0..3], 0..) |block, i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i)), block[0]);
+        a.free(@as([]align(4096) u8, @alignCast(block)));
+    }
+    owner.releaseSpares();
+    const reused = try a.alloc(u8, 16);
+    defer a.free(reused);
+    try std.testing.expect(pool.owns(reused.ptr));
+    const fallback = try a.realloc(@as([]align(4096) u8, @alignCast(blocks[3])), 8192);
+    defer a.free(fallback);
+    try std.testing.expectEqual(@as(u8, 3), fallback[0]);
 }
