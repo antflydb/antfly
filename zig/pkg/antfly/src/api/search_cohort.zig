@@ -187,6 +187,14 @@ pub const CaptureQueue = struct {
             if (self.phase_start != null) self.stopPhaseAt(time.monotonicNs());
         }
 
+        pub fn failAttempt(self: *Turn) void {
+            self.stopPhase();
+            // Route lookup and descriptor admission run once per attempt,
+            // before any per-owner capture can record their failure. The
+            // lanes already account for failures in all later phases.
+            if (self.phase == .route) self.capture_failures[@backingInt(Phase.route)] +|= 1;
+        }
+
         pub fn enter(self: *Turn, phase: Phase, group: u64) void {
             if (self.phase_start) |start| {
                 const now = time.monotonicNs();
@@ -325,6 +333,7 @@ test "retained read client search cohort measures route lookups and descriptors 
     const first = Timer.begin(&turn, .lookup).?;
     first.endAt(first.start + 4);
     turn.stopPhaseAt(17);
+    turn.failAttempt();
     turn.startPhase(.route, 0, 30);
     const second = Timer.begin(&turn, .lookup).?;
     second.endAt(second.start + 5);
@@ -334,8 +343,13 @@ test "retained read client search cohort measures route lookups and descriptors 
     try std.testing.expectEqual(9, turn.route_lookup_ns);
     try std.testing.expectEqual(8, turn.route_descriptors_ns);
     try std.testing.expectEqual(22, turn.phase_ns[@backingInt(CaptureQueue.Turn.Phase.route)]);
+    try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.route)]);
     turn.startPhase(.admit, 1, 45);
     try std.testing.expect(Timer.begin(&turn, .descriptors) == null);
+    turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)] = 2;
+    turn.failAttempt();
+    try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.route)]);
+    try std.testing.expectEqual(2, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)]);
 }
 
 test "retained read client search cohort preserves a single retry across concurrent writer offers" {

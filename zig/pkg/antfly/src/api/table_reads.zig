@@ -3999,7 +3999,7 @@ pub const ProvisionedTableReadSource = struct {
             turn.startPhase(.route, 0, attempt_start);
             attempts += 1;
             var candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges) catch |err| {
-                turn.stopPhase();
+                turn.failAttempt();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
                 // An idle close or the very first migration entry can displace
