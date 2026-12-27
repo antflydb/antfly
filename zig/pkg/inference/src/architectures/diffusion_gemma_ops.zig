@@ -51,11 +51,12 @@ const plan_mod = @import("../plan/root.zig");
 const block_diffusion = @import("../pipelines/block_diffusion.zig");
 const roundBf16Value = @import("antfly_tile").fexpr.roundBf16Value;
 
-/// `ANTFLY_DIFFUSIONGEMMA_PLANNED`: serve text requests from the planned
-/// forward. On by default where the backend has the ops it needs (CUDA with
-/// resident BF16 expert banks).
+/// `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` serves from the resident forward. The
+/// planned forward is the default wherever `supported` holds (CUDA with
+/// resident BF16 expert banks): on the GB10 it is faster than the resident
+/// forward at every measured depth and media case.
 pub fn requested() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_PLANNED", false);
+    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_PLANNED", true);
 }
 
 /// Whether `text` can run here: grouped attention, device routes and BF16

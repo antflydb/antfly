@@ -8979,8 +8979,12 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     };
     defer sink.ids.deinit(allocator);
     const loaded_at = platform.time.monotonicNs();
+    const planned_forward = @import("architectures/diffusion_gemma_ops.zig");
+    const planned = if (planned_forward.requested() and planned_forward.supported(cb, &weights)) try planned_forward.Planned.create(allocator, cb.*, &weights) else null;
+    defer if (planned) |p| p.destroy();
     var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
     defer request.deinit();
+    request.planned = planned;
     if (projected) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, media_inputs.rows[0..media_inputs.count])) return error.ImagePlaceholderCountMismatch;
     const projected_rows = if (projected) |*rows| rows.promptRows() else if (video) |*v| v.images.promptRows() else null;
     if (projected_rows) |rows| {

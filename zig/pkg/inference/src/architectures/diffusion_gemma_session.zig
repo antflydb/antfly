@@ -340,8 +340,9 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         device: Device,
         bf16_upload_fallbacks: ?@import("../ops/cuda/mapped_readonly_bank.zig").UploadFallbacks = null,
         weights: diffusion.model.TextModel,
-        /// The planned text forward (`ANTFLY_DIFFUSIONGEMMA_PLANNED`), over
-        /// `weights`; null serves from the resident forward.
+        /// The planned text forward over `weights` (the default where the
+        /// backend supports it; `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` turns it
+        /// off); null serves from the resident forward.
         planned: ?*planned_forward.Planned = null,
         source_provider: ?mps.Provider = null,
         projector: ?*projector_mod.ProjectorStore = null,
