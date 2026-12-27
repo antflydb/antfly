@@ -752,7 +752,9 @@ pub const MetadataApplyOpenRequest = extern struct {
     version: u32 = abi_version,
     no_sync: u8 = 0,
     read_only: u8 = 0,
-    _reserved0: u16 = 0,
+    /// The native owner must check the backing file before using a borrowed
+    /// system store. The control-side store is only an opaque proxy.
+    require_protected_borrowed_store: u16 = 0,
     context: ?*anyopaque = null,
     root_dir: BorrowedBytes = .{},
     /// Existing process-owned durable system keyspace. Retained by the callee.

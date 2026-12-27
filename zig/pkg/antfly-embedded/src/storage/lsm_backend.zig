@@ -4825,10 +4825,17 @@ pub const Backend = struct {
         allocator: Allocator,
         namespace: backend_types.Namespace,
     ) !backend_erased.Store {
-        return try backend_erased.storeFrom(allocator, BoundStore{
+        var store = try backend_erased.storeFrom(allocator, BoundStore{
             .backend = self,
             .namespace = namespace,
         });
+        // A protected destination must cover both WAL and immutable runs.
+        if (repository_mod.manifest_set.directoryScope(self.options.wal_protection) != null) {
+            store.artifact_protection = .protected;
+        } else if (self.options.wal_protection == null and self.options.directory_key == null) {
+            store.artifact_protection = .plaintext;
+        }
+        return store;
     }
 
     pub fn maybeFlushMutable(self: *Backend) !void {
@@ -12226,6 +12233,11 @@ fn implementationTests() type {
             {
                 var backend = try Backend.open(a, root, options);
                 defer backend.abandonAfterCrash();
+                var runtime = try backend.runtimeStore(a, .{});
+                defer runtime.deinit();
+                try std.testing.expectEqual(.unclassified, runtime.artifact_protection);
+                try std.testing.expect(!runtime.artifact_protection.canCopyTo(.plaintext));
+                try std.testing.expect(!runtime.artifact_protection.canCopyTo(.unclassified));
                 var txn = try backend.beginWrite();
                 defer txn.abort();
                 try txn.put(.{}, "protected-doc", marker);

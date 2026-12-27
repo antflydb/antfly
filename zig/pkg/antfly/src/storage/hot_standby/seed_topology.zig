@@ -30,6 +30,8 @@ pub const topology_format_version: u16 = 4;
 pub const topology_name = "TOPOLOGY.json";
 pub const private_provisioning_name = "restore-provisioning.json";
 pub const standalone_metadata_name = "standalone-metadata.bin";
+pub const protected_metadata_name = "standalone-metadata.afe";
+pub const metadata_owner = "antfly/standalone/metadata/v1";
 pub const logical_snapshot_manifest_name = @import("antfly_local_sources").storage_backup_codec.logical_snapshot_manifest_file_name;
 pub const max_topology_bytes: usize = 64 * 1024 * 1024;
 pub const max_files: usize = 1_000_000;
@@ -102,6 +104,26 @@ const Keyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
 const backup_files = @import("antfly_local_sources").common_backup_files;
 const plain_auth_path = "auth/auth-seed.json";
 const encrypted_auth_path = "auth/auth-seed.afe";
+
+pub fn metadataKeyring() !?[]const u8 {
+    return @import("../wal_runtime.zig").keyringPath("ANTFLY_STANDALONE_METADATA_KEYRING");
+}
+
+pub fn metadataPath(keyring: ?[]const u8) []const u8 {
+    return if (keyring != null) protected_metadata_name else standalone_metadata_name;
+}
+
+/// The local policy selects the decoder. Never let an incoming manifest
+/// choose plaintext, or omit the encrypted authority and rebuild it from JSON.
+pub fn requireMetadataCheckpoint(topology: Topology, keyring: ?[]const u8) !void {
+    if (keyring != null and (topology.format_version != topology_format_version or
+        topology.catalog.native_checkpoint == null)) return error.InvalidStandaloneMetadataCheckpoint;
+    if (topology.standalone_metadata) |artifact| {
+        if (!std.mem.eql(u8, artifact.path, metadataPath(keyring)) or artifact.size_bytes < 8 or
+            artifact.size_bytes > max_file_bytes or !isCanonicalSha256(artifact.sha256)) return error.InvalidStandaloneMetadataCheckpoint;
+    }
+    try validateCatalogCheckpoint(topology);
+}
 
 pub fn authKeyring() ?[]const u8 {
     return @import("antfly_platform").env.getenvSlice("ANTFLY_AUTH_SEED_KEYRING") orelse
@@ -199,6 +221,18 @@ pub fn validate(
     expected_generation: []const u8,
     topology: Topology,
 ) !void {
+    return validateWithMetadataKeyring(alloc, io, raw_root, expected_generation, topology, try metadataKeyring());
+}
+
+pub fn validateWithMetadataKeyring(
+    alloc: Allocator,
+    io: std.Io,
+    raw_root: []const u8,
+    expected_generation: []const u8,
+    topology: Topology,
+    metadata_keys: ?[]const u8,
+) !void {
+    try requireMetadataCheckpoint(topology, metadata_keys);
     var proof_arena = std.heap.ArenaAllocator.init(alloc);
     defer proof_arena.deinit();
     const proof_alloc = proof_arena.allocator();
@@ -211,7 +245,6 @@ pub fn validate(
     for (topology.native_restore_owners, 0..) |owner, index| if (index != 0 and topology.native_restore_owners[index - 1].scope.target_namespace.shard_id >= owner.scope.target_namespace.shard_id) return error.NonCanonicalSeedTopology;
     const all_tables = try std.mem.concat(proof_alloc, topology_records.TableRecord, &.{ placed_tables, native_projection.tables });
     const all_ranges = try std.mem.concat(proof_alloc, topology_records.RangeRecord, &.{ placed_ranges, native_projection.ranges });
-    try validateCatalogCheckpoint(topology);
     if (topology.restore_terminals) |artifact| {
         if (!std.mem.eql(u8, artifact.path, @import("restore_owner_contract.zig").terminal_artifact_name) or artifact.size_bytes < 8 or artifact.size_bytes > max_file_bytes or !isCanonicalSha256(artifact.sha256)) return error.InvalidRestoreTerminal;
         const path = try std.fs.path.join(proof_alloc, &.{ raw_root, artifact.path });
@@ -220,7 +253,6 @@ pub fn validate(
         try expectFileSha256(io, alloc, path, artifact.sha256);
     }
     if (topology.standalone_metadata) |artifact| {
-        if (!std.mem.eql(u8, artifact.path, standalone_metadata_name) or artifact.size_bytes < 8 or artifact.size_bytes > max_file_bytes or !isCanonicalSha256(artifact.sha256)) return error.InvalidStandaloneMetadataCheckpoint;
         const path = try std.fs.path.join(proof_alloc, &.{ raw_root, artifact.path });
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file or stat.size != artifact.size_bytes) return error.InvalidStandaloneMetadataCheckpoint;

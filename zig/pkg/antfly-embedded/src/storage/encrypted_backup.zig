@@ -475,6 +475,7 @@ pub const Opener = struct {
     manifest: record.SecretBytes,
     buffer: []u8,
     frame: FrameCursor,
+    initial_payload_budget: u64,
     epoch: GcmEpoch = .{},
     failure: ?anyerror = null,
 
@@ -505,6 +506,7 @@ pub const Opener = struct {
             .manifest = manifest,
             .buffer = try alloc.alloc(u8, chunk_bytes),
             .frame = .{ .remaining = max_plaintext_bytes - manifest.bytes.len },
+            .initial_payload_budget = max_plaintext_bytes - manifest.bytes.len,
         };
     }
 
@@ -534,7 +536,14 @@ pub const Opener = struct {
         validate(alloc, context, &payload.reader, @intCast(length)) catch |err| return self.failure orelse err;
         if (payload.reader.bufferedLen() != 0 or payload.remaining != 0 or payload.pending.len != 0 or try self.nextFrame() != null)
             return error.InvalidEncryptedBackup;
-        return Verification.fromVerified(&self.header, key_id, self.manifest.bytes.len, length, .other);
+        return self.completedVerification(key_id);
+    }
+
+    /// Only a consumed authenticated terminator and physical EOF can yield
+    /// recovery evidence. Transfer the initScopedWithKeyId allocation to it.
+    pub fn completedVerification(self: *const Opener, key_id: []u8) !Verification {
+        if (!self.frame.ended or self.failure != null) return error.InvalidEncryptedBackup;
+        return Verification.fromVerified(&self.header, key_id, self.manifest.bytes.len, self.initial_payload_budget - self.frame.remaining, .other);
     }
 
     pub fn nextFrame(self: *Opener) !?[]const u8 {

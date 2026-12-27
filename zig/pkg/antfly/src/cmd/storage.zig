@@ -727,6 +727,14 @@ pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.
         defer init.gpa.free(json);
         return printVerification(init.io, json);
     }
+    if (std.mem.eql(u8, kind, "verify-metadata-seed")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const generation = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const report = try @import("../storage/hot_standby/metadata_checkpoint.zig").verify(init.gpa, init.io, path, generation, keyring, try parseInputLimit(iterator));
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     if (std.mem.eql(u8, kind, "verify-auth-seed")) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const generation = iterator.next() orelse return error.InvalidArguments;
@@ -1057,6 +1065,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-restore-spool-key <source.spool.key> <primary-owner> <scope-hex> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage encrypt-auth-store <stopped-plaintext-directory> <new-directory> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-auth-seed <file> <generation> <keyring> [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage verify-metadata-seed <file> <generation> <keyring> [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-auth-store <stopped-encrypted-directory> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring> [--table-id N | --workflow ROLE]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});

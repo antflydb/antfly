@@ -5582,7 +5582,7 @@ pub const Store = struct {
     }
 
     pub fn runtimeStore(self: *Store, allocator: Allocator) !backend_erased.Store {
-        return try backend_erased.storeFrom(allocator, RuntimeStore{ .store = self });
+        return self.runtimeStoreWithPrefix(allocator, "");
     }
 
     /// Returns a DB runtime store isolated under a caller-owned key prefix, or
@@ -5591,7 +5591,13 @@ pub const Store = struct {
     /// scans have an unambiguous namespace boundary.
     pub fn runtimeStoreWithPrefix(self: *Store, allocator: Allocator, prefix: []const u8) !backend_erased.Store {
         if (prefix.len > 0 and prefix[prefix.len - 1] != 0) return error.InvalidArgument;
-        return try backend_erased.storeFrom(allocator, RuntimeStore{ .store = self, .prefix = prefix });
+        var store = try backend_erased.storeFrom(allocator, RuntimeStore{ .store = self, .prefix = prefix });
+        // Vacuum can replace the native file while a new namespace opens.
+        // Its page protection is invariant for the lifetime of this mount.
+        lockStore(self);
+        defer self.mutex.unlock();
+        store.artifact_protection = if (self.file.requiresArtifactProtection()) .protected else .plaintext;
+        return store;
     }
 
     pub fn checkWithCancel(self: *Store, cancel: ?*const @import("../maintenance.zig").CancelToken) !native.CheckReport {

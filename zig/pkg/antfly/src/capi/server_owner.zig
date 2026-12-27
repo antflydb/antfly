@@ -2182,7 +2182,7 @@ fn openMetadataApplyStore(
     out_store.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const root_dir = request.root_dir.slice();
-    if (root_dir.len == 0) return .invalid_argument;
+    if (root_dir.len == 0 or request.require_protected_borrowed_store > 1) return .invalid_argument;
     const alloc = std.heap.c_allocator;
     const context = asStorageOwnerContext(request.context);
     if (context) |value| value.acquire();
@@ -2195,6 +2195,7 @@ fn openMetadataApplyStore(
         .no_sync = request.no_sync != 0,
         .read_only = request.read_only != 0,
         .borrowed_store = if (system_store) |system| system.store else null,
+        .require_protected_borrowed_store = request.require_protected_borrowed_store != 0,
         .directory_keyring = directory_keyring,
     }) catch |err| {
         alloc.destroy(handle);
@@ -2707,6 +2708,16 @@ pub fn metadataApplyStoreProjection(
                 .catalog_checkpoint => |path| {
                     if (path.len == 0 or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) break :blk .invalid_argument;
                     const value = handle.store.captureHotStandbyCatalogCheckpoint(a, handle.store.io_impl.io(), group_id, path) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .protected_catalog_checkpoint => |target| {
+                    if (!target.valid()) break :blk .invalid_argument;
+                    const value = handle.store.captureProtectedHotStandbyCatalogCheckpoint(a, handle.store.io_impl.io(), group_id, target.path, target.generation, target.keyring_path) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .export_protected_ha_checkpoint => |target| {
+                    if (!target.valid()) break :blk .invalid_argument;
+                    const value = handle.store.exportProtectedHotStandbyCheckpoint(handle.store.io_impl.io(), target.path, target.generation, target.keyring_path) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .catalog_checkpoint_projection => |checkpoint| {
@@ -3356,12 +3367,12 @@ pub fn metadataApplyStoreProjection(
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .relational_index_source_accept_preflight => |input| {
-                    handle.store.validateRelationalIndexSourceAcceptance(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
-                    break :blk metadataProjectionJson(alloc, out_json, true);
+                    const preflight = handle.store.validateRelationalIndexSourceAcceptance(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, preflight);
                 },
                 .relational_index_source_complete_preflight => |input| {
-                    handle.store.validateRelationalIndexSourceCompletion(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
-                    break :blk metadataProjectionJson(alloc, out_json, true);
+                    const preflight = handle.store.validateRelationalIndexSourceCompletion(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, preflight);
                 },
                 .relational_index_work => |input| {
                     const value = handle.store.relationalIndexWorkJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
