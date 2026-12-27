@@ -389,7 +389,7 @@ fn checkHourlyRows(comptime Rows: type) !void {
         @memset(row[prefix.len .. len - suffix.len], 'x');
         @memcpy(row[len - suffix.len .. len], suffix);
     }
-    const cases = [_]struct { raw: []const u8, matched: ?bool, at: ?i128 = null }{
+    const cases = [_]struct { raw: []const u8, matched: ?bool, at: ?i128 = null, array_match: bool = false }{
         .{ .raw = "{\"at\":\"1969-12-31T23:59:59.999999999Z\",\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = -1 },
         .{ .raw = "{\"at\":0,\"other\":\"2026-12-01T01:00:00Z\"}", .matched = false },
         .{ .raw = "{\"at\":0,\"other\":[\"2026-12-01T00:00:00Z\",\"2026-12-01T01:00:00Z\"]}", .matched = false },
@@ -406,11 +406,18 @@ fn checkHourlyRows(comptime Rows: type) !void {
         .{ .raw = "{\"other\":\"reject\",\"other\":\"reject\"}", .matched = null },
         .{ .raw = "{\"at\":15,\"other\":\"2026-12-01T00:00:00Z\",\"\\u0061t\":15}", .matched = null },
         .{ .raw = "{\"at\":16,\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = 16 },
+        // Predicate fanout accepts a matching array while scalar histogram
+        // columns skip it. An escaped exclusion still vetoes the whole row.
+        .{ .raw = "{\"at\":17,\"other\":[\"2026-12-01T00:00:00Z\"]}", .matched = true, .at = 17, .array_match = true },
+        .{ .raw = "{\"at\":18,\"other\":[\"2026-12-01T00:00:00Z\",\"2026-12-01T01:00:00\\u005a\"]}", .matched = false },
+        .{ .raw = "{\"at\":\"1970-01-01t00:00:01z\",\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = std.time.ns_per_s },
+        .{ .raw = "{\"other\":\"2026-12-01T00:00:00Z\",\"at\":\"1970-01-01\\u007400:00:01\\u007a\"}", .matched = true, .at = std.time.ns_per_s },
     };
     for (cases) |case| {
         const before = fast.used;
         try compareProjectedRow(&fast, &ordinary, &filters, &scratch, case);
         if (case.matched == true) try std.testing.expectEqual(case.at, fast.columns[0][before]);
+        if (case.array_match) try std.testing.expectEqual(@as(?i128, null), fast.columns[1][before]);
     }
     @memset(std.mem.asBytes(&padded), 0);
     for (ordinary.columns, fast.columns) |*want, *got| {
