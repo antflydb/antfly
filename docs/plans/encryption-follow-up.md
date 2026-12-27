@@ -2289,3 +2289,32 @@ cluster qualification.
   cases, including the two released directory upgrades. The managed Raft
   proof target passed 52 tests. These tests cover offline admission and
   preserve enrollment-only recovery. They do not measure live failover.
+
+### Retrieval and durable research authorization
+
+At `e582c6c71f`, foreground and background agents share the generation
+authorization check across query execution, planning, key scans, incoming
+edge probes, web configuration and remote web tools. A CI guard enumerates
+the dispatch table. Authenticated research checkpoints and stored answers
+bind the original credential and permission scope. A missing authenticated
+scope denies reuse. Anonymous records remain available when auth is disabled.
+Changing grants or using a different credential can therefore require a
+new job, including for jobs created by older servers.
+
+On macOS arm64 the stripped baseline Debug tests passed both retrieval
+and job recovery cases and all nine MCP authorization cases. All 200
+architecture checks passed. The REST regression reproduced the prior
+server's same-owner credential issue on `6d7a4a1181e9` and awaits a
+rebuilt server. This does not establish standby or deployed coverage.
+
+### QuePaxa snapshot protection at restarts and handoff
+
+At `712e27caa4` the native snapshot reader requires a policy. The writer
+checks the source prefix against its witness before emitting bytes. The
+stripped baseline Debug snapshot test passed on macOS arm64, including a
+split prefix, a mislabeled source, rejection before staging and a cold
+plaintext spool under protected policy. All 44 shard HTTP cases passed
+before the final source-prefix check on links and copies. The linked
+`quepaxa-mounted-table-test` still needs to run for the new voter restart
+and retired cleanup assertions. Its 18 GiB build reservation exceeds the
+16 GiB secondary host.

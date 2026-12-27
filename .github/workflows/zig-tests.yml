@@ -868,6 +868,17 @@ jobs:
           zig build antfly-sql-managed-relation-test antfly-managed-raft-proof-test
           antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
+      - name: Verify agent revocation and protected QuePaxa staging
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        run: |
+          flags=(-Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all)
+          zig build antfly-retrieval-test "${flags[@]}" \
+            -Dtest-filter='retrieval agent revocation stops remote' \
+            -Dtest-filter='research job store survives reopen'
+          zig build antfly-data-storage-test "${flags[@]}" \
+            -Dtest-filter='QuePaxa packages protected native snapshots'
+
       - name: Check offline standby recovery and verifier archive admission
         if: needs.changes.outputs.zig_tests == 'true'
         env:
