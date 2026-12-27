@@ -7148,7 +7148,8 @@ pub const ManagedRaftRanges = struct {
     fn writePointRowsWithOperation(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext, operation: ?@import("managed_row_log.zig").Operation) !@import("../api/managed_point_operations.zig").WriteReceipt {
         if (rows.len == 0 or (operation != null and (document_batch or rows[0].condition == null))) return error.InvalidCatalogMutation;
         const now = std.Io.Clock.awake.now(self.io).nanoseconds;
-        const timeout = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
+        const max_ms = @import("../api/managed_point_operations.zig").exchange_timeout_ms;
+        const timeout = @min(try context.remainingTimeoutMs() orelse max_ms, max_ms);
         const deadline = now + @as(i96, timeout) * std.time.ns_per_ms;
         try context.ensureActive();
         if (rows[0].condition != null) try self.activateConditionalRows(route, token, rows, deadline, context, operation, .conditional);
@@ -7160,8 +7161,15 @@ pub const ManagedRaftRanges = struct {
         try context.ensureActive();
         const pending = try self.beginPointWrite(route, token, rows, document_batch, operation, .{ .context = context, .deadline = deadline });
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
-            context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
-            if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown) |outcome| return switch (outcome) {
+            context.ensureActive() catch |err| {
+                std.log.warn("managed write observation interrupted group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
+                return error.ManagedWriteOutcomeUnknown;
+            };
+            const observed = self.pollPointWrite(pending) catch |err| {
+                std.log.warn("managed write observation failed group={d} term={d} index={d} err={s}", .{ pending.group, pending.term, pending.index, @errorName(err) });
+                return error.ManagedWriteOutcomeUnknown;
+            };
+            if (observed) |outcome| return switch (outcome) {
                 .applied => .{ .term = pending.term, .index = pending.index, .rows_affected = if (operation != null) 1 else null },
                 .no_match => .{ .term = pending.term, .index = pending.index, .rows_affected = 0 },
                 .version_conflict => error.VersionConflict,
@@ -7172,6 +7180,7 @@ pub const ManagedRaftRanges = struct {
             };
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
         }
+        std.log.warn("managed write observation timed out group={d} term={d} index={d} budget_ms={d}", .{ pending.group, pending.term, pending.index, timeout });
         return error.ManagedWriteOutcomeUnknown;
     }
 

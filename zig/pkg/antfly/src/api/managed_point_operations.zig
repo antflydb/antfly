@@ -29,6 +29,40 @@ pub const read_path = @import("../internal/routes.zig").managed_point_read;
 pub const max_request_bytes = 32 * 1024;
 pub const max_response_bytes = 512 * 1024;
 
+/// A write may already have entered the log when its caller times out.
+/// Leave time to deliver the exact receipt instead of imposing an independent
+/// read timeout on quorum replication. A voter also honors tighter ingress
+/// deadlines. Only a definitely unsubmitted write can probe another voter.
+pub const write_remaining_ms_header = "X-Antfly-Managed-Write-Remaining-Ms";
+pub const exchange_timeout_ms: u32 = 3000;
+pub const read_timeout_ms: u32 = 1000;
+
+pub fn writeVoterBudget(client_ms: u32) !u32 {
+    if (client_ms <= 1) return error.DeadlineExceeded;
+    const reserve = std.math.clamp(client_ms / 20, 1, 100);
+    return @min(exchange_timeout_ms, client_ms - reserve);
+}
+
+pub fn writeIngressBudget(header: ?[]const u8) !u32 {
+    const raw = header orelse return exchange_timeout_ms;
+    if (raw.len == 0 or raw.len > 10) return error.InvalidWriteBudget;
+    for (raw) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidWriteBudget;
+    const budget = std.fmt.parseUnsigned(u32, raw, 10) catch return error.InvalidWriteBudget;
+    if (budget == 0 or budget > exchange_timeout_ms) return error.InvalidWriteBudget;
+    return budget;
+}
+
+test "managed point write budget is shared from gateway through admission and quorum observation" {
+    try std.testing.expectEqual(exchange_timeout_ms, try writeIngressBudget(null));
+    try std.testing.expectEqual(@as(u32, 2900), try writeVoterBudget(3000));
+    try std.testing.expectEqual(@as(u32, 713), try writeVoterBudget(750));
+    try std.testing.expectEqual(@as(u32, 1), try writeVoterBudget(2));
+    try std.testing.expectError(error.DeadlineExceeded, writeVoterBudget(1));
+    try std.testing.expectEqual(@as(u32, 2900), try writeIngressBudget("2900"));
+    for ([_][]const u8{ "", "-1", "1_00", "0", "3001", "4294967296" }) |bad|
+        try std.testing.expectError(error.InvalidWriteBudget, writeIngressBudget(bad));
+}
+
 pub const confirm_path = @import("../internal/routes.zig").managed_grant_confirm;
 pub const Coordinator = struct { node_id: u64, store_id: u64 };
 pub const Confirmation = struct { coordinator: Coordinator, id: [32]u8 };

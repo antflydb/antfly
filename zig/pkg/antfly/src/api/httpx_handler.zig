@@ -6104,7 +6104,12 @@ pub const AntflyApiHandler = struct {
         var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
         defer identity.deinit(self.api_server.alloc);
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
-        @import("../request_deadline.zig").tighten(ctx, 1000);
+        const budget_ms = if (write) operations.writeIngressBudget(ctx.header(operations.write_remaining_ms_header)) catch {
+            const wire = metadata_http_routes.Routes;
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return textResponse(ctx, 400, "invalid managed write budget");
+        } else operations.read_timeout_ms;
+        @import("../request_deadline.zig").tighten(ctx, budget_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
         const limit = if (write) operations.max_write_request_bytes else operations.max_request_bytes;
@@ -12672,11 +12677,12 @@ pub const AntflyApiHandler = struct {
     const managed_birth = @import("../metadata/managed_table_birth.zig");
     const native_birth = @import("../metadata/native_primary_birth.zig");
 
+    const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
     const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch, drop, backup };
 
     const PublicTableSelection = union(enum) {
         ordinary: PublicTableBinding,
-        encrypted_batch: []u8,
+        encrypted_batch: struct { logical: []u8, routing: LookupBudget },
         native_drop: []u8,
         native: struct {
             routing: std.json.Parsed(?native_birth.PointRoute),
@@ -12718,7 +12724,17 @@ pub const AntflyApiHandler = struct {
             _ = try ctx.response.status(400).text("invalid path parameter");
             return null;
         };
-        const bytes = self.api_server.source.systemCatalog(alloc, operationContext(ctx, identity.*), .{ .resolve = target }) catch |err| {
+        // A batch may need ordinary, native and managed lookups. Bound
+        // the whole routing pass to one catalog RPC allowance. Never
+        // carry a lookup timeout classification across a write.
+        const routing = if (operation == .batch and (self.api_server.cfg.managed_grant_secret != null or self.nativePointRoutingEnabled())) LookupBudget.start(LookupBudget.catalog_timeout_ms) else LookupBudget{};
+        const caller = operationContext(ctx, identity.*);
+        const bytes = self.api_server.source.systemCatalog(alloc, try routing.bind(caller), .{ .resolve = target }) catch |failure| {
+            const err = routing.failure(caller, failure);
+            if (err == error.ReadUnavailable and operation == .batch) {
+                _ = try ctx.response.status(503).text("table routing unavailable");
+                return null;
+            }
             if (route == null and err == error.UnsupportedOperation) {
                 name_owned = false;
                 return .{ .ordinary = .{ .physical = name } };
@@ -12736,7 +12752,7 @@ pub const AntflyApiHandler = struct {
                 return .{ .ordinary = .{ .physical = try alloc.dupe(u8, target.table), .native_primary_backup = true } };
             if (operation == .batch and (self.api_server.cfg.managed_grant_secret != null or
                 (target.isDefault() and self.nativePointRoutingEnabled())))
-                return .{ .encrypted_batch = try target.resourceNameAlloc(alloc) };
+                return .{ .encrypted_batch = .{ .logical = try target.resourceNameAlloc(alloc), .routing = routing } };
             if (self.api_server.cfg.managed_grant_secret != null) switch (operation) {
                 .ordinary, .batch, .drop, .backup => {},
                 .lookup => |key| {
@@ -14059,7 +14075,7 @@ pub const AntflyApiHandler = struct {
         const a = ctx.allocator;
         defer switch (selection) {
             .ordinary => |binding| binding.deinit(a),
-            .encrypted_batch => |logical| a.free(logical),
+            .encrypted_batch => |batch| a.free(batch.logical),
             .managed, .native, .native_drop => unreachable,
         };
         const body_data = (try ctx.body()) orelse {
@@ -14070,8 +14086,8 @@ pub const AntflyApiHandler = struct {
         defer self.releasePublicOperation("batchWrite");
         const decoded_table_name = switch (selection) {
             .ordinary => |binding| binding.physical,
-            .encrypted_batch => |logical| {
-                return self.batchEncryptedDocuments(ctx, logical, &authenticated_identity, body_data);
+            .encrypted_batch => |batch| {
+                return self.batchEncryptedDocuments(ctx, batch.logical, batch.routing, &authenticated_identity, body_data);
             },
             .managed, .native, .native_drop => unreachable,
         };
@@ -14133,6 +14149,7 @@ pub const AntflyApiHandler = struct {
         self: *AntflyApiHandler,
         ctx: *httpx.Context,
         logical: []const u8,
+        route_budget: LookupBudget,
         identity: *const ?AuthenticatedIdentity,
         body: []const u8,
     ) !httpx.Response {
@@ -14209,8 +14226,8 @@ pub const AntflyApiHandler = struct {
             defer a.free(key_hex);
             const lookup: native_birth.PointRouteRequest = .{ .table = target.table, .key_hex = key_hex };
             const context = tableMutationContext(ctx, identity);
-            if (self.resolveNativePointRoute(a, lookup, context) catch |err| switch (err) {
-                error.CatalogRoutingUnavailable, error.InvalidCatalogRecord => return jsonErrorResponse(ctx, 503, "native document routing unavailable"),
+            if (self.resolveNativePointRoute(a, lookup, try route_budget.bind(context)) catch |err| switch (route_budget.failure(context, err)) {
+                error.ReadUnavailable, error.CatalogRoutingUnavailable, error.InvalidCatalogRecord => return jsonErrorResponse(ctx, 503, "native document routing unavailable"),
                 error.Timeout, error.DeadlineExceeded => return jsonErrorResponse(ctx, 504, "request deadline exceeded"),
                 error.Canceled, error.Cancelled => return jsonErrorResponse(ctx, 408, "request canceled"),
                 else => return err,
@@ -14224,7 +14241,7 @@ pub const AntflyApiHandler = struct {
         if (self.api_server.cfg.managed_grant_secret == null) return jsonErrorResponse(ctx, 404, "not found");
         const principal = if (identity.*) |*user| user else return jsonErrorResponse(ctx, 403, "managed document authentication required");
         if (body.len > ops.max_write_request_bytes) return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit");
-        const committed = self.api_server.writeManagedDocumentBatch(a, principal, target, rows[0..next], operationContext(ctx, identity.*)) catch |err| switch (err) {
+        const committed = self.api_server.writeManagedDocumentBatch(a, principal, target, rows[0..next], operationContext(ctx, identity.*), route_budget) catch |err| switch (err) {
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return jsonErrorResponse(ctx, 403, "managed document write denied"),
             error.ManagedWriteOutcomeUnknown => return jsonErrorResponse(ctx, 409, "managed batch outcome unknown; reconcile before replay"),
             error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return jsonErrorResponse(ctx, 409, "managed document routing changed"),
@@ -25971,6 +25988,8 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         state: enum { pending, active, missing_row, old_peer, ambiguous_write } = .pending,
         calls: usize = 0,
         writes: usize = 0,
+        check_lookup: bool = false,
+        lookup_deadline: ?u64 = null,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -25978,6 +25997,13 @@ test "HTTP managed public document lookup and batch use the published encrypted 
 
         fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.check_lookup) {
+                try std.testing.expect(context.deadline_ns != null);
+                if (call == .resolve) self.lookup_deadline = context.deadline_ns else {
+                    try std.testing.expectEqual(self.lookup_deadline, context.deadline_ns);
+                    return error.DeadlineExceeded;
+                }
+            }
             const requested = switch (call) {
                 .resolve => |target_request| target_request,
                 .managed_table_point_route => |point_request| blk: {
@@ -26191,6 +26217,15 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         try std.testing.expectEqual(@as(u16, 403), response.status.code);
     }
     try auth.manager.addRoleToUser("clinician", "writer");
+    fixture.check_lookup = true;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expect(fixture.lookup_deadline != null);
+        try std.testing.expectEqual(0, fixture.writes);
+    }
+    fixture.check_lookup = false;
     {
         var response = try Fixture.batch(&handler, authorization, "{}");
         defer response.deinit();

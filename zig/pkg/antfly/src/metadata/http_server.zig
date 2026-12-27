@@ -1518,7 +1518,7 @@ pub const MetadataHttpServer = struct {
     /// Keep peer-supplied routing work bounded even when an older or malformed
     /// caller omits a budget. This matches the metadata client's transport
     /// timeout while still honoring any shorter ingress or forwarded budget.
-    const max_routing_request_budget_ms: u64 = 5_000;
+    const max_routing_request_budget_ms: u64 = @import("../replication/read_admission.zig").LookupBudget.catalog_timeout_ms;
 
     catalog_features: u32 = metadata_api.catalog_capabilities.forPeerMaintenance(metadata_api.catalog_capabilities.hosted(true), false),
     alloc: std.mem.Allocator = std.heap.page_allocator,

@@ -28518,9 +28518,18 @@ pub const ApplyStore = struct {
         const shard = try managedRouteShardTxn(a, txn, group, cut, ordinal);
         const replicas = try a.alloc(store_root_enrollment.Identity, shard.cohort.replicas.len);
         for (replicas, shard.cohort.replicas) |*out, member| out.* = member.identity;
+        var preferred: ?u8 = null;
         const urls: []const ?[]const u8 = if (request.include_data_urls) endpoints: {
             const resolved = try a.alloc(?[]const u8, replicas.len);
-            for (replicas, resolved) |identity, *url| url.* = try self.managedDataUrlTxn(a, txn, group, identity);
+            const nodes = try shard.cohort.voterIds(a);
+            const roster = metadata_table_manager.voterSetFingerprint(nodes, null);
+            var leader: managed_cohort.LeaderObservation = .{};
+            for (replicas, resolved) |identity, *url| {
+                url.* = try self.managedDataUrlTxn(a, txn, group, identity);
+                if (url.* != null)
+                    try observeManagedVoterTxn(a, txn, group, shard.authority.binding().group_id, identity, nodes.len, roster, &leader);
+            }
+            preferred = leader.preferredVoter(nodes);
             break :endpoints resolved;
         } else &.{};
         return .{
@@ -28534,6 +28543,7 @@ pub const ApplyStore = struct {
             .scope = cut.scope,
             .replicas = replicas,
             .data_urls = urls,
+            .preferred_voter = preferred,
             .sql_authority = cut.sql_authority,
             .grant_authority = if (request.include_grant_authority) cut.grantAuthority() else null,
         };
@@ -28727,6 +28737,27 @@ pub const ApplyStore = struct {
             .endpoints = endpoints,
             .shards = shards,
         };
+    }
+
+    /// Read just the named range at the same cut as its enrollment and
+    /// endpoint, even on a store hosting many unrelated ranges.
+    fn observeManagedVoterTxn(
+        a: std.mem.Allocator,
+        txn: *docstore.DocStore.Txn,
+        group: u64,
+        data_group: u64,
+        identity: store_root_enrollment.Identity,
+        count: usize,
+        roster: metadata_table_manager.VoterSetFingerprint,
+        observation: *managed_cohort.LeaderObservation,
+    ) !void {
+        const address = try ReportAddress.active(a, txn, group, identity.store_id);
+        const report = (try readStoreGroupReportTxn(a, txn, group, address, data_group, false)) orelse return;
+        // The listing indexes runtime and consensus components together.
+        // A newly mounted file can report its runtime before joining Raft.
+        if (report.group_statuses.len == 0) return;
+        if (report.group_statuses.len != 1) return error.InvalidCatalogRecord;
+        observation.observeReport(identity.node_id, count, roster, report.group_statuses[0]);
     }
 
     fn managedDataUrlTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?[]const u8 {
@@ -31771,18 +31802,11 @@ pub const ApplyStore = struct {
                 return .{ .result = .{ .collecting = intent } };
         }
 
-        var leader: checkpoint_rollout.LeaderObservation = .{};
+        var leader: managed_cohort.LeaderObservation = .{};
         for (retained.members.replicas) |member| {
             const store = try self.requireManagedFileStoreTxn(&txn, group, member.identity);
             defer metadata_table_manager.freeStore(self.alloc, store);
-            const address = try ReportAddress.active(a, &txn, group, store.store_id);
-            const report = (try readStoreGroupReportTxn(a, &txn, group, address, data_group, false)) orelse continue;
-            if (report.group_statuses.len != 1) return error.InvalidCatalogRecord;
-            const status = report.group_statuses[0];
-            const matches_roster = status.local_leader and status.local_voter and status.voter_set_known and
-                status.voter_count == nodes.len and std.meta.eql(roster, status.voter_set_fingerprint) and
-                !status.joint_consensus and !status.transition_pending and status.raft_applied_index != 0;
-            leader.observe(status.raft_term, if (matches_roster) member.identity.node_id else null);
+            try observeManagedVoterTxn(a, &txn, group, data_group, member.identity, nodes.len, roster, &leader);
         }
         const cut: checkpoint_activation.Cut = .{
             .metadata_incarnation = cluster,
@@ -105564,6 +105588,7 @@ fn runManagedHiddenTableRecovery() !void {
         slow_uri: []const u8 = "",
         slow_started: std.atomic.Value(bool) = .init(false),
         pause_captured_follower: std.atomic.Value(bool) = .init(false),
+        next_tick_ns: u64 = 0,
         release_slow: std.Io.Event = .unset,
         mutex: std.Io.Mutex = .init,
         batch: ?[]u8 = null,
@@ -105596,8 +105621,13 @@ fn runManagedHiddenTableRecovery() !void {
             return true;
         }
 
-        fn tick(tap: *@This(), ranges: *[3]DataRuntime.ManagedRaftRanges) !void {
-            for (ranges) |*owned| try owned.runRound(true);
+        fn tick(tap: *@This(), ranges: []DataRuntime.ManagedRaftRanges) !void {
+            // Drive ready messages promptly. Advancing the election on
+            // every poll turns a delayed disk write into a spurious election.
+            const now = @import("antfly_platform").time.monotonicNs();
+            const advance = now >= tap.next_tick_ns;
+            if (advance) tap.next_tick_ns = now +| @import("../../raft/runtime_loop.zig").RuntimeCadence.default_raft_tick_ms * std.time.ns_per_ms;
+            for (ranges) |*owned| try owned.runRound(advance);
             try tap.io.sleep(.fromMilliseconds(2), .awake);
         }
 
@@ -105953,6 +105983,8 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqual(.ok, server_owner.managedFileRangeNext(cursor, &budget, &check, Checker.consume));
         try std.testing.expectEqual(@as(usize, 2), check.seen);
     }
+    var recovery_step: []const u8 = "cohort election";
+    errdefer std.log.warn("managed recovery fixture failed during {s}", .{recovery_step});
     const first_host = hosts[0].?;
     const follower = second_replicas[1].identity;
     const heartbeat: raft_engine.core.Message = .{ .msg_type = .heartbeat, .from = follower.node_id, .to = voter_ids[0] };
@@ -105966,24 +105998,25 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.stepFromCohort(second_group, follower, forbidden));
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.raft.host.step(second_group, heartbeat));
     try first_host.raft.host.campaignGroup(second_group);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (first_host.raft.host.isLocalLeader(second_group) and tap.slow_started.load(.acquire)) break;
         try tap.tick(&mounted_ranges);
     }
     try std.testing.expect(tap.slow_started.load(.acquire));
     try std.testing.expect(first_host.raft.host.isLocalLeader(second_group));
+    recovery_step = "cohort replication";
     const replicated = "put:cohort=encrypted-replicated-projection";
     var accepted: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, replicated, &accepted);
     const committed = accepted orelse return error.TestUnexpectedResult;
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= committed) break;
         try tap.tick(&mounted_ranges);
     }
     try std.testing.expectEqual(committed, hosts[2].?.replica.wal.completedAppliedIndex());
     try std.testing.expect(hosts[1].?.replica.wal.completedAppliedIndex() < committed);
     tap.release_slow.set(io);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[1].?.replica.wal.completedAppliedIndex() >= committed) break;
         try tap.tick(&mounted_ranges);
     }
@@ -106018,7 +106051,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqual(committed, (try hosts[2].?.replica.projection.latestBatch(second_group)).?.commit_index);
     var after_restart: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=restarted-channel", &after_restart);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_restart.?) break;
         try tap.tick(&mounted_ranges);
     }
@@ -106071,7 +106104,7 @@ fn runManagedHiddenTableRecovery() !void {
 
     var after_reroute: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=shared-listener", &after_reroute);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_reroute.?) break;
         try tap.tick(&mounted_ranges);
     }
@@ -106089,7 +106122,7 @@ fn runManagedHiddenTableRecovery() !void {
     while (first_host.replica.wal.completedAppliedIndex() < 5) {
         var padding: ?u64 = null;
         try first_host.raft.host.proposeWithReceipt(second_group, "put:pad=before-native", &padding);
-        for (0..240) |_| {
+        for (0..2400) |_| {
             if (first_host.replica.wal.completedAppliedIndex() >= padding.?) break;
             try tap.tick(&mounted_ranges);
         }
@@ -106168,7 +106201,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectError(error.ManagedRowOutsideRange, hosts[1].?.replica.requireEntry(.{ .entry_type = .normal, .term = 1, .index = 20, .data = mixed_bytes }));
     try mounted_ranges[0].proposeRows(second_group, author, mutations, &native_index);
     try std.testing.expectError(error.Forbidden, first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &after_reroute));
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[1].?.replica.wal.completedAppliedIndex() >= native_index.? and hosts[2].?.replica.wal.completedAppliedIndex() >= native_index.?) break;
         try tap.tick(&mounted_ranges);
     }
@@ -106194,7 +106227,7 @@ fn runManagedHiddenTableRecovery() !void {
     replaced.prefix.replica_epoch += 1;
     try std.testing.expectError(error.NotLeader, mounted_ranges[0].pollRead(a, &replaced, grant, "replicated-row", true));
     try std.testing.expect((try mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true)) == .pending);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         try tap.tick(&mounted_ranges);
         switch (try mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true)) {
             .pending => {},
@@ -106211,7 +106244,7 @@ fn runManagedHiddenTableRecovery() !void {
     {
         var ranged_barrier = try mounted_ranges[0].beginRead(second_group, native_index.?, "replicated-row");
         defer mounted_ranges[0].cancelRead(ranged_barrier);
-        for (0..240) |_| {
+        for (0..2400) |_| {
             try tap.tick(&mounted_ranges);
             if (try mounted_ranges[0].pollRelationalRangeRead(a, &ranged_barrier, grant, .{
                 .lower = .{ .key = "replicated-row" },
@@ -106243,13 +106276,14 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqualStrings(private_value, reopened.private_value.?.bytes);
     }
 
+    recovery_step = "checkpoint transfer";
     const relational_mount = mounted_ranges[0].mounts.get(second_group).?;
     const file = relational_mount.physical_file.?;
     const receipt = (try file.appliedReceipt()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(native_index.?, receipt.index);
     const archive_path = try std.fs.path.join(scratch, &.{ root_parent, "relational-owner-checkpoint.afe" });
     // Leave the third voter with a known leader but behind the offered cut.
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.raft.host.leaderId(second_group) == voter_ids[0] and
             hosts[2].?.replica.wal.durable_hard_state.current_term == first_host.replica.wal.durable_hard_state.current_term) break;
         try tap.tick(&mounted_ranges);
@@ -106258,11 +106292,9 @@ fn runManagedHiddenTableRecovery() !void {
     defer tap.pause_captured_follower.store(false, .release);
     var checkpoint_marker: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:checkpoint-fixture=transferred", &checkpoint_marker);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (first_host.replica.wal.completedAppliedIndex() >= checkpoint_marker.?) break;
-        try mounted_ranges[0].runRound(true);
-        try mounted_ranges[1].runRound(true);
-        try io.sleep(.fromMilliseconds(2), .awake);
+        try tap.tick(mounted_ranges[0..2]);
     } else return error.TestUnexpectedResult;
     try std.testing.expect(hosts[2].?.replica.wal.completedAppliedIndex() < checkpoint_marker.?);
     const checkpoint_index = first_host.replica.wal.completedAppliedIndex();
@@ -106799,9 +106831,10 @@ fn runManagedHiddenTableRecovery() !void {
             try std.testing.expectEqualStrings(private_value, mounted_row.private_value.?.bytes);
         }
     }
+    recovery_step = "checkpoint restart";
     var after_live_checkpoint: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:checkpoint-fixture=replicated-after-restart", &after_live_checkpoint);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_live_checkpoint.?) break;
         try tap.tick(&mounted_ranges);
     } else return error.TestUnexpectedResult;
@@ -106913,6 +106946,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqual(second_pending.definition.policy.catalog_epoch, ready.catalog_epoch);
     try std.testing.expect((try store.managedTableReadiness(group, .{ .table_id = readiness.table_id, .policy_id = @splat(99) })) == null);
     const route_key = std.fmt.bytesToHex("replicated-row", .lower);
+    recovery_step = "route publication";
     const point: managed_birth.PointRouteRequest = .{ .target = .{ .table = second_request.logical_name }, .key_hex = &route_key };
     try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, point)) == null);
 
@@ -106975,6 +107009,7 @@ fn runManagedHiddenTableRecovery() !void {
     }
 
     try std.testing.expect(endpoints_route.grant_authority == null);
+    try std.testing.expect(endpoints_route.preferred_voter == null);
     public_point.include_grant_authority = true;
     const coordinator_json = (try store.managedTablePointRouteJson(scratch, group, public_point)).?;
     const coordinator = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, coordinator_json, .{});
@@ -107015,7 +107050,7 @@ fn runManagedHiddenTableRecovery() !void {
     try mounted_ranges[0].proposePointRows(point_route, author, routed_mutations, &routed_index);
     var routed_read = try mounted_ranges[0].beginPointRead(point_route, routed_index.?, "routed-row");
     defer mounted_ranges[0].cancelRead(routed_read);
-    for (0..240) |_| {
+    for (0..2400) |_| {
         try tap.tick(&mounted_ranges);
         switch (try mounted_ranges[0].pollRead(a, &routed_read, grant, "routed-row", true)) {
             .pending => {},
@@ -107560,6 +107595,7 @@ fn runManagedHiddenTableRecovery() !void {
     const rotation_selection: provisioner.CohortSelection = .{ .cut = stage_input.cut, .manifest_sha256 = rotation_checkpoint_digest };
     const rotation_path = try rotation_reader.cohortRotationPath(scratch, rotation_selection, stage_input.sequence);
     const ordinary_path = try rotation_reader.cohortGenerationPath(scratch, rotation_selection);
+    recovery_step = "cohort rotation";
     const selected_before_rotation = try rotation_reader.readCohortSelection(a, io, rotation.plan);
     var stale_input = candidate_input;
     stale_input.hard_state.commit_index = checkpoint_index + 1;

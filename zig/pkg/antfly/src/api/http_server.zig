@@ -10155,6 +10155,7 @@ pub const ApiHttpServer = struct {
         target: system_catalog.Target,
         rows: []const @import("../data/managed_row_log.zig").Row,
         context: api_operation.RequestContext,
+        routing: @import("../replication/read_admission.zig").LookupBudget,
     ) !bool {
         const log = @import("../data/managed_row_log.zig");
         if (rows.len > log.max_rows) return error.ManagedWriteTooLarge;
@@ -10162,7 +10163,7 @@ pub const ApiHttpServer = struct {
         const key_hex = try managed_birth.PointRouteRequest.keyHexAlloc(alloc, anchor);
         defer alloc.free(key_hex);
         const lookup: managed_birth.PointRouteRequest = .{ .target = target, .key_hex = key_hex, .require_serving = true };
-        var selected = try self.resolveManagedPointRoute(alloc, lookup, context);
+        var selected = self.resolveManagedPointRoute(alloc, lookup, try routing.bind(context)) catch |err| return routing.failure(context, err);
         defer selected.deinit();
         const route = selected.value orelse return false;
         const authority = route.grant_authority orelse return error.ReadUnavailable;

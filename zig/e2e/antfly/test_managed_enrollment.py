@@ -1843,6 +1843,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                             api, self.data_api_urls[successor_index], 1
                         )
 
+                        offset = self.cohort_tls_log.stat().st_size
+
                         def write_after_failover():
                             response = session.post(
                                 replacement,
@@ -1860,6 +1862,38 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         assert written_after_failover.status_code == 201, (
                             written_after_failover.text
                         )
+
+                        # The old voter's proxy still accepts TLS connections.
+                        # A generic proxy failure cannot prove non-admission.
+                        # Observe the first write destination as well as the
+                        # successful receipt, even if the API retried a 503.
+                        def write_destinations():
+                            with self.cohort_tls_log.open("rb") as stream:
+                                stream.seek(offset)
+                                traffic = stream.read().decode().splitlines()
+                            writes = [
+                                line.split()
+                                for line in traffic
+                                if '"POST /internal/v1/managed/point-write-v1 ' in line
+                            ]
+                            if not any(
+                                len(line) > 5 and line[5] == "200" for line in writes
+                            ):
+                                return None
+                            return [
+                                (line[2], line[5]) for line in writes if len(line) > 5
+                            ]
+
+                        destinations = wait_until(
+                            write_destinations, timeout_s=5, interval_s=0.05
+                        )
+                        assert destinations is not None, self.debug_logs()
+                        api_port_start = len(self.data_raft_ports)
+                        donor_proxy = f"peer{api_port_start + donor - 4}~"
+                        assert all(peer != donor_proxy for peer, _ in destinations), (
+                            destinations
+                        )
+                        assert sum(status == "200" for _, status in destinations) == 1
                     finally:
                         self.restart_crashed_node(metadata=False, index=donor - 4)
                     later_keys = ("checkpoint-failover",)

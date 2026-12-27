@@ -158,7 +158,7 @@ pub const Client = struct {
         if (!std.meta.eql(route.range, request.expected) or route.data_urls.len != route.replicas.len) return error.CatalogGenerationChanged;
         var context = try input.platformDeadline();
         const now = @import("antfly_platform").time.monotonicNs();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), now +| 3 * std.time.ns_per_s);
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), now +| ops.exchange_timeout_ms * std.time.ns_per_ms);
         context.deadline_io = null;
         try context.ensureActive();
         var outgoing = request;
@@ -179,7 +179,13 @@ pub const Client = struct {
         }
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
         var preproposal_timeout = false;
-        const first = if (self.voters) |voters| voters.first(route) else 0;
+        // A proxy can accept the request while its former leader is down.
+        // Prefer the current catalog observation before sending any bytes.
+        // Never treat a proxy error as proof that the voter did not commit.
+        const first = if (route.preferred_voter) |index| prefer: {
+            if (index < route.data_urls.len and route.data_urls[index] != null) break :prefer @as(usize, index);
+            break :prefer 0;
+        } else if (self.voters) |voters| voters.first(route) else 0;
         // A leadership change can leave every voter temporarily unable to
         // serve the same read. Allow one more pass under the original grant
         // and deadline. Each voter still verifies the route, grant and read
@@ -205,18 +211,27 @@ pub const Client = struct {
             const remaining = (try context.remainingTimeoutMs()).?;
             attempted = true;
             var delivery: http.RequestDeliveryTracker = .{};
+            var ms_buffer: [10]u8 = undefined;
+            const credential: http.RequestHeader = .{ .name = auth.header_name, .value = token };
+            const headers: []const http.RequestHeader = if (is_write) &.{
+                credential,
+                .{ .name = ops.write_remaining_ms_header, .value = try std.fmt.bufPrint(&ms_buffer, "{d}", .{try ops.writeVoterBudget(remaining)}) },
+            } else &.{credential};
             var response = self.executor.execute(a, .{
                 .method = .POST,
                 .uri = uri,
                 .content_type = "application/json",
-                .headers = &.{.{ .name = auth.header_name, .value = token }},
+                .headers = headers,
                 .body = body,
                 .timeout_ms = if (is_write) remaining else @min(remaining, 1100),
                 .max_response_bytes = if (is_write) 256 else ops.max_response_bytes,
                 .cancellation = &cancellation,
                 .delivery_tracker = if (is_write) &delivery else null,
             }) catch |err| {
-                if (is_write and delivery.load() != .not_sent) return error.ManagedWriteOutcomeUnknown;
+                if (is_write and delivery.load() != .not_sent) {
+                    std.log.warn("managed write delivery unconfirmed group={d} err={s}", .{ route.range.group_id, @errorName(err) });
+                    return error.ManagedWriteOutcomeUnknown;
+                }
                 switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
                     else => continue,
@@ -266,7 +281,7 @@ fn responseFailure(status: u16) anyerror {
 test "managed coordinator retries only definitely unsubmitted writes" {
     const a = std.testing.allocator;
     const Fixture = struct {
-        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, invalid_commit, denied, stale, duplicate, upgrade, read, read_handoff, read_unavailable, read_forbidden };
+        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, proxy_offline, invalid_commit, denied, stale, duplicate, upgrade, read, read_handoff, read_unavailable, read_forbidden };
         mode: Scenario,
         calls: usize = 0,
         timeout_ms: u32 = 0,
@@ -281,6 +296,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
             if (self.mode == .read or self.mode == .read_handoff or self.mode == .read_unavailable or self.mode == .read_forbidden) {
                 try std.testing.expect(request.delivery_tracker == null);
                 try std.testing.expect(self.timeout_ms <= 1100);
+                try std.testing.expect(request.header(ops.write_remaining_ms_header) == null);
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
                 if (self.mode == .read_forbidden) return .{ .status = 403 };
                 if (self.mode == .read_unavailable or self.calls == 1) return .{ .status = 503 };
@@ -292,6 +308,8 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                 return .{ .status = 200, .body = try row.encode(alloc) };
             }
             try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.write_path));
+            const budget = try ops.writeIngressBudget(request.header(ops.write_remaining_ms_header));
+            try std.testing.expectEqual(try ops.writeVoterBudget(self.timeout_ms), budget);
             const tracker = request.delivery_tracker orelse return error.TestUnexpectedResult;
             var input = try std.json.parseFromSlice(ops.WriteRequest, alloc, request.body, .{});
             defer input.deinit();
@@ -307,6 +325,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                         return error.ConnectionResetByPeer;
                     },
                     .no_outcome => return .{ .status = 503 },
+                    .proxy_offline => if (!std.mem.startsWith(u8, request.uri, "https://leader.invalid/")) return .{ .status = 503 },
                     .preproposal_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_not_proposed, "DeadlineExceeded"),
                     .ambiguous_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_unknown, "ManagedWriteOutcomeUnknown"),
                     .invalid_commit => return reply(alloc, 200, outcome.raft_mutation_outcome_committed, "{}"),
@@ -367,6 +386,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     defer absent.deinit();
     try std.testing.expect(absent.value == null);
     var route: birth.PointRoute = undefined;
+    route.preferred_voter = null;
     route.range = binding;
     route.cohort_digest = @splat(7);
     const identities = [_]@import("../metadata/store_root_enrollment.zig").Identity{ undefined, undefined, undefined };
@@ -394,6 +414,14 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     _ = try client.write(a, transferred, put, .{});
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
     try std.testing.expectEqual(@as(usize, 0), api.managed_voters.first(transferred));
+    // The prior leader's proxy would return a bare 503. A newer catalog
+    // observation must win over that hint before this non-idempotent write.
+    var fresh = route;
+    fresh.preferred_voter = 2;
+    api.managed_voters.remember(fresh, 1);
+    fixture = .{ .mode = .proxy_offline };
+    _ = try client.write(a, fresh, put, .{});
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout }) |mode| {
         api.managed_voters = .{};
         fixture = .{ .mode = mode };
