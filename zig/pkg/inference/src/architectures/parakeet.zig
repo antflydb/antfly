@@ -1787,6 +1787,10 @@ pub const DeviceDecoder = struct {
     max_frames: usize = 0,
     log_capacity: usize = 0,
     plan: ?*@import("../plan/root.zig").PlanCompute = null,
+    /// Iterations per encoder frame the windows decoded so far took (their
+    /// steps over their frames, an exponential average): how many
+    /// iterations a batch is issued before its state is first read.
+    iterations_per_frame: f64 = 0.55,
 
     /// Whether `cb` runs the decode programs.
     pub fn supported(cb: *const ComputeBackend) bool {
@@ -2094,32 +2098,48 @@ pub const DeviceDecoder = struct {
         const trace = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_TRACE", false);
         const started = @import("antfly_platform").time.monotonicNs();
         defer if (trace) std.debug.print("parakeet tdt batch: windows={d} width={d} forwards={d} iterations={d} ms={d:.2}\n", .{ windows.len, batch, forwards, iterations, @as(f64, @floatFromInt(@import("antfly_platform").time.monotonicNs() -| started)) / 1e6 });
+        // Iterations to issue before the state is read: the windows' frames
+        // left at the iterations per frame seen so far, a little over. They
+        // go out as forwards of 128, 64, ... 4 iterations back to back, with
+        // no readback between them.
+        var target: usize = 0;
+        for (windows) |window| target = @max(target, @as(usize, @intFromFloat(@ceil(@as(f64, @floatFromInt(window.frames)) * self.iterations_per_frame * 1.03))));
         while (true) {
             if (control) |active| try active.check();
-            // Iterations a forward runs: the frames the furthest-behind
-            // window has left over the frames it has advanced per iteration
-            // so far (one in three before any), as a power of two between 4
-            // and 64.
-            var wanted: usize = 4;
-            for (windows, 0..) |window, b| {
-                const frame: usize = @intFromFloat(state[b * S.len + S.frame]);
-                if (frame >= window.frames) continue;
-                const per_iteration: f64 = if (iterations == 0) 3 else @max(@as(f64, @floatFromInt(frame)) / @as(f64, @floatFromInt(iterations)), 1);
-                wanted = @max(wanted, @as(usize, @intFromFloat(@ceil(@as(f64, @floatFromInt(window.frames - frame)) / per_iteration * 1.05))));
+            var left = std.mem.alignForward(usize, @max(target -| iterations, 4), 4);
+            while (left != 0) {
+                const k: usize = if (left >= 128) 128 else std.math.floorPowerOfTwo(usize, left);
+                try self.run("parakeet-tdt-iterations", &.{ k, self.window, batch }, Iterate{ .decoder = self, .k = k, .batch = batch }, Iterate.body);
+                iterations += k;
+                forwards += 1;
+                left -= k;
             }
-            const k = std.math.clamp(std.math.ceilPowerOfTwo(usize, wanted) catch 64, 4, 64);
-            try self.run("parakeet-tdt-iterations", &.{ k, self.window, batch }, Iterate{ .decoder = self, .k = k, .batch = batch }, Iterate.body);
-            iterations += k;
-            forwards += 1;
             const values = try self.cb.toFloat32(self.state, self.allocator);
             defer self.allocator.free(values);
             if (values.len < batch * S.len) return error.InvalidOutputShape;
             @memcpy(state[0 .. batch * S.len], values[0 .. batch * S.len]);
-            var done = true;
+            // Unfinished windows: their frames left at their own rate so far.
+            var more: usize = 0;
             for (windows, 0..) |window, b| {
-                if (@as(usize, @intFromFloat(state[b * S.len + S.frame])) < window.frames) done = false;
+                const frame: usize = @intFromFloat(state[b * S.len + S.frame]);
+                if (frame >= window.frames) continue;
+                const rate = @max(self.iterations_per_frame, @as(f64, @floatFromInt(iterations)) / @as(f64, @floatFromInt(@max(frame, 1))));
+                more = @max(more, @as(usize, @intFromFloat(@ceil(@as(f64, @floatFromInt(window.frames - frame)) * rate))));
             }
-            if (done) break;
+            if (more == 0) break;
+            target = iterations + more;
+        }
+        var steps_total: usize = 0;
+        var frames_total: usize = 0;
+        for (windows, 0..) |window, b| {
+            steps_total += @intFromFloat(state[b * S.len + S.steps]);
+            frames_total += window.frames;
+        }
+        // With a window of one frame an iteration decides one step, so steps
+        // per frame are the iterations per frame a window needs.
+        if (frames_total != 0 and self.window == 1) {
+            const seen = @as(f64, @floatFromInt(steps_total)) / @as(f64, @floatFromInt(frames_total));
+            self.iterations_per_frame = 0.75 * self.iterations_per_frame + 0.25 * seen;
         }
         var most: usize = 0;
         for (windows, 0..) |_, b| most = @max(most, @as(usize, @intFromFloat(state[b * S.len + S.count])));

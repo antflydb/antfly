@@ -868,16 +868,20 @@ pub const Model = struct {
     }
 
     /// Decode the oldest queued windows, up to a batch, under the decode
-    /// gate (held by the caller). With its own lane, first wait while a
-    /// caller still encodes and the batch is not full, so windows of
-    /// overlapping callers decode together (`ANTFLY_PARAKEET_TDT_GATHER_MS`,
-    /// default 250, bounds the wait).
+    /// gate (held by the caller). With its own lane, first wait while the
+    /// callers still encoding would fit in the batch with the windows
+    /// already queued, so overlapping callers' windows decode together and
+    /// leave the device to the encoder meanwhile
+    /// (`ANTFLY_PARAKEET_TDT_GATHER_MS`, default 1000, bounds the wait).
     fn runDecodeBatch(self: *Model, control: ?parakeet_arch.ExecutionControl) !void {
         const decoder = &self.device_decoder.?;
         if (self.decoder_lane != null) {
-            const limit = (platform.env.getenvUsize("ANTFLY_PARAKEET_TDT_GATHER_MS") orelse 250) * std.time.ns_per_ms;
+            const limit = (platform.env.getenvUsize("ANTFLY_PARAKEET_TDT_GATHER_MS") orelse 1000) * std.time.ns_per_ms;
             const start = platform.time.monotonicNs();
-            while (self.encoders_busy.load(.acquire) != 0 and self.queued() < decoder.capacity and platform.time.monotonicNs() -| start < limit) {
+            while (true) {
+                const busy = self.encoders_busy.load(.acquire);
+                const waiting = self.queued();
+                if (busy == 0 or waiting >= decoder.capacity or waiting + busy > decoder.capacity or platform.time.monotonicNs() -| start >= limit) break;
                 if (control) |active| try active.check();
                 platform.time.sleepNs(100 * std.time.ns_per_us);
             }
