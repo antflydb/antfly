@@ -5281,7 +5281,34 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
     artifact["producer_json"] = json.dumps(artifact["producer_json"])
     artifact["execution"] = {"batch_items": 1, "max_output_tokens_per_item": 512}
     name = "document_units_captions_v1"
-    stateful_api.put(f"{_table_artifact_path(table, name)}/enrichment", artifact)
+    path = _table_artifact_path(table, name)
+    stateful_api.put(path + "/enrichment", artifact)
+
+    def change_captioner():
+        target = (
+            {"model": "vision-next", "provider": "openai", "revision": "c" * 40}
+            if case == "external"
+            else {"model": "example/next@" + "c" * 40, "provider": "antfly"}
+        )
+        return stateful_api._request(
+            "PATCH",
+            path + "/enrichment",
+            {
+                **target,
+                "role": "captioner",
+                "reprocess": {"selection": "previous_model"},
+            },
+        )
+
+    if stateful_api.uses_stateful_raft:
+        # This release has no distributed PDF publisher. Every configured
+        # caption adapter must reject replay before installing the change.
+        for _ in range(2):
+            denied = change_captioner()
+            assert denied.status_code == 405, denied.text
+            assert "document extraction replay unavailable" in denied.text
+        assert not server.generator_calls and not server.stats()["requests"]
+        return
     if success:
         chunks = "document_chunks_captions_v1"
         stateful_api.put(
@@ -5388,7 +5415,12 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
                     },
                     "ancestors": {
                         "unit": {
-                            "fields": ["provenance.method", "provenance.page_number"]
+                            "fields": [
+                                "provenance.method",
+                                "provenance.page_number",
+                                "provenance.reader_model",
+                                "provenance.reader_revision",
+                            ]
                         }
                     },
                 },
@@ -5399,13 +5431,17 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
         assert result["status"] == 200, result
         return result["hits"]["hits"]
 
-    assert wait_until(lambda: len(matches("rectangle")) == 1, timeout_s=30)
-    hit = matches("rectangle")[0]["hierarchy"]["matches"][0]
-    ancestor = hit["hierarchy"]["ancestors"]["unit"]
-    assert ancestor["artifact_name"] == name, ancestor
-    assert ancestor.get("document", ancestor)["provenance"]["method"] == method, (
-        ancestor
-    )
+    def matched_page(term):
+        records = wait_until(lambda: matches(term), timeout_s=30)
+        assert records and len(records) == 1, records
+        hit = records[0]["hierarchy"]["matches"][0]
+        ancestor = hit["hierarchy"]["ancestors"]["unit"]
+        assert ancestor["artifact_name"] == name, ancestor
+        page = ancestor.get("document", ancestor)["provenance"]
+        assert page["method"] == method, ancestor
+        return page
+
+    assert matched_page("rectangle")["reader_revision"] == provenance["reader_revision"]
     assert not matches("footer")
     if case == "external":
         request = server.generator_calls[0]
@@ -5415,22 +5451,11 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
 
         # Replace the hosted captioner independently. The revision belongs
         # to artifact provenance, never the provider's invocation name.
-        path = _table_artifact_path(table, name)
         server.generator_text = "CAPTION: Emerald shape"
-        change = stateful_api._request(
-            "PATCH",
-            path + "/enrichment",
-            {
-                "role": "captioner",
-                "model": "vision-next",
-                "provider": "openai",
-                "revision": "c" * 40,
-                "reprocess": {"selection": "previous_model"},
-            },
-        )
+        change = change_captioner()
         assert change.status_code == 202, change.text
-        job = stateful_api.post(
-            path + f"/reprocess-jobs/{change.json()['job_id']}/advance", {}
+        job = _advance_generator_job(
+            stateful_api, path + f"/reprocess-jobs/{change.json()['job_id']}/advance"
         )
         assert job["reprocessed"] == 1 and job["failed"] == 0, job
 
@@ -5440,7 +5465,9 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
 
         assert wait_until(updated, timeout_s=35), (published(), server.generator_calls)
         assert server.generator_calls[-1]["model"] == "vision-next"
-        assert wait_until(lambda: matches("emerald"), timeout_s=20)
+        replacement = matched_page("emerald")
+        assert replacement["reader_model"] == "openai/vision-next"
+        assert replacement["reader_revision"] == "c" * 40
         assert not matches("green")
         return
     if executor == "generator":
