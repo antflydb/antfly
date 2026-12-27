@@ -21,7 +21,7 @@ class ModelReprocessOptions:
             Default: ModelReprocessOptionsSelection.NONE.
         reasons (list[ModelReprocessOptionsReasonsItem] | Unset): Match any of these reasons. Valid only with
             needs_review.
-        limit (int | Unset): Maximum source records per advance. Default: 100.
+        limit (int | Unset): Maximum source records per shard per advance. Default: 100.
     """
 
     selection: ModelReprocessOptionsSelection | Unset = ModelReprocessOptionsSelection.NONE

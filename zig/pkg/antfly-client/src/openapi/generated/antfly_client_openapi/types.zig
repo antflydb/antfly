@@ -44722,7 +44722,7 @@ pub const ModelReprocessOptions = struct {
     selection: ?[]const u8 = null,
     /// Match any of these reasons. Valid only with needs_review.
     reasons: ?[]const []const u8 = null,
-    /// Maximum source records per advance.
+    /// Maximum source records per shard per advance.
     limit: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
