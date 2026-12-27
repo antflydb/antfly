@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -1092,20 +1092,45 @@ def apply_timeout_evidence(lines, boundaries):
         rb"warning: ordered (storage|projection) completion group=(\d{1,20}) "
         rb"index=(\d{1,20}) (?:phase=(\w+) )?elapsed_ms=(\d{1,20})\b"
     )
+    slow = re.compile(
+        rb"warning: slow data apply group=(\d{1,20}) bytes=\d{1,20} total_ms=\d{1,20} "
+        rb"projection_ms=\d{1,20} statement_ms=\d{1,20} phase=\w+ owner_ms=(\d{1,20}) "
+        rb"invalidation_ms=\d{1,20} index=(\d{1,20}) dispatch_ms=(\d{1,20}) collect_ms=(\d{1,20})\b"
+    )
+    # Either side of a timeout may log first. Keep only timings for the
+    # most recent positions until a deadline puts them in the report.
+    recent = OrderedDict()
     samples = {}
     for phase, line in phased_lines(lines, boundaries):
         if event := timeout.search(line):
             key = int(event[1]), int(event[2])
-            if len(samples) < 16:
-                samples.setdefault(key, dict(phase=phase))
-        elif samples and (event := completion.match(line)):
+            if len(samples) < 16 and key not in samples:
+                samples[key] = dict(phase=phase, **recent.pop(key, {}))
+            continue
+        if event := completion.match(line):
             key = int(event[2]), int(event[3])
-            if key in samples:
-                kind = event[1].decode("ascii")
-                if event[4] in (b"prepare", b"commit"):
-                    kind = event[4].decode("ascii")
-                ms = int(event[5])
-                samples[key][kind] = max(ms, samples[key].get(kind, 0))
+            kind = event[1].decode("ascii")
+            if event[4] in (b"prepare", b"commit", b"rows", b"close"):
+                kind = event[4].decode("ascii")
+            timings = {kind: int(event[5])}
+        elif event := slow.match(line):
+            key = int(event[1]), int(event[3])
+            timings = dict(
+                owner_ms=int(event[2]),
+                dispatch_ms=int(event[4]),
+                collect_ms=int(event[5]),
+            )
+        else:
+            continue
+        if key in samples:
+            row = samples[key]
+        else:
+            row = recent.setdefault(key, {})
+            recent.move_to_end(key)
+            if len(recent) > 64:
+                recent.popitem(last=False)
+        for field, ms in timings.items():
+            row[field] = max(ms, row.get(field, 0))
     return samples
 
 
@@ -1133,6 +1158,50 @@ def test_apply_timeout_evidence_joins_exact_positions_across_phases():
         )
         == 16
     )
+
+
+def test_apply_timeout_evidence_keeps_bounded_prior_phases():
+    timeout = (
+        b"warning: data raft apply wait timed out group_id=7 target=15 applied=14\n"
+    )
+    projection = (
+        b"warning: ordered projection completion group=7 index=15 elapsed_ms=461\n"
+    )
+    native = b"warning: ordered storage completion group=7 index=15 phase=rows elapsed_ms=6515 result=ok end_ns=1\n"
+    slow = (
+        b"warning: slow data apply group=7 bytes=406230 total_ms=6520 projection_ms=0 "
+        b"statement_ms=6520 phase=rows owner_ms=6515 invalidation_ms=0 index=15 "
+        b"dispatch_ms=0 collect_ms=6520\n"
+    )
+    unrelated = [
+        projection.replace(b"index=15 ", f"index={i} ".encode()) for i in range(20, 85)
+    ]
+    rows = [
+        projection,
+        projection.replace(b"461", b"100"),
+        native.replace(b"7 ", b"8 "),
+        slow.replace(b"index=15 ", b"index=16 "),
+        timeout,
+        *unrelated,
+        native,
+        slow,
+        native.replace(b"rows", b"sensitive").replace(b"6515", b"3"),
+    ]
+    assert apply_timeout_evidence(rows, [(len(projection), "seed")]) == {
+        (7, 15): dict(
+            phase="seed",
+            projection=461,
+            rows=6515,
+            owner_ms=6515,
+            collect_ms=6520,
+            dispatch_ms=0,
+            storage=3,
+        )
+    }
+    assert apply_timeout_evidence([projection, *unrelated, timeout], []) == {
+        (7, 15): dict(phase="activation")
+    }
+    assert apply_timeout_evidence([projection, native, slow], []) == {}
 
 
 def check_statement_admission(path, boundaries):
@@ -2282,7 +2351,12 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
 
     def read_failure_phases():
         path = getattr(getattr(api, "_server", None), "data_log_path", None)
-        if path and path.is_file() and os.getenv("ANTFLY_STATEMENT_PHASES"):
+        if not path or not path.is_file():
+            return
+        with path.open("rb") as stream:
+            if positions := apply_timeout_evidence(stream, boundaries):
+                print(f"hourly stalled_positions={positions}", flush=True)
+        if os.getenv("ANTFLY_STATEMENT_PHASES"):
             # Keep failure evidence when the isolated fixture is removed.
             with path.open(errors="replace") as stream:
                 duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
