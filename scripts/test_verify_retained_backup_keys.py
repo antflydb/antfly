@@ -4300,21 +4300,22 @@ def test_native_primary_archive_checks_inner_keys(
         ]
 
 
-def history_transfer(*, group=42):
+def history_transfer(
+    *, group=42, backend="quepaxa", index=28, scope="ab" * 16, native=None
+):
     cipher = "aes256-gcm"
     store = dict(
         envelope_cipher=cipher, manifest_cipher=cipher, runs=1, aes256_gcm_runs=1
     )
-    scope = "ab" * 16
     materialization = "cd" * 16
-    cut = f"{scope}/group-{group}/index-28"
+    cut = f"{scope}/group-{group}/index-{index}"
 
     def descriptor(role, domain, member):
         return dict(
             version=1,
             revision=1,
             cipher=cipher,
-            key_reference=role,
+            key_reference=(native or role) if role in ("primary", "frozen") else role,
             key_version=None,
             member=member,
             scope=domain,
@@ -4323,12 +4324,12 @@ def history_transfer(*, group=42):
         )
 
     return dict(
-        index=28,
+        index=index,
         transfer_scope=scope,
         transfer_materialization=materialization,
         payload_key_id="payload",
-        primary_key_id="primary",
-        frozen_key_id="frozen",
+        primary_key_id=native or "primary",
+        frozen_key_id=native or "frozen",
         witness_key_id="witness",
         transfer_ciphers=dict(
             payload=dict(envelope_cipher=cipher, cipher=cipher),
@@ -4346,12 +4347,12 @@ def history_transfer(*, group=42):
             primary=descriptor(
                 "primary",
                 "antfly/directory-primary-key/v1",
-                f"quepaxa/native/{cut}/primary",
+                f"{backend}/native/{cut}/primary",
             ),
             frozen=descriptor(
                 "frozen",
                 "antfly/directory-primary-key/v1",
-                f"quepaxa/native/{cut}/frozen",
+                f"{backend}/native/{cut}/frozen",
             ),
         ),
     )

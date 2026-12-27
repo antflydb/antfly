@@ -2863,6 +2863,18 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
         )
 
 
+def verify_lite_descriptors(entry, source, fmt, scan):
+    # A detailed drill binds both the retained source and the recovered file.
+    # An older unpinned plan may omit both descriptors, never just one.
+    required = (
+        "key_dependency_version" in entry
+        or "key_dependency" in source
+        or "key_dependency" in scan
+    )
+    EnvelopeDependency.read(source, fmt, required=required)
+    EnvelopeDependency.read(scan, "aflite", required=required)
+
+
 def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None):
     # Never let a failed recovery erase known provider or archive dependencies.
     # Restoring a soft-deleted generation requires a distinct provider operation.
@@ -2878,15 +2890,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
             pin, audit, copy, sources, now, roster
         )
         if lite is not None:
-            # A Lite drill attests both the source stream and the temporary
-            # restored file. Treat mixed legacy/v1 evidence as incomplete.
-            pinned = (
-                "key_dependency_version" in entry
-                or "key_dependency" in archive
-                or "key_dependency" in lite
-            )
-            EnvelopeDependency.read(archive, "afe", required=pinned)
-            EnvelopeDependency.read(lite, "aflite", required=pinned)
+            verify_lite_descriptors(entry, archive, "afe", lite)
         components = local_components(retained, True)
         suites = components.ciphers
         for suite in sorted(suites.intersection(ciphers)):
@@ -3388,8 +3392,7 @@ def match_backup_recovery(
                 raise ValueError("invalid local Lite recovery scan")
             if fmt == "aflite" and proof["sha256"] != digest:
                 raise ValueError("snapshot recovery changed the retained file")
-            if reports[row["scope_id"]][0].get("key_dependency_version"):
-                EnvelopeDependency.read(proof, "aflite", required=True)
+            verify_lite_descriptors(reports[row["scope_id"]][0], local, fmt, proof)
             bindings = lite_scan_bindings(proof, digest if fmt == "afe" else None)
         for key, value in bindings:
             if scans.setdefault(key, value) != value:

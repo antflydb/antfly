@@ -5506,6 +5506,49 @@ def test_invalid_lite_canary_pin(backup_plan, digest):
         evidence.reconcile(publish(), lambda: now)
 
 
+def _describe_retained_lite(source, scan):
+    from test_key_dependency import envelope
+
+    source.update(
+        archive_cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        key_dependency=envelope(
+            member=source["object_id"], key_reference=source["wrapping_key_id"]
+        ),
+    )
+    scan["key_dependency"] = envelope(
+        member=scan["file_id"],
+        key_reference=scan["wrapping_key_id"],
+        scope="antfly/lite-file-key/aes256-gcm/v1",
+        role="file",
+        recovery="cold_reopen_and_read",
+    )
+
+
+def test_local_lite_requires_descriptor_pair_without_version_pin(backup_plan):
+    _, reports, _, report, _, publish, now = backup_plan
+    sources = {row["ref"]: row for row in reports["local"]["copies"]}
+    for drill in report["copies"]:
+        source = sources[drill["source"]["ref"]]
+        _describe_retained_lite(source, drill["lite_scan"])
+
+    def replay():
+        return evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+
+    assert replay()["status"] == evidence.CLEAR
+    # Removing a descriptor from just one copy cannot fall back to a key
+    # name, even when the other mirror and both pinned canaries are valid.
+    mirror = report["copies"][1]
+    for member in (sources[mirror["source"]["ref"]], mirror["lite_scan"]):
+        descriptor = member.pop("key_dependency")
+        result = replay()
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+        member["key_dependency"] = descriptor
+    assert replay()["status"] == evidence.CLEAR
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -14134,6 +14177,134 @@ def test_standby_version_nine_reconciles_encrypted_artifacts(
     assert "dependency_manifest" not in rejected
 
 
+def _handoff_directory(item, row):
+    from test_key_dependency import envelope
+
+    row.update(
+        envelope_cipher="aes256-gcm",
+        required_wal_cipher="aes256-gcm",
+        index_format="graph" if item["ref"] == "frozen" else "primary",
+        key_dependency=envelope(
+            member=item["owner"],
+            key_reference=row["wrapping_key_id"],
+            role="directory",
+            scope="antfly/directory-primary-key/v1",
+            recovery="cold_reopen_and_read",
+        ),
+    )
+
+
+def _handoff_wal_controls(tmp_path, item, row, inventory, local):
+    import struct
+    from pathlib import Path
+    from recovery.envelope_rotation import control_inventory
+
+    root = Path(item["path"]).parent
+    controls = {}
+    identity = bytes.fromhex(row["object_id"])
+    index = struct.pack("<16sQQ36x", identity, 1, 0)
+    for kind, path, data in (
+        ("wal_current", root / "wal/index", index),
+        ("wal_protection", root / "wal.protection", identity + bytes(48)),
+    ):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes(data)
+        controls[kind] = path, hashlib.sha256(data).hexdigest()
+    for control in control_inventory(item, controls):
+        inventory["copies"].append(control)
+        receipt = dict(
+            ref=control["ref"],
+            format=control["format"],
+            kind=control["kind"],
+            manifest_id=0,
+            sequence=0,
+            envelope_sha256=item["sha256"],
+            expected_sha256=control["sha256"],
+            object_id=row["object_id"],
+            wrapping_key_id=row["wrapping_key_id"],
+            status="verified_other_key",
+            manifest_cipher_counts={"aes256-gcm": 0},
+            envelope_cipher="aes256-gcm",
+            key_dependency=deepcopy(row["key_dependency"]),
+        )
+        if control["kind"] == "wal_current":
+            receipt["wal_control_hex"] = index.hex()
+        local["copies"].append(receipt)
+
+
+def _handoff_ebs_volume(tmp_path, plan, reports, snapshots):
+    entry = next(scope for scope in plan["scopes"] if scope["id"] == "ebs")
+    report = reports["ebs"]
+    path = tmp_path / entry["inventory"]
+    inventory = json.loads(path.read_bytes())
+    volume = dict(
+        volume_id="vol-1234abcd",
+        kms_key_arn="arn:aws:kms:us-west-2:111111111111:key/volume",
+    )
+    inventory["volumes"].append(volume)
+    report["volumes"].append(
+        dict(volume, associated_kms_key_arns=[], required_retiring_keys=[])
+    )
+    path.write_text(json.dumps(inventory))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    entry["inventory_sha256"] = report["inventory_sha256"] = digest
+    for row in snapshots["copies"]:
+        if row["scope_id"] == "ebs":
+            row["inventory_sha256"] = digest
+
+
+def _check_handoff_dependencies(scopes, reports):
+    from operator import itemgetter
+
+    for name, scope in scopes.items():
+        if scope["audit"] != evidence.LOCAL:
+            continue
+        audited = {row["ref"]: row for row in reports[name]["copies"]}
+        for resource in scope["resources"]:
+            source = audited.pop(resource["resource"]["ref"])
+            transfer = source.get("quepaxa_transfer", source)
+            expected = [
+                source["key_dependency"],
+                *transfer.get("transfer_dependencies", {}).values(),
+            ]
+            observed = [
+                component["envelope"]
+                for component in resource["components"]
+                if component["envelope"] is not None
+            ]
+            assert sorted(observed, key=itemgetter("role")) == sorted(
+                expected, key=itemgetter("role")
+            )
+        assert not audited
+
+    # The final index must distinguish a live disk from a snapshot and
+    # preserve each observed Cloud KMS version, even when the key is shared.
+    disks = []
+    for row in scopes["compute"]["resources"]:
+        resource = row["resource"]
+        (component,) = row["components"]
+        key = (
+            component["key_reference"]
+            + "/cryptoKeyVersions/"
+            + component["key_version"]
+        )
+        disks.append((resource["resource"], resource["id"], key))
+    assert sorted(disks) == sorted(
+        (row["resource"], row["id"], row["kms_key_name"])
+        for row in reports["compute"]["copies"]
+    )
+    ebs = reports["ebs"]
+    expected = {("default", "ebs"): ebs["ebs_default_kms_key_arn"]}
+    for group, field in (("volumes", "volume_id"), ("snapshots", "snapshot_id")):
+        for row in ebs[group]:
+            expected[field, row[field]] = row["kms_key_arn"]
+    for row in scopes["ebs"]["resources"]:
+        (identity,) = row["resource"].items()
+        (component,) = row["components"]
+        assert component["key_reference"] == expected.pop(identity)
+    assert not expected
+
+
 def _check_handoff_audit_omissions(plan, reports, blocked):
     """An independently pinned incomplete audit must not authorize a restart."""
     assert plan["version"] == 9 and plan["require_audit_pins"]
@@ -14141,7 +14312,7 @@ def _check_handoff_audit_omissions(plan, reports, blocked):
         scope = entry["id"]
         report = reports[scope]
         if entry["audit"] == evidence.EBS:
-            groups = [report["snapshots"]]
+            groups = [report["volumes"], report["snapshots"]]
         elif entry["audit"] == evidence.VAULTS:
             groups = [vault["recovery_points"] for vault in report["vaults"]]
         else:
@@ -14180,6 +14351,9 @@ def test_retirement_across_mounted_handoff(
     from pathlib import Path
     from recovery.evidence import table_owners
     from recovery.restart_files import RestartFiles
+    from recovery.key_dependency import snapshot_identity
+    from test_key_dependency import envelope
+    from test_verify_retained_backup_keys import history_transfer
 
     binary, target = mounted_artifact_standby
     plan, _, publish, _ = artifact_plan
@@ -14211,13 +14385,31 @@ def test_retirement_across_mounted_handoff(
             wal["owner"],
             hashlib.sha256(snapshot.read_bytes()).hexdigest(),
         )
+        cut = reports["local"]["copies"][-1]
+        domain, member = snapshot_identity(cut)
+        cut.update(
+            envelope_cipher="aes256-gcm",
+            key_dependency=envelope(
+                scope=domain,
+                member=member,
+                role="raft_snapshot",
+                key_reference=cut["wrapping_key_id"],
+                recovery="cold_reopen_and_read",
+            ),
+            **history_transfer(
+                group=17,
+                backend=backend,
+                index=cut["index"],
+                scope=cut["transfer_scope"],
+                native="native",
+            ),
+        )
         scope["raft_snapshot_transfer_scopes"] = [transfer["transfer_scope"]]
         keys = ["new", "snapshot", "payload", "native", "witness", "historical"]
         native = "native"
         sidecars = [snapshot]
     else:
         from test_compacted_dependencies import write_selected_generation
-        from test_verify_retained_backup_keys import history_transfer
 
         destination, selector, snapshot, generation = write_selected_generation(
             tmp_path / node, 17
@@ -14235,7 +14427,6 @@ def test_retirement_across_mounted_handoff(
         keys = ["new", "primary", "frozen", "payload", "witness", "historical"]
         native = "primary"
         sidecars = [selector, snapshot]
-        plan["voter_recovery"]["verify_restart_files"] = True
         cursors = {"4": snapshot.parent / "quepaxa-applied.v1"}
         for voter in ("1", "2", "3"):
             peer = next(c for c in items["copies"] if c["ref"] == "live-" + voter)
@@ -14261,6 +14452,7 @@ def test_retirement_across_mounted_handoff(
     digest = hashlib.sha256(frozen.read_bytes()).hexdigest()
     root = f"{4:032x}"
     recovery = plan["voter_recovery"]
+    recovery["verify_restart_files"] = True
     recovery["roster"][-1]["data_root_id"] = root
     recovery["retained_directories"]["local"].append("frozen")
     items["copies"].append(
@@ -14283,7 +14475,27 @@ def test_retirement_across_mounted_handoff(
             status="verified_other_key",
         )
     )
+    for entry in plan["scopes"]:
+        if entry["audit"] != evidence.LOCAL:
+            continue
+        entry["key_dependency_version"] = 1
+        if entry["id"].startswith("restored-"):
+            (item,) = json.loads((tmp_path / entry["inventory"]).read_bytes())["copies"]
+            (row,) = reports[entry["id"]]["copies"]
+            _handoff_directory(item, row)
+    audits = {row["ref"]: row for row in local["copies"]}
+    for item in list(items["copies"]):
+        row = audits[item["ref"]]
+        if row["format"] == "directory_key":
+            _handoff_directory(item, row)
+            if row["ref"].startswith("live-"):
+                _handoff_wal_controls(tmp_path, item, row, items, local)
     coverage = local["directory_envelope_coverage"][0]
+    coverage["replica_wal_refs"] = sorted(
+        row["ref"]
+        for row in local["copies"]
+        if row["format"] == "directory_manifest_artifact"
+    )
     coverage["envelope_count"] += 1
     coverage["secondary_index_sha256"] = evidence.secondary_commitment(
         tmp_path / "replica",
@@ -14295,6 +14507,8 @@ def test_retirement_across_mounted_handoff(
     _bind_live_owners(voter_plan, {})
     for row in backup_plan[3]["copies"]:
         row["inventory_sha256"] = scope["inventory_sha256"]
+        _describe_retained_lite(audits[row["source"]["ref"]], row["lite_scan"])
+    _handoff_ebs_volume(tmp_path, plan, reports, snapshot_plan[2])
     publish()
     plan["require_audit_pins"] = True
     for entry in plan["scopes"]:
@@ -14336,6 +14550,31 @@ def test_retirement_across_mounted_handoff(
                     blocked()["voter_recovery"]
                     == "live voter stores or keyring changed"
                 )
+
+    # The key selected by a vault operator can still be in use by a live
+    # EBS volume, even if both independently scoped audits are clear.
+    with monkeypatch.context() as patch:
+        vaults = next(s for s in plan["scopes"] if s["id"] == "vaults")
+        (volume,) = reports["ebs"]["volumes"]
+        target_key = volume["kms_key_arn"]
+        for record in (vaults, reports["vaults"]):
+            patch.setitem(
+                record, "retiring_keys", [*record["retiring_keys"], target_key]
+            )
+        patch.setitem(
+            plan, "fleet_retiring_keys", [*plan["fleet_retiring_keys"], target_key]
+        )
+        patch.setitem(
+            vaults,
+            "report_sha256",
+            hashlib.sha256(json.dumps(reports["vaults"]).encode()).hexdigest(),
+        )
+        retained = reconcile(**options)
+        assert retained["status"] == evidence.PROGRESS, retained.get("failures")
+        assert retained["retained_dependency"] is True
+        assert retained["retirement_blockers"]["keys"][target_key] == [
+            dict(scope_id="ebs", volume_id=volume["volume_id"])
+        ]
 
     for missing in keys[1:]:
         pin["keyrings"]["4"] = [k for k in keys if k != missing]
@@ -14549,6 +14788,8 @@ def test_retirement_across_mounted_handoff(
     pair = standby_files[0]["copies"][0]
     for path in (
         destination,
+        destination.parent / "wal/index",
+        destination.parent / "wal.protection",
         *sidecars,
         frozen,
         tmp_path / "daily.afe",
@@ -14577,13 +14818,7 @@ def test_retirement_across_mounted_handoff(
     assert original_checkpoint.read_bytes() == original_bytes
     assert manifest["voter_key_index"] == index
     scopes = manifest_scopes(result)
-    for entry in plan["scopes"]:
-        if entry["audit"] == evidence.LOCAL:
-            audited = reports[entry["id"]]["copies"]
-            resources = scopes[entry["id"]]["resources"]
-            assert sorted(row["resource"]["ref"] for row in resources) == sorted(
-                row["ref"] for row in audited
-            )
+    _check_handoff_dependencies(scopes, reports)
     backups = {
         row["resource"]["ref"]: row["backup_recovery"]["report_sha256"]
         for row in scopes["local"]["resources"]
