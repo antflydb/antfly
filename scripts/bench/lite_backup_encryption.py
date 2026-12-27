@@ -54,6 +54,41 @@ def measure(
     return cost
 
 
+def archive_operation_costs(samples_by_variant, rows, value_bytes):
+    """Median trial rates and worst observed RSS for each archive operation."""
+    summaries = {}
+    for variant, samples in samples_by_variant.items():
+        summaries[variant] = {}
+        for operation in ("export", "restore", "inspect", "verify"):
+            if not any(operation in sample for sample in samples):
+                continue
+            costs = [sample[operation] for sample in samples]
+            seconds = [cost["seconds"] for cost in costs]
+            summary = {
+                "seconds": statistics.median(seconds),
+                "archive_mib_per_second": statistics.median(
+                    sample["archive_bytes"] / (1024**2 * elapsed)
+                    for sample, elapsed in zip(samples, seconds, strict=True)
+                ),
+                "peak_rss_bytes": max(cost["peak_rss_bytes"] for cost in costs),
+            }
+            if operation in ("export", "restore"):
+                # Count source rows once, before base64, framing and replication.
+                summary["rows_per_second"] = statistics.median(
+                    rows / elapsed for elapsed in seconds
+                )
+                summary["raw_value_mib_per_second"] = statistics.median(
+                    rows * value_bytes / (1024**2 * elapsed) for elapsed in seconds
+                )
+            if any("server_rss_sampled_peak_bytes" in cost for cost in costs):
+                # Server samples are independent of the CLI's wait4 high-water mark.
+                summary["server_rss_sampled_peak_bytes"] = max(
+                    cost["server_rss_sampled_peak_bytes"] for cost in costs
+                )
+            summaries[variant][operation] = summary
+    return summaries
+
+
 def archive_sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -542,23 +577,33 @@ def benchmark(args, root):
                     )
         if archive_sha256(archive) != before:
             raise ValueError("restore changed the retained archive")
+        archive_bytes = archive.stat().st_size
+        costs = archive_operation_costs(
+            {
+                variant: [
+                    {"archive_bytes": archive_bytes, "restore": sample}
+                    for sample in samples
+                    if sample[variation] == variant
+                ]
+                for variant, _, _ in variants
+            },
+            args.rows,
+            args.value_bytes,
+        )
         return {
             "cipher": args.cipher,
             "rows": args.rows,
             "raw_value_bytes_per_row": args.value_bytes,
             "verified_values_per_output": args.rows,
-            "archive_bytes": archive.stat().st_size,
+            "archive_bytes": archive_bytes,
             "archive_sha256": before,
             "default_text_index": not args.without_text_index,
             **source_index_cost,
             "samples": samples,
+            "archive_operation_costs": costs,
             "median_restore_seconds": {
-                variant: statistics.median(
-                    sample["seconds"]
-                    for sample in samples
-                    if sample[variation] == variant
-                )
-                for variant, _, _ in variants
+                variant: summary["restore"]["seconds"]
+                for variant, summary in costs.items()
             },
         }
 
@@ -731,33 +776,12 @@ def benchmark(args, root):
                 ):
                     raise ValueError("the reserved staging path was modified")
                 samples.append(sample)
-    operations = (
-        ("export", "restore", "inspect") if args.inspect else ("export", "restore")
-    )
+    samples_by_variant = {}
+    for sample in samples:
+        variant = sample.get("archive_cipher") or sample["format"]
+        samples_by_variant.setdefault(variant, []).append(sample)
+    costs = archive_operation_costs(samples_by_variant, args.rows, args.value_bytes)
     if args.compare_archive_formats:
-        medians = {}
-        for mode, cipher in modes:
-            selected = [
-                row
-                for row in samples
-                if row["format"] == mode and row["archive_cipher"] == cipher
-            ]
-            medians[cipher or mode] = {
-                op: {
-                    "seconds": statistics.median(
-                        row[op]["seconds"] for row in selected
-                    ),
-                    "archive_mib_per_second": statistics.median(
-                        row["archive_bytes"] / (1024**2 * row[op]["seconds"])
-                        for row in selected
-                    ),
-                    "peak_rss_bytes": max(
-                        row[op]["peak_rss_bytes"] for row in selected
-                    ),
-                }
-                for op in (*operations, "verify")
-                if op in selected[0]
-            }
         return {
             "rows": args.rows,
             "raw_value_bytes_per_row": args.value_bytes,
@@ -767,17 +791,8 @@ def benchmark(args, root):
             "default_text_index": not args.without_text_index,
             "samples": samples,
             **source_index_cost,
-            "archive_operation_costs": medians,
+            "archive_operation_costs": costs,
         }
-    ratios = {}
-    for operation in operations:
-        times = {
-            mode: statistics.median(
-                row[operation]["seconds"] for row in samples if row["format"] == mode
-            )
-            for mode in ("afb", "afe")
-        }
-        ratios[operation] = times["afe"] / times["afb"]
     return {
         "cipher": args.cipher,
         "rows": args.rows,
@@ -787,7 +802,11 @@ def benchmark(args, root):
         "samples": samples,
         "default_text_index": not args.without_text_index,
         **source_index_cost,
-        "median_encrypted_to_plain_time": ratios,
+        "archive_operation_costs": costs,
+        "median_encrypted_to_plain_time": {
+            op: costs["afe"][op]["seconds"] / plain["seconds"]
+            for op, plain in costs["afb"].items()
+        },
     }
 
 

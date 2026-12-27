@@ -18,6 +18,77 @@ import pytest
 from lite_backup_encryption import DEFAULT_TEXT_INDEX, verified_text_count
 
 
+def test_archive_rates_use_each_trials_size_and_elapsed_time():
+    mib = 1024**2
+    samples = {
+        "afb": [
+            {
+                "archive_bytes": 3 * mib,
+                "export": {"seconds": 1, "peak_rss_bytes": 120},
+                "restore": {
+                    "seconds": 2,
+                    "peak_rss_bytes": 200,
+                    "server_rss_sampled_peak_bytes": 900,
+                },
+                "verified_replica_rows": 24,
+            },
+            {
+                "archive_bytes": 4 * mib,
+                "export": {"seconds": 4, "peak_rss_bytes": 100},
+                "restore": {
+                    "seconds": 8,
+                    "peak_rss_bytes": 220,
+                    "server_rss_sampled_peak_bytes": 800,
+                },
+                "verified_replica_rows": 24,
+            },
+        ]
+    }
+    costs = bench.archive_operation_costs(samples, rows=8, value_bytes=mib // 4)
+    assert costs["afb"]["export"] == {
+        "seconds": 2.5,
+        "archive_mib_per_second": 2,
+        "rows_per_second": 5,
+        "raw_value_mib_per_second": 1.25,
+        "peak_rss_bytes": 120,
+    }
+    assert costs["afb"]["restore"] == {
+        "seconds": 5,
+        "archive_mib_per_second": 1,
+        "rows_per_second": 2.5,
+        "raw_value_mib_per_second": 0.625,
+        "peak_rss_bytes": 220,
+        "server_rss_sampled_peak_bytes": 900,
+    }
+
+
+def test_restore_only_and_archive_metadata_operations_stay_distinct():
+    mib = 1024**2
+    cost = {"seconds": 2, "peak_rss_bytes": 100}
+    samples = {
+        "baseline": [{"archive_bytes": mib, "restore": cost}],
+        "candidate": [{"archive_bytes": mib, "restore": cost | {"seconds": 1}}],
+    }
+    costs = bench.archive_operation_costs(samples, rows=8, value_bytes=1024)
+    assert set(costs["baseline"]) == {"restore"}
+    assert costs["baseline"]["restore"]["rows_per_second"] == 4
+    assert costs["candidate"]["restore"]["rows_per_second"] == 8
+
+    archive = {"archive_bytes": mib, "export": cost, "restore": cost, "inspect": cost}
+    samples = {"afb": [archive], "aes256-gcm": [archive | {"verify": cost}]}
+    costs = bench.archive_operation_costs(samples, rows=8, value_bytes=1024)
+    assert "verify" not in costs["afb"]
+    assert (
+        costs["aes256-gcm"]["verify"]
+        == costs["afb"]["inspect"]
+        == {
+            "seconds": 2,
+            "archive_mib_per_second": 0.5,
+            "peak_rss_bytes": 100,
+        }
+    )
+
+
 @pytest.fixture
 def healthy_index():
     return {
