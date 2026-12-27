@@ -32534,20 +32534,38 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const blas = if (self.cublaslt) |*value| value else return null;
     if (request.softcap > 0 and !request.f32_output) return null;
-    if (request.plane_ends.len != 0) return null;
     if (request.f32_output and request.activation != .none) return null;
-    if (request.bias != null) {
+    if (request.bias != null and request.plane_ends.len == 0) {
         const biased = (try @import("block_decoder_ops.zig").biasedBf16Linear(self, request)) orelse return null;
         errdefer freeTensor(self, biased);
         try geluInPlace(self, request, tensorFromCt(biased).buffer);
         return biased;
     }
+    if (request.bias != null or (request.plane_ends.len != 0 and (request.softcap > 0 or request.activation != .none))) return null;
     var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
     const input = tensorFromCt(request.input).buffer;
     const weight = tensorFromCt(request.weight).buffer;
-    try rowConsistentBf16Matmul(self, blas, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width, request.f32_output);
+    if (request.plane_ends.len == 0) {
+        try rowConsistentBf16Matmul(self, blas, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width, request.f32_output);
+    } else {
+        // Each plane is its weight rows' projection, stored `[rows, width]`
+        // after the planes before it.
+        const out_size: usize = if (request.f32_output) 4 else 2;
+        const rows: usize = request.rows;
+        var begin: usize = 0;
+        for (request.plane_ends) |end_u32| {
+            const end: usize = end_u32;
+            if (end <= begin or end > request.out_width) return error.InvalidShape;
+            const cols = end - begin;
+            const plane_weight = try weight.borrowRange(begin * request.in_width * 2, cols * request.in_width * 2);
+            const plane_out = try output.buffer.borrowRange(begin * rows * out_size, cols * rows * out_size);
+            try rowConsistentBf16Matmul(self, blas, plane_out, input, plane_weight, workspace, request.rows, request.in_width, cols, request.f32_output);
+            begin = end;
+        }
+        if (begin != request.out_width) return error.InvalidShape;
+    }
     if (request.f32_output and request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
     try geluInPlace(self, request, output.buffer);
     const result = output.intoTensor();

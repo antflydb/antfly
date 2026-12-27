@@ -1807,9 +1807,20 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         t.* = try seeded(cb, allocator, 1, hidden, 100 + r, 2);
         x_made += 1;
     }
-    const x = try seeded(cb, allocator, rows, hidden, 1, 2);
+    const seeded_x = try seeded(cb, allocator, rows, hidden, 1, 2);
+    defer cb.free(seeded_x);
+    for (x_rows[0..rows], 0..) |t, r| try wide.copyRows(seeded_x, r, t, 0, 1);
+    // The expert ops take the activations other ops produce (CUDA checks
+    // for a BF16 tensor): pass the inputs through an exact `+ 0`.
+    const zeros = try zerosBf16(cb, allocator, rows, hidden);
+    defer cb.free(zeros);
+    const x = (try cb.residualSum3(&.{ .a = seeded_x, .b = zeros, .values = rows * hidden })) orelse return error.UnsupportedOperation;
     defer cb.free(x);
-    for (x_rows[0..rows], 0..) |t, r| try wide.copyRows(x, r, t, 0, 1);
+    for (&x_rows, 0..) |*t, r| if (r < rows) {
+        const plain = t.*;
+        t.* = (try cb.residualSum3(&.{ .a = plain, .b = try wide.rowsView(zeros, 0, 1, hidden), .values = hidden })) orelse return error.UnsupportedOperation;
+        cb.free(plain);
+    };
     const q_width = @as(u32, text.num_attention_heads) * text.head_dim;
     const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
 
