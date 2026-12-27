@@ -4695,7 +4695,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (replan_suffix and write_start < collected.docs.items.len) break;
                 }
 
-                if (write_start == collected.docs.items.len) break;
+                // A delete-only page starts at its end. It still needs one
+                // successful publication after any projection refresh.
+                if (applied_first_chunk and write_start == collected.docs.items.len) break;
                 std.debug.assert(replan_suffix);
             }
             std.debug.assert(applied_first_chunk and write_start == collected.docs.items.len);

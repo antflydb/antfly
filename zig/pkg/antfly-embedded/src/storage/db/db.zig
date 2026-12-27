@@ -16310,7 +16310,7 @@ pub const DB = struct {
         const store_key = try encodeStoreLookupKeyWithPinnedSchemaAlloc(self, alloc, key, schema_view);
         defer alloc.free(store_key);
         const raw = blk: {
-            if (!internal_keys.isChunkArtifactRecordKey(store_key)) {
+            if (!internal_keys.isChunkArtifactRecordKey(store_key) and !internal_keys.isDocumentUnitArtifactRecordKey(key)) {
                 var value: ?[]const u8 = null;
                 var lease = try transactions_mod.captureServingValue(self.core.store, store_key, &value);
                 defer lease.abort();
@@ -16319,7 +16319,7 @@ pub const DB = struct {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             try transactions_mod.checkExternalReadAdmission(&read);
-            const value = (try @import("artifact_chunk_generation.zig").readMember(alloc, &read, store_key)) orelse break :blk null;
+            const value = (try @import("artifact_extraction_generation.zig").readPublishedMember(alloc, &read, store_key)) orelse break :blk null;
             if (internal_keys.mediaWindowIndex(store_key)) |index| break :blk try @import("../../chunking/chunk.zig").mediaWindowPayloadAlloc(alloc, value, index);
             break :blk try alloc.dupe(u8, value);
         } orelse {
@@ -16365,15 +16365,11 @@ pub const DB = struct {
         const internal_key = try artifact_ids.internalKeyForArtifactRefAlloc(alloc, artifact_ref);
         defer alloc.free(internal_key);
 
-        const value = blk: {
-            var input = try @import("artifact_extraction_generation.zig").captureInput(alloc, read, internal_key);
-            defer input.deinit();
-            const raw = input.value orelse {
-                artifact_ref.deinit(alloc);
-                return null;
-            };
-            break :blk try alloc.dupe(u8, raw);
+        const raw = (try @import("artifact_extraction_generation.zig").readPublished(alloc, read, internal_key)) orelse {
+            artifact_ref.deinit(alloc);
+            return null;
         };
+        const value = try alloc.dupe(u8, raw);
         errdefer alloc.free(value);
 
         const id = try alloc.dupe(u8, artifact_id);
@@ -28207,7 +28203,7 @@ pub const DB = struct {
         const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
         var probe = if (special.any())
             try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient)
-        else if (opts.include_primary_digest or opts.include_primary_version or opts.credential_filter_json.len != 0)
+        else if (opts.include_primary_digest or opts.include_primary_version or opts.credential_filter_json.len != 0 or internal_keys.isDocumentUnitArtifactRecordKey(key))
             try self.core.store.beginReadTxn()
         else
             try self.core.store.beginProbeTxn();
@@ -28268,11 +28264,11 @@ pub const DB = struct {
         const privacy = @import("privacy_read.zig");
         const policy = if (opts.privacy_original) null else try privacy.capture(self, privacy_arena.allocator());
         const protected = policy != null and policy.?.prepared.policy.mode != .monitor;
-        var pinned: ?docstore_mod.DocStore.Txn = if (protected and supplied.probe != null and unit_key) try self.core.store.beginReadTxn() else null;
+        var pinned: ?docstore_mod.DocStore.Txn = if (supplied.probe != null and unit_key) try self.core.store.beginReadTxn() else null;
         defer if (pinned) |*txn| txn.abort();
         const probe = if (pinned) |*txn| txn else supplied;
         const stored_primary = if (unit_key)
-            try @import("artifact_extraction_generation.zig").readUnit(alloc, probe, store_key)
+            try @import("artifact_extraction_generation.zig").readPublishedMember(alloc, probe, store_key)
         else
             (if (pinned == null) preloaded else null) orelse probe.getLeased(store_key) catch |err| switch (err) {
                 error.NotFound => null,
@@ -61071,6 +61067,17 @@ pub const DB = struct {
         return results.toOwnedSlice(alloc);
     }
 
+    fn candidateMemberStart(keys: []const []const u8, prefix: []const u8, after: ?[]const u8) usize {
+        const compare = struct {
+            fn order(left: []const u8, right: []const u8) std.math.Order {
+                return std.mem.order(u8, left, right);
+            }
+        }.order;
+        var start = std.sort.lowerBound([]const u8, keys, prefix, compare);
+        if (after) |cursor| start += std.sort.upperBound([]const u8, keys[start..], cursor, compare);
+        return start;
+    }
+
     // Sealed postings contain logical keys. Resolve each selected key through
     // the same published head that governs traversal, including shadowed legacy
     // rows. The authorized producer prefix and exclusive cursor still apply.
@@ -61080,13 +61087,7 @@ pub const DB = struct {
             for (page.items) |key| alloc.free(key);
             page.deinit(alloc);
         }
-        const compare = struct {
-            fn order(left: []const u8, right: []const u8) std.math.Order {
-                return std.mem.order(u8, left, right);
-            }
-        }.order;
-        var start = std.sort.lowerBound([]const u8, keys, prefix, compare);
-        if (after) |cursor| start += std.sort.upperBound([]const u8, keys[start..], cursor, compare);
+        const start = candidateMemberStart(keys, prefix, after);
         if (start == keys.len or !std.mem.startsWith(u8, keys[start], prefix)) return &.{};
         for (keys[start..]) |key| {
             if (!std.mem.startsWith(u8, key, prefix)) break;
@@ -61342,7 +61343,17 @@ pub const DB = struct {
             while (hits.items.len < req.limit) {
                 try checkHierarchyNavigationCancelled(req);
                 const remaining = @as(usize, req.limit) - hits.items.len;
-                const keys = if (candidates) |matches|
+                const keys = if (extraction) page: {
+                    const candidates_after = if (candidates) |matches| blk: {
+                        const start = candidateMemberStart(matches, prefix, cursor);
+                        if (start == matches.len or !std.mem.startsWith(u8, matches[start], prefix)) break :page @as([][]u8, &.{});
+                        break :blk matches[start..];
+                    } else null;
+                    var read = if (cut == null) try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
+                    defer if (read) |*txn| txn.abort();
+                    const primary = if (cut) |pinned| &pinned.primary else &read.?;
+                    break :page try @import("artifact_extraction_generation.zig").memberKeysPage(alloc, primary, scope.parent, artifact_name, prefix, cursor, remaining, candidates_after, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
+                } else if (candidates) |matches|
                     try self.candidateMemberKeysPage(alloc, req, matches, prefix, cursor, remaining)
                 else if (cut) |pinned|
                     try artifactMemberKeysPageAt(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, &pinned.primary, stream)
@@ -61370,6 +61381,7 @@ pub const DB = struct {
                 const next = try alloc.dupe(u8, keys[keys.len - 1]);
                 if (cursor) |old| alloc.free(old);
                 cursor = next;
+                if (keys.len < remaining) break;
             }
         }
         const page = try hits.toOwnedSlice(alloc);
@@ -61407,10 +61419,10 @@ pub const DB = struct {
         return result;
     }
 
-    fn artifactMemberParentVisible(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8) !bool {
+    fn artifactMemberParentVisibility(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8) !enum { missing, hidden, visible } {
         const key = try encodeStoreLookupKeyAlloc(self, alloc, parent);
         defer alloc.free(key);
-        const raw = (try self.core.getStoreValue(alloc, key)) orelse return false;
+        const raw = (try self.core.getStoreValue(alloc, key)) orelse return .missing;
         defer alloc.free(raw);
         const hits = blk: {
             const stored = try self.core.index_manager.materializeStoredValueAlloc(alloc, key, raw);
@@ -61434,7 +61446,7 @@ pub const DB = struct {
             .resolve_doc_set_doc_ids = resolveDocSetDocIdsCallback,
             .resolve_doc_ids_to_doc_set = resolveDocIdsToDocSetCallback,
         });
-        return visible.hits.len == 1;
+        return if (visible.hits.len == 1) .visible else .hidden;
     }
 
     pub fn navigateHierarchyChildren(
@@ -61452,7 +61464,7 @@ pub const DB = struct {
             const parents = if (navigation.parent_ids.len != 0) navigation.parent_ids else &single;
             var authorized: std.ArrayList([]const u8) = .empty;
             defer authorized.deinit(alloc);
-            for (parents) |parent| if (try self.artifactMemberParentVisible(alloc, req, parent)) {
+            for (parents) |parent| if (try self.artifactMemberParentVisibility(alloc, req, parent) == .visible) {
                 try authorized.append(alloc, parent);
             };
             if (authorized.items.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
@@ -61462,49 +61474,16 @@ pub const DB = struct {
             return self.navigateArtifactMembers(alloc, member, name);
         }
 
-        const source_key = try encodeStoreLookupKeyAlloc(self, alloc, navigation.parent_id);
-        defer alloc.free(source_key);
-        const maybe_raw_source = try self.core.getStoreValue(alloc, source_key);
-        const maybe_stored_source = if (maybe_raw_source) |raw_source| blk: {
-            defer alloc.free(raw_source);
-            break :blk try self.core.index_manager.materializeStoredValueAlloc(alloc, source_key, raw_source);
-        } else null;
-        if (maybe_stored_source == null) {
-            // Distributed traversal is fanned out across table groups. Parent
-            // absence on one shard only means that shard does not own the plan;
-            // the outer coordinator decides whether every shard was empty.
-            if (req.defer_hierarchy_child_hydration) {
-                return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0, .graph_results = &.{} };
-            }
-            return try hierarchyChildrenInaccessibleParentResult(alloc, req);
+        switch (try self.artifactMemberParentVisibility(alloc, req, navigation.parent_id)) {
+            .missing => {
+                // A shard that does not own the parent has no local cursor
+                // to validate. The coordinator resolves absence across groups.
+                if (req.defer_hierarchy_child_hydration) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+                return hierarchyChildrenInaccessibleParentResult(alloc, req);
+            },
+            .hidden => return hierarchyChildrenInaccessibleParentResult(alloc, req),
+            .visible => {},
         }
-        var source_hits = try alloc.alloc(types.SearchHit, 1);
-        source_hits[0] = .{
-            .id = try alloc.dupe(u8, navigation.parent_id),
-            .stored_data = maybe_stored_source.?,
-        };
-        var visible_source = try db_query_result_shape.filterVisibleSearchResult(alloc, .{
-            .alloc = alloc,
-            .hits = source_hits,
-            .total_hits = 1,
-        }, .{
-            .ctx = self,
-            .func = isVisibleSearchHitCallback,
-            .filter_many = filterVisibleSearchHitsManyCallback,
-        });
-        defer visible_source.deinit();
-        visible_source = try db_query_result_shape.applyStoredSearchPatternFilters(alloc, req, visible_source, .{
-            .ctx = self,
-            .load_stored = loadStoredForHitCallback,
-            .load_many_stored = loadStoredSearchDocumentManyCallback,
-            .resolve_doc_set_doc_ids = resolveDocSetDocIdsCallback,
-            .resolve_doc_ids_to_doc_set = resolveDocIdsToDocSetCallback,
-        });
-        const parent_visible = visible_source.hits.len == 1;
-        if (!parent_visible) {
-            return try hierarchyChildrenInaccessibleParentResult(alloc, req);
-        }
-
         return self.navigateHierarchyUnitPageAt(alloc, req, null);
     }
 
@@ -61514,7 +61493,7 @@ pub const DB = struct {
         const empty: types.SearchResult = .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
         const cut = snapshot_cut orelse {
             if (stream == null) return self.navigateHierarchyChildren(alloc, req);
-            if (!try self.artifactMemberParentVisible(alloc, req, parent)) return empty;
+            if (try self.artifactMemberParentVisibility(alloc, req, parent) != .visible) return empty;
             return self.navigateArtifactMemberPageAt(alloc, req, navigation.artifact_name.?, null, null, stream);
         };
         if (!cut.byte_range.contains(parent)) return empty;
@@ -68630,9 +68609,9 @@ pub const DB = struct {
         const privacy = @import("privacy_read.zig");
         const policy = try privacy.capture(self, privacy_arena.allocator());
         const protected = policy != null and policy.?.prepared.policy.mode != .monitor;
-        var txn = if (protected and internal_keys.isDocumentUnitArtifactRecordKey(store_key)) try self.core.store.beginReadTxn() else try self.core.store.beginProbeTxn();
+        var txn = if (internal_keys.isDocumentUnitArtifactRecordKey(store_key)) try self.core.store.beginReadTxn() else try self.core.store.beginProbeTxn();
         defer txn.abort();
-        const member = try @import("artifact_chunk_generation.zig").readMember(alloc, &txn, store_key);
+        const member = try @import("artifact_extraction_generation.zig").readPublishedMember(alloc, &txn, store_key);
         if (member == null and !internal_keys.isDocumentUnitArtifactRecordKey(store_key)) return null;
         const page = if (member == null) try virtualPdfPageUnit(self, alloc, &txn, store_key, if (protected) policy else null) else null;
         if (page) |bytes| return bytes;
@@ -69422,9 +69401,7 @@ fn loadStoredSearchDocumentsManyAt(
     if (pinned_read != null and policy != null and policy.?.prepared.policy.mode != .monitor)
         return error.DenseSnapshotNeedsPrimary;
     const protected = policy != null and policy.?.prepared.policy.mode != .monitor;
-    const pin_units = protected and for (read_keys) |key| {
-        if (internal_keys.isDocumentUnitArtifactRecordKey(key)) break true;
-    } else false;
+    const pin_units = @import("artifact_extraction_generation.zig").containsUnit(read_keys);
     // Lite retains borrowed row bodies for the transaction lifetime. Give
     // each projection batch independent scratch at the original visibility cut.
     var owned_txn = if (pinned_read) |read| read.txn.forkRead() catch |err| switch (err) {
@@ -71554,6 +71531,131 @@ const PendingArtifactWriteIndex = execution_resources.PendingArtifactWriteIndex;
 
 const indexPendingArtifactWrites = local_mutation.indexPendingArtifactWrites;
 
+test "ordered artifact inventory named extraction replay survives schema refresh during collection and delete admission" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "pages", .kind = .asset, .field = "url", .producer_json = "{\"type\":\"document_extraction\"}" });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"pages\"}]}" });
+    const manager = db.core.index_manager;
+    const store = db.core.store;
+    const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", "p1");
+    defer a.free(unit);
+    try store.put(unit, "{\"text\":\"one\"}");
+    const docs = [_]derived_types.DerivedDocument{.{ .key = unit, .targets = &.{.{ .kind = .full_text, .index_name = "text" }}, .sequence = 1 }};
+    var prior = try manager.acquireTextPublicationContext(a, "text");
+    defer prior.deinit();
+    try manager.refreshEmptyTextIndexSchemas(store);
+    const Collector = struct {
+        fn collect(owner: *DB, batch: []const derived_types.DerivedDocument, context: index_manager_mod.TextPublicationContext) !void {
+            var collected = try collectTextDocumentWritesForIndex(std.testing.allocator, owner.core.store, owner.core.index_manager, batch, "text", true, .{ .start = "", .end = "" }, .{ .publication_context = context });
+            defer collected.deinit();
+            try std.testing.expectEqual(1, collected.docs.items.len);
+        }
+    };
+    try Collector.collect(&db, &docs, prior);
+    prior.instance_id +%= 1;
+    try std.testing.expectError(error.IndexNotFound, Collector.collect(&db, &docs, prior));
+
+    // Simulate an empty index learning its schema between replay planning
+    // and preparation. A delete-only page must still make a successful pass.
+    const Refresh = struct {
+        threadlocal var attempts: usize = 0;
+        fn run(indexes: *index_manager_mod.IndexManager, primary: *docstore_mod.DocStore) !void {
+            attempts += 1;
+            if (attempts == 1) try indexes.refreshEmptyTextIndexSchemas(primary);
+        }
+    };
+    Refresh.attempts = 0;
+    index_manager_mod.IndexManager.test_before_text_mapper_preparation = Refresh.run;
+    defer index_manager_mod.IndexManager.test_before_text_mapper_preparation = null;
+    try local_mutation.applyDerivedBatchToIndexContext(db.async_context, .{ .sequence = 2, .deleted_keys = &.{unit} }, .{ .name = "text", .kind = .full_text });
+    try std.testing.expectEqual(2, Refresh.attempts);
+}
+
+test "ordered artifact inventory named extraction member pagination seeks the selected units" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "pages", .kind = .asset, .field = "url", .producer_json = "{\"type\":\"document_extraction\"}" });
+    const extraction = @import("artifact_extraction_generation.zig");
+    const publication = @import("artifact_publication.zig");
+    const authority = publication.Authority{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(a, "parent", "pages");
+    defer a.free(scope);
+    const root = try internal_keys.artifactNamedPrefixAlloc(a, "parent", "asset", "pages");
+    defer a.free(root);
+    const first = try internal_keys.documentUnitArtifactKeyAlloc(a, "parent", "pages", "a");
+    defer a.free(first);
+    const second = try internal_keys.documentUnitArtifactKeyAlloc(a, "parent", "pages", "a\x00b");
+    defer a.free(second);
+    const stale = try internal_keys.documentUnitArtifactKeyAlloc(a, "parent", "pages", "old");
+    defer a.free(stale);
+    // Source order differs from the public member key order. Neither
+    // selected unit has a physical row under its logical key.
+    const entries = [_]extraction.Entry{
+        .{ .name = "root", .value = "{}" },
+        .{ .name = "\x01a\x00b", .value = "{\"text\":\"second\"}" },
+        .{ .name = "\x01a", .value = "{\"text\":\"first\"}" },
+    };
+    var output = @import("artifact_chunk_manifest.zig").Builder.init();
+    for (entries, 0..) |entry, ordinal| {
+        const bytes = try extraction.encodeEntry(a, entry);
+        defer a.free(bytes);
+        try output.append(@intCast(ordinal), bytes);
+    }
+    const spec = try @import("artifact_chunk_generation.zig").Spec.init(authority, scope, @splat(3), output.finish(), 1);
+    var plan = try extraction.Plan.init(a, scope, spec);
+    defer plan.deinit();
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("../source_authority.zig").bind(&txn, .native, authority.namespace);
+        try publication.stageAuthority(&txn, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+        try txn.put(stale, "{\"text\":\"obsolete\"}");
+        try txn.put(root, entries[0].value);
+        _ = try plan.begin(&txn);
+        var page = try extraction.PreparedAppend.init(a, &plan, try plan.core.load(&txn), &entries);
+        defer page.deinit();
+        _ = try page.stage(&plan, &txn);
+        try txn.put(plan.core.head_key, &spec.encode());
+        try txn.commit();
+    }
+    var req: types.SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = "parent", .artifact_name = "pages" },
+        .return_mode = .member,
+        .include_stored = true,
+        .include_all_fields = true,
+        .hierarchy_parent_admitted = true,
+        .hierarchy_lease_continuation = true,
+        .limit = 1,
+    };
+    var one = try db.navigateHierarchyChildren(a, req);
+    defer one.deinit();
+    try std.testing.expectEqual(1, one.hits.len);
+    try std.testing.expectEqualStrings(first, one.hits[0].id);
+    try std.testing.expectEqualStrings(entries[2].value, one.hits[0].stored_data.?);
+    req.search_after = one.hits[0].sort_values;
+    var two = try db.navigateHierarchyChildren(a, req);
+    defer two.deinit();
+    try std.testing.expectEqual(1, two.hits.len);
+    try std.testing.expectEqualStrings(second, two.hits[0].id);
+    req.search_after = two.hits[0].sort_values;
+    var end = try db.navigateHierarchyChildren(a, req);
+    defer end.deinit();
+    try std.testing.expectEqual(0, end.hits.len);
+    req.limit = 3;
+    req.search_after = one.hits[0].sort_values;
+    var candidates = try db.navigateArtifactMemberPage(a, req, "pages", &.{ first, second, stale });
+    defer candidates.deinit();
+    try std.testing.expectEqual(1, candidates.hits.len);
+    try std.testing.expectEqualStrings(second, candidates.hits[0].id);
+}
+
 test "db artifact member navigation reads selected logical chunks without whole-source completion" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("db");
@@ -72566,10 +72668,11 @@ fn filterPresentSearchHitsMany(
     // Presence only needs the primary reference, not its decoded vector.
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
+    const pin_units = @import("artifact_extraction_generation.zig").containsUnit(keys);
     var start: usize = 0;
     while (start < keys.len) {
         try control.check();
-        if (txn == null) txn = try self.core.store.beginProbeTxn();
+        if (txn == null) txn = if (pin_units) try self.core.store.beginReadTxn() else try self.core.store.beginProbeTxn();
         const active = &txn.?;
         const end = start + @min(batch_size, keys.len - start);
         const batch_keys = keys[start..end];
@@ -72584,10 +72687,10 @@ fn filterPresentSearchHitsMany(
         if (start < keys.len and !(try active.releasePhysicalProbeResults())) {
             // Backends without independent result lifetimes must close the
             // probe before continuing. Refresh generation metadata as well.
-            active.abort();
-            txn = null;
             members.deinit();
             members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
+            active.abort();
+            txn = null;
         }
         if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.finished);
     }
@@ -73252,9 +73355,9 @@ fn isNonvisibleStoredSearchKeyCallback(
     const store_key = try encodeStoreLookupKeyAlloc(self, alloc, key);
     defer alloc.free(store_key);
     {
-        var txn = try self.core.store.beginProbeTxn();
+        var txn = if (internal_keys.isDocumentUnitArtifactRecordKey(store_key)) try self.core.store.beginReadTxn() else try self.core.store.beginProbeTxn();
         defer txn.abort();
-        _ = (try @import("artifact_chunk_generation.zig").readMember(alloc, &txn, store_key)) orelse return true;
+        _ = (try @import("artifact_extraction_generation.zig").readPublishedMember(alloc, &txn, store_key)) orelse return true;
     }
     return try isExpiredDocumentKey(self, alloc, key);
 }
@@ -108959,6 +109062,23 @@ test "db hierarchy navigation seeks only the descriptor blocks needed by the pag
         .writes = &.{.{ .key = "doc:blocked", .value = "{\"title\":\"blocked traversal\"}" }},
         .sync_level = .write,
     });
+
+    // Fail each allocation on the parent path before it can read any
+    // children. A filter-hidden source has the same external shape as
+    // an absent one, but owns both the stored value and a search hit.
+    const ParentCheck = struct {
+        fn run(a: Allocator, owner: *DB) !void {
+            var filtered = try owner.navigateHierarchyChildren(a, .{
+                .hierarchy_children = .{ .parent_id = "doc:blocked" },
+                .return_mode = .unit,
+                .filter_doc_ids = &.{"different"},
+                .limit = 1,
+            });
+            defer filtered.deinit();
+            try std.testing.expectEqual(0, filtered.hits.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, ParentCheck.run, .{&db});
 
     const descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, hierarchy_navigation_block_size + 1);
     var initialized: usize = 0;

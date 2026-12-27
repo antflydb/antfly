@@ -1740,12 +1740,69 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     try std.testing.expectEqual(1, page_result.hits.len);
     try std.testing.expectEqualStrings("A\x00B", page_result.hits[0].artifact_ref.?.unit_id.?);
     try std.testing.expect(std.mem.indexOf(u8, page_result.hits[0].stored_data.?, "hello") != null);
+    // A page returned by navigation must remain addressable by its
+    // public ID. Every point reader must hide unlisted physical rows.
+    const page_id = try ids.artifactPublicIdAlloc(a, page_result.hits[0].artifact_ref.?);
+    defer a.free(page_id);
+    var restored = (try db.getPublicArtifact(a, page_id)) orelse return error.MissedPublicUnit;
+    defer restored.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, restored.value, "hello") != null);
+    var root_id = try ids.resolvePublicArtifactIdentityAlloc(a, root);
+    defer root_id.deinit(a);
+    var inventory_root = (try db.getArtifact(a, root_id.id)) orelse return error.MissedRoot;
+    defer inventory_root.deinit(a);
+    try std.testing.expectEqualStrings(manifest, inventory_root.value);
+    var orphan_id = try ids.resolvePublicArtifactIdentityAlloc(a, hidden);
+    defer orphan_id.deinit(a);
+    try std.testing.expect(try db.getPublicArtifact(a, orphan_id.id) == null);
+    var looked_up = (try db.lookup(a, unit, .{ .include_all_fields = true })) orelse return error.MissedLookup;
+    defer looked_up.deinit(a);
+    try std.testing.expectEqualStrings(payload, looked_up.json);
+    try std.testing.expect(try db.lookup(a, hidden, .{}) == null);
+    const direct = (try db.get(a, unit)) orelse return error.MissedDirect;
+    defer a.free(direct);
+    try std.testing.expectEqualStrings(payload, direct);
+    try std.testing.expect(try db.get(a, hidden) == null);
+
     const derived = @import("derived/derived_types.zig");
     const targets = [_]derived.DerivedTargetRef{.{ .kind = .full_text, .index_name = "pages" }};
     const docs = [_]derived.DerivedDocument{
         .{ .key = hidden, .targets = &targets, .sequence = 47 },
         .{ .key = unit, .targets = &targets, .sequence = 47 },
     };
+    {
+        var batch = try @import("document_collectors.zig").collectDocumentWrites(a, db.core.store, &docs, .{ .start = "", .end = "" });
+        defer batch.deinit();
+        try std.testing.expectEqual(0, batch.missing_required);
+        try std.testing.expectEqual(1, batch.items.len);
+        try std.testing.expectEqualStrings(unit, batch.items[0].key);
+        try std.testing.expectEqualStrings(payload, batch.items[0].value);
+    }
+    const BatchCheck = struct {
+        fn run(alloc: Allocator, store: *@import("../docstore.zig").DocStore, visible: []const u8, orphan: []const u8, sibling: []const u8, expected: []const u8) !void {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
+            defer members.deinit();
+            const held_value = (try members.override(&read, visible, try read.get(visible))) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(try members.override(&read, orphan, try read.get(orphan)) == null);
+            try std.testing.expect(members.unitRetired(orphan));
+            try std.testing.expectEqualStrings("sibling", (try members.override(&read, sibling, try read.get(sibling))).?);
+            try std.testing.expectEqualStrings(expected, held_value);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, BatchCheck.run, .{ db.core.store, unit, hidden, other, payload });
+    var members_page = try db.navigateHierarchyChildren(a, .{
+        .hierarchy_children = .{ .parent_id = "doc", .artifact_name = "units" },
+        .return_mode = .member,
+        .include_stored = true,
+        .include_all_fields = true,
+        .limit = 3,
+    });
+    defer members_page.deinit();
+    try std.testing.expectEqual(1, members_page.hits.len);
+    try std.testing.expectEqualStrings(unit, members_page.hits[0].id);
+
     for ([_]?usize{ null, 1 }) |limit| {
         var collected = try @import("document_collectors.zig").collectTextDocumentWritesForIndex(a, db.core.store, db.core.index_manager, &docs, "pages", true, .{ .start = "", .end = "" }, .{ .unit_page_bytes = limit });
         defer collected.deinit();

@@ -22867,6 +22867,17 @@ pub const IndexManager = struct {
         return .projection_changed;
     }
 
+    /// Early unit filtering depends on the source names of this index
+    /// instance. An empty index may refresh its schema before the mapper
+    /// samples the current analyzer. Only replacement invalidates routing.
+    pub fn textReplayConsumesUnit(self: *IndexManager, index_name: []const u8, instance_id: u64, key: []const u8) !bool {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        const entry = self.textIndexEntry(index_name) orelse return error.IndexNotFound;
+        if (entry.instance_id != instance_id) return error.IndexNotFound;
+        return textIndexShouldConsumeDoc(self, entry, key);
+    }
+
     /// Return whether `key` belongs to the source projection captured by
     /// `context`. The caller must hold the catalog shared lock, normally
     /// through a ManagedIndexApplyGuard. Replay delete lanes are shared by
@@ -23130,6 +23141,8 @@ pub const IndexManager = struct {
         return .{ .alloc = context.alloc, .chunks = try chunks.toOwnedSlice(context.alloc) };
     }
 
+    pub threadlocal var test_before_text_mapper_preparation: ?*const fn (*IndexManager, *docstore_mod.DocStore) anyerror!void = null;
+
     /// Build immutable text segments while only read locks are held. This is
     /// deliberately separate from publication: callers acquire their producer
     /// capacity first, perform the CPU- and allocation-heavy projection and
@@ -23143,6 +23156,7 @@ pub const IndexManager = struct {
         context: *TextPublicationContext,
         docs: []const mapper.MapperDoc,
     ) !PreparedTextMapperPublication {
+        if (builtin.is_test) if (test_before_text_mapper_preparation) |hook| try hook(self, store);
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
         const entry = self.textIndexEntry(index_name) orelse return error.IndexNotFound;

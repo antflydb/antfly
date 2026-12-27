@@ -127,6 +127,7 @@ pub fn collectDocumentWritesProfiled(
         doc_key: []const u8,
         store_key: []const u8,
         inline_value: ?[]const u8,
+        retired: bool = false,
     };
 
     var lookup_keys = lookup_key_scratch.Scratch.init(alloc, documents.len);
@@ -154,8 +155,6 @@ pub fn collectDocumentWritesProfiled(
         writes.deinit(alloc);
     }
 
-    var txn = try store.beginProbeTxn();
-    defer txn.abort();
     var missing_required: usize = 0;
     const trust_inline = opts.prefer_available_inline_values or
         if (opts.prefer_inline_when_store_tip_matches_sequence) |sequence|
@@ -221,10 +220,18 @@ pub fn collectDocumentWritesProfiled(
         read_keys[i] = item.store_key;
     }
     const read_start_ns = if (profile != null) monotonicTimeNs() else 0;
+    var txn = if (@import("artifact_extraction_generation.zig").containsUnit(read_keys))
+        try store.beginReadTxnWithBlockCacheAdmission(.transient)
+    else
+        try store.beginProbeTxn();
+    defer txn.abort();
     try txn.getManySorted(read_keys, read_values);
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
-    for (read_keys, read_values) |key, *value| value.* = try members.override(&txn, key, value.*);
+    for (read_keys, read_values, pending.items) |key, *value, *item| {
+        value.* = try members.override(&txn, key, value.*);
+        if (value.* == null) item.retired = members.unitRetired(key);
+    }
     if (profile) |p| p.read_ns = monotonicTimeNs() - read_start_ns;
 
     const available_values = availableDocumentValueCount(pending.items, read_values, has_pending_inline);
@@ -232,6 +239,7 @@ pub fn collectDocumentWritesProfiled(
 
     const materialize_start_ns = if (profile != null) monotonicTimeNs() else 0;
     for (pending.items, 0..) |item, i| {
+        if (item.retired) continue;
         if (read_values[i] == null and try replayDocumentIsDurablyDeleted(alloc, &txn, item.doc_key)) continue;
         const value = if (read_values[i]) |store_value| blk: {
             if (profile) |p| p.store_hits += 1;
@@ -514,68 +522,32 @@ pub fn collectTextDocumentWritesForIndex(
 /// A journal lane spans multiple producers. Resolve each consecutive
 /// directory once and skip non-consumers without loading their pages.
 const UnitCursor = struct {
-    prefix: []const u8 = "",
-    reader: ?@import("artifact_extraction_generation.zig").UnitReader = null,
-    physical: ?PhysicalMembership = null,
+    units: @import("artifact_extraction_generation.zig").PublishedUnits = .{},
     bytes: usize = 0,
     count: usize = 0,
 
     fn close(self: *@This()) void {
-        if (self.reader) |*reader| reader.deinit();
-        if (self.physical) |*physical| physical.arena.deinit();
-        self.physical = null;
-        self.reader = null;
-        self.prefix = "";
-    }
-
-    fn select(self: *@This(), alloc: Allocator, txn: *docstore_mod.DocStore.Txn, manager: *index_manager_mod.IndexManager, index_name: []const u8, context: ?index_manager_mod.TextPublicationContext, key: []const u8) !void {
-        self.close();
-        var ref = (try @import("artifact_ids.zig").decodeArtifactRefAlloc(alloc, key)) orelse return error.InvalidInternalUserKey;
-        defer ref.deinit(alloc);
-        self.prefix = key[0..internal_keys.documentUnitIdOffset(ref.document_id, "asset", ref.name)];
-        if (context) |snapshot| {
-            manager.catalog_mutex.lockShared();
-            defer manager.catalog_mutex.unlockShared();
-            if (!try manager.textPublicationContextConsumesKeyAssumeCatalogLocked(index_name, snapshot, key)) return;
-        }
-        self.reader = try @import("artifact_extraction_generation.zig").UnitReader.open(alloc, txn, ref.document_id, ref.name);
-        const reader = &self.reader.?;
-        switch (try reader.bindPublished(ref.document_id, ref.name)) {
-            .current => {},
-            .retired => {
-                // A primary deletion retires the public manifest before GC.
-                reader.deinit();
-                self.reader = null;
-            },
-            .seed => {
-                // The old head can hide physical rows outside the new
-                // inventory. Filter those even when a point read succeeds.
-                self.physical = try PhysicalMembership.open(reader.scratch.child_allocator, try reader.nextPage(), self.prefix, key);
-                if (self.physical.?.names == null) return error.InvalidDocumentExtractionState;
-            },
-        }
+        self.units.deinit();
     }
 
     fn collect(self: *@This(), alloc: Allocator, txn: *docstore_mod.DocStore.Txn, manager: *index_manager_mod.IndexManager, index_name: []const u8, opts: CollectTextDocumentWritesOptions, key: []const u8, result: *CollectedTextDocumentWrites) !bool {
-        if (self.prefix.len == 0 or !std.mem.startsWith(u8, key, self.prefix))
-            try self.select(alloc, txn, manager, index_name, opts.publication_context, key);
-        const reader = if (self.reader) |*r| r else return true;
-        // Preserve the sorted multi-get and inline fallback for legacy
-        // materialized batches. Positioned replay also bounds physical
-        // units if a new synchronous seed has replaced a selected head.
-        if (self.physical) |physical| {
-            if (physical.retired(key)) return true;
-        } else if (reader.selected == null and opts.unit_page_bytes == null) return false;
+        if (!self.units.matches(key)) {
+            const consume = if (opts.publication_context) |snapshot|
+                try manager.textReplayConsumesUnit(index_name, snapshot.instance_id, key)
+            else
+                true;
+            try self.units.select(alloc, txn, key, consume);
+        }
+        const reader = if (self.units.reader) |*r| r else return true;
+        // Preserve sorted multi-get and inline fallback for ordinary
+        // physical batches. Positioned replay bounds all unit bodies.
+        if (self.units.unlisted(key)) return true;
+        if (!self.units.authoritative() and opts.unit_page_bytes == null) return false;
         const page = try reader.nextPage();
-        const encoded = key[self.prefix.len .. key.len - 2];
+        const encoded = key[self.units.prefix.len .. key.len - 2];
         const id = (try internal_keys.decodeBodyView(encoded)) orelse try internal_keys.decodeBodyAlloc(page.alloc, encoded);
         const raw = (try page.get(key, id)) orelse {
-            // An absent name in an immutable directory is a retirement.
-            // A missing payload for a present name fails inside get().
-            if (reader.selected == null) {
-                if (self.physical == null) self.physical = try PhysicalMembership.open(reader.scratch.child_allocator, page, self.prefix, key);
-                if (!self.physical.?.retired(key)) result.missing_required += 1;
-            }
+            if (!try self.units.retiredOnMiss(page, key)) result.missing_required += 1;
             return true;
         };
         try result.owned_values.ensureUnusedCapacity(alloc, 1);
@@ -585,69 +557,6 @@ const UnitCursor = struct {
         self.bytes +|= raw.len;
         self.count += 1;
         return true;
-    }
-};
-
-/// An earlier journal window may see a newer physical seed before it
-/// reaches the replacement's deletes. On a miss or when a prior head
-/// still hides physical rows, authenticate that directory once in the
-/// same snapshot and retain just its member names.
-/// A missing member payload or an incomplete publication must still wait.
-const PhysicalMembership = struct {
-    const Names = std.StringHashMapUnmanaged(void);
-    arena: std.heap.ArenaAllocator,
-    names: ?Names,
-
-    fn open(alloc: Allocator, page: @import("artifact_extraction_generation.zig").UnitReader.Page, prefix: []const u8, key: []const u8) !@This() {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        errdefer arena.deinit();
-        const names = load(arena.allocator(), page, prefix, key) catch |err| switch (err) {
-            error.NotFound, error.InvalidDocumentExtractionState, error.InvalidDocumentExtractionManifest => null,
-            else => return err,
-        };
-        return .{ .arena = arena, .names = names };
-    }
-
-    fn retired(self: *const @This(), key: []const u8) bool {
-        return !(self.names orelse return false).contains(key);
-    }
-
-    fn load(owned: Allocator, page: @import("artifact_extraction_generation.zig").UnitReader.Page, prefix: []const u8, key: []const u8) !?Names {
-        const completion = @import("enrichment/document_extraction_completion.zig");
-        const navigation = @import("../hierarchy_navigation.zig");
-        const a = page.alloc;
-        const ref = (try @import("artifact_ids.zig").decodeArtifactRefAlloc(a, key)) orelse return error.InvalidInternalUserKey;
-        const doc = ref.document_id;
-        if (try doc_identity.lookupOrdinalTxn(a, page.scope, doc)) |ordinal| {
-            if (try doc_identity.lookupStateTxn(page.scope, ordinal)) |state| if (!state.isLive()) return Names.empty;
-        }
-        const manifest = try completion.parseHeader(a, try page.scope.get(prefix[0 .. prefix.len - 1]));
-        defer manifest.deinit();
-        const h = &manifest.value;
-        if (h.generation == 0 or h.mergeState() != .complete or !std.mem.eql(u8, h._parent_doc_key, doc) or
-            !std.mem.eql(u8, h._artifact_name, ref.name) or h.source_fingerprint.len == 0) return null;
-        const raw = try page.scope.get(try internal_keys.assetStateKeyAlloc(a, doc, ref.name));
-        const state = std.json.parseFromSliceLeaky(struct {
-            fingerprint: []const u8,
-            unit_descriptors: []const @import("execution_resources.zig").DocumentExtractionUnitDescriptor,
-        }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return null,
-        };
-        const count = std.math.cast(u32, h.unit_count) orelse return null;
-        if (count != state.unit_descriptors.len or !std.mem.eql(u8, h.source_fingerprint, state.fingerprint)) return null;
-        const summary = try page.scope.get(try internal_keys.documentUnitNavigationSummaryKeyAlloc(a, doc, ref.name));
-        const digest = try navigation.artifactDigestAlloc(a, state.unit_descriptors);
-        if (!try navigation.summaryMatches(a, summary, h.generation, digest, navigation.blockCount(count), count)) return null;
-
-        var names: Names = .empty;
-        try names.ensureTotalCapacity(owned, count);
-        for (state.unit_descriptors) |unit| {
-            try @import("execution_resources.zig").DocumentExtractionPreviousState.checkUnitKey(prefix, unit.key, unit.key);
-            names.putAssumeCapacity(try owned.dupe(u8, unit.key), {});
-        }
-        if (names.count() != count) return null;
-        return names;
     }
 };
 
