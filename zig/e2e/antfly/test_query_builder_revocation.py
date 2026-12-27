@@ -16,14 +16,20 @@
 """The query builder must retain the original admission across tool turns."""
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import requests
+from test_auth import AuthApi
 from test_context_sources import echo_generator as _echo_generator
 from test_context_sources_auth import (
     AUTH_BOOTSTRAP_PASSWORD,
     _as,
     _create_user,
+    _retrieval_ingress,
     derived_artifact_auth_api as _derived_artifact_auth_api,
 )
 
@@ -33,12 +39,56 @@ derived_artifact_auth_api = _derived_artifact_auth_api
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-volume"], indirect=True
+    "derived_artifact_auth_api",
+    ["encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    indirect=True,
 )
 def test_query_builder_revocation_across_tool_turns(
     derived_artifact_auth_api, echo_generator
 ):
-    api = derived_artifact_auth_api
+    _exercise_query_builder(derived_artifact_auth_api, echo_generator)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-quepaxa"], indirect=True
+)
+def test_query_builder_coordinated_revocation(
+    derived_artifact_auth_api, echo_generator, tmp_path
+):
+    """Withdraw each listener's own grant with a reviewed coordinator plan."""
+    _exercise_query_builder(
+        derived_artifact_auth_api, echo_generator, plan=tmp_path / "table-plan.json"
+    )
+
+
+def _run_policy(origins, reader, table, *args):
+    script = Path(__file__).resolve().parents[3] / "scripts/revoke_cluster_access.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            script,
+            "--admin",
+            "admin",
+            "--user",
+            reader,
+            "--table",
+            table,
+            *(arg for url in origins for arg in ("--coordinator", url)),
+            *args,
+        ],
+        env={**os.environ, "ANTFLY_POLICY_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert set(report["coordinators"]) == set(origins)
+    return report
+
+
+def _exercise_query_builder(api, echo_generator, *, plan=None):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     table = "restricted_plans"
     reader = "plan_reader"
@@ -47,7 +97,21 @@ def test_query_builder_revocation_across_tool_turns(
     api.batch_write(
         table, {"inserts": {"doc:a": {"title": marker}}, "sync_level": "full_index"}
     )
-    _create_user(api, reader, [(table, "read")])
+    # QuePaxa grants are listener-local. Use a different ingress from the
+    # writer and enroll the other listeners only for coordinated withdrawal.
+    api = _retrieval_ingress(api)
+    listeners = [api]
+    if plan is not None:
+        listeners.extend(
+            AuthApi(url, api._server)
+            for url in api._server.data_api_urls
+            if url != api.url
+        )
+        origins = [listener.url.removesuffix("/db/v1") for listener in listeners]
+        assert len(listeners) == len(set(origins)) == 3
+    for listener in listeners:
+        _as(listener, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_user(listener, reader, [(table, "read")])
     permissions = f"/auth/v1/users/{reader}/permissions"
     calls = []
     revoke_on = None
@@ -69,7 +133,11 @@ def test_query_builder_revocation_across_tool_turns(
                     "full_text_search": {"match": marker, "field": "title"}
                 }
             }
-        if turn == revoke_on and credential is not None:
+        if turn == revoke_on and plan is not None:
+            applied = _run_policy(origins, reader, table, "--apply", plan)
+            assert applied["verified"] is True
+            assert all(not item["present"] for item in applied["coordinators"].values())
+        elif turn == revoke_on and credential is not None:
             api.delete(f"{keys}/{credential['key_id']}")
         elif turn == revoke_on:
             result = api.request_raw(
@@ -97,10 +165,10 @@ def test_query_builder_revocation_across_tool_turns(
 
     echo_generator.reply = reply
 
-    def run():
+    def run(listener=api):
         calls.clear()
         response = requests.post(
-            api.url + "/agents/query-builder",
+            listener.url + "/agents/query-builder",
             auth=(reader, reader) if credential is None else None,
             headers=(
                 {"Authorization": f"Bearer {credential['encoded']}"}
@@ -125,24 +193,47 @@ def test_query_builder_revocation_across_tool_turns(
         assert not echo_generator.errors, echo_generator.errors
         return response
 
-    def check_allowed():
-        result = run()
+    def check_allowed(listener=api):
+        result = run(listener)
         assert result.status_code == 200, result.text
         assert calls == ["describe_table", "submit_query"]
         assert result.json()["status"] == "completed", result.text
         assert marker in json.dumps(result.json()["query_request"])
 
-    check_allowed()
     turns = ["describe_table", "submit_query"]
+    for listener in listeners:
+        check_allowed(listener)
     for count, turn in enumerate(turns, start=1):
+        if plan is not None:
+            reviewed = _run_policy(origins, reader, table)
+            assert all(item["present"] for item in reviewed["coordinators"].values())
+            plan.write_text(json.dumps(reviewed))
         revoke_on = turn
-        denied = run()
+        denied = run(listeners[count - 1] if plan is not None else api)
         assert denied.status_code == 403, denied.text
         assert calls == turns[:count]
         assert marker not in denied.text and table not in denied.text
         assert "query_request" not in denied.text
         revoke_on = None
-        check_allowed()
+        if plan is not None:
+            # Independently exercise actual requests before regranting any
+            # listener. A denial must precede dispatch to the model.
+            for listener in listeners:
+                retry = run(listener)
+                assert retry.status_code == 403, retry.text
+                assert calls == []
+                assert marker not in retry.text and table not in retry.text
+                assert "query_request" not in retry.text
+            for listener in listeners:
+                listener.post(
+                    permissions,
+                    {"resource": table, "resource_type": "table", "type": "read"},
+                )
+        for listener in listeners:
+            check_allowed(listener)
+
+    if plan is not None:
+        return
 
     # Withdraw just the credential during tool selection or final submission.
     # The owner's unchanged access must not authorize another tool turn or
