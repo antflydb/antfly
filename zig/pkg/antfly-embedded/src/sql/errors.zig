@@ -145,8 +145,9 @@ pub fn notApplied(err: anyerror) anyerror {
 /// lease, before dispatching the SQL statement.
 pub fn commandAdmissionError(err: anyerror) anyerror {
     return switch (err) {
+        error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch => error.SqlStatementReadUnavailable,
         error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal => error.SqlCommandAdmissionUnavailable,
-        error.SessionWriteOutcomeUnknown => error.SqlMutationOutcomeUnknown,
+        error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => error.SqlMutationOutcomeUnknown,
         else => err,
     };
 }
@@ -647,9 +648,17 @@ test "SQL command admission preserves the session publication boundary" {
         try std.testing.expectEqualStrings("53300", value.code);
         try std.testing.expectEqual(@as(?bool, true), value.retryable);
     }
-    const uncertain = describe(commandAdmissionError(error.SessionWriteOutcomeUnknown));
-    try std.testing.expectEqualStrings("40003", uncertain.code);
-    try std.testing.expectEqual(@as(?bool, false), uncertain.retryable);
+    for ([_]anyerror{ error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch }) |failure| {
+        try std.testing.expectEqual(error.SqlStatementReadUnavailable, commandAdmissionError(failure));
+        const value = describe(commandAdmissionError(failure));
+        try std.testing.expectEqualStrings("53300", value.code);
+        try std.testing.expectEqual(@as(?bool, true), value.retryable);
+    }
+    for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown }) |failure| {
+        const uncertain = describe(commandAdmissionError(failure));
+        try std.testing.expectEqualStrings("40003", uncertain.code);
+        try std.testing.expectEqual(@as(?bool, false), uncertain.retryable);
+    }
     try std.testing.expectEqual(error.Forbidden, commandAdmissionError(error.Forbidden));
 }
 
