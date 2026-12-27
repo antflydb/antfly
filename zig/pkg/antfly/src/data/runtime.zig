@@ -15508,19 +15508,26 @@ pub const DataServer = struct {
         if (page.value.next_key) |next| @memcpy(self.initial_fk_retirement_cursor[0..next.len], next);
     }
 
-    fn fetchRowPolicyInstallSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").system_catalog_policies.InstallRequest) ![]u8 {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (request.table_id == 0 or request.expected_generation == 0 or request.expected_catalog_epoch == 0 or request.owner_group_id == 0)
-            return error.InvalidRowPolicyPublication;
-        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-        // The local standalone catalog has no network service identity. This
-        // callback is reachable only from the private owner install path and
-        // carries its internal authority into that in-process catalog read.
-        const bytes = try self.status_source.systemCatalog(alloc, .{
-            .deadline_ns = deadline,
-            .row_policy_install_authority = self.api_server_cfg.deployment_mode == .standalone,
-        }, .{ .policy_install_snapshot = request });
+    fn fetchRowPolicyInstallSnapshot(
+        source: antfly.public_api.http_server.StatusSource,
+        alloc: std.mem.Allocator,
+        request: antfly.public_api.row_policy_install.Request,
+        caller: antfly.public_api.operation.RequestContext,
+    ) ![]u8 {
+        // The owner has validated the private install and crossed its read
+        // barrier. StatusSource checks delegation before local dispatch or
+        // signing the remote read. Carry only this grant and the caller's limits.
+        const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
+        const budget = LookupBudget.start(LookupBudget.catalog_timeout_ms);
+        const bounded = try budget.bind(caller);
+        const context: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = bounded.deadline_ns,
+            .cancellation = bounded.cancellation,
+            .row_policy_install_authority = true,
+        };
+        const bytes = source.systemCatalog(alloc, context, .{ .policy_install_snapshot = request }) catch |err| return budget.failure(caller, err);
         errdefer alloc.free(bytes);
+        context.ensureActive() catch |err| return budget.failure(caller, err);
         if (bytes.len == 0 or bytes.len > @import("antfly_local_sources").system_catalog_policies.max_install_snapshot_bytes)
             return error.InvalidRowPolicyBundle;
         return bytes;
@@ -25066,7 +25073,7 @@ pub const DataServer = struct {
         const scratch = arena.allocator();
         // The receiving voter fetches the exact immutable metadata decision.
         // Every replica applies those same bytes without consulting metadata.
-        const snapshot = fetchRowPolicyInstallSnapshot(self, scratch, request) catch |err| {
+        const snapshot = fetchRowPolicyInstallSnapshot(self.status_source, scratch, request, context) catch |err| {
             std.log.warn("row policy owner snapshot failed table_id={} err={s}", .{ request.table_id, @errorName(err) });
             return err;
         };
@@ -74631,6 +74638,47 @@ fn consumerTests() type {
             defer source.deinit();
 
             try std.testing.expect(source.statusSource().vtable.drop_table_exact != null);
+        }
+
+        test "remote policy publication owner delegates the exact snapshot read without administrator privileges" {
+            const Context = antfly.public_api.operation.RequestContext;
+            const Call = @import("../system_catalog/server_call.zig").Call;
+            const request: antfly.public_api.row_policy_install.Request = .{
+                .table_id = 7,
+                .expected_generation = 3,
+                .expected_catalog_epoch = 19,
+                .expected_phase = .serving_install,
+                .owner_group_id = 11,
+                .expected_descriptor_digest = @splat(9),
+            };
+            const Fixture = struct {
+                calls: usize = 0,
+                deadline: u64,
+
+                fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+                    return error.UnexpectedStatusRead;
+                }
+
+                fn catalog(ptr: *anyopaque, a: std.mem.Allocator, context: Context, input: Call) ![]u8 {
+                    const fixture: *@This() = @ptrCast(@alignCast(ptr));
+                    fixture.calls += 1;
+                    try std.testing.expect(input == .policy_install_snapshot);
+                    try std.testing.expectEqual(request, input.policy_install_snapshot);
+                    try std.testing.expect(context.row_policy_install_authority and !context.setting_admin and !context.schema_validation_authority);
+                    try std.testing.expectEqual(fixture.deadline, context.deadline_ns.?);
+                    return a.dupe(u8, "policy bundle");
+                }
+            };
+            const a = std.testing.allocator;
+            var fixture: Fixture = .{ .deadline = platform_time.monotonicNs() +| 3 * std.time.ns_per_s };
+            const source: antfly.public_api.http_server.StatusSource = .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } };
+            const caller: Context = .{ .deadline_ns = fixture.deadline, .setting_admin = true, .schema_validation_authority = true };
+            try std.testing.expectError(error.Forbidden, source.systemCatalog(a, caller, .{ .policy_install_snapshot = request }));
+            try std.testing.expectError(error.DeadlineExceeded, DataServer.fetchRowPolicyInstallSnapshot(source, a, request, .{ .deadline_ns = 1 }));
+            const bytes = try DataServer.fetchRowPolicyInstallSnapshot(source, a, request, caller);
+            defer a.free(bytes);
+            try std.testing.expectEqualStrings("policy bundle", bytes);
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         }
 
         test "remote policy publication calls use mutation transport rather than read retry" {
