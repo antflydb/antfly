@@ -400,8 +400,10 @@ pub const CloseSchedule = struct {
         const sample = self.sweep_physical_ns orelse return;
         if (progress.seal != null) return;
         const at = @backingInt(progress.last);
-        if (at > @backingInt(Time.tick(sample / quantum * quantum)))
-            self.remember(slot(table), at, sample);
+        // A new decision may have arrived since the sweep clock was
+        // sampled. An old observation must never look like clock rollback.
+        if (at >> 64 <= sample and at > @backingInt(Time.tick(sample / quantum * quantum)))
+            raise(&self.reachable[slot(table)], at);
     }
 
     pub fn committed(self: *CloseSchedule, table: []const u8, encoded: [16]u8, physical_ns: u64) void {
@@ -603,14 +605,20 @@ pub const CloseSchedule = struct {
             const floor = self.detached[i];
             const sample = self.sample_slots & (@as(u64, 1) << i) != 0;
             const future = floor >> 64 > physical_ns;
-            if (!future) self.remember(i, floor, physical_ns);
+            if (!future) raise(&self.reachable[i], floor);
             if (!sample and !future) continue;
+
+            // dispatch already retained even a future value in attempted.
+            // Reconsider it on a periodic pass, without arming a timer on
+            // followers that have no authority to advance the range.
+            const highest = self.attempted[i].load(.acquire);
             const prior = self.reachable[i].load(.acquire);
-            const ready = if (prior >> 64 <= physical_ns) prior else 0;
+            const ready = @max(
+                if (sample and highest >> 64 <= physical_ns) highest else 0,
+                if (prior >> 64 <= physical_ns) prior else 0,
+            );
             if (future) {
-                if (!sample and ready == 0) continue;
-                self.deferFloor(i, floor);
-                self.detached[i] = ready;
+                if (sample or ready != 0) self.detached[i] = ready;
             } else self.detached[i] = @max(floor, ready);
         }
         return physical_ns;
@@ -997,6 +1005,40 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     _ = schedule.sweepTime(physical);
     try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
 
+    // The only notification precedes clock catch-up and every group
+    // returns NotLeader. A newly elected idle leader has no participant
+    // progress to sample. The logical suffix must survive that handoff.
+    const ahead = try future.next();
+    var higher: [16]u8 = undefined;
+    std.mem.writeInt(u128, &higher, @backingInt(ahead), .big);
+    schedule = .{};
+    schedule.dispatch(0);
+    schedule.finish(0);
+    schedule.committed("docs", higher, physical);
+    schedule.dispatch(1);
+    _ = schedule.sweepTime(physical);
+    schedule.finish(1);
+    try std.testing.expect(!schedule.due(q + 1));
+    schedule.dispatch(period);
+    _ = schedule.sweepTime(physical + 1);
+    try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
+
+    // An older, paused sweep resumes after a publication and a still
+    // higher future hint. Its frozen clock must not evict the ready one.
+    schedule = .{};
+    schedule.dispatch(0);
+    _ = schedule.sweepTime(physical);
+    schedule.committed("docs", higher, physical + 1);
+    std.mem.writeInt(u128, &higher, @backingInt(Time.tick(physical + 2)), .big);
+    schedule.committed("docs", higher, physical + 1);
+    schedule.observeProgress("docs", current);
+    schedule.finish(0);
+    schedule.dispatch(1);
+    _ = schedule.sweepTime(physical + 1);
+    try std.testing.expectEqual(ahead, (try schedule.target("docs", mounted).through(idle)).?);
+    schedule.finish(1);
+    try std.testing.expect(!schedule.due(q + 1));
+
     // Coalescing a future instant must not mask one available now.
     // Cover delivery before and after the first failed attempt.
     for ([_]bool{ false, true }) |delayed| {
@@ -1017,12 +1059,14 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
         _ = schedule.sweepTime(physical);
         try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
         schedule.finish(q + 1);
-        try std.testing.expectEqual(1, schedule.pendingSlots());
+        try std.testing.expectEqual(0, schedule.pendingSlots());
+        try std.testing.expect(!schedule.due(2 * q + 1));
         schedule.dispatch(period);
         _ = schedule.sweepTime(physical);
         try std.testing.expect(try schedule.target("docs", mounted).through(current) == null);
         schedule.finish(period);
-        schedule.dispatch(period + q);
+        try std.testing.expect(!schedule.due(period + q));
+        schedule.dispatch(2 * period);
         _ = schedule.sweepTime(physical + 1);
         try std.testing.expectEqual(future, (try schedule.target("docs", mounted).through(current)).?);
         try std.testing.expectEqual(0, schedule.pendingSlots());
@@ -1147,11 +1191,13 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
     const idle = schedule.target("docs", false);
     try std.testing.expect(idle.decision == null);
     try std.testing.expectEqual(at_ns + 2, idle.physical_ns);
-    try std.testing.expectEqual(1, schedule.pendingSlots());
+    try std.testing.expectEqual(0, schedule.pendingSlots());
     schedule.finish(3 * std.time.ns_per_s);
-    schedule.dispatch(3 * std.time.ns_per_s + quantum);
+    try std.testing.expect(!schedule.due(3 * std.time.ns_per_s + quantum));
+    schedule.dispatch(4 * std.time.ns_per_s);
     _ = schedule.sweepTime(at_ns + 10);
-    try std.testing.expectEqual(Time.tick(at_ns + 9), schedule.target("docs", false).decision.?);
+    try std.testing.expectEqual(Time.tick(at_ns + 9), schedule.target("docs", true).decision.?);
+    try std.testing.expectEqual(at_ns + 10, schedule.target("docs", false).physical_ns);
 }
 
 pub fn checkAdmission() !void { // idle close requires a stable activated leader and suppresses outstanding proposals
