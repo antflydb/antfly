@@ -59,6 +59,7 @@ test {
     _ = @import("metadata/managed_checkpoint_policy.zig");
     _ = @import("metadata/managed_checkpoint_rollout.zig");
     _ = @import("metadata/managed_checkpoint_successor.zig");
+    _ = @import("metadata/managed_membership_intent.zig");
     _ = @import("metadata/http_client.zig");
     _ = @import("raft/vopr_harness.zig");
     _ = @import("raft/storage/wal_replica_state.zig");

@@ -201,7 +201,7 @@ pub const WalReplicaProvider = struct {
 
     const PlacementIntent = @import("../reconciler.zig").PlacementIntent;
     fn placementOwner(intent: PlacementIntent) wal_replica_state.WalReplicaState.PlacementOwner {
-        return .{ .node = intent.record.local_node_id, .replica = intent.record.replica_id, .generation = intent.relocation_generation };
+        return .{ .group_id = intent.record.group_id, .node = intent.record.local_node_id, .replica = intent.record.replica_id, .generation = intent.relocation_generation };
     }
 
     pub fn bindPlacements(self: *WalReplicaProvider, previous: []const PlacementIntent, current: []const PlacementIntent) void {
@@ -223,15 +223,7 @@ pub const WalReplicaProvider = struct {
         }
     }
 
-    pub const CommittedPlacement = struct {
-        group_id: u64,
-        node_id: u64,
-        relocation_generation: u64,
-        voters: []const u64,
-        outgoing: []const u64,
-        membership_index: u64,
-        applied_index: u64,
-    };
+    pub const CommittedPlacement = wal_replica_state.WalReplicaState.CommittedPlacement;
 
     /// Capture under the Raft owner lock. Both voter slices borrow the
     /// current configuration until the owner next advances. Placement
@@ -248,64 +240,7 @@ pub const WalReplicaProvider = struct {
         if (status.id == 0 or status.group_id == 0 or status.id != placement.record.local_node_id or
             status.group_id != placement.record.group_id) return error.PlacementIdentityMismatch;
         const state = self.stateForGroup(status.group_id) orelse return error.UnknownGroup;
-        const conf = status.conf_state;
-        if (!state.managed_wal or state.append_in_progress or state.asynchronous_failure != null or
-            !state.store.conf_state.eql(conf) or status.applied_index > status.hard.commit_index or
-            state.store.hard_state.commit_index != status.hard.commit_index or
-            state.store.hard_state.current_term != status.hard.current_term)
-            return error.PlacementNotReady;
-        const owner = state.placement_owner orelse return error.MembershipEntryUnavailable;
-        if (!std.meta.eql(owner, placementOwner(placement))) return error.PlacementIdentityMismatch;
-        const observed = if (prior_to_exit != 0) blk: {
-            const joint = state.observed_joint orelse return error.MembershipEntryUnavailable;
-            if (conf.voters_outgoing.len != 0 or joint.applied >= prior_to_exit or
-                !std.mem.eql(u64, joint.conf.voters, conf.voters)) return error.MembershipEntryUnavailable;
-            break :blk joint.conf;
-        } else conf;
-        if (std.mem.indexOfScalar(u64, observed.voters, status.id) == null and
-            std.mem.indexOfScalar(u64, observed.voters_outgoing, status.id) == null)
-            return error.PlacementNotVoter;
-
-        // A commit-only Ready can leave the persisted HardState behind.
-        // Use the completed durable watermark, never the last log index.
-        const applied = @min(status.applied_index, state.durableCompletedAppliedIndex());
-        const entries = state.store.entries_state.items;
-        var cursor = entries.len;
-        var need_exit = prior_to_exit != 0;
-        while (cursor > 0) {
-            cursor -= 1;
-            const entry = entries[cursor];
-            if (entry.index > status.hard.commit_index) continue;
-            if (entry.index <= state.store.snapshot_state.metadata.index) break;
-            if (entry.entry_type != .conf_change and entry.entry_type != .conf_change_v2) continue;
-            if (entry.index > applied or entry.index > state.durable_last_index) return error.PlacementNotReady;
-            if (prior_to_exit != 0) {
-                if (entry.entry_type != .conf_change_v2) return error.MembershipEntryUnavailable;
-                var change = try raft_engine.core.ConfChangeV2.decode(entry.data, self.alloc);
-                defer change.deinit(self.alloc);
-                if (need_exit) {
-                    if (entry.index != prior_to_exit or change.changes.len != 0) return error.MembershipEntryUnavailable;
-                    need_exit = false;
-                    continue;
-                }
-                // The automatic single-change form never enters joint
-                // consensus. Only a joint entry can precede the named exit.
-                if (change.changes.len == 0 or (change.transition == .auto and change.changes.len == 1) or
-                    entry.index > state.observed_joint.?.applied)
-                    return error.MembershipEntryUnavailable;
-            }
-            return .{
-                .group_id = status.group_id,
-                .node_id = status.id,
-                .relocation_generation = placement.relocation_generation,
-                .voters = observed.voters,
-                .outgoing = observed.voters_outgoing,
-                .membership_index = entry.index,
-                .applied_index = if (prior_to_exit == 0) applied else state.observed_joint.?.applied,
-            };
-        }
-        // Snapshot metadata records the cut, not the configuration entry.
-        return error.MembershipEntryUnavailable;
+        return state.committedPlacementAt(status, placementOwner(placement), prior_to_exit);
     }
 
     pub fn diagnostics(self: *const WalReplicaProvider) Diagnostics {

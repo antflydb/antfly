@@ -40,6 +40,42 @@ pub const Seal = struct {
     }
 };
 
+/// One committed joint configuration followed by an explicit stable exit.
+/// These indexes are in the data group's log. They cannot be compared to
+/// catalog revisions or inferred from an arbitrary application watermark.
+pub const Membership = struct {
+    generation: u64,
+    joint_term: u64,
+    joint_index: u64,
+    exit_term: u64,
+    exit_index: u64,
+
+    const encoded_size = 5 * @sizeOf(u64);
+
+    fn validate(self: Membership, cut: checkpoint.CohortCut, leader_term: u64) !void {
+        if (self.generation == 0 or self.joint_term < cut.term or self.joint_index <= cut.index or
+            self.exit_term < self.joint_term or self.exit_index <= self.joint_index or self.exit_term > leader_term)
+            return error.InvalidCheckpointActivation;
+    }
+
+    fn encode(self: Membership) [encoded_size]u8 {
+        var bytes: [encoded_size]u8 = undefined;
+        inline for (.{ self.generation, self.joint_term, self.joint_index, self.exit_term, self.exit_index }, 0..) |value, i|
+            std.mem.writeInt(u64, bytes[i * 8 ..][0..8], value, .big);
+        return bytes;
+    }
+
+    fn decode(bytes: []const u8) Membership {
+        return .{
+            .generation = std.mem.readInt(u64, bytes[0..8], .big),
+            .joint_term = std.mem.readInt(u64, bytes[8..16], .big),
+            .joint_index = std.mem.readInt(u64, bytes[16..24], .big),
+            .exit_term = std.mem.readInt(u64, bytes[24..32], .big),
+            .exit_index = std.mem.readInt(u64, bytes[32..40], .big),
+        };
+    }
+};
+
 /// Independently resolved metadata, never taken from a proposed decision.
 /// For replay use the authenticated historical rows at the decision revision.
 /// The predecessor floor authenticates its original canonical roster. The new
@@ -47,6 +83,7 @@ pub const Seal = struct {
 pub const Current = struct {
     predecessor: policy.Activation,
     sealed: Seal,
+    membership: Membership,
     previous: cohort.Cohort,
     successor: cohort.Cohort,
     voters: []const activation.Voter,
@@ -108,6 +145,7 @@ pub fn plan(a: A, current: Current, leader: u64, leader_term: u64) !Decision {
     var decision: Decision = .{
         .predecessor = previous,
         .sealed = current.sealed,
+        .membership = current.membership,
         .cut = .{
             .metadata_incarnation = previous.scope.metadata_incarnation,
             .data_group = previous.scope.data_group,
@@ -137,12 +175,14 @@ pub const Decision = struct {
     version: u8 = 1,
     predecessor: policy.Activation,
     sealed: Seal,
+    membership: Membership,
     cut: activation.Cut,
 
     const magic = "AFMCS";
     const floor_at = magic.len + 1;
     const seal_at = floor_at + policy.Activation.encoded_size;
-    const cut_at = seal_at + 3 * @sizeOf(u64) + 32;
+    const membership_at = seal_at + 3 * @sizeOf(u64) + 32;
+    const cut_at = membership_at + Membership.encoded_size;
     pub const encoded_size = cut_at + activation.Cut.encoded_size;
 
     /// Structural decoding alone does not authorize installation.
@@ -156,15 +196,17 @@ pub const Decision = struct {
             .cut = self.sealed.cut,
             .manifest_sha256 = self.sealed.manifest_sha256,
         });
+        try self.membership.validate(self.sealed.cut, self.cut.leader_term);
         var out: [encoded_size]u8 = undefined;
         out[0..magic.len].* = magic.*;
         out[magic.len] = self.version;
         out[floor_at..seal_at].* = try self.predecessor.encode();
-        const fields = out[seal_at..cut_at];
+        const fields = out[seal_at..membership_at];
         std.mem.writeInt(u64, fields[0..8], self.sealed.cut.term, .big);
         std.mem.writeInt(u64, fields[8..16], self.sealed.cut.index, .big);
         std.mem.writeInt(u64, fields[16..24], self.sealed.cut.donor, .big);
         fields[24..56].* = self.sealed.manifest_sha256;
+        out[membership_at..cut_at].* = self.membership.encode();
         out[cut_at..].* = try self.cut.encode();
         return out;
     }
@@ -173,7 +215,7 @@ pub const Decision = struct {
         if (bytes.len != encoded_size or !std.mem.startsWith(u8, bytes, magic) or bytes[magic.len] != 1)
             return error.InvalidCheckpointActivation;
         const previous = try policy.Activation.decode(bytes[floor_at..seal_at]);
-        const fields = bytes[seal_at..cut_at];
+        const fields = bytes[seal_at..membership_at];
         const result: Decision = .{
             .predecessor = previous,
             .sealed = .{
@@ -186,6 +228,7 @@ pub const Decision = struct {
                 },
                 .manifest_sha256 = fields[24..56].*,
             },
+            .membership = Membership.decode(bytes[membership_at..cut_at]),
             .cut = try activation.Cut.decode(bytes[cut_at..]),
         };
         _ = try result.encode();
@@ -198,6 +241,47 @@ pub const Decision = struct {
 
     pub fn validate(self: Decision, a: A, current: Current) !void {
         try self.requireRetry(try plan(a, current, self.cut.leader, self.cut.leader_term));
+    }
+
+    /// The incoming voter and every survivor must have the same joint and
+    /// exit records. The owner lock protects the borrowed WAL voter lists.
+    fn requirePair(self: Decision, current: Current, node: u64, pair: Wal.MembershipPair) !void {
+        const joint = pair.joint;
+        const stable = pair.stable;
+        if (node == 0 or joint.node_id != node or stable.node_id != node or
+            joint.group_id != self.cut.data_group or stable.group_id != self.cut.data_group or
+            joint.relocation_generation != self.membership.generation or stable.relocation_generation != self.membership.generation or
+            pair.joint_term != self.membership.joint_term or pair.exit_term != self.membership.exit_term or
+            joint.membership_index != self.membership.joint_index or stable.membership_index != self.membership.exit_index or
+            joint.applied_index < joint.membership_index or joint.applied_index >= stable.membership_index or
+            stable.applied_index < stable.membership_index or stable.outgoing.len != 0 or
+            joint.outgoing.len != current.previous.replicas.len or joint.voters.len != current.successor.replicas.len or
+            !std.mem.eql(u64, joint.voters, stable.voters) or std.mem.indexOfScalar(u64, stable.voters, node) == null)
+            return error.CheckpointActivationChanged;
+        for (current.previous.replicas, joint.outgoing) |*member, voter| {
+            if (member.identity.node_id != voter) return error.CheckpointActivationChanged;
+        }
+        for (current.successor.replicas, joint.voters) |*member, voter| {
+            if (member.identity.node_id != voter) return error.CheckpointActivationChanged;
+        }
+    }
+
+    const Wal = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
+
+    /// Check the local owner immediately before authorizing its vote. An
+    /// ordinary activation or a checkpoint seeded with a new set cannot
+    /// supply committedMembershipPair. Never accept a pair from the wire.
+    pub fn mountedMessage(self: Decision, a: A, current: Current, wal: *const Wal, status: @import("raft_engine").core.Status, owner: Wal.PlacementOwner) !@import("../raft/transport/managed_checkpoint_proof.zig").RouteDigest {
+        try self.validate(a, current);
+        const expected_role: @TypeOf(status.soft.role) = if (status.id == self.cut.leader) .leader else .follower;
+        if (status.hard.current_term != self.cut.leader_term or status.soft.leader_id != self.cut.leader or
+            status.soft.role != expected_role or
+            owner.group_id != self.cut.data_group or owner.generation != self.membership.generation or
+            owner.replica == 0 or owner.replica > current.voters.len or current.voters[@intCast(owner.replica - 1)].node != owner.node)
+            return error.CheckpointActivationChanged;
+        const pair = try wal.committedMembershipPair(status, owner, self.membership.exit_index);
+        try self.requirePair(current, owner.node, pair);
+        return current.voters[@intCast(owner.replica - 1)].message(self.cut);
     }
 
     /// Verify one vote against the admitted decision. Publication rechecks
@@ -282,7 +366,7 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
         .revision = 51,
         .cohort = try commitment(a, previous),
     };
-    const cut: checkpoint.CohortCut = .{ .group = 37, .term = 8, .index = 111, .donor = 1, .cohort = old.cohort };
+    const cut: checkpoint.CohortCut = .{ .group = 37, .term = 8, .index = 1, .donor = 1, .cohort = old.cohort };
     const encrypted = try authority.sealCohortManifest(a, io, .{
         .cut = cut,
         .primary_receipt = null,
@@ -316,6 +400,7 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     const current: Current = .{
         .predecessor = old,
         .sealed = sealed,
+        .membership = .{ .generation = 9, .joint_term = 8, .joint_index = 2, .exit_term = 9, .exit_index = 4 },
         .previous = previous,
         .successor = .{ .scope = scope, .replicas = next },
         .voters = &voters,
@@ -324,8 +409,61 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     };
     const decision = try plan(a, current, 2, 9);
     var receipts: [slots.len]activation.Verified = undefined;
-    for (slots, voters, &receipts) |i, voter, *receipt| {
-        const message = try voter.message(decision.cut);
+    const raft = @import("raft_engine").core;
+    var added = [_]raft.ConfChangeSingle{
+        .{ .change_type = .add_node, .node_id = 4 },
+        .{ .change_type = .remove_node, .node_id = 3 },
+    };
+    const enter = try (raft.ConfChangeV2{ .transition = .joint_explicit, .changes = &added }).encode(a);
+    defer a.free(enter);
+    const exit = try (raft.ConfChangeV2{}).encode(a);
+    defer a.free(exit);
+    var old_ids = [_]u64{ 1, 2, 3 };
+    var new_ids = [_]u64{ 1, 2, 4 };
+    for (slots, voters, &receipts, 1..) |i, voter, *receipt, slot| {
+        const owner: Decision.Wal.PlacementOwner = .{ .group_id = cut.group, .node = voter.node, .replica = slot, .generation = current.membership.generation };
+        var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForReplica(a, directory, cut.group, slot);
+        defer layout.deinit(a);
+        const wal_owner = try std.fmt.allocPrint(a, "successor-group37-{d}", .{slot});
+        defer a.free(wal_owner);
+        var wal = try Decision.Wal.init(a, layout, .{
+            .wal = .{ .directory_keyring = .{ .owner = wal_owner, .keyring_path = key_path } },
+            .managed_row_log = true,
+            .applied_watermark_persist_interval = 0,
+        });
+        defer wal.deinit();
+        wal.bindPlacement(owner);
+        try wal.seedMembershipIfEmpty(&old_ids, &.{4});
+        try wal.groupStorage().persistReady(cut.group, .{
+            .hard_state = .{ .current_term = 8, .commit_index = 3 },
+            .entries = &.{ .{ .term = 8, .index = 1 }, .{ .term = 8, .index = 2, .entry_type = .conf_change_v2, .data = enter }, .{ .term = 8, .index = 3 } },
+            .conf_state = .{ .voters = &new_ids, .voters_outgoing = &old_ids },
+        });
+        try wal.setAppliedIndex(3);
+        try wal.groupStorage().persistReady(cut.group, .{
+            .hard_state = .{ .current_term = 9, .commit_index = 5 },
+            .entries = &.{ .{ .term = 9, .index = 4, .entry_type = .conf_change_v2, .data = exit }, .{ .term = 9, .index = 5 } },
+            .conf_state = .{ .voters = &new_ids },
+        });
+        try wal.setAppliedIndex(5);
+        try t.expect(try wal.ensureDurablyAppliedThrough(9, 5));
+        const status: raft.Status = .{
+            .id = voter.node,
+            .group_id = cut.group,
+            .hard = wal.store.hard_state,
+            .soft = .{ .leader_id = decision.cut.leader, .role = if (voter.node == decision.cut.leader) .leader else .follower },
+            .conf_state = wal.store.conf_state,
+            .last_index = wal.durable_last_index,
+            .applied_index = wal.completedAppliedIndex(),
+        };
+        const message = try decision.mountedMessage(a, current, &wal, status, owner);
+        var elected = status;
+        elected.hard.current_term += 1;
+        try t.expectError(error.CheckpointActivationChanged, decision.mountedMessage(a, current, &wal, elected, owner));
+        var changed = current;
+        changed.membership.exit_index = status.applied_index;
+        const another = try plan(a, changed, 2, 9);
+        try t.expectError(error.MembershipEntryUnavailable, another.mountedMessage(a, changed, &wal, status, owner));
         const approval: activation.Approval = .{
             .classical = try roots[i].sign(&message),
             .pq = try pq[i].sign(&message, activation.context),
@@ -347,6 +485,17 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     try t.expectError(error.InvalidCheckpointActivation, Decision.decode(&unknown));
 
     var stale = current;
+    stale.membership.joint_index = cut.index;
+    try t.expectError(error.InvalidCheckpointActivation, plan(a, stale, 2, 9));
+    stale = current;
+    stale.membership.exit_term = 10;
+    try t.expectError(error.InvalidCheckpointActivation, plan(a, stale, 2, 9));
+    stale = current;
+    stale.membership.generation += 1;
+    const moved = try plan(a, stale, 2, 9);
+    try t.expectError(error.CheckpointActivationChanged, restored.requireRetry(moved));
+    try t.expectError(error.InvalidCheckpointActivation, moved.publish(a, stale, &receipts, 56));
+    stale = current;
     stale.predecessor.revision += 1;
     try t.expectError(error.CheckpointActivationChanged, restored.validate(a, stale));
     stale = current;

@@ -117,7 +117,26 @@ fn metadataOnlySnapshot(snapshot: raft_engine.core.types.Snapshot) raft_engine.c
 }
 
 pub const WalReplicaState = struct {
-    pub const PlacementOwner = struct { node: u64, replica: u64, generation: u64 };
+    pub const PlacementOwner = struct { group_id: u64, node: u64, replica: u64, generation: u64 };
+
+    pub const CommittedPlacement = struct {
+        group_id: u64,
+        node_id: u64,
+        relocation_generation: u64,
+        voters: []const u64,
+        outgoing: []const u64,
+        membership_index: u64,
+        applied_index: u64,
+    };
+
+    /// Both voter lists borrow the locked replica. A caller retaining the
+    /// evidence must copy or authenticate it before the owner can advance.
+    pub const MembershipPair = struct {
+        joint: CommittedPlacement,
+        stable: CommittedPlacement,
+        joint_term: u64,
+        exit_term: u64,
+    };
     pub const BootstrapPin = struct { generation: [32]u8, group: u64, from: u64, term: u64 };
     alloc: std.mem.Allocator,
     cfg: WalReplicaStateConfig,
@@ -619,6 +638,137 @@ pub const WalReplicaState = struct {
         self.clearJoint();
         self.placement_owner = owner;
         self.observeJoint();
+    }
+
+    /// Ordinary placement reporting also permits the outgoing voter and
+    /// retained learners. The caller holds the Raft owner lock throughout.
+    pub fn committedPlacementAt(self: *const WalReplicaState, status: raft_engine.core.Status, owner: PlacementOwner, prior_to_exit: u64) !CommittedPlacement {
+        return self.readPlacement(status, owner, prior_to_exit, false);
+    }
+
+    /// Capture a completed voter replacement under the mounted owner lock.
+    /// The owner must be bound before leaving joint consensus. The caller
+    /// supplies the expected identity and exit index, never the voter sets.
+    pub fn committedMembershipPair(self: *const WalReplicaState, status: raft_engine.core.Status, owner: PlacementOwner, exit_index: u64) !MembershipPair {
+        if (owner.replica == 0) return error.PlacementIdentityMismatch;
+        if (exit_index == 0) return error.MembershipEntryUnavailable;
+        return self.readPlacement(status, owner, exit_index, true);
+    }
+
+    fn readPlacement(self: *const WalReplicaState, status: raft_engine.core.Status, expected: PlacementOwner, prior_to_exit: u64, comptime pair: bool) !(if (pair) MembershipPair else CommittedPlacement) {
+        if (status.id == 0 or status.group_id == 0 or expected.node != status.id or expected.group_id != status.group_id)
+            return error.PlacementIdentityMismatch;
+        const conf = status.conf_state;
+        if (!self.managed_wal or self.append_in_progress or self.asynchronous_failure != null or
+            !self.store.conf_state.eql(conf) or status.applied_index > status.hard.commit_index or
+            self.store.hard_state.commit_index != status.hard.commit_index or
+            self.store.hard_state.current_term != status.hard.current_term)
+            return error.PlacementNotReady;
+        const owner = self.placement_owner orelse return error.MembershipEntryUnavailable;
+        if (!std.meta.eql(owner, expected)) return error.PlacementIdentityMismatch;
+        if (pair) {
+            if (status.applied_index != status.hard.commit_index or self.durableCompletedAppliedIndex() < status.applied_index or
+                self.durable_hard_state.current_term != status.hard.current_term or status.last_index > self.durable_last_index)
+                return error.PlacementNotReady;
+            if (conf.auto_leave or conf.learners.len != 0 or conf.learners_next.len != 0)
+                return error.MembershipEntryUnavailable;
+            if (std.mem.indexOfScalar(u64, conf.voters, status.id) == null) return error.PlacementNotVoter;
+        }
+        const observed = if (prior_to_exit != 0) blk: {
+            const joint = self.observed_joint orelse return error.MembershipEntryUnavailable;
+            if (conf.voters_outgoing.len != 0 or joint.applied >= prior_to_exit or
+                !std.mem.eql(u64, joint.conf.voters, conf.voters)) return error.MembershipEntryUnavailable;
+            break :blk joint.conf;
+        } else conf;
+        if (std.mem.indexOfScalar(u64, observed.voters, status.id) == null and
+            std.mem.indexOfScalar(u64, observed.voters_outgoing, status.id) == null)
+            return error.PlacementNotVoter;
+
+        // A commit-only Ready can leave the persisted HardState behind.
+        // Use the completed durable watermark, never the last log index.
+        const applied = @min(status.applied_index, self.durableCompletedAppliedIndex());
+        const entries = self.store.entries_state.items;
+        var cursor = entries.len;
+        var exit_term: ?u64 = null;
+        while (cursor > 0) {
+            cursor -= 1;
+            const entry = entries[cursor];
+            if (entry.index <= self.store.snapshot_state.metadata.index) break;
+            if (entry.entry_type != .conf_change and entry.entry_type != .conf_change_v2) continue;
+            if (entry.index > status.hard.commit_index) {
+                if (pair) return error.PlacementNotReady;
+                continue;
+            }
+            if (entry.index > applied or entry.index > self.durable_last_index) return error.PlacementNotReady;
+            if (prior_to_exit != 0) {
+                if (entry.entry_type != .conf_change_v2) return error.MembershipEntryUnavailable;
+                var change = try raft_engine.core.ConfChangeV2.decode(entry.data, self.alloc);
+                defer change.deinit(self.alloc);
+                if (exit_term == null) {
+                    if (entry.index != prior_to_exit or change.changes.len != 0) return error.MembershipEntryUnavailable;
+                    exit_term = entry.term;
+                    continue;
+                }
+                // The automatic single-change form never enters joint
+                // consensus. Only a joint entry can precede the named exit.
+                if (change.changes.len == 0 or (change.transition == .auto and change.changes.len == 1) or
+                    entry.index > self.observed_joint.?.applied)
+                    return error.MembershipEntryUnavailable;
+                if (pair) try requireJointReplacement(observed, change);
+            }
+            const receipt: CommittedPlacement = .{
+                .group_id = status.group_id,
+                .node_id = status.id,
+                .relocation_generation = owner.generation,
+                .voters = observed.voters,
+                .outgoing = observed.voters_outgoing,
+                .membership_index = entry.index,
+                .applied_index = if (prior_to_exit == 0) applied else self.observed_joint.?.applied,
+            };
+            if (!pair) return receipt;
+            const term = exit_term orelse return error.MembershipEntryUnavailable;
+            if (entry.term == 0 or entry.term > term or term > status.hard.current_term)
+                return error.MembershipEntryUnavailable;
+            var stable = receipt;
+            stable.voters = conf.voters;
+            stable.outgoing = conf.voters_outgoing;
+            stable.membership_index = prior_to_exit;
+            stable.applied_index = applied;
+            return .{ .joint = receipt, .stable = stable, .joint_term = entry.term, .exit_term = term };
+        }
+        // Snapshot metadata records the cut, not the configuration entry.
+        return error.MembershipEntryUnavailable;
+    }
+
+    fn requireJointReplacement(joint: raft_engine.core.ConfState, change: raft_engine.core.ConfChangeV2) !void {
+        if (joint.learners.len != 0 or joint.learners_next.len != 0 or joint.auto_leave != (change.transition == .joint_implicit) or
+            joint.voters.len != joint.voters_outgoing.len or change.changes.len != 2)
+            return error.MembershipEntryUnavailable;
+        const first_is_add = change.changes[0].change_type == .add_node;
+        const add = change.changes[if (first_is_add) 0 else 1];
+        const remove = change.changes[if (first_is_add) 1 else 0];
+        if (add.change_type != .add_node or remove.change_type != .remove_node) return error.MembershipEntryUnavailable;
+        try requireOnlyDifference(joint.voters, joint.voters_outgoing, add.node_id);
+        try requireOnlyDifference(joint.voters_outgoing, joint.voters, remove.node_id);
+    }
+
+    // Raft normalizes each voter set by node ID. Check both directions so
+    // the decoded changes describe exactly the captured configurations.
+    fn requireOnlyDifference(voters: []const u64, other: []const u64, expected: u64) !void {
+        var cursor: usize = 0;
+        var previous: u64 = 0;
+        var found = false;
+        for (voters) |id| {
+            if (id <= previous) return error.MembershipEntryUnavailable;
+            previous = id;
+            while (cursor < other.len and other[cursor] < id) cursor += 1;
+            const shared = cursor < other.len and other[cursor] == id;
+            if (id == expected) {
+                if (shared) return error.MembershipEntryUnavailable;
+                found = true;
+            } else if (!shared) return error.MembershipEntryUnavailable;
+        }
+        if (!found) return error.MembershipEntryUnavailable;
     }
 
     fn clearJoint(self: *WalReplicaState) void {
@@ -2666,6 +2816,158 @@ test "managed replica WAL authenticates consensus entries and applied progress a
     defer a.free(sidecar);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sidecar, .data = "untrusted" });
     try std.testing.expectError(error.InvalidReplicaState, WalReplicaState.init(a, layout, options));
+}
+
+test "managed replica WAL pairs a durably applied joint replacement with its exact exit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key = try tmp.dir.realPathFileAlloc(t.io, "wrap.json", a);
+    defer a.free(key);
+    const owner: WalReplicaState.PlacementOwner = .{ .group_id = 197, .node = 4, .replica = 3, .generation = 9 };
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, std.fs.path.dirname(key).?, owner.group_id, owner.replica);
+    defer layout.deinit(a);
+    const options: WalReplicaStateConfig = .{
+        .wal = .{ .directory_keyring = .{ .owner = "fixture-group197-replica3-consensus", .keyring_path = key } },
+        .managed_row_log = true,
+        .applied_watermark_persist_interval = 0,
+    };
+    const Fixture = struct {
+        fn status(wal: *const WalReplicaState) raft_engine.core.Status {
+            return .{
+                .id = owner.node,
+                .group_id = owner.group_id,
+                .hard = wal.store.hard_state,
+                .soft = .{ .leader_id = 1 },
+                .conf_state = wal.store.conf_state,
+                .last_index = wal.durable_last_index,
+                .applied_index = wal.completedAppliedIndex(),
+            };
+        }
+    };
+    var old = [_]u64{ 1, 2, 3 };
+    var next = [_]u64{ 1, 2, 4 };
+    var changes = [_]raft_engine.core.ConfChangeSingle{
+        .{ .change_type = .add_node, .node_id = 4 },
+        .{ .change_type = .remove_node, .node_id = 3 },
+    };
+    const enter = try (raft_engine.core.ConfChangeV2{ .transition = .joint_explicit, .changes = &changes }).encode(a);
+    defer a.free(enter);
+    const leave = try (raft_engine.core.ConfChangeV2{}).encode(a);
+    defer a.free(leave);
+    {
+        // The observed rosters alone can also come from a seed. Even with
+        // completed, durable progress they cannot stand in for log entries.
+        const root = try std.fs.path.join(a, &.{ std.fs.path.dirname(key).?, "seeded" });
+        defer a.free(root);
+        var seeded = try storage_mod.ReplicaPathLayout.initForReplica(a, root, owner.group_id, owner.replica);
+        defer seeded.deinit(a);
+        var wal = try WalReplicaState.init(a, seeded, options);
+        defer wal.deinit();
+        wal.bindPlacement(owner);
+        try wal.groupStorage().persistReady(owner.group_id, .{
+            .hard_state = .{ .current_term = 7, .commit_index = 1 },
+            .entries = &.{.{ .term = 7, .index = 1 }},
+            .conf_state = .{ .voters = &next, .voters_outgoing = &old },
+        });
+        try wal.setAppliedIndex(1);
+        try t.expect(wal.observed_joint != null);
+        try wal.groupStorage().persistReady(owner.group_id, .{
+            .hard_state = .{ .current_term = 7, .commit_index = 2 },
+            .entries = &.{.{ .term = 7, .index = 2 }},
+            .conf_state = .{ .voters = &next },
+        });
+        try wal.setAppliedIndex(2);
+        try t.expect(try wal.ensureDurablyAppliedThrough(7, 2));
+        try t.expectError(error.MembershipEntryUnavailable, wal.committedMembershipPair(Fixture.status(&wal), owner, 2));
+    }
+    {
+        var wal = try WalReplicaState.init(a, layout, options);
+        defer wal.deinit();
+        wal.bindPlacement(owner);
+        try wal.seedMembershipIfEmpty(&old, &.{4});
+        try wal.groupStorage().persistReady(owner.group_id, .{
+            .hard_state = .{ .current_term = 7, .commit_index = 2 },
+            .entries = &.{ .{ .term = 7, .index = 1, .entry_type = .conf_change_v2, .data = enter }, .{ .term = 7, .index = 2 } },
+            .conf_state = .{ .voters = &next, .voters_outgoing = &old },
+        });
+        try wal.setAppliedIndex(2);
+        try wal.groupStorage().persistReady(owner.group_id, .{
+            .hard_state = .{ .current_term = 8, .commit_index = 4 },
+            .entries = &.{ .{ .term = 8, .index = 3, .entry_type = .conf_change_v2, .data = leave }, .{ .term = 8, .index = 4 } },
+            .conf_state = .{ .voters = &next },
+        });
+        try wal.setAppliedIndex(4);
+        try t.expectError(error.PlacementNotReady, wal.committedMembershipPair(Fixture.status(&wal), owner, 3));
+        try t.expect(try wal.ensureDurablyAppliedThrough(8, 4));
+        const status = Fixture.status(&wal);
+        const pair = try wal.committedMembershipPair(status, owner, 3);
+        try t.expectEqualDeep(try wal.committedPlacementAt(status, owner, 3), pair.joint);
+        try t.expectEqualDeep(try wal.committedPlacementAt(status, owner, 0), pair.stable);
+        try t.expectEqualSlices(u64, &old, pair.joint.outgoing);
+        try t.expectEqualSlices(u64, &next, pair.joint.voters);
+        try t.expectEqualSlices(u64, &next, pair.stable.voters);
+        try t.expectEqual(@as(usize, 0), pair.stable.outgoing.len);
+        try t.expectEqual(@as(u64, 7), pair.joint_term);
+        try t.expectEqual(@as(u64, 8), pair.exit_term);
+        try t.expectEqual(@as(u64, 1), pair.joint.membership_index);
+        try t.expectEqual(@as(u64, 2), pair.joint.applied_index);
+        try t.expectEqual(@as(u64, 3), pair.stable.membership_index);
+        try t.expectEqual(@as(u64, 4), pair.stable.applied_index);
+        try t.expectError(error.MembershipEntryUnavailable, wal.committedMembershipPair(status, owner, 4));
+        try t.expectError(error.MembershipEntryUnavailable, wal.committedMembershipPair(status, owner, 0));
+        var stale = owner;
+        stale.generation += 1;
+        try t.expectError(error.PlacementIdentityMismatch, wal.committedMembershipPair(status, stale, 3));
+        stale = owner;
+        stale.group_id += 1;
+        try t.expectError(error.PlacementIdentityMismatch, wal.committedMembershipPair(status, stale, 3));
+
+        // Ordinary placement still reports the last committed entry. A
+        // pending change prevents the stronger handoff from proceeding.
+        try wal.groupStorage().persistReady(owner.group_id, .{
+            .entries = &.{.{ .term = 8, .index = 5, .entry_type = .conf_change_v2, .data = enter }},
+        });
+        const pending = Fixture.status(&wal);
+        try t.expectEqual(@as(u64, 3), (try wal.committedPlacementAt(pending, owner, 0)).membership_index);
+        try t.expectError(error.PlacementNotReady, wal.committedMembershipPair(pending, owner, 3));
+        try wal.flushForShutdown();
+    }
+    // A stable roster and the original log are insufficient after restart.
+    var reopened = try WalReplicaState.init(a, layout, options);
+    defer reopened.deinit();
+    reopened.bindPlacement(owner);
+    const cold = Fixture.status(&reopened);
+    try t.expectEqualSlices(u64, &next, cold.conf_state.voters);
+    try t.expectError(error.MembershipEntryUnavailable, reopened.committedMembershipPair(cold, owner, 3));
+}
+
+test "managed replica WAL requires the committed change to match both observed voter sets" {
+    const t = std.testing;
+    var old = [_]u64{ 1, 2, 3 };
+    var next = [_]u64{ 1, 2, 4 };
+    var joint: raft_engine.core.ConfState = .{ .voters = &next, .voters_outgoing = &old };
+    var changes = [_]raft_engine.core.ConfChangeSingle{
+        .{ .change_type = .remove_node, .node_id = 3 },
+        .{ .change_type = .add_node, .node_id = 4 },
+    };
+    const change: raft_engine.core.ConfChangeV2 = .{ .transition = .joint_explicit, .changes = &changes };
+    try WalReplicaState.requireJointReplacement(joint, change);
+    changes[1].node_id = 5;
+    try t.expectError(error.MembershipEntryUnavailable, WalReplicaState.requireJointReplacement(joint, change));
+    changes[1].node_id = 4;
+    changes[0].node_id = 2;
+    try t.expectError(error.MembershipEntryUnavailable, WalReplicaState.requireJointReplacement(joint, change));
+    changes[0].node_id = 3;
+    joint.learners_next = old[2..];
+    try t.expectError(error.MembershipEntryUnavailable, WalReplicaState.requireJointReplacement(joint, change));
+    joint.learners_next = &.{};
+    joint.voters_outgoing = &next;
+    try t.expectError(error.MembershipEntryUnavailable, WalReplicaState.requireJointReplacement(joint, change));
 }
 
 test "managed replica WAL rejects an understated decoder floor even after entry replacement" {
