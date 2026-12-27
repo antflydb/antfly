@@ -200,7 +200,10 @@ const BackendOwner = union(Backend) {
 };
 
 /// Callers whose next encoder forward a model holds at once.
-const ahead_slots = 4;
+const ahead_slots = 16;
+
+/// Windows one caller may hold prepared at once.
+const ahead_per_owner = parakeet_arch.max_tdt_batch;
 
 /// A loaded model and its backend. Callers may transcribe concurrently:
 /// their encoder forwards take the device in turn and their decodes the
@@ -706,14 +709,23 @@ pub const Model = struct {
         return self.transcribePcmWithOptions(self.allocator, samples, max_chunk_seconds, .{});
     }
 
-    /// An encoder forward made ahead of the call that decodes it.
+    /// An encoder forward made ahead of the call that decodes it, or that
+    /// window's decode as well (`tokens`).
     const Ahead = struct {
         owner: u64,
         samples: usize,
         fingerprint: u64,
         made_ns: u64,
-        /// `hidden` belongs to the model's allocator.
+        /// `hidden` belongs to the model's allocator; empty when decoded.
         encoded: Encoded,
+        /// The window's tokens, from `std.heap.smp_allocator`.
+        tokens: ?[]parakeet_arch.Token = null,
+        steps: usize = 0,
+
+        fn deinit(ahead: Ahead, allocator: std.mem.Allocator) void {
+            if (ahead.encoded.hidden.len != 0) allocator.free(ahead.encoded.hidden);
+            if (ahead.tokens) |tokens| std.heap.smp_allocator.free(tokens);
+        }
     };
 
     /// How long another caller's unclaimed forward keeps its place.
@@ -725,44 +737,55 @@ pub const Model = struct {
 
     fn dropAheads(self: *Model) void {
         for (&self.aheads) |*slot| if (slot.*) |ahead| {
-            self.allocator.free(ahead.encoded.hidden);
+            ahead.deinit(self.allocator);
             slot.* = null;
         };
     }
 
-    /// The forward prepared for `piece` by `owner`'s previous call.
-    fn takeAhead(self: *Model, owner: u64, piece: []const f32) ?Encoded {
+    fn fingerprintOf(piece: []const f32) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(piece));
+    }
+
+    /// The forward (and maybe decode) prepared for `piece` by `owner`'s
+    /// earlier call. A call for audio its caller did not prepare drops
+    /// everything the caller holds.
+    fn takeAhead(self: *Model, owner: u64, piece: []const f32) ?Ahead {
         if (owner == 0) return null;
         self.lockAheads();
         defer self.ahead_lock.unlock();
+        const fingerprint = fingerprintOf(piece);
         for (&self.aheads) |*slot| {
             const ahead = slot.* orelse continue;
-            if (ahead.owner != owner) continue;
+            if (ahead.owner != owner or ahead.samples != piece.len or ahead.fingerprint != fingerprint) continue;
             slot.* = null;
-            if (ahead.samples == piece.len and ahead.fingerprint == std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(piece))) return ahead.encoded;
-            self.allocator.free(ahead.encoded.hidden);
-            return null;
+            return ahead;
         }
+        for (&self.aheads) |*slot| if (slot.*) |ahead| if (ahead.owner == owner) {
+            ahead.deinit(self.allocator);
+            slot.* = null;
+        };
         return null;
     }
 
-    /// The slot `owner` may prepare a forward into: its own, a free one, or
-    /// one whose caller has not claimed it for `ahead_hold_ns`. Null when
-    /// every slot holds another caller's recent forward, so interleaved
-    /// callers do not discard each other's work.
+    /// A slot `owner` may prepare a forward into: a free one, or one whose
+    /// caller has not claimed it for `ahead_hold_ns`. Null when every slot
+    /// holds another caller's recent forward, so interleaved callers do not
+    /// discard each other's work, or when `owner` holds its share.
     fn aheadSlot(self: *Model, owner: u64) ?usize {
         if (owner == 0) return null;
         const now = platform.time.monotonicNs();
         var free: ?usize = null;
         var stale: ?usize = null;
+        var held: usize = 0;
         for (self.aheads, 0..) |slot, index| {
             const ahead = slot orelse {
                 if (free == null) free = index;
                 continue;
             };
-            if (ahead.owner == owner) return index;
+            if (ahead.owner == owner) held += 1;
             if (stale == null and now -| ahead.made_ns > ahead_hold_ns) stale = index;
         }
+        if (held >= ahead_per_owner) return null;
         return free orelse stale;
     }
 
@@ -772,22 +795,24 @@ pub const Model = struct {
         return self.aheadSlot(owner) != null;
     }
 
-    /// Keep `encoded` for `owner`'s next call; dropped when no slot is free.
+    /// Keep `encoded` (and `tokens`, owned by the slot from here) for
+    /// `owner`'s later call; dropped when no slot is free.
     fn keepAhead(self: *Model, owner: u64, piece: []const f32, encoded: Encoded) void {
+        self.keepPrepared(owner, piece, .{ .owner = owner, .samples = piece.len, .fingerprint = 0, .made_ns = 0, .encoded = encoded });
+    }
+
+    fn keepPrepared(self: *Model, owner: u64, piece: []const f32, prepared: Ahead) void {
         self.lockAheads();
         defer self.ahead_lock.unlock();
         const index = self.aheadSlot(owner) orelse {
-            self.allocator.free(encoded.hidden);
+            prepared.deinit(self.allocator);
             return;
         };
-        if (self.aheads[index]) |old| self.allocator.free(old.encoded.hidden);
-        self.aheads[index] = .{
-            .owner = owner,
-            .samples = piece.len,
-            .fingerprint = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(piece)),
-            .made_ns = platform.time.monotonicNs(),
-            .encoded = encoded,
-        };
+        if (self.aheads[index]) |old| old.deinit(self.allocator);
+        var kept = prepared;
+        kept.fingerprint = fingerprintOf(piece);
+        kept.made_ns = platform.time.monotonicNs();
+        self.aheads[index] = kept;
     }
 
     fn holdsAhead(self: *Model, owner: u64) bool {
@@ -963,7 +988,13 @@ pub const Model = struct {
                     .dictionary_sequences = options.dictionary_sequences,
                 };
                 var piece_transcript: parakeet_arch.Transcript = if (self.session.active() != null) planned: {
-                    const prepared = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
+                    // A prepared decode does not serve this path (its options
+                    // differ): only a forward does.
+                    const taken = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
+                    const prepared: ?Encoded = if (taken) |ahead| (if (ahead.tokens == null) ahead.encoded else blk: {
+                        ahead.deinit(self.allocator);
+                        break :blk null;
+                    }) else null;
                     const encoded = prepared orelse try self.encodePcmGated(allocator, piece, options.control);
                     defer (if (prepared != null) self.allocator else allocator).free(encoded.hidden);
                     transcript.timing.features_ns += encoded.features_ns;
@@ -996,6 +1027,23 @@ pub const Model = struct {
     /// and its work leaves the device free for the encoder meanwhile. A
     /// recording longer than a batch decodes full batches on the decoder
     /// lane while its later windows encode.
+    /// Keep `encoded` with the call and give it a decode job (not yet
+    /// queued).
+    fn queueWindow(self: *Model, allocator: std.mem.Allocator, encoded: Encoded, options: parakeet_arch.TranscribeOptions, encodings: *std.ArrayListUnmanaged(Encoded), jobs: *std.ArrayListUnmanaged(*DecodeJob), transcript: *Assembled) !*DecodeJob {
+        {
+            errdefer self.allocator.free(encoded.hidden);
+            try encodings.append(allocator, encoded);
+        }
+        transcript.timing.features_ns += encoded.features_ns;
+        transcript.timing.encoder_ns += encoded.encoder_ns;
+        transcript.timing.encoder_frames += encoded.frames;
+        const job = try self.allocator.create(DecodeJob);
+        job.* = .{ .window = .{ .hidden = encoded.hidden, .frames = encoded.frames, .max_tokens = options.max_tokens } };
+        errdefer self.allocator.destroy(job);
+        try jobs.append(allocator, job);
+        return job;
+    }
+
     fn transcribeBatched(self: *Model, allocator: std.mem.Allocator, samples: []const f32, chunk_len: usize, min_piece: usize, max_piece: usize, options: parakeet_arch.TranscribeOptions, transcript: *Assembled) !void {
         var jobs: std.ArrayListUnmanaged(*DecodeJob) = .empty;
         var starts: std.ArrayListUnmanaged(usize) = .empty;
@@ -1039,21 +1087,28 @@ pub const Model = struct {
             if (options.control) |active| try active.check();
             const piece = samples[start..@min(samples.len, start + chunk_len)];
             if (piece.len < min_piece) continue;
-            const prepared = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
-            const encoded = prepared orelse try self.encodePcmGated(self.allocator, piece, options.control);
-            {
-                errdefer self.allocator.free(encoded.hidden);
-                try encodings.append(allocator, encoded);
-            }
-            transcript.timing.features_ns += encoded.features_ns;
-            transcript.timing.encoder_ns += encoded.encoder_ns;
-            transcript.timing.encoder_frames += encoded.frames;
-            const job = try self.allocator.create(DecodeJob);
-            job.* = .{ .window = .{ .hidden = encoded.hidden, .frames = encoded.frames, .max_tokens = options.max_tokens } };
-            {
-                errdefer self.allocator.destroy(job);
-                try jobs.append(allocator, job);
-            }
+            const taken = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
+            if (taken) |ahead| if (ahead.tokens) |tokens| {
+                // An earlier call decoded this window with its own.
+                const job = self.allocator.create(DecodeJob) catch |err| {
+                    ahead.deinit(self.allocator);
+                    return err;
+                };
+                job.* = .{ .window = .{ .hidden = &.{}, .frames = ahead.encoded.frames }, .result = .{ .tokens = tokens, .steps = ahead.steps } };
+                job.done.store(true, .release);
+                if (ahead.encoded.hidden.len != 0) self.allocator.free(ahead.encoded.hidden);
+                {
+                    errdefer {
+                        std.heap.smp_allocator.free(tokens);
+                        self.allocator.destroy(job);
+                    }
+                    try jobs.append(allocator, job);
+                }
+                try starts.append(allocator, start);
+                continue;
+            };
+            const encoded = if (taken) |ahead| ahead.encoded else try self.encodePcmGated(self.allocator, piece, options.control);
+            const job = try self.queueWindow(allocator, encoded, options, &encodings, &jobs, transcript);
             try starts.append(allocator, start);
             job.submitted = true;
             self.submitDecode(job, options.control) catch |err| {
@@ -1066,6 +1121,24 @@ pub const Model = struct {
                 helper = std.Thread.spawn(.{}, flushFullBatches, .{self}) catch null;
             }
         }
+        // The caller's next windows (`TranscribeOptions.next_windows`)
+        // encode now and decode in one batch with this call's; the calls
+        // that carry them find their tokens waiting.
+        const own = jobs.items.len;
+        var ahead_windows: [parakeet_arch.max_tdt_batch][]const f32 = undefined;
+        var ahead_count: usize = 0;
+        if (self.encodeAhead(options.encode_ahead)) for (options.next_windows) |window| {
+            if (window.len < min_piece or window.len > max_piece or !self.aheadFree(options.ahead_owner) or own + ahead_count >= capacity) break;
+            const encoded = self.encodePcmGated(self.allocator, window, options.control) catch break;
+            const job = self.queueWindow(allocator, encoded, options, &encodings, &jobs, transcript) catch break;
+            job.submitted = true;
+            self.submitDecode(job, options.control) catch {
+                job.submitted = false;
+                break;
+            };
+            ahead_windows[ahead_count] = window;
+            ahead_count += 1;
+        };
         encoding = false;
         _ = self.encoders_busy.fetchSub(1, .acq_rel);
         if (helper) |thread| {
@@ -1074,7 +1147,7 @@ pub const Model = struct {
         }
         // The caller's next audio (`TranscribeOptions.next`) encodes while
         // this call's windows decode on the lane.
-        const ahead: ?[]const f32 = if (self.encodeAhead(options.encode_ahead)) if (options.next) |next|
+        const ahead: ?[]const f32 = if (options.next_windows.len != 0) null else if (self.encodeAhead(options.encode_ahead)) if (options.next) |next|
             (if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner)) next else null)
         else
             null else null;
@@ -1099,10 +1172,16 @@ pub const Model = struct {
         } else waiter.run();
         if (waiter.failure) |err| return err;
         transcript.timing.decode_ns += platform.time.monotonicNs() -| decode_start;
-        for (jobs.items, starts.items) |job, piece_start| {
+        for (jobs.items[0..own], starts.items) |job, piece_start| {
             const tokens = try job.result.tokens;
             transcript.timing.decode_steps += job.result.steps;
             try transcript.add(tokens, piece_start, .{});
+        }
+        for (jobs.items[own..][0..ahead_count], ahead_windows[0..ahead_count]) |job, window| {
+            const tokens = job.result.tokens catch continue;
+            // The slot owns the tokens from here.
+            job.result.tokens = error.Unexpected;
+            self.keepPrepared(options.ahead_owner, window, .{ .owner = options.ahead_owner, .samples = window.len, .fingerprint = 0, .made_ns = 0, .encoded = .{ .hidden = &.{}, .frames = job.window.frames }, .tokens = tokens, .steps = job.result.steps });
         }
         if (options.max_tokens) |limit| if (transcript.token_count > limit) return error.InferenceOutputTokensExceeded;
     }
@@ -1613,6 +1692,32 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
     defer other_again.deinit(a);
     try std.testing.expect(model.heldAheads() == 0);
     try std.testing.expectEqualStrings(head_result.text, other_again.text);
+
+    // Several windows named ahead decode in the first call's batch; each
+    // later call takes its tokens.
+    if (model.device_decoder != null) {
+        const third = pcm.len / 3;
+        const pieces = [_][]const f32{ pcm[0..third], pcm[third .. 2 * third], pcm[2 * third ..] };
+        var alone: [3]Model.Result = undefined;
+        var made: usize = 0;
+        defer for (alone[0..made]) |*result| result.deinit(a);
+        for (pieces, &alone) |piece, *result| {
+            result.* = try model.transcribePcmWithOptions(a, piece, 30, .{ .encode_ahead = false });
+            made += 1;
+        }
+        var first = try model.transcribePcmWithOptions(a, pieces[0], 30, .{ .next_windows = pieces[1..], .ahead_owner = 9 });
+        defer first.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), model.heldAheads());
+        try std.testing.expectEqualStrings(alone[0].text, first.text);
+        for (pieces[1..], alone[1..]) |piece, expected_piece| {
+            var later = try model.transcribePcmWithOptions(a, piece, 30, .{ .ahead_owner = 9 });
+            defer later.deinit(a);
+            try std.testing.expectEqualStrings(expected_piece.text, later.text);
+            try std.testing.expectEqual(expected_piece.tokens, later.tokens);
+            try std.testing.expectEqual(expected_piece.timing.decode_steps, later.timing.decode_steps);
+        }
+        try std.testing.expect(model.heldAheads() == 0);
+    }
 }
 
 test "parakeet callers transcribing at once get the transcripts they get alone" {

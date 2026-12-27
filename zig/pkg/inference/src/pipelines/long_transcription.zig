@@ -311,11 +311,16 @@ fn transcribeLongObserved(
             continue;
         }
         // A transcriber that can start on the following window while this
-        // one decodes is told which it is.
-        if (comptime @hasDecl(switch (@typeInfo(@TypeOf(transcriber))) {
+        // one decodes is told which it is; one that decodes several windows
+        // together is told the next few.
+        const TranscriberType = switch (@typeInfo(@TypeOf(transcriber))) {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(transcriber),
-        }, "expectNext")) transcriber.expectNext(nextWindow(samples, windows[index + 1 ..], options));
+        };
+        if (comptime @hasDecl(TranscriberType, "expectAhead")) {
+            var ahead: [TranscriberType.max_ahead][]const f32 = undefined;
+            transcriber.expectAhead(ahead[0..nextWindows(samples, windows[index + 1 ..], options, &ahead)]);
+        } else if (comptime @hasDecl(TranscriberType, "expectNext")) transcriber.expectNext(nextWindow(samples, windows[index + 1 ..], options));
         // Only the source-sample check establishes verified silence. A model
         // no-speech prediction over a window with activity is abstention.
         silent = false;
@@ -433,6 +438,20 @@ fn resumeWithin(point: ?transcription.TranscribeResult.ResumePoint, window: Wind
 
 /// The first of `windows` the loop above transcribes: not empty and, when
 /// silent windows are skipped, not digital silence.
+/// The next windows with audio, up to `out.len`; how many.
+fn nextWindows(samples: []const f32, windows: []const Window, options: Options, out: [][]const f32) usize {
+    var count: usize = 0;
+    for (windows) |window| {
+        if (count == out.len) break;
+        const window_samples = samples[window.start..window.end];
+        if (window_samples.len == 0) continue;
+        if (options.skip_silent_windows and (audio.digitalSilence(window_samples) catch return count)) continue;
+        out[count] = window_samples;
+        count += 1;
+    }
+    return count;
+}
+
 fn nextWindow(samples: []const f32, windows: []const Window, options: Options) ?[]const f32 {
     for (windows) |window| {
         const window_samples = samples[window.start..window.end];

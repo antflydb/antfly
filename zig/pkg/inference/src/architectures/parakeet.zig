@@ -43,6 +43,11 @@ pub const TranscribeOptions = struct {
     /// (`native_parakeet.Model.transcribePcmWithOptions`). Only the encoder
     /// reads it, and only during this call.
     next: ?[]const f32 = null,
+    /// The windows this caller transcribes next, in order: their encoder
+    /// forwards run in this call and they decode in one batch with its own,
+    /// the results kept for the calls that carry them (`ahead_owner`).
+    /// Takes the place of `next`. Read only during this call.
+    next_windows: []const []const f32 = &.{},
     /// Names the caller across calls so a prepared encoder forward is handed
     /// only to the caller that asked for it. Zero prepares nothing.
     ahead_owner: u64 = 0,

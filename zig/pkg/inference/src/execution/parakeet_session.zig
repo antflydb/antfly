@@ -34,6 +34,9 @@ const Allocator = std.mem.Allocator;
 
 pub const window_seconds = 30;
 
+/// Windows a call may name ahead (`next_lengths`).
+pub const max_next_windows = architecture.max_tdt_batch - 1;
+
 pub fn supportsBackend(backend: backends.BackendType) bool {
     return switch (backend) {
         .native, .metal, .cuda => true,
@@ -149,12 +152,18 @@ fn runGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").Shape
 }
 
 fn inputSamples(config: parakeet.Config, inputs: @import("../backends/session.zig").ShapeInputs) !usize {
-    if (inputs.len() != 2 and inputs.len() != 4) return error.InvalidInputShape;
+    if (inputs.len() != 2 and inputs.len() != 4 and inputs.len() != 5) return error.InvalidInputShape;
     const pcm = inputs.get(0);
     const limit = inputs.get(1);
     if (pcm.dtype != .f32 or pcm.shape.len != 2 or pcm.shape[0] != 1 or limit.dtype != .i64 or !std.mem.eql(i64, limit.shape, &.{1}))
         return error.InvalidInputShape;
-    if (inputs.len() == 4) {
+    if (inputs.len() == 5) {
+        // The windows the caller transcribes next, joined, and their lengths
+        // (`TranscribeOptions.next_windows`).
+        const lengths = inputs.get(4);
+        if (lengths.dtype != .i64 or lengths.shape.len != 1 or lengths.shape[0] < 1 or lengths.shape[0] > max_next_windows) return error.InvalidInputShape;
+    }
+    if (inputs.len() >= 4) {
         // The window the caller transcribes next and the caller's id
         // (`TranscribeOptions.next`, `ahead_owner`).
         const next = inputs.get(2);
@@ -248,15 +257,31 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
     const max_tokens = if (limit.asInt64()[0] == -1) null else std.math.cast(usize, limit.asInt64()[0]) orelse return error.InvalidInputShape;
     var next: ?[]const f32 = null;
     var ahead_owner: u64 = 0;
-    if (inputs.len == 4) {
+    var next_windows: [max_next_windows][]const f32 = undefined;
+    var next_count: usize = 0;
+    if (inputs.len == 5) {
+        const lengths = &inputs[4];
+        if (!std.mem.isAligned(@intFromPtr(lengths.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
+        const joined = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
+        var at: usize = 0;
+        for (lengths.asInt64()) |length| {
+            const len = std.math.cast(usize, length) orelse return error.InvalidInputShape;
+            if (next_count == max_next_windows or len > joined.len - at or len > window_seconds * @as(usize, self.model.config.sampling_rate)) return error.InvalidInputShape;
+            next_windows[next_count] = joined[at..][0..len];
+            next_count += 1;
+            at += len;
+        }
+        if (at != joined.len) return error.InvalidInputShape;
+    }
+    if (inputs.len >= 4) {
         const id = &inputs[3];
         if (id.data.len != @sizeOf(i64) or !std.mem.isAligned(@intFromPtr(id.data.ptr), @alignOf(i64))) return error.InvalidInputShape;
         // An empty next window names no audio.
-        if (inputs[2].data.len != 0) next = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
+        if (inputs[2].data.len != 0 and next_count == 0) next = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
         ahead_owner = @bitCast(id.asInt64()[0]);
     }
     try control.check();
-    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .ahead_owner = ahead_owner });
+    var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .next_windows = next_windows[0..next_count], .ahead_owner = ahead_owner });
     errdefer result.deinit(a);
     try control.check();
 
