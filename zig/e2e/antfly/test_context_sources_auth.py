@@ -2754,19 +2754,26 @@ def test_artifact_vector_search_requires_source_access(
         **ranked({"group_by": {"level": "source", "matches": {"fields": ["text"]}}}),
         "reranker": {**reranked["reranker"], "field": "_artifacts.brief.statement"},
     }
+    grouped_embedding = ranked(
+        {
+            "group_by": {
+                "level": "source",
+                "matches": {"fields": ["text", "_embeddings.dense"]},
+            }
+        }
+    )
+    grouped = {
+        **grouped_embedding,
+        "reranker": {**reranked["reranker"], "field": "text"},
+        "profile": True,
+    }
     nested = (
         parent_rerank,
         {**ordinary, "highlight": {"fields": ["_artifacts.brief.statement"]}},
         ranked({"ancestors": {"source": {"fields": ["body", "_chunks.chunks"]}}}),
         ranked({"ancestors": {"unit": {"fields": ["text", "_artifacts.brief"]}}}),
-        ranked(
-            {
-                "group_by": {
-                    "level": "source",
-                    "matches": {"fields": ["text", "_embeddings.dense"]},
-                }
-            }
-        ),
+        grouped_embedding,
+        grouped,
     )
 
     vector_observations = {}
@@ -3033,6 +3040,22 @@ def test_artifact_vector_search_requires_source_access(
         ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+
+    # The index, parent and reranker text are public. Only the nested
+    # embedding selector binds this page to the remote source grant.
+    fresh = _check_model_revision(
+        api,
+        inference_reranker_server,
+        query_path,
+        grouped,
+        "vector_reader",
+        filter_path,
+        (*markers, '"hierarchy"', '"matches"', '"_embeddings"', "public passage"),
+    )
+    hits = fresh["hits"]["hits"]
+    assert [hit["_id"] for hit in hits] == ["generated"], fresh
+    matches = hits[0]["hierarchy"]["matches"]
+    assert [match["_source"]["text"] for match in matches] == ["public passage"], fresh
 
     fresh = _check_rerank_key_revocation(
         api,
@@ -5181,6 +5204,105 @@ def _retrieval_ingress(api):
         _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
         return ingress
     return api
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
+)
+def test_shuffle_join_rechecks_right_row_grants(derived_artifact_auth_api: AuthApi):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("join_orders", "join_customers"):
+        api.create_table(table, {"num_shards": NUM_SHARDS})
+    customers = {
+        "1000-first": {"tier": "gold", "title": secrets.token_hex(24)},
+        "f000-last": {"tier": "silver", "title": secrets.token_hex(24)},
+    }
+    # Keep the same ranked left input above the durable shuffle threshold
+    # throughout. Only the right-hand reader's policy changes.
+    orders = {
+        f"{i * 819:04x}-order": {
+            "customer": "1000-first" if i % 2 else "f000-last",
+            "body": "shipment",
+        }
+        for i in range(80)
+    }
+    for table, rows in (("join_customers", customers), ("join_orders", orders)):
+        api.batch_write(table, {"inserts": rows, "sync_level": "full_text"})
+
+    ingress = _retrieval_ingress(api)
+    for user in ("join_reader", "join_control"):
+        _create_user(
+            ingress, user, [("join_orders", "read"), ("join_customers", "read")]
+        )
+    query = {
+        "full_text_search": {"field": "body", "match": "shipment"},
+        "fields": ["body"],
+        "limit": 128,
+        "profile": True,
+        "join": {
+            "right_table": "join_customers",
+            "join_type": "inner",
+            "strategy_hint": "shuffle",
+            "on": {"left_field": "customer", "right_field": "_id", "operator": "eq"},
+            "right_fields": ["tier", "title"],
+        },
+    }
+
+    joined = {key: customers[order["customer"]] for key, order in orders.items()}
+
+    def check(user, tier=None):
+        _as(ingress, user, user)
+
+        def read():
+            response = ingress.request_raw(
+                "POST", "/tables/join_orders/query", json=query, timeout=30
+            )
+            if _setup_unavailable(response) is not None:
+                return None
+            assert response.status_code == 200, response.status_code
+            return response
+
+        result = _wait_until(read)
+        assert result is not None
+        response = result.json()["responses"][0]
+        profile = response["profile"]["join"]
+        assert profile["distributed_execution"] is True
+        assert profile["strategy_used"] == "shuffle"
+        attempts = profile["worker_attempts"]
+        assert attempts and all(
+            isinstance(item["worker_group_id"], int) for item in attempts
+        )
+        expected = {
+            key: (customer["tier"], customer["title"])
+            for key, customer in joined.items()
+            if tier is None or customer["tier"] == tier
+        }
+        hits = response["hits"]["hits"]
+        assert len(hits) == len(expected) == int(profile["rows_matched"])
+        assert {
+            hit["_id"]: (
+                hit["_source"]["join_customers.tier"],
+                hit["_source"]["join_customers.title"],
+            )
+            for hit in hits
+        } == expected
+        for customer in customers.values():
+            if tier is not None and customer["tier"] != tier:
+                assert customer["title"] not in result.text
+
+    check("join_reader")
+    policy = "/auth/v1/users/join_reader/row-filters/join_customers"
+    for tier in ("gold", "silver"):
+        _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        ingress.put(policy, {"term": {"tier": tier}})
+        check("join_reader", tier)
+        check("join_control")
+        check("join_reader", tier)
+    _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    ingress.delete(policy)
+    check("join_reader")
 
 
 def _exercise_retrieval_revocation(api, regrant, ranked, generator):

@@ -250,6 +250,7 @@ def derived_matrix(backend):
         f"withdraw-key-{backend}",
     )
     if backend in ("encrypted-raft", "encrypted-quepaxa"):
+        replicated["shuffle_join_rechecks_right_row_grants"] = (backend,)
         replicated["generated_graph_and_ranked_index_recheck_source_grants"] += (
             f"ranked-graph-{backend}",
         )
