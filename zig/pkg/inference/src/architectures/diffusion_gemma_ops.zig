@@ -120,6 +120,10 @@ pub const Planned = struct {
     expert_scales: []CT,
     /// Prompt rows per planned forward (`ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS`).
     chunk_rows: usize,
+    /// Encode prompts and committed blocks by dispatching the same ops
+    /// forward directly instead of recording it
+    /// (`ANTFLY_DIFFUSIONGEMMA_EAGER_ENCODE=1`, a measurement control).
+    eager_encode: bool,
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend, text: *const model.TextModel) !*Planned {
         const self = try allocator.create(Planned);
@@ -141,6 +145,7 @@ pub const Planned = struct {
             .text = text,
             .expert_scales = scales,
             .chunk_rows = @import("antfly_platform").env.getenvUsize("ANTFLY_DIFFUSIONGEMMA_PLANNED_CHUNK_ROWS") orelse model.TextModel.prompt_chunk_rows,
+            .eager_encode = @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_EAGER_ENCODE"),
         };
         return self;
     }
@@ -194,6 +199,13 @@ pub const Planned = struct {
     /// One planned forward over `ids` at `prior.positions`; returns the new
     /// retained caches (detached), leaving `prior` untouched.
     fn encodeChunk(self: *Planned, ids: []const i64, prior: *const Cache, media: ?Media) !Cache {
+        if (self.eager_encode) {
+            var made = try Cache.init(self.allocator, prior.layers.len);
+            errdefer made.deinit(self.allocator, &self.cb);
+            try self.encodeForward(&self.cb, ids, prior, &made, media);
+            made.positions = prior.positions + ids.len;
+            return made;
+        }
         const plan = self.plan;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
@@ -241,10 +253,11 @@ pub const Planned = struct {
             pair.* = .{ result.key, result.value };
             out.kept = result.kept;
         }
+        const planned = plan_mod.PlanCompute.fromBackend(f) != null;
         for (made.layers, pending) |*out, *pair| {
-            out.key = try self.plan.detach(pair[0].?);
+            out.key = if (planned) try self.plan.detach(pair[0].?) else pair[0].?;
             pair[0] = null;
-            out.value = try self.plan.detach(pair[1].?);
+            out.value = if (planned) try self.plan.detach(pair[1].?) else pair[1].?;
             pair[1] = null;
         }
     }
