@@ -26,6 +26,7 @@ const IoCounters = struct {
     wal_lock_ns: u64 = 0,
     wal_append_ns: u64 = 0,
     append_fsync_ns: u64 = 0,
+    capture_yield_ns: u64 = 0,
     consensus_apply_wait_ns: u64 = 0,
     statement_admission_ns: u64 = 0,
     terminal_confirmation_ns: u64 = 0,
@@ -35,8 +36,12 @@ const IoCounters = struct {
     decision_route_ns: u64 = 0,
     decision_validate_ns: u64 = 0,
     index_wait_ns: u64 = 0,
+    // Nested in index_wait_ns. Preserve the inclusive visibility barrier.
+    index_owner_ns: u64 = 0,
+    index_status_ns: u64 = 0,
+    index_report_ns: u64 = 0,
 };
-const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v5", IoCounters, .{}, true);
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v7", IoCounters, .{}, true);
 pub const IoTimer = struct {
     start: u64,
     pub fn begin() IoTimer {
@@ -54,12 +59,22 @@ test "worker IO counters measure span deltas across wrap" {
     const span = Span.begin(.consensus_apply);
     io.wal_append_ns +%= 7;
     io.statement_admission_ns +%= 4;
+    io.capture_yield_ns +%= 21;
     io.terminal_confirmation_ns +%= 3;
     io.consensus_apply_wait_ns +%= 2;
+    io.index_wait_ns +%= 11;
+    io.index_owner_ns +%= 5;
+    io.index_status_ns +%= 3;
+    io.index_report_ns +%= 2;
     const receipt = span.delivery(17, span.start_ns, span.start_ns + 10);
     try std.testing.expectEqual(4, receipt.statement_admission_ns.?);
     try std.testing.expectEqual(3, receipt.terminal_confirmation_ns.?);
     try std.testing.expectEqual(2, receipt.local_apply_ns.?);
+    try std.testing.expectEqual(11, receipt.index_wait_ns.?);
+    try std.testing.expectEqual(5, receipt.index_owner_ns.?);
+    try std.testing.expectEqual(3, receipt.index_status_ns.?);
+    try std.testing.expectEqual(2, receipt.index_report_ns.?);
+    try std.testing.expectEqual(21, span.ioElapsed(.capture_yield_ns).?);
     try std.testing.expectEqual(7, span.ioElapsed(.wal_append_ns).?);
     try std.testing.expectEqual(0, span.ioElapsed(.wal_lock_ns).?);
 }
@@ -123,6 +138,7 @@ pub const Admission = struct {
     alignment_backoff_ns: u64 = 0,
     alignment_repins: usize = 0,
     alignment_rounds: usize = 0,
+    alignment_unchanged: usize = 0,
     alignment_empty: usize = 0,
     alignment_replay_lag: usize = 0,
     alignment_floor: usize = 0,
@@ -319,6 +335,10 @@ pub const Delivery = struct {
     decision_route_ns: ?u64 = null,
     decision_validate_ns: ?u64 = null,
     index_wait_ns: ?u64 = null,
+    // Nested in index_wait_ns. Preserve the inclusive visibility barrier.
+    index_owner_ns: ?u64 = null,
+    index_status_ns: ?u64 = null,
+    index_report_ns: ?u64 = null,
     sync_ns: ?u64,
     backend_ns: ?u64,
 };
@@ -333,6 +353,15 @@ pub const Commit = struct {
     delivery_tail_is_projection: bool = false,
 
     participants: usize = 0,
+    // The completion coordinator can finish the operation itself. Its
+    // work then lives in tail_ns and never reaches the normal route.
+    delegated_completion_ns: ?u64 = null,
+    // Disjoint parts of route_ns. Missing denotes a path that did not
+    // complete that stage. Do not add these to the outer phase total.
+    placement_ns: ?u64 = null,
+    participant_ids_ns: ?u64 = null,
+    completion_preflight_ns: ?u64 = null,
+    protocol_preflight_ns: ?u64 = null,
     route_ns: ?u64 = null,
     begin_coordinator_ns: ?u64 = null,
     begin_followers_ns: ?u64 = null,
@@ -345,8 +374,26 @@ pub const Commit = struct {
     tail_ns: u64 = 0,
 };
 
+/// Disjoint elapsed intervals on a single pinned scan. The remainder
+/// includes cursor advancement, key decoding, and page copies. Keep this
+/// internal since page counts can include rows outside the output policy.
+pub const ScanPhases = struct {
+    pages: u64 = 0,
+    directory_opens: u64 = 0,
+    directory_ns: u64 = 0,
+    visibility_and_load_ns: u64 = 0,
+    filter_and_fold_ns: u64 = 0,
+    cursor_and_other_ns: u64 = 0,
+
+    pub fn finish(self: *@This(), elapsed: u64, opens: usize) void {
+        self.directory_opens = opens;
+        self.cursor_and_other_ns = elapsed -| self.directory_ns -| self.visibility_and_load_ns -| self.filter_and_fold_ns;
+    }
+};
+
 pub const Span = struct {
     commit: ?*const Commit = null,
+    scan: ?*const ScanPhases = null,
     op: metrics.Operation,
     start_ns: u64,
     thread: std.Thread.Id,
@@ -387,6 +434,9 @@ pub const Span = struct {
             .decision_route_ns = self.ioElapsed(.decision_route_ns),
             .decision_validate_ns = self.ioElapsed(.decision_validate_ns),
             .index_wait_ns = self.ioElapsed(.index_wait_ns),
+            .index_owner_ns = self.ioElapsed(.index_owner_ns),
+            .index_status_ns = self.ioElapsed(.index_status_ns),
+            .index_report_ns = self.ioElapsed(.index_report_ns),
             .sync_ns = self.ioElapsed(.append_fsync_ns),
             .backend_ns = if (same) lockWaitTotal() -% self.backend_start else null,
         };
@@ -472,6 +522,9 @@ pub const Span = struct {
             .apply_index = self.apply_index,
             .queued_ns = self.queued_ns,
             .thread_cpu_ns = cpu,
+            // The public write can yield before the transaction ID and
+            // inner commit span exist. Count each offer on its own worker.
+            .capture_yield_ns = if (self.op == .write) self.ioElapsed(.capture_yield_ns) else null,
             .wal_lock_ns = self.ioElapsed(.wal_lock_ns),
             .wal_append_ns = self.ioElapsed(.wal_append_ns),
             .append_fsync_ns = self.ioElapsed(.append_fsync_ns),
@@ -481,6 +534,7 @@ pub const Span = struct {
             .admission = admission,
             .recovery = self.recovery,
             .commit = self.commit,
+            .scan = self.scan,
         });
         flight.logEvent("{s}", .{line});
     }

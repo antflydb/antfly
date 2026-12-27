@@ -3184,7 +3184,7 @@ pub const CompiledPatternFilter = union(enum) {
         exists,
         numeric_range: std.json.Value,
         standard_range: std.json.Value,
-        date_range: std.json.Value,
+        date_range: CompiledDateRange,
         bool_field: std.json.Value,
         term_range: std.json.Value,
         ip_range: std.json.Value,
@@ -3313,7 +3313,7 @@ pub const CompiledPatternFilter = union(enum) {
                 .exists => values.len > 0,
                 .numeric_range => |value| try jsonValuesContainNumericRange(values, value),
                 .standard_range => |value| try jsonValuesContainStandardRange(values, value),
-                .date_range => |value| try jsonValuesContainDateRange(values, value),
+                .date_range => |bounds| bounds.matches(values),
                 .bool_field => |value| try jsonValuesContainBoolField(values, value),
                 .term_range => |value| try jsonValuesContainTermRange(values, value),
                 .ip_range => |value| try jsonValuesContainIpRange(values, value),
@@ -3546,6 +3546,15 @@ pub const CompiledPatternFilter = union(enum) {
                         .single => |name| &.{name},
                         .dotted, .json_pointer => |parts| parts,
                     };
+                    // One decoded member of an object has at most one terminal
+                    // value. Borrow it directly instead of allocating traversal
+                    // and result lists. Keep the raw spelling for exact ranges.
+                    if (parts.len == 1 and matcher.predicate != .standard_range and doc.root.kind() == '{') {
+                        const member = try doc.field(&doc.root, parts[0]);
+                        if (matcher.predicate == .exists) break :blk member != null;
+                        const node = member orelse break :blk try matcher.predicate.matches(alloc, &.{});
+                        break :blk try matcher.predicate.matches(alloc, &.{try doc.materialize(node)});
+                    }
                     if (matcher.predicate == .exists) break :blk try doc.hasPath(parts, pointer);
                     if (matcher.predicate == .standard_range)
                         try doc.collectExactNumbers(parts, pointer, &values)
@@ -4351,8 +4360,7 @@ fn compilePatternFieldPredicate(alloc: Allocator, filter_query: std.json.Value) 
         return .{ .standard_range = predicate };
     }
     if (filter_query.object.get("date_range")) |range_query| {
-        _ = try jsonValuesContainDateRange(&.{}, range_query);
-        return .{ .date_range = range_query };
+        return .{ .date_range = try CompiledDateRange.init(range_query) };
     }
     if (filter_query.object.get("bool_field")) |bool_query| {
         _ = try jsonValuesContainBoolField(&.{}, bool_query);
@@ -4855,42 +4863,46 @@ fn jsonPatternBoolOrDefault(value: ?std.json.Value, default_value: bool) !bool {
     return actual.bool;
 }
 
-fn jsonValuesContainDateRange(values: []const std.json.Value, range_query: std.json.Value) !bool {
-    if (range_query != .object) return error.InvalidArgument;
-    const start_ns = if (range_query.object.get("start_ns")) |value|
-        try jsonDateNsFromValue(value)
-    else
-        null;
-    const end_ns = if (range_query.object.get("end_ns")) |value|
-        try jsonDateNsFromValue(value)
-    else
-        null;
-    if (start_ns == null and end_ns == null) return error.InvalidArgument;
-    const inclusive_start = if (range_query.object.get("inclusive_start")) |value| blk: {
-        if (value != .bool) return error.InvalidArgument;
-        break :blk value.bool;
-    } else true;
-    const inclusive_end = if (range_query.object.get("inclusive_end")) |value| blk: {
-        if (value != .bool) return error.InvalidArgument;
-        break :blk value.bool;
-    } else false;
+// Decode immutable bounds when planning. A projected batch, stored
+// document or ordinal column evaluates exactly the same range, including
+// timestamp strings, explicit exclusive endpoints and multivalued fields.
+const CompiledDateRange = struct {
+    start: ?i128,
+    end: ?i128,
+    inclusive_start: bool,
+    inclusive_end: bool,
 
-    for (values) |value| {
-        if (value == .array) {
-            if (try jsonValuesContainDateRange(value.array.items, range_query)) return true;
-            continue;
-        }
-        const candidate = jsonDateNsFromValue(value) catch null orelse continue;
-        if (start_ns) |start| {
-            if (candidate < start or (!inclusive_start and candidate == start)) continue;
-        }
-        if (end_ns) |end| {
-            if (candidate > end or (!inclusive_end and candidate == end)) continue;
-        }
-        return true;
+    fn init(query: std.json.Value) !CompiledDateRange {
+        if (query != .object) return error.InvalidArgument;
+        const start = query.object.get("start_ns");
+        const end = query.object.get("end_ns");
+        if (start == null and end == null) return error.InvalidArgument;
+        return .{
+            .start = if (start) |value| try jsonDateNsFromValue(value) else null,
+            .end = if (end) |value| try jsonDateNsFromValue(value) else null,
+            .inclusive_start = try jsonPatternBoolOrDefault(query.object.get("inclusive_start"), true),
+            .inclusive_end = try jsonPatternBoolOrDefault(query.object.get("inclusive_end"), false),
+        };
     }
-    return false;
-}
+
+    fn matches(self: *const CompiledDateRange, values: []const std.json.Value) bool {
+        for (values) |value| {
+            if (value == .array) {
+                if (self.matches(value.array.items)) return true;
+                continue;
+            }
+            const candidate = jsonDateNsFromValue(value) catch continue;
+            if (self.start) |start| {
+                if (candidate < start or (!self.inclusive_start and candidate == start)) continue;
+            }
+            if (self.end) |end| {
+                if (candidate > end or (!self.inclusive_end and candidate == end)) continue;
+            }
+            return true;
+        }
+        return false;
+    }
+};
 
 fn jsonValuesContainBoolField(values: []const std.json.Value, bool_query: std.json.Value) !bool {
     if (bool_query != .object) return error.InvalidArgument;
@@ -8206,6 +8218,91 @@ test "prepared pattern filters borrow validated document spans with unchanged se
     }
 }
 
+test "projected root fields evaluate hourly scan predicates without scratch allocations" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var include = try PreparedPatternFilter.init(a,
+        \\{"bool":{"must":[
+        \\  {"date_range":{"path":"/at","start_ns":1796083200000000000,"end_ns":1796169600000000000,"inclusive_start":true,"inclusive_end":false}},
+        \\  {"term":{"path":"/other","value":"2026-12-01T00:00:00Z"}}
+        \\]}}
+    );
+    defer include.deinit();
+    var exclude = try PreparedPatternFilter.init(a,
+        \\{"term":{"path":"/other","value":"2026-12-01T01:00:00Z"}}
+    );
+    defer exclude.deinit();
+    const filters = try PreparedPatternFilter.RowFilters.init(arena.allocator(), &include, &exclude);
+    for ([_]struct { row: []const u8, want: bool }{
+        .{ .row = "{\"at\":\"2026-12-01T00:00:00Z\",\"other\":\"2026-12-01T00:00:00Z\"}", .want = true },
+        .{ .row = "{\"at\":\"2026-12-02T00:00:00Z\",\"other\":\"2026-12-01T00:00:00Z\"}", .want = false },
+        .{ .row = "{\"at\":\"2026-12-01T12:00:00Z\"}", .want = false },
+        .{ .row = "{\"at\":\"2026-12-01T12:00:00Z\",\"other\":[\"2026-12-01T00:00:00Z\",\"2026-12-01T01:00:00Z\"]}", .want = false },
+    }) |case| {
+        // Isolate predicate evaluation from row preparation. Both the view
+        // traversal and predicate scratch must work from the cached values.
+        var view = JsonView.init(arena.allocator(), case.row);
+        view.parse_numbers = true;
+        try view.prepareProjection(filters.selector.?, .all, .object_only);
+        for ([_][]const u8{ "at", "other" }) |name| {
+            const node = (try view.field(&view.root, name)) orelse continue;
+            _ = try view.materialize(node);
+        }
+        view.alloc = std.testing.failing_allocator;
+        try std.testing.expectEqual(case.want, try filters.matchesView(std.testing.failing_allocator, "id", &view));
+    }
+}
+
+test "projected root fields compile signed date bounds once for scalar and array predicates" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const range = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"start_ns":"1969-12-31T23:59:59Z","end_ns":0,"inclusive_start":false,"inclusive_end":true}
+    , .{});
+    const bounds = try CompiledDateRange.init(range);
+    try std.testing.expect(!bounds.matches(&.{.{ .integer = -1_000_000_000 }}));
+    try std.testing.expect(bounds.matches(&.{.{ .integer = 0 }}));
+    try std.testing.expect(!bounds.matches(&.{ .null, .{ .string = "invalid" }, .{ .integer = 1 } }));
+    const values = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "[1,[null,-1],99]", .{});
+    try std.testing.expect(bounds.matches(&.{values}));
+    const defaults = try CompiledDateRange.init(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"start_ns":0,"end_ns":1}
+    , .{}));
+    try std.testing.expect(defaults.matches(&.{.{ .integer = 0 }}));
+    try std.testing.expect(!defaults.matches(&.{.{ .integer = 1 }}));
+    for ([_][]const u8{ "{}", "{\"start_ns\":0,\"inclusive_end\":1}", "{\"end_ns\":\"invalid\"}" }) |invalid| {
+        const query = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), invalid, .{});
+        try std.testing.expectError(error.InvalidArgument, CompiledDateRange.init(query));
+    }
+}
+
+test "projected root fields preserve member semantics and nested fallback" {
+    const a = std.testing.allocator;
+    const row =
+        \\{"nil":null,"a/b~c":"escaped","01":"literal","tags":["red","green"],"items":[{"name":"Ada"}]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+    defer parsed.deinit();
+    for ([_]struct { query: []const u8, want: bool }{
+        .{ .query = "{\"exists\":{\"field\":\"nil\"}}", .want = true },
+        .{ .query = "{\"exists\":{\"field\":\"absent\"}}", .want = false },
+        .{ .query = "{\"term\":{\"nil\":null}}", .want = true },
+        .{ .query = "{\"term\":{\"absent\":null}}", .want = false },
+        .{ .query = "{\"term\":{\"/a~1b~0c\":\"escaped\"}}", .want = true },
+        .{ .query = "{\"term\":{\"/01\":\"literal\"}}", .want = true },
+        .{ .query = "{\"wildcard\":{\"tags\":\"gr*\"}}", .want = true },
+        .{ .query = "{\"term\":{\"items.name\":\"Ada\"}}", .want = true },
+        .{ .query = "{\"term\":{\"/items/00/name\":\"Ada\"}}", .want = false },
+    }) |case| {
+        var filter = try PreparedPatternFilter.init(a, case.query);
+        defer filter.deinit();
+        try std.testing.expectEqual(case.want, try filter.matchesJson(a, "id", parsed.value));
+        try std.testing.expectEqual(case.want, try filter.matchesStored(a, "id", row));
+    }
+}
+
 test "paired row filters share one projection for exact ranges and exclusions" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -8224,6 +8321,8 @@ test "paired row filters share one projection for exact ranges and exclusions" {
     const separate = Filters{ .positive = &include, .negative = &exclude };
     for ([_]struct { row: []const u8, want: bool }{
         .{ .row = "{\"amount\":9007199254740992}", .want = false },
+        // Rounding the row value to f64 would put it on the excluded boundary.
+        .{ .row = "{\"amount\":9007199254740992.1}", .want = true },
         .{ .row = "{\"amount\":9007199254740993}", .want = true },
         .{ .row = "{\"amount\":9007199254740994}", .want = false },
         .{ .row = "{\"amount\":9007199254740993,\"meta\":{\"status\":\"blocked\"}}", .want = false },

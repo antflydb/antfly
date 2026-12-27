@@ -149,33 +149,42 @@ pub fn parseRfc3339ToNs(text: []const u8) ?u64 {
     return std.math.cast(u64, parseRfc3339ToSignedNs(text) orelse return null);
 }
 
+// RFC3339 fields have a fixed width. Validate each byte as we accumulate
+// it, so both range predicates and histogram columns read each digit once.
+inline fn decimalField(comptime width: usize, text: *const [width]u8) ?i64 {
+    comptime std.debug.assert(width == 2 or width == 4);
+    var value: i64 = 0;
+    inline for (text) |byte| {
+        if (!std.ascii.isDigit(byte)) return null;
+        value = value * 10 + (byte - '0');
+    }
+    return value;
+}
+
 pub fn parseRfc3339ToSignedNs(text: []const u8) ?i128 {
     if (text.len < 20) return null;
     if (text[4] != '-' or text[7] != '-' or
         (text[10] != 'T' and text[10] != 't') or
         text[13] != ':' or text[16] != ':') return null;
-    if (!digits(text[0..4]) or !digits(text[5..7]) or !digits(text[8..10]) or
-        !digits(text[11..13]) or !digits(text[14..16]) or !digits(text[17..19])) return null;
-
-    const year = std.fmt.parseInt(i64, text[0..4], 10) catch return null;
-    const month = std.fmt.parseInt(i64, text[5..7], 10) catch return null;
-    const day = std.fmt.parseInt(i64, text[8..10], 10) catch return null;
-    const hour = std.fmt.parseInt(i64, text[11..13], 10) catch return null;
-    const minute = std.fmt.parseInt(i64, text[14..16], 10) catch return null;
-    const second = std.fmt.parseInt(i64, text[17..19], 10) catch return null;
+    const year = decimalField(4, text[0..4]) orelse return null;
+    const month = decimalField(2, text[5..7]) orelse return null;
+    const day = decimalField(2, text[8..10]) orelse return null;
+    const hour = decimalField(2, text[11..13]) orelse return null;
+    const minute = decimalField(2, text[14..16]) orelse return null;
+    const second = decimalField(2, text[17..19]) orelse return null;
 
     var idx: usize = 19;
     var nanos: u64 = 0;
     if (idx < text.len and text[idx] == '.') {
         idx += 1;
         const frac_start = idx;
-        while (idx < text.len and text[idx] >= '0' and text[idx] <= '9') : (idx += 1) {}
-        const frac = text[frac_start..idx];
-        if (frac.len == 0 or frac.len > 9) return null;
-        var frac_ns = std.fmt.parseInt(u64, frac, 10) catch return null;
-        var scale: usize = frac.len;
-        while (scale < 9) : (scale += 1) frac_ns *= 10;
-        nanos = frac_ns;
+        while (idx < text.len and std.ascii.isDigit(text[idx])) : (idx += 1) {
+            if (idx - frac_start == 9) return null;
+            nanos = nanos * 10 + (text[idx] - '0');
+        }
+        if (idx == frac_start) return null;
+        var scale = idx - frac_start;
+        while (scale < 9) : (scale += 1) nanos *= 10;
     }
     if (idx >= text.len) return null;
     var offset_seconds: i64 = 0;
@@ -183,9 +192,8 @@ pub fn parseRfc3339ToSignedNs(text: []const u8) ?i128 {
         idx += 1;
     } else if (text[idx] == '+' or text[idx] == '-') {
         if (idx + 6 > text.len or text[idx + 3] != ':') return null;
-        if (!digits(text[idx + 1 .. idx + 3]) or !digits(text[idx + 4 .. idx + 6])) return null;
-        const offset_hour = std.fmt.parseInt(i64, text[idx + 1 .. idx + 3], 10) catch return null;
-        const offset_minute = std.fmt.parseInt(i64, text[idx + 4 .. idx + 6], 10) catch return null;
+        const offset_hour = decimalField(2, text[idx + 1 ..][0..2]) orelse return null;
+        const offset_minute = decimalField(2, text[idx + 4 ..][0..2]) orelse return null;
         if (offset_hour > 23 or offset_minute > 59) return null;
         offset_seconds = offset_hour * 3_600 + offset_minute * 60;
         if (text[idx] == '-') offset_seconds = -offset_seconds;
@@ -222,6 +230,34 @@ test "datetime shared contract rejects malformed signed fields and normalizes UT
     try std.testing.expectEqualStrings("2024-02-29T12:14:15.000000000Z", output);
     try std.testing.expectEqual(@as(f64, 60), part(ns, .doy));
     try std.testing.expectEqual(@as(f64, 9), part(ns, .week));
+}
+
+test "time series RFC3339 fields preserve signed instants and reject nondecimal bytes" {
+    try std.testing.expectEqual(@as(?i128, 0), parseRfc3339ToSignedNs("1970-01-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i128, -1), parseRfc3339ToSignedNs("1970-01-01t00:59:59.999999999+01:00"));
+    try std.testing.expectEqual(@as(?i128, 100_000_000), parseRfc3339ToSignedNs("1970-01-01t00:00:00.1z"));
+    const stamp = "2000-02-29T12:34:56.000123-01:30";
+    const expected = civilDateTimeToSignedNs(2000, 2, 29, 14, 4, 56, 123_000);
+    try std.testing.expectEqual(expected, parseRfc3339ToSignedNs(stamp));
+
+    var bytes = stamp.*;
+    for (stamp, 0..) |original, i| {
+        if (!std.ascii.isDigit(original)) continue;
+        for (0..256) |candidate| {
+            const byte: u8 = @intCast(candidate);
+            if (std.ascii.isDigit(byte)) continue;
+            bytes[i] = byte;
+            try std.testing.expect(parseRfc3339ToSignedNs(&bytes) == null);
+        }
+        bytes[i] = original;
+    }
+    for ([_][]const u8{
+        "1970-01-01T00:00:00.Z",
+        "1970-01-01T00:00:00.1234567890Z",
+        "1970-01-01T00:00:00+24:00",
+        "1970-01-01T00:00:00-00:60",
+        "1970-01-01T00:00:00+01:0",
+    }) |invalid| try std.testing.expect(parseRfc3339ToSignedNs(invalid) == null);
 }
 
 pub fn civilDateTimeToNs(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, nanos: u64) ?u64 {

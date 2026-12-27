@@ -8157,6 +8157,33 @@ test "time series projected batches preserve scoped exact predicates and hourly 
     try std.testing.expectEqualDeep(try expected.finish(), bins);
 }
 
+test "time series projected batches preserve date-only UTC midnight before the epoch" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try @import("query/graph_exec.zig").PreparedPatternFilter.RowFilters.init(aa, null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "hours", .type = "date_histogram", .field = "at", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var expected = try ExactDateHistograms.init(aa, &requests, .{});
+    var actual = try ExactDateHistograms.init(aa, &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expect(batch.rows.scalar_object);
+    const row =
+        \\{"at":"1969-12-31"}
+    ;
+    try expected.collect(aa, "key", row);
+    try std.testing.expect((try batch.project(&actual, &filters, std.testing.failing_allocator, "key", row)).?);
+    try batch.drain(&actual);
+    const got = try actual.finish();
+    try std.testing.expectEqualDeep(try expected.finish(), got);
+    try std.testing.expectEqual(1, got[0].len);
+    try std.testing.expectEqual(-@as(i128, std.time.ns_per_day), got[0][0].instant);
+    try std.testing.expectEqual(1, got[0][0].count);
+}
+
 test "time series projected batches share nested fields without array fanout" {
     const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
     const a = std.testing.allocator;

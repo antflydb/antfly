@@ -15,16 +15,82 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const View = @import("json_view.zig").View;
+const Selector = @import("json_projection_plan.zig").Selector;
+
+/// A narrow object of scalars fits in a row-local view. Keep the scanner's
+/// string slices instead of parsing those JSON tokens again for predicates
+/// and columns. No pointer into this storage can escape project().
+const ScalarObject = struct {
+    const width = 8;
+    fields: [width]View.Child,
+    strings: [width][]const u8,
+    storage: [1024]u8,
+
+    fn eligible(selector: *const Selector) bool {
+        if (selector.fields.count() > width) return false;
+        var fields = selector.fields.valueIterator();
+        while (fields.next()) |field| if (field.*.fields.count() != 0) return false;
+        return true;
+    }
+
+    fn prepare(self: *@This(), view: *View) !bool {
+        const raw = view.root.raw;
+        var buffer = std.heap.FixedBufferAllocator.init(&self.storage);
+        var scanner = std.json.Scanner.initCompleteInput(buffer.allocator(), raw);
+        defer scanner.deinit();
+        if (try scanner.next() != .object_begin) return false;
+        var index: std.StringHashMapUnmanaged(usize) = .empty;
+        try index.ensureTotalCapacity(buffer.allocator(), width);
+        var n: usize = 0;
+        while (true) {
+            const name = switch (try scanner.next()) {
+                .object_end => break,
+                .string => |s| s,
+                else => return false,
+            };
+            if (n == width) return false;
+            // Check unselected siblings for duplicates too. Partial tokens
+            // from escaped strings use ordinary decoded-key handling.
+            const entry = index.getOrPutAssumeCapacity(name);
+            if (entry.found_existing) return false;
+            entry.value_ptr.* = n;
+            _ = try scanner.peekNextTokenType();
+            const start = scanner.cursor;
+            const token = try scanner.next();
+            const node = &self.fields[n].node;
+            node.* = .{ .raw = raw[start..scanner.cursor] };
+            switch (token) {
+                .string => |s| {
+                    self.strings[n] = s;
+                    node.logical = .{ .string = &self.strings[n] };
+                },
+                // Leave numeric conversion lazy. Exact ranges consume
+                // the original spelling, including integers beyond i64.
+                .number => {},
+                .true, .false => node.logical = .{ .bool = token == .true },
+                .null => node.logical = .null,
+                else => return false,
+            }
+            n += 1;
+        }
+        if (try scanner.next() != .end_of_document) return false;
+        // Publish only after complete syntax and duplicate validation.
+        view.root.object_index = .{ .storage = .{ .map = index } };
+        view.root.children = self.fields[0..n];
+        view.root.state.object_complete = true;
+        return true;
+    }
+};
 
 /// One typed column per distinct field of an already visible page.
 /// The plan and columns live in the statement arena. No row data or
 /// borrowed views survive project(), so callers can reset row scratch.
 pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, comptime arrays: enum { skip, decline }) type {
     return struct {
-        const View = @import("json_view.zig").View;
-        const Selector = @import("json_projection_plan.zig").Selector;
         pub const capacity = 64;
         selector: *const Selector,
+        scalar_object: bool,
         paths: []const @import("json_projection_plan.zig").Path,
         slots: []const usize,
         columns: [][capacity]?Scalar,
@@ -60,6 +126,7 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
             const selector = try filters.projectionWithPaths(arena, paths) orelse return null;
             return .{
                 .selector = selector,
+                .scalar_object = ScalarObject.eligible(selector),
                 .paths = paths,
                 .slots = slots,
                 .columns = try arena.alloc([capacity]?Scalar, fields.count()),
@@ -78,6 +145,11 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
             if (raw.len == 0 or raw[0] != '{') return null;
             var view = View.init(scratch, raw);
             view.parse_numbers = true;
+            // Bound speculative work on nested or wide documents. Even
+            // exhaustion of the local buffer retries ordinary preparation.
+            var object: ScalarObject = undefined;
+            if (self.scalar_object and raw.len <= 4096 and (object.prepare(&view) catch false))
+                return self.collect(filters, scratch, id, &view);
             var scanner = std.json.Scanner.initCompleteInput(scratch, raw);
             defer scanner.deinit();
             view.prepareProjectionValueWithWorkspace(self.selector, .all, .object_only, .{ .defer_fanout = true }, &scanner, raw, &self.workspace) catch |err| switch (err) {
@@ -88,7 +160,11 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
                 error.OutOfMemory => return err,
                 else => return null,
             }) != .end_of_document) return null;
-            if (!try filters.matchesView(scratch, id, &view)) return false;
+            return self.collect(filters, scratch, id, &view);
+        }
+
+        fn collect(self: *@This(), filters: anytype, scratch: Allocator, id: []const u8, view: *View) !?bool {
+            if (!try filters.matchesView(scratch, id, view)) return false;
             std.debug.assert(self.used < capacity);
             columns: for (self.paths, self.columns) |path, *column| {
                 // Aggregate fields only traverse objects. A filter may use
@@ -116,4 +192,207 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
             return true;
         }
     };
+}
+
+test "time series projected scalar rows agree with stored predicates on unique payloads" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Rows = ScalarBatch(i128, @import("../../../datetime.zig").rangeNanoseconds, .skip);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var include = try Matcher.init(a,
+        \\{"bool":{"must":[{"date_range":{"path":"/at","start_ns":10000000000,"end_ns":180000000000}},
+        \\{"term":{"/kind":"keep"}},{"range":{"amount":{"gt":9007199254740992}}}]}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"doc_id":{"ids":["skip"]}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), &include, &exclude);
+    const requests = [_]struct { field: []const u8 }{ .{ .field = "at" }, .{ .field = "at" } };
+    var batch = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expect(batch.scalar_object);
+    try std.testing.expectEqual(batch.slots[0], batch.slots[1]);
+    var bytes: [256]u8 = undefined;
+    for (0..3 * Rows.capacity) |i| {
+        if (i % Rows.capacity == 0) batch.used = 0;
+        const before = batch.used;
+        const id: []const u8 = if (i % 11 == 0) "skip" else "ok";
+        const kind: []const u8 = if (i % 7 == 0) "drop" else "keep";
+        const amount: u64 = if (i % 9 == 0) 9007199254740992 else 9007199254740993;
+        const row = try std.fmt.bufPrint(&bytes,
+            \\{{"trace":"{x}","at":"1970-01-01T00:{d:0>2}:{d:0>2}.123456789Z","kind":"{s}","amount":{d}}}
+        , .{ std.hash.Wyhash.hash(0, std.mem.asBytes(&i)), i / 60, i % 60, kind, amount });
+        const expected = i >= 10 and i < 180 and i % 7 != 0 and i % 9 != 0 and i % 11 != 0;
+        try std.testing.expectEqual(expected, try filters.matchesStored(scratch.allocator(), id, row));
+        try std.testing.expectEqual(expected, (try batch.project(&filters, scratch.allocator(), id, row)).?);
+        _ = scratch.reset(.free_all);
+        @memset(&bytes, 0);
+        try std.testing.expectEqual(before + @as(usize, @intFromBool(expected)), batch.used);
+        if (expected) {
+            const ns: i128 = @as(i128, i) * std.time.ns_per_s + 123456789;
+            try std.testing.expectEqual(@as(?i128, ns), batch.columns[batch.slots[0]][before]);
+        }
+    }
+}
+
+test "time series projected scalar rows borrow strings and decline invalid documents atomically" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Rows = ScalarBatch(i128, @import("../../../datetime.zig").rangeNanoseconds, .skip);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try Matcher.RowFilters.init(aa, null, null);
+    const requests = [_]struct { field: []const u8 }{.{ .field = "at" }};
+    var batch = (try Rows.init(a, aa, &requests, &filters)).?;
+    defer batch.deinit();
+    // No row allocation or second JSON parse is required for plain strings.
+    try std.testing.expect((try batch.project(&filters, std.testing.failing_allocator, "a",
+        \\{"ok":true, "note":null, "at": "1969-12-31T23:59:59.999999999Z", "trace":"a984ce71"}
+    )).?);
+    try std.testing.expectEqual(@as(?i128, -1), batch.columns[0][0]);
+    for ([_][]const u8{
+        \\{"at":1,"at":2}
+        ,
+        \\{"ignored":"x","ignored":true}
+        ,
+        \\{"ignored":null,"\u0069gnored":0}
+        ,
+        \\{"at":"1970-01-01T00:00:00Z"} false
+        ,
+        \\{"at":0,"bad":"\q"}
+        ,
+    }) |row| {
+        try std.testing.expect(try batch.project(&filters, aa, "b", row) == null);
+        try std.testing.expectEqual(1, batch.used);
+    }
+    // Escapes, containers and objects wider than the local index retain
+    // ordinary projection semantics, even after failed preparations.
+    try std.testing.expect((try batch.project(&filters, aa, "c",
+        \\{"\u0061t":"1970-01-01T00:00:01\u005a","more":[1,2]}
+    )).?);
+    try std.testing.expectEqual(@as(?i128, std.time.ns_per_s), batch.columns[0][1]);
+    try std.testing.expect((try batch.project(&filters, aa, "d",
+        \\{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"at":8}
+    )).?);
+    try std.testing.expectEqual(@as(?i128, 8), batch.columns[0][2]);
+    for ([_][]const u8{ "{}", "{\"at\":null}" }) |row| {
+        const before = batch.used;
+        try std.testing.expect((try batch.project(&filters, std.testing.failing_allocator, "e", row)).?);
+        try std.testing.expect(batch.columns[0][before] == null);
+    }
+}
+
+test "time series projected scalar and ordinary rows agree on hourly filters and JSON boundaries" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Rows = ScalarBatch(i128, @import("../../../datetime.zig").rangeNanoseconds, .skip);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    // The forced exact #2164 workload includes and excludes on the same
+    // field. Array fanout can match both and must still honor exclusion.
+    var include = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"2026-12-01T00:00:00Z"}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"2026-12-01T01:00:00Z"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), &include, &exclude);
+    const requests = [_]struct { field: []const u8 }{ .{ .field = "at" }, .{ .field = "other" } };
+    var fast = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
+    defer fast.deinit();
+    var ordinary = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
+    defer ordinary.deinit();
+    try std.testing.expect(fast.scalar_object);
+    ordinary.scalar_object = false;
+
+    const prefix = "{\"at\":11,\"other\":\"2026-12-01T00:00:00Z\",\"pad\":\"";
+    const suffix = "\"}";
+    var padded: [2][4097]u8 = undefined;
+    for (&padded, 4096..) |*row, len| {
+        @memcpy(row[0..prefix.len], prefix);
+        @memset(row[prefix.len .. len - suffix.len], 'x');
+        @memcpy(row[len - suffix.len .. len], suffix);
+    }
+    const cases = [_]struct { raw: []const u8, matched: ?bool, at: ?i128 = null }{
+        .{ .raw = "{\"at\":\"1969-12-31T23:59:59.999999999Z\",\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = -1 },
+        .{ .raw = "{\"at\":0,\"other\":\"2026-12-01T01:00:00Z\"}", .matched = false },
+        .{ .raw = "{\"at\":0,\"other\":[\"2026-12-01T00:00:00Z\",\"2026-12-01T01:00:00Z\"]}", .matched = false },
+        .{ .raw = "{\"at\":0,\"other\":null}", .matched = false },
+        .{ .raw = "{\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true },
+        .{ .raw = "{\"other\":\"2026-12-01T00:00:00Z\",\"at\":9223372036854775808}", .matched = true, .at = 9223372036854775808 },
+        .{ .raw = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":\"𐌰\",\"at\":8,\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = 8 },
+        .{ .raw = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"at\":9,\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = 9 },
+        .{ .raw = padded[0][0..4096], .matched = true, .at = 11 },
+        .{ .raw = &padded[1], .matched = true, .at = 11 },
+        .{ .raw = "{\"at\":12,\"\\u006fther\":\"\\u0032026-12-01T00:00:00Z\",\"note\":\"\\\"quoted\\/\"}", .matched = true, .at = 12 },
+        .{ .raw = "{\"at\":13,\"other\":\"2026-12-01T00:00:00Z\",\"note\":\"\\uD800\\uDF30\"}", .matched = true, .at = 13 },
+        .{ .raw = "{\"at\":14,\"other\":\"2026-12-01T00:00:00Z\",\"note\":\"\xf0\x80\x80\x80\"}", .matched = null },
+        .{ .raw = "{\"other\":\"reject\",\"other\":\"reject\"}", .matched = null },
+        .{ .raw = "{\"at\":15,\"other\":\"2026-12-01T00:00:00Z\",\"\\u0061t\":15}", .matched = null },
+        .{ .raw = "{\"at\":16,\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = 16 },
+    };
+    for (cases) |case| {
+        const before = fast.used;
+        const want = try ordinary.project(&filters, scratch.allocator(), "key", case.raw);
+        _ = scratch.reset(.free_all);
+        const got = try fast.project(&filters, scratch.allocator(), "key", case.raw);
+        _ = scratch.reset(.free_all);
+        try std.testing.expectEqual(case.matched, want);
+        try std.testing.expectEqual(want, got);
+        try std.testing.expectEqual(before + @as(usize, @intFromBool(got == true)), fast.used);
+        try std.testing.expectEqual(ordinary.used, fast.used);
+        if (got == true) try std.testing.expectEqual(case.at, fast.columns[0][before]);
+    }
+    @memset(std.mem.asBytes(&padded), 0);
+    for (ordinary.columns, fast.columns) |*want, *got| {
+        try std.testing.expectEqualSlices(?i128, want[0..ordinary.used], got[0..fast.used]);
+    }
+}
+
+test "time series projected scalar numeric columns agree across a late array decline" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Rows = @import("../aggregations.zig").NumericMetric.Batch;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), null, null);
+    const requests = [_]struct { field: []const u8 }{ .{ .field = "v" }, .{ .field = "w" } };
+    var fast = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
+    defer fast.deinit();
+    var ordinary = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
+    defer ordinary.deinit();
+    try std.testing.expect(fast.scalar_object);
+    ordinary.scalar_object = false;
+    for ([_][]const u8{
+        "{\"v\":-1.25e2,\"w\":3}",
+        "{\"v\":999,\"w\":[4,[5]]}",
+        "{\"v\":null,\"w\":-2.5}",
+    }, 0..) |row, i| {
+        const want = try ordinary.project(&filters, scratch.allocator(), "key", row);
+        _ = scratch.reset(.free_all);
+        const got = try fast.project(&filters, scratch.allocator(), "key", row);
+        _ = scratch.reset(.free_all);
+        try std.testing.expectEqual(@as(?bool, if (i == 1) null else true), got);
+        try std.testing.expectEqual(want, got);
+        try std.testing.expectEqual(ordinary.used, fast.used);
+    }
+    // No partial publication of v=999. The following null overwrites it.
+    try std.testing.expectEqual(2, fast.used);
+    try std.testing.expectEqualSlices(?f64, &.{ -125, null }, fast.columns[0][0..fast.used]);
+    try std.testing.expectEqualSlices(?f64, &.{ 3, -2.5 }, fast.columns[1][0..fast.used]);
+    for (ordinary.columns, fast.columns) |*want, *got| {
+        try std.testing.expectEqualSlices(?f64, want[0..ordinary.used], got[0..fast.used]);
+    }
 }

@@ -60961,7 +60961,17 @@ pub const DB = struct {
 
     fn membershipPredicateLeafPresent(json: []const u8) bool {
         // A Unicode escape can encode any letter of a JSON object key.
-        return std.mem.indexOf(u8, json, "\\u") != null or std.mem.indexOf(u8, json, "\"reachable\"") != null or std.mem.indexOf(u8, json, "\"similar\"") != null;
+        if (std.mem.indexOf(u8, json, "\\u") != null) return true;
+        // A named filter can refer to "reachable" or "similar" as a value.
+        // Only object keys can introduce a membership predicate.
+        inline for (.{ "\"reachable\"", "\"similar\"" }) |key| {
+            var rest = json;
+            while (std.mem.indexOf(u8, rest, key)) |i| {
+                rest = std.mem.trimStart(u8, rest[i + key.len ..], " \t\r\n");
+                if (rest.len != 0 and rest[0] == ':') return true;
+            }
+        }
+        return false;
     }
 
     fn membershipPredicateMayBePresent(req: types.SearchRequest) bool {
@@ -66715,7 +66725,7 @@ pub const DB = struct {
                 if (unfiltered or reader.needs_visibility) {
                     const total = try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn) orelse
                         return std.json.Stringify.valueAlloc(a, decline, .{});
-                    if (reader.needs_visibility and !temporalPrimaryVisible(try doc_identity.readVisibilitySummaryTxn(&reader.txn), reader.generation, total))
+                    if (reader.needs_visibility and !temporalPrimaryVisible(try doc_identity.readOrProvePristineVisibilitySummaryTxn(&reader.txn), reader.generation, total))
                         return std.json.Stringify.valueAlloc(a, decline, .{});
                     if (unfiltered) projection.primary_total = total;
                 }
@@ -67434,6 +67444,8 @@ pub const DB = struct {
             const Batch = aggregations_mod.ExactDateHistograms.ProjectedBatch;
             const Scan = struct {
                 pin: *const PrimaryScan,
+                directory: doc_identity.LiveOrdinalPages,
+                phases: @import("operation_trace.zig").ScanPhases = .{},
                 filter: doc_set.ResolvedDocFilter,
                 predicates: Matcher.RowFilters,
                 membership: bool,
@@ -67492,7 +67504,15 @@ pub const DB = struct {
                     try collector.pin.validateCurrent();
                     const view = collector.pin;
                     const page_alloc = collector.pending.allocator();
-                    const mapped = try doc_identity.lookupLiveOrdinalPage(page_alloc, view.txn, collector.keys[0..collector.used]);
+                    // Only the page boundary reads the clock. Never time
+                    // individual keys or retain records with document data.
+                    const timed = collector.fold != null;
+                    // Include an interrupted page. Its directory can open
+                    // before a later cancellation or a visibility failure.
+                    if (timed) collector.phases.pages +|= 1;
+                    const started = if (timed) platform_time.monotonicNs() else 0;
+                    const mapped = try collector.directory.lookup(page_alloc, collector.keys[0..collector.used]);
+                    const mapped_at = if (timed) platform_time.monotonicNs() else 0;
                     var included: usize = 0;
                     for (mapped, 0..) |entry, i| {
                         const ordinal = entry orelse return error.IdentityReadGenerationChanged;
@@ -67515,6 +67535,7 @@ pub const DB = struct {
                         }
                         break :blk collector.bodies[0..included];
                     } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, &view.request, null, .{ .txn = view.txn, .schema = view.schema });
+                    const loaded_at = if (timed) platform_time.monotonicNs() else 0;
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
                         const temp = collector.scratch.allocator();
@@ -67534,6 +67555,11 @@ pub const DB = struct {
                         try collector.accept(id, ordinal, doc);
                     }
                     if (collector.batch) |*projected| try projected.drain(collector.fold.?);
+                    if (timed) {
+                        collector.phases.directory_ns +|= mapped_at -| started;
+                        collector.phases.visibility_and_load_ns +|= loaded_at -| mapped_at;
+                        collector.phases.filter_and_fold_ns +|= platform_time.monotonicNs() -| loaded_at;
+                    }
                     collector.used = 0;
                     collector.canonical = true;
                     collector.input_bytes = 0;
@@ -67571,6 +67597,7 @@ pub const DB = struct {
             const predicates = try Matcher.RowFilters.init(arena, if (include) |*plan| plan else null, if (exclude) |*plan| plan else null);
             var collector = Scan{
                 .pin = reader,
+                .directory = .{ .txn = reader.txn, .alloc = @import("antfly_platform").allocator.reclaimingScratch(a) },
                 .limit = req.limit,
                 .filter = scope,
                 .predicates = predicates,
@@ -67581,6 +67608,7 @@ pub const DB = struct {
                 .scratch = .init(a),
                 .pending = .init(a),
             };
+            defer collector.directory.close();
             defer if (collector.batch) |*projected| projected.deinit();
             defer collector.scratch.deinit();
             defer collector.pending.deinit();
@@ -67597,6 +67625,8 @@ pub const DB = struct {
                 span.statement_id = trace.statement_id;
                 span.shard = trace.shard;
                 span.rows = collector.visited;
+                collector.phases.finish(platform_time.monotonicNs() -| span.start_ns, collector.directory.opened);
+                span.scan = &collector.phases;
                 span.finish(null);
             };
             reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit) catch |failure| {
@@ -147796,6 +147826,69 @@ test "statement repair applies identity and authority checks to a filtered repla
     try std.testing.expectEqual(T.wire.TemporalDecline.scan_temporal_materialization_declined, decline.value);
 }
 
+test "statement repair folds untouched temporal owners on their original empty cut" {
+    try checkUntouchedTemporalOwner(false);
+}
+
+test "statement repair folds untouched temporal owners on their original empty cut on Lite" {
+    try checkUntouchedTemporalOwner(true);
+}
+
+fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init(if (lite) "statement-temporal-untouched.aflite" else "statement-temporal-untouched");
+    defer tmp.cleanup();
+    const path = tmp.path();
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(T.a, path, .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .ttl_cleanup = .{ .enabled = false } };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(T.a, path, opts);
+    defer db.close();
+    try db.addIndex(T.cfg);
+    var bounded = T.request;
+    bounded.filter_query_json =
+        \\{"date_range":{"field":"ts","start":"2026-11-06T12:00:00Z","end":"2026-11-06T14:00:00Z","inclusive_start":true,"inclusive_end":false}}
+    ;
+    var full = try T.capture(&db, T.request);
+    defer full.deinit();
+    var window = try T.capture(&db, bounded);
+    defer window.deinit();
+    try std.testing.expect(full.reader.needs_visibility and window.reader.needs_visibility);
+    try std.testing.expect(try doc_identity.readVisibilitySummaryTxn(&window.reader.txn) == null);
+    try db.batch(.{ .writes = &.{.{ .key = "first", .value = T.late }}, .sync_level = .full_index });
+
+    const body = try std.json.Stringify.valueAlloc(T.a, .{ .exact_histograms = T.request.aggregations_json }, .{});
+    defer T.a.free(body);
+    for ([_]*DB.RankedStatement{ &full, &window }, 0..) |pin, i| {
+        const encoded = try pin.temporalReduce(T.a, null);
+        defer T.a.free(encoded);
+        const shard = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, encoded, .{});
+        defer shard.deinit();
+        try std.testing.expectEqual(@as(?u64, if (i == 0) 0 else null), shard.value.primary_total);
+        try std.testing.expectEqual(1, shard.value.partials.len);
+        try std.testing.expectEqual(0, shard.value.partials[0].len);
+
+        const exact = try pin.temporalReduce(T.a, body);
+        defer T.a.free(exact);
+        const scan = try std.json.parseFromSlice(struct {
+            total: u64,
+            histograms: []const []const struct { instant: i128, count: u64 },
+        }, T.a, exact, .{ .ignore_unknown_fields = true });
+        defer scan.deinit();
+        try std.testing.expectEqual(0, scan.value.total);
+        try std.testing.expectEqual(1, scan.value.histograms.len);
+        try std.testing.expectEqual(0, scan.value.histograms[0].len);
+    }
+    var current = try T.capture(&db, bounded);
+    defer current.deinit();
+    const latest = try current.temporalReduce(T.a, null);
+    defer T.a.free(latest);
+    const now = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, latest, .{});
+    defer now.deinit();
+    try std.testing.expectEqual(1, now.value.partials[0].len);
+}
+
 test "statement repair rejects incomplete temporal live coverage and older identity generations" {
     const accepts = DB.RankedStatement.temporalPrimaryVisible;
     const summary = doc_identity.VisibilitySummary{
@@ -147810,6 +147903,104 @@ test "statement repair rejects incomplete temporal live coverage and older ident
     try std.testing.expect(!accepts(summary, 10, 3));
     try std.testing.expect(!accepts(summary, 11, 2));
     try std.testing.expect(!accepts(summary, 11, 4));
+}
+
+test "statement repair reuses the pinned live directory across page resets and concurrent replacement" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("statement-live-directory");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "b", .value = "{}" },
+        .{ .key = "a", .value = "{}" },
+    }, .sync_level = .write });
+    var parent = try db.core.store.beginReadTxn();
+    defer parent.abort();
+    var directory = doc_identity.LiveOrdinalPages{ .txn = &parent, .alloc = a };
+    defer directory.close();
+    const keys = [_][]const u8{ "b", "a", "later" };
+    const before = try doc_identity.lookupLiveOrdinalPage(a, &parent, &keys);
+    defer a.free(before);
+    try std.testing.expect(before[0] != null and before[1] != null and before[2] == null);
+    var page = std.heap.ArenaAllocator.init(a);
+    defer page.deinit();
+    for (0..32) |index| {
+        if (index == 1) try db.batch(.{
+            .writes = &.{.{ .key = "later", .value = "{}" }},
+            .deletes = &.{"b"},
+            .sync_level = .write,
+        });
+        const mapped = try directory.lookup(page.allocator(), &keys);
+        try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, before, mapped);
+        _ = page.reset(.free_all);
+    }
+    try std.testing.expectEqual(1, directory.opened);
+    var current = try db.core.store.beginReadTxn();
+    defer current.abort();
+    const latest = try doc_identity.lookupLiveOrdinalPage(a, &current, &keys);
+    defer a.free(latest);
+    try std.testing.expect(latest[0] == null and latest[1] == before[1] and latest[2] != null);
+
+    // Exercise adapters against the same old snapshot after replacement.
+    // Without a scope, fork that snapshot. Without reset, close each page.
+    directory.close();
+    const Adapter = struct {
+        inner: backend_erased_mod.ReadTxn,
+        mode: enum { unsupported, single_page, corrupt } = .unsupported,
+        forks: usize = 0,
+        closed: usize = 0,
+
+        fn cast(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn fork(_: Allocator, raw: *anyopaque) !backend_erased_mod.ReadTxn {
+            cast(raw).forks += 1;
+            return cast(raw).inner.forkRead();
+        }
+        fn open(alloc: Allocator, raw: *anyopaque) !backend_erased_mod.ReadScope {
+            if (cast(raw).mode == .unsupported) return error.Unsupported;
+            return .{ .allocator = alloc, .ptr = raw, .vtable = &.{ .get = get, .close = close } };
+        }
+        fn get(raw: *anyopaque, key: []const u8) ![]const u8 {
+            if (cast(raw).mode == .corrupt) return "\x00\x00\x00\x00";
+            return cast(raw).inner.get(key);
+        }
+        fn close(_: Allocator, raw: *anyopaque) void {
+            cast(raw).closed += 1;
+        }
+    };
+    var adapter = Adapter{ .inner = parent.read.? };
+    parent.read = .{ .allocator = a, .ptr = &adapter, .vtable = &.{
+        .get = Adapter.get,
+        .abort = undefined,
+        .open_cursor = undefined,
+        .fork_read = Adapter.fork,
+        .open_read_scope = Adapter.open,
+    } };
+    defer parent.read = adapter.inner;
+    var pages = doc_identity.LiveOrdinalPages{ .txn = &parent, .alloc = a };
+    defer pages.close();
+    for (0..3) |i| {
+        if (i == 1) adapter.mode = .single_page;
+        const mapped = try pages.lookup(a, &keys);
+        defer a.free(mapped);
+        try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, before, mapped);
+        try std.testing.expectEqual(1, adapter.forks);
+        try std.testing.expectEqual(i, pages.opened);
+        try std.testing.expectEqual(i, adapter.closed);
+        try std.testing.expect(pages.scope == null);
+    }
+    adapter.mode = .corrupt;
+    try std.testing.expectError(error.InvalidDocIdentity, pages.lookup(a, &keys));
+    try std.testing.expectEqual(1, adapter.forks);
+    try std.testing.expectEqual(3, pages.opened);
+    try std.testing.expectEqual(3, adapter.closed);
+    try std.testing.expect(pages.scope == null);
 }
 
 test "statement repair scans a named temporal replacement without reopening its pinned primary" {
@@ -151591,6 +151782,24 @@ test "published text query pins respect cancellation and deadline waiting for pu
     mutex.unlock();
     try DB.lockStatementCohort(&mutex, .{});
     mutex.unlock();
+}
+
+test "published text query pins multiple text indexes with membership operator names as filter references" {
+    // The ranked capability probe retains the named bindings after stripping
+    // the individual scorers. A later leaf still needs the guarded rewrite.
+    var shape: types.SearchRequest = .{
+        .include_stored = false,
+        .doc_filter_bindings = &.{.{ .name = "allowed", .filter_query_json = "{\"disjuncts\":[{\"ref\":\"reachable\"},{\"ref\":\"similar\"}]}" }},
+    };
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(shape) == null);
+    for ([_][]const u8{
+        "{\"disjuncts\":[{\"ref\":\"reachable\"},{\"reachable\" \n:{}}]}",
+        "{\"conjuncts\":[{\"ref\":\"similar\"},{\"similar\"\t:{}}]}",
+        "{\"\\u0072eachable\":{}}",
+    }) |json| {
+        shape.exclusion_query_json = json;
+        try std.testing.expectEqualStrings("membership_predicate", DB.snapshotDenseRequestBlocker(shape).?);
+    }
 }
 
 test "published text query pins multiple text indexes on Lite" {

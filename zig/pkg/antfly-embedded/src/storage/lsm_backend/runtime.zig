@@ -1512,14 +1512,64 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         fn skipForwardTo(self: *@This(), target: []const u8) !void {
             if (self.source_heap_len == 0) return;
             if (byte_copy.orderBytes(self.source_entries[self.source_heap[0]].?.key, target) != .lt) return;
-            const stable_target = try self.allocator.dupe(u8, target);
-            defer self.allocator.free(stable_target);
+            var small: [128]u8 = undefined;
+            const stable_target = if (target.len <= small.len) small[0..target.len] else try self.allocator.alloc(u8, target.len);
+            defer if (target.len > small.len) self.allocator.free(stable_target);
+            @memcpy(stable_target, target);
             while (self.source_heap_len != 0) {
                 const source = self.source_heap[0];
                 if (byte_copy.orderBytes(self.source_entries[source].?.key, stable_target) != .lt) break;
-                try self.setSourceAtOrAfter(source, stable_target, true);
+                if (!self.seekAdjacent(source, stable_target))
+                    try self.setSourceAtOrAfter(source, stable_target, true);
                 self.updateForwardHeapSource(source);
             }
+        }
+
+        /// Sequential prefix scans often skip one adjacent entry (for
+        /// example a document's expiry). Reuse the ordered snapshot or
+        /// already leased block. Never probe another block, move a mutable
+        /// cursor, or disturb a source until we know its exact lower bound.
+        fn seekAdjacent(self: *@This(), source: usize, target: []const u8) bool {
+            const following = (self.positions[source] orelse return false) + 1;
+            const state: ?*const State = if (source == 0) blk: {
+                if (comptime MutableType != State) return false;
+                break :blk self.mutable;
+            } else if (self.immutableForSource(source)) |immutable| immutable else blk: {
+                const run = if (self.run_spans[source].descriptor) |*desc| desc else return false;
+                break :blk if (run.state) |*loaded| loaded else null;
+            };
+            if (state) |ordered| {
+                var idx = following;
+                while (idx < @min(following + 2, ordered.entryCount())) : (idx += 1) {
+                    const entry = if (source == 0) self.mutable_entry_cursor.at(ordered, idx) else ordered.entryAt(idx);
+                    if (compareNamespace(namespaceOf(entry), self.namespace) != .eq) return false;
+                    if (byte_copy.orderBytes(entry.key, target) == .lt) continue;
+                    self.positions[source] = idx;
+                    self.source_entries[source] = .{ .namespace_name = namespaceOf(entry).name, .key = entry.key, .value = entry.value, .tombstone = entry.tombstone };
+                    return true;
+                }
+                return false;
+            }
+            const offset = self.source_block_indices[source] orelse return false;
+            const index = self.source_table_indices[source] orelse return false;
+            const block_index = index.findBlockIndexForEntry(following) orelse return false;
+            const block = index.blocks[block_index];
+            if (block.relative_offset != offset) return false;
+            const bytes = self.source_blocks[source].bytes() orelse return false;
+            var idx = following;
+            while (idx <= @min(following + 1, block.lastEntryIndex())) : (idx += 1) {
+                const pos = index.entryStartInBlock(idx, block_index);
+                if (pos < offset) return false;
+                // Leave decoding errors to the regular lower-bound path.
+                // It may legitimately skip a value below the requested key.
+                const entry = parseEntryAtWithStats(self.backend, bytes, pos - offset) catch return false;
+                if (compareNamespace(.{ .name = entry.namespace_name }, self.namespace) != .eq) return false;
+                if (byte_copy.orderBytes(entry.key, target) == .lt) continue;
+                self.positions[source] = idx;
+                self.source_entries[source] = .{ .namespace_name = entry.namespace_name, .key = entry.key, .value = entry.value, .tombstone = entry.tombstone };
+                return true;
+            }
+            return false;
         }
 
         pub fn seekAtOrBefore(self: *@This(), key: []const u8) !?backend_adapter.Entry {

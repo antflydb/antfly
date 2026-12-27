@@ -668,6 +668,14 @@ pub fn readVisibilitySummaryTxn(txn: anytype) !?VisibilitySummary {
     return try decodeVisibilitySummary(raw);
 }
 
+/// Only a proven pristine owner can supply a zero summary before its first
+/// write. Use the caller's read transaction because that first write can
+/// commit after this statement has acquired its reader.
+pub fn readOrProvePristineVisibilitySummaryTxn(txn: *docstore_mod.DocStore.Txn) !?VisibilitySummary {
+    if (try readVisibilitySummaryTxn(txn)) |stored| return stored;
+    return pristineVisibilitySummaryTxn(txn);
+}
+
 /// Schema/source lifecycle admission may persist the namespace before the
 /// first row. Namespace presence alone therefore cannot distinguish an old
 /// uncounted store from a pristine owner. Prove the latter with two bounded
@@ -685,8 +693,8 @@ fn initialVisibilitySummaryTxn(store: *docstore_mod.DocStore) !?VisibilitySummar
 
 fn pristineVisibilitySummaryTxn(txn: *docstore_mod.DocStore.Txn) !?VisibilitySummary {
     if (try readNextOrdinalTxn(txn) != 1) return null;
-    // This is a key-only emptiness proof, not an artifact payload read.
-    var cursor = try txn.openPhysicalCursorAdapter();
+    // Never load primary bodies or artifact payloads to prove emptiness.
+    var cursor = try txn.openPhysicalKeyCursorAdapter();
     defer cursor.close();
     if (try cursor.seekAtOrAfter(&.{internal_keys.user_namespace})) |entry|
         if (internal_keys.isInternalUserKey(entry.key)) return null;
@@ -758,6 +766,42 @@ pub fn lookupLiveOrdinalPage(alloc: Allocator, txn: anytype, doc_ids: []const []
     defer page.abort();
     return lookupOrdinalDirectory(alloc, &page, doc_ids, true);
 }
+
+/// A scan's identity directory is a namespace of the pinned primary.
+/// Reuse its block read scope across pages. Ordinals are copied before
+/// releasing borrowed values and block pins, including the final page.
+/// Keep scope scratch independent of the caller's per-page arena.
+pub const LiveOrdinalPages = struct {
+    txn: *docstore_mod.DocStore.Txn,
+    alloc: Allocator,
+    scope: ?@import("../backend_erased.zig").ReadScope = null,
+    opened: usize = 0,
+
+    pub fn close(self: *@This()) void {
+        if (self.scope) |*scope| scope.close();
+        self.scope = null;
+    }
+
+    pub fn lookup(self: *@This(), page_alloc: Allocator, ids: []const []const u8) ![]?DocOrdinal {
+        if (self.scope == null) {
+            self.scope = self.txn.openReadScope(self.alloc) catch |err| switch (err) {
+                // Retain the original pinned-page behavior for adapters
+                // without a block scope or a scoped cursor.
+                error.Unsupported => return lookupLiveOrdinalPage(page_alloc, self.txn, ids),
+                else => return err,
+            };
+            self.opened += 1;
+        }
+        errdefer self.close();
+        const ordinals = try lookupOrdinalDirectory(page_alloc, &self.scope.?, ids, true);
+        errdefer page_alloc.free(ordinals);
+        self.scope.?.reset() catch |err| switch (err) {
+            error.ReadScopeResetUnsupported => self.close(),
+            else => return err,
+        };
+        return ordinals;
+    }
+};
 
 fn lookupOrdinalDirectory(alloc: Allocator, txn: anytype, doc_ids: []const []const u8, comptime live: bool) ![]?DocOrdinal {
     const mutable_txn = txn;

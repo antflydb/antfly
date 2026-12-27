@@ -29293,6 +29293,55 @@ fn implementationTests() type {
             }
         }
 
+        test "lsm monotone adjacent seeks preserve tombstones, skipped suffixes and namespace bounds" {
+            const a = std.testing.allocator;
+            for ([_]usize{ 1, 1000 }) |flush| {
+                var backend = Backend.init(a, .{ .flush_threshold = flush, .compact_threshold_runs = 100 });
+                defer backend.close();
+                const ns: backend_types.Namespace = .{ .name = "docs" };
+                const long_bytes: [192]u8 = @splat('x');
+                const long = &long_bytes;
+                {
+                    var w = try backend.beginWrite();
+                    try w.put(ns, "a0", "old");
+                    try w.put(ns, "a1", "expiry");
+                    try w.put(ns, "b0", "deleted");
+                    try w.put(ns, "c0", "base");
+                    try w.put(ns, "c1", "expiry");
+                    try w.put(ns, "d0", "next");
+                    try w.put(ns, long, "far");
+                    try w.put(.{ .name = "other" }, "z", "foreign");
+                    try w.commit();
+                }
+                var before = try backend.beginRead();
+                defer before.abort();
+                {
+                    var w = try backend.beginWrite();
+                    try w.delete(ns, "b0");
+                    try w.put(ns, "c0", "replacement");
+                    try w.commit();
+                }
+                var after = try backend.beginRead();
+                defer after.abort();
+                for ([_]bool{ true, false }) |prior| {
+                    for ([_]bool{ false, true }) |keys| {
+                        var cur = try (if (prior) &before else &after).openCursor(ns);
+                        defer cur.close();
+                        if (keys) cur.setKeysOnly();
+                        try std.testing.expectEqualStrings("a0", (try cur.seekAtOrAfter("a")).?.key);
+                        const seeks = cur.test_seek_sources;
+                        const row = (try cur.seekAtOrAfter("a2")).?;
+                        try std.testing.expectEqualStrings(if (prior) "b0" else "c0", row.key);
+                        if (!keys) try std.testing.expectEqualStrings(if (prior) "deleted" else "replacement", row.value);
+                        if (prior) try std.testing.expectEqual(seeks, cur.test_seek_sources);
+                        try std.testing.expectEqualStrings("d0", (try cur.seekAtOrAfter("c2")).?.key);
+                        try std.testing.expectEqualStrings(long, (try cur.seekAtOrAfter(long)).?.key);
+                        try std.testing.expect((try cur.seekAtOrAfter("z")) == null);
+                    }
+                }
+            }
+        }
+
         test "lsm monotone seeks and next recover excluded runs when a bound widens" {
             const a = std.testing.allocator;
             var backend = Backend.init(a, .{ .flush_threshold = 1, .compact_threshold_runs = 100 });
