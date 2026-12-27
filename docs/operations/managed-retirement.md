@@ -17,8 +17,17 @@ copies, including backup objects, checkpoints and snapshots.
 
 Keep one controller in charge of the offline roster. Use the original
 plan, external state directory and private operator secret file. Keep
-individual member checkpoints with the coordinator. Only the coordinator
-can reclaim files under a receipt bound to this fleet.
+individual member checkpoints with the coordinator. The first member
+intent records the fleet plan digest. After losing a reply, resume the
+same fleet. A standalone receipt or a receipt from another roster cannot
+advance a member, even if the table and file IDs match.
+
+Maintain the external maintenance fence through the final decision.
+Verification checks owner locks at inventory time and again when it
+rechecks each mounted or stopped generation. A passing check does not
+stop a new reader or writer from opening the store later. An unfinished
+private Lite copy or managed checkpoint transfer blocks retirement.
+Resolve the interrupted operation and rescan every affected copy.
 
 ## Stop a fleet
 

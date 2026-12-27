@@ -288,9 +288,13 @@ def _admit_members(members, progress, *, cancel):
         receipts, confirmed
     ):
         raise ValueError("published fleet member receipts changed")
-    if retiring and (cancel or phase in {"cancelling", "cancelled"}):
-        if any(receipt.get("retirement_fleet_sha256") != fleet for receipt in receipts):
-            raise ValueError("retirement receipts require their original fleet")
+    # A lost reply can leave the current member ahead of the confirmed
+    # digest. Check its coordinator before opening even the preceding voter.
+    if retiring and any(
+        receipt is not None and receipt.get("retirement_fleet_sha256") != fleet
+        for receipt in receipts
+    ):
+        raise ValueError("retirement receipts require their original fleet")
     return pins, receipts
 
 

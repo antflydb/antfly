@@ -4433,6 +4433,68 @@ def test_cancel_verified_retirement_keeps_the_predecessor(tmp_path, monkeypatch)
         run("verify", "--phase", "cancelled")
 
 
+@pytest.mark.parametrize("phase", ["planned", "verified"])
+@pytest.mark.parametrize("origin", ["standalone", "other_fleet"])
+def test_fleet_retirement_only_recovers_its_own_member_reply(
+    tmp_path, monkeypatch, phase, origin
+):
+    from recovery import lifecycle, managed
+
+    call, plan, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch
+    )
+    rollout = call()
+    assert rollout["cursor"] == 1
+    control = state / "fleet.json"
+    before = control.read_bytes()
+    second = state / "members/1.json"
+    save = lifecycle._save
+
+    def interrupt(path, directory, progress, *args):
+        result = save(path, directory, progress, *args)
+        if path == second and progress["phase"] == phase:
+            raise OSError("lost retirement reply")
+        return result
+
+    with monkeypatch.context() as lost:
+        lost.setattr(lifecycle, "_save", interrupt)
+        with pytest.raises(OSError, match="lost retirement reply"):
+            call()
+    original = second.read_bytes()
+    secret = (tmp_path / "secret").read_bytes()
+    authority = dict(
+        operator_secret=secret,
+        store=managed.store_identity(tmp_path / "right", None),
+    )
+    # The plan, store, dependency set and operator can all match. Neither a
+    # standalone approval nor another fleet's member belongs to this cursor.
+    swapped = json.loads(original)
+    del swapped["tag"]
+    swapped.pop("retirement_fleet_sha256", None)
+    if origin == "other_fleet":
+        swapped["retirement_fleet_sha256"] = "cc" * 32
+    second.write_bytes(lifecycle._checkpoint_bytes(swapped, secret))
+    af = sys.modules["antfly_embedded"]
+    af.open.reset_mock()
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="original fleet"):
+            call(*flags)
+        assert control.read_bytes() == before
+    af.open.assert_not_called()
+    second.write_bytes(original)
+    if phase == "planned":
+        # A single-store retry cannot supersede an interrupted fleet intent.
+        with pytest.raises(ValueError, match="original fleet"):
+            lifecycle.pin_for_open(plan, second, **authority)
+    assert call()["phase"] == "verifying"
+    assert call()["phase"] == "verified"
+    assert call("--cancel")["phase"] == "cancelling"
+    assert call("--cancel")["phase"] == "cancelled"
+    assert not removals and all(path.exists() for path in files)
+    for table in (left, right):
+        table.reclaim_retired_file.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "boundary", ["intent", "member", "terminal", "peer_reclaim", "peer_change"]
 )
@@ -4573,10 +4635,14 @@ def test_fleet_reclaim_preserves_verified_dependencies(tmp_path, monkeypatch):
     (tmp_path / "rotate").write_text(json.dumps(plan))
 
     def step(member, *, checkpoint_pin, reclaim=False, **kwargs):
+        # Simulate a receipt issued by this fleet with only the dependency
+        # digest changing at reclaim. Foreign receipts fail during admission.
+        assert checkpoint_pin.retirement_fleet_sha256
         return publish_member_receipt(
             member,
             checkpoint_pin,
             phase="complete" if reclaim else "verified",
+            retirement_fleet_sha256=checkpoint_pin.retirement_fleet_sha256,
             active_dependencies_sha256=("cd" if reclaim else "ab") * 32,
         )
 

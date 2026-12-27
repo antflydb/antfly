@@ -168,14 +168,21 @@ def _validate_member(state, initial):
     kind = initial["operation"]
     phase = state.get("phase")
     extras = set(state) - set(initial)
+    if kind == "retire":
+        if "retirement_fleet_sha256" in initial:
+            _require(
+                state.get("retirement_fleet_sha256")
+                == initial["retirement_fleet_sha256"],
+                "retirement requires its original fleet",
+            )
+        if "retirement_fleet_sha256" in state:
+            _hex(state["retirement_fleet_sha256"], 64)
+            extras.discard("retirement_fleet_sha256")
     if phase in ("verified", "reclaiming", "complete") or (
         phase == "cancelled" and kind != "migrate"
     ):
         _hex(state.get("active_dependencies_sha256"), 64)
         extras.remove("active_dependencies_sha256")
-        if kind == "retire" and "retirement_fleet_sha256" in extras:
-            _hex(state["retirement_fleet_sha256"], 64)
-            extras.remove("retirement_fleet_sha256")
     valid = phase == "planned" and not extras
     if kind == "migrate" and phase in ("staged", "complete"):
         valid = extras == {"file_id", "rows", "staged_file_sha256"}
@@ -387,6 +394,7 @@ def _validate_transition(previous, progress):
             == previous["active_dependencies_sha256"],
             "active dependencies changed during transition",
         )
+    if previous["operation"] == "retire":
         _require(
             progress.get("retirement_fleet_sha256")
             == previous.get("retirement_fleet_sha256"),
@@ -1625,9 +1633,11 @@ def _require_resume_action(state, cancel, reclaim, checkpoint_pin=None):
             "retirement cancellation requires verification before any reclaim intent",
         )
         _require(not (reclaim and phase == "cancelled"), "retirement was cancelled")
-        if (cancel or reclaim) and phase in {"verified", "reclaiming"}:
-            # A verified suffix can survive an interrupted fleet cancellation.
-            # A single-store invocation cannot spend one of those receipts.
+        if phase == "planned" or (
+            (cancel or reclaim) and phase in {"verified", "reclaiming"}
+        ):
+            # A fleet can stop after writing its first member intent or while
+            # cancelling its verified suffix. Keep both decisions with it.
             fleet = state.get("retirement_fleet_sha256")
             _require(
                 fleet is None
@@ -1771,6 +1781,13 @@ def advance(
         _require(not (dry_run or reclaim or cancel), "invalid verification phase")
         _require_verifiable_phase(kind, verify_phase)
     initial = _initial(plan, kind, store)
+    if (
+        kind == "retire"
+        and checkpoint_pin is not None
+        and checkpoint_pin.retirement_fleet_sha256 is not None
+    ):
+        # Even the first durable intent can outlive its reply to the fleet.
+        initial["retirement_fleet_sha256"] = checkpoint_pin.retirement_fleet_sha256
     if dry_run and operator_secret is None:
         # A plan-only preview is valid only before the first checkpoint.
         pin = CheckpointPin(Path(checkpoint))
@@ -2060,15 +2077,6 @@ def advance(
                 pin_predecessor,
                 pin_active,
             )
-            if (
-                kind == "retire"
-                and result["phase"] == "verified"
-                and checkpoint_pin is not None
-                and checkpoint_pin.retirement_fleet_sha256 is not None
-            ):
-                result["retirement_fleet_sha256"] = (
-                    checkpoint_pin.retirement_fleet_sha256
-                )
         return save(result)
     finally:
         os.close(directory)
