@@ -3841,6 +3841,7 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
     }
     try std.testing.expectEqual(fixture.members.len, fenced_members);
     var reconciler: metadata.quepaxa_online_merge.Reconciler = .{};
+    defer reconciler.deinit(a);
     try std.testing.expectError(error.NotLeader, reconciler.step(&first, original_work, .{ .secret = "test-merge-service", .issuer = "antfly-test" }, false));
     try std.testing.expect(try reconciler.step(&survivor, successor_work, .{ .secret = "test-merge-service", .issuer = "antfly-test" }, false));
     try std.testing.expect((try survivor_store.getMergeTransition(temp, group, record.transition_id)) == null);
