@@ -706,6 +706,10 @@ An embedded reopen preserves the process allocator and the OS file cache.
   frees the allocation. The receipt requires a nonzero slab peak and
   records how often the pool ran out of space. Committed slab capacity
   and physical residency are separate measurements.
+* Add `--defer-rewrite` to `--grouped --compact --retain` for the five
+  storage switches used by the linked paper I/O fixture. The switch lets
+  eligible, optional full posting rewrites wait briefly for readers.
+  A configured switch alone does not show that a rewrite was deferred.
 * `--grouped`, `--compact`, `--retain` and `--scratch` independently control
   grouped LSM reads, compact vector metadata reads, retention of clean
   posting and table pages, and LSM merge scratch.

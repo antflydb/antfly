@@ -226,6 +226,8 @@ def run(args):
         ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=int(args.scratch),
         ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=int(args.compact),
     )
+    if args.defer_rewrite:
+        settings["ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE"] = 1
     if args.retain:
         settings.update(
             ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES=1,
@@ -309,6 +311,7 @@ if __name__ == "__main__":
         "transient",
         "owners",
         "retain",
+        "defer-rewrite",
         "grouped",
         "scratch",
         "compact",
