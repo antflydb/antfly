@@ -128,6 +128,45 @@ def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
     return receipt
 
 
+def _delayed_duplicate_cluster(resources):
+    class DelayedDuplicateCluster(ManagedEnrollmentCluster):
+        def __init__(self, *args, **kwargs):
+            self.data_control_urls = []
+            self.duplicate_replies = 0
+            super().__init__(*args, **kwargs)
+
+        def _data_command(self, index):
+            if not self.data_control_urls:
+                self.data_control_urls = [None] * len(self.data_ports)
+            if self.data_control_urls[index] is None:
+                url, _ = record_traffic(
+                    resources,
+                    self.data_ports[index],
+                    None,
+                    before_reply=self._delay_duplicate,
+                )
+                self.data_control_urls[index] = url
+            return [
+                *super()._data_command(index),
+                "--api-advertise-url",
+                self.data_control_urls[index],
+            ]
+
+        def _delay_duplicate(self, path, status, payload):
+            if (
+                path == "/internal/v1/managed/point-write-v1"
+                and status == 409
+                and payload == b"UniqueConstraintViolation"
+            ):
+                self.duplicate_replies += 1
+                if self.duplicate_replies == 1:
+                    # Voter has applied the decision. Delay only its reply past
+                    # the read probe timeout but within the write deadline.
+                    time.sleep(1.25)
+
+    return DelayedDuplicateCluster
+
+
 def _document_confirmation_cluster(resources):
     class ConfirmationCluster(ManagedEnrollmentCluster):
         def __init__(self, *args, **kwargs):
@@ -2038,6 +2077,8 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             if request.node.name == "test_live_replica_rotation_waits_for_quorum"
             else _document_confirmation_cluster(resources)
             if callspec is not None and callspec.id == "document"
+            else _delayed_duplicate_cluster(resources)
+            if callspec is not None and callspec.id == "relational"
             else ManagedEnrollmentCluster
         )
         cluster = cluster_type(
@@ -4264,6 +4305,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 writer_conn.execute(
                     pg_insert, ("pgwire-visit", 99, notes), prepare=True
                 )
+            if hasattr(cluster, "duplicate_replies"):
+                assert cluster.duplicate_replies == 1
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(writer_conn, private_query)
             pg_update = "UPDATE enrolled_records SET visits = %s WHERE _id = %s"

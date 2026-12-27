@@ -384,7 +384,9 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
     assert "incomplete committed voter inventory" in rejected.stderr
 
 
-def record_traffic(cleanup, port, capture_json_path, deny=None, *, keep_alive=False):
+def record_traffic(
+    cleanup, port, capture_json_path, deny=None, *, keep_alive=False, before_reply=None
+):
     traffic = []
 
     class Recorder(BaseHTTPRequestHandler):
@@ -422,6 +424,8 @@ def record_traffic(cleanup, port, capture_json_path, deny=None, *, keep_alive=Fa
                 payload = response.read()
                 captured = json.loads(body) if self.path == capture_json_path else None
                 traffic.append((self.command, self.path, response.status, captured))
+                if before_reply is not None:
+                    before_reply(self.path, response.status, payload)
                 self.send_response(response.status)
                 for name, value in response.getheaders():
                     if name.lower() in {

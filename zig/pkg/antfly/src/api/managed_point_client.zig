@@ -187,6 +187,10 @@ pub const Client = struct {
             try context.ensureActive();
             const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), if (is_write) ops.write_path else ops.read_path });
             defer a.free(uri);
+            // A read can probe another voter after a timeout. A delivered
+            // write cannot. Give the voter the remaining shared deadline for
+            // catalog validation, application and the committed response.
+            const remaining = (try context.remainingTimeoutMs()).?;
             var delivery: http.RequestDeliveryTracker = .{};
             var response = self.executor.execute(a, .{
                 .method = .POST,
@@ -194,7 +198,7 @@ pub const Client = struct {
                 .content_type = "application/json",
                 .headers = &.{.{ .name = auth.header_name, .value = token }},
                 .body = body,
-                .timeout_ms = @min((try context.remainingTimeoutMs()).?, 1100),
+                .timeout_ms = if (is_write) remaining else @min(remaining, 1100),
                 .max_response_bytes = if (is_write) 256 else ops.max_response_bytes,
                 .cancellation = &cancellation,
                 .delivery_tracker = if (is_write) &delivery else null,
@@ -252,15 +256,18 @@ test "managed coordinator retries only definitely unsubmitted writes" {
         const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, invalid_commit, denied, stale, duplicate, upgrade, read };
         mode: Scenario,
         calls: usize = 0,
+        timeout_ms: u32 = 0,
 
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
+            self.timeout_ms = request.timeout_ms orelse return error.TestUnexpectedResult;
             const token = request.header(auth.header_name) orelse return error.TestUnexpectedResult;
             try auth.verifyToken(alloc, token, .{ .secret = "0123456789abcdef0123456789abcdef", .issuer = "managed-tests" }, 41);
             try std.testing.expectEqual(.POST, request.method);
             if (self.mode == .read) {
                 try std.testing.expect(request.delivery_tracker == null);
+                try std.testing.expect(self.timeout_ms <= 1100);
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
                 if (self.calls == 1) return .{ .status = 503 };
                 const row: ops.Row = .{ .json = "{}", .private_value = "\x00\xff" };
@@ -400,6 +407,13 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     conditional.condition = .absent;
     fixture = .{ .mode = .duplicate };
     try std.testing.expectError(error.UniqueConstraintViolation, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expect(fixture.timeout_ms > 1100 and fixture.timeout_ms <= 3000);
+    fixture = .{ .mode = .duplicate };
+    try std.testing.expectError(error.UniqueConstraintViolation, client.write(a, route, conditional, .{
+        .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 750 * std.time.ns_per_ms,
+    }));
+    try std.testing.expect(fixture.timeout_ms > 0 and fixture.timeout_ms <= 750);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     fixture = .{ .mode = .upgrade };
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.write(a, route, conditional, .{}));
