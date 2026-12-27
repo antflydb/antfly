@@ -16743,7 +16743,19 @@ pub const DataServer = struct {
                 return .{ .staged = candidate.recipient() };
             }
         }
-        const progress = try self.status_source.changeManagedCheckpoint(a, context, &command);
+        const progress = self.status_source.changeManagedCheckpoint(a, context, &command) catch |err| switch (err) {
+            // A lost reply cannot authorize a fresh owner invocation. Read
+            // back only this submission under the unchanged voter roster.
+            error.MetadataMutationOutcomeUnknown => @import("../metadata/managed_checkpoint_client.zig").observeOwnerWrite(
+                self.status_source,
+                a,
+                context,
+                &command,
+                latest,
+                if (action == .approve) action.approve.recipients else &.{},
+            ) catch return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
         if (action == .approve) try action.approve.decision.requireRetry(progress.decision orelse return error.InvalidResponse);
         return .{ .progress = progress };
     }

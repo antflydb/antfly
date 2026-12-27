@@ -66,7 +66,12 @@ pub const Verified = struct {
     installation: ?Installation = null,
 
     pub const Installation = struct {
-        slot: u64,
+        // The reservation pins the file proof, physical owner and voter slot.
+        // The process signing the receipt can change before rotation begins.
+        plan: @import("../../metadata/managed_table_file.zig").Plan,
+        root_generation: u64,
+        reporter: u64,
+        rotation_bound: bool,
         checksum: Digest,
         receipt: Digest,
         wrapping_sha256: Digest,

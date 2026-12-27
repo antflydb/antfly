@@ -1940,12 +1940,21 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             defer active.deinit();
             const hard = active.wal.store.hard_state;
             try t.expect(hard.commit_index > prior.cut.index);
+            // The sweep re-attests the selected file after the first heartbeat.
+            // The mounted lineage still holds the publication's older receipt.
+            const first = &original.ticket.file.entry.installed.?;
+            const renewed = try active.row_owner.?.selectedAcknowledgment(a, node, server.ticket, secret);
+            try t.expectEqual(first.file, renewed.file);
+            try t.expect(first.root.reporter_incarnation != renewed.root.reporter_incarnation);
+            try renewed.verifyEnrollment(server.public);
+            try server.update(a, .{ .acknowledge = .{ .plan = plan, .installed = renewed } });
             const intent = try server.ticket.entry.localCaptureIntent(a, .{
                 .store_id = node.store_id,
                 .sequence = 1,
                 .file_key_id = "k2",
                 .field_key_id = "field2",
             });
+            try t.expectEqual(renewed.rotationPredecessorDigest(), intent.predecessor_sha256);
             const rotation = capture: {
                 var resolved = try node.snapshot_registry.resolve(a, io, .{ .bytes = plan.primary_policy }, plan.group);
                 defer resolved.deinit(a);
@@ -1959,10 +1968,19 @@ const successor_fixture = if (@import("builtin").is_test) struct {
                     .keyring_path = resolved.keyring_path,
                 }, secret);
             };
+            var stale = rotation;
+            stale.predecessor_sha256 = first.rotationPredecessorDigest();
+            try t.expectError(error.StoreRootEnrollmentChanged, server.update(a, .{ .authorize_rotation = .{ .plan = plan, .rotation = stale } }));
             try server.update(a, .{ .authorize_rotation = .{ .plan = plan, .rotation = rotation } });
             published.ticket.file = server.ticket;
             const candidate = (try active.publishCapturedRotation(a, io, node, secret, fields, &published.ticket, request, hard, catalog, .{})) orelse
                 return error.InvalidManagedApplyIdentity;
+            var altered = published.ticket;
+            altered.file.entry.installed.?.mldsa87 = first.mldsa87;
+            try t.expectError(error.Forbidden, managed.Replica.verifyPublishedRotationWithLineage(a, io, node, altered, request, active.voterIds().?, secret, fields, grant, hard, &active.decoder_history.?));
+            altered.file.entry.installed = renewed;
+            altered.file.entry.installed.?.root.root_generation += 1;
+            try t.expectError(error.StoreRootEnrollmentChanged, managed.Replica.verifyPublishedRotationWithLineage(a, io, node, altered, request, active.voterIds().?, secret, fields, grant, hard, &active.decoder_history.?));
             const verified = try managed.Replica.verifyPublishedRotationWithLineage(a, io, node, published.ticket, request, active.voterIds().?, secret, fields, grant, hard, &active.decoder_history.?);
             try t.expectEqualDeep(candidate, verified.?);
             try t.expectEqual(rotation.wrapping_sha256, candidate.rotation.?.wrapping_sha256);
@@ -2105,8 +2123,17 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             try t.expectEqual(decision.target.converted.cut, (try node.readCohortSelection(a, io, ticket.entry.plan)).?.cut);
         }
 
-        if (donor_selection != null)
-            try rotatePublished(a, scratch, io, node, &publication, evidence.installations[2].placement, provider);
+        if (donor_selection != null) {
+            // Restart under a new process identity before renewing the receipt.
+            var restarted = publication;
+            var placement = evidence.installations[2].placement;
+            placement.reporter_incarnation += 1;
+            restarted.ticket.file.reporter = placement.reporter_incarnation;
+            restarted.request.reporter = placement.reporter_incarnation;
+            restarted.request = try restarted.request.sign(roots[slots[2]], .bootstrap);
+            try restarted.request.countersign(.bootstrap, &pq[slots[2]]);
+            try rotatePublished(a, scratch, io, node, &restarted, placement, provider);
+        }
 
         // The second survivor led the final ballot. It must be able to
         // activate its own distinct pair after losing the in-memory term.

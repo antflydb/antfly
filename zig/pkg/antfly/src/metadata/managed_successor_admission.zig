@@ -257,6 +257,17 @@ pub const Retention = struct {
         var resealed: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer resealed.deinit(a);
         if (changed.count() != 0) {
+            // An archived predecessor may have renewed its receipt before
+            // handoff. Borrow the original owner's enrollment and verifier
+            // from this same snapshot, including for a departed voter.
+            var root_buf: [128]u8 = undefined;
+            const roots = try enrollment.prefix(&root_buf, group);
+            for (incoming) |row| {
+                if (!std.mem.startsWith(u8, row.key, roots)) continue;
+                const entry = try values.getOrPut(a, row.key);
+                if (entry.found_existing) return error.InvalidMetadataSnapshot;
+                entry.value_ptr.* = row.value;
+            }
             var roster_buf: [128]u8 = undefined;
             const roster = try cohort.prefix(&roster_buf, group);
             var file_buf: [128]u8 = undefined;

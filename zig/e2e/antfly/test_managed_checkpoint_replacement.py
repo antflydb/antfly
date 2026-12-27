@@ -1247,7 +1247,6 @@ def _reopen_successors(case, change, floor, *, after):
         before_start=lambda: _audit_stopped_successors(case)
     )
     assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
-    change.operator.verify()
     leader, applied = _ready(cluster, case.group, change.successors, after=after)
     route = wait_until(
         lambda: cluster.catalog_read(
@@ -1275,6 +1274,9 @@ def _reopen_successors(case, change, floor, *, after):
         route["publication"]["installation"]
         != case.route["publication"]["installation"]
     )
+    # Registration can precede replay. Verify the archive against the
+    # serving installation after every successor reports the new cut.
+    change.operator.verify()
     for node in cluster.data_node_ids:
         root = cluster._data_volume(node) / f"data-{node}-replicas"
         assert not list((root / "managed-checkpoint-staging").iterdir())
@@ -1316,6 +1318,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
     case.rows["visit-d"] = new
     for node in change.successors:
         case.check_rows(node)
+    change.operator.verify()
     for node in change.successors:
         origin = cluster.data_urls[cluster.data_node_ids.index(node)]
         requests.delete(
@@ -1326,6 +1329,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
         ).raise_for_status()
     for node in change.successors:
         case.check_rows(node, revoked=True)
+    change.operator.verify()
 
     # A second cold open must retain the post-transfer write, the same
     # successor installation, and each listener's durable role revocation.

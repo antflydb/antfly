@@ -4044,8 +4044,10 @@ pub const Replica = struct {
                     .pq_key_id = member.activation_key_id,
                 };
                 if (i == local_index) {
-                    if (!std.meta.eql(next.plan, plan) or !std.meta.eql(ack.*, ticket.entry.installed.?)) return error.StoreRootEnrollmentChanged;
-                    try ack.verifyEnrollment(&anchors.next_keys[i]);
+                    ticket.entry.requireRetainedInstallation(&next, &anchors.next_keys[i]) catch |err| switch (err) {
+                        error.CheckpointActivationChanged => return error.StoreRootEnrollmentChanged,
+                        else => return err,
+                    };
                 }
             }
             const target = try replacement_proof.Target.init(decision.target.converted, voters, files.recipients);
@@ -4849,9 +4851,24 @@ pub const Replica = struct {
         fn mounted(ticket: *const managed_file.BootstrapTicket, lineage: ?*const decoder_lineage.Verified) !OwnerHistory {
             const prior = lineage orelse return ordinary(ticket);
             const handoff = ticket.handoff orelse return error.IncompleteCheckpointActivation;
-            const pin = prior.installation orelse return error.IncompleteCheckpointActivation;
+            var pin = prior.installation orelse return error.IncompleteCheckpointActivation;
             if (!std.meta.eql(prior.published, handoff.published) or !std.meta.eql(pin.checksum, handoff.checksum))
                 return error.CheckpointActivationChanged;
+
+            // A cold mount precedes the first heartbeat. Once the sweep has
+            // re-attested this same file, the new receipt can authorize the
+            // first rotation. Keep that exact predecessor for all later reads.
+            const entry = &ticket.file.entry;
+            const ack = try entry.pinnedInstallation(&pin.plan, pin.root_generation);
+            const receipt = ack.rotationPredecessorDigest();
+            if (ack.root.reporter_incarnation != pin.reporter or !std.meta.eql(receipt, pin.receipt)) {
+                if (pin.rotation_bound or ack.root.reporter_incarnation != ticket.file.reporter)
+                    return error.StoreRootEnrollmentChanged;
+                try ack.verifyEnrollment(&pin.verifier);
+                pin.receipt = receipt;
+                pin.reporter = ack.root.reporter_incarnation;
+            }
+            pin.rotation_bound = pin.rotation_bound or entry.rotation != null;
             return .{ .decoder = .{ .mounted = prior }, .installation = pin };
         }
 
@@ -4868,7 +4885,10 @@ pub const Replica = struct {
             return .{
                 .decoder = .{ .archived = archives },
                 .installation = .{
-                    .slot = entry.plan.replica_id,
+                    .plan = entry.plan,
+                    .root_generation = entry.installed.?.root.root_generation,
+                    .reporter = entry.installed.?.root.reporter_incarnation,
+                    .rotation_bound = entry.rotation != null,
                     .checksum = handoff.checksum,
                     .receipt = entry.installed.?.rotationPredecessorDigest(),
                     .wrapping_sha256 = files.recipients[index].wrapping_sha256,
@@ -4895,8 +4915,8 @@ pub const Replica = struct {
         fn requireTicket(self: *const OwnerHistory, a: std.mem.Allocator, ticket: *const managed_file.Ticket) !void {
             const pin = if (self.installation) |*value| value else return;
             const entry = &ticket.entry;
-            const ack = if (entry.installed) |*installed| installed else return error.StoreRootEnrollmentChanged;
-            if (entry.plan.replica_id != pin.slot or !std.meta.eql(ack.rotationPredecessorDigest(), pin.receipt))
+            const ack = try entry.pinnedInstallation(&pin.plan, pin.root_generation);
+            if (ack.root.reporter_incarnation != pin.reporter or !std.meta.eql(ack.rotationPredecessorDigest(), pin.receipt))
                 return error.StoreRootEnrollmentChanged;
             try entry.verifyHybridRotationProofs(a, &pin.verifier);
         }

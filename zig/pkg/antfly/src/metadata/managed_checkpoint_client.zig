@@ -149,6 +149,55 @@ pub fn submit(source: anytype, a: A, context: Context, command: *const Command) 
     return submitPinned(source, a, context, command, null);
 }
 
+/// Resolve an ambiguous voter write only through its authenticated catalog
+/// slot. The inspection has its own command digest. Its evidence must name the
+/// original signed bytes, including the exact randomized countersignature.
+/// No new owner action, signature, deadline or reporter is admitted here.
+pub fn observeOwnerWrite(
+    source: anytype,
+    a: A,
+    context: Context,
+    command: *const Command,
+    live: change.Observation,
+    recipients: []const successor.Recipient,
+) !Progress {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    const ref = command.reference() orelse return error.InvalidCheckpointActivation;
+    const expected = switch (command.*) {
+        .install => |*file| file.candidate.recipient(),
+        .approve => |*vote| blk: {
+            if (recipients.len != live.count) return error.InvalidCheckpointActivation;
+            var selected: ?successor.Recipient = null;
+            for (recipients, 1..) |recipient, slot| {
+                if (recipient.slot != slot) return error.InvalidCheckpointActivation;
+                if (recipient.node != vote.node) continue;
+                if (selected != null) return error.InvalidCheckpointActivation;
+                selected = recipient;
+            }
+            break :blk selected orelse return error.InvalidCheckpointActivation;
+        },
+        else => return error.InvalidCheckpointActivation,
+    };
+    if (expected.slot == 0 or expected.slot > live.count) return error.InvalidCheckpointActivation;
+    const slot: change.Slot = .{
+        .part = if (command.* == .install) .file else .approval,
+        .index = @intCast(expected.slot),
+    };
+    const read = try submit(source, a, context, &.{ .inspect = .{ .ref = ref, .slot = slot } });
+    try context.ensureActive();
+    const receipt = read.receipt orelse return error.InvalidResponse;
+    if (!std.meta.eql(read.live.?, live) or !std.meta.eql(receipt.recipient, expected))
+        return error.CheckpointActivationChanged;
+    const encoded = try std.json.Stringify.valueAlloc(a, command.*, .{});
+    defer a.free(encoded);
+    const digest = Progress.commandDigest(encoded);
+    if (!std.meta.eql(receipt.evidence_sha256, digest)) return error.CheckpointActivationChanged;
+    const result: Progress = .{ .ref = ref, .observed = true, .decision = read.decision, .command_sha256 = digest };
+    try requireObserved(result, ref, command, digest);
+    return result;
+}
+
 /// The public administrative port coordinates voters. Installations and
 /// signatures arrive independently from the authenticated data services.
 /// Compare the journal bytes with the exact encoding about to be sent to
@@ -392,6 +441,40 @@ pub const testing = if (@import("builtin").is_test) struct {
                 try t.expectError(error.Forbidden, submitOperator(&mock, a, context, expected, &dispatched));
                 try t.expect(!dispatched);
                 try t.expectEqual(0, mock.calls);
+
+                // A post-commit disconnect is resolved by an inspection,
+                // never by generating another proof. Only the original
+                // receipt can advance the operator's durable cursor.
+                var live: change.Observation = .{ .count = @intCast(current.voters.len), .catalog_revision = current.catalog_revision };
+                const recipients = try a.alloc(successor.Recipient, current.voters.len);
+                defer a.free(recipients);
+                for (current.voters, 0..) |voter, i| {
+                    live.reporters[i] = voter.reporter;
+                    recipients[i] = commit.installations[i].recipient();
+                }
+                const slot: change.Slot = .{ .part = if (command.* == .approve) .approval else .file, .index = 1 };
+                const inspect: Command = .{ .inspect = .{ .ref = ref, .slot = slot } };
+                const query = try std.json.Stringify.valueAlloc(a, inspect, .{});
+                defer a.free(query);
+                var inspection: Mock = .{ .expected = query, .progress = .{
+                    .ref = ref,
+                    .observed = true,
+                    .live = live,
+                    .receipt = .{ .slot = slot, .recipient = recipients[0], .evidence_sha256 = Progress.commandDigest(expected) },
+                    .decision = progress.decision,
+                } };
+                try t.expectEqual(progress.bindObserved(expected), try observeOwnerWrite(&inspection, a, context, command, live, recipients));
+                try t.expectEqual(1, inspection.calls);
+                inspection.progress.receipt.?.evidence_sha256 = Progress.commandDigest(query);
+                try t.expectError(error.CheckpointActivationChanged, observeOwnerWrite(&inspection, a, context, command, live, recipients));
+                inspection.progress.receipt.?.evidence_sha256 = Progress.commandDigest(expected);
+                inspection.progress.receipt.?.recipient.wrapping_sha256[0] ^= 1;
+                try t.expectError(error.CheckpointActivationChanged, observeOwnerWrite(&inspection, a, context, command, live, recipients));
+                inspection.progress.receipt.?.recipient = recipients[0];
+                inspection.progress.live.?.catalog_revision += 1;
+                try t.expectError(error.CheckpointActivationChanged, observeOwnerWrite(&inspection, a, context, command, live, recipients));
+                try t.expectError(error.Forbidden, observeOwnerWrite(&inspection, a, .{}, command, live, recipients));
+                try t.expectEqual(4, inspection.calls);
             } else {
                 try t.expectEqual(progress.bindObserved(expected), try submitOperator(&mock, a, context, expected, &dispatched));
                 try t.expect(dispatched);

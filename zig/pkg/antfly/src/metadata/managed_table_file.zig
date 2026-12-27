@@ -1197,6 +1197,34 @@ pub const Entry = struct {
         return self.installed != null;
     }
 
+    /// Match the physical owner of an already admitted file. Callers must
+    /// separately verify any new signature with the enrolled key.
+    pub fn pinnedInstallation(self: *const Entry, plan: *const Plan, generation: u64) !*const Acknowledgment {
+        const ack = if (self.installed) |*value| value else return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(self.plan, plan.*) or !std.meta.eql(ack.root.identity, plan.identity) or
+            ack.root.authority != .raft or ack.root.authority.raft != plan.replica_id or
+            ack.root.native_pin != null or ack.root.quepaxa_prefix != null or ack.root.root_generation != generation)
+            return error.StoreRootEnrollmentChanged;
+        try plan.expected.confirm(plan.expected.owner_binding, ack.file);
+        return ack;
+    }
+
+    /// Registration after a restart may replace the acknowledgment of an
+    /// unchanged file. The original acknowledgment still identifies the
+    /// voters that approved publication. Authenticate both reporters with
+    /// the independently enrolled key, without rewriting the archive.
+    pub fn requireRetainedInstallation(self: *const Entry, prior: *const Entry, public: *const signing.PqPublicKey) !void {
+        const generation = if (prior.installed) |*ack| ack.root.root_generation else return error.CheckpointActivationChanged;
+        const old = prior.pinnedInstallation(&prior.plan, generation) catch return error.CheckpointActivationChanged;
+        const current = self.pinnedInstallation(&prior.plan, generation) catch return error.CheckpointActivationChanged;
+        if (!std.meta.eql(current.file, old.file)) return error.CheckpointActivationChanged;
+        try old.verifyEnrollment(public);
+        if (!std.meta.eql(old.*, current.*)) try current.verifyEnrollment(public);
+        // A live rotation pins the precise predecessor signature. Normal
+        // re-registration may never replace an acknowledgment it commits.
+        try self.requireSnapshotRetainsRotation(prior.*);
+    }
+
     pub fn hasHybridRotationProofs(self: Entry) bool {
         if (self.previous_selection != null) return true;
         const state = self.rotation orelse return false;
@@ -1514,6 +1542,22 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(null));
         const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(20))).public_key.toBytes();
         try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&other));
+
+        const original: Entry = .{ .plan = plan, .installed = hybrid };
+        var later = original;
+        try later.requireRetainedInstallation(&original, &public);
+        try std.testing.expectError(error.Forbidden, later.requireRetainedInstallation(&original, &other));
+        later.installed.?.mldsa87[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, later.requireRetainedInstallation(&original, &public));
+        later = original;
+        later.installed.?.root.root_generation += 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, later.requireRetainedInstallation(&original, &public));
+        later = original;
+        later.installed.?.file.tag[0] ^= 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, later.requireRetainedInstallation(&original, &public));
+        later = original;
+        later.plan.replica_id += 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, later.requireRetainedInstallation(&original, &public));
 
         const assignment: OfferRequest = .{
             .scope = .{

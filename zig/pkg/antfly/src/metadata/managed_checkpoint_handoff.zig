@@ -180,8 +180,7 @@ pub fn open(a: A, input: policy.Query, ticket: files.BootstrapTicket, bytes: []c
         if (slot == 0 or slot > proof.plan.slots.len) return error.CheckpointActivationChanged;
         const row = proof.plan.slots[@intCast(slot - 1)].next;
         const archived = try files.validateStored(a, input.ticket.metadata_group, row.key, row.value);
-        if (!std.meta.eql(ticket.file.entry.plan, archived.plan) or !std.meta.eql(ticket.file.entry.installed, archived.installed))
-            return error.CheckpointActivationChanged;
+        try ticket.file.entry.requireRetainedInstallation(&archived, &proof.archive.anchors.next_keys[@intCast(slot - 1)]);
     }
     return proof;
 }

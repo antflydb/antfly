@@ -609,17 +609,11 @@ pub fn append(a: A, txn: anytype, commit: Commit) !Publication {
 /// Compare a predecessor's original installation to its later rotated state.
 /// Rotation may advance, but the owner, reservation and signed receipt remain
 /// fixed for the life of that cohort.
-fn requireOriginal(a: A, group: u64, key: []const u8, installed: []const u8, later: []const u8) !table_file.Entry {
+fn requireOriginal(a: A, group: u64, key: []const u8, installed: []const u8, later: []const u8, public: *const signing.PqPublicKey) !table_file.Entry {
     const first = try table_file.validateStored(a, group, key, installed);
     const next = try table_file.validateStored(a, group, key, later);
-    try requireSameInstallation(first, next);
+    try next.requireRetainedInstallation(&first, public);
     return next;
-}
-
-fn requireSameInstallation(first: table_file.Entry, next: table_file.Entry) !void {
-    if (!std.meta.eql(first.plan, next.plan) or first.installed == null or !std.meta.eql(first.installed, next.installed))
-        return error.CheckpointActivationChanged;
-    try next.requireSnapshotRetainsRotation(first);
 }
 
 fn requireInheritedWrapping(slot: files.Slot, recipient: successor.Recipient, inherited: Digest) !void {
@@ -627,11 +621,12 @@ fn requireInheritedWrapping(slot: files.Slot, recipient: successor.Recipient, in
     if (!std.meta.eql(selected, recipient.wrapping_sha256)) return error.CheckpointActivationChanged;
 }
 
-fn requirePreviousFiles(a: A, reader: anytype, prior: Location, plan: files.Plan) !void {
+fn requirePreviousFiles(a: A, reader: anytype, prior: Location, plan: files.Plan, keys: []const signing.PqPublicKey) !void {
     var buf: [max_key_bytes]u8 = undefined;
-    for (plan.slots, plan.recipients, 0..) |slot, recipient, i| {
+    if (plan.slots.len != keys.len) return error.CheckpointActivationChanged;
+    for (plan.slots, plan.recipients, keys, 0..) |slot, recipient, *public, i| {
         const pair = try Slot.decode(try reader.get(try prior.at(&buf, first_slot + @as(u16, @intCast(i)))));
-        _ = try requireOriginal(a, prior.group, slot.previous.key, pair.next, slot.previous.value);
+        _ = try requireOriginal(a, prior.group, slot.previous.key, pair.next, slot.previous.value, public);
         try requireInheritedWrapping(slot, recipient, pair.wrapping);
     }
 }
@@ -721,7 +716,7 @@ pub const Verified = struct {
         for (self.plan.slots, anchors.next_keys) |slot, *public| {
             if (!std.mem.eql(u8, slot.previous.key, slot.next.key)) try absent(reader, slot.previous.key);
             const value = try reader.get(slot.next.key);
-            const row = try requireOriginal(a, group, slot.next.key, slot.next.value, value);
+            const row = try requireOriginal(a, group, slot.next.key, slot.next.value, value, public);
             try row.verifyHybridRotationProofs(a, public);
         }
     }
@@ -900,7 +895,7 @@ pub fn read(a: A, reader: anytype, terminal: Terminal) !Verified {
     const voters = try owner.alloc(activation.Voter, index.count);
     const plan = try replayFiles(a, reader, where, index, anchors, witness.previous_bytes, voters, &hash);
     errdefer plan.deinit(a);
-    if (!std.mem.allEqual(u8, &index.previous, 0)) try requirePreviousFiles(a, reader, prior, plan);
+    if (!std.mem.allEqual(u8, &index.previous, 0)) try requirePreviousFiles(a, reader, prior, plan, anchors.previous_keys);
     return .{
         .arena = arena,
         .archive = .{ .record = record, .anchors = anchors, .source_manifest = source, .converted_manifest = converted },
@@ -1115,7 +1110,9 @@ pub fn requireArchivedFile(a: A, values: anytype, group: u64, floor: policy.Acti
     var buf: [192]u8 = undefined;
     const where: Location = .{ .group = group, .data = floor.scope.data_group, .revision = index.published.revision };
     const slot = try Slot.decode(try reader.get(try where.at(&buf, first_slot + @as(u16, @intCast(plan.replica_id - 1)))));
-    try requireSameInstallation(old, try table_file.validateStored(a, group, try plan.key(&buf), slot.previous));
+    const next = try table_file.validateStored(a, group, try plan.key(&buf), slot.previous);
+    const public = (try hybrid.retainedRootVerifier(a, reader, group, plan.identity, true)) orelse return error.InvalidCheckpointVerifier;
+    try next.requireRetainedInstallation(&old, public);
 }
 
 test "managed checkpoint activation resolves every ancestor beyond 64 replacements and rejects a detached jump" {

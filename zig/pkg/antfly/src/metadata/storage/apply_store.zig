@@ -7227,13 +7227,32 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         bootstrap.reporter = restarted.reporter_incarnation;
         bootstrap = try bootstrap.sign(roots[3], .bootstrap);
         try bootstrap.countersign(.bootstrap, &pq[3]);
+        // The normal file sweep confirms the same installation under the
+        // new reporter. The original ballot and archive remain immutable.
+        try owner.append(.{ .upsert_store = restarted });
+        var latest_ack = received.file.entry.installed.?;
+        latest_ack.root.reporter_incarnation = restarted.reporter_incarnation;
+        latest_ack.root = try latest_ack.root.sign(roots[3], latest_ack.file.installedDigest());
+        try latest_ack.countersign(&pq[3]);
+        const confirmation: managed_file.Command = .{ .acknowledge = .{ .plan = received.file.entry.plan, .installed = latest_ack } };
+        try owner.append(.{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(a, confirmation, .{}) });
+        const after_renewal = try client.submit(&owner, a, context, &verify);
+        try t.expectEqual(receipt.checksum, after_renewal.checksum);
+        try t.expectEqual(receipt.published, after_renewal.published);
         const renewed = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
+        try t.expectEqual(latest_ack, renewed.file.entry.installed.?);
         const refreshed = try handoff.query(alloc, renewed, bootstrap);
         const observed = try store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = refreshed });
         var reopened = try handoff.open(alloc, refreshed, renewed, observed);
         defer reopened.deinit(alloc);
         try t.expectEqual(voters[2].reporter, reopened.voters[2].reporter);
         try t.expectEqual(receipt.checksum.?, reopened.checksum);
+        {
+            var chain = try Chain.load(alloc, archive_catalog, context, renewed, bootstrap, archive_source);
+            defer chain.deinit(alloc);
+            try t.expectEqual(receipt.checksum.?, chain.head.?.checksum);
+            try t.expectEqual(installations[2].recipient(), chain.history[0].files.?.recipients[2]);
+        }
 
         // Reserve the next replacement with the old third voter rejoining.
         // Only the operation-bound control read may reopen the predecessor.
