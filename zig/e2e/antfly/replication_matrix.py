@@ -61,6 +61,20 @@ CATALOG_ROLES = {
 }
 
 
+_SCOPED_PRIVACY = "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy"
+GATEWAY_RECOVERY = {
+    "test_distributed_privacy.py::test_distributed_privacy_scan_recovers_lost_submission_reply[{engine}]": (
+        f"PUT {_SCOPED_PRIVACY}",
+        f"POST {_SCOPED_PRIVACY}/scans",
+        f"GET {_SCOPED_PRIVACY}/scans/{{scanId}}",
+    ),
+    "test_backup_restore.py::test_store_root_enrollment_survives_cold_catalog[{engine}]": (
+        "POST /db/v1/store-roots/enroll",
+        "POST /db/v1/store-roots/enrollment-status",
+    ),
+}
+
+
 BACKUP_DISPATCH = {
     role: "test_online_merge_recovery.py::test_backup_checkpoint_dispatch"
     f"[{role}-backup_pin_reply-{{engine}}]"
@@ -121,6 +135,9 @@ def failures(report, cases, digest):
 
     if CATALOG_DISPATCH in cases:
         yield from catalog_dispatch_failures(report["routes"])
+    for case, operations in GATEWAY_RECOVERY.items():
+        if case in cases:
+            yield from listener_failures(report["routes"], case, {"data": operations})
     for role, case in BACKUP_DISPATCH.items():
         if case in cases:
             yield from listener_failures(

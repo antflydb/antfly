@@ -421,13 +421,15 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         fn remotePrivacyMutation(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, body: []const u8, if_match: ?[]const u8, scan: bool, request: antfly.public_api.operation.RequestContext) !@import("../api/privacy.zig").Response {
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
             defer self.invalidateCache();
+            // Policy installation and scan admission both publish under
+            // privacyAuthority. A command coordinator may lack that assignment.
             return self.withMetadataMutationApiClientControlled(@import("../api/privacy.zig").Response, struct {
                 fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !@import("../api/privacy.zig").Response {
                     var result = try client.forwardPrivacyMutation(base_uri, ctx.table, ctx.body, ctx.if_match, ctx.scan, ctx.request);
                     defer result.deinit(client.alloc);
                     return result.cloneMutation(ctx.a);
                 }
-            }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .{ .routing = .direct, .invalidation = .caller_managed });
+            }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .{ .routing = .assigned_worker, .invalidation = .caller_managed });
         }
 
         fn remoteReplaceTableDefinition(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {

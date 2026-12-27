@@ -81,37 +81,7 @@ pub const Mount = union(enum) {
     hosted: HostedPort,
 };
 
-pub const ServiceAuth = struct {
-    primary: auth.Config,
-    verification_secret: ?[]const u8 = null,
-    setting_authority_secret: ?[]const u8 = null,
-    setting_authority_issuer: ?[]const u8 = null,
-
-    pub fn internalRequest(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
-        const path = ctx.request.uri.path;
-        var token: ?[]const u8 = null;
-        for (ctx.request.headers.iterator()) |header| {
-            if (!std.ascii.eqlIgnoreCase(header.name, auth.header_name)) continue;
-            if (token != null) return ctx.status(403).text("authenticated service required");
-            token = header.value;
-        }
-        const bytes = token orelse {
-            // Older data clients did not sign this GET. Preserve their
-            // unsupported-route response so they can use the legacy adapter.
-            if (ctx.request.method == .GET and std.mem.eql(u8, path, @import("http_routes.zig").Routes.routing_snapshot))
-                return ctx.status(404).text("routing snapshot unavailable");
-            return ctx.status(403).text("authenticated service required");
-        };
-        const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
-        auth.verifyToken(ctx.allocator, bytes, self.primary, now) catch {
-            const secondary = self.verification_secret orelse return ctx.status(403).text("authenticated service required");
-            var config = self.primary;
-            config.secret = secondary;
-            auth.verifyToken(ctx.allocator, bytes, config, now) catch return ctx.status(403).text("authenticated service required");
-        };
-        return next.call(ctx);
-    }
-};
+pub const ServiceAuth = admission.ServiceAuth;
 
 pub fn Server(comptime voters: usize) type {
     return struct {
@@ -121,7 +91,7 @@ pub fn Server(comptime voters: usize) type {
 
         alloc: std.mem.Allocator,
         host: *Host,
-        admin: routes.MetadataHttpServer,
+        admin: *routes.MetadataHttpServer,
         routing_watch: @import("service.zig").CatalogRoutingWatch = undefined,
         registration: @import("node_operations.zig").RegistrationBackend,
         http_server: httpx.Server,
@@ -136,10 +106,6 @@ pub fn Server(comptime voters: usize) type {
         maintenance_failure: std.atomic.Value(u16) = .init(0),
         work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
 
-        fn enforce(self: *Self, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
-            return admission.handle(self, ctx, next);
-        }
-
         pub fn hasPublicCatalog(self: *Self) bool {
             return self.application != null;
         }
@@ -151,14 +117,11 @@ pub fn Server(comptime voters: usize) type {
         pub fn admitWorker(self: *Self, worker: admission.Worker) !admission.Handling {
             const mounted = self.application orelse return .unavailable;
             if (!mounted.available(mounted.ptr)) return .unavailable;
-            // A scheduler bit can outlive the quorum that granted it. Polling
-            // a local job or pinning its input requires a current assignment.
-            if (worker == .restore) try mounted.require_current(mounted.ptr);
+            // A scheduler bit can outlive the quorum that granted it. Reject
+            // a stale hint before polling a job or staging private scan keys.
+            // The handler checks the publication fence again at submission.
+            if (worker == .restore or worker == .privacy) try mounted.require_current(mounted.ptr);
             return .local;
-        }
-
-        pub fn internalRequest(self: *Self, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
-            return self.service_auth.internalRequest(ctx, next);
         }
 
         pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth, mount: Mount) !*Self {
@@ -186,15 +149,22 @@ pub fn Server(comptime voters: usize) type {
                 .issuer = credentials.primary.issuer,
             };
             errdefer host.voter.catalog.replica_transport = null;
+            const features = @import("catalog_capabilities.zig");
             self.* = .{
                 .ranked_gate = gate,
                 .alloc = a,
                 .host = host,
-                .admin = routes.MetadataHttpServer.init(a, .{
+                .admin = try routes.MetadataHttpServer.createHosted(a, .{
+                    .internal_service_auth_capability = auth.capability(.enforce, credentials.verification_secret != null),
                     .secret_store = if (application) |app| app.secret_store else null,
                     .setting_authority_secret = credentials.setting_authority_secret,
                     .setting_authority_issuer = credentials.setting_authority_issuer,
-                }, catalog_http.adminSource(&host.voter.catalog)),
+                }, catalog_http.adminSource(&host.voter.catalog), .{
+                    .catalog_features = if (application) |app| app.catalog_features else features.forPeerMaintenance(features.hosted(false), false),
+                    .worker_hint = if (application) |app| .{ .ptr = app.ptr, .available = app.available } else null,
+                    .pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog),
+                    .changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog),
+                }),
                 .registration = catalog_http.nodeRegistrationBackend(&host.voter.catalog),
                 .http_server = httpx.Server.initWithConfig(a, io, .{
                     .host = admin.host,
@@ -206,25 +176,20 @@ pub fn Server(comptime voters: usize) type {
                 .service_auth = credentials,
                 .application = application,
             };
-            errdefer self.admin.deinit();
+            errdefer self.admin.destroyHosted();
             errdefer self.http_server.deinit();
             const catalog = &host.voter.catalog;
             try self.routing_watch.attach(a, catalog.peer.log.config.group, catalog.store);
             errdefer self.routing_watch.detach(catalog.store);
             catalog.routing_watch = &self.routing_watch;
             errdefer catalog.routing_watch = null;
-            try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", self, enforce));
+            try self.http_server.use(admission.middleware(self, .listener));
             try self.http_server.post("/internal/v1/catalog/recovery-cut", httpx.Handler.bind(self, recoveryCut));
             try self.http_server.get("/internal/v1/catalog/journal-counters", httpx.Handler.bind(self, journalCounters));
             if (gate != null) try self.http_server.post("/internal/v1/catalog/ranked-sql", httpx.Handler.bind(self, rankedControl));
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
             try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
-            const features = @import("catalog_capabilities.zig");
-            self.admin.catalog_features = if (application) |app| app.catalog_features else features.forPeerMaintenance(features.hosted(false), false);
-            if (application) |app| self.admin.worker_hint = .{ .ptr = app.ptr, .available = app.available };
-            self.admin.pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog);
-            self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
             try self.admin.registerCatalogRoutes(&self.http_server);
             if (application) |app| try app.register(app.ptr, &self.http_server);
             self.peer_listener = try PeerListener.startBounded(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes, routes.catalog_handler_stack_size);
@@ -354,12 +319,15 @@ pub fn Server(comptime voters: usize) type {
                     if (!schedule.matches(owner)) history_policy_cache = .{};
                     if (schedule.run(owner, &self.stopping, catalog_http.runReplicationSourceRound, .{ group, &delivery, runner, retained, lake_resolver })) {
                         last_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => io.checkCancel() catch return,
-                        error.NotLeader, error.DeadlineExceeded, error.MetadataSnapshotUnavailable => {},
-                        else => if (last_error == null or last_error.? != err) {
+                    } else |err| switch (source_schedule.disposition(err)) {
+                        .canceled => {
+                            if (self.stopping.load(.acquire)) return;
+                            io.checkCancel() catch return;
+                        },
+                        .suspended => {},
+                        .deferred, .failed => |state| if (last_error == null or last_error.? != err) {
                             last_error = err;
-                            std.log.warn("QuePaxa replication source round deferred err={s}", .{@errorName(err)});
+                            state.report(err);
                         },
                     }
                 }
@@ -590,7 +558,7 @@ pub fn Server(comptime voters: usize) type {
             self.admin_listener.shutdown(deadline.remainingMilliseconds());
             self.admin_listener.join() catch |err| std.log.err("QuePaxa catalog admin listener shutdown err={s}", .{@errorName(err)});
             self.http_server.deinit();
-            self.admin.deinit();
+            self.admin.destroyHosted();
             self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
             self.host.voter.catalog.routing_watch = null;
             self.routing_watch.detach(self.host.voter.catalog.store);

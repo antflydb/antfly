@@ -255,13 +255,19 @@ pub const Application = struct {
     }
 
     pub fn register(self: *Application, server: *httpx.Server, profile: struct {
-        service_auth: enum { kernel, listener },
+        service_auth: union(enum) { kernel: httpx.Middleware, listener },
         probes: bool,
         agent_mcp: bool,
     }) !void {
         // The opaque kernel and the host's contextual internal RPCs
         // must be protected before either route set is registered.
-        if (profile.service_auth == .kernel) try kernel.installHostInternalServiceAuth(&self.handler, server);
+        switch (profile.service_auth) {
+            .kernel => |admission| {
+                try kernel.installHostInternalServiceAuth(&self.handler, server);
+                try server.use(admission);
+            },
+            .listener => {}, // Already installed for the control routes.
+        }
         if (profile.probes) {
             try self.handler.registerGeneratedRoutesWithProbes(server, profile.agent_mcp);
         } else {

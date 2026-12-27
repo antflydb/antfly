@@ -211,6 +211,27 @@ def test_backup_dispatch_requires_the_actual_listener_to_recover_the_reply():
         roles[role] = [case]
 
 
+def test_lost_reply_requires_gateway_submission_and_recovery():
+    import replication_matrix as matrix
+
+    for case, operations in matrix.GATEWAY_RECOVERY.items():
+        assert case in matrix.scenarios(include_recovery=True)
+        requirements = {"data": operations}
+        routes = {
+            operation: {"matched_by_role": {"data": [case]}} for operation in operations
+        }
+        assert not list(matrix.listener_failures(routes, case, requirements))
+        for operation in routes:
+            # A metadata-only hit or another test's request cannot establish
+            # that a gateway submitted and reconciled this operation.
+            roles = routes[operation]["matched_by_role"]
+            roles.update(metadata=[case], data=["another case"])
+            assert list(matrix.listener_failures(routes, case, requirements)) == [
+                f"Missing paired data dispatch for {operation}"
+            ]
+            roles["data"] = [case]
+
+
 def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     import replication_matrix as matrix
 
@@ -235,6 +256,13 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
         for operation, status in matrix.REJECTIONS.items()
     }
     _add_catalog_dispatch(routes, matrix)
+    for case, operations in matrix.GATEWAY_RECOVERY.items():
+        if case in cases:
+            for operation in operations:
+                routes[operation] = {
+                    "matched": [case],
+                    "matched_by_role": {"data": [case]},
+                }
     routes[DOCUMENT] = {"matched": list(cases)}
     report = {"routes": routes, "builds": [build], "excluded_binary_changes": []}
 
@@ -390,7 +418,7 @@ def test_recovery_report_requires_same_binary_on_both_clusters(
         )
         item = SimpleNamespace(
             nodeid=f"test_restore[{engine}]",
-            funcargs={"recovery_cluster": lambda: nullcontext(cluster)},
+            funcargs={"recovery_cluster": lambda current=cluster: nullcontext(current)},
         )
         hook = recorder.pytest_runtest_call(item)
         next(hook)

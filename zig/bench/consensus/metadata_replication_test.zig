@@ -4404,6 +4404,13 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqual(403, unsigned.status);
     var client = antfly.metadata.http_client.MetadataHttpClient.init(a, transport.executor());
     _ = client.withInternalServiceAuth(credentials.primary.secret, credentials.primary.issuer);
+    for ([_][]const u8{ leader_uri, follower_uri }) |uri| {
+        const hint = try client.fetchMutationTopologyWithBudget(uri, .{ .deadline_ns = antfly.platform_time.monotonicNs() + 5 * std.time.ns_per_s });
+        try std.testing.expectEqual(group, hint.metadata_group_id);
+        try std.testing.expect(hint.preferred(false));
+        try std.testing.expect(!hint.preferred(true));
+        try std.testing.expectEqualStrings("absent", hint.metadata_raft_role);
+    }
     const head = try client.fetchHeadWithBudget(leader_uri, null);
     try std.testing.expectEqual(group, head.metadata_group_id);
     try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), head.metadata_incarnation);

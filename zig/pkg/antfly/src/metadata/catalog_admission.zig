@@ -24,12 +24,61 @@ const kernel = @import("../api/kernel_bridge.zig");
 const authority = @import("authority.zig");
 const common = @import("antfly_local_sources").common_http_http_common;
 
+const time = @import("antfly_platform").time;
+const auth = @import("../api/internal_service_auth.zig");
+
+pub const ServiceAuth = struct {
+    primary: auth.Config,
+    verification_secret: ?[]const u8 = null,
+    setting_authority_secret: ?[]const u8 = null,
+    setting_authority_issuer: ?[]const u8 = null,
+
+    fn rejection(self: ServiceAuth, ctx: *httpx.Context) !?httpx.Response {
+        const path = ctx.request.uri.path;
+        var token: ?[]const u8 = null;
+        for (ctx.request.headers.iterator()) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, auth.header_name)) continue;
+            if (token != null) return try ctx.status(403).text("authenticated service required");
+            token = header.value;
+        }
+        const bytes = token orelse {
+            // Older data clients did not sign this GET. Preserve their
+            // unsupported-route response so they can use the legacy adapter.
+            if (ctx.request.method == .GET and std.mem.eql(u8, path, @import("http_routes.zig").Routes.routing_snapshot))
+                return try ctx.status(404).text("routing snapshot unavailable");
+            return try ctx.status(403).text("authenticated service required");
+        };
+        const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
+        auth.verifyToken(ctx.allocator, bytes, self.primary, now) catch {
+            const secondary = self.verification_secret orelse return try ctx.status(403).text("authenticated service required");
+            var config = self.primary;
+            config.secret = secondary;
+            auth.verifyToken(ctx.allocator, bytes, config, now) catch return try ctx.status(403).text("authenticated service required");
+        };
+        return null;
+    }
+};
+
 pub const Worker = enum { restore, rewrite, transaction_status, privacy, agent };
 pub const Route = union(enum) {
     probe,
     internal,
     application,
     worker: Worker,
+
+    // Access and scheduling are independent. A control-only mount has no
+    // public handlers, and a worker assignment cannot authorize an RPC.
+    fn needsCredential(self: Route, hosted: bool) bool {
+        return switch (self) {
+            .probe => false,
+            .internal => true,
+            .application => !hosted,
+            .worker => |worker| switch (worker) {
+                .privacy => true,
+                .restore, .rewrite, .transaction_status, .agent => !hosted,
+            },
+        };
+    }
 };
 
 pub fn classify(method: httpx.Method, path: []const u8, query: []const u8) Route {
@@ -62,14 +111,23 @@ fn unavailable(ctx: *httpx.Context, worker: Worker) !httpx.Response {
     return ctx.status(503).json(.{ .@"error" = "metadata worker unavailable" });
 }
 
-pub fn handle(host: anytype, ctx: *httpx.Context, next: *httpx.Next) anyerror!httpx.Response {
-    const route = classify(ctx.request.method, ctx.request.uri.path, ctx.request.uri.query orelse "");
-    switch (route) {
-        .probe => return next.call(ctx),
-        .internal => return host.internalRequest(ctx, next),
-        .application => return if (host.hasPublicCatalog()) next.call(ctx) else host.internalRequest(ctx, next),
-        .worker => |worker| {
-            if (!host.hasPublicCatalog()) return host.internalRequest(ctx, next);
+/// The host either installs the kernel's credential verifier before
+/// this middleware or supplies the listener's verifier for the same routes.
+pub fn middleware(instance: anytype, comptime verifier: enum { kernel, listener }) httpx.Middleware {
+    const Bound = struct {
+        fn handle(host: @TypeOf(instance), ctx: *httpx.Context, next: *httpx.Next) anyerror!httpx.Response {
+            const route = classify(ctx.request.method, ctx.request.uri.path, ctx.request.uri.query orelse "");
+            if (comptime verifier == .listener) {
+                const hosted = host.hasPublicCatalog();
+                if (route.needsCredential(hosted)) {
+                    if (try host.service_auth.rejection(ctx)) |denied| return denied;
+                }
+                if (!hosted) return next.call(ctx);
+            }
+            const worker = switch (route) {
+                .worker => |value| value,
+                .probe, .application, .internal => return next.call(ctx),
+            };
             const result = host.admitWorker(worker) catch |err| {
                 const failure = host.readError(err);
                 if (!authority.isRetryableLeadershipPreparationError(failure)) return failure;
@@ -81,7 +139,24 @@ pub fn handle(host: anytype, ctx: *httpx.Context, next: *httpx.Next) anyerror!ht
                 try ctx.setHeader("Retry-After", "1");
                 return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
             };
-        },
+        }
+    };
+    return httpx.Middleware.bind("catalog-authority", instance, Bound.handle);
+}
+
+test "catalog admission authenticates internal work before evaluating assignments" {
+    const expect = std.testing.expect;
+    const policy = classify(.PUT, "/internal/v1/tables/documents/privacy", "");
+    const scan = classify(.POST, "/internal/v1/tables/documents/privacy/scans", "");
+    const restore = classify(.GET, "/db/v1/restore/jobs/1", "");
+    const public = classify(.GET, "/db/v1/tables/documents", "");
+    const readiness = classify(.GET, "/readyz", "");
+    for ([_]bool{ true, false }) |hosted| {
+        try expect(policy.needsCredential(hosted));
+        try expect(scan.needsCredential(hosted));
+        try expect(!readiness.needsCredential(hosted));
+        try expect(restore.needsCredential(hosted) == !hosted);
+        try expect(public.needsCredential(hosted) == !hosted);
     }
 }
 
@@ -90,6 +165,9 @@ test "catalog admission separates worker scopes from ordinary metadata requests"
     try expect(classify(.GET, "/healthz", "") == .probe);
     try expect(classify(.GET, "/internal/v1/restore-progress", "") == .internal);
     try expect(classify(.POST, "/db/v1/tables/docs", "") == .application);
+    try expect(classify(.PUT, "/internal/v1/tables/docs/privacy", "").worker == .privacy);
+    try expect(classify(.POST, "/internal/v1/tables/docs/privacy/scans", "").worker == .privacy);
+    try expect(classify(.GET, "/db/v1/tables/docs/privacy", "") == .application);
     try expect(classify(.GET, "/db/v1/restore/jobs/1", "").worker == .restore);
     try expect(classify(.GET, "/db/v1/transactions/17/status", "").worker == .transaction_status);
     try expect(classify(.POST, "/db/v1/transactions/17/commit", "") == .application);

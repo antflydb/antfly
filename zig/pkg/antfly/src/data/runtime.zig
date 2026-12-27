@@ -74519,11 +74519,10 @@ fn consumerTests() type {
                         return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataRuntimeTopology{
                             .metadata_group_id = 9,
                             .metadata_incarnation = @splat('1'),
-                            .metadata_raft_local_node_id = 1,
-                            .metadata_raft_leader_id = 1,
-                            .metadata_raft_role = "leader",
+                            .catalog_endpoint = if (std.mem.startsWith(u8, request.uri, "http://owner.test/")) .worker else .command,
                         }, .{}) };
                     }
+                    try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://owner.test/"));
                     self.mutations += 1;
                     try std.testing.expectEqual(if (self.scan) antfly.common.http.Method.POST else .PUT, request.method);
                     try std.testing.expect(std.mem.endsWith(u8, request.uri, if (self.scan) "/privacy/scans" else "/privacy"));
@@ -74538,17 +74537,18 @@ fn consumerTests() type {
                 }
             };
             var fake: Fake = .{};
-            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.invalid"}, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://command.test", "http://owner.test" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
             defer source.deinit();
             var expected_calls: usize = 0;
             for ([_]u16{ 202, 409, 503 }) |status| for ([_]bool{ false, true }) |scan| {
                 fake.status = status;
                 fake.scan = scan;
+                source.noteMetadataAuthoritySuccess(0);
                 var response = (try source.statusSource().forwardPrivacyMutation(a, "docs", "{}", if (scan) null else "etag", scan, .{})).?;
                 defer response.deinit(a);
                 expected_calls += 1;
                 try std.testing.expectEqual(expected_calls, fake.mutations);
-                try std.testing.expectEqual(expected_calls, fake.probes);
+                try std.testing.expectEqual(expected_calls * 2, fake.probes);
                 try std.testing.expectEqual(status, response.response.status);
                 try std.testing.expect(response.response.json);
                 try std.testing.expectEqualStrings("{\"code\":\"upstream\"}", response.response.body);
@@ -74559,11 +74559,12 @@ fn consumerTests() type {
                 // than just a standalone response clone. Both caller-buffer
                 // failures happen after one accepted/ambiguous upstream reply.
                 for (0..2) |index| {
+                    source.noteMetadataAuthoritySuccess(0);
                     var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
                     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.statusSource().forwardPrivacyMutation(fail.allocator(), "docs", "{}", if (scan) null else "etag", scan, .{}));
                     expected_calls += 1;
                     try std.testing.expectEqual(expected_calls, fake.mutations);
-                    try std.testing.expectEqual(expected_calls, fake.probes);
+                    try std.testing.expectEqual(expected_calls * 2, fake.probes);
                     try std.testing.expectEqualStrings("upstream-etag", response.etag.?);
                 }
             };

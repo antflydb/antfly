@@ -18087,13 +18087,7 @@ fn scheduleReplicationBackfillJob(service: anytype) !void {
 
         fn run(ptr: *anyopaque) !void {
             const ctx: *@This() = @ptrCast(@alignCast(ptr));
-            ctx.service.runReplicationBackfillWorker(ctx.owner) catch |err| {
-                if (isExpectedCdcRoundError(err)) {
-                    std.log.warn("metadata CDC maintenance job deferred: {s}", .{@errorName(err)});
-                } else {
-                    std.log.err("metadata CDC maintenance job failed: {s}", .{@errorName(err)});
-                }
-            };
+            ctx.service.runReplicationBackfillWorker(ctx.owner) catch |err| source_schedule.disposition(err).report(err);
         }
 
         pub fn deinit(ptr: *anyopaque) void {

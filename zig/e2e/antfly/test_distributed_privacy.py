@@ -63,7 +63,8 @@ def _exercise_scan(cluster, replicated_api, mode):
     table, saved = _assert_empty_privacy_and_null_source(
         replicated_api, mode, hosted=True
     )
-    cluster.restart_cold_majority(metadata=True)
+    voters = (1, 2)
+    cluster.restart_cold_majority(metadata=True, voters=voters)
     cluster.restart_cold_majority(metadata=False)
     reader = type(replicated_api)(replicated_api.s, cluster.data_api_urls[1], None)
     scoped = f"/databases/default/namespaces/public/tables/{table}"
@@ -99,15 +100,17 @@ def _exercise_scan(cluster, replicated_api, mode):
     else:
         owner = cluster.metadata_leader_id(timeout_s=30)
     assert owner is not None, cluster.debug_logs()
-    if cluster.backend == "quepaxa":
-        # These routes share a listener with user-facing job operations.
-        # A bare request must never reach the policy or scan handler.
+    # Both a worker and a follower must authenticate the control request
+    # before checking the assignment or giving the caller a retry hint.
+    for index in voters:
         control = (
-            f"{cluster.metadata_admin_urls[owner]}/internal/v1/tables/{table}/privacy"
+            f"{cluster.metadata_admin_urls[index]}/internal/v1/tables/{table}/privacy"
         )
         for method, url in (("PUT", control), ("POST", control + "/scans")):
             denied = requests.request(method, url, json={}, timeout=5)
             assert denied.status_code in (401, 403), denied.text[:500]
+            assert "X-Antfly-Metadata-Not-Leader" not in denied.headers
+            assert "X-Antfly-Metadata-Mutation-Not-Admitted" not in denied.headers
 
     short = f"/tables/{table}/privacy"
     assert reader.post(short + "/findings", {"limit": 1})["findings"] == []

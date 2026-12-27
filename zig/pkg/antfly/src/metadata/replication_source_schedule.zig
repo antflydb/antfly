@@ -67,6 +67,32 @@ pub const Schedule = struct {
     }
 };
 
+/// The host owns cancellation and the next wakeup. A stopped pass must
+/// never continue streaming or be diagnosed as a failed publication.
+pub const Disposition = enum {
+    canceled,
+    suspended,
+    deferred,
+    failed,
+
+    pub fn report(self: Disposition, err: anyerror) void {
+        switch (self) {
+            .canceled, .suspended => {},
+            .deferred => std.log.warn("metadata CDC maintenance job deferred err={s}", .{@errorName(err)}),
+            .failed => std.log.err("metadata CDC maintenance job failed err={s}", .{@errorName(err)}),
+        }
+    }
+};
+
+pub fn disposition(err: anyerror) Disposition {
+    return switch (err) {
+        error.Canceled, error.Cancelled, error.CdcWorkShuttingDown => .canceled,
+        error.NotLeader, error.CdcWorkLeaseLost, error.DeadlineExceeded, error.MetadataSnapshotUnavailable => .suspended,
+        error.MetadataMutationOutcomeUnknown => .deferred,
+        else => if (isExpectedCdcRoundError(err)) .deferred else .failed,
+    };
+}
+
 fn sourceLocal(err: anyerror) bool {
     return switch (err) {
         error.CdcWorkLeaseLost, error.CdcWorkShuttingDown, error.CdcWorkLeaseRenewalTimeout, error.ReplicationCutoverAuthorityLost, error.MetadataMutationApplyTimeout, error.Timeout, error.LmdbUnexpected, error.Corrupted => false,
@@ -165,6 +191,20 @@ pub fn isExpectedCdcRoundError(err: anyerror) bool {
         => true,
         else => false,
     };
+}
+
+test "catalog CDC schedule separates shutdown and assignment loss from source failures" {
+    for ([_]anyerror{ error.Canceled, error.Cancelled, error.CdcWorkShuttingDown }) |err| {
+        try std.testing.expectEqual(.canceled, disposition(err));
+        try std.testing.expect(!sourceLocal(err));
+    }
+    try std.testing.expectEqual(.suspended, disposition(error.NotLeader));
+    try std.testing.expectEqual(.suspended, disposition(error.CdcWorkLeaseLost));
+    try std.testing.expectEqual(.deferred, disposition(error.MetadataMutationOutcomeUnknown));
+    try std.testing.expect(!sourceLocal(error.MetadataMutationOutcomeUnknown));
+    try std.testing.expectEqual(.deferred, disposition(error.ForeignConnectionFailed));
+    try std.testing.expect(sourceLocal(error.ForeignConnectionFailed));
+    try std.testing.expectEqual(.failed, disposition(error.OutOfMemory));
 }
 
 test "catalog CDC schedule resumes separate scans only within the same assignment" {

@@ -1544,6 +1544,33 @@ pub const MetadataHttpServer = struct {
         };
     }
 
+    pub const HostedBindings = struct {
+        catalog_features: u32,
+        changefeed_scan: @import("../api/changefeed_metadata.zig").ScanPort,
+        pg_publications: @import("pg_publication.zig").Port,
+        worker_hint: @FieldType(MetadataHttpServer, "worker_hint") = null,
+    };
+
+    /// Publish one stable handler address after binding every hosted port.
+    /// Storage results and transfer pages belong to the process allocator.
+    pub fn createHosted(alloc: std.mem.Allocator, cfg: MetadataHttpServerConfig, source: AdminSource, bindings: HostedBindings) !*MetadataHttpServer {
+        const self = try alloc.create(MetadataHttpServer);
+        self.* = init(alloc, cfg, source);
+        self.catalog_features = bindings.catalog_features;
+        self.changefeed_scan = bindings.changefeed_scan;
+        self.pg_publications = bindings.pg_publications;
+        self.worker_hint = bindings.worker_hint;
+        return self;
+    }
+
+    /// Join the listener first. Incomplete transfers can still own retained
+    /// pages when the last request has gone away.
+    pub fn destroyHosted(self: *MetadataHttpServer) void {
+        const alloc = self.alloc;
+        self.deinit();
+        alloc.destroy(self);
+    }
+
     pub fn deinit(self: *MetadataHttpServer) void {
         self.transfers.deinit(self.alloc);
         self.* = undefined;

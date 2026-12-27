@@ -247,7 +247,7 @@ pub const MetadataServer = struct {
         }
 
         var owned_admin_http_server: ?*metadata_http_server.MetadataHttpServer = null;
-        errdefer if (owned_admin_http_server) |admin_http_server| alloc.destroy(admin_http_server);
+        errdefer if (owned_admin_http_server) |admin_http_server| admin_http_server.destroyHosted();
         errdefer if (application) |app| app.drain();
         var owned_admin_mux: ?*MetadataAdminMux = null;
         errdefer if (owned_admin_mux) |mux| {
@@ -267,27 +267,6 @@ pub const MetadataServer = struct {
         };
 
         if (cfg.admin_listener) |listener_cfg| {
-            // The request allocator must share identity with the process
-            // allocator used by DB internals (c_allocator when libc is
-            // linked): request-scoped results adopt buffers allocated by
-            // DB-owned components (index metadata, table record clones), so a
-            // distinct allocator identity here turns those adoptions into
-            // cross-allocator frees that corrupt the heap.
-            const admin_http_server = try alloc.create(metadata_http_server.MetadataHttpServer);
-            admin_http_server.* = metadata_http_server.MetadataHttpServer.init(
-                alloc,
-                .{
-                    .internal_service_auth_capability = cfg.api_server_cfg.internal_service_auth_capability,
-                    .setting_authority_secret = if (setting_authority) |authority| authority.secret else null,
-                    .setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null,
-                    .secret_store = cfg.api_server_cfg.secret_store,
-                },
-                metadata_http_server.AdminSource.fromMetadataHttpService(svc),
-            );
-            admin_http_server.changefeed_scan = @import("../api/changefeed_metadata.zig").ScanPort.fromService(svc);
-            admin_http_server.pg_publications = @import("pg_publication.zig").Port.fromService(svc);
-            owned_admin_http_server = admin_http_server;
-
             const catalog = api_table_catalog.CatalogSource.fromMetadataHttpService(svc);
             const data_router = metadataDataBearingStoreGroupRouter(svc);
             const replica_root_dir = svc.replica_root_dir orelse "";
@@ -324,7 +303,22 @@ pub const MetadataServer = struct {
                 .status = public_api_http_server.StatusSource.fromMetadataHttpService(svc),
             });
             application = app;
-            admin_http_server.catalog_features = app.features;
+            const admin_http_server = try metadata_http_server.MetadataHttpServer.createHosted(
+                alloc,
+                .{
+                    .internal_service_auth_capability = cfg.api_server_cfg.internal_service_auth_capability,
+                    .setting_authority_secret = if (setting_authority) |authority| authority.secret else null,
+                    .setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null,
+                    .secret_store = cfg.api_server_cfg.secret_store,
+                },
+                metadata_http_server.AdminSource.fromMetadataHttpService(svc),
+                .{
+                    .catalog_features = app.features,
+                    .changefeed_scan = @import("../api/changefeed_metadata.zig").ScanPort.fromService(svc),
+                    .pg_publications = @import("pg_publication.zig").Port.fromService(svc),
+                },
+            );
+            owned_admin_http_server = admin_http_server;
             const public_http_server = &app.server;
             if (api_server_cfg.node_config) |node| {
                 const storage = node.storage.artifacts;
@@ -422,7 +416,7 @@ pub const MetadataServer = struct {
         }
         if (self.application) |app| app.drain();
         if (self.owned_admin_http_server) |admin_http_server| {
-            self.alloc.destroy(admin_http_server);
+            admin_http_server.destroyHosted();
         }
         self.control_loop.deinit();
         self.svc.deinit();
@@ -856,8 +850,11 @@ const MetadataAdminHttpRuntime = struct {
         };
         errdefer runtime.server.deinit();
         runtime.listener_task = httpx.ListenerTask.init(&runtime.server);
-        try runtime.server.use(httpx.Middleware.bind("metadata-authority", runtime, authorityMiddleware));
-        try app.register(&runtime.server, .{ .service_auth = .kernel, .probes = true, .agent_mcp = runtime.mux.svc.agent_job_mount != null });
+        try app.register(&runtime.server, .{
+            .service_auth = .{ .kernel = catalog_admission.middleware(runtime, .kernel) },
+            .probes = true,
+            .agent_mcp = runtime.mux.svc.agent_job_mount != null,
+        });
         try runtime.mux.admin.registerRoutes(&runtime.server);
         return runtime;
     }
@@ -894,26 +891,8 @@ const MetadataAdminHttpRuntime = struct {
         return try std.fmt.allocPrint(alloc, "http://{f}", .{address});
     }
 
-    fn authorityMiddleware(
-        self: *MetadataAdminHttpRuntime,
-        ctx: *httpx.Context,
-        next: *httpx.Next,
-    ) anyerror!httpx.Response {
-        return catalog_admission.handle(self, ctx, next);
-    }
-
-    pub fn hasPublicCatalog(_: *MetadataAdminHttpRuntime) bool {
-        return true;
-    }
-
     pub fn readError(_: *MetadataAdminHttpRuntime, err: anyerror) anyerror {
         return err;
-    }
-
-    pub fn internalRequest(_: *MetadataAdminHttpRuntime, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
-        // The host installs the API kernel's service-principal middleware
-        // immediately after catalog admission for both internal route sets.
-        return next.call(ctx);
     }
 
     pub fn admitWorker(self: *MetadataAdminHttpRuntime, worker: catalog_admission.Worker) !catalog_admission.Handling {
@@ -1901,6 +1880,27 @@ fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     try std.testing.expect(public_cfg.session_router != null);
     try std.testing.expect(public_cfg.session_router.?.ptr == @as(*anyopaque, @ptrCast(server.svc)));
     if (reject_supervisor) {
+        // Exercise the same hosted owner with an accounting allocator.
+        // Leave an incomplete transfer on each lane, including on each
+        // intermediate allocation failure during startup and publication.
+        const Probe = struct {
+            fn run(a: std.mem.Allocator, mounted: *metadata_http_server.MetadataHttpServer) !void {
+                const admin = try metadata_http_server.MetadataHttpServer.createHosted(a, .{}, mounted.source, .{
+                    .catalog_features = mounted.catalog_features,
+                    .changefeed_scan = mounted.changefeed_scan.?,
+                    .pg_publications = mounted.pg_publications.?,
+                });
+                defer admin.destroyHosted();
+                for ([_]bool{ true, false }) |control| {
+                    const lane = admin.transfers.lane(.{ .control = control });
+                    const token = try lane.reserve(a, 1);
+                    const page = try a.dupe(u8, "retained page");
+                    errdefer a.free(page);
+                    try lane.publish(page, token, 2);
+                }
+            }
+        };
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{server.owned_admin_http_server.?});
         // Decline the restore coordinator after both HTTP listeners bound.
         // Its owner has been registered, but the lane never took the job.
         server.index_service_secret = null;
