@@ -362,6 +362,24 @@ fn requiresInternalServicePrincipal(path: []const u8) bool {
     return in_internal_namespace and !standby_exempt;
 }
 
+test "httpx model replacement advertises its reader independently of the batch protocol" {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .GET, "http://127.0.0.1/internal/v1/capabilities");
+    defer request.deinit();
+    var context = httpx.Context.init(a, std.testing.io, &request);
+    defer context.deinit();
+    var handler: AntflyApiHandler = undefined;
+    var response = try handler.internalCapabilities(&context);
+    defer response.deinit();
+    const Parsed = struct { data_raft_batch_protocol_version: u16, artifact_effect_protocol: u16, catalog_route_fence_protocol_version: u16 };
+    var parsed = try std.json.parseFromSlice(Parsed, a, response.body.?, .{});
+    defer parsed.deinit();
+    const protocol = @import("../common/data_raft_protocol.zig");
+    try std.testing.expectEqual(protocol.batch_protocol_version, parsed.value.data_raft_batch_protocol_version);
+    try std.testing.expectEqual(protocol.artifact_effect_protocol, parsed.value.artifact_effect_protocol);
+    try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
+}
+
 test "internal namespace requires a service principal except hot standby" {
     try std.testing.expect(requiresInternalServicePrincipal("/internal/v1"));
     try std.testing.expect(requiresInternalServicePrincipal("/internal/v1/capabilities"));
@@ -3738,6 +3756,7 @@ pub const AntflyApiHandler = struct {
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
             .data_raft_batch_protocol_version = internal_batch_forwarding.raft_batch_protocol_version,
+            .artifact_effect_protocol = @import("../common/data_raft_protocol.zig").artifact_effect_protocol,
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
         });
     }

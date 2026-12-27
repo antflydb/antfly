@@ -126,8 +126,14 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, .{ .enrichments = parallel_refs }, previous, 15);
     try std.testing.expectEqual(inventory.multi_literal_protocol, request.artifact_catalog.?.binding.effect_protocol);
     try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
+    // Batch 38 identifies source checkpoint receipts on main. Keep
+    // the artifact reader independent of that capability.
+    try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, protocol.batch_protocol_version);
     request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
-    try std.testing.expectEqual(protocol.batch_model_rotation_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
+    const types = sources.storage_db_selected_root.db.types;
+    try std.testing.expectEqual(inventory.model_rotation_protocol, protocol.artifact_effect_protocol);
+    try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.artifact_effect_protocol));
+    try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
     const direct = @TypeOf(request){ .artifact_publication = .{
         .namespace = @splat(1),
         .authority_epoch = 1,
@@ -139,7 +145,11 @@ test "OCR recovery catalog requires every replica to decode duf11" {
         .invocation_digest = @splat(3),
         .publication_digest = @splat(0),
     } };
-    try std.testing.expectEqual(protocol.batch_model_rotation_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(direct));
+    try std.testing.expect(types.requiresModelRotationReader(direct));
+    try std.testing.expect(!types.installsCatalogEffectProtocol(direct, protocol.artifact_effect_protocol));
+    try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(direct));
     const fragmented = @TypeOf(request){ .artifact_publication_transport = .{ .action = .begin, .model_reader = true } };
-    try std.testing.expectEqual(protocol.batch_model_rotation_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(fragmented));
+    try std.testing.expect(types.requiresModelRotationReader(fragmented));
+    try std.testing.expect(!types.installsCatalogEffectProtocol(fragmented, protocol.artifact_effect_protocol));
+    try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(fragmented));
 }

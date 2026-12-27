@@ -50,8 +50,12 @@ pub const batch_caption_selection_protocol_version: u16 = batch_visual_descripti
 pub const batch_content_aware_ocr_protocol_version: u16 = batch_caption_selection_protocol_version + 1;
 pub const batch_retained_literal_protocol_version: u16 = batch_content_aware_ocr_protocol_version + 1;
 pub const batch_multi_literal_protocol_version: u16 = batch_retained_literal_protocol_version + 1;
-pub const batch_model_rotation_protocol_version: u16 = batch_multi_literal_protocol_version + 1;
-pub const batch_protocol_version: u16 = batch_model_rotation_protocol_version;
+pub const batch_protocol_version: u16 = batch_multi_literal_protocol_version;
+// Earlier builds could commit a v38 barrier for model rotation. Keep
+// those logs and snapshots readable without advertising or activating
+// main's unrelated source checkpoint receipt protocol.
+pub const maximum_decodable_batch_protocol_version: u16 = 38;
+pub const artifact_effect_protocol: u16 = 29;
 /// Version 30 applies immutable direct producer effects atomically with their
 /// source. Older members must reject the envelope before admitting the source.
 pub const batch_prepared_enrichments_protocol_version: u16 = 30;
