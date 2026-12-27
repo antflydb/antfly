@@ -3419,7 +3419,7 @@ pub fn decoderRuntimeSegmentAttentionGroupedF32Device(self: anytype, q: MetalTen
     const score_bytes = try std.math.mul(usize, score_values, @sizeOf(f32));
     const packed_values = try std.math.add(usize, try std.math.mul(usize, tile, hidden), try std.math.mul(usize, try std.math.mul(usize, r.keys, kv_hidden), 2));
     const workspace_bytes = try std.math.add(usize, score_bytes, try std.math.mul(usize, try std.math.add(usize, packed_values, try std.math.mul(usize, tile, hidden)), @sizeOf(f32)));
-    const within_budget = workspace_bytes <= @min(grouped.workspace_limit_bytes, 256 * 1024 * 1024);
+    const within_budget = workspace_bytes <= (grouped.metal_workspace_limit_bytes orelse @min(grouped.workspace_limit_bytes, 256 * 1024 * 1024));
     if (grouped.metal_strategy == .gemm and !within_budget) return null;
     const gemm = switch (grouped.metal_strategy) {
         .flash => false,

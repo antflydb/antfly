@@ -314,6 +314,10 @@ pub const SegmentAttentionGrouped = struct {
     /// serving uses automatic; Native ignores the Metal strategy preference.
     metal_strategy: enum { automatic, gemm, flash } = .automatic,
     metal_query_tile: ?usize = null,
+    /// The Metal GEMM route's workspace bound, in place of the 256 MiB that
+    /// `workspace_limit_bytes` is held to there. Past it Metal takes the
+    /// flash route, about twice as slow on long bidirectional rows.
+    metal_workspace_limit_bytes: ?usize = null,
     /// Qualification override for fused global attention (1, 8, 32 or 64 keys).
     metal_key_block: ?usize = null,
     control: ?@import("../execution_control.zig").InferenceExecutionControl = null,

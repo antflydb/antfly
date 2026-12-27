@@ -11350,7 +11350,8 @@ test "GLiDE CUDA image workspace includes the actual score tile and retains the 
 /// as planned workspace; it never materializes [B, T, hidden] outputs.
 /// The Qwen3.5 decoder's gated-DeltaNet layers peak near 20 hidden widths per
 /// token (mixed QKV, conv scratch, z/core/out, residual) and its full
-/// attention adds a bounded workspace of up to 256 MiB.
+/// attention adds a bounded workspace (256 MiB on CUDA, the GEMM route's
+/// bound on Metal).
 fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@import("../backends/session.zig").RunGeometry {
     const Dims = struct { hidden: usize, intermediate: usize, decoder: bool, heads: usize = 0, kv_heads: usize = 0, head_dim: usize = 0 };
     const dims: Dims = switch (self.arch_config) {
@@ -11380,7 +11381,8 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
     // 3 B*T^2 per row (batch * sequence^2 bounds the sum over rows) keeps the
     // estimate above every measurement: 1.39 / 3.1 / 8.35 GB.
     // The dense attention planner's workspace (one query tile of scores over
-    // the widest row plus packed K/V and Q/O tiles) is capped at 256 MiB, but
+    // the widest row plus packed K/V and Q/O tiles) is capped at 256 MiB on
+    // CUDA and at `glide_decoder.gemm_attention_workspace_cap` on Metal, but
     // short rows need only a few MiB, so they are not charged the cap.
     const attention: usize = if (dims.decoder and self.backend_type == .cuda) blk: {
         // Bound both tile sizes: a shorter row in a mixed batch can use a
@@ -11408,7 +11410,7 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
             }
         }
         const fixed = @max(64 * 1024 * 1024, std.math.add(usize, state_bytes, 32 * 1024 * 1024) catch return error.ResourceLimitExceeded);
-        break :blk std.math.add(usize, fixed, @min(std.math.add(usize, dense, 1536) catch return error.ResourceLimitExceeded, glide_decoder.gemm_attention_workspace_cap)) catch return error.ResourceLimitExceeded;
+        break :blk std.math.add(usize, fixed, @min(std.math.add(usize, dense, 1536) catch return error.ResourceLimitExceeded, 256 * 1024 * 1024)) catch return error.ResourceLimitExceeded;
     } else if (dims.decoder) blk: {
         const square = mul(usize, sequence, sequence) catch return error.ResourceLimitExceeded;
         const tile = @min(tokens, 512);

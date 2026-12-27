@@ -345,8 +345,11 @@ fn attentionStrategy() @FieldType(ops.SegmentAttentionGrouped, "metal_strategy")
 }
 
 /// Mirrors the Metal grouped-attention planner: one query tile of scores
-/// over the widest row, packed K/V copies, and the query/output tiles.
-pub const gemm_attention_workspace_cap: usize = 256 * 1024 * 1024;
+/// over the widest row, packed K/V copies, and the query/output tiles. The
+/// GEMM route ran 16,384 Decider tokens in 17.7 s against the flash route's
+/// 32.9 s (M4 Max), so its bound (`metal_workspace_limit_bytes`) covers one
+/// KV head's 128-row tile over 262,144 keys.
+pub const gemm_attention_workspace_cap: usize = 2 * 1024 * 1024 * 1024;
 
 /// Packed token count above which a controlled forward submits its Metal frame
 /// every `long_forward_layers_per_frame` layers (an 8k-token 0.8B forward
@@ -369,12 +372,12 @@ pub fn attendsPerKvHead(kind: @import("../graph/backend_contracts.zig").BackendK
 
 test "only Metal attends a long Decider segment one KV head at a time" {
     // Decider's full-attention layers: 16 query heads over 4 KV heads of 256.
-    // At 16,384 tokens the grouped call outgrows the 256 MiB GEMM workspace.
-    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 8192, 8192, 16, 4, 256));
-    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 16384, 16384, 16, 4, 256));
+    // Past 131,072 tokens the grouped call outgrows the GEMM workspace.
+    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 131072, 131072, 16, 4, 256));
+    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 262144, 262144, 16, 4, 256));
     // CUDA split this call too, so its cuDNN flash graph never ran past 8,192 keys.
-    try std.testing.expect(!attendsPerKvHead(.cuda, .gemm, 128, 16384, 16384, 16, 4, 256));
-    try std.testing.expect(!attendsPerKvHead(.metal, .flash, 128, 16384, 16384, 16, 4, 256));
+    try std.testing.expect(!attendsPerKvHead(.cuda, .gemm, 128, 262144, 262144, 16, 4, 256));
+    try std.testing.expect(!attendsPerKvHead(.metal, .flash, 128, 262144, 262144, 16, 4, 256));
 }
 
 const LayerStep = struct { layer: usize, save_input: bool = false, interpolate: bool = false };
@@ -854,12 +857,13 @@ const Forward = struct {
             .num_kv_heads = kv_heads,
             .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
             .metal_strategy = attentionStrategy(),
+            .metal_workspace_limit_bytes = gemm_attention_workspace_cap,
             .control = cb.execution_control,
         };
-        // Keep the dense route inside its 256 MiB workspace: a 128-query tile
-        // halves the score block (rows up to ~32k tokens), and splitting by
-        // KV head halves it again (~64k). Beyond that the flash route, which
-        // needs no N^2 workspace, covers any key span.
+        // Keep the dense route inside its workspace: a 128-query tile halves
+        // the score block, and splitting by KV head divides it again. Beyond
+        // that the flash route, which needs no N^2 workspace, covers any key
+        // span.
         var span: usize = 0;
         for (self.plan.lengths) |len| span = @max(span, len);
         const default_tile: usize = if (queries.count <= 512) 512 else 256;
@@ -1042,10 +1046,10 @@ test "GLiDE decoder plan rejects left padding and out-of-row readouts" {
 
 test "GLiDE dense attention workspace stays within the Metal cap for long rows" {
     // 8 query heads, 2 KV heads, head_dim 256 (GLiDE-0.8B).
-    try std.testing.expect(gemmAttentionWorkspace(256, 20000, 20000, 8, 2, 256) <= gemm_attention_workspace_cap);
-    try std.testing.expect(gemmAttentionWorkspace(256, 30000, 30000, 8, 2, 256) > gemm_attention_workspace_cap);
-    try std.testing.expect(gemmAttentionWorkspace(128, 30000, 30000, 8, 2, 256) <= gemm_attention_workspace_cap);
-    try std.testing.expect(gemmAttentionWorkspace(128, 40000, 40000, 8, 2, 256) > gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(256, 160000, 160000, 8, 2, 256) <= gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(256, 180000, 180000, 8, 2, 256) > gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(128, 250000, 250000, 8, 2, 256) <= gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(128, 270000, 270000, 8, 2, 256) > gemm_attention_workspace_cap);
 }
 
 test "GLiDE CUDA joint marker queries keep original positions and only their own keys" {

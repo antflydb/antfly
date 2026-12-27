@@ -56,6 +56,11 @@ const Owner = struct {
 
     pub fn grow(owner: Owner, bytes: usize) ?u64 {
         const self = owner.self;
+        // A replayed forward places what earlier forwards cached as idle
+        // temporaries: give those back first, so the device holds the arena
+        // instead of both (the Decider at 8,192 tokens held about 1 GiB of
+        // each).
+        cuda_compute.trimTemporaryCache(self, 0) catch {};
         const grown = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace) catch return null;
         var old = self.plan_arena.buffer;
         self.plan_arena.buffer = grown;
