@@ -15,6 +15,8 @@
 
 // SPDX-License-Identifier: Apache-2.0
 
+//! Binds a certified catalog and its assignment to the shared public
+//! application. The application drains before its routes and executor close.
 const std = @import("std");
 const catalog_http = @import("quepaxa_catalog_http.zig");
 const catalog_runtime = @import("quepaxa_catalog_runtime.zig");
@@ -71,20 +73,19 @@ pub fn Runtime(comptime Group: type) type {
             const executor = self.executor.executor();
             var cfg = base;
             cfg.deployment_mode = .distributed;
-            if (hosted_catalog.useCatalogSessions(&cfg)) cfg.session_cleanup_generation = &self.dispatch.ready;
-            cfg.prepared_transaction_leadership = .{
-                .ptr = self,
-                .vtable = &.{ .is_local_leader = ownsCatalogWork, .capture_metadata = captureCatalogWork },
-            };
             try self.progress.attach(group.store);
             errdefer self.progress.detach(group.store);
-            cfg.restore_owner_progress_generation = &self.progress.generation;
-            cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
             cfg.stage_independent_table_restores = true;
             self.app = try hosted_catalog.Application.create(alloc, cfg, .{
                 .group = group.peer.log.config.group,
                 .root = root,
                 .storage = .routed,
+                .workers = hosted_catalog.Workers.bind(self, .{
+                    .owns = ownsCatalogWork,
+                    .capture = captureCatalogWork,
+                    .restore_current = isCurrent,
+                    .restore_capture = capture,
+                }, &self.progress.generation, &self.dispatch.ready),
                 .catalog = catalog,
                 .data_router = router,
                 .session_router = self.issuers.withNodeResolver(issuerUri),
@@ -100,13 +101,7 @@ pub fn Runtime(comptime Group: type) type {
         fn issuerUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
             const issuers: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
             const self: *Self = @alignCast(@fieldParentPtr("issuers", issuers));
-            if (std.mem.indexOfScalar(u64, &self.group.peer.log.config.members, node) == null) return null;
-            for (self.peers) |peer| {
-                if (peer.node_id != node) continue;
-                const uri = peer.orchestration_url orelse return null;
-                return if (uri.len == 0) null else try a.dupe(u8, uri);
-            }
-            return null;
+            return hosted_catalog.issuerEndpoint(a, node, self.peers, &self.group.peer.log.config.members, self.router.router());
         }
 
         pub fn close(self: *Self) void {
@@ -153,8 +148,18 @@ pub fn Runtime(comptime Group: type) type {
             return self.app.server.lakeStreamOwnerOptions(.{ .allocator = a, .table = request.table, .request = .{ .deadline_ns = request.deadline_ns } });
         }
 
-        pub fn port(self: *Self) catalog_runtime.RestorePort {
-            return .{ .ptr = self, .recovery = self.app.recovery(), .catalog_features = self.app.features, .register = register, .update = update, .available = available, .require_current = requireCurrent, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
+        pub fn port(self: *Self) catalog_runtime.HostedPort {
+            return .{
+                .ptr = self,
+                .recovery = self.app.recovery(),
+                .catalog_features = self.app.features,
+                .secret_store = self.app.writes.secret_store,
+                .register = register,
+                .update = update,
+                .available = available,
+                .require_current = requireCurrent,
+                .native_recovery = .{ .ptr = self, .execute = recoverNative },
+            };
         }
 
         fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {

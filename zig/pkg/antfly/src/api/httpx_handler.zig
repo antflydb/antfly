@@ -1605,6 +1605,27 @@ pub const AntflyApiHandler = struct {
         @import("../request_deadline.zig").tighten(ctx, budget_ms);
     }
 
+    // Keep route registration and budget enforcement inseparable.
+    const publication_routes = blk: {
+        const wire = @import("logical_replication_capture_worker.zig");
+        break :blk .{
+            .{ wire.suffix, internalGroupPublicationCapture },
+            .{ wire.capacity_suffix, internalGroupPublicationCapacity },
+            .{ wire.outbox_suffix, internalGroupPublicationOutbox },
+            .{ wire.terminal_suffix, internalGroupPublicationTerminal },
+            .{ wire.collection_suffix, internalGroupPublicationCollection },
+            .{ wire.outbox_page_suffix, internalGroupPublicationOutboxPage },
+        };
+    };
+
+    fn publicationControlPath(path: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, routes.internal_groups_prefix)) return false;
+        inline for (publication_routes) |route| {
+            if (std.mem.endsWith(u8, path, route[0])) return true;
+        }
+        return std.mem.endsWith(u8, path, @import("replication_source_apply_attestation.zig").route_suffix);
+    }
+
     fn establishInternalPublicationCaptureDeadline(ctx: *httpx.Context) void {
         if (ctx.application_deadline_invalid) return;
         const wire = @import("logical_replication_capture_worker.zig");
@@ -1612,8 +1633,7 @@ pub const AntflyApiHandler = struct {
         const snapshot_route = @import("../metadata/replication_initialization_attestation.zig").route;
         const credential_route = @import("replication_subscription_capture.zig").Credential.route;
         if (!std.mem.eql(u8, path, snapshot_route) and !std.mem.eql(u8, path, credential_route) and
-            (!std.mem.startsWith(u8, path, routes.internal_groups_prefix) or
-                !(std.mem.endsWith(u8, path, wire.suffix) or std.mem.endsWith(u8, path, @import("replication_source_apply_attestation.zig").route_suffix)))) return;
+            !publicationControlPath(path)) return;
         const raw = ctx.header(wire.budget_header) orelse {
             ctx.application_deadline_invalid = true;
             return;
@@ -2437,12 +2457,9 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(table_prefix ++ merge_write.suffix, merge_write.max_body_bytes, httpx.Handler.bind(self, internalGroupOnlineMergeWrite))
         else
             try server.post(table_prefix ++ merge_write.suffix, httpx.Handler.bind(self, internalGroupOnlineMergeWrite));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").suffix, httpx.Handler.bind(self, internalGroupPublicationCapture));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").capacity_suffix, httpx.Handler.bind(self, internalGroupPublicationCapacity));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").outbox_suffix, httpx.Handler.bind(self, internalGroupPublicationOutbox));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").terminal_suffix, httpx.Handler.bind(self, internalGroupPublicationTerminal));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").collection_suffix, httpx.Handler.bind(self, internalGroupPublicationCollection));
-        try server.post(table_prefix ++ @import("logical_replication_capture_worker.zig").outbox_page_suffix, httpx.Handler.bind(self, internalGroupPublicationOutboxPage));
+        inline for (publication_routes) |route| {
+            try server.post(table_prefix ++ route[0], httpx.Handler.bind(self, route[1]));
+        }
         try server.post(@import("../metadata/replication_initialization_attestation.zig").route, httpx.Handler.bind(self, internalReplicationSnapshotAttestation));
         const credential = @import("replication_subscription_capture.zig").Credential;
         try server.post(credential.route, httpx.Handler.bind(self, internalSubscriptionCredential));
@@ -3940,7 +3957,7 @@ pub const AntflyApiHandler = struct {
         const driver = self.api_server.cfg.replication_snapshot_signer orelse return textResponse(ctx, 503, "snapshot attestation unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const proof = driver.sign(driver.ptr, ctx.allocator, parsed.value, context) catch |err| return switch (err) {
+        const proof = driver.proof(ctx.allocator, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "snapshot attestation authority refused"),
             error.CatalogGenerationChanged => textResponse(ctx, 409, "snapshot attestation realm changed"),
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "snapshot attestation canceled"),
@@ -3968,7 +3985,7 @@ pub const AntflyApiHandler = struct {
         const driver = self.api_server.cfg.replication_receipt_driver orelse return textResponse(ctx, 503, "replication owner unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const result = driver.observe(driver.ptr, ctx.allocator, params.table_name, request, context) catch |err| return switch (err) {
+        const result = driver.observation(ctx.allocator, params.table_name, request, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "replication receipt authority refused"),
             error.InvalidReplicationCutoverIntent => textResponse(ctx, 400, "invalid replication receipt request"),
             error.ReplicationCutoverAuthorityLost, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "replication owner changed"),
@@ -3991,12 +4008,13 @@ pub const AntflyApiHandler = struct {
         return self.internalGroupPublicationReceipt(ctx, .terminal);
     }
 
-    fn internalGroupPublicationReceipt(self: *AntflyApiHandler, ctx: *httpx.Context, comptime kind: enum { capacity, outbox, terminal }) !httpx.Response {
+    fn internalGroupPublicationReceipt(self: *AntflyApiHandler, ctx: *httpx.Context, comptime kind: @import("logical_replication_capture_worker.zig").ReceiptKind) !httpx.Response {
         const capacity = kind == .capacity;
         const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
         var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
         defer service.deinit(self.api_server.alloc);
         if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid publication budget");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const wire = @import("logical_replication_capture_worker.zig");
@@ -4008,14 +4026,9 @@ pub const AntflyApiHandler = struct {
         const demand = if (capacity) parsed.value.demand else parsed.value;
         if (demand.owner_group_id != params.group_id) return textResponse(ctx, 409, "publication capture owner changed");
         const driver = self.api_server.cfg.publication_capture_driver orelse return textResponse(ctx, 503, "publication owner unavailable");
-        const observe = (switch (kind) {
-            .capacity => driver.observe_capacity,
-            .outbox => driver.observe_outbox,
-            .terminal => driver.observe_terminal,
-        }) orelse return textResponse(ctx, 503, "publication receipt unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const receipt = observe(driver.ptr, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
+        const receipt = driver.observe(kind, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "publication capture authority refused"),
             error.InvalidLogicalCaptureControl => textResponse(ctx, 400, "invalid publication capacity request"),
             error.LogicalCaptureControlChanged, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "publication capture owner changed"),
@@ -4039,6 +4052,7 @@ pub const AntflyApiHandler = struct {
         var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
         defer service.deinit(self.api_server.alloc);
         if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid publication budget");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const wire = @import("logical_replication_capture_worker.zig");
@@ -4048,10 +4062,9 @@ pub const AntflyApiHandler = struct {
         defer parsed.deinit();
         if (parsed.value.access.reference.group_id != params.group_id) return textResponse(ctx, 409, "publication owner changed");
         const driver = self.api_server.cfg.publication_capture_driver orelse return textResponse(ctx, 503, "publication owner unavailable");
-        const read = driver.read_page orelse return textResponse(ctx, 503, "publication outbox unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const bytes = read(driver.ptr, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
+        const bytes = driver.control(.outbox_page, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden, error.ReplicationSlotNotFound, error.ReplicationSlotLeaseChanged => textResponse(ctx, 403, "outbox page authority refused"),
             error.InvalidLogicalPublisher, error.InvalidLogicalOutbox => textResponse(ctx, 400, "invalid outbox page request"),
             error.IdentityNamespaceMismatch => textResponse(ctx, 409, "publication owner changed"),
@@ -4070,6 +4083,7 @@ pub const AntflyApiHandler = struct {
         var service = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
         defer service.deinit(self.api_server.alloc);
         if (!service.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        if (ctx.application_deadline_invalid or ctx.application_deadline_ns == null) return textResponse(ctx, 400, "invalid publication budget");
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const wire = @import("logical_replication_capture_worker.zig");
@@ -4083,8 +4097,7 @@ pub const AntflyApiHandler = struct {
         const driver = self.api_server.cfg.publication_capture_driver orelse return textResponse(ctx, 503, "publication owner unavailable");
         var context = operationContext(ctx, null);
         context.setting_admin = true;
-        const execute = if (collection) driver.collect orelse return textResponse(ctx, 503, "publication collection unavailable") else driver.execute;
-        const result = execute(driver.ptr, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
+        const result = driver.control(if (collection) .collection else .capture, ctx.allocator, params.table_name, parsed.value, context) catch |err| return switch (err) {
             error.Forbidden => textResponse(ctx, 403, "publication capture authority refused"),
             error.InvalidLogicalCaptureControl => textResponse(ctx, 400, "invalid publication capture request"),
             error.LogicalCaptureControlChanged, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "publication capture owner changed"),
@@ -32680,7 +32693,10 @@ test "subscription receipt RPC binds internal service, group and deadline before
             try std.testing.expectEqual(.POST, request.method);
             try std.testing.expect(std.mem.endsWith(u8, request.uri, "/groups/9/tables/items" ++ wire.route_suffix));
             try std.testing.expect(request.header(internal_service_auth.header_name) != null);
-            try std.testing.expectEqualStrings("5000", request.header(@import("logical_replication_capture_worker.zig").budget_header).?);
+            const capture_wire = @import("logical_replication_capture_worker.zig");
+            const budget = try std.fmt.parseUnsigned(u32, request.header(capture_wire.budget_header).?, 10);
+            const maximum: u32 = if (self.remote_calls == 0) capture_wire.max_budget_ms else 1500;
+            try std.testing.expect(budget > 0 and budget <= maximum);
             const parsed = try std.json.parseFromSlice(wire.Request, alloc, request.body, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(.activated, parsed.value.stage.stage);
@@ -32754,9 +32770,20 @@ test "subscription receipt RPC binds internal service, group and deadline before
         },
     };
     try std.testing.expect((try api.routedReplicationReceipt(a, "items", fence, control, .{ .setting_admin = true })) == null);
+    const clock = @import("antfly_platform").time;
+    try std.testing.expect((try api.routedReplicationReceipt(a, "items", fence, control, .{
+        .setting_admin = true,
+        .deadline_ns = clock.monotonicNs() + 1500 * std.time.ns_per_ms,
+    })) == null);
+    try std.testing.expectError(error.DeadlineExceeded, api.routedReplicationReceipt(a, "items", fence, control, .{ .setting_admin = true, .deadline_ns = 0 }));
+    var canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, api.routedReplicationReceipt(a, "items", fence, control, .{
+        .setting_admin = true,
+        .cancellation = operation_contract.CancellationToken.fromAtomic(&canceled),
+    }));
     fence.topology_epoch += 1;
     try std.testing.expectError(error.IdentityNamespaceMismatch, api.routedReplicationReceipt(a, "items", fence, control, .{ .setting_admin = true }));
-    try std.testing.expectEqual(@as(usize, 1), fixture.remote_calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.remote_calls);
 }
 
 test "httpx source scope retirement control refuses missing and invalid authority in legacy mode" {
@@ -33538,4 +33565,22 @@ test "managed point read requires a service credential and forwards the scoped g
     const omitted_mutation = try std.json.Stringify.valueAlloc(a, .{ .lookup = write_input.lookup, .expected = write_input.expected, .grant = "writer" }, .{});
     defer a.free(omitted_mutation);
     try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .{}));
+}
+
+test "publication receipt admission requires budgets on every registered group operation" {
+    const a = std.testing.allocator;
+    const wire = @import("logical_replication_capture_worker.zig");
+    const prefix = "http://localhost" ++ routes.internal_groups_prefix ++ "7/tables/t";
+    inline for (AntflyApiHandler.publication_routes) |route| {
+        for ([_]?[]const u8{ null, "0", "5001", "500" }, 0..) |budget, i| {
+            var request = try httpx.Request.init(a, .POST, prefix ++ route[0]);
+            defer request.deinit();
+            if (budget) |value| try request.headers.set(wire.budget_header, value);
+            var context = httpx.Context.init(a, std.testing.io, &request);
+            defer context.deinit();
+            AntflyApiHandler.establishInternalPublicationCaptureDeadline(&context);
+            try std.testing.expectEqual(i != 3, context.application_deadline_invalid);
+            try std.testing.expectEqual(i == 3, context.application_deadline_ns != null);
+        }
+    }
 }

@@ -276,7 +276,17 @@ pub const ExecutionGuard = struct {
     is_current: *const fn (*anyopaque, u64) bool,
     /// Backends with destination-side ownership fencing capture the token for
     /// the scheduled generation before admitting side effects.
-    capture: ?*const fn (*anyopaque, u64) anyerror!@import("antfly_local_sources").api_operation.GroupWorkToken = null,
+    capture: ?@FieldType(Methods, "capture") = null,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Token = @import("antfly_local_sources").api_operation.GroupWorkToken;
+    const Methods = struct { capture: *const fn (*anyopaque, u64) anyerror!Token };
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(Methods);
+
+    pub fn acquire(self: ExecutionGuard, generation: u64) !?Token {
+        const capture_fn = self.capture orelse return null;
+        return try Boundary.call("capture", self.boundary_dispatch, capture_fn, .{ self.ptr, generation });
+    }
 };
 
 pub const ReplicatedPersistence = extern struct {

@@ -35495,17 +35495,19 @@ pub const ApplyStore = struct {
                 if (report.group_statuses.len != 1) return error.IndexOwnerReceiptChanged;
                 const status = report.group_statuses[0];
                 if (quepaxa_voter_fingerprint) |fingerprint| {
-                    if (!status.local_voter or !status.voter_set_known or !std.mem.eql(u8, &status.voter_set_fingerprint, &fingerprint))
-                        return error.IndexOwnerReceiptChanged;
+                    const report_cut: @import("../store_root_attestation.zig").ReportRequirement = .{ .quepaxa = fingerprint };
+                    if (!report_cut.satisfiedBy(status)) return error.IndexOwnerReceiptChanged;
                     return;
                 }
                 // The report and completed-prefix proof have independent
                 // clocks from the last actual data entry. Recheck both in the
                 // accepting metadata transaction, never synthesize an entry.
                 if (options.completed) |completed| {
-                    if (completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0 or
-                        status.raft_applied_index < completed.applied_index or status.raft_term < completed.term)
-                        return error.IndexOwnerReceiptChanged;
+                    const report_cut: @import("../store_root_attestation.zig").ReportRequirement = .{ .raft = .{
+                        .term = completed.term,
+                        .index = completed.applied_index,
+                    } };
+                    if (completed.incarnation == 0 or !report_cut.satisfiedBy(status)) return error.IndexOwnerReceiptChanged;
                 }
                 if (cut) |position| {
                     if (status.raft_applied_index < position.raft.index or status.raft_term < position.raft.term) return error.IndexOwnerReceiptChanged;
@@ -104032,7 +104034,7 @@ test "SQL logical replication installation metadata worker discovers the exact c
         }
     };
     const source: Source = .{ .store = &restored };
-    const driver: CaptureWorker.Driver = .{ .ptr = &restored, .execute = Source.noOwner };
+    const driver: CaptureWorker.Driver = .{ .ptr = &restored, .methods = .{ .execute = Source.noOwner } };
     var cursor: ?installation.Address = null;
     try CaptureWorker.step(a, source, driver, &cursor, .{ .setting_admin = true });
     try std.testing.expectEqual(addr, cursor.?);

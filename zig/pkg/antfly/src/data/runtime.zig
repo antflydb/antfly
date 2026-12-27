@@ -15995,7 +15995,14 @@ pub const DataServer = struct {
         api_server_cfg.relational_maintenance_leadership = self.relationalMaintenanceLeadershipSource();
         api_server_cfg.sql_transaction_maintenance_concurrent = self.quepaxa_shards != null;
         if (comptime linked_storage) {
-            api_server_cfg.publication_capture_driver = .{ .ptr = self, .execute = signedPublicationCapture, .observe_capacity = signedPublicationCapacity, .observe_outbox = signedPublicationOutbox, .observe_terminal = signedPublicationTerminal, .collect = signedPublicationCollection, .read_page = readPublicationFeedPage };
+            api_server_cfg.publication_capture_driver = .{ .ptr = self, .methods = .{
+                .execute = signedPublicationCapture,
+                .observe_capacity = signedPublicationCapacity,
+                .observe_outbox = signedPublicationOutbox,
+                .observe_terminal = signedPublicationTerminal,
+                .collect = signedPublicationCollection,
+                .read_page = readPublicationFeedPage,
+            } };
             api_server_cfg.replication_snapshot_signer = .{ .ptr = self, .sign = signReplicationSnapshot };
             api_server_cfg.replication_receipt_driver = .{ .ptr = self, .observe = signedReplicationObservation };
         }
@@ -38332,6 +38339,15 @@ pub const DataServer = struct {
     fn awaitPublicationReport(self: *DataServer, scope: @import("../metadata/store_root_attestation.zig").RaftLocalScope, context: antfly.public_api.operation.RequestContext) !void {
         const remote = self.remote_metadata orelse return;
         const selection = try @import("antfly_local_sources").storage_db_root_signing_identity.rootSelectionForAttestedGeneration(scope.root_generation);
+        // Use the mounted manifest for readiness. The accepting catalog
+        // independently checks the current placement, signed configuration,
+        // prefix, reporter and root in its mutation transaction.
+        const requirement: @import("../metadata/store_root_attestation.zig").ReportRequirement = if (scope.quepaxa_prefix != null) blk: {
+            const host = self.quepaxa_shards orelse return error.ReadUnavailable;
+            const placement = host.mountedPlacementVersion(scope.group_id) orelse return error.ReadUnavailable;
+            const roster = host.publicVoters(scope.group_id, placement) orelse return error.ReadUnavailable;
+            break :blk .{ .quepaxa = antfly.metadata.table_manager.voterSetFingerprint(roster.nodes(), null) };
+        } else .{ .raft = .{ .term = scope.leader_term, .index = scope.completed_index } };
         var delay_ms: u32 = 1;
         while (true) {
             try context.ensureActive();
@@ -38344,7 +38360,7 @@ pub const DataServer = struct {
                 if (group.groups.len != 1 or group.runtimes.len != 1) break :ready false;
                 const status = group.groups[0];
                 const runtime = group.runtimes[0];
-                break :ready status.raft_applied_index >= scope.completed_index and status.raft_term >= scope.leader_term and
+                break :ready requirement.satisfiedBy(status) and
                     runtime.table_id == scope.namespace.table_id and runtime.lsm_root_generation == selection and runtime.source_authority != null;
             };
             if (covered) return;

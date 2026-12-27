@@ -89,6 +89,13 @@ background runtime. The attached session journal determines whether the
 host can advertise SQL command ownership. The local API, restore validation
 and capability negotiation all use the same restricted source.
 
+Both hosts bind scheduling and assignment capture together for catalog
+and restore work. [QuePaxa's hosted mount](quepaxa_hosted_catalog.zig) supplies
+the application callbacks separately from listener authentication. The
+shared issuer lookup checks metadata membership first, then resolves data
+gateway issuers through the store router. An unreachable metadata issuer
+cannot fall through to a gateway with the same node ID.
+
 During shutdown stop ingress, cancel and join the jobs that call back into
 the API, then drain the handler and sessions. Release storage owners only
 after the last job borrowing storage has finished.
@@ -103,6 +110,11 @@ remote provisioning and recovery.
 The [API recovery driver](../api/catalog_recovery.zig) advances logical
 publication, subscription apply and backup cohorts in separate queues. It
 passes the queue's cancellation, deadline and work token to the API kernel.
+[Publication routing](../api/publication_routing.zig) shares the request
+budget across owner lookup, capture, receipt collection and delivery.
+The destination validates the assignment. The catalog independently checks
+the signed store evidence against the placement before accepting progress.
+
 The [schema and index scheduler](catalog_publication.zig) and the recovery
 driver discard their scan positions when the assignment changes, including a
 return to the same node. [Restore dispatch](restore_dispatch.zig) opens the

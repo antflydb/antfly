@@ -61,7 +61,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 55 carries the producer work fence into the generated DAG source seal.
 // Version 56 carries incarnation-scoped privacy authority through status callbacks.
 // Version 57 carries an assigned catalog recovery step and the data router.
-pub const abi_version: u32 = 57;
+// Version 58 binds publication and restore callbacks to stable error codes.
+pub const abi_version: u32 = 58;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

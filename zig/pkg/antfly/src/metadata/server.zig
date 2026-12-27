@@ -298,25 +298,9 @@ pub const MetadataServer = struct {
             const backend_runtime = try svc.ensureBackendRuntime();
             var api_server_cfg = cfg.api_server_cfg;
             if (cdc_payload_store.files != null) api_server_cfg.pgwire_spool_store = service_cfg.cdc_payload_store;
-            api_server_cfg.restore_owner_progress_generation = &svc.restore_owner_progress_generation;
             if (api_server_cfg.session_executor == null) {
                 if (svc.raft.host.http_host.executor) |executor| api_server_cfg.configureDefaultSqlPeerTransport(executor.cfg);
             }
-            api_server_cfg.prepared_transaction_leadership = .{
-                .ptr = svc,
-                .vtable = &.{ .is_local_leader = struct {
-                    fn owns(raw: *anyopaque, group: u64) bool {
-                        const owner: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
-                        return group == owner.metadata_group_id and owner.localMetadataLeadershipTerm() != null;
-                    }
-                }.owns, .capture_metadata = struct {
-                    fn capture(raw: *anyopaque, group: u64, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
-                        const owner: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
-                        if (group != owner.metadata_group_id) return error.NotLeader;
-                        return owner.acquireCatalogWork(request);
-                    }
-                }.capture },
-            };
             api_server_cfg.shard_ops = if (owned_hosted_shard_ops) |ops| ops.adapter() else null;
             api_server_cfg.shard_db_adapter = owned_hosted_shard_db.?.adapter();
             api_server_cfg.raft_quarantine_admin = .{
@@ -324,16 +308,16 @@ pub const MetadataServer = struct {
                 .list_fn = listMetadataRaftQuarantinesForAdmin,
                 .resume_fn = resumeMetadataRaftQuarantineForAdmin,
             };
-            api_server_cfg.restore_execution_guard = .{
-                .ptr = svc,
-                .is_current = metadataRestoreLeadershipIsCurrent,
-                .capture = captureRestoreWork,
-            };
-
             const app = try hosted_catalog.Application.create(alloc, api_server_cfg, .{
                 .group = svc.metadata_group_id,
                 .root = replica_root_dir,
                 .storage = .colocated,
+                .workers = hosted_catalog.Workers.bind(svc, .{
+                    .owns = ownsCatalogWork,
+                    .capture = captureCatalogWork,
+                    .restore_current = metadataRestoreLeadershipIsCurrent,
+                    .restore_capture = captureRestoreWork,
+                }, &svc.restore_owner_progress_generation, null),
                 .catalog = catalog,
                 .data_router = data_router,
                 .session_router = metadataSessionRouter(svc),
@@ -984,6 +968,17 @@ const MetadataAdminMux = struct {
     }
 };
 
+fn ownsCatalogWork(ptr: *anyopaque, group: u64) bool {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    return group == svc.metadata_group_id and svc.localMetadataLeadershipTerm() != null;
+}
+
+fn captureCatalogWork(ptr: *anyopaque, group: u64, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    if (group != svc.metadata_group_id) return error.NotLeader;
+    return svc.acquireCatalogWork(request);
+}
+
 fn captureRestoreWork(ptr: *anyopaque, generation: u64) !api_operation.GroupWorkToken {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     const current = try svc.acquireCatalogWork(.{});
@@ -1127,12 +1122,7 @@ fn metadataSessionLocalNodeId(ptr: *anyopaque) u64 {
 }
 fn metadataSessionNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    for (svc.reallocation_protocol_peers) |peer| {
-        if (peer.node_id != node_id) continue;
-        if (peer.orchestration_url) |uri| if (uri.len != 0) return try alloc.dupe(u8, uri);
-        return null;
-    }
-    return metadataStoreRouterNodeBaseUri(ptr, alloc, node_id);
+    return hosted_catalog.issuerEndpoint(alloc, node_id, svc.reallocation_protocol_peers, null, metadataDataBearingStoreGroupRouter(svc));
 }
 fn metadataStoreRouterLocalNodeId(ptr: *anyopaque) u64 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));

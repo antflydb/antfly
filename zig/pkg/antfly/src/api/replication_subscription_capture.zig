@@ -576,7 +576,7 @@ pub const Capture = struct {
             return error.ReplicationCutoverAuthorityLost;
         const retained = try self.retainCompleted(authority);
         const expected = try Attestation.Snapshot.expected(self.held, retained.ready, 1, attempt, retained.page_chain);
-        const proof = try signer.sign(signer.ptr, self.allocator, expected, context);
+        const proof = try signer.proof(self.allocator, expected, context);
         try proof.verify(expected);
         try authority.check();
         return admission.seal(self.allocator, null, .{

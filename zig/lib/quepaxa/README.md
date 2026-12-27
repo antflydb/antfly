@@ -2764,7 +2764,7 @@ Both engines use committed store reports, schema progress, restore progress
 and job changes to wake waiting work. An indexed owner receipt signals
 progress only when it advances the plan. Replaying that receipt leaves the
 wait unchanged. A wakeup does not grant authority or reset failure backoff.
-[QuePaxa restore worker](../../pkg/antfly/src/metadata/quepaxa_restore_runtime.zig) ·
+[Hosted QuePaxa catalog](../../pkg/antfly/src/metadata/quepaxa_hosted_catalog.zig) ·
 [Restore job scheduling](../../pkg/antfly/src/api/restore_jobs.zig)
 
 A QuePaxa mixed native restore in the 108-scenario matrix remained

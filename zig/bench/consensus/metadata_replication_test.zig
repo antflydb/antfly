@@ -757,7 +757,7 @@ test "QuePaxa HTTP catalog recovers logical replication DDL and slot outcomes" {
             return error.UnexpectedPublicationOwner;
         }
     };
-    const driver: Worker.Driver = .{ .ptr = &second, .execute = NoOwners.execute };
+    const driver: Worker.Driver = .{ .ptr = &second, .methods = .{ .execute = NoOwners.execute } };
     const next_owner = try second.claimWork(old_owner.generation);
     const before_stale = try second.readCut();
     try std.testing.expectError(error.Forbidden, recovered_call(survivor.ptr, tmp, context, advance));
@@ -4305,7 +4305,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
         hosts[i] = try Server.Host.open(a, if (i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
         const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
-        servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials);
+        servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials, .control_only);
     }
     try dir.dir.symLink(io, "catalog-11", "catalog-alias", .{ .is_directory = true });
     const alias = try std.fmt.allocPrint(tmp, "{s}/catalog-alias", .{root});
@@ -5484,7 +5484,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         recovered_voter.peer.config.decoder_version = restore_decoder - 1;
     }
     const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
-    servers[0] = try Server.start(a, io, hosts[0].?, local, local, credentials);
+    servers[0] = try Server.start(a, io, hosts[0].?, local, local, credentials, .control_only);
     for (hosts) |host| {
         for (peers, servers) |peer, server| {
             try host.?.resolver.upsert(group, peer.node_id, &.{.{ .protocol = .http, .address = server.?.peer_listener.base_uri }});

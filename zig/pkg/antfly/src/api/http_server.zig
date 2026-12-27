@@ -6341,175 +6341,19 @@ pub const ApiHttpServer = struct {
     }
     const PublicationCaptureWorker = @import("logical_replication_capture_worker.zig");
 
-    fn routedPublicationCapture(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: PublicationCaptureWorker.Capture.Request, input: api_operation.RequestContext) !PublicationCaptureWorker.Receipt {
-        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        return self.routedPublicationOwnerControl(a, table, .capture, request, input);
-    }
-
-    fn routedPublicationCollection(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: PublicationCaptureWorker.Publisher.GcPermission, input: api_operation.RequestContext) !PublicationCaptureWorker.Proofs.CollectionReceipt {
-        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        return self.routedPublicationOwnerControl(a, table, .collection, request, input);
-    }
+    const publication_routes = @import("publication_routing.zig");
+    const ReplicationReceipts = @import("replication_source_apply_attestation.zig");
 
     pub fn routedPublicationOutboxPage(self: *ApiHttpServer, a: std.mem.Allocator, request: PublicationCaptureWorker.OutboxPageRequest, input: api_operation.RequestContext) ![]u8 {
-        if (!input.setting_admin) return error.Forbidden;
-        try request.access.validate();
-        try PublicationCaptureWorker.OutboxPage.validatePageWireBudget(request.max_bytes);
-        return self.routedPublicationOwnerControl(a, request.access.table_name, .outbox_page, request, input);
-    }
-
-    fn routedPublicationOwnerControl(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, comptime kind: PublicationCaptureWorker.OwnerOperation, request: anytype, input: api_operation.RequestContext) !kind.Result() {
-        const context = try input.platformDeadline();
-        try context.ensureActive();
-        const group = switch (kind) {
-            .capture => try PublicationCaptureWorker.ownerGroup(request),
-            .collection => request.debt.reference.group_id,
-            .outbox_page => request.access.reference.group_id,
-        };
-        if (self.cfg.deployment_mode == .standalone) {
-            if (kind != .capture) return error.UnsupportedOperation;
-            const driver = self.cfg.publication_capture_driver orelse return error.GroupLeaderUnavailable;
-            return driver.execute(driver.ptr, a, table, request, context);
-        }
-        var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const selected: table_router.HostedGroupRouter = self.cfg.catalog_worker_router orelse (self.cfg.session_router orelse fallback.router());
-        const router = selected.withBudget(.{
-            .clock = .{ .deadline_ns = context.deadline_ns, .cancellation = context.cancellation },
-        });
-        var route = (try table_router.resolveGroupRoute(a, self.catalogSource(), router, group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
-        defer route.deinit(a);
-        switch (route) {
-            .local => {
-                const driver = self.cfg.publication_capture_driver orelse return error.GroupLeaderUnavailable;
-                const execute = switch (kind) {
-                    .capture => driver.execute,
-                    .collection => driver.collect orelse return error.UnsupportedOperation,
-                    .outbox_page => driver.read_page orelse return error.UnsupportedOperation,
-                };
-                return execute(driver.ptr, a, table, request, context);
-            },
-            .remote => |remote| {
-                const owner: PublicationCaptureWorker.RemoteOwner = .{
-                    .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
-                    .secret = self.cfg.internal_service_secret,
-                    .issuer = self.cfg.internal_service_issuer,
-                };
-                return owner.call(a, remote.base_uri, group, table, kind, request, context);
-            },
-        }
+        return publication_routes.routedPublicationOutboxPage(self, a, request, input);
     }
 
     pub fn routedPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, comptime kind: PublicationCaptureWorker.ReceiptKind, request: anytype, input: api_operation.RequestContext) !kind.Result() {
-        const capacity = kind == .capacity;
-        const demand = if (capacity) request.demand else request;
-        if (demand.owner_group_id != fence.route.group_id) return error.IdentityNamespaceMismatch;
-        const context = try input.platformDeadline();
-        try context.ensureActive();
-        if (try self.quepaxaShardWorkerUri(a, fence, context)) |uri| {
-            defer a.free(uri);
-            return self.fetchPreparedPublicationReceipt(a, uri, table, kind, request, context);
-        }
-        var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const router = self.cfg.session_router orelse fallback.router();
-        var route = (try table_router.resolveCapturedGroupRoute(a, self.catalogSource(), router, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
-        defer route.deinit(a);
-        switch (route) {
-            .local => {
-                const driver = self.cfg.publication_capture_driver orelse return error.GroupLeaderUnavailable;
-                const observe = (switch (kind) {
-                    .capacity => driver.observe_capacity,
-                    .outbox => driver.observe_outbox,
-                    .terminal => driver.observe_terminal,
-                }) orelse return error.UnsupportedOperation;
-                return observe(driver.ptr, a, table, request, context);
-            },
-            .remote => |remote| return self.fetchPreparedPublicationReceipt(a, remote.base_uri, table, kind, request, context),
-        }
+        return publication_routes.routedPreparedPublicationReceipt(self, a, table, fence, kind, request, input);
     }
-
-    pub fn quepaxaShardWorkerUri(self: *ApiHttpServer, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, context: api_operation.RequestContext) !?[]const u8 {
-        const executor = self.cfg.session_executor orelse return null;
-        var snapshot = (try self.source.linearizableSnapshot(context)) orelse return null;
-        defer self.source.freeAdminSnapshot(&snapshot);
-        const owner: PublicationCaptureWorker.RemoteOwner = .{
-            .executor = executor,
-            .secret = self.cfg.internal_service_secret,
-            .issuer = self.cfg.internal_service_issuer,
-        };
-        return owner.shardOwner(a, &snapshot, fence.table_id, fence.route.group_id, context);
-    }
-
-    fn fetchPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, uri: []const u8, table: []const u8, comptime kind: PublicationCaptureWorker.ReceiptKind, request: anytype, context: api_operation.RequestContext) !kind.Result() {
-        const wire = PublicationCaptureWorker;
-        const capacity = kind == .capacity;
-        const group = if (capacity) request.demand.owner_group_id else request.owner_group_id;
-        var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-        const Cancellation = struct {
-            fn requested(raw: *const anyopaque) bool {
-                const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
-                return token.isCancelled();
-            }
-        };
-        var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
-        const now = platform_time.monotonicNs();
-        const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
-        if (remaining == 0) return error.DeadlineExceeded;
-        const timeout: u32 = @intCast(@min(wire.max_budget_ms, @max(@as(u64, 1), remaining / std.time.ns_per_ms)));
-        return client.fetchGroupControlReceipt(kind.Result(), uri, group, table, kind.suffix(), if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes, request, timeout, &cancellation);
-    }
-
-    const ReplicationReceipts = @import("replication_source_apply_attestation.zig");
 
     pub fn routedReplicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, request: ReplicationReceipts.Request, input: api_operation.RequestContext) !?ReplicationReceipts.Observation {
-        if (!input.setting_admin) return error.Forbidden;
-        try request.validate();
-        const permit = request.permit();
-        const namespace = fence.route.identity_namespace;
-        if (fence.route.execution != .replicated or permit.owner_group_id != fence.route.group_id or
-            permit.semantic.metadata_group != fence.metadata_group_id or permit.topology_epoch != fence.topology_epoch or
-            fence.metadata_incarnation == null or !std.mem.eql(u8, &permit.semantic.metadata_incarnation, &fence.metadata_incarnation.?) or
-            !permit.namespace.eql(.{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }))
-            return error.IdentityNamespaceMismatch;
-        const context = try input.platformDeadline();
-        if (try self.quepaxaShardWorkerUri(a, fence, context)) |uri| {
-            defer a.free(uri);
-            const observed = try self.fetchRemoteReplicationReceipt(a, uri, table, request, context);
-            if (observed) |receipt| try receipt.requireRequest(request);
-            return observed;
-        }
-        var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const router = self.cfg.session_router orelse fallback.router();
-        var route = (try table_router.resolveCapturedGroupRoute(a, self.catalogSource(), router, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
-        defer route.deinit(a);
-        const observed = switch (route) {
-            .local => blk: {
-                const driver = self.cfg.replication_receipt_driver orelse return error.GroupLeaderUnavailable;
-                break :blk try driver.observe(driver.ptr, a, table, request, context);
-            },
-            .remote => |remote| try self.fetchRemoteReplicationReceipt(a, remote.base_uri, table, request, context),
-        };
-        if (observed) |receipt| try receipt.requireRequest(request);
-        return observed;
-    }
-
-    fn fetchRemoteReplicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, uri: []const u8, table: []const u8, request: ReplicationReceipts.Request, context: api_operation.RequestContext) !?ReplicationReceipts.Observation {
-        var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-        const Cancellation = struct {
-            fn requested(raw: *const anyopaque) bool {
-                const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
-                return token.isCancelled();
-            }
-        };
-        var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
-        const limit = PublicationCaptureWorker.max_budget_ms;
-        const timeout = @min(limit, (try context.remainingTimeoutMs()) orelse limit);
-        return client.fetchGroupControlReceipt(?ReplicationReceipts.Observation, uri, request.permit().owner_group_id, table, ReplicationReceipts.route_suffix, ReplicationReceipts.max_request_bytes, request, timeout, &cancellation) catch |err| switch (err) {
-            error.InvalidLogicalCaptureControl => error.InvalidReplicationCutoverIntent,
-            error.LogicalCaptureControlChanged => error.ReplicationCutoverAuthorityLost,
-            else => err,
-        };
+        return publication_routes.routedReplicationReceipt(self, a, table, fence, request, input);
     }
 
     pub fn subscriptionSnapshotSigner(self: *ApiHttpServer) ?@import("replication_subscription_admission.zig").SnapshotSigningDriver {
@@ -6622,7 +6466,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn runPublicationCaptureOnce(self: *ApiHttpServer, context: api_operation.RequestContext) !void {
-        const driver: PublicationCaptureWorker.Driver = .{ .ptr = self, .execute = routedPublicationCapture, .collect = routedPublicationCollection };
+        const driver = publication_routes.coordinator(self);
         if (!self.publication_capture_mutex.tryLock()) return;
         defer self.publication_capture_mutex.unlock(self.embedding_provider_runtime.io);
         try self.publication_cursor.advance(self.alloc, self.source, driver, context);
@@ -6689,9 +6533,10 @@ pub const ApiHttpServer = struct {
             self.setSubscriptionWork(null);
         }
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
-        if (self.mutationBackgroundExecutionPermitted() and
-            (!self.cfg.session_maintenance_local_only or self.permitPublicationCoordinator()))
-        {
+        // The hosted scheduler owns distributed recovery. A data gateway
+        // retains its own sessions but has no catalog assignment to scan or
+        // reconcile another host's backup jobs.
+        if (self.cfg.deployment_mode == .standalone and self.mutationBackgroundExecutionPermitted()) {
             self.recoverBackupCohortSlice(try self.backupCohortContext()) catch |err| switch (err) {
                 error.UnsupportedOperation, error.Canceled, error.DeadlineExceeded => {},
                 else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
@@ -7031,12 +6876,10 @@ pub const ApiHttpServer = struct {
             if (definition.native_service != .memory or definition.table_id != owner_range.table_id) return;
         } else if (self.cfg.deployment_mode != .standalone or !std.mem.startsWith(u8, table.name, "memory_")) return;
         if (self.cfg.relational_maintenance_leadership) |leadership| {
-            if (leadership.vtable.replicated_work) |capture| {
-                switch (try capture(leadership.ptr, owner_range.group_id, work_context)) {
-                    .unavailable => return,
-                    .owned => |token| deadline.authority = .{ .table_id = table.table_id, .group_id = owner_range.group_id, .token = token },
-                    .fallback => {},
-                }
+            switch (try leadership.replicatedWork(owner_range.group_id, work_context)) {
+                .unavailable => return,
+                .owned => |token| deadline.authority = .{ .table_id = table.table_id, .group_id = owner_range.group_id, .token = token },
+                .fallback => {},
             }
         }
         deadline.checkAt(platform_time.monotonicNs()) catch |err| switch (err) {
@@ -7075,8 +6918,8 @@ pub const ApiHttpServer = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try self.checkAt(platform_time.monotonicNs());
             const source = self.server.cfg.relational_maintenance_leadership orelse return error.NotLeader;
-            const publish = source.vtable.commit_owned_transaction orelse return error.NotLeader;
-            return publish(source.ptr, a, self.authority orelse return error.NotLeader, tables, sync_level, context);
+            if (source.vtable.commit_owned_transaction == null) return error.NotLeader;
+            return source.commitOwned(a, self.authority orelse return error.NotLeader, tables, sync_level, context);
         }
         fn beginProcessing(self: *@This(), now: u64) u64 {
             const inference_end = now +| inference_ns;
@@ -7240,8 +7083,7 @@ pub const ApiHttpServer = struct {
 
         fn commit(ptr: *anyopaque, a: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const publish = self.source.vtable.commit_owned_transaction orelse return error.ShardWorkChanged;
-            return publish(self.source.ptr, a, self.owner, tables, sync_level, .{ .cancellation = cancellation });
+            return self.source.commitOwned(a, self.owner, tables, sync_level, .{ .cancellation = cancellation });
         }
     };
 
@@ -7391,8 +7233,7 @@ pub const ApiHttpServer = struct {
             routed.owner_group_id = owner.group_id;
             const publish = if (authority) |token| owned: {
                 const source = scheduler orelse return error.ShardWorkChanged;
-                const publish_owned = source.vtable.publish_generation_gc orelse return error.ShardWorkChanged;
-                break :owned publish_owned(source.ptr, self.alloc, table.name, routed, token, .{
+                break :owned source.publishGc(self.alloc, table.name, routed, token, .{
                     .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
                 });
             } else fallback: {
@@ -16185,14 +16026,17 @@ pub const ApiHttpServer = struct {
     /// Scan one durable record per pass. Discovery after a cold restart
     /// does not depend on process-local repository registrations.
     fn recoverBackupCohortSlice(self: *ApiHttpServer, request: api_operation.RequestContext) !void {
-        try request.ensureActive();
+        var context = try self.boundedBackupRequest(request);
+        if (self.cfg.deployment_mode != .standalone) {
+            _ = try (catalog_recovery.Task{ .kind = .backup_cohort, .context = context }).assignment(self.cfg.prepared_transaction_group_id);
+        }
         if (!std.meta.eql(self.backup_cohort_recovery_work, request.metadata_work)) {
             self.backup_cohort_recovery_cursor_len = 0;
             self.backup_cohort_recovery_work = request.metadata_work;
         }
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted()) return;
         if (self.source.vtable.list_backup_cohorts == null) return;
-        const records = try self.source.listBackupCohorts(self.alloc, if (self.backup_cohort_recovery_cursor_len == 0) null else self.backup_cohort_recovery_cursor[0..self.backup_cohort_recovery_cursor_len], 1, try self.backupCohortContext());
+        const records = try self.source.listBackupCohorts(self.alloc, if (self.backup_cohort_recovery_cursor_len == 0) null else self.backup_cohort_recovery_cursor[0..self.backup_cohort_recovery_cursor_len], 1, context);
         defer {
             for (records) |entry| {
                 self.alloc.free(entry.key);
@@ -16213,7 +16057,7 @@ pub const ApiHttpServer = struct {
         if (parsed.value.terminal() or parsed.value.attempt_id.len == 0) return;
         var location = try backups_api.openBackupLocationWithOptions(self.alloc, parsed.value.location, .{ .secret_store = self.cfg.secret_store, .node_config = self.cfg.node_config, .connection = parsed.value.connection, .required_capability = "backup.write", .network_io = self.sharedApiNetworkIo(), .filesystem_io = self.sharedApiFilesystemIo() });
         defer location.deinit(self.alloc);
-        var context = try self.boundedBackupRequest(request);
+        try context.ensureActive();
         if (context.metadata_work != null and !try self.bindPublicationWork(&context)) return error.NotLeader;
         var authority = BackupAuthorityControl{ .server = self, .upstream = context.cancellation, .term = self.restore_leadership_term.load(.acquire) };
         try self.reconcileBackupCohortInContext(self.backupLocationIo(&location) orelse return error.BackgroundRuntimeUnavailable, &location, parsed.value.attempt_id, authority.bind(context), null);
@@ -26495,7 +26339,7 @@ pub const ApiHttpServer = struct {
     const RestoreDonorFence = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence;
     const ShardWork = @import("../metadata/quepaxa_shard_work.zig");
 
-    fn internalDataClient(self: *ApiHttpServer, alloc: std.mem.Allocator) !@import("http_client.zig").ApiHttpClient {
+    pub fn internalDataClient(self: *ApiHttpServer, alloc: std.mem.Allocator) !@import("http_client.zig").ApiHttpClient {
         var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
         _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
         return client;
@@ -33604,7 +33448,7 @@ pub const ApiHttpServer = struct {
             return;
         }
         const owner: ?api_operation.GroupWorkToken = if (self.cfg.restore_execution_guard) |guard|
-            if (guard.capture) |capture| try capture(guard.ptr, generation) else null
+            try guard.acquire(generation)
         else
             null;
         const begin = (try self.restore_job_store.beginAttempt(
@@ -55788,6 +55632,36 @@ test "api session maintenance skips revoked catalog wakeups and resumes on the c
     try server.scheduleSessionMaintenance();
     try std.testing.expect(server.last_session_cleanup_ns.load(.acquire) != 0);
     try std.testing.expect(server.last_session_lease_renew_ns.load(.acquire) != 0);
+}
+
+test "catalog recovery binds backup discovery to the scheduled context and never runs on a gateway" {
+    const token: api_operation.GroupWorkToken = .{ .group = 7, .node = 1, .generation = 2, .incarnation = @splat(4), .engine = .quepaxa };
+    const Fixture = struct {
+        calls: usize = 0,
+        deadline: u64,
+        fn list(ptr: *anyopaque, a: std.mem.Allocator, _: ?[]const u8, _: usize, request: api_operation.RequestContext) ![]@import("antfly_local_sources").storage_docstore.OwnedKVPair {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(request.setting_admin);
+            try std.testing.expectEqualDeep(token, request.metadata_work.?);
+            try std.testing.expect(request.deadline_ns.? <= self.deadline);
+            self.calls += 1;
+            return a.alloc(@import("antfly_local_sources").storage_docstore.OwnedKVPair, 0);
+        }
+    };
+    var fixture = Fixture{ .deadline = platform_time.monotonicNs() + std.time.ns_per_s };
+    var server = ApiHttpServer.init(std.testing.allocator, .{
+        .deployment_mode = .distributed,
+        .prepared_transaction_group_id = 7,
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .list_backup_cohorts = Fixture.list } }, null, null);
+    defer server.deinit();
+    var request = api_operation.RequestContext{ .deadline_ns = fixture.deadline };
+    try std.testing.expectError(error.Forbidden, server.recoverBackupCohortSlice(request));
+    request.setting_admin = true;
+    try std.testing.expectError(error.NotLeader, server.recoverBackupCohortSlice(request));
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    request.metadata_work = token;
+    try server.recoverBackupCohortSlice(request);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
 test "api session maintenance fences publication and resets subscription state across terms" {

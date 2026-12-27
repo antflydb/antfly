@@ -64,9 +64,11 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
     return lock;
 }
 
-pub const RestorePort = struct {
-    recovery: ?@import("../api/catalog_recovery.zig").Driver = null,
-    catalog_features: u32 = @import("catalog_capabilities.zig").hosted(false),
+/// The production mount installs all application callbacks together.
+pub const HostedPort = struct {
+    recovery: @import("../api/catalog_recovery.zig").Driver,
+    catalog_features: u32,
+    secret_store: ?*@import("antfly_local_sources").common_secrets.FileStore,
     native_recovery: @import("query_population_job.zig").Port,
     ptr: *anyopaque,
     register: *const fn (*anyopaque, *httpx.Server) anyerror!void,
@@ -75,35 +77,16 @@ pub const RestorePort = struct {
     require_current: *const fn (*anyopaque) anyerror!void,
 };
 
+pub const Mount = union(enum) {
+    control_only,
+    hosted: HostedPort,
+};
+
 pub const ServiceAuth = struct {
     primary: auth.Config,
     verification_secret: ?[]const u8 = null,
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,
-
-    restore: ?RestorePort = null,
-    secret_store: ?*@import("antfly_local_sources").common_secrets.FileStore = null,
-
-    fn enforce(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
-        return admission.handle(self, ctx, next);
-    }
-
-    pub fn hasPublicCatalog(self: *ServiceAuth) bool {
-        return self.restore != null;
-    }
-
-    pub fn readError(_: *ServiceAuth, err: anyerror) anyerror {
-        return catalog_http.readAvailabilityError(err);
-    }
-
-    pub fn admitWorker(self: *ServiceAuth, worker: admission.Worker) !admission.Handling {
-        const mounted = self.restore orelse return .unavailable;
-        if (!mounted.available(mounted.ptr)) return .unavailable;
-        // A scheduler bit can outlive the quorum that granted it. Polling
-        // a local job or pinning its input requires a current assignment.
-        if (worker == .restore) try mounted.require_current(mounted.ptr);
-        return .local;
-    }
 
     pub fn internalRequest(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
         const path = ctx.request.uri.path;
@@ -146,13 +129,43 @@ pub fn Server(comptime voters: usize) type {
         admin_listener: httpx.ListenerTask,
         peer_listener: PeerListener,
         service_auth: ServiceAuth,
+        application: ?HostedPort,
         ranked_gate: ?*ranked.Gate = null,
         ready: std.atomic.Value(bool) = .init(false),
         stopping: std.atomic.Value(bool) = .init(false),
         wal_recovery_required: std.atomic.Value(bool) = .init(false),
         work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
 
-        pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
+        fn enforce(self: *Self, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
+            return admission.handle(self, ctx, next);
+        }
+
+        pub fn hasPublicCatalog(self: *Self) bool {
+            return self.application != null;
+        }
+
+        pub fn readError(_: *Self, err: anyerror) anyerror {
+            return catalog_http.readAvailabilityError(err);
+        }
+
+        pub fn admitWorker(self: *Self, worker: admission.Worker) !admission.Handling {
+            const mounted = self.application orelse return .unavailable;
+            if (!mounted.available(mounted.ptr)) return .unavailable;
+            // A scheduler bit can outlive the quorum that granted it. Polling
+            // a local job or pinning its input requires a current assignment.
+            if (worker == .restore) try mounted.require_current(mounted.ptr);
+            return .local;
+        }
+
+        pub fn internalRequest(self: *Self, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
+            return self.service_auth.internalRequest(ctx, next);
+        }
+
+        pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth, mount: Mount) !*Self {
+            const application: ?HostedPort = switch (mount) {
+                .control_only => null,
+                .hosted => |port| port,
+            };
             try auth.validateRuntimeConfig(credentials.primary.secret, credentials.verification_secret, credentials.primary.issuer);
             try auth.validateCredentialIsolation(credentials.primary.secret, credentials.setting_authority_secret);
             try auth.validateCredentialIsolation(credentials.verification_secret, credentials.setting_authority_secret);
@@ -178,7 +191,7 @@ pub fn Server(comptime voters: usize) type {
                 .alloc = a,
                 .host = host,
                 .admin = routes.MetadataHttpServer.init(a, .{
-                    .secret_store = credentials.secret_store,
+                    .secret_store = if (application) |app| app.secret_store else null,
                     .setting_authority_secret = credentials.setting_authority_secret,
                     .setting_authority_issuer = credentials.setting_authority_issuer,
                 }, catalog_http.adminSource(&host.voter.catalog)),
@@ -191,6 +204,7 @@ pub fn Server(comptime voters: usize) type {
                 .admin_listener = undefined,
                 .peer_listener = undefined,
                 .service_auth = credentials,
+                .application = application,
             };
             errdefer self.admin.deinit();
             errdefer self.http_server.deinit();
@@ -199,21 +213,19 @@ pub fn Server(comptime voters: usize) type {
             errdefer self.routing_watch.detach(catalog.store);
             catalog.routing_watch = &self.routing_watch;
             errdefer catalog.routing_watch = null;
-            try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
+            try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", self, enforce));
             try self.http_server.post("/internal/v1/catalog/recovery-cut", httpx.Handler.bind(self, recoveryCut));
             try self.http_server.get("/internal/v1/catalog/journal-counters", httpx.Handler.bind(self, journalCounters));
             if (gate != null) try self.http_server.post("/internal/v1/catalog/ranked-sql", httpx.Handler.bind(self, rankedControl));
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
             try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
-            if (credentials.restore) |restore| {
-                self.admin.native_recovery = restore.native_recovery;
-            }
-            self.admin.catalog_features = if (credentials.restore) |restore| restore.catalog_features else @import("catalog_capabilities.zig").hosted(false);
+            if (application) |app| self.admin.native_recovery = app.native_recovery;
+            self.admin.catalog_features = if (application) |app| app.catalog_features else @import("catalog_capabilities.zig").hosted(false);
             self.admin.pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog);
             self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
             try self.admin.registerCatalogRoutes(&self.http_server);
-            if (credentials.restore) |restore| try restore.register(restore.ptr, &self.http_server);
+            if (application) |app| try app.register(app.ptr, &self.http_server);
             self.peer_listener = try PeerListener.startBounded(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes, routes.catalog_handler_stack_size);
             errdefer self.peer_listener.deinitWithTimeout(0) catch {};
             self.admin_listener = httpx.ListenerTask.init(&self.http_server);
@@ -361,8 +373,7 @@ pub fn Server(comptime voters: usize) type {
         }
 
         pub fn runWorkOwnership(self: *Self, io: std.Io) void {
-            const restore = self.service_auth.restore;
-            defer if (restore) |worker| worker.update(worker.ptr, null, &self.stopping);
+            defer if (self.application) |worker| worker.update(worker.ptr, null, &self.stopping);
             var assignment: ?WorkToken = null;
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
@@ -376,7 +387,7 @@ pub fn Server(comptime voters: usize) type {
                     last_error = err;
                     break :owner null;
                 };
-                if (restore) |worker| worker.update(worker.ptr, owner, &self.stopping);
+                if (self.application) |worker| worker.update(worker.ptr, owner, &self.stopping);
                 if (owner) |token| {
                     if (assignment == null or !std.meta.eql(assignment.?, token)) {
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
@@ -392,7 +403,7 @@ pub fn Server(comptime voters: usize) type {
 
         pub fn runCatalogMaintenance(self: *Self, io: std.Io, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane, owner_id: u64) void {
             var host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
-            if (self.service_auth.restore) |worker| host.recovery = worker.recovery;
+            if (self.application) |app| host.recovery = app.recovery;
             var control: maintenance.Control = .{};
             var background: maintenance.Background(@TypeOf(host)) = .{};
             defer jobs.closeOwner(owner_id);
