@@ -13359,11 +13359,11 @@ def test_mounted_inventory_requires_a_verifier_for_every_retained_format(tmp_pat
     for fmt in RETAINED_FORMATS:
         pins = evidence.SnapshotPaths()
         item = dict(format=fmt, path="copy", envelope="key", sha256="ab" * 32)
-        if fmt == "auth_seed":
+        if fmt in ("auth_seed", "metadata_seed"):
             item["generation"] = "ha-1"
         pins.register(tmp_path, item, dict(wrappers=[]))
-        if fmt == "auth_seed":
-            assert pins.auth_seeds == {tmp_path / "copy": "ha-1"}
+        if fmt in ("auth_seed", "metadata_seed"):
+            assert pins.standby_seeds == {tmp_path / "copy": (fmt, "ha-1")}
         assert fmt == "directory_key" or any(
             (pins.checkpoints, pins.payloads, pins.trees)
         ), fmt
@@ -20219,19 +20219,24 @@ def test_tenant_reads_exact_preflight_generation(
         "size",
     ],
 )
+@pytest.mark.parametrize("metadata", [False, True])
 def test_standby_auth_retirement_requires_pinned_generation(
-    backup_plan, tmp_path, fault
+    backup_plan, tmp_path, fault, metadata
 ):
+    fmt = "metadata_seed" if metadata else "auth_seed"
+    validated = "metadata_validated" if metadata else "credentials_validated"
     plan, reports, _, _, _, publish, now = backup_plan
     entry = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
     entry.update(
         id="standby", report="standby.json", inventory="standby.inventory.json"
     )
     entry["scope"] = {"directory_envelope_roots": [], "repository_roots": []}
-    item = dict(
-        ref="seed", format="auth_seed", generation="ha-1", topology_sha256="8f" * 32
+    item = dict(ref="seed", format=fmt, generation="ha-1", topology_sha256="8f" * 32)
+    seed = (
+        tmp_path.resolve()
+        / "generations/ha-1/content"
+        / ("standalone-metadata.afe" if metadata else "auth/auth-seed.afe")
     )
-    seed = tmp_path.resolve() / "generations/ha-1/content/auth/auth-seed.afe"
     inventory = tmp_path / entry["inventory"]
     digest = "71" * 32
     inventory.write_text(
@@ -20248,20 +20253,22 @@ def test_standby_auth_retirement_requires_pinned_generation(
         object_id="ab" * 16,
         size_bytes=256,
         payload_bytes=100,
-        credentials_validated=True,
         wrapping_key_id="previous",
         archive_cipher="aes256-gcm",
         envelope_cipher="aes256-gcm",
         status="verified_other_key",
     )
+    row[validated] = True
+    if metadata:
+        row["manifest_bytes"] = 8
     if fault == "generation":
         row["generation"] = "ha-2"
     elif fault == "topology":
         row["topology_sha256"] = "ab" * 32
     elif fault == "unchecked_credentials":
-        row["credentials_validated"] = 1
+        row[validated] = 1
     elif fault == "missing_validation":
-        del row["credentials_validated"]
+        del row[validated]
     elif fault == "omitted_topology":
         del row["topology_sha256"]
     elif fault == "size":
@@ -20275,7 +20282,9 @@ def test_standby_auth_retirement_requires_pinned_generation(
             cipher="aes256-gcm",
             role="backup_stream",
             recovery="restore_and_read",
-            scope="antfly/standby/auth-seed/v1",
+            scope="antfly/standby/metadata-seed/v1"
+            if metadata
+            else "antfly/standby/auth-seed/v1",
             member=hashlib.sha256(row["generation"].encode()).hexdigest(),
         )
     audit = deepcopy(reports["local"])
@@ -20300,5 +20309,5 @@ def test_standby_auth_retirement_requires_pinned_generation(
     assert result["fleet"]["backup_recovery"]["copy_count"] == 2
     previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
     assert previous["dependencies"] == [
-        {"scope_id": "standby", "ref": "seed", "format": "auth_seed"}
+        {"scope_id": "standby", "ref": "seed", "format": fmt}
     ]

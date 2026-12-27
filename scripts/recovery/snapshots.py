@@ -25,7 +25,15 @@ from itertools import chain
 from pathlib import Path
 
 from recovery import managed_generations
-from recovery.standby_inventory import credential_member
+from recovery.standby_inventory import (
+    PLAINTEXT_METADATA,
+    SEED_NAMES,
+    TOPOLOGY,
+    conflicting_metadata,
+    credential_member,
+    verify_historical_metadata,
+)
+from recovery.standby_seed import SEEDS
 from recovery.archives import repository_member_digest
 from recovery.index_controls import (
     WAL_CONTROLS,
@@ -223,7 +231,7 @@ PAYLOAD_FILES = (
     - {"directory_key", "directory_primary_checkpoint", "directory_index_checkpoint"}
 ) | {
     "afe",
-    "auth_seed",
+    *SEEDS,
     "managed_afe",
     NATIVE_PRIMARY_AFE_FORMAT,
     "aflite",
@@ -467,7 +475,7 @@ class SnapshotPaths:
         self.envelopes = {}
         self.payloads = {}
         self.namespaces = {}
-        self.auth_seeds = {}
+        self.standby_seeds = {}
         self.voter_wals = {}
         self.raft_snapshots = {}
         self.vectors = VectorInventory()
@@ -504,7 +512,7 @@ class SnapshotPaths:
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
             (self.trees, inventory.trees),
-            (self.auth_seeds, inventory.auth_seeds),
+            (self.standby_seeds, inventory.standby_seeds),
             (self.voter_wals, inventory.voter_wals),
             (self.raft_snapshots, inventory.raft_snapshots),
             (self.namespaces, inventory.namespaces),
@@ -717,14 +725,12 @@ class SnapshotPaths:
                 (wrapper["content_sha256"] for wrapper in audit["wrappers"]),
             )
         elif item["format"] in PAYLOAD_FILES or item["format"] == "lake_cache_key":
-            if item["format"] == "auth_seed":
-                if (
-                    self.auth_seeds.setdefault(path, item["generation"])
-                    != item["generation"]
-                ):
+            if item["format"] in SEEDS:
+                identity = item["format"], item["generation"]
+                if self.standby_seeds.setdefault(path, identity) != identity:
                     raise ValueError("conflicting mounted standby generations")
                 if "topology_sha256" in item:
-                    topology = path.parent.parent / "TOPOLOGY.json"
+                    topology = SEEDS[item["format"]].content(path) / TOPOLOGY
                     digest = item["topology_sha256"]
                     if self.payloads.setdefault(topology, digest) != digest:
                         raise ValueError("conflicting mounted standby topology")
@@ -921,6 +927,7 @@ def verify_mounted_files(
     # Retained snapshots and immutable index runs can have many names.
     # Bound digest reuse to this scan and retain no file data or descriptors.
     linked_digests = OrderedDict()
+    historical_metadata = []
     inventory = inventory or SnapshotPaths()
     inventory.vectors.validate()
     payloads = inventory.payloads
@@ -952,8 +959,16 @@ def verify_mounted_files(
             and observed[parent][0] != generation[0]
         ):
             raise ValueError("restored snapshot crosses filesystem boundary")
-        if credential_member(path) and (
-            path.name == "auth-seed.json" or path not in inventory.auth_seeds
+        if path.name.casefold() == PLAINTEXT_METADATA:
+            historical_metadata.append(path)
+        if (
+            conflicting_metadata(path, inventory.standby_seeds)
+            or credential_member(path)
+            and (
+                path not in inventory.standby_seeds
+                or inventory.standby_seeds[path][0] != SEED_NAMES.get(path.name)
+                or info.st_nlink != 1
+            )
         ):
             raise ValueError("unlisted mounted standby credentials")
         if parent in inventory.namespaces:
@@ -1098,6 +1113,7 @@ def verify_mounted_files(
             if aggregate is not None:
                 aggregate.observe(path, info.st_size, digest)
     checkpoints.verify()
+    verify_historical_metadata(historical_metadata, observed)
     inventory.verify_generations(observed)
     scan.idle_locks = managed_generations.check_managed_generations(
         observed, inventory.managed_receipts

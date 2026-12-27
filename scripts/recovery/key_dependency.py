@@ -20,7 +20,9 @@ import re
 from dataclasses import asdict, dataclass, fields
 
 from .quepaxa import require_generation_selector
+from .standby_seed import SEEDS
 from .replica_directories import (
+    STANDALONE_METADATA_OWNER,
     WORKFLOW_ROLES,
     workflow_owner,
     group_projection,
@@ -456,7 +458,10 @@ class EnvelopeDependency:
         if (
             (
                 isinstance(owner, str)
-                and owner.startswith(PRIMARY_DIRECTORY_OWNER_PREFIXES)
+                and (
+                    owner == STANDALONE_METADATA_OWNER
+                    or owner.startswith(PRIMARY_DIRECTORY_OWNER_PREFIXES)
+                )
             )
             or directory.rsplit("/", 1)[-1] in WORKFLOW_ROLES
             or directory == "wal"
@@ -548,7 +553,7 @@ class EnvelopeDependency:
             if required or fmt in (
                 "directory_source_artifact",
                 "workflow_artifacts",
-                "auth_seed",
+                *SEEDS,
             ):
                 raise ValueError("missing required native key dependency")
             return None
@@ -636,11 +641,11 @@ class EnvelopeDependency:
                 if not valid_name(session) or (owner is not None and owner != session):
                     raise ValueError("invalid workflow session owner")
                 member = workflow_owner(session, "document")
-        elif fmt == "auth_seed":
+        elif fmt in SEEDS:
             generation = row.get("generation")
             if not valid_name(generation):
-                raise ValueError("invalid standby auth generation")
-            scope, role = "antfly/standby/auth-seed/v1", "backup_stream"
+                raise ValueError("invalid standby seed generation")
+            scope, role = SEEDS[fmt].scope, "backup_stream"
             recovery = "restore_and_read"
             member = hashlib.sha256(generation.encode()).hexdigest()
         elif fmt == "lake_cache_key":
@@ -1237,7 +1242,7 @@ SINGLE_ENVELOPES = frozenset(
         "aflite",
         "managed_afe",
         "lake_cache_key",
-        "auth_seed",
+        *SEEDS,
         "raft_snapshot",
     }
 )

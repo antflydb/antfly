@@ -161,7 +161,7 @@ from recovery.replica_envelopes import (
     conflicting_mounts,
     retained_only,
 )
-from recovery.replica_directories import live_table_root
+from recovery.replica_directories import STANDALONE_METADATA_OWNER, live_table_root
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
     check_voter_controls,
@@ -213,6 +213,7 @@ from recovery.rolling import (
     digest as checkpoint_digest,
 )
 from recovery import managed_generations
+from recovery.standby_seed import SEEDS
 from recovery.snapshots import (
     EBS,
     GCP_DISK,
@@ -1548,11 +1549,14 @@ def match_report(entry, report, start, end, now, fleet):
             raise ValueError("managed directory coverage requires a pinned inventory")
         if "inventory" not in entry and any(
             copy.get("format")
-            in (LAKE_CACHE_FORMAT, "directory_source_artifact", "auth_seed")
+            in (LAKE_CACHE_FORMAT, "directory_source_artifact", *SEEDS)
             or (
                 copy.get("format") == "directory_key"
                 and isinstance(copy.get("key_dependency"), dict)
-                and auth_root_id(copy["key_dependency"].get("member")) is not None
+                and (
+                    auth_root_id(copy["key_dependency"].get("member")) is not None
+                    or copy["key_dependency"].get("member") == STANDALONE_METADATA_OWNER
+                )
             )
             or "quepaxa_history" in copy
             or "quepaxa_generation" in copy
@@ -1615,7 +1619,7 @@ def match_local_artifact(item, row):
             "fenced",
         ):
             raise ValueError("invalid retained selection phase")
-    elif fmt == "auth_seed":
+    elif fmt in SEEDS:
         fields = ("generation",)
         if ("topology_sha256" in item) != ("topology_sha256" in row):
             raise ValueError("missing or unexpected standby topology binding")

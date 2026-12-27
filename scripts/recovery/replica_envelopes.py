@@ -24,7 +24,11 @@ import re
 from .authority import pin_file, read_bytes
 from .evidence import string_set, unique_fields
 from .generations import current_generations
-from .replica_directories import PRIVATE_HANDOFF_DIRS, replica_table_path
+from .replica_directories import (
+    PRIVATE_HANDOFF_DIRS,
+    STANDALONE_METADATA_OWNER,
+    replica_table_path,
+)
 
 
 MAX_REGISTER_BYTES = 32 * 1024 * 1024
@@ -40,9 +44,11 @@ def add_arguments(parser):
 
 
 def retained_only(copy, path):
-    """Neither an operator journal nor a private generation can attest a live voter."""
-    return "managed_checkpoint_journal" in copy or not PRIVATE_HANDOFF_DIRS.isdisjoint(
-        path.parts
+    """Non-voter stores and private generations cannot attest a live voter."""
+    return (
+        copy.get("owner") == STANDALONE_METADATA_OWNER
+        or "managed_checkpoint_journal" in copy
+        or not PRIVATE_HANDOFF_DIRS.isdisjoint(path.parts)
     )
 
 

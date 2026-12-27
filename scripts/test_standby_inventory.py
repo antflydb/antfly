@@ -15,11 +15,21 @@
 
 import hashlib
 import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as local
-from recovery.standby_inventory import discover
+from recovery.replica_directories import STANDALONE_METADATA_OWNER, raft_catalog_targets
+from recovery.replica_envelopes import EnvelopeRegister, retained_only
+from recovery.standby_inventory import (
+    _check_catalog_checkpoint,
+    discover,
+    main,
+    standalone_directory,
+)
 
 
 def capture(root, generation, *, auth=True):
@@ -200,3 +210,342 @@ def test_pending_gc_generation_is_never_an_inventory_identity(captures):
     capture(root, ".gc-stale")
     with pytest.raises(ValueError, match="invalid standby capture generation"):
         discover(root, {})
+
+
+def capture_metadata(root, generation, *, auth=True, plaintext=False):
+    content = capture(root, generation, auth=auth).parents[1]
+    name = "standalone-metadata.bin" if plaintext else "standalone-metadata.afe"
+    seed = content / name
+    seed.write_bytes(b"AFMCHK01" if plaintext else b"encrypted metadata")
+    topology = content / "TOPOLOGY.json"
+    doc = json.loads(topology.read_text())
+    doc["standalone_metadata"] = dict(
+        path=name,
+        size_bytes=seed.stat().st_size,
+        sha256=hashlib.sha256(seed.read_bytes()).hexdigest(),
+    )
+    if not plaintext:
+        doc["catalog"] = {
+            "system_catalog": {},
+            "native_checkpoint": {
+                "size_bytes": seed.stat().st_size,
+                "sha256": list(hashlib.sha256(seed.read_bytes()).digest()),
+            },
+        }
+    topology.write_text(json.dumps(doc))
+    return seed
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "orphan", "size", "digest", "bool", "no_system", "old"]
+)
+def test_captured_metadata_requires_the_same_catalog_cut(tmp_path, fault):
+    root = tmp_path.resolve() / "ha"
+    seed = capture_metadata(root, "snapshot", auth=False)
+    topology = seed.parent / "TOPOLOGY.json"
+    doc = json.loads(topology.read_bytes())
+    pointer = doc["catalog"]["native_checkpoint"]
+    if fault == "missing":
+        del doc["catalog"]["native_checkpoint"]
+    elif fault == "orphan":
+        del doc["standalone_metadata"]
+        seed.unlink()
+    elif fault == "size":
+        pointer["size_bytes"] += 1
+    elif fault == "digest":
+        pointer["sha256"][0] ^= 1
+    elif fault == "bool":
+        pointer["sha256"][0] = True
+    elif fault == "no_system":
+        del doc["catalog"]["system_catalog"]
+    else:
+        doc["format_version"] = 3
+    topology.write_text(json.dumps(doc))
+    with pytest.raises(ValueError):
+        discover(root, {})
+
+
+def test_native_digest_uses_the_encoded_byte_length():
+    digest = "é" * 16
+    metadata = dict(size_bytes=42, sha256=digest.encode().hex())
+    pin = dict(size_bytes=42, sha256=digest)
+    doc = {"catalog": {"system_catalog": {}, "native_checkpoint": pin}}
+    _check_catalog_checkpoint(doc, metadata)
+    pin["sha256"] += "a"
+    with pytest.raises(ValueError):
+        _check_catalog_checkpoint(doc, metadata)
+
+
+@pytest.mark.parametrize("auth", [True, False])
+def test_metadata_and_credential_seeds_share_one_topology(
+    tmp_path, monkeypatch, capsys, auth
+):
+    root = tmp_path.resolve() / "ha"
+    seed = capture_metadata(root, "snapshot", auth=auth)
+    monkeypatch.setattr(sys, "argv", ["standby_inventory", str(root)])
+    main()
+    raw = capsys.readouterr().out
+    pins = {}
+    copies = local.inventory(raw, mount_pins=pins)
+    assert copies == fleet.local_inventory(raw)
+    assert [e["ref"] for e in copies] == (["standby/snapshot"] if auth else []) + [
+        "standby/snapshot/metadata"
+    ]
+    assert len({e["topology_sha256"] for e in copies}) == 1
+    assert seed in pins and seed.parent / "TOPOLOGY.json" in pins
+    paths = fleet.SnapshotPaths()
+    for row in copies:
+        paths.register(root, row, {})
+    mounted = ({root: "mount"}, {"mount"}, {})
+    assert (
+        fleet.verify_mounted_files(*mounted, inventory=paths)["verified_payloads"]
+        == len(copies) + 1
+    )
+    seed.with_suffix(".bin").touch()
+    with pytest.raises(ValueError, match="mounted"):
+        fleet.verify_mounted_files(*mounted, inventory=paths)
+    with pytest.raises(ValueError, match="conflicting"):
+        discover(root, {})
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "omitted",
+        "orphan",
+        "wrong_pin",
+        "wrong_role",
+        "misplaced",
+        "hardlink",
+        "detached",
+        "topology",
+    ],
+)
+def test_metadata_dependencies_cannot_be_hidden(tmp_path, fault):
+    root = tmp_path.resolve() / "ha"
+    seed = capture_metadata(root, "gen")
+    copies = [dict(row, ref=row["format"]) for row in discover(root, {})]
+    if fault == "omitted":
+        copies.pop()
+    elif fault == "orphan":
+        (root / seed.name).touch()
+    elif fault == "wrong_pin":
+        copies[-1]["topology_sha256"] = "00" * 32
+    elif fault == "wrong_role":
+        copies[-1]["format"] = "auth_seed"
+    elif fault == "misplaced":
+        copies[-1]["path"] = str(seed.parent / "extra" / seed.name)
+        del copies[-1]["topology_sha256"]
+    elif fault == "hardlink":
+        (tmp_path / "link").hardlink_to(seed)
+    elif fault == "detached":
+        del copies[-1]["topology_sha256"]
+    elif fault == "topology":
+        (seed.parent / "TOPOLOGY.json").write_text("{}")
+    raw = json.dumps(dict(version=1, copies=copies))
+    with pytest.raises(ValueError):
+        local.inventory(raw, mount_pins={})
+    if fault in {"wrong_pin", "wrong_role", "misplaced", "detached"}:
+        with pytest.raises(ValueError):
+            fleet.local_inventory(raw)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "digest", "encrypted", "extra", "wrong_name", "policy"]
+)
+def test_released_plaintext_metadata_has_no_wrapping_key(tmp_path, fault):
+    root = tmp_path.resolve() / "ha"
+    seed = capture_metadata(root, "released", plaintext=True)
+    topology = seed.parent / "TOPOLOGY.json"
+    doc = json.loads(topology.read_text())
+    if fault == "digest":
+        doc["standalone_metadata"]["sha256"] = "12" * 32
+    elif fault in ("encrypted", "policy"):
+        seed.write_bytes(b"AFENC001" if fault == "encrypted" else b"AFMCHK65")
+        doc["standalone_metadata"]["sha256"] = hashlib.sha256(
+            seed.read_bytes()
+        ).hexdigest()
+    elif fault == "extra":
+        seed.with_suffix(".afe").touch()
+    elif fault == "wrong_name":
+        doc["standalone_metadata"]["path"] = "metadata.bin"
+    topology.write_text(json.dumps(doc))
+    if fault:
+        with pytest.raises(ValueError):
+            discover(root, {})
+    else:
+        pins = {}
+        copies = discover(root, pins)
+        assert [row["format"] for row in copies] == ["auth_seed"]
+        assert seed in pins and topology in pins
+        paths = fleet.SnapshotPaths()
+        paths.register(root, copies[0], {})
+        mounted = ({root: "mount"}, {"mount"}, {})
+        assert (
+            fleet.verify_mounted_files(*mounted, inventory=paths)["verified_payloads"]
+            == 2
+        )
+        seed.write_bytes(b"AFENC001")
+        with pytest.raises(ValueError, match="plaintext standby metadata"):
+            fleet.verify_mounted_files(*mounted, inventory=paths)
+
+
+@pytest.mark.parametrize("role", [None, "auth", "metadata"])
+def test_only_public_empty_v3_seeds_can_share_a_modern_capture_root(tmp_path, role):
+    root = tmp_path.resolve() / "ha"
+    capture_metadata(root, "current", auth=False)
+    if role == "metadata":
+        capture_metadata(root, "old", auth=False)
+    else:
+        capture(root, "old", auth=role == "auth")
+    topology = root / "generations/old/content/TOPOLOGY.json"
+    topology.write_text(
+        json.dumps(dict(json.loads(topology.read_text()), format_version=3))
+    )
+    if role:
+        with pytest.raises(ValueError, match="v3"):
+            discover(root, {})
+    else:
+        assert [row["generation"] for row in discover(root, {})] == ["current"]
+
+
+def stopped_store(root):
+    store = root / "metadata/local-state/metadata-apply-store"
+    (store / "wal").mkdir(parents=True)
+    (store / "directory.key").write_bytes(b"wrapped directory key")
+    (store / "wal.protection").write_bytes(b"m" * 64)
+    (store / "wal/index").write_bytes(b"i" * 68)
+    (store / "wal/replay.index").write_bytes(b"r" * 84)
+    return store
+
+
+def test_real_catalog_projection_still_requires_a_paired_raft_wal(tmp_path):
+    store = stopped_store(tmp_path.resolve())
+    copies = standalone_directory(store, {}, 1)
+    _, projection = raft_catalog_targets(3)
+    for copy in copies:
+        copy["owner"] = projection.owner
+    raw = json.dumps(dict(version=1, copies=copies))
+    assert fleet.local_inventory(raw, key_descriptors=True) == copies
+    with pytest.raises(ValueError, match="Raft catalog pair"):
+        local.check_voter_controls(tmp_path, copies, {}, family="metadata")
+
+
+def test_metadata_stores_and_seeds_are_distinct_registered_copies(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path.resolve()
+    capture_metadata(root / "standby", "g")
+    stores = [stopped_store(root / node) for node in ("current", "retained")]
+    register = root / "approved.json"
+    approved = {
+        str(key): dict(
+            owner=STANDALONE_METADATA_OWNER,
+            sha256=hashlib.sha256(key.read_bytes()).hexdigest(),
+            use="retained",
+        )
+        for key in (store / "directory.key" for store in stores)
+    }
+    register.write_text(json.dumps(dict(version=1, envelopes=approved)))
+    digest = hashlib.sha256(register.read_bytes()).hexdigest()
+    argv = [
+        "standby_inventory",
+        str(root / "standby"),
+        "--replica-envelopes",
+        str(register),
+        digest,
+    ]
+    for store in stores:
+        argv.extend(["--standalone-metadata-store", str(store)])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setenv("ANTFLY_STANDALONE_METADATA_KEYRING", "private-path")
+    main()
+    raw = capsys.readouterr().out
+    assert "private-path" not in raw
+    pins = {}
+    copies = local.inventory(raw, key_descriptors=True, mount_pins=pins)
+    assert fleet.local_inventory(raw, key_descriptors=True) == copies
+    assert len(copies) == 10
+    assert all(store in pins and store.parent in pins for store in stores)
+    with pytest.raises(ValueError, match="key descriptors"):
+        local.inventory(raw, key_descriptors=False)
+    with pytest.raises(ValueError, match="live voter"):
+        EnvelopeRegister.load((register, digest)).disk(copies, retained=False)
+    args = SimpleNamespace(auth_seed_keyring="auth", directory_keyring="other")
+    for copy in copies:
+        if copy["format"] == "directory_key":
+            assert retained_only(copy, Path(copy["path"]))
+        expected = "auth" if copy["format"] == "auth_seed" else "private-path"
+        assert local.recovery_keys(copy, args)[0] == expected
+    receipts = {
+        row["ref"]: dict(
+            status="verified_other_key", object_id="01" * 16, wrapping_key_id="next"
+        )
+        for row in copies
+    }
+    controls = local.check_voter_controls(root, copies, receipts, family="metadata")
+    assert len(controls) == 6
+    receipts[controls[0]]["wrapping_key_id"] = "other"
+    with pytest.raises(ValueError, match="differs from approved store"):
+        local.check_voter_controls(root, copies, receipts, family="metadata")
+    receipts[controls[0]]["wrapping_key_id"] = "next"
+    with pytest.raises(ValueError, match="missing voter WAL control"):
+        local.check_voter_controls(
+            root,
+            [c for c in copies if c.get("kind") != "wal_current"],
+            receipts,
+            family="metadata",
+        )
+    for invalid in [argv[:-2], [*argv, *argv[-2:]]]:
+        monkeypatch.setattr(sys, "argv", invalid)
+        with pytest.raises(SystemExit):
+            main()
+        assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "pending",
+        "staging",
+        "symlink",
+        "unknown",
+        "missing",
+        "wal",
+        "owner",
+        "moved",
+        "locked",
+    ],
+)
+def test_stopped_standalone_directory_is_required(tmp_path, fault):
+    store = stopped_store(tmp_path.resolve())
+    if fault == "pending":
+        (store / ".antfly-generation-publication-v2").touch()
+    elif fault == "staging":
+        store.with_name(store.name + ".restore-stage-stale").mkdir()
+    elif fault == "symlink":
+        (store / "alias").symlink_to(store / "directory.key")
+    elif fault == "unknown":
+        (store / "wal/directory.key").touch()
+    elif fault == "missing":
+        (store / "directory.key").unlink()
+    elif fault == "wal":
+        (store / "wal/index").unlink()
+    elif fault in ("owner", "moved"):
+        copies = standalone_directory(store, {}, 1)
+        if fault == "owner":
+            copies[0]["owner"] = "unrelated"
+        else:
+            copies[0]["path"] = str(tmp_path / "directory.key")
+        with pytest.raises(ValueError, match="owner differs from location"):
+            fleet.local_inventory(json.dumps(dict(version=1, copies=copies)))
+        return
+    elif fault == "locked":
+        fcntl = pytest.importorskip("fcntl")
+        with (store / "writer.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(ValueError, match="managed_generation_in_use"):
+                standalone_directory(store, {}, 1)
+        return
+    with pytest.raises(ValueError):
+        standalone_directory(store, {}, 1)

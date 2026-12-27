@@ -32,6 +32,7 @@ from recovery.key_dependency import (
     physical_descriptors,
 )
 from recovery.replica_directories import MANAGED_GENERATION_DIRS as GENERATION_DIRS
+from recovery.replica_directories import standalone_metadata_store
 
 
 CHECKPOINT_STAGING = "managed-checkpoint-staging"
@@ -274,6 +275,7 @@ def track_managed_member(path):
 def owner_lock(path):
     return path.name in OWNER_LOCKS and (
         not GENERATION_DIRS.isdisjoint(path.parts)
+        or standalone_metadata_store(path.parent)
         or "managed-apply" in path.parts
         or "managed-tables" in path.parts
         or "state-wal" in path.parts

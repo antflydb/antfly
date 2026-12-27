@@ -21,6 +21,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 
+STANDALONE_METADATA_OWNER = "antfly/standalone/metadata/v1"
+
+
+def standalone_metadata_store(store):
+    """A standalone projection has no paired consensus WAL."""
+    return store.parts[-3:] == ("metadata", "local-state", "metadata-apply-store")
+
+
 _WAL_PATH = re.compile(
     r"(?:^|/)group-[1-9][0-9]*/node-(?P<node>[1-9][0-9]*)"
     r"(?:(?P<raft>/raft-log/state-wal)|(?:-quepaxa-epoch-(?P<epoch>[1-9][0-9]*))?"
@@ -134,6 +142,8 @@ def raft_catalog_identity(owner):
 
 def raft_catalog_location(store, owner):
     """Resolve native Raft catalog pairs independently of the operator's labels."""
+    if owner == STANDALONE_METADATA_OWNER and standalone_metadata_store(store):
+        return None
     wal = replica_wal_path(store)
     journal = (
         wal and wal["raft"] and store.parents[2].name == f"group-{RAFT_CATALOG_GROUP}"

@@ -35,6 +35,8 @@ import verify_key_retirement_evidence as fleet
 import verify_retained_backup_keys as collector
 from recovery.envelope_rotation import checkpoint_journal_inventory
 from recovery.native import native_report
+from recovery.replica_directories import STANDALONE_METADATA_OWNER
+from recovery import standby_inventory
 from recovery.snapshots import MountedGenerations, SnapshotPaths, verify_mounted_files
 
 
@@ -65,25 +67,31 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
     ).encode()
     register.write_bytes(approved_register)
     digest = hashlib.sha256(approved_register).hexdigest()
-    receipt = work / "preview.json"
-    receipt.write_text(json.dumps(preview))
-    _, candidate = _invoke(
-        collect_raft_snapshot_inventory.main,
-        "--checkpoint-journal",
-        store,
-        owner,
-        receipt,
-        "--replica-envelopes",
-        register,
-        digest,
-    )
+    metadata = owner == STANDALONE_METADATA_OWNER
+    approval = ("--replica-envelopes", register, digest)
+    if metadata:
+        _, candidate = _invoke(
+            standby_inventory.main, "--standalone-metadata-store", store, *approval
+        )
+    else:
+        receipt = work / "preview.json"
+        receipt.write_text(json.dumps(preview))
+        _, candidate = _invoke(
+            collect_raft_snapshot_inventory.main,
+            "--checkpoint-journal",
+            store,
+            owner,
+            receipt,
+            *approval,
+        )
     inventory = work / "inventory.json"
     inventory.write_text(json.dumps(candidate))
     approved = hashlib.sha256(inventory.read_bytes()).hexdigest()
     copies = candidate["copies"]
     envelope, *controls = copies
     journal = preview["journal"]
-    assert envelope["managed_checkpoint_journal"] == journal
+    if not metadata:
+        assert envelope["managed_checkpoint_journal"] == journal
     assert {"wal_protection", "wal_current"} <= {row["kind"] for row in controls}
     code, report = _invoke(
         collector.main,
@@ -92,7 +100,7 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
         cli,
         "--directory-envelope-root",
         store,
-        "--directory-keyring",
+        "--standalone-metadata-keyring" if metadata else "--directory-keyring",
         ring,
         "--require-key-descriptors",
         "--retiring-key",
@@ -107,7 +115,8 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
         for row in report["copies"]
     )
     (coverage,) = report["directory_envelope_coverage"]
-    assert coverage["operator_wal_refs"] == sorted(row["ref"] for row in controls)
+    refs = "metadata_wal_refs" if metadata else "operator_wal_refs"
+    assert coverage[refs] == sorted(row["ref"] for row in controls)
     pins = SnapshotPaths()
     fleet.match_local_inventory(
         inventory.read_bytes(),
@@ -185,6 +194,7 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
     replay_code, replay = _invoke(fleet.main, plan, "--dependency-manifest")
     assert (replay_code, replay["status"]) == (code, expected), replay
     manifest = replay["dependency_manifest"]
+    assert str(ring) not in json.dumps([candidate, report, replay])
     (key,) = manifest["key_index"]
     assert key["key_reference"] == wrapper
     assert len(key["resources"]) == len(copies)
@@ -252,11 +262,13 @@ def operator(tmp_path, monkeypatch, capsys):
     return operator_store(tmp_path, monkeypatch, capsys)
 
 
-def operator_store(tmp_path, monkeypatch, capsys):
+def operator_store(tmp_path, monkeypatch, capsys, *, metadata=False):
     base = tmp_path.resolve()
-    store = base / "controller"
+    store = base / (
+        "metadata/local-state/metadata-apply-store" if metadata else "controller"
+    )
     (store / "wal").mkdir(parents=True)
-    owner = "rollout/region-a"
+    owner = STANDALONE_METADATA_OWNER if metadata else "rollout/region-a"
     key = store / "directory.key"
     key.write_bytes(b"journal envelope")
     (store / "wal.protection").write_bytes(b"p" * 64)
@@ -294,9 +306,16 @@ def operator_store(tmp_path, monkeypatch, capsys):
         expected_inherited_journal_marker_sha256="aa" * 32,
         **common,
     )
-    items = checkpoint_journal_inventory(
-        store, owner, copy.deepcopy(journal), ref="control", recovery_profile="control"
-    )
+    if metadata:
+        items = standby_inventory.standalone_directory(store, {}, 1)
+    else:
+        items = checkpoint_journal_inventory(
+            store,
+            owner,
+            copy.deepcopy(journal),
+            ref="control",
+            recovery_profile="control",
+        )
     calls = []
 
     def native(command, timeout):
@@ -333,8 +352,8 @@ def operator_store(tmp_path, monkeypatch, capsys):
             "--antfly",
             str(binary),
             "--require-key-descriptors",
-            "--keyring-profiles",
-            str(profiles),
+            "--standalone-metadata-keyring" if metadata else "--keyring-profiles",
+            str(ring if metadata else profiles),
             "--retiring-key",
             target,
         ]
@@ -401,6 +420,24 @@ def test_operator_journal_cli_replays_pinned_dependencies(operator, target):
     )
     assert operator.calls.count("verify-directory-key") == 1
     assert operator.calls.count("verify-directory-manifest") == 2
+
+
+@pytest.mark.parametrize("target", ["journal-before", "already-retired"])
+def test_standalone_metadata_cli_replays_pinned_dependencies(
+    tmp_path, monkeypatch, capsys, target
+):
+    metadata = operator_store(tmp_path, monkeypatch, capsys, metadata=True)
+    _qualify_retirement(
+        tmp_path.resolve(),
+        metadata.binary,
+        metadata.store,
+        metadata.owner,
+        metadata.ring,
+        metadata.preview,
+        target,
+    )
+    assert metadata.calls.count("verify-directory-key") == 1
+    assert metadata.calls.count("verify-directory-manifest") == 2
 
 
 @pytest.mark.parametrize(
@@ -499,7 +536,11 @@ def test_operator_journal_reopens_approved_key_and_all_logged_controls(operator)
 
 @pytest.mark.parametrize("name", ["writer.lock", "wal.lock"])
 @pytest.mark.parametrize("late", [False, True])
-def test_mounted_journal_must_stay_idle_through_retirement(operator, name, late):
+@pytest.mark.parametrize("metadata", [False, True])
+def test_mounted_journal_must_stay_idle_through_retirement(
+    tmp_path, monkeypatch, capsys, name, late, metadata
+):
+    operator = operator_store(tmp_path, monkeypatch, capsys, metadata=metadata)
     with (operator.store / name).open("xb") as lock:
         code, clear = operator.collect("unrelated")
         assert code == 0

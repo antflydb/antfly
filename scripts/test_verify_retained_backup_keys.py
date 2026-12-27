@@ -7989,14 +7989,17 @@ def test_standalone_inventory_binds_workflow_roles_to_session(lite):
                 parse(json.dumps(document | invalid))
 
 
-def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
-    seed = tmp_path / "auth-seed.afe"
+@pytest.mark.parametrize("metadata", [False, True])
+def test_standby_auth_seed_retirement(tmp_path, monkeypatch, metadata):
+    fmt = "metadata_seed" if metadata else "auth_seed"
+    validated = "metadata_validated" if metadata else "credentials_validated"
+    seed = tmp_path / ("standalone-metadata.afe" if metadata else "auth-seed.afe")
     seed.write_bytes(b"encrypted")
     ring = tmp_path / "keyring"
     ring.write_bytes(b"keyring")
     item = dict(
         ref="ha",
-        format="auth_seed",
+        format=fmt,
         path=seed.name,
         generation="ha-1",
         sha256=hashlib.sha256(seed.read_bytes()).hexdigest(),
@@ -8013,10 +8016,17 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
         inventory=tmp_path / "inventory",
         timeout=5,
         antfly="antfly",
-        auth_seed_keyring=ring,
+        auth_seed_keyring=tmp_path / "auth" if metadata else ring,
         retiring_keys={"seed-key"},
         max_input_bytes=9,
     )
+    if metadata:
+        monkeypatch.delenv("ANTFLY_STANDALONE_METADATA_KEYRING", raising=False)
+        assert (
+            retention.verify(item, args, {})["reason"]
+            == "missing_recovery_configuration"
+        )
+        monkeypatch.setenv("ANTFLY_STANDALONE_METADATA_KEYRING", str(ring))
     dependency = dict(
         version=1,
         revision=1,
@@ -8025,15 +8035,17 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
         cipher="aes256-gcm",
         role="backup_stream",
         recovery="restore_and_read",
-        scope="antfly/standby/auth-seed/v1",
+        scope="antfly/standby/metadata-seed/v1"
+        if metadata
+        else "antfly/standby/auth-seed/v1",
         member=hashlib.sha256(b"ha-1").hexdigest(),
     )
     proof = dict(
-        format="auth_seed",
+        format=fmt,
         generation="ha-1",
         size_bytes=9,
-        payload_bytes=3,
-        credentials_validated=True,
+        payload_bytes=0 if metadata else 3,
+        extra_secret_field="must-not-survive",
         stream_id="aa" * 16,
         sha256=item["sha256"],
         cipher="aes256-gcm",
@@ -8042,14 +8054,18 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
         key_dependency=dependency,
     )
 
+    proof[validated] = True
+    if metadata:
+        proof["manifest_bytes"] = 8
+
     def verify(command, timeout):
         assert command == [
             "antfly",
             "storage",
-            "verify-auth-seed",
+            "verify-metadata-seed" if metadata else "verify-auth-seed",
             seed,
             "ha-1",
-            ring,
+            str(ring) if metadata else ring,
             "--max-input-bytes",
             "9",
         ]
@@ -8059,6 +8075,22 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
     sources = {}
     row = retention.verify(item, args, sources)
     assert row["status"] == "requires_key", row
+    assert "must-not-survive" not in json.dumps(row)
+    assert str(ring) not in json.dumps(row)
+    if metadata:
+        assert row["manifest_bytes"] == 8 and row["payload_bytes"] == 0
+        for field, bad in (
+            ("manifest_bytes", True),
+            ("manifest_bytes", 9),
+            ("payload_bytes", -1),
+            ("payload_bytes", 1),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setitem(proof, field, bad)
+                assert retention.verify(item, args, {})["status"] == "unverified", field
+        with monkeypatch.context() as patch:
+            patch.delitem(proof, "manifest_bytes")
+            assert retention.verify(item, args, {})["status"] == "unverified"
     assert {path for path, _ in sources["ha"]} == {seed, ring}
     args.retiring_keys = {"other"}
     assert retention.verify(item, args, {})["status"] == "verified_other_key"
@@ -8068,19 +8100,28 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
         ("generation", "ha-2"),
         ("size_bytes", 7),
         ("payload_bytes", True),
-        ("credentials_validated", 1),
-        ("credentials_validated", False),
+        (validated, 1),
+        (validated, False),
         ("sha256", "aa" * 32),
         ("format", "afe"),
         ("cipher", "unknown"),
         ("key_dependency", dict(dependency, member="ab" * 32)),
         ("key_dependency", dict(dependency, role="file")),
+        (
+            "key_dependency",
+            dict(
+                dependency,
+                scope="antfly/standby/auth-seed/v1"
+                if metadata
+                else "antfly/standby/metadata-seed/v1",
+            ),
+        ),
     ):
         with monkeypatch.context() as patch:
             patch.setitem(proof, field, bad)
             assert retention.verify(item, args, {})["status"] == "unverified", field
     with monkeypatch.context() as patch:
-        patch.delitem(proof, "credentials_validated")
+        patch.delitem(proof, validated)
         assert retention.verify(item, args, {})["status"] == "unverified"
     del proof["key_dependency"]
     assert retention.verify(item, args, {})["status"] == "unverified"

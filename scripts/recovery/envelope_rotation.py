@@ -43,6 +43,7 @@ from .quepaxa import (
     parse_consensus_owner,
 )
 from .replica_directories import (
+    STANDALONE_METADATA_OWNER,
     WORKFLOW_ROLES,
     managed_wal_path,
     raft_catalog_location,
@@ -565,7 +566,11 @@ def voter_control_family(base, item):
     if item["format"] != "directory_key" or "disposition" in item:
         return None
     owner = item["owner"]
-    if metadata_role(owner) is not None or owner.startswith("antfly/metadata-raft/"):
+    if (
+        owner == STANDALONE_METADATA_OWNER
+        or metadata_role(owner) is not None
+        or owner.startswith("antfly/metadata-raft/")
+    ):
         return "metadata"
     store = Path(os.path.abspath(base / item["path"])).parent
     if (

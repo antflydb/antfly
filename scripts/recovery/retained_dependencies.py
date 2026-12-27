@@ -17,6 +17,8 @@
 
 import re
 
+from .standby_seed import SEEDS
+
 from .archives import (
     managed_table_inventory,
     validate_archive_metadata,
@@ -407,17 +409,24 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             if check_ciphers:
                 unknown = copy["native_unclassified_artifacts"]
                 complete = complete and type(unknown) is int and unknown == 0
-    elif fmt == "auth_seed":
+    elif fmt in SEEDS:
+        _check_leaf(copy)
+        metadata = fmt == "metadata_seed"
+        manifest = copy.get("manifest_bytes") if metadata else 0
         if (
-            copy.get("credentials_validated") is not True
+            copy.get(SEEDS[fmt].validation) is not True
             or copy["archive_cipher"] != "aes256-gcm"
             or copy["envelope_cipher"] != "aes256-gcm"
             or not re.fullmatch("[0-9a-f]{32}", copy["object_id"])
             or type(copy["size_bytes"]) is not int
             or type(copy["payload_bytes"]) is not int
-            or not 0 < copy["payload_bytes"] < copy["size_bytes"]
+            or type(manifest) is not int
+            or (metadata and manifest != 8)
+            or not (0 if metadata else 1)
+            <= copy["payload_bytes"]
+            < copy["size_bytes"] - manifest
         ):
-            raise ValueError("invalid standby auth evidence")
+            raise ValueError("invalid standby seed evidence")
         add(
             "backup_stream",
             copy["wrapping_key_id"],

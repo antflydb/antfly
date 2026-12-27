@@ -31,7 +31,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from recovery.standby_inventory import credential_member
+from recovery.standby_inventory import (
+    PLAINTEXT_METADATA,
+    SEED_NAMES,
+    conflicting_metadata,
+    credential_member,
+    verify_historical_metadata,
+)
+from recovery.standby_seed import SEEDS
+from recovery.replica_directories import STANDALONE_METADATA_OWNER
 from recovery.artifact_roots import RootVerificationError, authenticate_artifact_root
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
@@ -78,6 +86,7 @@ from recovery.index_controls import (
 )
 from recovery.key_dependency import (
     ARCHIVE_CIPHERS,
+    DIRECTORY_REPORTS,
     MANAGED_CIPHERS,
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
@@ -1053,6 +1062,12 @@ def recovery_keys(copy, args):
             profile_generation = args.keyring_profiles_generation
     elif fmt == "auth_seed":
         keyring = getattr(args, "auth_seed_keyring", None)
+    elif fmt == "metadata_seed" or (
+        fmt in DIRECTORY_REPORTS and copy.get("owner") == STANDALONE_METADATA_OWNER
+    ):
+        keyring = getattr(args, "standalone_metadata_keyring", None) or os.environ.get(
+            "ANTFLY_STANDALONE_METADATA_KEYRING"
+        )
     elif fmt == LAKE_CACHE_FORMAT:
         keyring = getattr(args, "lake_cache_keyring", None)
     elif fmt in ARTIFACT_ROOTS:
@@ -1247,9 +1262,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
     command = [args.antfly]
     transfer_keyring = None
-    if fmt == "auth_seed":
+    if fmt in SEEDS:
         command.extend(
-            ("storage", "verify-auth-seed", source_path, copy["generation"], keyring)
+            ("storage", SEEDS[fmt].command, source_path, copy["generation"], keyring)
         )
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
@@ -1517,14 +1532,16 @@ def verify(copy, args, verified_sources, blob_reports=None):
             protection = source["file_protection"]
             object_id, key = protection["file_id"], protection["wrapping_key_id"]
         else:
-            if fmt == "auth_seed":
+            if fmt in SEEDS:
+                validated = SEEDS[fmt].validation
                 if (
                     report["format"] != fmt
-                    or report.get("credentials_validated") is not True
+                    or report.get(validated) is not True
                     or report["generation"] != copy["generation"]
+                    or type(report["size_bytes"]) is not int
                     or report["size_bytes"] != initial.st_size
                 ):
-                    raise ValueError("standby auth seed differs from inventory")
+                    raise ValueError("standby seed differs from inventory")
                 if "topology_sha256" in copy:
                     if copy["size_bytes"] != initial.st_size:
                         raise ValueError(
@@ -1534,8 +1551,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 compaction.update(
                     generation=copy["generation"],
                     payload_bytes=report["payload_bytes"],
-                    credentials_validated=True,
                 )
+                compaction[validated] = True
+                if fmt == "metadata_seed":
+                    compaction["manifest_bytes"] = report["manifest_bytes"]
             elif report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}
             source = report
@@ -1598,7 +1617,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     }
     if fmt == "directory_key":
         result.update(directory_policy)
-    if fmt in ("afe", "aflite", "managed_afe", "auth_seed"):
+    if fmt in ("afe", "aflite", "managed_afe", *SEEDS):
         result["size_bytes"] = initial.st_size
     if fmt == "aflite":
         inventory = report.get("inventory")
@@ -1825,6 +1844,10 @@ def reconcile_directory_envelopes(
             managed_generations.check_directory(
                 generations, inventory_dir, members, by_ref
             )
+            verify_historical_metadata(
+                (p for p in generations if p.name.casefold() == PLAINTEXT_METADATA),
+                generations,
+            )
         except managed_generations.ManagedCoverageError as exc:
             report.update(status="unverified", reason=str(exc))
             continue
@@ -1834,12 +1857,14 @@ def reconcile_directory_envelopes(
             )
             continue
         seed_paths = {
-            Path(os.path.abspath(inventory_dir / item["path"]))
+            Path(os.path.abspath(inventory_dir / item["path"])): item["format"]
             for item in members
-            if item["format"] == "auth_seed"
+            if item["format"] in SEEDS
         }
         if any(
-            credential_member(p) and (p.name == "auth-seed.json" or p not in seed_paths)
+            conflicting_metadata(p, seed_paths)
+            or credential_member(p)
+            and (p not in seed_paths or seed_paths[p] != SEED_NAMES.get(p.name))
             for p in generations
         ):
             report.update(status="unverified", reason="unlisted_standby_credentials")
@@ -2065,6 +2090,10 @@ def main(argv=None):
     )
     parser.add_argument(
         "--auth-seed-keyring", help="standby authentication seed wrapping keyring"
+    )
+    parser.add_argument(
+        "--standalone-metadata-keyring",
+        help="standalone metadata recovery keyring (defaults to ANTFLY_STANDALONE_METADATA_KEYRING)",
     )
     parser.add_argument(
         "--lake-cache-keyring", help="external lake range cache wrapping keyring"

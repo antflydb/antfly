@@ -47,6 +47,7 @@ from .key_dependency import (
     raft_wrapper_cipher_fields,
 )
 from .managed_generations import SELECTOR, selector_cut
+from .standby_seed import SEEDS
 from .manifest_trust import policy_binding, trust_pin
 from .retained_inventory import (
     ARTIFACT_ROOTS,
@@ -401,7 +402,7 @@ def local_copy_bindings(copy):
             if field in copy:
                 yield (field, copy["expected_sha256"]), copy[field]
         return
-    if fmt == "auth_seed":
+    if fmt in SEEDS:
         proof = {
             k: copy[k]
             for k in (
@@ -411,11 +412,13 @@ def local_copy_bindings(copy):
                 "key_dependency",
                 "size_bytes",
                 "payload_bytes",
-                "credentials_validated",
+                SEEDS[fmt].validation,
                 "archive_cipher",
                 "envelope_cipher",
             )
         }
+        if fmt == "metadata_seed":
+            proof["manifest_bytes"] = copy["manifest_bytes"]
         yield copy["expected_sha256"], (fmt, proof)
         yield (fmt, copy["object_id"]), copy["expected_sha256"]
         return

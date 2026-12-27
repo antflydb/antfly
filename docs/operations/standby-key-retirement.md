@@ -1,0 +1,88 @@
+# Standby metadata recovery and key retirement
+
+Set `ANTFLY_STANDALONE_METADATA_KEYRING` on the primary, the process
+publishing and installing the seed, and the standby before starting them.
+Use a private keyring outside the data and capture roots. For a primary
+backed by Lite, also configure the file keyring. The recovery process
+needs access to the wrapping versions retained in the capture and
+the live directory. A borrowed plaintext Lite store cannot provide an
+encrypted authority.
+
+| Object | Protection and recovery |
+|---|---|
+| `content/standalone-metadata.afe` | The native metadata checkpoint is an authenticated backup stream. Its binding includes the generation, and the catalog pins its exact size and SHA-256. |
+| `metadata/local-state/metadata-apply-store` | The activated directory uses its own scope. The materialization receipt records that scope and the imported metadata incarnation. Restart checks both, even when replay has advanced the catalog. |
+| `content/auth/auth-seed.afe` | Credential recovery has an independent stream and keyring. Configure `ANTFLY_AUTH_SEED_KEYRING` and `ANTFLY_AUTH_DIRECTORY_KEYRING` for the account store. |
+| Topology, logical catalog, replica state and work files | Keep volume encryption, access restrictions and each storage owner's protection settings in place. A metadata keyring covers the native authority only. |
+
+## Check one captured checkpoint
+
+Run this read-only check against the generation in `TOPOLOGY.json`.
+Choose a byte limit that covers the complete encrypted file.
+
+```sh
+"$ANTFLY" storage verify-metadata-seed \
+  "$CONTENT/standalone-metadata.afe" "$GENERATION" "$METADATA_RING" \
+  --max-input-bytes "$LIMIT"
+```
+
+Require a successful exit, `metadata_validated` set to true, and the
+expected generation, size and digest. The eight-byte manifest is counted
+separately from the payload, which can be empty. A wrong key, an
+incomplete stream or a different generation fails verification. A
+successful check verifies the captured stream. Rehearse activation and
+reopening on a separate target to confirm recovery.
+
+## Account for every retained copy
+
+Stop writers or mount an isolated copy. Keep recovery inputs, keyrings and
+reports outside the scanned trees. `CAPTURE_ROOT` contains
+`generations/<generation>/content/TOPOLOGY.json`. Point `STORE` at the
+physical directory ending in `metadata/local-state/metadata-apply-store`.
+Run the following from `scripts/`.
+
+```sh
+umask 077
+python3 -m recovery.standby_inventory "$CAPTURE_ROOT" \
+  --standalone-metadata-store "$STORE" \
+  --replica-envelopes "$REGISTER" "$REGISTER_SHA256" > "$INVENTORY"
+python3 verify_retained_backup_keys.py "$INVENTORY" \
+  --antfly "$ANTFLY" --require-key-descriptors \
+  --directory-envelope-root "$STORE" \
+  --auth-seed-keyring "$AUTH_RING" \
+  --standalone-metadata-keyring "$METADATA_RING" \
+  --retiring-key "$KEY_ID" > "$REPORT"
+```
+
+Repeat both directory options for each stopped store. Omit the capture
+root for a directory-only inventory. For a seed-only inventory, omit
+the directory and register arguments. Omit the authentication ring if
+there are no credential seeds. Use `--keyring-profiles` and a named
+`recovery_profile` to select different rings for different copies.
+Assign the same profile to a directory and its WAL controls.
+
+The version 1 register maps each absolute `directory.key` path under
+`envelopes` to its owner `antfly/standalone/metadata/v1`, the envelope
+digest in `sha256`, and `use` set to `retained`. Approve its digest
+independently. A standalone directory contributes no consensus vote.
+Check the directory envelope, `wal.protection`, `wal/index` and any
+checkpoint and replay indexes together. Resolve pending publications,
+busy locks or changed copies before repeating verification.
+
+Historical public v3 captures without metadata and v4 plaintext metadata
+files have no metadata wrapping key. Discovery checks the declared
+`.bin` file's length, checkpoint header and digest. A conflicting
+`.afe` stops collection. A standby configured for encrypted metadata
+requires a new protected capture before activation.
+
+Exit status 1 from the retained-copy verifier identifies a key dependency.
+Status 2 means some evidence could not be verified. Both block retirement.
+For a clear result, bind the inventory and report digests in a version 3
+or later retirement plan with `key_dependency_version` set to 1. Include
+`replica_envelopes` and `replica_envelopes_sha256` or explicitly account
+for each directory under `retained_directories` in verified voter recovery.
+From `scripts/`, reconcile the entire plan before a retirement decision.
+
+```sh
+python3 verify_key_retirement_evidence.py "$PLAN" --dependency-manifest
+```

@@ -23,7 +23,7 @@ import subprocess
 from .authority import pin_file, read_bytes
 from .evidence import auth_root_id, data_root_id, unique_fields, validate_data_root
 from .replica_directories import Directory
-from .retained_inventory import validate_auth_mounts
+from .retained_inventory import validate_standalone_mounts
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ class AuthMount:
         validate_data_root(self.root, generations, {}, auth_root_id(self.owner))
 
     def check_publication(self):
-        validate_auth_mounts(
+        validate_standalone_mounts(
             [
                 {
                     "format": "directory_key",

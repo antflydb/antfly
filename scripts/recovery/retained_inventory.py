@@ -22,15 +22,23 @@ import stat
 from pathlib import Path
 
 from recovery.authority import open_pinned, read_bytes
-from recovery.standby_inventory import credential_member, validate_captures
+from recovery.standby_inventory import (
+    PLAINTEXT_METADATA,
+    TOPOLOGY,
+    credential_member,
+    validate_captures,
+)
+from recovery.standby_seed import SEEDS
 from recovery.envelope_rotation import validate_checkpoint_journal
 from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import (
+    STANDALONE_METADATA_OWNER,
     WORKFLOW_ROLES,
     live_table_root,
     replica_wal_path,
     table_owners,
     raft_catalog_location,
+    standalone_metadata_store,
     validate_workflow_inventory,
 )
 from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
@@ -387,37 +395,51 @@ def pin_workflow_mounts(rosters, copies):
     return pins
 
 
-def validate_auth_mounts(copies, key_descriptors, mount_pins):
-    auth_roots = set()
+def validate_standalone_mounts(copies, key_descriptors, mount_pins):
+    roots = set()
     for copy in copies:
         if copy["format"] != "directory_key" or "disposition" in copy:
             continue
-        root_id = auth_root_id(copy.get("owner"))
-        if root_id is None:
-            continue
         path = Path(copy["path"])
         root = path.parent
+        owner = copy["owner"]
+        metadata = owner == STANDALONE_METADATA_OWNER
+        if metadata != standalone_metadata_store(root):
+            if (
+                not owner.startswith("antfly/metadata-raft/")
+                or raft_catalog_location(root, owner) is None
+            ):
+                raise ValueError("standalone metadata owner differs from location")
+        root_id = auth_root_id(owner)
+        if root_id is None and not metadata:
+            continue
+        family = "standalone metadata" if metadata else "auth directory"
         if (
             key_descriptors is False
             or path.name != "directory.key"
             or path.anchor != "/"
             or ".." in path.parts
             or str(path) != copy["path"]
-            or root in auth_roots
+            or root in roots
         ):
-            raise ValueError(
-                "invalid auth directory inventory or missing key descriptors"
-            )
-        auth_roots.add(root)
+            raise ValueError(f"invalid {family} inventory or missing key descriptors")
+        roots.add(root)
         if mount_pins is not None:
-            pin_primary_root(root, mount_pins, root_id)
+            if metadata:
+                if root.resolve(strict=True) != root:
+                    raise ValueError("expected a physical standalone metadata root")
+                generation = file_generation(root.lstat())
+                if mount_pins.setdefault(root, generation) != generation:
+                    raise ValueError("standalone metadata changed during inventory")
+            else:
+                pin_primary_root(root, mount_pins, root_id)
             mount_pins.setdefault(root.parent, file_generation(root.parent.lstat()))
             with os.scandir(root.parent) as children:
                 if any(
                     c.name.startswith(root.name + ".restore-stage-") for c in children
                 ):
-                    raise ValueError("pending auth directory generation")
-            reject_pending_publication(root, "auth directory")
+                    raise ValueError(f"pending {family} generation")
+            reject_pending_publication(root, family)
 
 
 def inventory(raw, *, key_descriptors=None, mount_pins=None):
@@ -584,8 +606,8 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
-        if fmt == "auth_seed" and not valid_name(copy.get("generation")):
-            raise ValueError("invalid standby auth generation")
+        if fmt in SEEDS and not valid_name(copy.get("generation")):
+            raise ValueError("invalid standby seed generation")
         if fmt == LAKE_CACHE_FORMAT and not valid_cache_owner(copy.get("owner")):
             raise ValueError(f"invalid lake cache owner at index {i}")
         if fmt == "workflow_artifacts" and not valid_name(copy.get("owner")):
@@ -785,7 +807,7 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
     validate_captures(copies, mount_pins)
-    validate_auth_mounts(copies, key_descriptors, mount_pins)
+    validate_standalone_mounts(copies, key_descriptors, mount_pins)
     rosters = manifest.get("standalone_workflows", [])
     validate_workflow_inventory(rosters, copies)
     if rosters and mount_pins is not None:
@@ -1235,6 +1257,8 @@ def directory_envelope_members(
                     # Pin WAL markers even outside canonical replica paths.
                     or item.name == "wal.protection"
                     or credential_member(member)
+                    or member.name.casefold() == PLAINTEXT_METADATA
+                    or (member.name == TOPOLOGY and directory.name == "content")
                     or primary_spool_member(member)
                     or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")
