@@ -44,6 +44,7 @@ import { parseSSEFrames } from "./sse.js";
 import type {
   AntflyAuth,
   AntflyConfig,
+  ArtifactModelReplacement,
   BackupRequest,
   BatchRequest,
   BatchResult,
@@ -65,7 +66,6 @@ import type {
   DocumentArtifactManifest,
   DocumentArtifactManifestList,
   DocumentArtifactReprocessJob,
-  ArtifactModelReplacement,
   DocumentArtifactReprocessJobStartRequest,
   DocumentArtifactReprocessResponse,
   DocumentArtifactTableReprocessRequest,

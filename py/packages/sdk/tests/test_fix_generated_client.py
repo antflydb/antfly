@@ -5,6 +5,7 @@ import pytest
 from fix_generated_client import (
     EMBED_REQUEST,
     FILES,
+    KEYWORD_ONLY_FIELDS,
     NDJSON_HEADER,
     NDJSON_RESPONSE,
     RELATIONAL_QUERY,
@@ -67,6 +68,10 @@ def write_generated_files(root: Path, signature_count: int) -> None:
         "        input_ = _parse_input_(src_dict['input'])\n"
     )
 
+    for model, fields in KEYWORD_ONLY_FIELDS.items():
+        path = root / f"models/{model}.py"
+        path.write_text("".join(f"    {name}: str | Unset = UNSET\n" for name in fields))
+
 
 def test_required_ndjson_body_is_not_made_optional(tmp_path: Path) -> None:
     write_generated_files(tmp_path, signature_count=5)
@@ -77,6 +82,10 @@ def test_required_ndjson_body_is_not_made_optional(tmp_path: Path) -> None:
         source = (tmp_path / relative).read_text()
         assert source.count("body: StatefulQueryRequest | File") == 5
         assert "Unset = UNSET" not in source
+    for model, fields in KEYWORD_ONLY_FIELDS.items():
+        source = (tmp_path / f"models/{model}.py").read_text()
+        for name in fields:
+            assert f"{name}: str | Unset = _attrs_field(default=UNSET, kw_only=True)" in source
     dictate_source = (tmp_path / "api/default/dictate.py").read_text()
     assert dictate_source.count("body: InferenceDictateRequest | File") == 5
     assert "Unset = UNSET" not in dictate_source

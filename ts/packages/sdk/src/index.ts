@@ -210,6 +210,7 @@ export type {
   // Error type
   AntflyError,
   AntflyType,
+  ArtifactModelReplacement,
   // Backup/Restore types
   BackupRequest,
   BatchRequest, // Now using our custom type
@@ -253,8 +254,6 @@ export type {
   DocumentArtifactManifestList,
   DocumentArtifactReprocessFailure,
   DocumentArtifactReprocessJob,
-  ArtifactModelReplacement,
-  ModelReprocessOptions,
   DocumentArtifactReprocessJobStartRequest,
   DocumentArtifactReprocessResponse,
   DocumentArtifactReprocessRetry,
@@ -389,6 +388,7 @@ export type {
   LinearMergeRequest,
   LinearMergeResult,
   MergeProfile,
+  ModelReprocessOptions,
   MultiBatchRequest,
   MultiBatchResult,
   PathWeightMode,

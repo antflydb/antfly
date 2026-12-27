@@ -20,6 +20,7 @@ import (
 	stdjson "encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"testing"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
@@ -53,7 +54,14 @@ func TestReplaceArtifactModel(t *testing.T) {
 		t.Fatalf("unexpected job %v, %v", job, err)
 	}
 	body.Reprocess.Selection = "previous_model"
-	job, err = client.ReplaceArtifactModel(context.Background(), "records", "advice", body)
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if !info.Reused {
+				t.Error("replacement left the no-job response unread")
+			}
+		},
+	})
+	job, err = client.ReplaceArtifactModel(ctx, "records", "advice", body)
 	if err != nil || job == nil || job.JobId != 23 || job.Selection != "previous_model" {
 		t.Fatalf("expected a queued replacement job, got %v, %v", job, err)
 	}
