@@ -19,6 +19,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -30,6 +31,7 @@ from conftest import (
     setting_authority_header,
 )
 from helpers import execute_distributed_sql, wait_until
+from replication_coverage import assert_catalog_outcome
 from test_graph import _add_taxonomy_to_hosted_table
 from test_system_catalog import _committed_sql_catalog_receipt
 
@@ -366,8 +368,7 @@ def test_schema_commit_lost_reply_is_observed_without_redelivery(
     enabled.set()
     response = api._request("PUT", f"/tables/{table}/schema", schema)
     assert dropped.is_set(), (response.status_code, response.text, cluster.debug_logs())
-    assert response.status_code == 409, response.text
-    assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == "unknown-v1"
+    assert_catalog_outcome(response, "unknown-v1")
     assert replies[0].success["version"] == 1
 
     def observed_schema(base):
@@ -508,7 +509,7 @@ def test_dag_commit_recovers_lost_metadata_handoff_reply(
             }.items():
                 assert (
                     wait_until(
-                        lambda: row(observer, key),
+                        partial(row, observer, key),
                         timeout_s=30,
                         interval_s=0.25,
                         ready_when=lambda value: value is not None,
@@ -564,9 +565,7 @@ def test_dag_abort_recovers_lost_metadata_reply(
             response.text,
             cluster.debug_logs(),
         )
-        assert response.status_code == 409, (response.text, cluster.debug_logs())
-        result = response.json()
-        assert result["code"] == outcome and result["retryable"] is False, result
+        assert_catalog_outcome(response, outcome)
         assert exact_outcome.is_set(), (
             "the coordinator must seek the exact catalog outcome"
         )
@@ -589,7 +588,7 @@ def test_dag_abort_recovers_lost_metadata_reply(
         for observer in cluster.data_api_urls[1:]:
             for key, expected in expected_rows.items():
                 observed = wait_until(
-                    lambda: row(observer, key),
+                    partial(row, observer, key),
                     timeout_s=30,
                     interval_s=0.25,
                     ready_when=lambda value: value is not None,

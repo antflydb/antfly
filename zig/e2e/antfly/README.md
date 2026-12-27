@@ -502,7 +502,7 @@ root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
 each scenario. Keep the selected executable unchanged throughout the run.
 
 ```bash
-(cd zig && zig build antfly -Dstrip=true)
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly -Dstrip=true)
 cd zig/e2e/antfly
 uv run --with PyYAML python replication_matrix.py \
   --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
@@ -614,6 +614,15 @@ routes with a paired rejection and no paired success in this run. An
 incidental 4xx during a retry contributes to neither count. For example,
 the distributed inference and vector migration scenarios check disabled
 personal connections and single-owner storage operations this way.
+
+The checker also compares explicitly asserted catalog outcomes in
+`matched_outcomes`. The store-root scenario requires a pending status read
+before enrollment and a confirmed receipt after a lost reply. Recovery cases
+require a schema conflict with unknown submission status and distinguish an
+acknowledged DAG cycle rejection from an unconfirmed abort. An unknown write
+can still commit. Neither a setup request nor an incidental 409 or 503 can
+satisfy these checks. Every operation still needs the ordinary paired
+success or its declared rejection.
 
 Use this inventory to find missing workloads. A 2xx response establishes
 route reachability. The scenario assertions establish the promised result,

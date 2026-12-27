@@ -67,23 +67,72 @@ CATALOG_ROLES = {
 
 
 _SCOPED_PRIVACY = "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy"
-GATEWAY_RECOVERY = {
-    "test_distributed_privacy.py::test_distributed_privacy_scan_recovers_lost_submission_reply[{engine}]": (
-        f"PUT {_SCOPED_PRIVACY}",
-        f"POST {_SCOPED_PRIVACY}/scans",
-        f"GET {_SCOPED_PRIVACY}/scans/{{scanId}}",
-    ),
-    "test_backup_restore.py::test_store_root_enrollment_survives_cold_catalog[{engine}]": (
-        "POST /db/v1/store-roots/enroll",
-        "POST /db/v1/store-roots/enrollment-status",
+_STORE_ROOT = (
+    "test_backup_restore.py::test_store_root_enrollment_survives_cold_catalog[{engine}]"
+)
+_ENROLLMENT_STATUS = "POST /db/v1/store-roots/enrollment-status"
+_DISCOVERY = "test_metadata_mutation_discovery.py::"
+_SCHEMA_REPLY = (
+    _DISCOVERY
+    + "test_schema_commit_lost_reply_is_observed_without_redelivery[schema_reply-{engine}]"
+)
+_ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
+_BATCH = f"POST {_TABLE}/batch"
+
+# A setup request can use the same route as the failed mutation. Require
+# the outcome the test explicitly asserted on its own gateway response.
+GATEWAY_OUTCOMES = {
+    _STORE_ROOT: (_ENROLLMENT_STATUS, 503, "MetadataMutationOutcomeUnknown"),
+    _SCHEMA_REPLY: (f"PUT {_TABLE}/schema", 409, "unknown-v1"),
+    _ABORT_REPLY + "[abort-{engine}]": (_BATCH, 409, "graph_cycle"),
+    _ABORT_REPLY + "[unconfirmed-abort-{engine}]": (
+        _BATCH,
+        409,
+        "transaction_outcome_unknown",
     ),
 }
 
 
-BACKUP_DISPATCH = {
-    role: "test_online_merge_recovery.py::test_backup_checkpoint_dispatch"
-    f"[{role}-backup_pin_reply-{{engine}}]"
-    for role in ("metadata", "data")
+def gateway_outcome_failures(routes, cases):
+    for case, (operation, status, outcome) in GATEWAY_OUTCOMES.items():
+        if case not in cases:
+            continue
+        expected = {"test": case, "role": "data", "status": status, "outcome": outcome}
+        if expected not in routes.get(operation, {}).get("matched_outcomes", ()):
+            yield f"Missing paired data gateway outcome {outcome} for {operation} in {case}"
+
+
+_READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
+RECOVERY_ROLES = {
+    "test_distributed_privacy.py::test_distributed_privacy_scan_recovers_lost_submission_reply[{engine}]": {
+        "data": (
+            f"PUT {_SCOPED_PRIVACY}",
+            f"POST {_SCOPED_PRIVACY}/scans",
+            f"GET {_SCOPED_PRIVACY}/scans/{{scanId}}",
+        ),
+    },
+    _STORE_ROOT: {"data": ("POST /db/v1/store-roots/enroll", _ENROLLMENT_STATUS)},
+    _DISCOVERY
+    + "test_backup_restore_discovers_leader_past_stalled_topology[{engine}]": {
+        "metadata": ("POST /db/v1/restore", "GET /db/v1/restore/jobs/{job_id}"),
+        "data": (_READ_DOCUMENT,),
+    },
+    _DISCOVERY
+    + "test_catalog_mutations_do_not_wait_for_diagnostic_status[all-{engine}]": {
+        "data": ("POST /db/v1/databases/{databaseName}",),
+    },
+    _SCHEMA_REPLY: {"data": (f"GET {_TABLE}",)},
+    _DISCOVERY
+    + "test_dag_commit_recovers_lost_metadata_handoff_reply[prepared_handoff_reply-{engine}]": {
+        "data": (_BATCH, _READ_DOCUMENT),
+    },
+    _ABORT_REPLY + "[abort-{engine}]": {"data": (_READ_DOCUMENT,)},
+    _ABORT_REPLY + "[unconfirmed-abort-{engine}]": {"data": (_READ_DOCUMENT,)},
+    **{
+        "test_online_merge_recovery.py::test_backup_checkpoint_dispatch"
+        f"[{role}-backup_pin_reply-{{engine}}]": {role: ("POST /db/v1/backup",)}
+        for role in ("metadata", "data")
+    },
 }
 
 
@@ -168,14 +217,10 @@ def failures(report, cases, digest):
 
     if CATALOG_DISPATCH in cases:
         yield from catalog_dispatch_failures(report["routes"])
-    for case, operations in GATEWAY_RECOVERY.items():
+    yield from gateway_outcome_failures(report["routes"], cases)
+    for case, roles in RECOVERY_ROLES.items():
         if case in cases:
-            yield from listener_failures(report["routes"], case, {"data": operations})
-    for role, case in BACKUP_DISPATCH.items():
-        if case in cases:
-            yield from listener_failures(
-                report["routes"], case, {role: ("POST /db/v1/backup",)}
-            )
+            yield from listener_failures(report["routes"], case, roles)
 
     paired = set()
     for operation, row in report["routes"].items():

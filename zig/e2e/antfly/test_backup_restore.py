@@ -79,6 +79,7 @@ from recovery_files import (
     embedded_markers,
     file_sha256,
 )
+from replication_coverage import assert_catalog_outcome
 from replication_recovery_workload import (
     assert_recovery_index,
     assert_strong_scan,
@@ -5857,9 +5858,7 @@ def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_clust
             auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
             timeout=5,
         )
-        assert pending.status_code == 503, pending.status_code
-        assert pending.text.strip() == "MetadataMutationOutcomeUnknown", pending.text
-        assert "X-Antfly-Raft-Mutation-Outcome" not in pending.headers
+        assert_catalog_outcome(pending, "MetadataMutationOutcomeUnknown")
         _enroll_store_root_once(
             session,
             None,
