@@ -81,11 +81,33 @@ def unmet_targets(metrics):
     # Presence of a successful profile on one route cannot qualify another.
     observations = metrics.get("p99_observations", {})
     missing = []
-    for key in ("acquisition", "normal", "materialized", "exact", "confirmed_commit"):
+    for key in ("acquisition", "materialized", "exact", "confirmed_commit"):
         observed = observations.get(key, {})
         if not observed.get("samples") or observed.get("below_target") is not True:
             missing.append(key)
     return missing
+
+
+def workload_checks(metrics):
+    """Distinguish the four operation targets from client workload coverage."""
+    normal = metrics.get("p99_observations", {}).get("normal", {})
+    pooled = metrics.get("p99_observations", {}).get("acquisition", {})
+    mix = metrics.get("admission_by_intent", {}).get("fixed_3_to_1_p99_ms")
+    paced = metrics.get("reader_mode") == "mixed" and metrics.get("reader_period_ns")
+    return {
+        # Keep the original normal-client check including all declines.
+        "normal_including_fallbacks": bool(normal.get("samples"))
+        and normal.get("below_target") is True,
+        # Missing slower slots may change the observed mix appreciably.
+        # Preserve the actual observed percentile alongside this control.
+        "paced_mix_acquisition": (
+            mix is not None
+            and pooled.get("target_below_ms") is not None
+            and mix < pooled["target_below_ms"]
+        )
+        if paced
+        else None,
+    }
 
 
 def covered_metrics(run):
@@ -464,13 +486,22 @@ def main():
                 failed = True
             if arm == "fresh":
                 run["unmet_targets"] = unmet_targets(metrics)
-                if check_targets and run["unmet_targets"]:
-                    print(
-                        "Missing or unmet fresh p99 targets",
-                        run["unmet_targets"],
-                        flush=True,
-                    )
-                    failed = True
+                run["workload_checks"] = workload_checks(metrics)
+                if check_targets:
+                    if run["unmet_targets"]:
+                        print(
+                            "Missing or unmet fresh p99 targets",
+                            run["unmet_targets"],
+                            flush=True,
+                        )
+                        failed = True
+                    if False in run["workload_checks"].values():
+                        print(
+                            "Fresh client workload check failed",
+                            run["workload_checks"],
+                            flush=True,
+                        )
+                        failed = True
             print(
                 {k: v for k, v in metrics.items() if k not in ("load1", "receipts")},
                 flush=True,

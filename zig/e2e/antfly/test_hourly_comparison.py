@@ -24,6 +24,7 @@ import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier, Event, Lock
 
@@ -74,6 +75,32 @@ class HostActivity:
         self.previous = None
         self.compilers = {}
         self.competitors = {}
+        self.samples = 0
+        self.longest_gap = 0.0
+
+    @contextmanager
+    def monitoring(self, enabled, current_batch, *, interval=1.0):
+        """Independently sample even during a slow write or a slow disk walk."""
+        if not enabled:
+            yield
+            return
+        stop = Event()
+
+        def monitor():
+            while not stop.wait(interval):
+                self.sample(current_batch())
+
+        self.sample(current_batch())
+        # The fixture pool's size and the serial controls are intentional.
+        # This task must neither occupy a reader slot nor queue behind it.
+        with ThreadPoolExecutor(1, thread_name_prefix="host-sample") as pool:
+            probe = pool.submit(monitor)
+            try:
+                yield
+            finally:
+                stop.set()
+                probe.result()
+                self.sample(current_batch())
 
     def sample(self, batch):
         # Never collect command arguments or persist process identifiers.
@@ -96,13 +123,17 @@ class HostActivity:
         if compilers:
             self.compilers[batch] = compilers
 
+        self.samples += 1
         if self.previous is not None:
             start, before = self.previous
             seconds = (now - start) / 1e9
+            self.longest_gap = max(self.longest_gap, seconds)
             # Idle local servers are common. Require a measured CPU increase
             # totaling at least a quarter core, with a floor for short samples.
+            # A process first appearing after the baseline can consume
+            # a complete interval of CPU and exit before the next probe.
             cpu = sum(
-                max(value - before.get(pid, value), 0) for pid, value in others.items()
+                max(value - before.get(pid, 0), 0) for pid, value in others.items()
             )
             if cpu >= max(0.05, seconds / 4):
                 self.competitors[batch] = dict(cpu_seconds=cpu, wall_seconds=seconds)
@@ -133,6 +164,56 @@ def test_comparison_detects_competing_workloads(monkeypatch):
         activity.sample(batch)
     assert activity.compilers == {0: 2, 1: 2, 2: 2}
     assert activity.competitors == {2: dict(cpu_seconds=1, wall_seconds=2)}
+
+
+def test_host_monitor_catches_new_process_without_writer_or_sampler_progress(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    observed = Event()
+    activity = HostActivity(
+        SimpleNamespace(
+            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
+        )
+    )
+
+    def processes(*args, **kwargs):
+        if activity.previous is None:
+            return "4 01:40 antfly"
+        observed.set()
+        return "4 02:40 antfly\n6 0:02.00 /new/bin/antfly"
+
+    monkeypatch.setattr(subprocess, "check_output", processes)
+    monkeypatch.setattr(
+        time, "monotonic_ns", lambda: (activity.samples + 1) * 1_000_000_000
+    )
+    with activity.monitoring(True, lambda: 3, interval=0.005):
+        assert observed.wait(5)
+    assert activity.competitors == {3: dict(cpu_seconds=2, wall_seconds=1)}
+    assert activity.samples >= 3 and activity.longest_gap == 1
+
+
+def test_host_monitor_propagates_failed_probe(monkeypatch):
+    from types import SimpleNamespace
+
+    activity = HostActivity(
+        SimpleNamespace(
+            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
+        )
+    )
+    failed = Event()
+
+    def sample(batch):
+        if activity.samples:
+            failed.set()
+            raise RuntimeError("probe")
+        activity.samples += 1
+
+    monkeypatch.setattr(activity, "sample", sample)
+    with pytest.raises(RuntimeError, match="probe"):
+        with activity.monitoring(True, lambda: 0, interval=0.005):
+            assert failed.wait(5)
 
 
 def require_disk_headroom(root):
@@ -2013,6 +2094,21 @@ def check_read(
                 },
                 instant=int(instant),
             )
+    # An unrestricted primary scan can be correct but cannot substitute
+    # for a working materialization. Only replay and transient readiness
+    # can move an ordinary indexed request onto the exact path here.
+    if (
+        active
+        and not exact
+        and proof is None
+        and route
+        not in (
+            "materialized_temporal",
+            "scan_stale_temporal_index",
+            "scan_temporal_index_not_ready",
+        )
+    ):
+        return "unexpected_normal_route"
     if routes is not None:
         routes[route or "unreported"] += 1
     if sample is not None:
@@ -2974,8 +3070,11 @@ def test_control_coverage_is_independent_of_limits_and_instrumentation():
     coverage = runner["comparison_coverage"]
     fresh = runs[1]["metrics"]
     missing = runner["unmet_targets"](fresh)
-    assert len(missing) == 5
-    assert coverage(runs, order)["upstream"]["comparable_to_fresh"] == sorted(missing)
+    assert missing == ["acquisition", "materialized", "exact", "confirmed_commit"]
+    assert runner["workload_checks"](fresh)["normal_including_fallbacks"] is False
+    assert coverage(runs, order)["upstream"]["comparable_to_fresh"] == sorted(
+        [*missing, "normal"]
+    )
     # The legacy control lacks admission. A pending response in the other
     # repeat invalidates only the indexed write comparison.
     reads = ["exact", "materialized", "normal"]
@@ -2990,6 +3089,30 @@ def test_control_coverage_is_independent_of_limits_and_instrumentation():
     assert runner["unmet_targets"](fresh) == missing
     fresh["p99_observations"]["materialized"]["p99_ms"] = None
     assert coverage(runs, order)["upstream"]["comparable_to_fresh"] == ["exact"]
+
+
+def test_operation_targets_do_not_conflate_pooled_latency_with_client_workload():
+    runner, runs, _ = comparison_coverage_fixture()
+    metrics = runs[1]["metrics"]
+    metrics.update(
+        reader_mode="mixed",
+        reader_period_ns=100_000_000,
+        admission_by_intent={"fixed_3_to_1_p99_ms": 30.0},
+    )
+    for name, metric in metrics["p99_observations"].items():
+        if name != "normal":
+            metric.update(p99_ms=3.0, below_target=True)
+    assert not runner["unmet_targets"](metrics)
+    workload = runner["workload_checks"]
+    assert workload(metrics) == dict(
+        normal_including_fallbacks=False, paced_mix_acquisition=False
+    )
+    metrics["admission_by_intent"]["fixed_3_to_1_p99_ms"] = 19.99
+    assert workload(metrics)["paced_mix_acquisition"] is True
+    metrics["admission_by_intent"].clear()
+    assert workload(metrics)["paced_mix_acquisition"] is False
+    metrics["reader_period_ns"] = 0
+    assert workload(metrics)["paced_mix_acquisition"] is None
 
 
 def test_control_coverage_rejects_missing_failed_and_overlapped_repeats():
@@ -3272,6 +3395,16 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     b = dict(a, group_id=2)
     result["shard_reads"] = [a, b]
     assert check_read(response, expected, True, False, shards=2) == "ok"
+    for label in ("scan_stale_temporal_index", "scan_temporal_index_not_ready"):
+        result["profile"]["aggregation_execution"] = label
+        assert check_read(response, expected, True, False, shards=2) == "ok"
+    for label in ("scan", "scan_missing_temporal_index", None):
+        result["profile"]["aggregation_execution"] = label
+        assert (
+            check_read(response, expected, True, False, shards=2)
+            == "unexpected_normal_route"
+        )
+    result["profile"]["aggregation_execution"] = "materialized_temporal"
     assert (
         check_read(response, expected, True, False, shards=2, proof={})
         == "invalid_shard_proof"
@@ -3702,8 +3835,6 @@ def test_hourly_comparison(stateful_api):
 
     def sample(batch, after_pause=False):
         begin = time.monotonic_ns()
-        if os.environ["ANTFLY_COMPARISON_SIZE"] in ("medium", "release"):
-            host_activity.sample(batch)
         available.append(require_disk_headroom(api._server.root))
         usage = hourly_resources(api._server, batch)
         if diagnostic:
@@ -3741,7 +3872,11 @@ def test_hourly_comparison(stateful_api):
     # first write. Adding a sampler slot there would run serial readers
     # concurrently and could start a queued reader before the barrier.
     slots = workers if isolated else workers + 1 + int(check_drain)
-    with ThreadPoolExecutor(slots) as pool:
+    watch_host = os.environ["ANTFLY_COMPARISON_SIZE"] in ("medium", "release")
+    with (
+        host_activity.monitoring(watch_host, lambda: len(receipts)),
+        ThreadPoolExecutor(slots) as pool,
+    ):
         sampler = ResourceSampler(pool, sample)
         futures = [pool.submit(reader, i) for i in range(reader_count)]
         try:
@@ -3928,6 +4063,7 @@ def test_hourly_comparison(stateful_api):
             else dict(
                 before=window["before"],
                 completed=window["completed"],
+                materialized=verified["normal/materialized_temporal"],
                 correct=window["correct"],
                 drained=window["drained"],
                 correct_reads_s=window["correct"]
@@ -4010,6 +4146,8 @@ def test_hourly_comparison(stateful_api):
         normal_p99_ms=clients["attempts"]["normal"]["p99_ms"],
         scan_p99_ms=clients["attempts"]["forced"]["p99_ms"],
         load1=loads,
+        host_samples=host_activity.samples,
+        host_longest_gap_seconds=host_activity.longest_gap,
         competing_zig_by_batch=host_activity.compilers,
         competing_antfly_by_batch=host_activity.competitors,
         peak_rss_kib=max(rss),
@@ -4086,6 +4224,10 @@ def test_hourly_comparison(stateful_api):
     if not isolated and reader_count:
         required = {"normal", "forced"} if reader_mode == "mixed" else {"normal"}
         assert required <= {key.split("/")[0] for key in verified}, report
+        if active:
+            # A quiet probe or a response after the final write cannot
+            # certify acceleration during concurrent ingestion.
+            assert verified["normal/materialized_temporal"] > 0, report
     assert not isolated or outcomes.total() == 4 * rounds, report
     populated = sum(n > 0 for n in seed_rows_by_range)
     assert not active or advanced(*cuts, populated), report
