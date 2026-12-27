@@ -8156,7 +8156,7 @@ fn temporalPredicateMatchesField(a: std.mem.Allocator, predicate: std.json.Value
 fn temporalFieldMatchesPath(a: std.mem.Allocator, raw: []const u8, field: []const u8) std.mem.Allocator.Error!bool {
     const path = filter_predicate.nativeFilterFieldAlloc(a, raw) catch |err| switch (err) {
         error.InvalidArgument => return false,
-        else => return err,
+        error.OutOfMemory => return error.OutOfMemory,
     };
     defer if (raw[0] == '/') a.free(path);
     return std.mem.eql(u8, path, field);

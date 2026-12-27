@@ -17172,7 +17172,7 @@ fn compileTemporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Inde
         } else {
             const path = @import("query/predicate.zig").nativeFilterFieldAlloc(a, constraint.field) catch |err| switch (err) {
                 error.InvalidArgument => return null,
-                else => return err,
+                error.OutOfMemory => return error.OutOfMemory,
             };
             defer if (constraint.field[0] == '/') a.free(path);
             const group = temporalSourceField(index, path, .group) orelse return null;
