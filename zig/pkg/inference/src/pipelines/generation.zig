@@ -7818,6 +7818,32 @@ pub const NativeGenerationPipeline = struct {
     /// rows on the target's. Keeps the decode state's token count equal to
     /// `seq_len` (the newest token's row is reserved, written by the next
     /// verify).
+    /// Diagnosis: one assistant step from the same inputs on the target's
+    /// backend (companion weights) and on the assistant's own backend, both
+    /// reading the rows before `start`.
+    fn compareCompanionDraft(self: *NativeGenerationPipeline, planned: *PlannedMtp, plain: *PlainKvDecode, decode_state: *NativeDecodeState, newest: i64, start: usize) !void {
+        const allocator = self.allocator;
+        const draft_cb = self.draft_cb orelse return error.MissingDraftModel;
+        const backbone: usize = self.gpt_config.hidden_size;
+        const embed_w = try gpt_arch.getEmbeddingWeight(&self.cb, self.gpt_config);
+        defer self.cb.free(embed_w);
+        const embedded = try self.cb.embeddingLookup(embed_w, &.{newest}, 1, backbone);
+        const scaled = try gpt_arch.maybeScaleTokenEmbeddings(&self.cb, allocator, self.gpt_config, embedded, 1, backbone);
+        defer self.cb.free(scaled);
+        const on_target = try planned_speculation.debugDraftToken(&self.cb, allocator, self.gpt_config, &planned.assistant, &plain.cache, start, start, scaled, planned.activation);
+        var plain_assistant = planned.assistant;
+        plain_assistant.config.weight_prefix = "";
+        const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
+        var draft_view = (try gpt_arch.PlainKvCache.initPaged(&draft_cb, allocator, &self.gpt_config, manager, decode_state.kv_storage, decode_state.sequence_id.?, decode_state.pool_id.?, .{})) orelse return error.UnsupportedOperation;
+        defer draft_view.deinit(&draft_cb);
+        const emb_d = (try draft_cb.copyTensorFromBackend(&self.cb, scaled)) orelse return error.UnsupportedBackend;
+        defer draft_cb.free(emb_d);
+        const act_d = (try draft_cb.copyTensorFromBackend(&self.cb, planned.activation)) orelse return error.UnsupportedBackend;
+        defer draft_cb.free(act_d);
+        const on_draft = try planned_speculation.debugDraftToken(&draft_cb, allocator, self.gpt_config, &plain_assistant, &draft_view, start, start, emb_d, act_d);
+        std.debug.print("speculation compare start={d} source={d}: target backend token={d} norm={d:.4}; assistant backend token={d} norm={d:.4}\n", .{ start, newest, on_target.token, on_target.norm, on_draft.token, on_draft.norm });
+    }
+
     fn speculativeDecodeGemma4MtpPlanned(
         self: *NativeGenerationPipeline,
         planned: *PlannedMtp,
@@ -7839,6 +7865,7 @@ pub const NativeGenerationPipeline = struct {
         const plain = try self.plainKvState(decode_state, seq_len.*);
         plain.drain(&self.cb);
         try plain.plan.setPipelined(false);
+        if (platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_COMPARE_DRAFT")) self.compareCompanionDraft(planned, plain, decode_state, token_ids[start], start) catch |err| std.debug.print("speculation compare failed: {s}\n", .{@errorName(err)});
 
         // The verify writes rows start..start+count: account them first, as
         // the paged views read through the sequence's token count, and give

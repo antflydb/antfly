@@ -306,6 +306,34 @@ fn joinRows(backend: *const ComputeBackend, allocator: std.mem.Allocator, parts:
     return joined;
 }
 
+/// One eager assistant step over `view` (reading rows [0, `length`)) at
+/// position `position`, for comparing backends in diagnosis. Returns the
+/// draft token and the L2 norm of the projected activation.
+pub fn debugDraftToken(
+    backend: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    target: gpt_mod.Config,
+    assistant: *const Assistant,
+    view: *const gpt_arch.PlainKvCache,
+    position: usize,
+    length: usize,
+    embedding: CT,
+    activation: CT,
+) !struct { token: usize, norm: f32 } {
+    var copy = view.*;
+    copy.positions = length - 1;
+    const ctx = gpt_arch.DecodeContext{ .total_sequence_len = position + 1, .query_sequence_len = 1, .kv_sequence_len = position + 1, .plain_kv = &copy };
+    const step = try draftStep(backend, allocator, target, assistant, embedding, activation, &ctx);
+    defer backend.free(step.activation);
+    const token = try gpt_arch.resolveGreedyDeviceTokenTensor(backend, allocator, step.token);
+    backend.free(step.token);
+    const values = try backend.toFloat32(step.activation, allocator);
+    defer allocator.free(values);
+    var sum: f64 = 0;
+    for (values) |v| sum += @as(f64, v) * v;
+    return .{ .token = token, .norm = @floatCast(@sqrt(sum)) };
+}
+
 const DraftStep = struct { token: CT, activation: CT };
 
 /// One assistant step: concat(embedding, activation) through
