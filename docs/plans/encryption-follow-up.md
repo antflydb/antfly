@@ -2751,3 +2751,64 @@ simulated provider inventories. A changed departing envelope, an
 incomplete incoming transfer keyring or a mismatched snapshot ID
 prevented clearance. Cloud permissions and retained provider bytes still
 require an isolated hosted drill.
+
+The same binary passed three mixed LEANN lost-volume cases with fixture
+seed 683 in 643 seconds. Both Raft and QuePaxa recovered with a buffered
+generation. The third case recovered Raft with a committed mixed index.
+The two clustered column replacement cases (shared and separate roles)
+and the child proof policy check across a metadata quorum restart passed
+in 178 seconds. All six ran on spiderbeetle.
+
+### Checkpoint roster and historical proof qualification
+
+The stripped baseline Debug target `antfly-managed-raft-proof-test`
+passed 30 prerequisite and 35 focused tests on spiderbeetle at
+`5c0bc7fcb1` and `0ec2f6a355`. Standby replay and cold Raft snapshot
+installation bind the policy to the signed enrollment for its exact
+range. A missing or mismatched roster cannot activate the policy.
+The separate successor decision checks a sealed predecessor, one changed
+slot, ordered identities and fresh approvals from every successor voter.
+The decision test covers cold decoding and stale or missing approvals.
+It does not exercise live joint consensus, new file installation or
+publication of a replacement managed signing roster.
+
+At `70790ae38b` the offline archive reader computes private roster
+commitments in its bounded copy loop. Only public verifier material enters
+the archive. The stripped storage command passed 11 archive cases and two
+frozen v0.3.12 receipt cases. The metadata proof target at `a0d6b53ffe`
+passed 62 tests. Python independently checked the hybrid enrollment
+successor and historical signatures at `e7f196b2b2` in four packaged
+cases using `98a17de3b49a`. Its transport selection suite passed 642
+tests. These counts overlap.
+
+### Retained S3 versions and recovery transport
+
+At `5550024f90` the six offline suites for retirement, AWS storage, GCS
+restore, GCS and GCP volume retirement and transport passed 2,664 tests
+and 310 subtests with `98a17de3b49a` and the local embedded library.
+The restore fixtures use simulated providers. No AWS or GCP account was
+accessed for these checks.
+
+For version 3 through 9 fleet inventories, an S3 scope with
+`archive_recoveries` can require `recovery_transport`. Pin `deployment`,
+`run_id`, `plan`, `plan_sha256`, `evidence`, `evidence_sha256` and a
+nonempty `cloudtrail` array of objects with `path` and `sha256`.
+Paths resolve relative to the approved inventory. Collect the restore
+reports with `--deployment` and `--run-id` on `s3-restore` or
+`s3-managed-restore`. Use a dedicated recovery role session.
+
+Require one `s3:GetObject` service probe per version. Bind the hash of
+the session ARN and the hash of `s3://BUCKET/KEY?versionId=VERSION`.
+Percent-encode the UTF-8 key and version, preserving slashes in the key.
+The endpoint observations and bucket-owner log must agree on request ID,
+TLS selection and the full recovery read. Require `bytesTransferredOut`.
+The fleet receipt records `matched_generations` and
+`cloudtrail_log_sha256`. A missing transport requirement makes no claim
+about the deployed route.
+
+For a fresh write followed by recovery, `s3-tls` additionally accepts
+`--recovery-version-id`, `--recovery-transport` and
+`--recovery-transport-sha256`. The version 1 manifest pins `report`,
+`plan` and `evidence` with a corresponding `_sha256` field for each.
+The writer response must identify the version recovered. Keep AWS
+qualification offline until an environment is explicitly approved.
