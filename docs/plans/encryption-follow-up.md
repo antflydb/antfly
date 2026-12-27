@@ -2209,3 +2209,26 @@ archive cases and the three offline credential and workflow checks.
 The archive test exercises public verifier binding. It does not prove
 signature validity for other durable proof families. The transport
 report suites passed 732 cases including missing-evidence rejection.
+
+### Admission of checkpoint proof policy rows
+
+Before this change the offline verifier accepted an activation marker in
+an AFMCHK01 checkpoint, while standby installation rejected it. Archive,
+preview and restore now require the header flags to match the observed
+native activation, group proof floors and managed checkpoint records.
+A native activation must match the enrolled verifier fingerprint of
+the same root. The group floors use the installer's marker checks.
+Public archives cannot supply missing activation rows. Historical
+checkpoints without activation retain their original recovery path.
+
+On macOS arm64 the stripped Debug offline CLI (SHA-256 prefix
+`fb18d2c97abb`) passed all eight archive cases, including 29 invalid
+policy combinations on creation, read-only preview and restore. It
+also passed 55 standby retirement cases. The transport report suites
+passed 733 tests. The historical focus now requires 14 cases. Its
+full rerun awaits a rebuilt server. Full installation still checks
+topology activation, managed rollout contents and application state.
+
+The seven recovery suites with the existing CLI `6d7a4a1181e9` and
+embedded library `09083e75f644` passed 3,398 cases with no skips.
+This run used local files and simulated cloud inventory.

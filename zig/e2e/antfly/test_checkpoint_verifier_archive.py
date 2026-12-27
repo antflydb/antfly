@@ -22,9 +22,8 @@ import struct
 import subprocess
 from pathlib import Path
 
-import pytest
-
 import conftest as harness
+import pytest
 
 
 def _enrollment(root):
@@ -44,8 +43,10 @@ def _enrollment(root):
     return address.encode(), json.dumps(identity, separators=(",", ":")).encode()
 
 
-def _checkpoint(rows):
-    return b"AFMCHK01" + b"".join(
+def _checkpoint(rows, *, flags=None):
+    if flags is None:
+        flags = int(any(key.endswith(b":native-restore-mldsa87") for key, _ in rows))
+    return f"AFMCHK{flags + 1:02d}".encode() + b"".join(
         struct.pack("<IQ", len(key), len(value)) + key + value
         for key, value in sorted(rows)
     )
@@ -82,6 +83,7 @@ def storage(tmp_path):
                     digest,
                 ],
                 capture_output=True,
+                check=False,
                 timeout=20,
             )
             assert set(tmp_path.iterdir()) == files
@@ -91,7 +93,7 @@ def storage(tmp_path):
                 assert check.returncode == 0, check.stderr
                 preview = json.loads(check.stdout)
         result = subprocess.run(
-            [*args, output, digest], capture_output=True, timeout=20
+            [*args, output, digest], capture_output=True, check=False, timeout=20
         )
         assert not list(tmp_path.glob("*.partial-*"))
         if reject:
@@ -344,3 +346,72 @@ def test_checkpoint_verifier_archive_pins_same_root_pq_generation(storage, tmp_p
         report = storage(checkpoint, output, pin, archive=archive, pq_verifiers=1)
         assert report["restored_rows"] == 2
         assert output.read_bytes() == data
+
+
+def test_checkpoint_verifier_archive_requires_matching_policy_rows(storage, tmp_path):
+    previous = _enrollment(99)
+    identity, verifier, marker = _hybrid_rows()
+    records = [previous, identity, verifier]
+    source = tmp_path / "checkpoint"
+    archive = tmp_path / "public"
+    recovered = tmp_path / "recovered"
+    prefix = f"metadata:{21:016x}:".encode()
+    floors = [
+        (2, (prefix + b"replication-bootstrap-mldsa87", b"mldsa87")),
+        (4, (prefix + b"initial-child-mldsa87", b"mldsa87")),
+        (16, (prefix + b"native-restore-manifest-required", b"v1")),
+        (32, (prefix + b"replication-receipts-mldsa87", b"mldsa87")),
+    ]
+    invalid = [
+        (0, [marker]),
+        (0, [(b"\x00\x00__metadata__:standalone_ha:outbox", b"pending")]),
+        (1, []),
+        (1, [marker, marker]),
+        (1, [(marker[0], marker[1][1:])]),
+        (1, [(marker[0], bytes(32))]),
+        (1, [(previous[0] + b":native-restore-mldsa87", marker[1])]),
+        (8, []),
+        (0, [(prefix + b"managed-checkpoint-proof-floor:0000000000000001", b"x")]),
+    ]
+    for flag, floor in floors:
+        invalid.extend(
+            [
+                (0, [floor]),
+                (flag, []),
+                (flag, [floor, floor]),
+                (flag, [(floor[0], b"wrong")]),
+                (
+                    flag,
+                    [
+                        (
+                            floor[0].replace(prefix, b"metadata:000000000000000a:"),
+                            floor[1],
+                        )
+                    ],
+                ),
+            ]
+        )
+    saved = tmp_path / "historical.afver"
+    for flags, policy in invalid:
+        # Even an independently pinned digest cannot override the policy.
+        data = _checkpoint([*records, *policy], flags=flags)
+        source.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        storage(source, archive, digest, reject=True)
+        # An archive from an earlier writer can contain valid public rows
+        # for a checkpoint whose private policy is inconsistent.
+        saved.write_bytes(
+            b"AFVER001" + bytes.fromhex(digest) + _checkpoint(records)[8:]
+        )
+        source.write_bytes(_checkpoint(policy, flags=flags))
+        storage(source, recovered, digest, archive=saved, reject=True)
+
+    flags = 1 + sum(flag for flag, _ in floors)
+    policy = [marker, *(row for _, row in floors)]
+    original = _checkpoint([*records, *policy], flags=flags)
+    pin = hashlib.sha256(original).hexdigest()
+    source.write_bytes(original)
+    storage(source, archive, pin, pq_verifiers=1)
+    source.write_bytes(_checkpoint(policy, flags=flags))
+    storage(source, recovered, pin, archive=archive, pq_verifiers=1)
+    assert recovered.read_bytes() == original

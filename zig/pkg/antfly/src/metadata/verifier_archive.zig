@@ -74,7 +74,55 @@ const PublicRows = struct {
     previous: [128]u8 = undefined,
     len: usize = 0,
     pending: ?[32]u8 = null,
+    verified: ?[32]u8 = null,
+    group: ?u64 = null,
+    policies: checkpoint.ProofPolicies,
+    seen: checkpoint.ProofPolicies = .{},
     value: [enrollment.Identity.max_record_bytes]u8 = undefined,
+
+    fn bindGroup(self: *PublicRows, group: u64) !void {
+        if (self.group) |prior| {
+            if (group != prior) return invalid;
+        } else self.group = group;
+    }
+
+    // Policy rows must be supplied by the checkpoint, never the public
+    // archive. Consume only fixed-size markers here. Other private records
+    // continue through the bounded copy loop, including managed rollouts.
+    fn policyValue(self: *PublicRows, input: *std.Io.Reader, row: *const Row, buffer: []u8) !?[]const u8 {
+        const key = row.key();
+        if (key.len != row.key_len) return null;
+        if (std.mem.eql(u8, key, checkpoint.outbox_key)) return invalid;
+        if (hybrid.GroupFloor.address(key)) |address| {
+            try self.bindGroup(address.group);
+            if (row.value_len > buffer.len) return invalid;
+            const value = buffer[0..@intCast(row.value_len)];
+            try input.readSliceAll(value);
+            try self.policies.observeFloor(&self.seen, address.group, .{ .key = key, .value = value }, invalid);
+            return value;
+        }
+        if (enrollment.recordParent(key)) |parent| {
+            // The merged stream is ordered by enrollment, verifier, then
+            // activation. Never carry a verifier into the next incarnation.
+            const id = self.verified orelse return invalid;
+            if (!self.policies.native_restore or row.value_len != id.len or
+                !std.mem.eql(u8, key[parent.len..], enrollment.native_restore_pq_required_suffix) or
+                self.len != parent.len + enrollment.pq_key_suffix.len or
+                !std.mem.eql(u8, parent, self.previous[0..parent.len])) return invalid;
+            const value = buffer[0..id.len];
+            try input.readSliceAll(value);
+            if (!std.mem.eql(u8, &id, value)) return invalid;
+            self.verified = null;
+            self.seen.native_restore = true;
+            return value;
+        }
+        if (@import("managed_checkpoint_rollout.zig").isRecordKey(key)) {
+            if (!self.policies.managed_checkpoint) return invalid;
+            try self.bindGroup(try std.fmt.parseInt(u64, key["metadata:".len..][0..16], 16));
+            self.seen.managed_checkpoint = true;
+        }
+        return null;
+    }
 
     fn consume(self: *PublicRows, a: std.mem.Allocator, input: *std.Io.Reader, row: *const Row, report: *Report) ![]const u8 {
         const parent = row.parent() orelse return invalid;
@@ -87,11 +135,14 @@ const PublicRows = struct {
             const group = try std.fmt.parseInt(u64, parent["metadata:".len..][0..16], 16);
             var buf: [128]u8 = undefined;
             if (!std.mem.eql(u8, parent, try enrollment.key(&buf, group, id.store_id, id.root_incarnation))) return invalid;
+            try self.bindGroup(group);
+            self.verified = null;
             self.pending = id.pq_key_id;
             report.enrollments += 1;
         } else {
             if (!std.mem.eql(u8, parent, self.previous[0..self.len])) return invalid;
             _ = try hybrid.enrolledKey(self.pending orelse return invalid, bytes);
+            self.verified = self.pending;
             self.pending = null;
             report.pq_verifiers += 1;
         }
@@ -105,7 +156,7 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
     var report = Report{ .checkpoint_sha256 = std.fmt.bytesToHex(expected, .lower), .output_sha256 = undefined, .size_bytes = 0 };
     var hash = Sha256.init(.{});
     const header = (try input.takeArray(8)).*;
-    _ = try checkpoint.ProofPolicies.fromCheckpoint(&header);
+    const policies = try checkpoint.ProofPolicies.fromCheckpoint(&header);
     if (archive) |source| {
         if (!std.mem.eql(u8, try source.takeArray(8), magic) or !std.mem.eql(u8, try source.takeArray(32), &expected)) return invalid;
         try writer.write(&header);
@@ -114,7 +165,7 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         try writer.write(magic);
         try writer.write(&expected);
     }
-    var public: PublicRows = .{};
+    var public: PublicRows = .{ .policies = policies };
     var buffer: [64 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
     var current = try Row.read(input);
@@ -152,6 +203,8 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
             try writer.write(&row.header);
             try writer.write(row.key());
             try writer.write(value);
+        } else if (try public.policyValue(input, row, &buffer)) |marker| {
+            if (archive == null) hash.update(marker) else try writer.write(marker);
         } else {
             var left = row.value_len + row.key_len - row.key().len;
             while (left != 0) {
@@ -163,7 +216,7 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         }
         current = try Row.read(input);
     }
-    if (public.pending != null or report.enrollments == 0) return invalid;
+    if (public.pending != null or report.enrollments == 0 or !std.meta.eql(policies, public.seen)) return invalid;
     const output = try writer.finish();
     const actual = if (archive == null) hash.finalResult() else output.sha256;
     if (!std.mem.eql(u8, &actual, &expected)) return error.CheckpointDigestMismatch;
