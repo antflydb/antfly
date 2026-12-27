@@ -1,0 +1,208 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The local user database and Casbin policy share one independent key.
+//! Personal connector state may live beside this LSM and is never part of
+//! an auth migration. Publish a new directory without replacing the source.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const identity = local.storage_db_root_identity;
+const enrollment = @import("directory_enrollment.zig");
+const lsm = local.storage_lsm_backend;
+const Mount = local.common_directory_key_mount.Mount;
+const contract = @import("../usermgr/portable_seed_contract.zig");
+const namespaces = [_]?[]const u8{ null, contract.users_namespace, contract.casbin_namespace };
+const prefix = "antfly/auth-store/v1/";
+
+fn owner(state: identity.State) [prefix.len + 32]u8 {
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, state.incarnation, .little);
+    return prefix.* ++ std.fmt.bytesToHex(bytes, .lower);
+}
+
+pub const Protection = struct {
+    mount: ?*Mount = null,
+
+    pub fn deinit(self: *Protection) void {
+        if (self.mount) |mount| mount.deinit();
+        self.* = undefined;
+    }
+
+    pub fn key(self: Protection) ?local.common_directory_key.Managed {
+        return if (self.mount) |mount| mount.root() else null;
+    }
+
+    pub fn init(a: std.mem.Allocator, io: std.Io, path: []const u8, fallback: ?[]const u8) !Protection {
+        const env = @import("antfly_platform").env;
+        const ring = env.getenvSlice("ANTFLY_AUTH_DIRECTORY_KEYRING") orelse
+            env.getenvSlice("ANTFLY_STANDALONE_WORKFLOW_KEYRING") orelse
+            fallback orelse env.getenvSlice("ANTFLY_RAFT_METADATA_KEYRING") orelse
+            env.getenvSlice("ANTFLY_QUEPAXA_METADATA_KEYRING") orelse
+            env.getenvSlice("ANTFLY_RAFT_PRIMARY_KEYRING") orelse
+            env.getenvSlice("ANTFLY_QUEPAXA_PRIMARY_KEYRING");
+        return open(a, io, path, ring, true);
+    }
+
+    fn open(a: std.mem.Allocator, io: std.Io, path: []const u8, keyring: ?[]const u8, create: bool) !Protection {
+        var fresh = false;
+        const state = identity.load(a, io, path) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                if (!create) return err;
+                if (keyring == null) return .{};
+                // A plaintext installation must be copied explicitly. Do not
+                // assign a new identity to an existing or damaged database.
+                if (std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false })) |dir| {
+                    defer dir.close(io);
+                    var it = dir.iterate();
+                    if (try it.next(io) != null) return error.LsmProtectionModeMismatch;
+                } else |open_err| if (open_err != error.FileNotFound) return open_err;
+                fresh = true;
+                break :blk try identity.newState(io);
+            },
+            else => return err,
+        };
+        if (!fresh and !try enrollment.hasEnvelope(io, path)) return error.LsmProtectionModeMismatch;
+        const binding = owner(state);
+        const mounted = try Mount.init(a, .{ .owner = &binding, .keyring_path = keyring orelse return error.LsmProtectionModeMismatch });
+        errdefer mounted.deinit();
+        try mounted.keyring.validate();
+        if (fresh) {
+            // The LSM admits new envelopes only over an empty root. Keep its
+            // writer lock until the matching owner is durable, before any
+            // credential or policy is admitted to the store.
+            var initial = try lsm.Backend.open(a, path, .{ .directory_key = mounted.root() });
+            defer initial.close();
+            const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+            defer dir.close(io);
+            try identity.installStaged(dir, io, state);
+            try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, path);
+        }
+        return .{ .mount = mounted };
+    }
+};
+
+pub fn migrate(a: std.mem.Allocator, io: std.Io, source: []const u8, output: []const u8, keyring: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const root = try cwd.realPathFileAlloc(io, source, a);
+    defer a.free(root);
+    const name = std.fs.path.basename(output);
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidArguments;
+    const parent = try cwd.realPathFileAlloc(io, std.fs.path.dirname(output) orelse ".", a);
+    defer a.free(parent);
+    if (std.mem.eql(u8, parent, root) or (std.mem.startsWith(u8, parent, root) and parent[root.len] == std.fs.path.sep)) return error.InvalidArguments;
+    const target = try std.fs.path.join(a, &.{ parent, name });
+    defer a.free(target);
+    if (cwd.statFile(io, target, .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
+    const state = try identity.newState(io);
+    const binding = owner(state);
+    const mount = try Mount.init(a, .{ .owner = &binding, .keyring_path = keyring });
+    defer mount.deinit();
+    try mount.keyring.validate();
+    var original = try lsm.Backend.open(a, root, .{ .backend = .{ .create_if_missing = false } });
+    defer original.close();
+    var transition = try local.storage_db_generation_lifecycle.beginProcessExclusiveWithIo(target, io);
+    defer transition.deinit();
+    var stage = try transition.beginStaging();
+    defer stage.deinit();
+    {
+        var pin = try original.pinNativeCheckpoint();
+        defer pin.deinit();
+        const dir = try cwd.openDir(io, stage.path(), .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io);
+        try local.storage_db_native_backup.enrollPinnedPrimary(a, io, &pin, dir, mount.root(), .none);
+        try identity.installStaged(dir, io, state);
+        var restored = try lsm.Backend.open(a, stage.path(), .{ .directory_key = mount.root() });
+        defer restored.close();
+        for (namespaces) |namespace| try enrollment.verifyRecords(a, &original, &restored, namespace);
+    }
+    if (try stage.publishNew() != .durable) return error.DurabilityOutcomeUnknown;
+    try transition.reconcilePublished();
+}
+
+pub fn verify(a: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8) ![]u8 {
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
+    defer a.free(absolute);
+    var protection = try Protection.open(a, io, absolute, keyring, false);
+    defer protection.deinit();
+    const key = protection.key().?;
+    var backend = try lsm.Backend.open(a, absolute, .{
+        .backend = .{ .create_if_missing = false, .read_only = true },
+        .directory_key = key,
+    });
+    defer backend.close();
+    const users = try countRecords(a, &backend, contract.users_namespace);
+    const policies = try countRecords(a, &backend, contract.casbin_namespace);
+    const envelope = try std.fs.path.join(a, &.{ absolute, "directory.key" });
+    defer a.free(envelope);
+    const json = try local.common_backup_files.verifyDirectoryKey(a, io, envelope, key.owner, keyring);
+    defer a.free(json);
+    const report = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer report.deinit();
+    return std.json.Stringify.valueAlloc(a, .{ .version = 1, .owner = key.owner, .directory = report.value, .user_records = users, .policy_records = policies }, .{});
+}
+
+fn countRecords(a: std.mem.Allocator, backend: *lsm.Backend, namespace: []const u8) !u64 {
+    var store = try backend.runtimeStore(a, .{ .name = namespace });
+    defer store.deinit();
+    var txn = try store.beginRead();
+    defer txn.abort();
+    var cursor = try txn.openCursor();
+    defer cursor.close();
+    var current = try cursor.first();
+    var count: u64 = 0;
+    while (current != null) : (current = try cursor.next()) count += 1;
+    return count;
+}
+
+test "auth directory protection survives seed installation and rejects unprotected reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const db = try std.fs.path.join(a, &.{ root, "auth" });
+    defer a.free(db);
+    const path = try std.fs.path.join(a, &.{ root, "keys" });
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const seed = try contract.parse(a, "seed",
+        \\{"format_version":1,"generation":"seed","entries":[
+        \\{"namespace":"usermgr_casbin","key_base64":"cDo6dGVzdA==","value_base64":"eA=="},
+        \\{"namespace":"usermgr_users","key_base64":"dXNlcnBhc3M6dGVzdA==","value_base64":"eA=="}]}
+    );
+    defer seed.deinit();
+    try seed.installWithKeyring(a, lsm.BackendHandle, db, path);
+    const report = try verify(a, io, db, path);
+    defer a.free(report);
+    const decoded = try std.json.parseFromSlice(std.json.Value, a, report, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(1, decoded.value.object.get("user_records").?.integer);
+    try std.testing.expectEqual(1, decoded.value.object.get("policy_records").?.integer);
+    try std.testing.expectError(error.LsmProtectionModeMismatch, Protection.open(a, io, db, null, true));
+    try std.testing.expectError(error.AuthSeedTargetNotEmpty, seed.installWithKeyring(a, lsm.BackendHandle, db, path));
+    var protection = try Protection.init(a, io, db, path);
+    defer protection.deinit();
+    var backend = try lsm.BackendHandle.open(a, db, .{ .directory_key = protection.key() });
+    defer backend.close();
+    var store = try backend.backend.runtimeNamespaceStore(a);
+    defer store.deinit();
+    var read = try store.beginRead();
+    defer read.abort();
+    try std.testing.expectEqualStrings("x", try read.get(.{ .name = contract.users_namespace }, "userpass:test"));
+    try std.testing.expectEqualStrings("x", try read.get(.{ .name = contract.casbin_namespace }, "p::test"));
+}

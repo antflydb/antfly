@@ -4034,6 +4034,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const storage_contract = b.addExecutable(.{ .name = "antfly-storage-contract", .root_module = storage_contract_mod });
     b.step("antfly-storage-contract-bin", "Build the offline storage command process fixture").dependOn(&b.addInstallArtifact(storage_contract, .{}).step);
 
+    const auth_directory_tests = b.addTest(.{
+        .name = "auth-directory-tests",
+        .root_module = api_http_runtime_test_mod,
+        .filters = &.{"auth directory protection"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-auth-directory-test", "Verify the encrypted auth store and standby seed installation").dependOn(&addFilteredTestRunArtifact(b, auth_directory_tests).step);
+
     const cli_contract_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/cli_contract_main.zig"),
         .target = target,

@@ -172,6 +172,7 @@ pub const StorageOwnerContext = struct {
     lite_backend: ?lite_backend.Handle = null,
     lite_file_keyring: ?@import("antfly_local_sources").common_secret_keyring.Keyring = null,
     table_directory_keys: ?TableDirectoryKeys = null,
+    auth_protection: @import("../storage/auth_directory.zig").Protection = .{},
     auth_backend: ?antfly.lsm_backend.BackendHandle = null,
     auth_users_store: ?antfly.storage_backend_erased.Store = null,
     auth_casbin_store: ?antfly.storage_backend_erased.Store = null,
@@ -264,6 +265,7 @@ pub const StorageOwnerContext = struct {
         if (self.auth_casbin_store) |*store| store.deinit();
         if (self.auth_users_store) |*store| store.deinit();
         if (self.auth_backend) |*backend| backend.close();
+        self.auth_protection.deinit();
         if (self.lite_backend) |*backend| backend.deinit();
         if (self.lite_file_keyring) |ring| self.alloc.free(ring.path);
         if (self.table_directory_keys) |keys| {
@@ -1188,7 +1190,10 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     errdefer if (context.lite_backend) |*backend| backend.deinit();
     const auth_storage_path = request.auth_storage_path.slice();
     if (auth_storage_path.len != 0) {
+        context.auth_protection = try @import("../storage/auth_directory.zig").Protection.init(alloc, instance_io, auth_storage_path, if (context.lite_file_keyring) |ring| ring.path else null);
+        errdefer context.auth_protection.deinit();
         context.auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, auth_storage_path, .{
+            .directory_key = context.auth_protection.key(),
             .storage = context.backend_runtime.ptr().storage(),
         });
         errdefer context.auth_backend.?.close();

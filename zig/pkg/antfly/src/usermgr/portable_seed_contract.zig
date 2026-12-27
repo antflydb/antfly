@@ -255,7 +255,15 @@ pub const Validated = struct {
     }
 
     pub fn install(self: Validated, alloc: std.mem.Allocator, comptime Backend: type, target: []const u8) !void {
-        var backend = try Backend.open(alloc, target, .{ .flush_threshold = 1 });
+        return self.installWithKeyring(alloc, Backend, target, null);
+    }
+
+    pub fn installWithKeyring(self: Validated, alloc: std.mem.Allocator, comptime Backend: type, target: []const u8, fallback: ?[]const u8) !void {
+        var executor = std.Io.Threaded.init(alloc, .{});
+        defer executor.deinit();
+        var protection = try @import("../storage/auth_directory.zig").Protection.init(alloc, executor.io(), target, fallback);
+        defer protection.deinit();
+        var backend = try Backend.open(alloc, target, .{ .flush_threshold = 1, .directory_key = protection.key() });
         defer backend.close();
         var store = try backend.backend.runtimeNamespaceStore(alloc);
         defer store.deinit();

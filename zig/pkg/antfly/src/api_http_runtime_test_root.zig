@@ -19,6 +19,7 @@
 
 const http_server = @import("api/http_server.zig");
 test {
+    _ = @import("storage/auth_directory.zig");
     _ = @import("system_catalog/sql_notifications.zig");
     _ = @import("api/sql/notifications/hub.zig");
     _ = @import("api/sql/notifications/maintenance.zig");

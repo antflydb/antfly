@@ -54,12 +54,22 @@ pub fn load(alloc: Allocator, io: std.Io, db_path: []const u8) !State {
     return try loadPath(alloc, io, path);
 }
 
-fn newState(io: std.Io) !State {
+pub fn newState(io: std.Io) !State {
     var entropy: [16]u8 = undefined;
     try io.randomSecure(&entropy);
     var incarnation = std.mem.readInt(u128, &entropy, .little);
     if (incarnation == 0) incarnation = 1;
     return .{ .incarnation = incarnation };
+}
+
+/// Bind an unpublished physical generation to the incarnation used to
+/// protect its files. Never replace an existing identity.
+pub fn installStaged(dir: std.Io.Dir, io: std.Io, state: State) !void {
+    if (state.incarnation == 0) return error.InvalidRootIdentityState;
+    const file = try dir.createFile(io, file_name, .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, &encode(state));
+    try file.sync(io);
 }
 
 fn createLocked(alloc: Allocator, io: std.Io, db_path: []const u8, path: []const u8) !State {

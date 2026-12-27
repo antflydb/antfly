@@ -52,7 +52,7 @@ pub fn enroll(a: std.mem.Allocator, io: std.Io, path: []const u8, transition: *l
     try transition.reconcilePublished();
 }
 
-fn verifyRecords(a: std.mem.Allocator, source: *lsm.Backend, target: *lsm.Backend, name: ?[]const u8) !void {
+pub fn verifyRecords(a: std.mem.Allocator, source: *lsm.Backend, target: *lsm.Backend, name: ?[]const u8) !void {
     var source_store = try source.runtimeStore(a, .{ .name = name });
     defer source_store.deinit();
     var target_store = try target.runtimeStore(a, .{ .name = name });

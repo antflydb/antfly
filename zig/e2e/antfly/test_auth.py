@@ -3151,3 +3151,97 @@ def test_standalone_ranked_grant_revocation(
         progressive_openai_embedder.before_reply = None
         model.before_reply = None
         server.stop()
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["offline", "serve"])
+def test_released_auth_directory_enrollment(
+    tmp_path, pinned_plaintext_writer, monkeypatch, restart
+):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StandaloneAuthServer(pinned_plaintext_writer, "127.0.0.1", 0)
+    try:
+        api = AuthApi(server.api_url, server)
+        api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        name = "reader-" + os.urandom(12).hex()
+        user = "/auth/v1/users/" + name
+        api.post(
+            user,
+            {
+                "password": os.urandom(24).hex(),
+                "initial_policies": [
+                    {"resource": "docs", "resource_type": "table", "type": "read"}
+                ],
+            },
+        )
+        predicate = {"term": {"tenant": name}}
+        api.put(user + "/row-filters/docs", predicate)
+        key = api.post(user + "/api-keys", {"name": "upgrade"})
+        api.s.headers["Authorization"] = "Bearer " + key["encoded"]
+        assert api.get("/auth/v1/me")["username"] == name
+        server.proc.terminate()
+        server.proc.wait(timeout=30)
+        source = server.root / "metadata" / "auth"
+        assert source.is_dir()
+        protected = source.with_name("protected-auth")
+        old, new = tmp_path / "first.json", tmp_path / "second.json"
+        for path in (old, new):
+            path.touch(mode=0o600)
+            path.write_text(
+                json.dumps(
+                    {
+                        "active": path.stem,
+                        "keys": [{"id": path.stem, "key": os.urandom(32).hex()}],
+                    }
+                )
+            )
+
+        def storage(*args, reject=False):
+            result = subprocess.run(
+                [binary, "storage", *args], capture_output=True, timeout=60
+            )
+            assert (result.returncode == 0) != reject, (args, result.stderr)
+            if not reject and result.stdout:
+                return json.loads(result.stdout)
+
+        migrate = ("encrypt-auth-store", source, protected, old)
+        verify = ("verify-auth-store", protected)
+        storage("encrypt-auth-store", source, source / "invalid", old, reject=True)
+        before = storage(*migrate)
+        assert before["owner"].startswith("antfly/auth-store/v1/")
+        assert before["directory"]["key_dependency"]["member"] == before["owner"]
+        assert before["directory"]["wrapping_key_id"] == "first"
+        assert before["user_records"] > 0 and before["policy_records"] >= 2
+        assert not (source / "directory.key").exists()
+        assert not (protected / "chatgpt").exists()
+        storage(*migrate, reject=True)
+        assert storage(*verify, old) == before
+        storage(*verify, new, reject=True)
+        storage("rewrap-directory-primary", protected, before["owner"], old, new)
+        storage(*verify, old, reject=True)
+        after = storage(*verify, new)
+        assert after["directory"]["store_id"] == before["directory"]["store_id"]
+        assert after["directory"]["wrapping_key_id"] == "second"
+        assert after["directory"]["sha256"] != before["directory"]["sha256"]
+        identity = protected / "root_identity.checkpoint"
+        saved = identity.rename(tmp_path / "saved.identity")
+        storage(*verify, new, reject=True)
+        assert not identity.exists()
+        saved.rename(identity)
+        for path in protected.rglob("*"):
+            if path.is_file():
+                assert name.encode() not in path.read_bytes()
+        if restart:
+            source.rename(source.with_name("original-auth"))
+            protected.rename(source)
+            monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(new))
+            server.command[0] = binary
+            for _ in range(2):
+                server.restart()
+                api.s.headers["Authorization"] = "Bearer " + key["encoded"]
+                assert api.get("/auth/v1/me")["username"] == name
+                api.s.headers["Authorization"] = _basic_auth(
+                    "admin", AUTH_BOOTSTRAP_PASSWORD
+                )
+                assert api.get(user + "/row-filters/docs")["filter"] == predicate
+    finally:
+        server.stop()

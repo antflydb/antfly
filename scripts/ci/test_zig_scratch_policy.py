@@ -3549,6 +3549,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             confirm.index("return.applied"),
         )
 
+    def test_auth_directory_mounts_cover_direct_kernel_and_standby_opens(self):
+        root = ROOT / "antfly/src"
+        for server in ("standalone", "metadata", "data"):
+            with self.subTest(server=server):
+                source = (root / server / "runtime.zig").read_text()
+                self.assertIn("auth_protection = try AuthProtection.init(", source)
+                self.assertIn(
+                    "BackendHandle.open(alloc, resolved.auth_store_root_dir, .{ .directory_key = auth_protection.key() })",
+                    source,
+                )
+                self.assertNotIn(
+                    "BackendHandle.open(alloc, resolved.auth_store_root_dir, .{})",
+                    source,
+                )
+        kernel = function_flow(
+            (root / "capi/server_owner.zig").read_text(), "createStorageOwnerContext"
+        )
+        self.assertIn(".directory_key=context.auth_protection.key()", kernel)
+        contract = (root / "usermgr/portable_seed_contract.zig").read_text()
+        self.assertIn("self.installWithKeyring(", function_flow(contract, "install"))
+        self.assertIn(
+            ".directory_key=protection.key()",
+            function_flow(contract, "installWithKeyring"),
+        )
+
     def test_standby_and_direct_restore_install_the_checked_auth_seed(self):
         root = ROOT / "antfly/src"
         standby = root / "storage/hot_standby"

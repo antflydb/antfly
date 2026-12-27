@@ -1982,3 +1982,34 @@ filesystem generations after verification. This includes optional native
 session and repair directories on Lite mounts when present. The stopped
 upgrade case rejected staged siblings, pending publication and a corrupt
 identity checkpoint. Live restart qualification remains outstanding.
+
+### Local accounts and policies
+
+Use `ANTFLY_AUTH_DIRECTORY_KEYRING` to select an independent provider for
+the user database. Without this setting, the opener uses the standalone
+workflow keyring, then the Lite file keyring when provided by the server,
+then the Raft or QuePaxa metadata and primary keyrings in that order.
+Choose an explicit auth keyring when multiple providers are mounted.
+A protected auth database stores its own incarnation and envelope.
+The direct servers, compiled storage owner and portable seed installer
+use the same policy. A fresh protected directory must be empty.
+
+For a released plaintext installation stop the server and run
+`antfly storage encrypt-auth-store <source> <new-directory> <keyring>`.
+The new destination must be outside the source. The command verifies
+the user and policy namespaces against the pinned original before
+publishing. Use `antfly storage verify-auth-store <directory> <keyring>`
+to cold-read both namespaces and obtain the owner, record counts and
+envelope receipt. Rewrap the stopped directory with
+`rewrap-directory-primary` using this owner and verify again.
+Preserve the old directory for rollback on a protected volume. Switch
+the new directory into the configured auth location while stopped.
+Personal connector files such as `auth/chatgpt` stay with the source.
+Preserve these separately during cutover. The original plaintext copy
+still needs disposition under the deployment's retention policy.
+
+The v0.3.10 offline upgrade exercised a real account, policy, row filter
+and API key, including rewrap and wrong-key rejection. The stripped
+`antfly-auth-directory-test` installed a portable seed, rejected a
+second installation over populated state and read both namespaces
+after cold reopen. The packaged server restart case is pending.

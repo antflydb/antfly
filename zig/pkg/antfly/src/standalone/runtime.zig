@@ -8142,6 +8142,9 @@ pub fn runFromIterator(
     }
     try internal_service_auth.validateCredentialIsolation(internal_service_secret, trusted_principal_secret);
 
+    const AuthProtection = @import("../storage/auth_directory.zig").Protection;
+    var auth_protection: AuthProtection = .{};
+    defer auth_protection.deinit();
     var auth_backend: ?LegacyAuthBackend = null;
     defer if (comptime !control_only_storage_sources) if (auth_backend) |*backend| backend.close();
     var auth_runtime: ?antfly.storage_backend_erased.NamespaceStore = null;
@@ -8167,7 +8170,8 @@ pub fn runFromIterator(
             auth_user_store = antfly.usermgr.StorageUserStore.initWithPolicyStore(alloc, kernel_auth_users_runtime.?, kernel_auth_casbin_runtime.?);
             auth_casbin_store = antfly.usermgr.StorageCasbinAdapter.init(alloc, kernel_auth_casbin_runtime.?);
         } else {
-            auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, resolved.auth_store_root_dir, .{});
+            auth_protection = try AuthProtection.init(alloc, setup_io.io(), resolved.auth_store_root_dir, lite_file_keyring);
+            auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, resolved.auth_store_root_dir, .{ .directory_key = auth_protection.key() });
             auth_runtime = try auth_backend.?.backend.runtimeNamespaceStore(alloc);
             auth_user_store = antfly.usermgr.StorageUserStore.init(alloc, auth_runtime.?);
             auth_casbin_store = antfly.usermgr.StorageCasbinAdapter.init(alloc, auth_runtime.?);
