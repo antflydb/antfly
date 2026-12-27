@@ -866,7 +866,8 @@ jobs:
         working-directory: zig
         run: >-
           zig build antfly-sql-managed-relation-test antfly-managed-raft-proof-test
-          antfly-storage-protection-test antfly-index-proof-recovery-test
+          antfly-storage-protection-test antfly-metadata-proof-policy-test
+          antfly-index-proof-recovery-test
           antfly-resolver-adjudication-api-test
           antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
@@ -889,6 +890,7 @@ jobs:
         run: |
           test -x "$ANTFLY_BIN"
           uv run --locked --project zig/e2e/antfly python -m pytest -q \
+            zig/e2e/antfly/test_released_root_proofs.py \
             zig/e2e/antfly/test_checkpoint_verifier_archive.py \
             zig/e2e/antfly/test_standby.py::test_standby_auth_seed_offline_retirement
 

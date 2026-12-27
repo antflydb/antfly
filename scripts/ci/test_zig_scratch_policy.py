@@ -2745,6 +2745,26 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn(".verifyHybridRotationProofs(", live)
 
+    def test_checkpoint_floor_recovery_binds_the_authenticated_cohort(self):
+        root = ROOT / "antfly/src/metadata"
+        policy = (root / "managed_checkpoint_policy.zig").read_text()
+        admission = function_flow(policy, "validateSnapshotRow")
+        self.assertIn("decodeSnapshotRow(", admission)
+        self.assertIn(
+            "cohort.key(&buf,metadata_group,current.scope.data_group)", admission
+        )
+        self.assertIn("cohort.durableDigest(bytes)", admission)
+        store = (root / "storage/apply_store.zig").read_text()
+        for name in (
+            "applyHotStandbyChunk",
+            "validateStandbyCheckpointPolicies",
+            "validateMetadataSnapshotRowsCancelable",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(
+                    "checkpoint_policy.validateSnapshotRow(", function_flow(store, name)
+                )
+
     def test_index_publication_reads_require_historical_enrollment(self):
         root = ROOT / "antfly/src/metadata"
         publication = (root / "relational_index/publication.zig").read_text()
