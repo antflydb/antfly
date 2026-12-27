@@ -3341,20 +3341,43 @@ pub const Index = struct {
     /// becomes shared with live readers, this swap must be guarded (e.g. by the
     /// index apply_mutex with readers taking it too).
     pub fn reloadConfigJson(self: *Index, config_json: []const u8) !void {
+        var prepared = try self.prepareConfig(config_json);
+        defer prepared.deinit();
+        self.exchangeConfig(&prepared);
+    }
+
+    /// Before exchange this owns the candidate. Afterwards it owns the
+    /// retired plan. The name map borrows keys from the parsed arena.
+    pub const PreparedConfig = struct {
+        alloc: Allocator,
+        parsed: std.json.Parsed(Config),
+        names: std.StringHashMapUnmanaged(usize),
+
+        pub fn deinit(self: *PreparedConfig) void {
+            self.names.deinit(self.alloc);
+            self.parsed.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub fn prepareConfig(self: *Index, config_json: []const u8) !PreparedConfig {
         var parsed = try std.json.parseFromSlice(Config, self.alloc, config_json, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try validateConfig(parsed.value);
-        var materialization_by_name = try materializationNamesAlloc(self.alloc, parsed.value);
-        errdefer materialization_by_name.deinit(self.alloc);
-        // Cached adaptive specs are derived from the old config; drop them so
-        // they are recomputed lazily against the new one.
+        return .{
+            .alloc = self.alloc,
+            .parsed = parsed,
+            .names = try materializationNamesAlloc(self.alloc, parsed.value),
+        };
+    }
+
+    /// Caller holds the same structural ownership as reloadConfigJson.
+    /// Once a catalog starts exchanging plans there is no fallible work.
+    pub fn exchangeConfig(self: *Index, prepared: *PreparedConfig) void {
         self.invalidateAdaptiveReadySpecCache();
-        const old = self.parsed;
-        self.materialization_by_name.deinit(self.alloc);
-        self.materialization_by_name = materialization_by_name;
-        self.parsed = parsed;
+        std.mem.swap(std.json.Parsed(Config), &self.parsed, &prepared.parsed);
+        std.mem.swap(std.StringHashMapUnmanaged(usize), &self.materialization_by_name, &prepared.names);
         self.projection_config_ready = false;
-        old.deinit();
     }
 
     pub fn markProjectionConfigReady(self: *Index) void {

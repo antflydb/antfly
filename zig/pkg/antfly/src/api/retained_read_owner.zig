@@ -63,6 +63,7 @@ pub const Owner = struct {
 
     const Capture = struct {
         alloc: std.mem.Allocator,
+        published: bool = false,
         cancelled: std.atomic.Value(bool) = .init(false),
         fence: reads.StatementReadFence,
         ranked_only: bool,
@@ -75,6 +76,7 @@ pub const Owner = struct {
     };
     const Snapshot = struct {
         alloc: std.mem.Allocator,
+        published: bool = false,
         cancelled: std.atomic.Value(bool) = .init(false),
         snapshot: @import("antfly_local_sources").storage_statement_read_fence.Snapshot,
 
@@ -98,6 +100,7 @@ pub const Owner = struct {
     const Ranked = struct {
         alloc: std.mem.Allocator,
         budget: @import("antfly_local_sources").sql_memory_budget,
+        published: bool = false,
         cancelled: std.atomic.Value(bool) = .init(false),
         table: []u8,
         body: []u8,
@@ -153,6 +156,78 @@ pub const Owner = struct {
         }
     };
 
+    fn ResourceType(comptime kind: registry_mod.Kind) type {
+        return switch (kind) {
+            .capture => Capture,
+            .snapshot => Snapshot,
+            .graph_snapshot => GraphSnapshot,
+            .cursor => Cursor,
+            .ranked => Ranked,
+        };
+    }
+
+    // Reserve and exclusively borrow the owner's ordinary lease before
+    // native work. A disconnect or expiry during a slow open can then
+    // signal the worker and prevent publication of its late result.
+    fn Admission(comptime kind: registry_mod.Kind) type {
+        const T = ResourceType(kind);
+        return struct {
+            scope: registry_mod.Scope,
+            token: registry_mod.Token,
+            lease: registry_mod.Registry.Borrow,
+            value: *T,
+
+            fn begin(owner: Owner, scope: registry_mod.Scope, connection: u128, deadline: u64, initial: T) !@This() {
+                const registry = owner.registry;
+                const value = try registry.alloc.create(T);
+                value.* = initial;
+                const token = registry.insert(scope, connection, time.monotonicNs(), deadline, .{
+                    .ptr = value,
+                    .kind = kind,
+                    .close = release,
+                    .cancellation = &value.cancelled,
+                }) catch |err| {
+                    registry.alloc.destroy(value);
+                    return err;
+                };
+                errdefer registry.close(token, scope) catch unreachable;
+                // The slot could already have been revoked. Do not access
+                // the allocation again until the borrow succeeds.
+                const lease = try registry.borrow(token, scope, kind, time.monotonicNs());
+                return .{ .scope = scope, .token = token, .lease = lease, .value = value };
+            }
+
+            fn publish(self: *@This()) !registry_mod.Token {
+                try self.lease.validate(time.monotonicNs());
+                self.value.published = true;
+                return self.token;
+            }
+
+            fn deinit(self: *@This()) void {
+                if (!self.value.published) self.lease.registry.?.close(self.token, self.scope) catch unreachable;
+                self.lease.deinit();
+            }
+
+            fn release(raw: *anyopaque) void {
+                const value: *T = @ptrCast(@alignCast(raw));
+                // The producer still owns partially initialized fields and
+                // unwinds them before dropping its construction borrow.
+                if (value.published) return T.close(raw);
+                value.alloc.destroy(value);
+            }
+        };
+    }
+
+    fn borrowIssued(self: Owner, token: registry_mod.Token, scope: registry_mod.Scope, comptime kind: registry_mod.Kind) !registry_mod.Registry.Borrow {
+        var lease = try self.registry.borrow(token, scope, kind, time.monotonicNs());
+        errdefer lease.deinit();
+        // Only the producer may access a slot between insert and publish.
+        if (lease.resource.close != &Admission(kind).release) return error.InvalidRetainedReadKind;
+        const value: *ResourceType(kind) = @ptrCast(@alignCast(lease.resource.ptr));
+        if (!value.published) return error.RetainedReadBusy;
+        return lease;
+    }
+
     /// Parse before freezing any owner. Neither the HTTP body nor the
     /// short capture's controls are borrowed by the delayed query.
     pub fn prepareRanked(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, body: []const u8, deadline_ns: u64) !registry_mod.Token {
@@ -162,9 +237,9 @@ pub const Owner = struct {
     pub fn prepareRankedFor(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, body: []const u8, deadline_ns: u64, reserve_scope: bool) !registry_mod.Token {
         if (table.len == 0 or body.len == 0 or body.len > 4 << 20) return error.InvalidRetainedReadQuery;
         const alloc = self.registry.alloc;
-        const value = try alloc.create(Ranked);
-        errdefer alloc.destroy(value);
-        value.* = .{ .alloc = alloc, .budget = .{ .backing = alloc, .limit = 16 << 20 }, .table = undefined, .body = undefined, .query = undefined, .scope_pending = reserve_scope, .connection = connection };
+        var admission = try Admission(.ranked).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .budget = .{ .backing = alloc, .limit = 16 << 20 }, .table = undefined, .body = undefined, .query = undefined, .scope_pending = reserve_scope, .connection = connection });
+        defer admission.deinit();
+        const value = admission.value;
         const a = value.budget.allocator();
         value.table = try a.dupe(u8, table);
         errdefer a.free(value.table);
@@ -173,11 +248,11 @@ pub const Owner = struct {
         value.query = try Query.parseQueryRequestWithDeadline(a, null, value.table, value.body, deadline_ns);
         errdefer value.query.deinit(a);
         value.query.req.cancellation = CancellationToken.fromAtomic(&value.cancelled);
-        return self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = value, .kind = .ranked, .close = Ranked.close, .cancellation = &value.cancelled });
+        return admission.publish();
     }
 
     pub fn pinRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, capture_token: registry_mod.Token) !RankedRevision {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (value.read != null) return error.RetainedReadSequenceMismatch;
@@ -189,7 +264,7 @@ pub const Owner = struct {
     pub fn pinPublished(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, connection: u128, deadline: u64) !RankedRevision {
         if (!self.source.remote_statement_fences_safe) return error.SqlStatementSnapshotRequired;
         const route = self.source.route_fence orelse return error.CatalogRouteFenceRequired;
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (value.connection != connection) return error.RetainedReadScopeChanged;
@@ -200,7 +275,7 @@ pub const Owner = struct {
     }
 
     fn pinWithCapture(self: Owner, scope: registry_mod.Scope, lease: *const registry_mod.Registry.Borrow, value: *Ranked, capture_token: registry_mod.Token) !RankedRevision {
-        var short = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
+        var short = try self.borrowIssued(capture_token, scope, .capture);
         defer short.deinit();
         const captured: *Capture = @ptrCast(@alignCast(short.resource.ptr));
         try captured.fence.validate();
@@ -221,7 +296,7 @@ pub const Owner = struct {
     }
 
     pub fn alignRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !?RankedRevision {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (value.executing or value.graph_keys_started or value.read == null) return error.RetainedReadSequenceMismatch;
@@ -237,7 +312,7 @@ pub const Owner = struct {
     pub const Placement = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement;
 
     pub fn rankedPlacement(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !?Placement {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         // Placement is immutable and can also be attested at final handoff.
@@ -248,7 +323,7 @@ pub const Owner = struct {
     }
 
     pub fn validateRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !void {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = value.read orelse return error.RetainedReadSequenceMismatch;
@@ -268,7 +343,7 @@ pub const Owner = struct {
 
     pub fn authorizeRankedGraphKeys(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, connection: u128, a: std.mem.Allocator, keys: []const []const u8) ![]bool {
         try validateGraphKeys(keys);
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (connection == 0 or value.connection != connection) return error.RetainedReadScopeChanged;
@@ -288,7 +363,7 @@ pub const Owner = struct {
     }
 
     pub fn bindRankedScope(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, resolved: RankedScope) !void {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (!value.scope_pending or value.executing or value.read == null) return error.RetainedReadSequenceMismatch;
@@ -309,7 +384,7 @@ pub const Owner = struct {
     }
 
     pub fn rankedStats(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, component: usize) ![]u8 {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = try value.start();
@@ -324,7 +399,7 @@ pub const Owner = struct {
     }
 
     pub fn rankedTemporal(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = try value.start();
@@ -336,7 +411,7 @@ pub const Owner = struct {
     }
 
     pub fn rankedBackground(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, candidates: ?[]const u8) ![]u8 {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = try value.start();
@@ -358,7 +433,7 @@ pub const Owner = struct {
     }
 
     pub fn rankedSearch(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, lists: []const Native.RankedRead.Stats) ![]u8 {
-        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = try value.start();
@@ -394,6 +469,7 @@ pub const Owner = struct {
 
     const GraphSnapshot = struct {
         alloc: std.mem.Allocator,
+        published: bool = false,
         cancelled: std.atomic.Value(bool) = .init(false),
         read: @import("antfly_local_sources").storage_statement_read_fence.GraphRead,
         fn close(ptr: *anyopaque) void {
@@ -405,6 +481,7 @@ pub const Owner = struct {
 
     const Cursor = struct {
         alloc: std.mem.Allocator,
+        published: bool = false,
         cancelled: std.atomic.Value(bool) = .init(false),
         view: reads.RelationalReadView,
         next_sequence: u64 = 0,
@@ -431,10 +508,10 @@ pub const Owner = struct {
         if (published and (!ranked_only or !self.source.remote_published_prefix or route.route.execution != .replicated)) return error.InvalidRetainedReadQuery;
         if (scope.table_id != route.table_id or scope.group_id != route.route.group_id or scope.topology_revision != route.topology_epoch) return error.RetainedReadScopeChanged;
         const alloc = self.registry.alloc;
-        const owned = try alloc.create(Capture);
-        errdefer alloc.destroy(owned);
         if (ranked_only and route.statement_timeline == null) return error.CatalogGenerationChanged;
-        owned.* = .{ .alloc = alloc, .fence = undefined, .ranked_only = ranked_only };
+        var admission = try Admission(.capture).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .fence = undefined, .ranked_only = ranked_only });
+        defer admission.deinit();
+        const owned = admission.value;
         var source = self.source;
         source.route_fence = route;
         // No request-stack callback or borrowed request Io survives this call.
@@ -447,16 +524,13 @@ pub const Owner = struct {
             .execution_deadline_ns = deadline_ns,
             .cancellation = CancellationToken.fromAtomic(&owned.cancelled),
         };
-        owned.fence = (try source.tryStatementReadFenceGroupLocal(alloc, scope.group_id, table, opts, .stale)) orelse {
-            alloc.destroy(owned);
-            return null;
-        };
+        owned.fence = (try source.tryStatementReadFenceGroupLocal(alloc, scope.group_id, table, opts, .stale)) orelse return null;
         errdefer owned.fence.deinit();
-        return try self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = owned, .kind = .capture, .close = Capture.close, .cancellation = &owned.cancelled });
+        return try admission.publish();
     }
 
     pub fn validateCapture(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token) !void {
-        var borrow = try self.registry.borrow(token, scope, .capture, time.monotonicNs());
+        var borrow = try self.borrowIssued(token, scope, .capture);
         defer borrow.deinit();
         const capture_value: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
         try capture_value.fence.validate();
@@ -471,37 +545,39 @@ pub const Owner = struct {
     }
     pub fn captureSnapshotWithGraphs(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, deadline_ns: u64, indexes: []const []const u8) !registry_mod.Token {
         if (indexes.len > 64) return error.InvalidRetainedReadQuery;
-        var borrow = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
+        var borrow = try self.borrowIssued(capture_token, scope, .capture);
         defer borrow.deinit();
         const capture_value: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
         if (capture_value.ranked_only) return error.InvalidRetainedReadQuery;
         const alloc = self.registry.alloc;
-        const owned = try alloc.create(Snapshot);
-        errdefer alloc.destroy(owned);
-        owned.* = .{ .alloc = alloc, .snapshot = try capture_value.fence.captureSnapshotWithGraphs(alloc, indexes) };
+        var admission = try Admission(.snapshot).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .snapshot = undefined });
+        defer admission.deinit();
+        const owned = admission.value;
+        owned.snapshot = try capture_value.fence.captureSnapshotWithGraphs(alloc, indexes);
         errdefer owned.snapshot.deinit();
         try capture_value.fence.validate();
         try borrow.validate(time.monotonicNs());
-        return try self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = owned, .kind = .snapshot, .close = Snapshot.close, .cancellation = &owned.cancelled });
+        return try admission.publish();
     }
 
     pub fn captureGraph(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, input: @import("antfly_local_sources").storage_statement_read_fence.GraphInput, deadline_ns: u64) !registry_mod.Token {
         if (input.table_id != scope.table_id) return error.RetainedReadScopeChanged;
-        var borrow = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
+        var borrow = try self.borrowIssued(capture_token, scope, .capture);
         defer borrow.deinit();
         const captured: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
         if (captured.ranked_only) return error.InvalidRetainedReadQuery;
         if (!captured.fence.graph_finalizes_validation) try captured.fence.validate();
-        const graph = try self.registry.alloc.create(GraphSnapshot);
-        errdefer self.registry.alloc.destroy(graph);
-        graph.* = .{ .alloc = self.registry.alloc, .read = try captured.fence.captureGraph(self.registry.alloc, input) };
+        var admission = try Admission(.graph_snapshot).begin(self, scope, connection, deadline_ns, .{ .alloc = self.registry.alloc, .read = undefined });
+        defer admission.deinit();
+        const graph = admission.value;
+        graph.read = try captured.fence.captureGraph(self.registry.alloc, input);
         errdefer graph.read.deinit();
         if (!captured.fence.graph_finalizes_validation) try captured.fence.validate();
         try borrow.validate(time.monotonicNs());
-        return self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = graph, .kind = .graph_snapshot, .close = GraphSnapshot.close, .cancellation = &graph.cancelled });
+        return admission.publish();
     }
     pub fn invokeGraph(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, alloc: std.mem.Allocator, body: []const u8) ![]u8 {
-        var borrow = try self.registry.borrow(token, scope, .graph_snapshot, time.monotonicNs());
+        var borrow = try self.borrowIssued(token, scope, .graph_snapshot);
         defer borrow.deinit();
         const graph: *GraphSnapshot = @ptrCast(@alignCast(borrow.resource.ptr));
         try borrow.validate(time.monotonicNs());
@@ -518,14 +594,14 @@ pub const Owner = struct {
         return (try self.openQualified(scope, capture_token, connection, from, to, input, deadline_ns)).token;
     }
     pub fn openQualified(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !Opened {
-        var borrow = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
+        var borrow = try self.borrowIssued(capture_token, scope, .capture);
         defer borrow.deinit();
         const capture_value: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
         if (capture_value.ranked_only) return error.InvalidRetainedReadQuery;
         const alloc = self.registry.alloc;
-        const owned = try alloc.create(Cursor);
-        errdefer alloc.destroy(owned);
-        owned.* = .{ .alloc = alloc, .view = undefined };
+        var admission = try Admission(.cursor).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .view = undefined });
+        defer admission.deinit();
+        const owned = admission.value;
         var opts = input;
         var parsed: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed) |*value| value.deinit();
@@ -553,12 +629,12 @@ pub const Owner = struct {
             if (!std.meta.eql(owned.view.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
         }
         try types.sql_view_index_requirements.requireDigest(input.required_sql_indexes, owned.view.required_indexes_digest);
-        const token = try self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = owned, .kind = .cursor, .close = Cursor.close, .cancellation = &owned.cancelled });
+        const token = try admission.publish();
         return .{ .token = token, .text_filter_digest = owned.view.text_filter_digest, .required_indexes_digest = owned.view.required_indexes_digest };
     }
 
     pub fn graphPage(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, request: @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Request) !@import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Page {
-        var borrow = try self.registry.borrow(token, scope, .snapshot, time.monotonicNs());
+        var borrow = try self.borrowIssued(token, scope, .snapshot);
         defer borrow.deinit();
         const retained: *Snapshot = @ptrCast(@alignCast(borrow.resource.ptr));
         var input = request;
@@ -580,9 +656,9 @@ pub const Owner = struct {
         if (query.index != null or query.auto_index or query.text_filter != null or input.include_range_proofs or input.required_sql_indexes.len != 0) return error.InvalidRetainedReadQuery;
         query.schema_version = scope.schema_version;
         const alloc = self.registry.alloc;
-        const cursor = try alloc.create(Cursor);
-        errdefer alloc.destroy(cursor);
-        cursor.* = .{ .alloc = alloc, .view = undefined };
+        var admission = try Admission(.cursor).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .view = undefined });
+        defer admission.deinit();
+        const cursor = admission.value;
         var opts = input;
         opts.relational_query = query;
         opts.columnar_stats = null;
@@ -590,17 +666,17 @@ pub const Owner = struct {
         opts.execution_deadline_ns = deadline_ns;
         cursor.view = try self.source.openFrozenRelationalReadGroupLocal(alloc, table, binding, from, to, opts);
         errdefer cursor.view.deinit();
-        return self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = cursor, .kind = .cursor, .close = Cursor.close, .cancellation = &cursor.cancelled });
+        return admission.publish();
     }
 
     pub fn openSnapshot(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !registry_mod.Token {
-        var borrow = try self.registry.borrow(snapshot_token, scope, .snapshot, time.monotonicNs());
+        var borrow = try self.borrowIssued(snapshot_token, scope, .snapshot);
         defer borrow.deinit();
         const retained: *Snapshot = @ptrCast(@alignCast(borrow.resource.ptr));
         const alloc = self.registry.alloc;
-        const owned = try alloc.create(Cursor);
-        errdefer alloc.destroy(owned);
-        owned.* = .{ .alloc = alloc, .view = undefined };
+        var admission = try Admission(.cursor).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .view = undefined });
+        defer admission.deinit();
+        const owned = admission.value;
         var opts = input;
         var parsed: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed) |*value| value.deinit();
@@ -619,17 +695,17 @@ pub const Owner = struct {
         owned.view = try retained.snapshot.open(alloc, from, to, opts);
         errdefer owned.view.deinit();
         try borrow.validate(time.monotonicNs());
-        return try self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = owned, .kind = .cursor, .close = Cursor.close, .cancellation = &owned.cancelled });
+        return try admission.publish();
     }
 
     pub fn openGraph(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, table: []const u8, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !registry_mod.Token {
-        var borrow = try self.registry.borrow(snapshot_token, scope, .graph_snapshot, time.monotonicNs());
+        var borrow = try self.borrowIssued(snapshot_token, scope, .graph_snapshot);
         defer borrow.deinit();
         const retained: *GraphSnapshot = @ptrCast(@alignCast(borrow.resource.ptr));
         const alloc = self.registry.alloc;
-        const owned = try alloc.create(Cursor);
-        errdefer alloc.destroy(owned);
-        owned.* = .{ .alloc = alloc, .view = undefined };
+        var admission = try Admission(.cursor).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .view = undefined });
+        defer admission.deinit();
+        const owned = admission.value;
         var opts = input;
         var parsed: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed) |*value| value.deinit();
@@ -647,7 +723,7 @@ pub const Owner = struct {
         owned.view = try retained.read.openSql(alloc, table, from, to, opts);
         errdefer owned.view.deinit();
         try borrow.validate(time.monotonicNs());
-        return try self.registry.insert(scope, connection, time.monotonicNs(), deadline_ns, .{ .ptr = owned, .kind = .cursor, .close = Cursor.close, .cancellation = &owned.cancelled });
+        return try admission.publish();
     }
 
     /// Sequence fencing prevents a retransmitted request from silently skipping
@@ -655,7 +731,7 @@ pub const Owner = struct {
     /// blindly replaying this stateful RPC against an advanced native cursor.
     pub fn next(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, sequence: u64, limit: u32) !reads.RelationalReadView.Page {
         if (limit == 0 or limit > 4096) return error.InvalidRetainedReadPageLimit;
-        var borrow = try self.registry.borrow(token, scope, .cursor, time.monotonicNs());
+        var borrow = try self.borrowIssued(token, scope, .cursor);
         defer borrow.deinit();
         const cursor: *Cursor = @ptrCast(@alignCast(borrow.resource.ptr));
         if (sequence != cursor.next_sequence) return error.RetainedReadSequenceMismatch;
@@ -671,7 +747,7 @@ pub const Owner = struct {
     }
 
     pub fn rangeProofs(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token) ![]@import("antfly_local_sources").storage_range_protection.Proof {
-        var borrow = try self.registry.borrow(token, scope, .cursor, time.monotonicNs());
+        var borrow = try self.borrowIssued(token, scope, .cursor);
         defer borrow.deinit();
         const cursor: *Cursor = @ptrCast(@alignCast(borrow.resource.ptr));
         const result = try cursor.view.rangeProofs(alloc);
@@ -682,7 +758,7 @@ pub const Owner = struct {
 
     pub fn normalize(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, writes: []const types.BatchWrite) ![]types.BatchWrite {
         if (writes.len > 4096) return error.InvalidRetainedReadQuery;
-        var borrow = try self.registry.borrow(token, scope, .cursor, time.monotonicNs());
+        var borrow = try self.borrowIssued(token, scope, .cursor);
         defer borrow.deinit();
         const cursor: *Cursor = @ptrCast(@alignCast(borrow.resource.ptr));
         const result = try cursor.view.normalize(alloc, writes);
@@ -709,6 +785,86 @@ fn consumerTests() type {
     const root = @import("antfly_source_root");
     if (@hasDecl(root, "implementation_tests_only") and root.implementation_tests_only) return struct {};
     return struct {
+        test "retained read owner cancellation and expiry during capture or fork release unfinished resources" {
+            const Fixture = struct {
+                registry: *registry_mod.Registry,
+                stage: enum { capture, snapshot, cursor, done } = .capture,
+                captures: usize = 0,
+                forks: usize = 0,
+                cursors: usize = 0,
+                opens: usize = 0,
+                const scope = registry_mod.Scope{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
+                const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } };
+
+                fn acquire(raw: *anyopaque, _: std.mem.Allocator, _: metadata.CatalogRouteFence, _: u64, _: []const u8, opts: types.ScanOptions, _: @import("../raft/read_gate.zig").ReadConsistency) !?reads.StatementReadFence {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.stage == .capture) {
+                        self.registry.expire(std.math.maxInt(u64), 2);
+                        try std.testing.expectError(error.Canceled, opts.cancellation.?.check());
+                    }
+                    return .{ .ptr = raw, .vtable = &.{ .validate = validate, .open = undefined, .capture_snapshot = fork, .release = release } };
+                }
+                fn validate(_: *anyopaque) !void {}
+                fn release(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.captures += 1;
+                }
+                fn fork(raw: *anyopaque, _: std.mem.Allocator) !Owner.Native.Snapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    // A cancel reaches the registry while the native snapshot
+                    // is still being constructed and no reply token exists.
+                    if (self.stage == .snapshot) self.registry.disconnectScoped(scope, 2);
+                    return .{ .ptr = raw, .vtable = &.{ .open = openView, .release = closeSnapshot } };
+                }
+                fn closeSnapshot(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.forks += 1;
+                }
+                fn openView(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, opts: types.ScanOptions) !reads.RelationalReadView {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.opens += 1;
+                    if (self.stage == .cursor) {
+                        self.registry.disconnectScoped(scope, 3);
+                        try std.testing.expectError(error.Canceled, opts.cancellation.?.check());
+                    }
+                    return .{ .ptr = raw, .vtable = &.{ .next = undefined, .close = closeCursor } };
+                }
+                fn closeCursor(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.cursors += 1;
+                }
+            };
+            var registry = try registry_mod.Registry.init(std.testing.allocator, std.testing.io, 1, 2, 2, 10 * std.time.ns_per_s);
+            defer registry.deinit();
+            var fixture = Fixture{ .registry = &registry };
+            const owner = Owner{ .registry = &registry, .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = Fixture.acquire } } };
+            const principal = Fixture.scope;
+            const deadline = time.monotonicNs() + 5 * std.time.ns_per_s;
+            const opts = types.ScanOptions{ .relational_query = .{ .fields = &.{} } };
+            try std.testing.expectError(error.RetainedReadExpired, owner.capture(principal, 1, Fixture.route, "rows", deadline));
+            try std.testing.expectEqual(1, fixture.captures);
+            fixture.stage = .snapshot;
+            const parent = (try owner.capture(principal, 1, Fixture.route, "rows", deadline)).?;
+            try std.testing.expectError(error.RetainedReadExpired, owner.captureSnapshot(principal, parent, 2, deadline));
+            try std.testing.expectEqual(1, fixture.forks);
+            try owner.validateCapture(principal, parent);
+            fixture.stage = .cursor;
+            const child = try owner.captureSnapshot(principal, parent, 2, deadline);
+            // A saturated registry cannot start even transient native work.
+            try std.testing.expectError(error.RetainedReadAdmissionExceeded, owner.openSnapshot(principal, child, 3, "", "", opts, deadline));
+            try std.testing.expectEqual(0, fixture.opens);
+            try registry.close(parent, principal);
+            try std.testing.expectError(error.RetainedReadExpired, owner.openSnapshot(principal, child, 3, "", "", opts, deadline));
+            try std.testing.expectEqual(1, fixture.cursors);
+            fixture.stage = .done;
+            const cursor = try owner.openSnapshot(principal, child, 3, "", "", opts, deadline);
+            try registry.close(cursor, principal);
+            try registry.close(child, principal);
+            try std.testing.expectEqual(2, fixture.captures);
+            try std.testing.expectEqual(2, fixture.forks);
+            try std.testing.expectEqual(2, fixture.cursors);
+        }
+
         test "retained read owner owns controls across capture release and cursor expiry" {
             const Fixture = struct {
                 capture_token: CancellationToken = .none,

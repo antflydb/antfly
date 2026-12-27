@@ -4055,8 +4055,8 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_inference_cache_budget_limit_bytes", "gauge", "Shared inference cache byte limit", api_request_stats.inference_cache_budget.max_bytes);
         try health_metrics.appendPromMetric(writer, "antfly_inference_cache_budget_rejected_reservations_total", "counter", "Shared inference cache reservations rejected by the hard limit", api_request_stats.inference_cache_budget.rejected_reservations);
         try self.data_server.statement_stats.write(writer);
-        const cadence = @import("statement_close.zig").CloseSchedule.Cadence.configured();
-        try health_metrics.appendPromMetric(writer, "antfly_statement_close_cadence", "gauge", "Local pacing arm (0 immediate, 1 paced, 2 spaced)", @backingInt(cadence));
+        try health_metrics.appendPromMetric(writer, "antfly_statement_close_pending_slots", "gauge", "Coalesced dirty hash slots pending the next statement frontier sweep", self.data_server.statement_closes.pendingSlots());
+        try health_metrics.appendPromMetric(writer, "antfly_statement_close_active", "gauge", "Whether a statement frontier sweep worker is active", if (self.data_server.statement_sweeping.load(.acquire)) 1 else 0);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_tables", "gauge", "Tables currently represented in the cached local runtime-status snapshot", runtime_summary.table_count);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_groups", "gauge", "Local provisioned groups represented in the cached local runtime-status snapshot", runtime_summary.group_count);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_indexes", "gauge", "Indexes represented in the cached local runtime-status snapshot", runtime_summary.index_count);
@@ -12013,7 +12013,6 @@ pub const DataServer = struct {
         const operation_ns = Schedule.operation_ns;
         const dispatch_ns = self.dataRaftMonotonicNs();
         const deadline = dispatch_ns +| Schedule.quantum;
-        self.statement_closes.cadence = Schedule.Cadence.configured();
         self.statement_closes.dispatch(dispatch_ns);
         const sweep_time = self.statement_closes.sweepTime(self.dataRaftRealtimeNs());
         defer if (self.statement_sweep.finishIfExhausted()) {
@@ -12569,6 +12568,22 @@ pub const DataServer = struct {
         // reading its participant. A changed topology ends this collection.
         routing: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null,
 
+        // Only the final, linearizable participant read can bind the
+        // projection barrier. The earlier admission sample is merely a hint.
+        confirmed_root: ?u128 = null,
+
+        pub fn readCurrent(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
+            const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+            defer timer.end(.terminal_confirmation_ns);
+            const current = try readStatementParticipantOwner(self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation);
+            self.confirmed_root = current.root;
+            return current.participant;
+        }
+
+        fn replay(self: *const @This()) !StatementAdmission {
+            return .{ .replayed = self.confirmed_root orelse return error.ReadUnavailable };
+        }
+
         fn deinit(self: *@This()) void {
             if (self.routing) |*snapshot| snapshot.deinit(self.alloc);
             self.routing = null;
@@ -12727,14 +12742,14 @@ pub const DataServer = struct {
         digest: [32]u8,
         route_digest: [32]u8,
 
-        fn refreshDecision(self: *@This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64) !void {
+        fn validateDecisionOwner(self: *const @This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64) !void {
             if (self.before.native != null or next.before.native != null) return error.ReadUnavailable;
             if (self.before.term != next.before.term or self.before.incarnation != next.before.incarnation or
                 self.before.local_mount != next.before.local_mount or self.before.local_catalog != next.before.local_catalog or
                 next.before.applied_index < self.before.applied_index or
                 !std.meta.eql(self.probe.binding, next.probe.binding) or
                 !std.meta.eql(self.probe.progress.owner, next.probe.progress.owner) or
-                !std.meta.eql(self.digest, next.digest) or !std.meta.eql(self.participant, next.participant))
+                !std.meta.eql(self.digest, next.digest) or !std.meta.eql(self.route_digest, next.route_digest))
                 return error.ReadUnavailable;
             // A larger QuePaxa slot alone says nothing about ancestry.
             // Validate the old prefix on the same live mount before reusing
@@ -12754,6 +12769,11 @@ pub const DataServer = struct {
                     try reads.validateRetainedProof(group, self.before, deadline, .none);
             } else if (next.before.quepaxa != null or barrier != null or self.before.term == 0 or self.before.incarnation == 0)
                 return error.ReadUnavailable;
+        }
+
+        fn refreshDecision(self: *@This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64) !void {
+            if (!std.meta.eql(self.participant, next.participant)) return error.ReadUnavailable;
+            try self.validateDecisionOwner(next, group, barrier, deadline);
             self.before = next.before;
             self.probe = next.probe;
         }
@@ -12770,9 +12790,12 @@ pub const DataServer = struct {
         if (platform_time.monotonicNs() >= budget.deadline) return err;
     }
 
-    // A null result denotes a verified terminal replay. No mutation has
-    // been submitted while sampling the owner and its decision peers.
-    fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !?StatementWrite {
+    // A verified replay has no proposal. Carry only the physical root of
+    // the proven decision across release of the acquisition leases.
+    const StatementAdmission = union(enum) { proposal: StatementWrite, replayed: u128 };
+
+    // No mutation has been submitted while sampling the owner and its peers.
+    fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !StatementAdmission {
         // Charge each attempt, including a stale prefix or a terminal
         // observation. End before proposal locking or projection waits.
         const admission_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
@@ -12808,20 +12831,10 @@ pub const DataServer = struct {
                 const policy = @import("../storage/server_transaction_recovery_contract.zig").Config{};
                 try @import("statement_recovery.zig").requireExpired(expected.*, held, policy.clock.nowRealtimeNs(), policy.cutoff_ns);
             }
-            if ((txn == .resolve or txn == .acknowledge or txn == .acknowledge_many) and
-                (held.phase == .committed or held.phase == .aborted) and
-                @import("statement_entry.zig").needsReplayConfirmation(alloc, table_name, group_id, req, held))
-            {
-                // A terminal retry does no second apply. Attribute the cost
-                // of its linearizable proof separately within admission.
-                const confirmation_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
-                defer confirmation_timer.end(.terminal_confirmation_ns);
-                const current = try readStatementParticipantControlled(self, alloc, group_id, table_name, id, fence, probe_deadline, route.visibility_cancellation);
-                if (try @import("statement_entry.zig").terminalReplay(alloc, table_name, group_id, req, current)) return null;
-                if (!std.meta.eql(current, held)) return error.ReadUnavailable;
-            }
             var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation };
             defer peers.deinit();
+            const ordered = @import("statement_entry.zig");
+            if (try ordered.confirmReplay(alloc, table_name, group_id, req, held, null, &peers)) return peers.replay();
             var decisions = DecisionReader{ .peers = &peers, .roster = &held, .id = id };
             if (txn == .resolve) {
                 const resolve = txn.resolve;
@@ -12844,7 +12857,7 @@ pub const DataServer = struct {
                 const purge = try @import("statement_entry.zig").Purge.collect(id, group_id, held, cutoff, &peers);
                 sample.decision = .{ .id = id, .timestamp = held.timestamp, .groups = held.groups, .count = held.count, .ordinal = held.ordinal, .purge = purge };
             } else if (txn == .acknowledge or txn == .acknowledge_many) {
-                sample.decision = try @import("statement_entry.zig").DecisionPlan.collectCompletion(id, group_id, held, &decisions);
+                sample.decision = try ordered.DecisionPlan.completionOrReplay(alloc, table_name, group_id, req, held, &decisions, &peers) orelse return peers.replay();
             }
             // Peer reads may span idle closes on this leader. Refresh the
             // local proof after fanout, retaining votes only for the same
@@ -12863,10 +12876,18 @@ pub const DataServer = struct {
                     .mounted => |mounted| mounted.readSafetyBarrier(),
                     .raft => null,
                 } else null;
+                if (!std.meta.eql(sample.participant, refreshed.participant)) {
+                    try sample.validateDecisionOwner(refreshed, group_id, barrier, probe_deadline);
+                    const observed = refreshed.participant orelse return error.ReadUnavailable;
+                    // Recovery may have won the race while we read the other
+                    // participants. Discard the plan even if proof fails.
+                    if (try ordered.confirmReplay(alloc, table_name, group_id, req, observed, &sample.decision.?, &peers)) return peers.replay();
+                    return error.ReadUnavailable;
+                }
                 try sample.refreshDecision(refreshed, group_id, barrier, probe_deadline);
             }
         }
-        return sample;
+        return .{ .proposal = sample };
     }
 
     fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64, cancellation: antfly.db.types.CancellationToken) !StatementWrite {
@@ -23938,11 +23959,7 @@ pub const DataServer = struct {
         }
         const source = server.remote_metadata orelse return error.MissingMetadataApi;
         var authority = RemoteInstallation{ .source = source, .name = table, .digest = digest };
-        return server.installPreparedStatement(.{ .ptr = &authority, .load = RemoteInstallation.load }, table, table_id, group, deadline) catch |err| {
-            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0)
-                std.log.warn("statement owner installation failed err={s}", .{@errorName(err)});
-            return err;
-        };
+        return server.installPreparedStatement(.{ .ptr = &authority, .load = RemoteInstallation.load }, table, table_id, group, deadline);
     }
 
     fn inspectStatementCopy(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) anyerror!ActivationControl.Split.CopyProof {
@@ -23955,7 +23972,7 @@ pub const DataServer = struct {
         try request.ensureActive();
         var stage: []const u8 = "capture";
         errdefer {
-            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0) {
+            if (trace_statement_rounds) {
                 if (!std.mem.eql(u8, stage, "capture"))
                     std.log.warn("statement copy inspection deferred group={d} stage={s}", .{ group, stage });
             }
@@ -24113,13 +24130,6 @@ pub const DataServer = struct {
         }
     };
 
-    /// The co-located maintenance owner uses the same preparation and
-    /// proof protocol as remote owners. Resume with only the table id.
-    pub fn activateLocalStatement(self: *DataServer, table_id: u64, initial: ?antfly.metadata_service.MetadataHttpService.ActivationRequest, request: antfly.public_api.operation.RequestContext) !void {
-        const service = self.metadata_http_service orelse return error.MissingMetadataStore;
-        return service.runStatementActivation(table_id, initial, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect }, request);
-    }
-
     // The maintenance transport only supplies identifiers. The authority
     // must read the pending command at the current metadata leader.
     pub const PreparationReader = struct {
@@ -24130,7 +24140,7 @@ pub const DataServer = struct {
     pub fn installPreparedStatement(self: *DataServer, reader: PreparationReader, table: []const u8, table_id: u64, group: u64, deadline: u64) !ActivationControl.Ack {
         var phase: enum { preparation, route, descriptor, encode, propose, apply, recover } = .preparation;
         errdefer {
-            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0)
+            if (trace_statement_rounds)
                 std.log.warn("statement owner installation phase={s}", .{@tagName(phase)});
         }
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -30869,7 +30879,7 @@ pub const DataServer = struct {
         var owner_budget = owner.catalog.budget(until);
         owner_budget.cancellation = cancellation;
         var refresh_projection = false;
-        while (true) {
+        const visibility_root: u128 = while (true) {
             try cancellation.check();
             try fence.admission_cancellation.check();
             if (platform_time.monotonicNs() >= budget.deadline) return error.DeadlineExceeded;
@@ -30885,7 +30895,7 @@ pub const DataServer = struct {
                 try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
                 continue;
             };
-            const input = (self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
+            const admission = self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
                 .discovery = .catalog,
                 .visibility_cancellation = cancellation,
                 .write_route_fence = candidate,
@@ -30897,11 +30907,12 @@ pub const DataServer = struct {
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
                 try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
                 continue;
-            }) orelse {
-                desc.deinit(alloc);
-                break;
             };
             defer desc.deinit(alloc);
+            const input = switch (admission) {
+                .proposal => |*write| write,
+                .replayed => |root| break root,
+            };
             const prefix = input.before.quepaxa orelse return error.ReadUnavailable;
             if (recovery) |operation| {
                 // Decision fanout can overlap a remount. Validate the original
@@ -30952,10 +30963,10 @@ pub const DataServer = struct {
             };
             if (req.transaction == null or (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed))
                 self.statement_closes.changed(table);
-            break;
-        }
+            break input.probe.binding.root;
+        };
         // Release descriptor and proposal admission before waiting on replay.
-        try self.finishAppliedVisibility(alloc, group, table, req.sync_level, .{ .clock = owner.catalog.budget(until), .cancellation = cancellation });
+        try self.finishAppliedVisibility(alloc, group, table, req.sync_level, .{ .clock = owner.catalog.budget(until), .cancellation = cancellation }, visibility_root);
     }
 
     // v0.3.9 and v0.3.10 advertise batch decoder 31. Only a fresh,
@@ -31089,7 +31100,9 @@ pub const DataServer = struct {
         const waits_for_projection = req.sync_level == .full_index or req.sync_level == .enrichments;
         if (self.quepaxa_shards) |host| switch (host.route(fence.route.group_id)) {
             .mounted => |table_host| {
-                if (fence.statement_timeline != null) return self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, null, .ordinary);
+                if (fence.statement_timeline != null) {
+                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, null, .ordinary));
+                }
                 if (waits_for_projection and
                     try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, null, .projection_owner)) return;
                 return table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
@@ -31193,7 +31206,7 @@ pub const DataServer = struct {
             .mounted => |table_host| {
                 if (fence.statement_timeline != null) {
                     if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
-                    return self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, identity.id, .ordinary);
+                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, identity.id, .ordinary));
                 }
                 table_host.batchRoutedIdentity(alloc, fence, table_name, req, cancellation, identity) catch |err| switch (err) {
                     error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.PreDispatchDecisionAdmissionUnavailable => {
@@ -31504,6 +31517,15 @@ pub const DataServer = struct {
     }
 
     fn readStatementParticipantControlled(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
+        return (try readStatementParticipantOwner(ptr, alloc, group_id, table_name, txn_id, fence, deadline_ns, cancellation)).participant;
+    }
+
+    const ParticipantOwner = struct {
+        participant: @import("kernel_owner_abi").StatementParticipantResult,
+        root: u128,
+    };
+
+    fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) anyerror!ParticipantOwner {
         try cancellation.check();
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -31538,7 +31560,10 @@ pub const DataServer = struct {
                 const barrier = mounted.readSafetyBarrier();
                 try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, deadline_ns, cancellation);
                 if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-                return cut.observed.participant orelse error.ReadUnavailable;
+                return .{
+                    .participant = cut.observed.participant orelse return error.ReadUnavailable,
+                    .root = cut.observed.progress.binding.root,
+                };
             },
             .raft => {},
         };
@@ -31557,7 +31582,7 @@ pub const DataServer = struct {
         try cancellation.check();
         const sample = try captureStatementProof(self, group_id, deadline_ns);
         try @import("statement_recovery.zig").checkParticipantReadStart(before, sample);
-        const result = (try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, deadline_ns)).participant orelse return error.ReadUnavailable;
+        const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, deadline_ns);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
         if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
@@ -31566,7 +31591,10 @@ pub const DataServer = struct {
         // Exact Raft position alone cannot detect a local catalog swap
         // while the owner observed the participant.
         try @import("statement_recovery.zig").checkParticipantCatalog(sample, completed);
-        return result;
+        return .{
+            .participant = observed.participant orelse return error.ReadUnavailable,
+            .root = observed.progress.binding.root,
+        };
     }
 
     fn localRaftTxnStatusTargetUri(
@@ -34376,7 +34404,7 @@ pub const DataServer = struct {
                 bounded.admission_deadline_io = budget.io;
                 if (bounded.statement_timeline != null) {
                     if (bounded.route.group_id != group_id or incoming_req.transaction == null or route.write_identity != null) return error.InvalidBatchRequest;
-                    return self.submitMountedStatementBatch(mounted, alloc, bounded, table_name, incoming_req, budget.cancellation, null, .ordinary);
+                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(mounted, alloc, bounded, table_name, incoming_req, budget.cancellation, null, .ordinary));
                 }
                 return mounted.batcher().batchGroupRoutedWithCancellation(alloc, bounded, table_name, incoming_req, budget.cancellation);
             },
@@ -34461,16 +34489,16 @@ pub const DataServer = struct {
         return primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format);
     }
 
-    fn finishRaftVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, route: DataRaftBatchRoute) !void {
+    fn finishRaftVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, route: DataRaftBatchRoute, expected_root: ?u128) !void {
         if (level == .propose or level == .write) return;
         var clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         if (route.received_forwarded_request) clock.deadline_ns = route.admission_deadline_ns;
-        try self.finishAppliedVisibility(alloc, group_id, table_name, level, .{ .clock = clock, .cancellation = route.visibility_cancellation });
+        try self.finishAppliedVisibility(alloc, group_id, table_name, level, .{ .clock = clock, .cancellation = route.visibility_cancellation }, expected_root);
     }
 
     // A terminal receipt proves application, not the caller's requested
     // projection coverage. Recovery may have delivered at write level.
-    fn finishAppliedVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, visibility: @import("visibility_wait.zig").VisibilityWait) !void {
+    fn finishAppliedVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, visibility: @import("visibility_wait.zig").VisibilityWait, expected_root: ?u128) !void {
         if (level == .propose or level == .write) return;
         const index_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
         defer index_timer.end(.index_wait_ns);
@@ -34480,7 +34508,7 @@ pub const DataServer = struct {
                 const wait_start = platform_time.monotonicNs();
                 self.statement_stats.add(.visibility_waits, 1);
                 defer self.statement_stats.add(.visibility_wait_ns, platform_time.monotonicNs() -| wait_start);
-                try visibility.waitOwner(owner_source, group_id, table_name, level);
+                try visibility.waitAppliedOwner(owner_source, group_id, table_name, level, expected_root);
             }
             // Publish a second status wake for the derived
             // projection that the caller has observed.
@@ -34598,7 +34626,7 @@ pub const DataServer = struct {
         // protocol singleflight and the proposal lock before backoff.
         var resample_admission = false;
         var admission_backoff: u64 = std.time.ns_per_ms;
-        proposal_attempt: while (true) {
+        const replay_root: u128 = proposal_attempt: while (true) {
             if (resample_admission) {
                 resample_admission = false;
                 try ensureDataRaftBatchRouteActive(route);
@@ -35111,8 +35139,11 @@ pub const DataServer = struct {
                     if (!retryStatementObservation(err)) return err;
                     resample_admission = true;
                     continue :proposal_attempt;
-                } orelse break :proposal_attempt;
-                break :preflight sample;
+                };
+                switch (sample) {
+                    .proposal => |write| break :preflight write,
+                    .replayed => |root| break :proposal_attempt root,
+                }
             };
             const statement_commands = @import("statement_entry.zig");
             var vote: ?statement_commands.StagedPrepare = prepare: {
@@ -35496,7 +35527,7 @@ pub const DataServer = struct {
                         .table_name = table_name,
                     }) catch return error.RaftBatchWriteOutcomeUnknown;
                 }
-                try self.finishRaftVisibility(alloc, group_id, table_name, proposal_req.sync_level, route);
+                try self.finishRaftVisibility(alloc, group_id, table_name, proposal_req.sync_level, route, if (stamped) |*write| write.probe.binding.root else null);
                 if (proposal_req.sync_level != .propose) {
                     self.reachDataRequestLifecycle(.{
                         .phase = .visibility_confirmed,
@@ -35691,13 +35722,13 @@ pub const DataServer = struct {
                 return error.LeaderUnavailable;
             }
             try self.sleepDataRaftBatchLeaderRetry();
-        }
+        };
 
         // Only an already applied terminal receipt reaches here. A return
         // expression inside the loop runs before its defers. Leave the attempt
         // first so index replay can run without holding proposal admission,
         // the activation gate, or a descriptor lease against split handoff.
-        try self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route);
+        try self.finishRaftVisibility(alloc, group_id, table_name, req.sync_level, route, replay_root);
     }
 
     fn acquireDataForwardingPeers(self: *DataServer, route: DataRaftBatchRoute, deadline_ns: u64) !?*ControlReadGeneration {
@@ -75617,6 +75648,7 @@ fn consumerTests() type {
             var original: DataServer.StatementWrite = .{
                 .before = .{ .incarnation = 1, .term = 2, .applied_index = 10, .local_mount = 3, .local_catalog = 4 },
                 .digest = @splat(5),
+                .route_digest = @splat(6),
                 .participant = .{ .phase = .prepared, .count = 1, .logical = @splat(7) },
                 .probe = .{
                     .binding = .{ .root = 42, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
@@ -75628,7 +75660,7 @@ fn consumerTests() type {
             advanced.before.applied_index = 11;
             advanced.probe.progress.position.index = 11;
             advanced.probe.progress.closed = T.tick(8);
-            for (0..8) |i| {
+            for (0..9) |i| {
                 var changed = advanced;
                 switch (i) {
                     0 => changed.before.term += 1,
@@ -75638,6 +75670,7 @@ fn consumerTests() type {
                     4 => changed.participant.?.logical = @splat(9),
                     5 => changed.before.applied_index = 9,
                     6 => changed.probe.binding.root += 1,
+                    7 => changed.route_digest = @splat(17),
                     else => changed.before.local_catalog = 9,
                 }
                 try std.testing.expectError(error.ReadUnavailable, original.refreshDecision(changed, 2, null, 0));
@@ -75960,7 +75993,6 @@ fn consumerTests() type {
                 try std.testing.expectError(if (DataServer.statementProtocolReady()) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementParent(&server, alloc, 21, "docs", 1, @splat(0), 0, retire));
             }
             try std.testing.expectError(error.MissingMetadataStore, server.installLocalStatementSplit(1, "docs", 1, 21, @splat(0), .{}));
-            try std.testing.expectError(error.MissingMetadataStore, server.activateLocalStatement(1, null, .{}));
             const authority: DataServer.PreparationReader = .{ .ptr = &fake, .load = struct {
                 fn load(_: *anyopaque, _: std.mem.Allocator, _: u64, _: u64) anyerror!DataServer.ActivationControl.Intent {
                     return error.MissingStatementPreparation;

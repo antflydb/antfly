@@ -221,6 +221,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         pub fn batchContext(self: anytype) BatchExecutionContext {
+            return batchContextForRows(self, relationalColumns(self) != null);
+        }
+
+        /// A shadow generation already has an immutable source projection.
+        /// Do not consult the mutable serving schema during private replay.
+        pub fn batchContextForRows(self: anytype, relational: bool) BatchExecutionContext {
             const resources = S.ownerField(self, "core").*.batchExecutionResources();
             return .{
                 .ordered_artifact_publication_required = S.ownerField(self, "local_execution").*.artifact_publication_dispatcher != null,
@@ -247,7 +253,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .resolution_runtime = S.ownerField(self, "resolution_runtime").*,
                 .promotion_runtime = S.ownerField(self, "promotion_runtime").*,
                 .async_context = S.ownerField(self, "async_context").*,
-                .relational_base_rows = relationalColumns(self) != null,
+                .relational_base_rows = relational,
                 .table_catalog = &S.ownerField(self, "core").*.table_catalog,
                 .replication_async_effect_mirror = S.ownerField(self, "local_execution").*.replication_async_effect_mirror,
                 .replication_async_batch_mirror = S.ownerField(self, "local_execution").*.replication_async_batch_mirror,

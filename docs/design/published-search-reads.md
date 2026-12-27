@@ -6,9 +6,52 @@ Build and diagnose on main only until the main candidate passes the
 architecture and workload gates. Then backport the qualified changes
 together and independently qualify the release branch. Check a release gate only after **both** branches
 pass, with commands and revisions in the evidence below. Historical
-results apply only to the tested revision. **Activation is disabled.**
+results apply only to the tested revision. **Distributed activation remains opt-in.**
 
-### Main integration and qualification
+### Current acceptance criteria
+
+This table is the release checklist for [#2172](https://github.com/antflydb/antfly/issues/2172).
+See the [query contract](#query-contract), [storage responsibilities](#owner-responsibilities),
+[connector qualification](#connector-qualification) and [reproduction instructions](#reproducible-check).
+The dated results below record
+which builds supplied evidence. A historical passing run does not qualify
+a later candidate. An isolated timeout stays open until its cause is
+explained and the reproduction passes.
+
+| Capability | Main implementation | Evidence still required |
+| --- | --- | --- |
+| Native visibility | Fresh distributed tables use a durable timeline when enabled. Keep Lite compatible. | Fresh Raft and QuePaxa clusters must survive split, failover, restart and lost acknowledgments without consulting earlier queries. |
+| Statement execution | Primary, index and temporal readers belong to one statement. Exact fallback keeps the same cut. | Repeat #2164 with one proof per shard, exact hourly buckets and one batch version. Cover hybrid, scoped, Lake replacement, graphs, joins and deferred fetches. No avoidable 503s or timeouts. |
+| Commit completion | A durable decision, participant visibility and derived coverage have distinct guarantees. | Verify coordinator projection can depend on followers. Confirm recovery at write level cannot satisfy a later indexed barrier prematurely. |
+| Bounded lifetime | Sealed windows coalesce independently of active writes. Maintenance shares bounded worker capacity. | Require writer progress, release on cancellation or failure, and two independent zero-debt observations within 30 seconds after the last confirmed write. Check memory, WAL and compaction pressure. |
+| Diagnostics and speed | Query profiles and transaction timings feed the local qualification harness. | Correlate slow requests and their critical workers. Compare identical optimized 120k workloads without competing builds. Report cold and steady-state latency separately. |
+| Authorization and applications | Local native Sources checks cover scoped text and external vectors. | Require no results after revocation and no cross-user leakage through search or delivery. Verify Engineering, private Drive, Calendar, Gmail and delegated Slack for AJ and Boris. |
+| Rollout | Default activation and release remain pending. | Qualify main before backporting. Independently test v0.3.x before merge and RC. Validate development and the managed deployment before promotion. |
+
+### Current decision
+
+Keep distributed activation opt-in. A fresh table owns its visibility
+timeline from creation. Preserve Lite compatibility. The candidate must
+pass on main before backport and independent verification on v0.3.x.
+The [visibility protocol](statement-visibility.md) defines the read cut.
+
+Repeat voter replacement and the unexplained resolver timeout on one
+integrated build. A component pass qualifies only that boundary.
+
+| Workstream | Main implementation under test | Required evidence |
+| --- | --- | --- |
+| Completion | Preserve index barriers after lost decisions. Check the physical owner on the first wait. Require durable evidence for concurrent retirement. | Replace owners and race retirement. Both engines must avoid early acknowledgments, missing writes and duplicate decisions. |
+| Aggregation | Only uncovered ranges scan pinned rows. Corrections require live identity. | Compare mixed and exact buckets and revisions after filtered deletes, updates, named index replacement and replay. |
+| Lifetime | Register in-flight work, isolate child connections and share one remote cleanup budget. | Cancel or expire construction, drop cursor and fork replies, reject late pages and verify reclamation and sibling survival. |
+| Simplification | Remove coordinator history and name-based activation. | Use a new coordinator, check the first read on both engines, restart with recovery only and verify Lite compatibility. |
+
+| Qualification step | Required observation |
+| --- | --- |
+| Local storage | Reject an unpublished index even at a current replay cursor. Resume a paused replica build after reopening. Preserve recipes through schema changes. Verify global, negative and per-list filters at the pinned revision. Keep member-backed requests on one compatible reader or reject an unsupported explicit guarantee. |
+| Fresh distributed tables | Require a confirmed indexed seed. Distinguish unavailable owners, deadlines and ambiguous proposals through the callback and HTTP boundaries. Restore participant delivery during a single in-flight query. No second write or client retry. Verify exact results, one observation of every replacement voter through its own revision, then accelerated reads on every frontend. |
+| Sustained workload | Pass [#2164](https://github.com/antflydb/antfly/issues/2164) with the 120,000-row, 16-shard fixture. Check read-only, mixed and slow-reader execution, transaction retirement, zero leaked pins and eventual replay convergence. |
+| Performance | Report p99 in milliseconds for acquisition, materialized histogram, exact histogram and indexed commit against objectives of 20, 50, 200 and 250. Require comparable builds and host load, with enough capacity for all storage workers. |
+| Stack | Repeat public Sources and CLI tests. Verify AJ and Boris receive only currently authorized results. Test delegated Slack separately from the four indexed sources. |
 
 **Release gates** require no mixed revisions, unauthorized delivery, leaks,
 lost committed decisions or avoidable availability failures. Slow readers
@@ -16,6 +59,229 @@ must permit writer progress and recovery must converge. Latency targets
 are engineering objectives. Investigate material regressions on comparable
 workloads and report outliers separately from correctness failures.
 
+## Implementation and qualification evidence
+
+The tables above are authoritative. The entries below are the experiment
+log. A checkbox records the result for its original build, including
+superseded experiments and negative controls.
+
+- [x] Run 2094 reproduced an unnecessary pending response after a lost
+  decision acknowledgment. Run 2096 passed all 134 steps including that
+  regression, mixed temporal fallback, isolated snapshot cancellation and
+  the shared cleanup deadline. Run from zig/ with
+  `zig build antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstrip=true -j1`.
+- [x] Run 2092 passed 80 local PostgreSQL-backed authorization and
+  federation tests. Provider responses were simulated.
+- [x] Run 2085 reproduced Slack delivery after revocation during final
+  catalog lookup and loss of live discovery on an indexed outage. Run
+  2091 passed both with real PostgreSQL grants and simulated Slack hits.
+  Run 2090 checked catalog errors. Live consent still needs verification.
+- [x] Run 2087 passed 43 storage admission tests without leaks, including
+  rejection of an incompatible schema before publication and reopen
+  after interrupted temporal backfill with inserts and deletes.
+- [x] Run 2084 passed 86 cohort tests, including a slow idle close during
+  sustained writes. The aggregate build failed on an empty selector.
+- [x] Runs 2078 and 2080 on Run 2076 passed the index_ddl cuts of
+  test_disjoint_completion on QuePaxa and
+  test_hourly_index_ddl_during_resolution on Raft. Decisions retired in
+  328 and 432 ms respectively. All placed voters finished backfill and
+  replay before the post-recovery queries.
+- [ ] **Recheck one candidate on main.** Run 2065 passed 39 of 40
+  storage checks. A member-backed summary list incorrectly entered the
+  parent-only vector path. Automatic admission must decide the owner
+  before any list executes. Explicit published reads must fail closed
+  for unsupported member mappings.
+- [ ] **Indexed seed and replacement.** On the Run 2034 server, Run
+  2063 returned a pending seed before the fault. A resolver returned
+  HTTP 500 after 5.011 seconds. The original logs cannot identify which
+  wait failed. Run 2067 got past the seed but five of six QuePaxa voters
+  still had active backfill after 60 seconds. Neither run qualifies.
+- [x] Run 2070 passed 90 selected Python checks including bounded
+  resolver diagnostics. The fixture distinguishes catalog deadlines,
+  unknown proposals and unclassified failures without recording rows
+  or request bodies. This does not verify delivery over the network.
+- [x] Main through `24197091fd` includes upstream `18c8f10f4b`.
+  Run 2055 used the Run 2034 server and
+  `ANTFLY_SOURCES_KNOWLEDGE_SCALE=6 python3 scripts/ci/check_source_native.py --no-build`.
+  All 12 top-level local cases passed including the cardinality check
+  and two restarts. Live provider isolation still needs verification.
+- [ ] **Replica coverage after DDL**. Run 2052 on the Run 2034 server
+  reproduced the QuePaxa failure in 134 reads. Four of six physical
+  copies still reported backfill. Two of those already reported replay
+  at 2/2. Run 2060 on the same server exposed the gap on Raft as well.
+  All three leaders were ready but six follower copies still reported
+  backfill at 2/2 after 60 seconds. Correct public reads through every
+  frontend can all use the same owner. After the original response and
+  retirement, require one metadata observation containing every placed
+  voter, only the replacement recipe, completed backfill and replay
+  through each shard's actual statement floor without a triggering
+  query. Then check all frontends. Run 2058 passed 88 harness checks,
+  including rejection of duplicate, stale and rebuilding observations.
+- [ ] Run 2057 passed 33 source cases but exposed a public/storage config
+  mismatch in the repair fixture and a missing revision in standalone
+  vector list execution. Require the same admission checks for direct
+  snapshots, policy revalidation after scoring, and a complete pinned
+  predicate on each list before fusion. Test both Lite and LSM.
+- [x] Run 2040 on the Run 2034 server passed the disjoint QuePaxa
+  participant control. The transaction retired 322 ms after delivery
+  resumed. The frontend with no local data used owner-local pins without
+  synchronous quorum admission or exporting a fence. Run 2035 on the old
+  binary failed this path assertion despite returning the correct buckets.
+- [x] Runs 2041, 2042 and 2044 passed the focused and package-wide Sources
+  and CLI checks. Reject partial transport, envelope and scalar results.
+  Keep verification budgets under CLI control even with a supplied vector.
+  Run 2047 passed 87 Python checks with 10 skipped and 30 deselected.
+- [x] Run 2043 passed the native Sources stream fixture against the Run
+  2034 server. The transport counted one query POST per published read.
+  Scoped text and vector reads excluded other sources. The best eligible
+  vector won at limit one even with a better out-of-scope match. Removed
+  and mismatched receipts yielded no hits. Multi-list lag and hosted
+  transport parity are separate gates.
+- [x] Raft Runs 2028, 2031 and 2050 completed the original histogram
+  request across index replacement. Decisions retired 760, 426 and
+  765 ms after healing. Frontends resumed materialized execution.
+  Run 2060 separately checks the physical replicas.
+- [ ] On disjoint QuePaxa groups, Run 2030 returned HTTP 503 during
+  `ranked_temporal` with `RaftApplyWriterUnavailable`. After forwarding
+  owner-local pin capability, Runs 2048 and 2049 returned correct buckets
+  and retired in 533 and 864 ms. Both failed to regain acceleration in
+  60 seconds. In Run 2049 all 163 coverage checks reported
+  `scan_missing_temporal_index` with both groups at 2/2. Local replica
+  repair excluded every materialization, including deterministic temporal
+  counts. Require repair under the replica ownership fence, exact results
+  throughout and eventual use of the replacement on all voters.
+- [ ] Run 2046 passed the 15 and 84 ranked cohort cases but failed
+  compilation of storage tests due to a shadowed identifier and a source
+  edit during compilation. Require a complete rerun on unchanged input.
+- [ ] **Pending commit during index replacement** on main. Require one
+  original public request to finish before its existing deadline when
+  participant delivery resumes. Check every voter's exact counts, one
+  version, all shard proofs, use of the replacement materialization, and
+  retirement without a second write. Recovery must survive losing all
+  volatile hints. The scan and point worker share the same resolver.
+  A hint contains only a transaction ID and confers no ownership.
+  Drop or coalesce notifications on saturation, retain the independent
+  durable cursor and apply bounded backoff even for a full retry queue.
+- [x] Runs 2001 and 2002 passed 13 targeted admission tests each. The
+  replicated route is only a candidate. Admission still checks authority,
+  timeline, placement and index definitions. The expired postcommit wait
+  test requires all participant receipts before asynchronous retirement.
+- [ ] Runs 2003 and 2004 reproduced a 504. Run 2003 held delivery past
+  the deadline. Runs 2004, 2006, 2010 and 2012 restored delivery during
+  the request. Retirement took 8.50 s in Run 2006 and 5.06 s in Run
+  2010. Run 2012 still timed out at 5.03 s and retired at 5.07 s on
+  the initial scan-based wakeup. Controls without DDL retired at 1.06 s
+  and 0.65 s in Runs 2005 and 2013. These are fault-injection results,
+  independent of the original Workspace incident. Runs 2007–2008 exposed
+  an uncertain-create fixture mismatch covered by `287b0c1d63`.
+- [x] Run 2009 built a server but failed the context cache sizing test.
+  Scheduling membership must survive without retaining declaration data.
+  Run 2011 passed 83 scheduler/runtime tests including notification under
+  a held coordinator mutex, but server tests failed to compile on an
+  ambiguous Config reference. Run 2014 passed 190 tests with the
+  qualified type and compact participant list. After fixing a shadowed
+  variable from Run 2015, Run 2017 passed 142 build steps and 117 tests,
+  including a worker notification behind the cursor and delayed retry.
+- [ ] Run 2021 still returned HTTP 504 after 5.02 s with DDL. Admission
+  retained the same cohort through 112 selective repins. Retirement
+  followed at 5.08 s. Run 2022 without DDL retired in 428 ms. Require
+  disjoint nonempty windows before releasing the fault. Release the whole
+  cohort if selective recapture exhausts its backoff without progress.
+- [ ] Runs 2018–2020 reproduced HTTP 422 for scoped external vectors
+  locally. Text passed. The compound filter left the native path and the
+  encoder rejected a result without revision evidence. Verify the pinned
+  primary supplies all authorized ordinals before ranking, including when
+  top-k is smaller than the qualifying population. Require the matching
+  external recipe proof on every shard and no results after withdrawal.
+- [x] Run 2000 on main `87a79246fd` passed 56 build steps. This
+  included 742 LSM tests (24 skipped), the file descriptor check and
+  116 producer maintenance tests. No leaks were reported. Run 1993
+  exposed a timer assertion that advanced its own test clock and a
+  dense-search test hook bypassed by native admission. The new tests
+  bound the timer against the observed clock interval and exercise
+  admission on the native path. Recovery runs without scheduling work
+  on an owner whose address can still change. Leaving bulk mode rearms
+  scheduled work without depending on a future mutation.
+- [x] Run 1995 on the Run 1989 server passed five functional checks.
+  The indexed case hit HTTP 503 `capacity_unavailable` with 7.7 GB free.
+  After reclaiming build-cache space, Run 1996 passed the three indexed,
+  bounded and plain workloads with 2,355 verified reads and 127 retired
+  decisions. Record free disk space when this guard fires. The successful
+  rerun does not erase the capacity failure. Runs 1997 through 1999
+  passed hourly activation on Raft, QuePaxa and disjoint QuePaxa voters.
+- [ ] Decision routing on main. Reuse a replicated destination only
+  for the bound metadata authority, active timeline and transaction
+  topology. Require fresh leader admission before ordering. Reject
+  a stale index definition even when placement did not change. Test
+  lagging metadata, index replacement during participant recovery and
+  replay after a lost acknowledgment without a second mutation.
+- [x] LSM recovery guard on main `c01e178d7e`. Run 1978 passed all
+  740 selected LSM tests with 24 skips, plus the native file descriptor
+  test. WAL recovery drains inline before the backend reaches its final
+  address. The scheduler must never publish a callback to that temporary
+  backend. Two separate transaction targets in this run failed to compile
+  a test assertion comparing an optional error. Keep that result separate.
+- [x] More local Raft checks on the Run 1976 server. Run 1981 passed
+  both tagged workloads (333 reads on four shards, 238 on sixteen),
+  each with 10 batch changes and restart. Replacement backfill and both
+  index creation cases passed. The indexed test rejected its fixture mode
+  before checking retirement. Run 1982 checked the actual number of seed,
+  rotation and outlier transactions. Indexed, bounded and plain all passed
+  with 1,992 verified reads and 127 retired decisions. Runs 1985 and 1986
+  kept the sibling owner responsive during separate ten-second holds of
+  commit and projection. Run 1984 passed four proposal and restart floors.
+- [x] Run 1983 passed all 78 build steps after the optional-error
+  assertion fix. Run 1989 passed 128 steps including the server and
+  12 admission checks. Cancellation and expiry after delivery leave
+  the durable decision intact and cannot confirm index visibility.
+- [x] Run 1987 is a negative control using the earlier server. The
+  write-level restart passed and the indexed restart correctly rejected
+  the missing projection measurement. A materialized result alone cannot
+  establish whether the foreground write waited for it. All four
+  floors passed on the Run 1989 binary in Run 1991, including a
+  matching projection span for the indexed restart. Run 1994 passed
+  the fixed-roster restart and sparse, single-owner cases.
+- [x] Run 1992 on that binary verified 256 reads on four shards and
+  observed two fresh clean LSM samples at 2.58 and 7.69 seconds.
+  The 16 overlapping transaction traces attributed 1.09 seconds to
+  projection and 1.43 seconds to delivery in total. These are Debug
+  measurements under load. Recheck after changes to admission and
+  retirement, including the 16-shard release fixture.
+- [x] Main storage check on the Run 1976 Debug binary (86/86 steps).
+  Run 1977 performed 20 replacements and 224 verified reads on 4 shards.
+  All 21 decisions retired. Two fresh, debt-free owner samples arrived
+  at 5.64 and 10.76 seconds. Run 1980 performed 100 replacements on 16
+  shards with 12,000 documents. All 103 decisions retired and 1,082 reads
+  were exact (986 materialized and 96 scans). Both final probes and both
+  changed-data sentinels passed. The last 4,105,015 logical bytes drained
+  between 9.25 and 14.40 seconds. The second clean observation arrived at
+  20.04 seconds. Every observation covered all 16 owners. **Timing gate
+  failed** because other compilers overlapped. These checks precede the
+  projection barrier and the startup guard. Repeat on the combined binary.
+- [ ] Check the two-stage commit path on a fresh cluster. Verify every
+  enlisted owner sees the same transaction ID, version and per-owner epoch
+  during delivery and projection. Force one delivery lane and a dependency
+  on the final follower. Require no new prepare, no rollback after decision,
+  no full-index success before all projection receipts, and safe retirement
+  on cancellation, leadership change or a lost reply. Compare projection
+  time separately from delivery, rediscovery and acknowledgment.
+- [x] Run 1975 passed 740 LSM cases and the separate file-descriptor
+  test with 24 skips and no reported leaks. The sealed primary idle
+  interval is capped at 15 seconds. Mutable batching retains 30 seconds,
+  the minimum size still applies, and adjacent seals cannot move the
+  original maximum age. A partial window waiting for more data no longer
+  scores as runnable. Admission pressure and complete windows still take
+  priority. A contended timer poll requests a bounded wake. The detached
+  owner probe retries a refused flush without another producer.
+- [ ] Recheck linked storage drain using actual per-owner timestamps.
+  One HTTP publication can reuse an earlier observation. Require every
+  shard in the isolated fixture to contribute, and require all owners in
+  a confirmation to be newer than the previous observation. Start the
+  clock on the final confirmed write, run the sampler concurrently with
+  reader shutdown and issue the sentinel only after the drain measurement.
+  The Python helper suite passed 81 cases with five skips and 24 live
+  cases deselected. Keep the exact initial group set across concurrent
+  reads on this fixed topology. Repeat after merging the transaction path.
 - [x] Main merge 37b839c570 includes 18c8f10f4b (#2277). Run 1969
   passed 200/200 build steps and 670 tests without leaks. Native
   Sources HTTP and restart checks passed, with the opt-in knowledge
@@ -526,8 +792,9 @@ separately from the fixture's correctness checks.
 #### Diagnostic coverage on main
 
 - [ ] Isolate the write tail on the 120,000-row, 16-shard fixture.
-  Use one optimized binary built with `-Dstatement-close-experiment=true`
-  and terminal tracing off. Keep the release fixture above, four readers,
+  Use one optimized binary built with `--release=fast -Dstrip=true -j1`,
+  `-Dstatement-timeline=fresh` and `-Dstatement-terminal-trace=false`.
+  Keep the release fixture above, four readers,
   `ANTFLY_READER_PERIOD_MS=100`, `ANTFLY_COMPARISON_DEBT=1`,
   `ANTFLY_HOURLY_DIAGNOSTICS=1` and `ANTFLY_SLOW_OPERATION_MS=100` fixed.
   Keep a separate JSON report for each run. Repeat the reference at the
@@ -535,16 +802,17 @@ separately from the fixture's correctness checks.
 
   | One variable per run | Reference | Alternatives |
   | --- | --- | --- |
-  | `ANTFLY_TEST_CLOSE_CADENCE` | immediate | paced, spaced |
   | `ANTFLY_COMPARISON_READERS` | mixed | none, normal |
   | `ANTFLY_COMPARISON_SYNC` | full_index | write |
   | `ANTFLY_COMPARISON_PAUSE_MS` | 0 | 10000 every 200 replacements |
 
-  Paced waits a quantum between slices. Spaced resumes a productive
-  slice immediately and bases the next sweep on the last dispatch.
-  Immediate bases the next sweep on its first dispatch. Check the server
-  gauge on every sample. These controls leave transaction ordering and
-  resolution intact. Normal uses four ordinary histogram readers and
+  A frontier sweep starts at most once per quantum. Productive slices
+  resume immediately with the same floor. Later notifications coalesce
+  for the next pass. `antfly_statement_close_pending_slots` counts dirty
+  hash slots, which can cover multiple tables. `antfly_statement_close_active`
+  reports worker occupancy at the sample instant. Use cumulative counts
+  for work completed between samples. The earlier pacing experiments
+  apply only to historical builds. Normal uses four histogram readers and
   allows planner fallback. None retains correctness checks outside the
   timed write loop. Pauses leave readers active.
 
@@ -869,11 +1137,10 @@ scope. Preserve existing Lite data and ordinary single-request reads.
   projection gets one authoritative confirmation within the original
   budget. Pending authoritative state cannot serve. Valid positive
   projections retain their local fast path.
-- [ ] Production activation consumes the fresh queue only. Recovery
-  continues durable preparations. Only a named isolated qualification
-  build may discover fixture tables by prefix. Historical commands below
-  using `-Dstatement-timeline=migrate` or `-Dstatement-mounted-migration`
-  predate the cutover. Use `-Dstatement-timeline=fresh` for both engines.
+- [ ] Verify activation through the durable CREATE queue on both engines.
+  Recovery-only servers resume preparations by physical table ID. Prefix
+  selection and migration recipes below are historical. For new clusters
+  use `-Dstatement-timeline=fresh`.
 
 **Main evidence with fresh activation enabled**
 
@@ -937,7 +1204,7 @@ To reproduce 1679 from `zig` using the stripped debug binary above:
 
 ```sh
 ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_STATEFUL_RAFT=1 \
-ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 ANTFLY_HOURLY_ACTIVATION_SCAN=fresh \
+ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 \
 ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation ANTFLY_HOURLY_BATCHES=1200 \
 ANTFLY_HOURLY_RETIREMENT=1 ANTFLY_HOURLY_FORCE_SCAN=1 \
 python -m pytest -qs e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions -k distributed-120000-16-20
@@ -1178,7 +1445,6 @@ Run 1708 used the same stripped debug build and 16-shard workload
 as 1694. Reproduce with `ANTFLY_HOURLY_BATCHES=1200`,
 `ANTFLY_HOURLY_RETIREMENT=1`, `ANTFLY_HOURLY_FORCE_SCAN=1`,
 `ANTFLY_E2E_STATEFUL_RAFT=1`, `ANTFLY_E2E_DISABLE_PROCESS_REUSE=1`,
-`ANTFLY_HOURLY_ACTIVATION_SCAN=fresh`,
 `ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation` and the built
 `ANTFLY_BIN` from `zig/`. Run
 `python -m pytest -qs 'e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[distributed-120000-16-20]'`.

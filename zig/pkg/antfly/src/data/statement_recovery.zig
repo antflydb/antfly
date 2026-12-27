@@ -117,6 +117,36 @@ pub fn beforeMountedProposal(err: anyerror) anyerror {
     };
 }
 
+/// These mount-local failures occur while gathering the prefix or
+/// reserving a proposal, before dispatch. Translate them while still in
+/// the storage unit. They have no portable callback error identities.
+/// A dispatched command without a proven receipt already carries the
+/// distinct RaftBatchWriteOutcomeUnknown outcome, which must pass through.
+pub fn mountedDelivery(result: anyerror!void) !void {
+    result catch |err| return switch (err) {
+        error.MountedOwnerPending,
+        error.TableNotMounted,
+        error.ReadSlotUnavailable,
+        error.PayloadUnavailable,
+        error.ProposalBudgetExhausted,
+        error.ReadApplyBudgetExhausted,
+        => error.StorageReadTemporarilyUnavailable,
+        else => err,
+    };
+}
+
+test "retained read client search cohort preserves uncertainty at the mounted delivery boundary" {
+    for ([_]anyerror{
+        error.MountedOwnerPending, error.TableNotMounted,         error.ReadSlotUnavailable,
+        error.PayloadUnavailable,  error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted,
+    }) |failure| try std.testing.expectError(error.StorageReadTemporarilyUnavailable, mountedDelivery(failure));
+    for ([_]anyerror{
+        error.RaftBatchWriteOutcomeUnknown, error.DecisionConflict, error.EnrichmentWaitTimeout,
+        error.DeadlineExceeded,             error.Canceled,         error.PreDispatchDecisionAdmissionUnavailable,
+    }) |failure| try std.testing.expectError(failure, mountedDelivery(failure));
+    try mountedDelivery({});
+}
+
 /// Used only between read-only attempts after releasing owner and Raft
 /// locks. Never wrap an append, a delivery or a transaction in this loop.
 pub const ObservationBudget = struct {

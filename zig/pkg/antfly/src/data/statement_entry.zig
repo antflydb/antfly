@@ -879,6 +879,26 @@ pub const DecisionPlan = struct {
         coordinator: ParticipantProbe,
     } = null,
 
+    fn completionPlan(id: [16]u8, here: ParticipantProbe) DecisionPlan {
+        return .{ .id = id, .timestamp = here.timestamp, .groups = here.groups, .count = here.count, .ordinal = here.ordinal, .completion = here };
+    }
+
+    /// Recovery can seal the coordinator and retire a peer between the
+    /// local sample and the peer read. A retired peer only hints at progress.
+    /// Require the current owner to prove the exact local operation. Never
+    /// use a partially collected roster to append or infer a new decision.
+    pub fn completionOrReplay(a: std.mem.Allocator, table: []const u8, destination: u64, rows: Request, here: ParticipantProbe, reader: anytype, current: anytype) !?DecisionPlan {
+        const id = try transactionId(rows) orelse return error.InvalidTimelineDecision;
+        return collectCompletion(id, destination, here, reader) catch |err| switch (err) {
+            error.CompletionAdvanced => {
+                const expected = completionPlan(id, here);
+                if (try confirmReplay(a, table, destination, rows, here, &expected, current)) return null;
+                return error.ReadUnavailable;
+            },
+            else => return err,
+        };
+    }
+
     // An ACK is a hint to re-evaluate delivery. It never certifies the
     // named members. Seal only after observing the entire roster, then
     // retire followers against the seal and the coordinator last.
@@ -895,10 +915,14 @@ pub const DecisionPlan = struct {
                 peer.count != here.count or !std.meta.eql(peer.logical, here.logical) or
                 !std.mem.eql(u64, peer.groups[0..peer.count], here.groups[0..here.count])) return error.InvalidTimelineDecision;
             if (i == 0) {
-                if (peer.certified == 0 or peer.retired != 0) return error.IncompleteDelivery;
-            } else if (peer.retired != here.certified) return error.IncompleteDelivery;
+                if (peer.certified == 0) return error.IncompleteDelivery;
+                if (peer.retired != 0) return error.CompletionAdvanced;
+            } else if (peer.retired != here.certified) {
+                if (peer.retired != 0) return error.CompletionAdvanced;
+                return error.IncompleteDelivery;
+            }
         }
-        return .{ .id = id, .timestamp = here.timestamp, .groups = here.groups, .count = here.count, .ordinal = here.ordinal, .completion = here };
+        return completionPlan(id, here);
     }
 
     pub fn encodeCompletion(self: *const DecisionPlan, a: std.mem.Allocator, target: Target, observed: ParticipantProbe) ![]u8 {
@@ -1037,6 +1061,36 @@ fn requireLiteralControl(control: anytype) !void {
 /// the current leader before returning an outcome to the caller.
 pub fn needsReplayConfirmation(a: std.mem.Allocator, table: []const u8, group: u64, rows: Request, sample: ParticipantProbe) bool {
     return terminalReplay(a, table, group, rows, sample) catch true;
+}
+
+/// A background resolver can finish the same operation while a foreground
+/// request gathers votes. Never append those votes against a changed record.
+/// The observation only selects a fast path. A fresh owner read must prove
+/// both the requested effects and, when available, the exact collected plan.
+pub fn confirmReplay(a: std.mem.Allocator, table: []const u8, group: u64, rows: Request, sample: ParticipantProbe, plan: ?*const DecisionPlan, reader: anytype) !bool {
+    const txn = rows.transaction orelse return false;
+    if ((txn != .resolve and txn != .acknowledge and txn != .acknowledge_many) or
+        (sample.phase != .committed and sample.phase != .aborted) or
+        (plan == null and !needsReplayConfirmation(a, table, group, rows, sample))) return false;
+    const id = try transactionId(rows) orelse return error.InvalidTimelineDecision;
+    const current = try reader.readCurrent(group, id);
+    if (!try terminalReplay(a, table, group, rows, current)) {
+        if (plan != null or !std.meta.eql(sample, current)) return error.ReadUnavailable;
+        return false;
+    }
+    if (plan) |expected| {
+        if (!std.meta.eql(id, expected.id) or expected.purge != null or
+            expected.timestamp != current.timestamp or expected.ordinal != current.ordinal or
+            expected.count != current.count or !std.meta.eql(expected.groups, current.groups))
+            return error.InvalidTimelineDecision;
+        if (expected.completion) |terminal| {
+            if (terminal.phase != current.phase or !std.meta.eql(terminal.logical, current.logical))
+                return error.DecisionConflict;
+        } else if (expected.logical) |logical| {
+            if (current.phase != .committed or !std.meta.eql(logical, current.logical)) return error.DecisionConflict;
+        } else if (current.phase != .aborted) return error.DecisionConflict;
+    }
+    return true;
 }
 
 /// Only a linearizable read at the current leader may satisfy a retry.

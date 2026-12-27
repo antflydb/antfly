@@ -260,22 +260,7 @@ pub const CloseSchedule = struct {
     pub fn lookupDeadline(now: u64) u64 {
         return now +| operation_ns;
     }
-    pub const Cadence = enum {
-        immediate, // resume slices immediately, pace sweeps from their start
-        paced, // previous policy, one quantum per dispatch
-        spaced, // resume immediately, pace fresh work from the last dispatch
-
-        pub fn configured() Cadence {
-            const root = @import("root");
-            if (comptime @hasDecl(root, "statement_close_experiment") and root.statement_close_experiment and @import("builtin").link_libc) {
-                if (std.c.getenv("ANTFLY_TEST_CLOSE_CADENCE")) |raw| return std.meta.stringToEnum(Cadence, std.mem.span(raw)) orelse .immediate;
-            }
-            return .immediate;
-        }
-    };
-
     const all = std.math.maxInt(u64);
-    cadence: Cadence = .immediate,
     pending: std.atomic.Value(u64) = .init(0),
     earliest: std.atomic.Value(u64) = .init(0),
     wake: std.atomic.Value(u64) = .init(0),
@@ -293,6 +278,12 @@ pub const CloseSchedule = struct {
         _ = self.pending.fetchOr(bit(table), .release);
     }
 
+    /// Distinct dirty hash slots awaiting the next sweep. Several tables
+    /// may share a slot. This is a pressure signal, never a table count.
+    pub fn pendingSlots(self: *const CloseSchedule) u8 {
+        return @popCount(self.pending.load(.acquire));
+    }
+
     pub fn due(self: *const CloseSchedule, now: u64) bool {
         return now >= self.earliest.load(.acquire) and
             (now >= self.wake.load(.acquire) or self.pending.load(.acquire) != 0);
@@ -301,10 +292,9 @@ pub const CloseSchedule = struct {
     pub fn dispatch(self: *CloseSchedule, now: u64) void {
         self.earliest.store(now +| quantum, .release);
         self.wake.store(now +| quantum, .release);
-        if (self.active != 0) {
-            if (self.cadence != .immediate) self.next_sweep_ns = now +| quantum;
-            return;
-        }
+        // Only the first dispatch sets the rate limit for a sweep.
+        // A resumed slice keeps its original floor and dirty set.
+        if (self.active != 0) return;
         self.next_sweep_ns = now +| quantum;
         const dirty = self.pending.swap(0, .acq_rel);
         self.active = if (now >= self.periodic_ns) all else dirty;
@@ -315,7 +305,6 @@ pub const CloseSchedule = struct {
     // or clearing dirty notifications. Failed lookups retain dispatch's
     // normal cooldown. Only the sole sweep worker can request continuation.
     pub fn yieldSlice(self: *CloseSchedule, now: u64) void {
-        if (self.cadence == .paced) return;
         if (self.active == 0) return;
         self.wake.store(now, .release);
         self.earliest.store(now, .release);
@@ -345,18 +334,6 @@ pub const CloseSchedule = struct {
 
 fn checkCloseSchedule() !void {
     const tick = CloseSchedule.quantum;
-    for ([_]CloseSchedule.Cadence{ .immediate, .paced, .spaced }) |cadence| {
-        var control: CloseSchedule = .{ .cadence = cadence };
-        control.dispatch(0);
-        control.changed("pending");
-        control.yieldSlice(tick / 4);
-        try std.testing.expectEqual(cadence != .paced, control.due(tick / 4));
-        const second: u64 = if (cadence == .paced) tick else tick / 4;
-        control.dispatch(second);
-        control.finish(second);
-        try std.testing.expectEqual(cadence == .immediate, control.due(tick));
-        try std.testing.expect(control.due(second + tick));
-    }
     // Two slices cover sixteen ranges without paying two full quanta.
     // A notification arriving mid-sweep is reserved for the next pass.
     var sliced: CloseSchedule = .{};
@@ -370,6 +347,7 @@ fn checkCloseSchedule() !void {
     sliced.yieldSlice(tick + 1);
     try std.testing.expect(sliced.due(tick + 2));
     sliced.dispatch(tick + 2);
+    try std.testing.expectEqual(1, sliced.pendingSlots());
     try std.testing.expectEqual(700, sliced.sweepTime(900));
     try std.testing.expectEqual(700, sliced.sweepTime(300));
     try std.testing.expect(sliced.includes("docs") and !sliced.includes("idle"));
@@ -388,9 +366,11 @@ fn checkCloseSchedule() !void {
     schedule.finish(0);
     try std.testing.expect(!schedule.due(tick));
     for (0..100) |_| schedule.changed("docs");
+    try std.testing.expectEqual(1, schedule.pendingSlots());
     try std.testing.expect(!schedule.due(tick - 1));
     try std.testing.expect(schedule.due(tick));
     schedule.dispatch(tick);
+    try std.testing.expectEqual(0, schedule.pendingSlots());
     try std.testing.expect(schedule.includes("docs"));
     try std.testing.expect(!schedule.includes("idle"));
     // Time out the initial catalog lookup. No visit was consumed and a

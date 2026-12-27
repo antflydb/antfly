@@ -836,18 +836,39 @@ fn resolveAlgebraicIndex(manager: *index_manager_mod.IndexManager, preferred_nam
     return manager.servingAlgebraicIndex(preferred_name);
 }
 
+pub const TemporalSelection = union(enum) {
+    ready: *index_manager_mod.IndexManager.AlgebraicIndex,
+    decline: @import("../../api/query_execution_contract.zig").TemporalDecline,
+};
+
+/// Call under the statement capture fence or query lease. A catalog entry
+/// under repair is useful for diagnostics, but its unpublished namespace must
+/// never escape to the planner. A retained serving generation remains usable.
+pub fn selectTemporalAlgebraicIndex(
+    manager: *index_manager_mod.IndexManager,
+    preferred_name: ?[]const u8,
+) TemporalSelection {
+    const missing: TemporalSelection = .{ .decline = .scan_missing_temporal_index };
+    const entry = manager.algebraicIndex(preferred_name) orelse blk: {
+        // A captured retrieval name is not an aggregate-index hint. Reuse a
+        // unique aggregate index only for an ordinary full-primary projection.
+        const name = preferred_name orelse return missing;
+        const text = manager.textIndexEntry(name) orelse return missing;
+        if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return missing;
+        break :blk manager.algebraicIndex(null) orelse return missing;
+    };
+    if (manager.repairUnavailable(entry.config.name)) return .{ .decline = .scan_temporal_index_not_ready };
+    return .{ .ready = entry };
+}
+
 pub fn resolveTemporalAlgebraicIndex(
     manager: *index_manager_mod.IndexManager,
     preferred_name: ?[]const u8,
 ) ?*index_manager_mod.IndexManager.AlgebraicIndex {
-    if (preferred_name) |name| {
-        if (manager.servingAlgebraicIndex(name)) |entry| return entry;
-        // A captured retrieval name is not an aggregate-index hint. Reuse a
-        // unique aggregate index only for an ordinary full-primary projection.
-        const text = manager.textIndexEntry(name) orelse return null;
-        if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return null;
-    }
-    return manager.servingAlgebraicIndex(null);
+    return switch (selectTemporalAlgebraicIndex(manager, preferred_name)) {
+        .ready => |entry| entry,
+        .decline => null,
+    };
 }
 
 fn isAlgebraicMetricType(agg_type: []const u8) bool {

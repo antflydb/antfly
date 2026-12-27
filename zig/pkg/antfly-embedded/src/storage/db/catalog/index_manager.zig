@@ -7345,28 +7345,101 @@ pub const IndexManager = struct {
 
     pub fn reloadAlgebraicSchemaConfigsMode(self: *IndexManager, schema_json: []const u8, try_catalog: bool) !void {
         if (schema_json.len == 0) return;
-        if (try_catalog) {
-            // Recovery only needs exclusive access to replace a live config.
-            // A query can keep its catalog read guard through an unchanged pass.
-            if (!self.catalog_mutex.tryLockShared()) return error.WriterLocked;
-            const empty = self.algebraic_indexes.items.len == 0;
-            self.catalog_mutex.unlockShared();
-            if (empty) return;
-            const fingerprint = try algebraic_mod.schema_capability.schemaFingerprintAlloc(self.alloc, schema_json);
-            defer self.alloc.free(fingerprint);
-            {
-                if (!self.catalog_mutex.tryLockShared()) return error.WriterLocked;
-                defer self.catalog_mutex.unlockShared();
-                for (self.algebraic_indexes.items) |entry| {
-                    if (!std.mem.eql(u8, entry.index.config().capability_fingerprint, fingerprint)) break;
-                } else return;
+        var update = try self.prepareAlgebraicSchemaConfigs(schema_json, try_catalog);
+        defer update.deinit();
+        if (update.changes.items.len == 0) return;
+        try update.acquire(try_catalog);
+        update.publish();
+    }
+
+    /// Prepared under a shared catalog lease, validated again under apply
+    /// before schema metadata is committed. Never retain pointers into a
+    /// resizable catalog across the gap. Publication cannot fail or allocate.
+    pub const PreparedAlgebraicConfigs = struct {
+        const Change = struct {
+            slot: usize,
+            identity: usize,
+            previous: ?u64,
+            plan: algebraic_mod.index.Index.PreparedConfig,
+            json: []const u8,
+            fingerprint: u64,
+        };
+
+        manager: *IndexManager,
+        generation: u64,
+        count: usize,
+        changes: std.ArrayListUnmanaged(Change) = .empty,
+        locked: bool = false,
+
+        fn release(self: *@This()) void {
+            if (self.locked) self.manager.catalog_mutex.unlockExclusive();
+            self.locked = false;
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.release();
+            const alloc = self.manager.alloc;
+            for (self.changes.items) |*change| {
+                change.plan.deinit();
+                alloc.free(change.json);
             }
-            // Recheck live configs under exclusive ownership after the handoff.
-            if (!self.catalog_mutex.tryLockExclusive()) return error.WriterLocked;
-        } else self.catalog_mutex.lockExclusive();
-        defer self.catalog_mutex.unlockExclusive();
-        var changed = false;
-        for (self.algebraic_indexes.items) |*entry| {
+            self.changes.deinit(alloc);
+            self.* = undefined;
+        }
+
+        pub fn acquire(self: *@This(), nonblocking: bool) !void {
+            const manager = self.manager;
+            std.debug.assert(!self.locked);
+            // A direct schema install holds apply. The empty and unchanged
+            // cases require no config exchange or exclusive catalog guard.
+            if (self.changes.items.len == 0) {
+                if (manager.writePlanGeneration() != self.generation) return error.PreparedGenerationChanged;
+                return;
+            }
+            if (nonblocking) {
+                if (!manager.catalog_mutex.tryLockExclusive()) return error.WriterLocked;
+            } else manager.catalog_mutex.lockExclusive();
+            self.locked = true;
+            errdefer self.release();
+            const entries = manager.algebraic_indexes.items;
+            if (manager.writePlanGeneration() != self.generation or entries.len != self.count) return error.PreparedGenerationChanged;
+            for (self.changes.items) |change| {
+                const entry = entries[change.slot];
+                if (@intFromPtr(entry.index) != change.identity or entry.config.coverage_config_fingerprint != change.previous)
+                    return error.PreparedGenerationChanged;
+            }
+        }
+
+        pub fn publish(self: *@This()) void {
+            if (self.changes.items.len == 0) return;
+            std.debug.assert(self.locked);
+            for (self.changes.items) |*change| {
+                const entry = &self.manager.algebraic_indexes.items[change.slot];
+                entry.index.exchangeConfig(&change.plan);
+                std.mem.swap([]const u8, &entry.config.config_json, &change.json);
+                entry.config.coverage_config_fingerprint = change.fingerprint;
+            }
+            self.manager.invalidateWritePlanSnapshot();
+            self.release();
+        }
+    };
+
+    pub fn prepareAlgebraicSchemaConfigs(self: *IndexManager, schema_json: []const u8, try_catalog: bool) !PreparedAlgebraicConfigs {
+        if (try_catalog) {
+            if (!self.catalog_mutex.tryLockShared()) return error.WriterLocked;
+        } else self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        var update = PreparedAlgebraicConfigs{
+            .manager = self,
+            .generation = self.writePlanGeneration(),
+            .count = self.algebraic_indexes.items.len,
+        };
+        errdefer update.deinit();
+        if (update.count == 0) return update;
+        const fingerprint = try algebraic_mod.schema_capability.schemaFingerprintAlloc(self.alloc, schema_json);
+        defer self.alloc.free(fingerprint);
+        for (self.algebraic_indexes.items, 0..) |*entry, slot| {
+            if (std.mem.eql(u8, entry.index.config().capability_fingerprint, fingerprint)) continue;
             const cur = entry.index.config();
             const new_config_json = try algebraic_mod.schema_capability.configJsonFromSchemaJsonAlloc(self.alloc, cur.table, schema_json);
             defer self.alloc.free(new_config_json);
@@ -7401,6 +7474,11 @@ pub const IndexManager = struct {
             new_parsed.value.max_hll_maintenance_rows_per_tick = cur.max_hll_maintenance_rows_per_tick;
             new_parsed.value.max_pending_hll_observation_entries = cur.max_pending_hll_observation_entries;
             new_parsed.value.max_pending_hll_observation_bytes = cur.max_pending_hll_observation_bytes;
+            // Schema derivation supplies fields, not the declared recipes.
+            // Keep the same dependencies as durable schema reconciliation.
+            // prepareConfig validates the full plan before publication.
+            new_parsed.value.joins = cur.joins;
+            new_parsed.value.materializations = cur.materializations;
             new_parsed.value.hll_cardinalities = cur.hll_cardinalities;
             new_parsed.value.min_max_candidate_cache_size = cur.min_max_candidate_cache_size;
             new_parsed.value.enable_temporal_range_pruning = cur.enable_temporal_range_pruning;
@@ -7423,17 +7501,20 @@ pub const IndexManager = struct {
                 new_parsed.value.dynamic_field_rules.len > 0 and
                 (delta.dynamic_rules_changed or (cur.dynamic_rules_backfill_pending and !projection_ready));
 
-            const merged_json = try std.json.Stringify.valueAlloc(self.alloc, new_parsed.value, .{ .emit_null_optional_fields = false });
-            defer self.alloc.free(merged_json);
-
-            const owned = try self.alloc.dupe(u8, merged_json);
-            errdefer self.alloc.free(owned);
-            try entry.index.reloadConfigJson(merged_json);
-            self.alloc.free(entry.config.config_json);
-            entry.config.config_json = owned;
-            changed = true;
+            const json = try std.json.Stringify.valueAlloc(self.alloc, new_parsed.value, .{ .emit_null_optional_fields = false });
+            errdefer self.alloc.free(json);
+            var plan = try entry.index.prepareConfig(json);
+            errdefer plan.deinit();
+            try update.changes.append(self.alloc, .{
+                .slot = slot,
+                .identity = @intFromPtr(entry.index),
+                .previous = entry.config.coverage_config_fingerprint,
+                .plan = plan,
+                .json = json,
+                .fingerprint = try internal_keys.derivedCoverageConfigFingerprint(self.alloc, json),
+            });
         }
-        if (changed) _ = self.write_plan_generation.fetchAdd(1, .release);
+        return update;
     }
 
     pub fn writePlanGeneration(self: *const IndexManager) u64 {
@@ -22156,6 +22237,15 @@ pub const IndexManager = struct {
             const entry = self.entry;
             view.* = .{ .config = entry.config, .field_name = entry.field_name, .dims = entry.dims, .metric = entry.metric, .external = entry.external, .managed_direct_field = entry.managed_direct_field, .chunk_name = null, .embedding_name = entry.embedding_name, .index = index, .apply_mutex = entry.apply_mutex, .vector_loader_context = self.source.context };
             self.namespace_entry = view;
+        }
+
+        /// Cardinality of the prepared reader, including when the live
+        /// writer has already deleted members since this statement began.
+        pub fn activeCount(self: *const @This()) u64 {
+            return switch (self.ann) {
+                .postings => |pin| pin.generation.search_view.active_count,
+                .namespace => self.namespace_entry.?.index.stats().active_count,
+            };
         }
 
         pub fn activate(self: *@This()) void {
@@ -42436,13 +42526,28 @@ pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
             var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const algebraic = parsed.value;
-            // A schema-derived path index can be rebuilt from committed rows.
-            // Materializations and adaptive changes have separate ownership.
-            break :blk algebraic.version == 2 and
-                algebraic.table.len != 0 and algebraic.capability_fingerprint.len != 0 and
-                algebraic.joins.len == 0 and algebraic.materializations.len == 0 and
-                algebraic.hll_cardinalities.len == 0 and
-                !algebraic.adaptive.lazy_materialization and !algebraic.adaptive.dematerialization;
+            if (algebraic.version != 2 or algebraic.table.len == 0 or algebraic.capability_fingerprint.len == 0 or
+                algebraic.joins.len != 0 or algebraic.hll_cardinalities.len != 0 or
+                algebraic.adaptive.lazy_materialization or algebraic.adaptive.dematerialization) break :blk false;
+            if (algebraic.materializations.len == 0) break :blk true;
+
+            // Fixed timestamp counts depend only on local committed rows.
+            // Rebuild every bucket from the same primary cursor under the
+            // existing activation fence. One nonlocal recipe excludes the
+            // entire index, including its path facts.
+            algebraic_mod.index.validateConfig(algebraic) catch break :blk false;
+            for (algebraic.materializations) |recipe| {
+                const field = recipe.time orelse break :blk false;
+                if (!std.mem.eql(u8, recipe.op, "count") or recipe.bucket == null or
+                    recipe.group_by.len != 0 or recipe.axes.len != 0 or recipe.measure != null or
+                    recipe.join != null or recipe.law != null) break :blk false;
+                for (algebraic.time_fields) |candidate| {
+                    if (!std.mem.eql(u8, candidate.name, field)) continue;
+                    if (!std.mem.eql(u8, candidate.type, "datetime") and !std.mem.eql(u8, candidate.type, "timestamp")) break :blk false;
+                    break;
+                } else break :blk false;
+            }
+            break :blk true;
         },
         else => false,
     };
@@ -54979,6 +55084,18 @@ test "removeInMemory drops algebraic rollback index load state" {
     try std.testing.expectEqual(@as(usize, 0), manager.index_load_states.count());
 }
 
+/// Lower the public fixture, then pass only the typed storage config to
+/// the engine, as physical catalog reconciliation does.
+pub fn testHourlyConfigAlloc(alloc: Allocator, schema: []const u8) ![]u8 {
+    const public = try @import("../../../api/tables.zig").expandSchemaDerivedAlgebraicIndexAlloc(alloc, "docs",
+        \\{"type":"algebraic","derive_from_schema":true,"aggregates":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
+    , schema);
+    defer alloc.free(public);
+    const parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, public, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });
+}
+
 test "cold algebraic schema reconciliation shares unchanged catalog and fences changes" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
@@ -54989,18 +55106,21 @@ test "cold algebraic schema reconciliation shares unchanged catalog and fences c
     var manager = try IndexManager.init(alloc, std.mem.span(path));
     defer manager.deinit();
     const schema =
-        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"tenant":{"type":"keyword"}}}}}}
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"at":{"type":"string","x-antfly-field":{"type":"date","sortable":true}}}}}}}
     ;
     {
         manager.catalog_mutex.lockShared();
         defer manager.catalog_mutex.unlockShared();
         try manager.reloadAlgebraicSchemaConfigsMode(schema, true);
     }
-    const config = try algebraic_mod.schema_capability.configJsonFromSchemaJsonAlloc(alloc, "docs", schema);
+    const plain = try algebraic_mod.schema_capability.configJsonFromSchemaJsonAlloc(alloc, "docs", schema);
+    defer alloc.free(plain);
+    try manager.openConfiguredIndex(&store, .{ .name = "plain", .kind = .algebraic, .config_json = plain }, false, false);
+    const config = try testHourlyConfigAlloc(alloc, schema);
     defer alloc.free(config);
     try manager.openConfiguredIndex(&store, .{ .name = "algebra", .kind = .algebraic, .config_json = config }, false, false);
     const changed =
-        \\{"version":2,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"amount":{"type":"numeric"}}}}}}
+        \\{"version":2,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"at":{"type":"string","x-antfly-field":{"type":"date","sortable":true}},"amount":{"type":"numeric"}}}}}}
     ;
     {
         manager.catalog_mutex.lockShared();
@@ -55008,10 +55128,30 @@ test "cold algebraic schema reconciliation shares unchanged catalog and fences c
         try manager.reloadAlgebraicSchemaConfigsMode(schema, true);
         try std.testing.expectError(error.WriterLocked, manager.reloadAlgebraicSchemaConfigsMode(changed, true));
     }
+    const before = manager.writePlanGeneration();
     try manager.reloadAlgebraicSchemaConfigsMode(changed, true);
+    try std.testing.expectEqual(before + 1, manager.writePlanGeneration());
     const expected = try algebraic_mod.schema_capability.schemaFingerprintAlloc(alloc, changed);
     defer alloc.free(expected);
-    try std.testing.expectEqualStrings(expected, manager.algebraicIndex("algebra").?.index.config().capability_fingerprint);
+    const entry = manager.algebraicIndex("algebra").?;
+    try std.testing.expectEqualStrings(expected, entry.index.config().capability_fingerprint);
+    const recipes = entry.index.config().materializations;
+    try std.testing.expectEqual(1, recipes.len);
+    try std.testing.expectEqualStrings("h", recipes[0].name);
+    try std.testing.expect(try isReplicaLocalIndex(alloc, entry.config));
+    const first = manager.algebraicIndex("plain").?;
+    const before_invalid = manager.writePlanGeneration();
+    const previous = first.config.config_json;
+    try std.testing.expectEqual(try internal_keys.derivedCoverageConfigFingerprint(alloc, previous), first.config.coverage_config_fingerprint.?);
+    const missing_time =
+        \\{"version":3,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"amount":{"type":"numeric"}}}}}}
+    ;
+    try std.testing.expectError(error.InvalidAlgebraicConfig, manager.reloadAlgebraicSchemaConfigsMode(missing_time, true));
+    try std.testing.expectEqual(before_invalid, manager.writePlanGeneration());
+    try std.testing.expect(previous.ptr == first.config.config_json.ptr);
+    try std.testing.expectEqualStrings(expected, first.index.config().capability_fingerprint);
+    try std.testing.expectEqualStrings(expected, entry.index.config().capability_fingerprint);
+    try std.testing.expectEqualStrings("h", entry.index.config().materializations[0].name);
 }
 
 test "managed algebraic indexes remain pointer-stable as the catalog grows" {

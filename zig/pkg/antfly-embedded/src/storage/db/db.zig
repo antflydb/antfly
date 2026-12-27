@@ -20266,6 +20266,14 @@ pub const DB = struct {
         // rather than retiring an intent over an index that is not actually
         // open.
         if (self.core.index_manager.loadFailure(intent.index_name) != null) return false;
+        if (cfg.kind == .algebraic and marker.source_doc_count == 0) {
+            // A crash can leave the empty admission's cursor current before
+            // the generation-local proof commits. Leave a blocked projection
+            // to the fenced repair owner instead of retiring its only intent.
+            const entry = self.core.index_manager.algebraicIndex(intent.index_name) orelse return false;
+            if (!entry.index.plannerLifecycleReady() or
+                (entry.index.config().dynamic_rules_backfill_pending and !entry.index.projectionConfigReady())) return false;
+        }
         // The premise above -- that the synchronous admission backfill
         // already covers everything -- is the normal case, but a transient
         // fault class (or a repeated one) can leave the ordinary canonical
@@ -25837,7 +25845,6 @@ pub const DB = struct {
         if (cfg.kind == .full_text) if (self.text_merge_runtime) |runtime| {
             shadow_manager.text_repair_segment_limit = runtime.config.repairSegmentLimit();
         };
-        shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.setIo(self.backend_runtime.io());
         shadow_manager.registerReplacementIndex(self.core.store, cfg) catch |err| {
             shadow_manager.transferLsmOwnerCloneStatsTo(self.core.index_manager) catch |transfer_err| {
@@ -25884,7 +25891,7 @@ pub const DB = struct {
             .alloc = alloc,
             .io = self.backend_runtime.io(),
             .store = self.core.store,
-            .relational_base_rows = relationalColumns(self) != null,
+            .relational_base_rows = source_projection.relational,
             .index_manager = &shadow_manager,
             .apply_mutex = self.async_context.apply_mutex,
             .dense_bulk_session_scope = .external,
@@ -26416,6 +26423,14 @@ pub const DB = struct {
         var apply_lock_held = true;
         defer if (apply_lock_held) self.core.unlockApply();
 
+        // The private replay was built for a particular row encoding and
+        // shard range. A split or a concurrent first schema installation
+        // must invalidate it before final catch-up or publication.
+        const live_range = self.core.byteRange();
+        if (self.core.index_manager.relational_base_rows != source_projection.relational or
+            !std.mem.eql(u8, live_range.start, source_projection.range.start) or
+            !std.mem.eql(u8, live_range.end, source_projection.range.end)) return error.RepairSourceChanged;
+
         const final_target = self.core.nextDerivedSequence();
         if (!repairActivationAdmissible(
             final_target -| converged_sequence,
@@ -26722,7 +26737,7 @@ pub const DB = struct {
         // replay has its own hard deadline and must either reach that target or
         // abort activation while the write/search barriers remain held.
         const cooperative = deadline_ns == null and options.yield_check != null;
-        var batch_ctx = self.batchContext();
+        var batch_ctx = local_mutation.batchContextForRows(self, shadow_manager.relational_base_rows);
         batch_ctx.index_manager = shadow_manager;
         batch_ctx.async_context = null;
         batch_ctx.dense_bulk_session_scope = .external;
@@ -34035,13 +34050,13 @@ pub const DB = struct {
 
     pub fn setSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("setSchemaJson", .{ self, alloc, schema_json });
-        return self.setSchemaJsonMode(alloc, schema_json, null, null, false);
+        return self.setSchemaJsonMode(alloc, schema_json, null, null, .direct);
     }
 
     /// SQL schema changes pin the version used by the pure DDL translator.
     /// The prepared schema epoch is checked again at atomic publication.
     pub fn compareAndSetSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8, expected_version: u32) !void {
-        return self.setSchemaJsonMode(alloc, schema_json, null, expected_version, false);
+        return self.setSchemaJsonMode(alloc, schema_json, null, expected_version, .direct);
     }
 
     pub const PublishedChildSchema = struct {
@@ -34469,14 +34484,17 @@ pub const DB = struct {
         // old→new catalog comparison; the apply-locked check below still
         // closes the race with another entry.
         if (!publication.native and try self.orderedMutationAlreadyApplied(publication.ordered_receipt)) return;
-        return self.setSchemaJsonMode(alloc, schema_json, publication, null, false);
+        return self.setSchemaJsonMode(alloc, schema_json, publication, null, .direct);
     }
 
-    pub fn trySetOwnerSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8) !void {
-        return self.setSchemaJsonMode(alloc, schema_json, null, null, true);
+    /// An owner may have missed an earlier DROP. Its authoritative index
+    /// descriptor is reconciled before validating the surviving recipes.
+    pub fn setOwnerSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8, nonblocking: bool) !void {
+        return self.setSchemaJsonMode(alloc, schema_json, null, null, if (nonblocking) .warm_owner else .cold_owner);
     }
 
-    fn setSchemaJsonMode(self: *DB, alloc: Allocator, schema_json: []const u8, publication: ?PublishedChildSchema, expected_version: ?u32, try_apply: bool) !void {
+    fn setSchemaJsonMode(self: *DB, alloc: Allocator, schema_json: []const u8, publication: ?PublishedChildSchema, expected_version: ?u32, mode: enum { direct, cold_owner, warm_owner }) !void {
+        const try_apply = mode == .warm_owner;
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRaw();
         defer row_policy_lease.release();
@@ -34584,6 +34602,13 @@ pub const DB = struct {
             if (!std.mem.eql(u8, &before_digest, &published.before_catalog_digest) or
                 !std.mem.eql(u8, &after_digest, &published.after_catalog_digest)) return error.IntegrityCatalogChanged;
         }
+        // Prepare every dependent recipe before taking the apply lock. A
+        // malformed survivor must leave both schema bytes and plans intact.
+        var recipes = if (mode == .direct)
+            try self.core.index_manager.prepareAlgebraicSchemaConfigs(schema_json, false)
+        else
+            null;
+        defer if (recipes) |*update| update.deinit();
         if (try_apply) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
         var apply_held = true;
         errdefer if (apply_held) self.core.unlockApply();
@@ -34605,6 +34630,7 @@ pub const DB = struct {
         try self.enforceReplicationWriteGate();
         const reconciled_row_count = try self.validateStorageModeCompatibilityLocked(runtime_schema);
         if (durable_replication_schema_outbox_key != null) self.local_execution.durable_replication_outbox_maybe.store(true, .release);
+        if (recipes) |*update| try update.acquire(false);
         _ = if (publication) |published|
             try self.core.commitPreparedSchemaMetadataPublishedChild(
                 &prepared_schema,
@@ -34620,6 +34646,7 @@ pub const DB = struct {
                 &.{},
                 reconciled_row_count,
             );
+        if (recipes) |*update| update.publish();
         schedule_replication_recovery_on_exit = durable_replication_schema_outbox_key != null;
         self.publishRelationalRuntimeModePrepared(if (prepared_recovery) |*prepared| prepared else null);
 
@@ -44615,6 +44642,14 @@ pub const DB = struct {
             };
         }
         if (cfg.kind == .algebraic) {
+            // For a managed empty shard the fresh namespace already covers
+            // the entire source cut. Certify it under the same apply lock as
+            // the primary visibility summary, before releasing admission.
+            if (post_commit_error == null and admission_mode == .managed and summary.live_ordinals == 0) {
+                self.core.index_manager.persistAlgebraicProjectionConfigReady(self.core.store, cfg.name) catch |err| {
+                    post_commit_error = err;
+                };
+            }
             self.hydrateAlgebraicObservationStatusForIndexBestEffort(cfg.name);
         }
         var needs_enrichment_replay = false;
@@ -60678,7 +60713,7 @@ pub const DB = struct {
         dense_profile_sink: ?*db_query_search.DenseSearchProfile,
     ) !types.SearchResult {
         var membership_rewritten_req = req;
-        var membership_ownership = try self.rewriteMembershipPredicatesLocked(alloc, &membership_rewritten_req);
+        var membership_ownership = try self.rewriteMembershipPredicates(alloc, &membership_rewritten_req, null);
         defer membership_ownership.deinit(alloc);
         // Callers that skip public admission (context sources, embedded SQL
         // and Cypher search, internal fan-outs) get the same parse-once
@@ -60826,13 +60861,14 @@ pub const DB = struct {
     };
 
     const MembershipPredicateContext = struct {
+        vectors: ?*HybridStatement = null,
         graph_execution_limits: graph_work_budget_mod.Limits,
         identity_read_generation: ?u64,
         execution_deadline_ns: ?u64,
         cancellation: ?types.CancellationToken,
     };
 
-    /// Everything `rewriteMembershipPredicatesLocked` allocates. `req` only
+    /// Everything `rewriteMembershipPredicates` allocates. `req` only
     /// ever borrows `filter_query_json`/`exclusion_query_json`/
     /// `doc_filter_bindings`/`list_filters` from its caller (DB never frees
     /// parts of an incoming request), so a rewrite must track its own new
@@ -60867,16 +60903,15 @@ pub const DB = struct {
     /// resolver a new leaf kind. A predicate with no matches lowers to
     /// `match_none`, never an empty `doc_id` array.
     ///
-    /// Must run under the same apply-shared lock search already holds, so
-    /// the traversal and the dense range scan observe the same snapshot as
-    /// retrieval; it must never itself acquire that lock, so it calls
-    /// `self.core.*` entry points directly instead of the public
-    /// `DB.traverseEdges`/`getNeighbors`/`searchDense`, which re-lock.
-    fn rewriteMembershipPredicatesLocked(self: *DB, alloc: Allocator, req: *types.SearchRequest) !MembershipRewriteOwnership {
+    /// Guarded execution passes null while it holds apply. Native vector
+    /// execution passes its pinned readers after releasing apply and cannot
+    /// open a different live index while evaluating a membership leaf.
+    fn rewriteMembershipPredicates(self: *DB, alloc: Allocator, req: *types.SearchRequest, vectors: ?*HybridStatement) !MembershipRewriteOwnership {
         var owned: MembershipRewriteOwnership = .{};
         errdefer owned.deinit(alloc);
         if (!membershipPredicateMayBePresent(req.*)) return owned;
         const ctx = MembershipPredicateContext{
+            .vectors = vectors,
             .graph_execution_limits = req.graph_execution_limits,
             .identity_read_generation = req.identity_read_generation,
             .execution_deadline_ns = req.execution_deadline_ns,
@@ -60936,7 +60971,7 @@ pub const DB = struct {
     /// carries no `reachable`/`similar` leaf, which keeps the common case
     /// free of an extra JSON parse. A replaced string is never freed here:
     /// the input is borrowed from the caller, so a rewrite only records the
-    /// new string it allocated in `new_strings` for `rewriteMembershipPredicatesLocked`'s
+    /// new string it allocated in `new_strings` for `rewriteMembershipPredicates`'s
     /// caller to free once it is done with the rewritten request.
     fn lowerMembershipFilterJsonTrackedAlloc(
         self: *DB,
@@ -60974,6 +61009,9 @@ pub const DB = struct {
             },
             .object => |*object| {
                 if (object.getPtr("reachable")) |spec| {
+                    // A graph predicate on a native statement must already
+                    // have been resolved by its pinned graph participant.
+                    if (ctx.vectors != null) return error.UnsupportedQueryRequest;
                     const ids = try self.resolveReachableFilterDocIdsAlloc(alloc, spec.*, ctx);
                     value.* = try membershipDocIdLeafValue(alloc, ids);
                     changed.* = true;
@@ -61126,8 +61164,10 @@ pub const DB = struct {
         const vector = spec.vector orelse return error.InvalidArgument;
         if (vector.len == 0) return error.InvalidArgument;
 
-        const entry = self.core.denseIndex(spec.index) orelse return error.IndexNotFound;
-        const active_count = entry.index.stats().active_count;
+        const active_count = if (ctx.vectors) |statement| blk: {
+            const pin = statement.vectorPin(spec.index) orelse return error.UnsupportedQueryRequest;
+            break :blk pin.activeCount();
+        } else (self.core.denseIndex(spec.index) orelse return error.IndexNotFound).index.stats().active_count;
         const requested = std.math.add(u64, active_count, 1) catch std.math.maxInt(u32);
         const limit = std.math.cast(u32, requested) orelse std.math.maxInt(u32);
 
@@ -61141,7 +61181,11 @@ pub const DB = struct {
             .execution_deadline_ns = ctx.execution_deadline_ns,
             .cancellation = ctx.cancellation,
         };
-        var result = try self.searchDenseInternal(alloc, sub_req, .{ .vector = vector, .k = limit }, false);
+        const query = types.DenseKnnQuery{ .vector = vector, .k = limit };
+        var result = if (ctx.vectors) |statement|
+            try HybridStatement.vector(statement, alloc, sub_req, query)
+        else
+            try self.searchDenseInternal(alloc, sub_req, query, false);
         defer result.deinit();
         // A grouped search can return a short, inexact page when its
         // candidate budget is exhausted. A partial membership set would
@@ -65121,7 +65165,7 @@ pub const DB = struct {
         }
     };
 
-    fn resolvePrimaryOrTextFilterAlloc(self: *DB, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
+    fn resolvePrimaryFilterAlloc(self: *DB, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
         // `_id` is the primary identity access path, not a user-provisioned
         // secondary index. Resolve a closed ID union directly even for callers
         // that require exact native resolution (notably canonical MATCH anchor
@@ -65147,6 +65191,25 @@ pub const DB = struct {
                 };
             }
         }
+        return null;
+    }
+
+    // The caller holds the primary capture fence. Partial or unpublished
+    // postings cannot prove membership, especially for exclusions. Retain
+    // only fully lowered operands, otherwise use the paired row reader.
+    fn resolveStatementVectorFilterAlloc(self: *DB, req: types.SearchRequest, revision: u64) !?AlgebraicDocFilterRequest {
+        if (revision != self.core.nextDerivedSequence()) return null;
+        if (try self.resolvePrimaryFilterAlloc(req)) |primary| return primary;
+        const algebraic = self.core.index_manager.servingAlgebraicIndex(null) orelse return null;
+        if (!algebraic.apply_mutex.tryLock()) return null;
+        defer algebraic.apply_mutex.unlock();
+        if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady() or
+            !try @import("../query.zig").algebraicIndexFreshEnoughForName(self.alloc, algebraic.config.name, self)) return null;
+        return self.searchRequestWithDirectAlgebraicDocFilterAlloc(req, algebraic.index);
+    }
+
+    fn resolvePrimaryOrTextFilterAlloc(self: *DB, req: types.SearchRequest) !?AlgebraicDocFilterRequest {
+        if (try self.resolvePrimaryFilterAlloc(req)) |primary| return primary;
         if (!req.require_algebraic_filter_resolution and req.doc_filter_bindings.len == 0) {
             if (try self.searchRequestWithDynamicStructuredDocFilterAlloc(req)) |direct| return direct;
         }
@@ -66334,13 +66397,15 @@ pub const DB = struct {
         fn text(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest) anyerror!types.SearchResult {
             return textQuery(ctx, a, req, db_query_search.simpleTextQuery(req.query) orelse return error.UnsupportedQueryRequest);
         }
+        fn vectorPin(self: *@This(), name: []const u8) ?*VectorPin {
+            for (self.vectors) |*pin| if (std.mem.eql(u8, pin.entry.config.name, name)) return pin;
+            return null;
+        }
         fn vector(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, knn: types.DenseKnnQuery) anyerror!types.SearchResult {
             const statement = from(ctx);
             if (statement.empty_vector_window) return .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
             const name = req.index_name orelse return error.IndexNotFound;
-            const pin = for (statement.vectors) |*value| {
-                if (std.mem.eql(u8, value.entry.config.name, name)) break value;
-            } else return error.IndexNotFound;
+            const pin = statement.vectorPin(name) orelse return error.IndexNotFound;
             var execution = statement.primary orelse return error.UnsupportedQueryRequest;
             execution.snapshot = pin;
             pin.activate();
@@ -66583,6 +66648,15 @@ pub const DB = struct {
             return changes;
         }
 
+        // A tombstone hides a historical ordinal, not a live primary row.
+        // The pinned generation must include *every* identity mutation and
+        // the current live set must account for the entire primary range.
+        // Never relax the visibility mask used by text or exact scans.
+        fn temporalPrimaryVisible(summary: ?doc_identity.VisibilitySummary, generation: u64, total: u64) bool {
+            const at = summary orelse return false;
+            return at.live_ordinals == total and doc_identity.latestGenerationFromSummary(at) <= generation;
+        }
+
         const ReductionTrace = @import("operation_trace.zig").Context;
 
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
@@ -66625,12 +66699,16 @@ pub const DB = struct {
             var delta = std.heap.ArenaAllocator.init(if (budget) |*owner| owner.allocator() else a);
             defer delta.deinit();
             if (shards == null) {
-                if (statement.constraints.len == 0) {
-                    const decline = @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined;
-                    if (reader.needs_visibility or statement.scope != null or statement.graph_authority != null)
+                const decline = @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined;
+                if (statement.scope_bound or statement.scope != null or statement.graph_authority != null)
+                    return std.json.Stringify.valueAlloc(a, decline, .{});
+                const unfiltered = statement.constraints.len == 0;
+                if (unfiltered or (reader.needs_visibility and projection.delta_after != null)) {
+                    const total = try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn) orelse
                         return std.json.Stringify.valueAlloc(a, decline, .{});
-                    projection.primary_total = try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn) orelse
+                    if (reader.needs_visibility and !temporalPrimaryVisible(try doc_identity.readVisibilitySummaryTxn(&reader.txn), reader.generation, total))
                         return std.json.Stringify.valueAlloc(a, decline, .{});
+                    if (unfiltered) projection.primary_total = total;
                 }
                 if (projection.delta_after) |after| {
                     projection.changes = statement.temporalChanges(delta.allocator(), after) catch |err| blk: {
@@ -66927,7 +67005,7 @@ pub const DB = struct {
             // The text snapshot has no key-to-ordinal index. Resolve graph
             // memberships in the matching primary transaction, even when
             // conjoined with a text predicate by the authorization layer.
-            if (!bound and named.count() == 0) {
+            if (reader != null and !bound and named.count() == 0) {
                 // Document keys can occur anywhere in a boolean tree. If the
                 // index cannot evaluate it, resolve keys in this same txn.
                 if (db_query_search.pinnedParentOrdinals(a, req, try predicateSource(reader), json)) |set|
@@ -67017,6 +67095,10 @@ pub const DB = struct {
             const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
             const filter_json = request.filter_query_json;
             const exclude_json = request.exclusion_query_json;
+            // Resolve the accelerable clauses before allocating an ownership
+            // mask. A residual scan will build that mask on the same pin.
+            const include = if (filter_json.len != 0) try predicateOrdinals(arena, txn, request, reader, filter_json, bound, named) else null;
+            const exclude = if (exclude_json.len != 0) try predicateOrdinals(arena, txn, request, reader, exclude_json, bound, named) else null;
             var filter: doc_set.ResolvedDocFilter = .{};
             filter.exclude = try exclusions(arena, db, txn, request, generation, needs_visibility, bounds);
             if (keys) filter.include = try resolveScope(arena, request, txn, request.filter_doc_ids);
@@ -67028,14 +67110,8 @@ pub const DB = struct {
                 const negative = try resolveScope(arena, request, txn, request.exclude_doc_ids);
                 filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &negative) orelse return error.UnsupportedQueryRequest;
             }
-            if (filter_json.len != 0) {
-                const include = try predicateOrdinals(arena, txn, request, reader, filter_json, bound, named);
-                try include.constrain(arena, &filter);
-            }
-            if (exclude_json.len != 0) {
-                const exclude = try predicateOrdinals(arena, txn, request, reader, exclude_json, bound, named);
-                try exclude.negate().constrain(arena, &filter);
-            }
+            if (include) |part| try part.constrain(arena, &filter);
+            if (exclude) |part| try part.negate().constrain(arena, &filter);
             return filter;
         }
 
@@ -67058,14 +67134,25 @@ pub const DB = struct {
             }
         }
 
-        fn resolveLists(a: Allocator, txn: anytype, req: types.SearchRequest, reader: ?*TextStatement, shared: doc_set.ResolvedDocFilter, named: *const BindingMap) ![]doc_set.ResolvedDocFilter {
+        fn resolveLists(a: Allocator, txn: anytype, req: types.SearchRequest, reader: ?*TextStatement, shared: doc_set.ResolvedDocFilter, named: *const BindingMap, primary: ?*const PrimaryScan) ![]doc_set.ResolvedDocFilter {
             if (req.list_filters.len == 0) return &.{};
             const scopes = try a.alloc(doc_set.ResolvedDocFilter, req.list_filters.len);
             for (req.list_filters, scopes) |entry, *effective| {
                 try db_query_search.checkSearchRequestDeadline(req);
                 // Keys from reachable belong to the pinned primary. Text
                 // leaves in the same predicate use its matching snapshot.
-                const part = try predicateOrdinals(a, txn, req, reader, entry.filter_query_json, true, named);
+                const part = predicateOrdinals(a, txn, req, reader, entry.filter_query_json, true, named) catch |err| {
+                    if (err != error.UnsupportedQueryRequest) return err;
+                    var list_scan = (primary orelse return err).*;
+                    // The shared scope includes ownership, identity visibility
+                    // and both global filters. Only narrow it for this list.
+                    list_scan.parent_scope = shared;
+                    list_scan.request.filter_query_json = entry.filter_query_json;
+                    list_scan.request.exclusion_query_json = "";
+                    list_scan.request.list_filters = &.{};
+                    effective.* = .{ .include = try list_scan.matchingOrdinals(a) };
+                    continue;
+                };
                 effective.* = shared;
                 try part.constrain(a, effective);
             }
@@ -67106,7 +67193,7 @@ pub const DB = struct {
                 const list_reader: ?*TextStatement = if (reader.peers.len == 0 or hasBackgroundAnchor(request)) reader.primaryReader() else null;
                 const source = if (named.count() == 0) reader.primaryReader() else list_reader;
                 const shared = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named);
-                statement.list_scopes = try resolveLists(arena, &reader.txn, request, list_reader, shared, named);
+                statement.list_scopes = try resolveLists(arena, &reader.txn, request, list_reader, shared, named, null);
                 statement.scope = shared;
             }
             request.filter_doc_ids_positive = false;
@@ -67221,15 +67308,87 @@ pub const DB = struct {
         }
 
         fn collectPrimaryRows(statement: *@This(), a: Allocator, histograms: ?*aggregations_mod.ExactDateHistograms, trace: ReductionTrace) !SearchWithCapturedRequestResult {
-            try statement.validateCurrent();
-            const reader = &statement.reader;
+            const view = &statement.reader;
+            const input: PrimaryScan = .{
+                .db = view.db,
+                .request = view.request,
+                .txn = &view.txn,
+                .schema = view.schema,
+                .generation = view.generation,
+                .revision = view.revision,
+                .target = view.target,
+                .needs_visibility = view.needs_visibility,
+                .owner_range = statement.owner_range,
+                .scope_bound = statement.scope_bound,
+                .policy = if (statement.policy) |*lease| lease else null,
+                .temporal_planned = statement.temporal_planned,
+            };
+            return collectPinnedRows(&input, a, histograms, trace);
+        }
+
+        // Borrow the caller's transaction. In particular a vector residual
+        // must never acquire another primary after its ANN has been pinned.
+        const PrimaryScan = struct {
+            db: *DB,
+            request: types.SearchRequest,
+            txn: *docstore_mod.DocStore.Txn,
+            schema: ?schema_registry_mod.SchemaView,
+            generation: u64,
+            revision: u64,
+            target: u64,
+            needs_visibility: bool,
+            owner_range: types.ByteRange,
+            scope_bound: bool = false,
+            policy: ?*const row_policy_gate_mod.Gate.Lease = null,
+            temporal_planned: bool = false,
+            parent_scope: ?doc_set.ResolvedDocFilter = null,
+            ordinal_sink: ?*@import("../../encoding/roaring.zig").RoaringBitmap = null,
+
+            fn validateCurrent(input: *const @This()) !void {
+                try db_query_search.checkSearchRequestDeadline(input.request);
+                if (input.policy) |lease| try lease.checkCurrent();
+            }
+
+            fn canMatchRows(req: types.SearchRequest) bool {
+                return req.doc_filter_bindings.len == 0 and !req.require_algebraic_filter_resolution and
+                    req.resolved_doc_filter == null and req.authorization_filter_query_json.len == 0 and
+                    (req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0);
+            }
+
+            fn matchingOrdinals(input: @This(), a: Allocator) !doc_set.ResolvedDocSet {
+                if (!canMatchRows(input.request)) return error.UnsupportedQueryRequest;
+                var matches = @import("../../encoding/roaring.zig").RoaringBitmap.init(a);
+                errdefer matches.deinit();
+                var selection = input;
+                selection.ordinal_sink = &matches;
+                // Keep the complete predicate and request controls. No hit
+                // page, projection or candidate window may limit membership.
+                selection.request.index_name = null;
+                selection.request.include_stored = false;
+                // The bitmap belongs to the caller. Page buffers and matchers
+                // must be reclaimable even when the caller uses a query arena.
+                const scratch = platform.allocator.reclaimingScratch(a);
+                var result = collectPinnedRows(&selection, scratch, null, .{}) catch |err| {
+                    if (err == error.Canceled) try selection.validateCurrent();
+                    return err;
+                };
+                defer result.result.deinit();
+                return .{ .ordinal_bitmap = matches };
+            }
+        };
+
+        fn collectPinnedRows(reader: *const PrimaryScan, a: Allocator, histograms: ?*aggregations_mod.ExactDateHistograms, trace: ReductionTrace) !SearchWithCapturedRequestResult {
+            try reader.validateCurrent();
             try reader.db.enforcePortableRuntimeGate();
-            const temporal = statement.temporal_planned;
-            const req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
+            const temporal = reader.temporal_planned;
+            var req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
+            // Capture validated the named temporal binding. An exact scan
+            // reads the pinned primary, never the unpublished index namespace.
+            if (temporal) req.index_name = null;
             if (histograms != null and (req.index_name != null or req.order_by.len != 0 or !req.include_stored or
                 !req.include_all_fields or req.fields.len != 0 or req.offset != 0 or req.limit == 0)) return error.StatementScanRequired;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
-            const membership = @import("../../api/query_execution_contract.zig").primaryMembershipPage(req);
+            const membership = reader.ordinal_sink != null or @import("../../api/query_execution_contract.zig").primaryMembershipPage(req);
             if (!membership and (req.order_by.len != 0 or !req.include_stored or !req.include_all_fields or req.fields.len != 0))
                 return error.RetainedReadSequenceMismatch;
             const contract = @import("../../api/query_contract.zig");
@@ -67240,8 +67399,8 @@ pub const DB = struct {
             const arena = scan_arena.allocator();
             // Resolve rewritten doc_id leaves against the same ordinal domain
             // as the rows. Mixed row predicates still use the stored matcher.
-            const ordinal_scope: ?doc_set.ResolvedDocFilter = if (membership and req.filter_text == null and req.exclusion_text == null)
-                resolveFilter(arena, reader.db, &reader.txn, req, reader.generation, reader.needs_visibility, null, statement.owner_range, true, &BindingMap.empty) catch |err| switch (err) {
+            const ordinal_scope: ?doc_set.ResolvedDocFilter = if (reader.ordinal_sink == null and membership and req.filter_text == null and req.exclusion_text == null)
+                resolveFilter(arena, reader.db, reader.txn, req, reader.generation, reader.needs_visibility, null, reader.owner_range, true, &BindingMap.empty) catch |err| switch (err) {
                     error.UnsupportedQueryRequest => null,
                     else => return err,
                 }
@@ -67250,9 +67409,9 @@ pub const DB = struct {
             const positive: []const u8 = if (ordinal_scope != null) "" else try contract.statementRowFilterAlloc(arena, req.filter_query_json, req.filter_text, false);
             const negative: []const u8 = if (ordinal_scope != null) "" else try contract.statementRowFilterAlloc(arena, req.exclusion_query_json, req.exclusion_text, true);
             const Matcher = db_query_graph.PreparedPatternFilter;
-            var include = if (positive.len != 0) try Matcher.init(a, positive) else null;
+            var include = if (positive.len != 0) if (reader.ordinal_sink != null) try db_query_search.prepareVectorRowPredicate(a, positive) else try Matcher.init(a, positive) else null;
             defer if (include) |*plan| plan.deinit();
-            var exclude = if (negative.len != 0) try Matcher.init(a, negative) else null;
+            var exclude = if (negative.len != 0) if (reader.ordinal_sink != null) try db_query_search.prepareVectorRowPredicate(a, negative) else try Matcher.init(a, negative) else null;
             defer if (exclude) |*plan| plan.deinit();
             // Only key membership, identity visibility and range ownership
             // are ordinal predicates. Match the remaining clauses against
@@ -67262,10 +67421,10 @@ pub const DB = struct {
             visibility.filter_text = null;
             visibility.exclusion_query_json = "";
             visibility.exclusion_text = null;
-            const scope = ordinal_scope orelse try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, &BindingMap.empty);
+            const scope = reader.parent_scope orelse ordinal_scope orelse try resolveFilter(arena, reader.db, reader.txn, visibility, reader.generation, reader.needs_visibility, null, reader.owner_range, reader.scope_bound, &BindingMap.empty);
             const Batch = aggregations_mod.ExactDateHistograms.ProjectedBatch;
             const Scan = struct {
-                pin: *RankedStatement,
+                pin: *const PrimaryScan,
                 filter: doc_set.ResolvedDocFilter,
                 predicates: Matcher.RowFilters,
                 membership: bool,
@@ -67296,6 +67455,7 @@ pub const DB = struct {
 
                 fn accept(collector: *@This(), id: []const u8, ordinal: doc_identity.DocOrdinal, doc: ?[]const u8) !void {
                     try collector.countRow();
+                    if (collector.pin.ordinal_sink) |sink| return sink.add(ordinal);
                     if (collector.fold) |reduction| {
                         return reduction.collect(collector.scratch.allocator(), id, doc orelse return error.CatalogGenerationChanged);
                     }
@@ -67306,7 +67466,7 @@ pub const DB = struct {
                         return error.QueryCandidateBudgetExceeded;
                     }
                     const alloc = collector.alloc;
-                    const request = collector.pin.reader.request;
+                    const request = collector.pin.request;
                     var hit = types.SearchHit{ .id = try alloc.dupe(u8, id), .doc_ordinal = ordinal, .score = 1 };
                     errdefer hit.deinit(alloc);
                     if (collector.membership and request.order_by.len != 0)
@@ -67321,9 +67481,9 @@ pub const DB = struct {
                 fn flush(collector: *@This()) !void {
                     if (collector.used == 0) return;
                     try collector.pin.validateCurrent();
-                    const view = &collector.pin.reader;
+                    const view = collector.pin;
                     const page_alloc = collector.pending.allocator();
-                    const mapped = try doc_identity.lookupLiveOrdinalPage(page_alloc, &view.txn, collector.keys[0..collector.used]);
+                    const mapped = try doc_identity.lookupLiveOrdinalPage(page_alloc, view.txn, collector.keys[0..collector.used]);
                     var included: usize = 0;
                     for (mapped, 0..) |entry, i| {
                         const ordinal = entry orelse return error.IdentityReadGenerationChanged;
@@ -67345,7 +67505,7 @@ pub const DB = struct {
                             if (policy.prepared.policy.mode != .monitor) return error.DenseSnapshotNeedsPrimary;
                         }
                         break :blk collector.bodies[0..included];
-                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, &view.request, null, .{ .txn = &view.txn, .schema = view.schema });
+                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, &view.request, null, .{ .txn = view.txn, .schema = view.schema });
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
                         const temp = collector.scratch.allocator();
@@ -67381,7 +67541,7 @@ pub const DB = struct {
                     collector.visited +|= 1;
                     if (collector.input_bytes +| key.len +| physical.len > 256 * 1024) try collector.flush();
                     const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(collector.pending.allocator(), key)) orelse return .@"continue";
-                    const view = &collector.pin.reader;
+                    const view = collector.pin;
                     const needs_body = !collector.membership or view.request.include_stored or collector.predicates.positive != null or collector.predicates.negative != null;
                     if (needs_body and collector.canonical) {
                         // DocStore has resolved heap locations. Only an exact
@@ -67401,7 +67561,7 @@ pub const DB = struct {
             };
             const predicates = try Matcher.RowFilters.init(arena, if (include) |*plan| plan else null, if (exclude) |*plan| plan else null);
             var collector = Scan{
-                .pin = statement,
+                .pin = reader,
                 .limit = req.limit,
                 .filter = scope,
                 .predicates = predicates,
@@ -67419,8 +67579,8 @@ pub const DB = struct {
                 for (collector.hits.items) |*hit| hit.deinit(a);
                 collector.hits.deinit(a);
             }
-            const lower = try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.start);
-            const upper = if (statement.owner_range.end.len > 0) try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.end) else "";
+            const lower = try internal_keys.documentRangeLowerAlloc(arena, reader.owner_range.start);
+            const upper = if (reader.owner_range.end.len > 0) try internal_keys.documentRangeLowerAlloc(arena, reader.owner_range.end) else "";
             // Physical row counts stay in process telemetry. They may
             // include rows excluded by the caller's document policy.
             var scan_span = if (histograms != null) @import("operation_trace.zig").Span.begin(.temporal_scan) else null;
@@ -67430,7 +67590,7 @@ pub const DB = struct {
                 span.rows = collector.visited;
                 span.finish(null);
             };
-            reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(&reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit) catch |failure| {
+            reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit) catch |failure| {
                 if (scan_span) |*span| span.failure = failure;
                 return failure;
             };
@@ -67438,7 +67598,7 @@ pub const DB = struct {
                 if (scan_span) |*span| span.failure = failure;
                 return failure;
             };
-            statement.validateCurrent() catch |failure| {
+            reader.validateCurrent() catch |failure| {
                 if (scan_span) |*span| span.failure = failure;
                 return failure;
             };
@@ -67765,6 +67925,12 @@ pub const DB = struct {
         }
     }
 
+    // Standalone ANN pins resolve parent ordinals. A member-backed arm
+    // also needs its member-to-parent mapping and grouped scoring state.
+    fn supportsParentVectorPin(entry: *const VectorEntry) bool {
+        return !entry.memberBacked() and entry.embedding_names.len == 0;
+    }
+
     fn captureStatementVectors(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: *VectorFrontier) ![]VectorPin {
         const manager = self.core.index_manager;
         const reader = frontier.reader;
@@ -67777,7 +67943,7 @@ pub const DB = struct {
             const name = list.index_name;
             const entry = (try denseIndexCallback(self, name)) orelse return error.IndexNotFound;
             if (std.mem.indexOfScalar(*VectorEntry, entries[0..n], entry) != null) continue;
-            if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or (reader != null and reader.?.asset != null) or
+            if (!supportsParentVectorPin(entry) or entry.vector_loader_context == null or (reader != null and reader.?.asset != null) or
                 (!entry.index.supportsNamespaceRead() and !manager.vectorBlockProjectionRequiredForDenseIndex(name))) return error.UnsupportedQueryRequest;
             const owner_range = self.core.byteRange();
             try self.proveVectorSearchAccessPath(name, .dense_vector, owner_range.start.len != 0 or owner_range.end.len != 0 or frontier.needs_visibility or
@@ -68155,12 +68321,22 @@ pub const DB = struct {
             else
                 true;
             const seq = try self.statementFenceSequence(fence.?);
-            const entry = if (constraints != null)
-                aggregations_mod.resolveTemporalAlgebraicIndex(self.core.index_manager, req.index_name)
-            else
-                null;
-            if (constraints != null and entry == null and req.index_name != null)
-                return error.UnsupportedQueryRequest;
+            const entry = if (constraints != null) switch (aggregations_mod.selectTemporalAlgebraicIndex(self.core.index_manager, req.index_name)) {
+                .ready => |ready| ready,
+                .decline => |reason| unaccelerated: {
+                    decline = reason;
+                    break :unaccelerated null;
+                },
+            } else null;
+            // A repairing materialization is a known binding. Without one,
+            // validate the name against primary text coverage before allowing
+            // a scan. Unknown names and artifact projections stay errors.
+            if (constraints != null and entry == null and decline != .scan_temporal_index_not_ready) {
+                if (req.index_name) |name| {
+                    const text = self.core.index_manager.textIndexEntry(name) orelse return error.UnsupportedQueryRequest;
+                    if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return error.UnsupportedQueryRequest;
+                }
+            }
             // The accelerator is optional. Keep its lock through primary
             // capture when available, never wait for replay under a fence.
             const locked = if (entry) |idx| idx.apply_mutex.tryLock() else false;
@@ -68181,7 +68357,9 @@ pub const DB = struct {
             if (try self.core.store.lastReplaySequenceFromTxn(&txn, 0) != seq) return error.CatalogGenerationChanged;
             // Only a contiguous durable checkpoint from this transaction
             // can bound the missing work. Never infer it from a worker cursor.
-            if (locked and decline == .scan_stale_temporal_index and !needs_visibility) {
+            // Prove pinned live coverage and check deleted afterimages at
+            // reduction time, outside the capture fence.
+            if (locked and decline == .scan_stale_temporal_index) {
                 const idx = entry.?;
                 if (try apply_state.loadProgressTxn(&txn, idx.config.name)) |progress| {
                     if (progress.status == .clean and progress.config_hash == types.indexConfigHash(idx.config) and
@@ -68714,8 +68892,8 @@ pub const DB = struct {
         // Default-deny future request fields.
         var remaining = req;
         // Shard and HTTP decode attach parse-once views of these same
-        // predicates. Only normalize the comparison copy. All actual
-        // filters still have to lower completely while apply is held.
+        // predicates. Only normalize the comparison copy. Filters must be resolved
+        // under apply or through the matching pinned primary transaction.
         remaining.parsed_filter = null;
         remaining.parsed_exclusion = null;
         remaining.parsed_filters = null;
@@ -69041,17 +69219,7 @@ pub const DB = struct {
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer if (!transferred) scope.deinit();
         if (structured_scope) {
-            if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
-                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return DetachedSearchRead.decline("filter_lifecycle");
-                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return DetachedSearchRead.decline("filter_residual");
-            } else {
-                // Ordinary tables lower structured predicates through the text
-                // index. Resolve both sides under apply, retaining only owned
-                // document sets. Named bindings require the algebraic planner.
-                if (snapshot_req.doc_filter_bindings.len != 0 or snapshot_req.require_algebraic_filter_resolution)
-                    return DetachedSearchRead.decline("filter_index");
-                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return DetachedSearchRead.decline("filter_residual");
-            }
+            scope = (try self.resolveStatementVectorFilterAlloc(snapshot_req, captured.ann.sourceSequence())) orelse return DetachedSearchRead.decline("filter_residual");
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
                 return DetachedSearchRead.decline("filter_residual");
@@ -69086,8 +69254,13 @@ pub const DB = struct {
         const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.query);
         defer saved_origin.leave();
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
+        if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
+        var row_policy_lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
+        defer row_policy_lease.release();
         try self.validateStatementDomain(req);
         var page = (try self.admitDenseStatement(alloc, req, dense, include_profile)) orelse return null;
+        errdefer page.result.deinit();
+        try row_policy_lease.checkCurrent();
         self.stampStatementDomain(&page.result);
         return page;
     }
@@ -69121,6 +69294,16 @@ pub const DB = struct {
     // as a hybrid. Only indexed field predicates need a text reader.
     fn searchVectorLists(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, apply_held: *bool, executing: *bool) !?SearchWithDenseProfileResult {
         if (req.doc_filter_bindings.len != 0) return null;
+        // Select one execution owner for the whole fusion while the catalog
+        // is leased. Never switch readers after opening the first list.
+        for (req.dense_queries) |list| {
+            const entry = (try denseIndexCallback(self, list.index_name)) orelse return error.IndexNotFound;
+            if (!supportsParentVectorPin(entry)) {
+                if (req.read_mode != null or req.minimum_revision != null or req.minimum_revision_token != null)
+                    return error.UnsupportedQueryRequest;
+                return declineDenseSnapshot("result_shape");
+            }
+        }
         var capture = try self.captureVectorListsLocked(a, arena, req) orelse return null;
         defer capture.reader.release();
         defer for (capture.pins) |*pin| pin.deinit();
@@ -69138,6 +69321,29 @@ pub const DB = struct {
         owner_range: types.ByteRange,
     };
 
+    // A receipt describes one physical producer. Never echo arbitrary
+    // configuration (including inference credentials), or attribute the
+    // projection of a single vector stream to a fusion result.
+    fn stampVectorProjection(entry: *const index_manager_mod.IndexManager.DenseIndex, result: *types.SearchResult) !void {
+        if (!entry.external or entry.memberBacked() or entry.embedding_names.len != 0 or
+            !std.mem.eql(u8, entry.embedding_name orelse entry.config.name, entry.config.name)) return;
+        // Legacy external declarations do not advertise a recipe.
+        if (entry.config.config_json.len == 0) return;
+        const parsed = try std.json.parseFromSlice(std.json.Value, result.alloc, entry.config.config_json, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidIndexConfig;
+        const space = parsed.value.object.get("external_vector_space") orelse return;
+        if (space != .string or space.string.len == 0 or space.string.len > 4096) return error.InvalidIndexConfig;
+        if (result.read_projection != null) return error.InvalidIndexConfig;
+        result.read_projection = try std.json.Stringify.valueAlloc(result.alloc, .{
+            .type = "embeddings",
+            .external = true,
+            .dimension = entry.dims,
+            .distance_metric = @tagName(entry.metric),
+            .external_vector_space = space.string,
+        }, .{});
+    }
+
     fn captureVectorListsLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest) !?VectorInputs {
         const scratch = arena.allocator();
         const target = self.core.nextDerivedSequence();
@@ -69152,10 +69358,13 @@ pub const DB = struct {
         var predicate: ?TextStatement = null;
         errdefer if (predicate) |*reader| reader.release();
         if (structured) {
-            if (self.core.index_manager.algebraicIndex(null) != null or req.require_algebraic_filter_resolution) return null;
-            const owner = self.core.textIndexEntry(req.primary_text_index_name) orelse return null;
-            if (!owner.coversPrimaryDocuments() or owner.isPrivacyProjection()) return null;
-            predicate = try self.captureTextReaderLocked(a, arena, req, owner.config.name, .match_all, .primary);
+            if (req.require_algebraic_filter_resolution) return null;
+            // Implicit predicate acceleration is optional. A vector-only
+            // statement can instead evaluate its filter on the paired primary.
+            const owner = self.core.textIndexEntry(req.primary_text_index_name);
+            if (owner != null and owner.?.coversPrimaryDocuments() and !owner.?.isPrivacyProjection()) {
+                predicate = try self.captureTextReaderLocked(a, arena, req, owner.?.config.name, .match_all, .primary);
+            } else if (req.primary_text_index_name != null or req.doc_filter_bindings.len != 0) return null;
         }
         var frontier = VectorFrontier{
             .reader = if (predicate) |*reader| reader else null,
@@ -69183,19 +69392,47 @@ pub const DB = struct {
     }
 
     fn executeVectorLists(self: *DB, a: Allocator, scratch: Allocator, reader: *TextStatement, pins: []VectorPin, owner_range: types.ByteRange, retain_lists: bool, bound: bool, named: *const RankedStatement.BindingMap) !SearchWithDenseProfileResult {
-        const stamped = reader.request;
-        const req = stamped;
         const revision = reader.revision;
         const generation = reader.generation;
         const target = reader.target;
         const schema = reader.schema;
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
-        try db_query_search.checkSearchRequestDeadline(req);
+        try db_query_search.checkSearchRequestDeadline(reader.request);
         const txn = try pins[0].documentReadTxn();
+        var composition = HybridStatement{
+            .primary = .{ .control = .{ .cancellation = reader.request.cancellation, .deadline_ns = reader.request.execution_deadline_ns }, .snapshot = &pins[0], .db = self, .schema_view = schema, .identity_generation = generation },
+            .vectors = pins,
+        };
+        for (pins) |*pin| try pin.prepareReader();
+        var stamped = reader.request;
+        var membership = try self.rewriteMembershipPredicates(scratch, &stamped, &composition);
+        defer membership.deinit(scratch);
+        if (membership.new_strings.items.len != 0) {
+            stamped.parsed_filter = null;
+            stamped.parsed_exclusion = null;
+            stamped.parsed_filters = null;
+        }
+        const req = stamped;
         var scoped = stamped;
+
         const pinned_summary = try doc_identity.readVisibilitySummaryTxn(txn);
         if (reader.source) |*source| if (!try source.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
-        const filter = try RankedStatement.resolveFilter(scratch, self, txn, stamped, generation, if (pinned_summary) |proof| !doc_identity.allVisibleFromSummary(proof, generation) else true, if (reader.source != null) reader else null, owner_range, bound, named);
+        const needs_visibility = if (pinned_summary) |proof| !doc_identity.allVisibleFromSummary(proof, generation) else true;
+        const input: RankedStatement.PrimaryScan = .{
+            .db = self,
+            .request = stamped,
+            .txn = txn,
+            .schema = schema,
+            .generation = generation,
+            .revision = revision,
+            .target = target,
+            .needs_visibility = needs_visibility,
+            .owner_range = owner_range,
+        };
+        const filter = RankedStatement.resolveFilter(scratch, self, txn, stamped, generation, needs_visibility, if (reader.source != null) reader else null, owner_range, bound, named) catch |err| fallback: {
+            if (err != error.UnsupportedQueryRequest or bound or named.count() != 0 or !RankedStatement.PrimaryScan.canMatchRows(req)) return err;
+            break :fallback doc_set.ResolvedDocFilter{ .include = try input.matchingOrdinals(scratch) };
+        };
         scoped.doc_filter_bindings = &.{};
         scoped.filter_doc_ids_positive = false;
         scoped.filter_doc_ids = &.{};
@@ -69211,15 +69448,10 @@ pub const DB = struct {
         scoped.offset = 0;
         if (aggregates.len != 0 and scoped.limit > @import("../../api/aggregation_plan.zig").aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
         var windows = VectorAggregationWindow{ .arena = scratch };
-        var composition = HybridStatement{
-            .list_scopes = try RankedStatement.resolveLists(scratch, txn, stamped, if (reader.source != null) reader else null, filter, named),
-            .retain_lists = retain_lists,
-            .empty_vector_window = retain_lists and @import("query/control_contract.zig").composedVectorComponentWindow(req) == 0,
-            .primary = .{ .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, .snapshot = &pins[0], .db = self, .schema_view = schema, .identity_generation = generation },
-            .vectors = pins,
-            .window = if (aggregates.len != 0) &windows else null,
-        };
-        for (pins) |*pin| try pin.prepareReader();
+        composition.list_scopes = try RankedStatement.resolveLists(scratch, txn, stamped, if (reader.source != null) reader else null, filter, named, if (bound or named.count() != 0) null else &input);
+        composition.retain_lists = retain_lists;
+        composition.empty_vector_window = retain_lists and @import("query/control_contract.zig").composedVectorComponentWindow(req) == 0;
+        composition.window = if (aggregates.len != 0) &windows else null;
         var result = try composition.run(a, scoped);
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(stamped);
@@ -69247,7 +69479,8 @@ pub const DB = struct {
         } else if (req.offset != 0) try db_query_search.pageCapturedWindow(&result, @min(req.offset, result.hits.len), @min(scoped.limit, result.hits.len));
         result.read_revision = revision;
         result.target_revision = target;
-        return .{ .request = stamped, .result = result, .dense_profile = null };
+        if (req.dense_queries.len == 1 and pins.len == 1) try stampVectorProjection(pins[0].entry, &result);
+        return .{ .request = reader.request, .result = result, .dense_profile = null };
     }
 
     fn captureDenseStatement(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool, executing: *bool) !?SearchWithDenseProfileResult {
@@ -69283,6 +69516,8 @@ pub const DB = struct {
                 req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
                 req.doc_filter_bindings.len != 0 or (req.return_mode != .parent and req.return_mode != .member)) return null;
             for (req.dense_queries) |list| if (list.index_name.len == 0) return null;
+            try RankedStatement.validateLists(req);
+            shape.list_filters = &.{};
             shape.dense_queries = &.{};
             shape.merge_config = null;
             shape.return_mode = .parent;
@@ -69338,7 +69573,7 @@ pub const DB = struct {
         if (ttlDurationNs(self) != 0) return declineDenseSnapshot("ttl");
         if (multiple) return self.searchVectorLists(alloc, &privacy_arena, req, &apply_held, executing);
         const entry = (try denseIndexCallback(self, req.index_name)) orelse return error.IndexNotFound;
-        if (entry.memberBacked() or entry.embedding_names.len != 0) return declineDenseSnapshot("result_shape");
+        if (!supportsParentVectorPin(entry)) return declineDenseSnapshot("result_shape");
         var snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary;
         const owner_range = try self.captureOwnerRange(privacy_arena.allocator());
@@ -69361,6 +69596,8 @@ pub const DB = struct {
         if (use_append and append_only and !append_eligible and self.executor.appliedSequence(entry.config.name) != target) return null;
         const pin_primary = !append_eligible and (standalone or req.include_stored or structured_scope or document_scope or req.document_authority_mode != .none);
         if (!pin_primary) try self.requireLegacyExecutor();
+        const can_scan = pin_primary and native and RankedStatement.PrimaryScan.canMatchRows(snapshot_req);
+        var scan_scope = false;
         var predicate_reader: ?TextStatement = null;
         defer if (predicate_reader) |*reader| reader.release();
         const text_partner = if (standalone and structured_scope and req.doc_filter_bindings.len == 0 and !req.require_algebraic_filter_resolution and catalog.algebraicIndex(null) == null)
@@ -69401,10 +69638,17 @@ pub const DB = struct {
             // generation as the vector ordinals, even after text advances.
             if (pair) |*cut| {
                 if (structured_scope) {
-                    const partner = text_partner orelse return error.IndexRebuilding;
-                    if (cut.text.snapshot == null or cut.text.binding.instance != partner.instance_id or
-                        !partner.coversPrimaryDocuments() or partner.isPrivacyProjection()) return error.IndexRebuilding;
-                    predicate_reader = try self.captureTextReaderLocked(alloc, &privacy_arena, req, partner.config.name, .match_all, .{ .hybrid = cut.text });
+                    if (text_partner) |partner| {
+                        if (cut.text.snapshot != null and cut.text.binding.instance == partner.instance_id and
+                            partner.coversPrimaryDocuments() and !partner.isPrivacyProjection())
+                            predicate_reader = try self.captureTextReaderLocked(alloc, &privacy_arena, req, partner.config.name, .match_all, .{ .hybrid = cut.text });
+                    }
+                    if (predicate_reader == null) {
+                        // A retained ANN can outlive its text partner. Resolve
+                        // against its paired primary, never today's indexes.
+                        if (!can_scan) return error.IndexRebuilding;
+                        scan_scope = true;
+                    }
                 }
                 snapshot_req.identity_read_generation = cut.text.identity;
                 break :capture try cut.forkDense(entry);
@@ -69413,12 +69657,18 @@ pub const DB = struct {
             return declineDenseSnapshot("generation_bundle");
         };
         defer captured.deinit();
-        if (predicate_reader == null) if (text_partner) |partner| {
+        if (predicate_reader == null and !scan_scope) if (text_partner) |partner| {
             if (partner.coversPrimaryDocuments() and !partner.isPrivacyProjection()) {
                 if (partner.acquireCut()) |cut| {
                     defer cut.release();
-                    if (cut.revision == target and cut.identity == snapshot_req.identity_read_generation and cut.binding.instance == partner.instance_id and !catalog.textCutPressure())
+                    if (cut.revision == captured.ann.sourceSequence() and cut.revision == target and
+                        cut.identity == snapshot_req.identity_read_generation and cut.binding.instance == partner.instance_id and
+                        !catalog.textCutPressure())
+                    {
                         entry.publishHybrid(cut, &captured);
+                        if (cut.snapshot != null)
+                            predicate_reader = try self.captureTextReaderLocked(alloc, &privacy_arena, req, partner.config.name, .match_all, .{ .hybrid = cut });
+                    }
                 }
             }
         };
@@ -69426,24 +69676,20 @@ pub const DB = struct {
         // primary cut. Only fully lowered, owned operands may cross unlock.
         var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
         defer scope.deinit();
-        if (structured_scope and predicate_reader == null) {
-            if (self.core.index_manager.algebraicIndex(null)) |algebraic| {
-                if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
-                scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
-            } else {
-                // Ordinary tables lower structured predicates through the text
-                // index. Resolve both sides under apply, retaining only owned
-                // document sets. Named bindings require the algebraic planner.
-                if (snapshot_req.doc_filter_bindings.len != 0 or snapshot_req.require_algebraic_filter_resolution)
-                    return declineDenseSnapshot("filter_index");
-                scope = (try self.resolvePrimaryOrTextFilterAlloc(snapshot_req)) orelse return declineDenseSnapshot("filter_residual");
-            }
+        if (structured_scope and predicate_reader == null and !scan_scope) {
+            const lowered = try self.resolveStatementVectorFilterAlloc(snapshot_req, captured.ann.sourceSequence());
+            if (lowered) |resolved| scope = resolved;
             if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
                 scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
-                return declineDenseSnapshot("filter_residual");
+            {
+                if (!can_scan) return declineDenseSnapshot("filter_residual");
+                scope.deinit();
+                scope = .{ .req = snapshot_req };
+                scan_scope = true;
+            }
         }
-        try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, bounded or needs_visibility or hasNativeDocIdConstraints(scope.req));
-        var schema_view = if (reducing or req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
+        try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, bounded or needs_visibility or structured_scope or hasNativeDocIdConstraints(scope.req));
+        var schema_view = if (structured_scope or reducing or req.include_stored or req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (schema_view) |*view| view.release();
         // Every mutable input is now captured; index lifetime remains protected
         // by the catalog lease until result metadata is fully materialized.
@@ -69464,19 +69710,41 @@ pub const DB = struct {
         executing.* = true;
         if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         var filter: doc_set.ResolvedDocFilter = .{};
-        defer filter.deinit(alloc);
+        const check_visibility = needs_visibility or (captured.append_lag == 0 and captured.ann.sourceSequence() != target);
         if (predicate_reader) |*reader| {
             if (!try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
-            if (req.filter_query_json.len != 0) filter.include = try db_query_search.pinnedParentOrdinals(alloc, snapshot_req, &reader.source.?, req.filter_query_json);
-            if (req.exclusion_query_json.len != 0) filter.exclude = try db_query_search.pinnedParentOrdinals(alloc, snapshot_req, &reader.source.?, req.exclusion_query_json);
+            filter = RankedStatement.resolveFilter(privacy_arena.allocator(), self, try captured.documentReadTxn(), snapshot_req, snapshot_req.identity_read_generation.?, check_visibility, reader, owner_range, false, &.{}) catch |err| fallback: {
+                if (err != error.UnsupportedQueryRequest or !can_scan) return err;
+                scan_scope = true;
+                break :fallback .{};
+            };
+        }
+        defer if (scan_scope) filter.deinit(alloc);
+        if (scan_scope) {
+            const input: RankedStatement.PrimaryScan = .{
+                .db = self,
+                .request = snapshot_req,
+                .txn = try captured.documentReadTxn(),
+                .schema = schema_view,
+                .generation = snapshot_req.identity_read_generation.?,
+                .revision = captured.ann.sourceSequence(),
+                .target = target,
+                .needs_visibility = check_visibility,
+                .owner_range = owner_range,
+            };
+            filter.include = try input.matchingOrdinals(alloc);
+        }
+        if (predicate_reader != null or scan_scope) {
             scope.req.filter_query_json = "";
             scope.req.exclusion_query_json = "";
+            scope.req.filter_doc_ids_positive = false;
+            scope.req.filter_doc_ids = &.{};
+            scope.req.exclude_doc_ids = &.{};
             scope.req.resolved_doc_filter = &filter;
         }
         var visibility: doc_set.ResolvedDocFilter = .{};
         defer visibility.deinit(alloc);
-        const check_visibility = needs_visibility or (captured.append_lag == 0 and captured.ann.sourceSequence() != target);
-        if (bounded or check_visibility) {
+        if (predicate_reader == null and !scan_scope and (bounded or check_visibility)) {
             const txn = try captured.documentReadTxn();
             var excluded = try RankedStatement.exclusions(alloc, self, txn, snapshot_req, snapshot_req.identity_read_generation.?, check_visibility, owner_range);
             defer excluded.deinit(alloc);
@@ -69503,6 +69771,7 @@ pub const DB = struct {
             };
             errdefer empty.deinit();
             try TextStatement.reduce(self, aggregates, snapshot_req, empty, .{ .identity_read_generation = context.identity_generation }, &empty);
+            try stampVectorProjection(entry, &empty);
             return .{ .request = snapshot_req, .result = empty, .dense_profile = if (include_profile) .{ .search_route = "empty_window" } else null };
         }
         const metric_name = entry.config.name;
@@ -69541,6 +69810,7 @@ pub const DB = struct {
             if (req.read_mode == null or req.read_mode == .published or req.read_mode == .at_least) {
                 result.result.read_revision = captured.ann.sourceSequence();
                 result.result.target_revision = target;
+                try stampVectorProjection(entry, &result.result);
             }
             reportAppendSnapshot(&captured);
             return .{ .request = snapshot_req, .result = result.result, .dense_profile = result.profile };
@@ -69565,6 +69835,7 @@ pub const DB = struct {
         if (req.read_mode == null or req.read_mode == .published or req.read_mode == .at_least) {
             result.read_revision = captured.ann.sourceSequence();
             result.target_revision = target;
+            try stampVectorProjection(entry, &result);
         }
         reportAppendSnapshot(&captured);
         return .{ .request = snapshot_req, .result = result, .dense_profile = null };
@@ -81275,6 +81546,7 @@ fn applyDerivedBatchToIndexReplayContext(
         .alloc = ctx.alloc,
         .io = ctx.io,
         .store = ctx.store,
+        .relational_base_rows = ctx.relational_base_rows,
         .index_manager = ctx.index_manager,
         .apply_mutex = ctx.apply_mutex,
         .snapshot_replay_admission = ctx.snapshot_replay_admission,
@@ -147250,6 +147522,277 @@ const repair_completion_test_options = types.ArtifactRepairRunOptions{
     .max_activation_pause_ms = 5_000,
 };
 
+const StatementTemporalCoverageTest = struct {
+    const a = std.testing.allocator;
+    const wire = @import("../../api/query_execution_contract.zig");
+    const cfg = types.IndexConfig{ .name = "hours", .kind = .algebraic, .config_json =
+        \\{"version":1,"table":"docs","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    };
+    const request = types.SearchRequest{ .limit = 0, .index_name = cfg.name, .aggregations_json =
+        \\{"h":{"type":"date_histogram","field":"ts","calendar_interval":"hour","min_doc_count":1}}
+    };
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    const late_hour = "2026-11-06T13:00:00Z";
+
+    fn capture(db: *DB, req: types.SearchRequest) !DB.RankedStatement {
+        var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+        defer fence.release();
+        return db.captureRankedStatementAtFence(a, req, &fence);
+    }
+
+    fn expectMaterialized(pin: *DB.RankedStatement) !void {
+        const encoded = try pin.temporalReduce(a, null);
+        defer a.free(encoded);
+        const shard = try std.json.parseFromSlice(wire.TemporalShard, a, encoded, .{});
+        defer shard.deinit();
+        try std.testing.expectEqual(3, shard.value.primary_total.?);
+        try std.testing.expectEqual(1, shard.value.partials.len);
+        try std.testing.expectEqual(1, shard.value.partials[0].len);
+        const shards = try std.json.Stringify.valueAlloc(a, &[_]wire.TemporalShard{shard.value}, .{});
+        defer a.free(shards);
+        const output = try pin.temporalReduce(a, shards);
+        defer a.free(output);
+        const results = try std.json.parseFromSlice([]aggregations_mod.SearchAggregationResult, a, output, .{});
+        defer results.deinit();
+        try std.testing.expectEqual(1, results.value.len);
+        const buckets = results.value[0].buckets;
+        try std.testing.expectEqual(1, buckets.len);
+        try std.testing.expectEqualStrings("\"" ++ late_hour ++ "\"", buckets[0].key_json);
+        try std.testing.expectEqual(2, buckets[0].count);
+    }
+
+    fn expectExact(pin: *DB.RankedStatement) !void {
+        const body = try std.json.Stringify.valueAlloc(a, .{ .exact_histograms = request.aggregations_json }, .{});
+        defer a.free(body);
+        const output = try pin.temporalReduce(a, body);
+        defer a.free(output);
+        const result = try std.json.parseFromSlice(struct {
+            total: u64,
+            histograms: []const []const struct { instant: i128, count: u64 },
+        }, a, output, .{ .ignore_unknown_fields = true });
+        defer result.deinit();
+        try std.testing.expectEqual(3, result.value.total);
+        try std.testing.expectEqual(1, result.value.histograms.len);
+        const bins = result.value.histograms[0];
+        try std.testing.expectEqual(1, bins.len);
+        try std.testing.expectEqual(@import("../../datetime.zig").parseRfc3339ToSignedNs(late_hour).?, bins[0].instant);
+        try std.testing.expectEqual(2, bins[0].count);
+        var page = try pin.searchShard(a, &.{});
+        defer page.result.deinit();
+        try std.testing.expectEqual(3, page.result.hits.len);
+        for (page.result.hits, [_][]const u8{ "move", "new", "sparse" }) |hit, key|
+            try std.testing.expectEqualStrings(key, hit.id);
+    }
+};
+
+test "statement repair corrects paused temporal deletes and replacements on the pinned generation" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-temporal-delete");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(T.cfg);
+    try db.batch(.{ .writes = &.{
+        .{ .key = "drop", .value = T.early },
+        .{ .key = "move", .value = T.early },
+        .{ .key = "sparse", .value = "{}" },
+    }, .sync_level = .full_index });
+    const applied = db.core.nextDerivedSequence();
+    var before_replay = blk: {
+        try std.testing.expect(try db.executor.pauseWorker(T.cfg.name));
+        defer db.executor.resumeWorker(T.cfg.name);
+        try db.batch(.{ .writes = &.{
+            .{ .key = "move", .value = T.late },
+            .{ .key = "new", .value = T.late },
+        }, .deletes = &.{"drop"}, .sync_level = .write });
+        break :blk try T.capture(&db, T.request);
+    };
+    defer before_replay.deinit();
+    try std.testing.expect(before_replay.reader.needs_visibility);
+    try std.testing.expectEqual(applied, before_replay.temporal.?.delta_after.?);
+    try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{T.cfg.name});
+    var after_replay = try T.capture(&db, T.request);
+    defer after_replay.deinit();
+    try std.testing.expect(after_replay.temporal.?.delta_after == null);
+    try std.testing.expectEqual(before_replay.reader.revision, after_replay.reader.revision);
+    // Alter the current primary, projection and identity after both pins.
+    // Neither pin may count this resurrection or apply the delta twice.
+    try db.batch(.{ .writes = &.{.{ .key = "drop", .value = T.early }}, .sync_level = .full_index });
+    try T.expectMaterialized(&before_replay);
+    try T.expectExact(&before_replay);
+    try T.expectMaterialized(&after_replay);
+}
+
+test "statement repair rejects incomplete temporal live coverage and older identity generations" {
+    const accepts = DB.RankedStatement.temporalPrimaryVisible;
+    const summary = doc_identity.VisibilitySummary{
+        .live_ordinals = 3,
+        .tombstone_ordinals = 1,
+        .max_created_generation = 10,
+        .min_deleted_generation = 11,
+        .max_deleted_generation = 11,
+    };
+    try std.testing.expect(accepts(summary, 11, 3));
+    try std.testing.expect(!accepts(null, 11, 3));
+    try std.testing.expect(!accepts(summary, 10, 3));
+    try std.testing.expect(!accepts(summary, 11, 2));
+    try std.testing.expect(!accepts(summary, 11, 4));
+}
+
+test "statement repair scans a named temporal replacement without reopening its pinned primary" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-temporal-shadow");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "move", .value = T.late },
+        .{ .key = "new", .value = T.late },
+        .{ .key = "sparse", .value = "{}" },
+    }, .sync_level = .write });
+    for (0..2) |generation| {
+        if (generation != 0) {
+            try std.testing.expect(try db.deleteIndex(T.cfg.name));
+            db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
+        }
+        const id = (try db.admitManagedIndex(T.cfg)) orelse return error.ExpectedBackfill;
+        try std.testing.expect(db.core.index_manager.repairUnavailable(T.cfg.name));
+        var pin = try T.capture(&db, T.request);
+        defer pin.deinit();
+        try std.testing.expect(pin.temporal == null);
+        try std.testing.expectError(error.UnsupportedQueryRequest, pin.bindScope(.{ .filter_query_json = "{\"term\":{\"owner\":\"me\"}}" }));
+        const reply = try pin.temporalReduce(T.a, null);
+        defer T.a.free(reply);
+        const reason = try std.json.parseFromSlice(T.wire.TemporalDecline, T.a, reply, .{});
+        defer reason.deinit();
+        try std.testing.expectEqual(T.wire.TemporalDecline.scan_temporal_index_not_ready, reason.value);
+        for (0..16) |_| {
+            const step = try db.advanceIndexRepairIntent(T.a, id, repair_completion_test_options);
+            if (step.repaired) break;
+            try std.testing.expect(!step.terminal);
+        } else return error.TestUnexpectedResult;
+        if (generation != 0)
+            try db.batch(.{ .writes = &.{.{ .key = "move", .value = T.early }}, .deletes = &.{"new"}, .sync_level = .write });
+        try T.expectExact(&pin);
+        try std.testing.expectEqualStrings(T.cfg.name, pin.reader.request.index_name.?);
+    }
+}
+
+test "statement repair only admits named primary text fallback for unrestricted compatible reads" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-temporal-name");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "selected", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "move", .value = T.late },
+        .{ .key = "new", .value = T.late },
+        .{ .key = "sparse", .value = "{}" },
+    }, .sync_level = .full_index });
+    var req = T.request;
+    for ([_][]const u8{ "unknown", "selected" }) |name| {
+        req.index_name = name;
+        try std.testing.expectError(error.UnsupportedQueryRequest, T.capture(&db, req));
+    }
+    req.index_name = "primary";
+    var scoped = req;
+    scoped.authorization_filter_query_json = "{\"term\":{\"owner\":\"me\"}}";
+    try std.testing.expectError(error.UnsupportedQueryRequest, T.capture(&db, scoped));
+    var stale = req;
+    stale.identity_read_generation = 0;
+    try std.testing.expectError(error.IdentityReadGenerationChanged, T.capture(&db, stale));
+    var pin = try T.capture(&db, req);
+    defer pin.deinit();
+    try std.testing.expect(pin.temporal == null);
+    try T.expectExact(&pin);
+}
+
+test "statement repair certifies an empty managed temporal generation and recovers interrupted admission" {
+    const alloc = std.testing.allocator;
+    const cfg = types.IndexConfig{
+        .name = "counts",
+        .kind = .algebraic,
+        .config_json =
+        \\{"version":2,"table":"docs","capability_fingerprint":"schema","capability_lifecycle_status":"rebuild_required","time_fields":[{"name":"at","path":"at","type":"datetime"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
+        ,
+    };
+    const options = OpenOptions{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    for ([_]bool{ false, true }) |interrupted| {
+        var path_tmp = try TestDirectory.init("db");
+        defer path_tmp.cleanup();
+        const path = path_tmp.path().ptr;
+        defer cleanupTempDir(path);
+        {
+            var db = try DB.open(alloc, std.mem.span(path), options);
+            defer db.close();
+            if (interrupted) {
+                DB.test_fail_index_activation_after_catalog_commit = true;
+                defer DB.test_fail_index_activation_after_catalog_commit = false;
+                const installed = try db.installIndexWhileEnrichmentQuiesced(cfg, .managed);
+                const failure = installed.post_commit_error orelse return error.TestUnexpectedResult;
+                try std.testing.expect(failure == error.TestPostCommitIndexActivation);
+            } else {
+                try std.testing.expect((try db.admitManagedIndex(cfg)) == null);
+                try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
+            }
+            const entry = db.core.index_manager.algebraicIndex(cfg.name) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(!interrupted, entry.index.projectionConfigReady());
+        }
+
+        var reopened = try DB.open(alloc, std.mem.span(path), options);
+        defer reopened.close();
+        if (interrupted) {
+            const id = (try reopened.materializeManagedIndexAdmission(alloc, cfg.name)) orelse return error.TestUnexpectedResult;
+            var owns = false;
+            var repair = repair_completion_test_options;
+            repair.replica_local_only = true;
+            repair.owner_epoch = 7;
+            repair.activation_check = .{ .ptr = &owns, .is_current_owner = struct {
+                fn current(ptr: *anyopaque) anyerror!bool {
+                    const active: *bool = @ptrCast(ptr);
+                    return active.*;
+                }
+            }.current };
+            const blocked = try reopened.advanceIndexRepairIntent(alloc, id, repair);
+            try std.testing.expect(blocked.deferred and !blocked.repaired);
+            try std.testing.expect(reopened.core.index_manager.repairUnavailable(cfg.name));
+            owns = true;
+            for (0..16) |_| {
+                const step = try reopened.advanceIndexRepairIntent(alloc, id, repair);
+                if (step.repaired) break;
+                try std.testing.expect(!step.terminal);
+            } else return error.TestUnexpectedResult;
+        }
+        const active = reopened.core.index_manager.servingAlgebraicIndex(cfg.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(active.index.projectionConfigReady());
+        const wire = @import("../../api/query_execution_contract.zig");
+        const body = try std.json.Stringify.valueAlloc(alloc, wire.TemporalWire{
+            .table_name = "docs",
+            .temporal_query =
+            \\{"limit":0,"count":true,"profile":true,"query":{"bool":{"filter":[{"field":"at","start":"2026-12-01T00:00:00Z","end":"2026-12-02T00:00:00Z","inclusive_start":true,"inclusive_end":false}]}},"aggregations":{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}}
+            ,
+        }, .{});
+        defer alloc.free(body);
+        const reply = try @import("../query.zig").executeTemporalQuery(alloc, &reopened, body, .{});
+        defer alloc.free(reply);
+        const shard = try std.json.parseFromSlice(wire.TemporalShard, alloc, reply, .{});
+        defer shard.deinit();
+        try std.testing.expectEqual(1, shard.value.partials.len);
+        try std.testing.expectEqual(0, shard.value.partials[0].len);
+    }
+}
+
 test "db managed algebraic admission builds and reopens an isolated generation" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -147352,17 +147895,124 @@ test "db managed algebraic admission builds and reopens an isolated generation" 
 }
 
 test "db algebraic generation build yields and resumes from its durable source cursor" {
+    try checkTemporalGenerationResume(false);
+}
+
+test "statement repair publishes a replica local temporal generation after reopening" {
+    try checkTemporalGenerationResume(true);
+}
+
+test "statement repair rejects mixed or unbound replica temporal recipes" {
+    const algebraic = @import("algebraic/index.zig");
+    const check = struct {
+        fn local(cfg: algebraic.Config) !bool {
+            const a = std.testing.allocator;
+            const raw = try std.json.Stringify.valueAlloc(a, cfg, .{});
+            defer a.free(raw);
+            return index_manager_mod.isReplicaLocalIndex(a, .{ .name = "counts", .kind = .algebraic, .config_json = raw });
+        }
+    }.local;
+    const hour = algebraic.MaterializationConfig{ .name = "h", .op = "count", .time = "at", .bucket = "hour" };
+    const valid = algebraic.Config{
+        .table = "docs",
+        .capability_fingerprint = "schema",
+        .time_fields = &.{.{ .name = "at", .path = "at", .type = "datetime" }},
+        .materializations = &.{hour},
+    };
+    try std.testing.expect(try check(valid));
+    var invalid = valid;
+    invalid.version = 1;
+    try std.testing.expect(!try check(invalid));
+    invalid = valid;
+    invalid.adaptive.lazy_materialization = true;
+    try std.testing.expect(!try check(invalid));
+    invalid = valid;
+    invalid.time_fields = &.{};
+    try std.testing.expect(!try check(invalid));
+    invalid = valid;
+    invalid.materializations = &.{ hour, .{ .name = "other", .op = "count" } };
+    try std.testing.expect(!try check(invalid));
+    invalid.materializations = &.{.{ .name = "h", .op = "count", .time = "at", .bucket = "invalid" }};
+    try std.testing.expect(!try check(invalid));
+}
+
+test "statement repair drops obsolete temporal recipes before reloading a newer schema" {
+    const write = @import("../write.zig");
+    const alloc = std.testing.allocator;
+    const initial =
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"at":{"type":"string","x-antfly-field":{"type":"date","sortable":true}}}}}}}
+    ;
+    const successor =
+        \\{"version":3,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"amount":{"type":"numeric"}}}}}}
+    ;
+    const json = try index_manager_mod.testHourlyConfigAlloc(alloc, initial);
+    defer alloc.free(json);
+    for ([_]bool{ true, false }) |cold| {
+        var tmp = try TestDirectory.init("db");
+        defer tmp.cleanup();
+        const path = tmp.path().ptr;
+        defer cleanupTempDir(path);
+        {
+            var db = try DB.open(alloc, std.mem.span(path), .{ .start_optional_runtimes = false });
+            defer db.close();
+            try db.setSchemaJson(alloc, initial);
+            try db.addIndex(.{ .name = "old", .kind = .algebraic, .config_json = json });
+            try std.testing.expect(db.hasIndex("old"));
+            // A direct edit has no accompanying DROP. It must fail before
+            // publishing any part of the next schema, even durably.
+            const generation = db.core.index_manager.writePlanGeneration();
+            try std.testing.expectError(error.InvalidAlgebraicConfig, write.applyLocalTableSchemaJson(alloc, &db, successor));
+            const durable = (try db.getSchemaJson(alloc)).?;
+            defer alloc.free(durable);
+            try std.testing.expectEqualStrings(initial, durable);
+            try std.testing.expectEqual(1, db.core.schema.?.version);
+            try std.testing.expectEqual(generation, db.core.index_manager.writePlanGeneration());
+        }
+        // Skip the intermediate descriptor that removed the index.
+        var db = try DB.open(alloc, std.mem.span(path), .{ .start_optional_runtimes = false });
+        defer db.close();
+        try std.testing.expectEqual(1, db.core.schema.?.version);
+        try std.testing.expect(db.hasIndex("old"));
+        if (cold) {
+            try std.testing.expect(!try write.configureStorageKernelOwnerDbAtOpen(alloc, &db, "docs", successor, "{}", null, null, null, null, .{}, null, 0));
+        } else {
+            const result = try write.reconcileStorageKernelOwnerDb(alloc, &db, "docs", successor, "{}", null, false, null, null, .{}, null);
+            try std.testing.expectEqual(1, result.indexes_removed);
+        }
+        try std.testing.expect(!db.hasIndex("old"));
+        try std.testing.expectEqual(3, db.core.schema.?.version);
+    }
+}
+
+fn checkTemporalGenerationResume(replica_only: bool) !void {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
     defer path_tmp.cleanup();
     const path = path_tmp.path().ptr;
     defer cleanupTempDir(path);
 
+    const schema =
+        \\{"default_type":"trip","document_schemas":{"trip":{"schema":{"type":"object","properties":{"at":{"type":"string","x-antfly-field":{"type":"date","sortable":true}},"category":{"type":"string","x-antfly-field":{"type":"keyword","sortable":true}}}}}}}
+    ;
+    const derived = if (replica_only) try index_manager_mod.testHourlyConfigAlloc(alloc, schema) else null;
+    defer if (derived) |raw| alloc.free(raw);
+    var repair_options = repair_completion_test_options;
+    var owns = true;
+    if (replica_only) {
+        repair_options.replica_local_only = true;
+        repair_options.owner_epoch = 7;
+        repair_options.activation_check = .{ .ptr = &owns, .is_current_owner = struct {
+            fn current(ptr: *anyopaque) anyerror!bool {
+                const active: *bool = @ptrCast(ptr);
+                return active.*;
+            }
+        }.current };
+    }
     const cfg = types.IndexConfig{
         .name = "analytics_idx",
         .kind = .algebraic,
-        .config_json =
-        \\{"version":1,"table":"docs","group_fields":[{"name":"category","path":"category","type":"string"}],"time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
+        .config_json = derived orelse
+            \\{"version":1,"table":"docs","group_fields":[{"name":"category","path":"category","type":"string"}],"time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
         ,
     };
     const Histogram = struct {
@@ -147407,7 +148057,7 @@ test "db algebraic generation build yields and resumes from its durable source c
             } else {
                 const decline = try std.json.parseFromSlice(wire.TemporalDecline, a, reply, .{});
                 defer decline.deinit();
-                try std.testing.expectEqual(wire.TemporalDecline.scan_missing_temporal_index, decline.value);
+                try std.testing.expectEqual(wire.TemporalDecline.scan_temporal_index_not_ready, decline.value);
             }
             // Deliberately claim replay freshness. Publication is an independent
             // requirement, including on a newly reopened runtime.
@@ -147448,6 +148098,7 @@ test "db algebraic generation build yields and resumes from its durable source c
             .ttl_cleanup = .{ .enabled = false },
         });
         defer db.close();
+        if (replica_only) try db.setSchemaJson(alloc, schema);
         try db.batch(.{
             .writes = &.{
                 .{ .key = "doc:a", .value = "{\"category\":\"tools\",\"at\":\"2026-12-01T01:00:00Z\"}" },
@@ -147456,7 +148107,7 @@ test "db algebraic generation build yields and resumes from its durable source c
             .sync_level = .write,
         });
         repair_id = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
-        var yield_options = repair_completion_test_options;
+        var yield_options = repair_options;
         yield_options.yield_check = .{ .ptr = &yield_token, .is_requested = Yield.requested };
         const first = try db.advanceIndexRepairIntent(alloc, repair_id, yield_options);
         try std.testing.expect(first.attempted);
@@ -147493,7 +148144,7 @@ test "db algebraic generation build yields and resumes from its durable source c
     try Histogram.check(&reopened, false);
     var repaired = false;
     for (0..16) |_| {
-        const step = try reopened.advanceIndexRepairIntent(alloc, repair_id, repair_completion_test_options);
+        const step = try reopened.advanceIndexRepairIntent(alloc, repair_id, repair_options);
         if (step.repaired) {
             repaired = true;
             break;
@@ -151223,7 +151874,7 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
     try db.batch(.{ .writes = &.{
         .{ .key = "a", .value = "{\"body\":\"archive\",\"n\":2,\"_embeddings\":{\"left\":[1,0],\"right\":[1,0],\"north\":[1,0],\"south\":[1,0]}}" },
         .{ .key = "b", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"left\":[0,1],\"right\":[1,0.5],\"north\":[0,1],\"south\":[1,0.5]}}" },
-        .{ .key = "c", .value = "{\"body\":\"other\",\"n\":7,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1],\"north\":[1,0.5],\"south\":[0,1]}}" },
+        .{ .key = "c", .value = "{\"body\":\"other\",\"n\":7,\"receipt\":\"original\",\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1],\"north\":[1,0.5],\"south\":[0,1]}}" },
     }, .sync_level = .full_index });
     const fixture = struct {
         fn request() types.SearchRequest {
@@ -151240,6 +151891,52 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
                 .read_mode = .published,
                 .aggregations_json = "{\"total\":{\"type\":\"sum\",\"field\":\"n\"}}",
             };
+        }
+        fn checkListScope(database: *DB, revision: u64, target: u64) !void {
+            var scoped = request();
+            scoped.aggregations_json = "";
+            scoped.dense_queries = scoped.dense_queries[0..2];
+            // b ranks first on the left but is outside the shared scope.
+            // a matches neither body filter. The right list is disabled.
+            // Updating c removes the receipt while its old reader is pinned.
+            scoped.filter_query_json =
+                \\{"bool":{"filter":[{"term":{"path":"/body","value":"other"}},{"exists":{"path":"/n"}}]}}
+            ;
+            scoped.exclusion_query_json =
+                \\{"doc_id":["b"]}
+            ;
+            scoped.list_filters = &.{
+                .{ .list = "left", .filter_query_json =
+                \\{"term":{"path":"/receipt","value":"original"}}
+                },
+                .{ .list = "right", .filter_query_json =
+                \\{"match_none":{}}
+                },
+            };
+            // This predicate is evaluated against the other captured ANN
+            // and cannot reuse the normal top-one window on the left.
+            var similar = scoped;
+            similar.list_filters = &.{
+                .{ .list = "left", .filter_query_json =
+                \\{"similar":{"index":"right","vector":[0,1],"max_distance":0.05}}
+                },
+                scoped.list_filters[1],
+            };
+            var selected = try database.search(a, similar);
+            defer selected.deinit();
+            try std.testing.expectEqual(@as(?u64, revision), selected.read_revision);
+            try std.testing.expectEqual(@as(?u64, target), selected.target_revision);
+            try std.testing.expectEqual(1, selected.hits.len);
+            try std.testing.expectEqualStrings("c", selected.hits[0].id);
+            var page = try database.search(a, scoped);
+            defer page.deinit();
+            try std.testing.expectEqual(@as(?u64, revision), page.read_revision);
+            try std.testing.expectEqual(@as(?u64, target), page.target_revision);
+            try std.testing.expect(page.read_projection == null);
+            if (revision == 1) {
+                try std.testing.expectEqual(1, page.hits.len);
+                try std.testing.expectEqualStrings("c", page.hits[0].id);
+            } else try std.testing.expectEqual(0, page.hits.len);
         }
         fn run(database: *DB, revision: u64, target: u64, sum: f64) !void {
             var response = try database.search(a, request());
@@ -151268,6 +151965,27 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
         }
     }
     if (!with_text) {
+        {
+            const dense = types.DenseKnnQuery{ .vector = &.{ 1, 0 }, .k = 1 };
+            const request = types.SearchRequest{ .index_name = "left", .query = .{ .dense_knn = dense }, .read_mode = .published, .limit = 1, .include_stored = false };
+            db.local_execution.initial_child_hidden.store(true, .release);
+            defer db.local_execution.initial_child_hidden.store(false, .release);
+            try std.testing.expectError(error.InitialChildNotPublished, db.trySnapshotDenseSearch(a, request, dense, false));
+            db.local_execution.initial_child_hidden.store(false, .release);
+
+            // A catalog change during scoring invalidates even a correctly
+            // pinned ANN. The discarded result must release its owned hits.
+            DB.test_snapshot_before_scoring = .{ .ctx = &db, .pause = struct {
+                fn revoke(ptr: *anyopaque) void {
+                    const owner: *DB = @ptrCast(@alignCast(ptr));
+                    owner.local_execution.row_policy_gate.phase.store(@backingInt(table_catalog_mod.RowPolicyPhase.preparing), .release);
+                }
+            }.revoke };
+            defer DB.test_snapshot_before_scoring = null;
+            defer db.local_execution.row_policy_gate.phase.store(@backingInt(table_catalog_mod.RowPolicyPhase.disabled), .release);
+            try std.testing.expectError(error.RowPolicyCatalogChanged, db.trySnapshotDenseSearch(a, request, dense, false));
+            try std.testing.expectError(error.RowPolicyUnsupported, db.trySnapshotDenseSearch(a, request, dense, false));
+        }
         var limited = fixture.request();
         limited.dense_queries = limited.dense_queries[0..2];
         limited.aggregations_json = "";
@@ -151291,12 +152009,14 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
         try std.testing.expectEqual(1, hits.result.hits.len);
         try std.testing.expectEqualStrings("a", hits.result.hits[0].id);
     }
+    if (!with_text) try fixture.checkListScope(&db, 1, 1);
     try fixture.run(&db, 1, 1, 12);
     {
         try std.testing.expect(try db.executor.pauseWorker("right"));
         defer db.executor.resumeWorker("right");
         try db.batch(.{ .writes = &.{.{ .key = "c", .value = "{\"body\":\"other\",\"n\":17,\"_embeddings\":{\"left\":[1,0.5],\"right\":[0,1],\"north\":[1,0.5],\"south\":[0,1]}}" }}, .sync_level = .write });
         try db.executor.waitForIndexes(2, if (with_text) &.{"text"} else &.{"left"});
+        if (!with_text) try fixture.checkListScope(&db, 1, 2);
         try fixture.run(&db, 1, 2, 12);
         // The right list's nearest neighbor is c. An exclusive upper
         // bound of zero removes even that exact match before fusion.
@@ -151388,7 +152108,26 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
             sleepNs(std.time.ns_per_ms);
         }
     }
+    if (!with_text) try fixture.checkListScope(&db, 2, 2);
     try fixture.run(&db, 2, 2, 22);
+    if (!with_text) {
+        // The empty candidate has no authority over the pinned primary.
+        // In particular, looking up an exclusion there would admit "a".
+        const cfg = types.IndexConfig{ .name = "building", .kind = .algebraic, .config_json =
+            \\{"version":1,"table":"docs","group_fields":[{"name":"body","path":"body","type":"string"}]}
+        };
+        _ = (try db.admitManagedIndex(cfg)) orelse return error.MissingRepairIntent;
+        try std.testing.expect(db.core.index_manager.repairUnavailable(cfg.name));
+        try fixture.checkListScope(&db, 2, 2);
+        const dense = types.DenseKnnQuery{ .vector = &.{ 1, 0 }, .k = 1 };
+        const filtered = types.SearchRequest{ .index_name = "left", .query = .{ .dense_knn = dense }, .read_mode = .published, .limit = 1, .include_stored = false, .exclusion_query_json =
+            \\{"term":{"path":"/body","value":"archive"}}
+        };
+        var result = (try db.trySnapshotDenseSearch(a, filtered, dense, false)) orelse return error.MissingDenseQueryBundle;
+        defer result.result.deinit();
+        try std.testing.expectEqual(1, result.result.hits.len);
+        try std.testing.expectEqualStrings("c", result.result.hits[0].id);
+    }
     if (with_text) {
         var held = try db.captureRankedStatement(a, fixture.request(), null);
         defer held.deinit();
@@ -195343,6 +196082,9 @@ test "db algebraic relational replay materializes typed rows and preserves docum
     const schema =
         \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"keyword"},"metadata":{"type":"json","x-antfly-sql-type":"jsonb"},"tags":{"type":"sql_array","x-antfly-sql-type":"text"}},"additionalProperties":false}}}}
     ;
+    const old_pro =
+        \\{"id":"r0","metadata":{"plan":"pro"},"tags":{"dimensions":[{"length":1,"lower_bound":1}],"values":["red"],"sql_nulls":[false]}}
+    ;
     const pro =
         \\{"id":"r1","metadata":{"plan":"pro"},"tags":{"dimensions":[{"length":1,"lower_bound":1}],"values":["red"],"sql_nulls":[false]}}
     ;
@@ -195390,6 +196132,70 @@ test "db algebraic relational replay materializes typed rows and preserves docum
             for ([_][]const u8{ "left", "right" }) |name| try Check.run(&db, name, null);
         }
     }
+
+    // Stop after the private snapshot is durable. Only the journal tail can
+    // supply r1 to this generation when its successor reopens the candidate.
+    const Owner = struct {
+        active: bool = true,
+
+        fn current(ptr: *anyopaque) anyerror!bool {
+            const owner: *@This() = @ptrCast(@alignCast(ptr));
+            return owner.active;
+        }
+
+        fn afterSnapshot(ptr: *anyopaque, _: *DB, _: []const u8, _: u64) !void {
+            const owner: *@This() = @ptrCast(@alignCast(ptr));
+            owner.active = false;
+        }
+    };
+    var owner = Owner{};
+    var repair = repair_completion_test_options;
+    repair.replica_local_only = true;
+    repair.owner_epoch = 17;
+    repair.activation_check = .{ .ptr = &owner, .is_current_owner = Owner.current };
+    var tmp = try TestDirectory.init("algebraic-repair");
+    defer tmp.cleanup();
+    const open_options = OpenOptions{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    var repair_id: u128 = undefined;
+    {
+        var db = try DB.open(a, tmp.path(), open_options);
+        defer db.close();
+        try db.setSchemaJson(a, schema);
+        try db.batch(.{ .writes = &.{ .{ .key = "r0", .value = old_pro }, .{ .key = "r2", .value = free } }, .sync_level = .write });
+        repair_id = (try db.admitManagedIndex(.{
+            .name = "paths",
+            .kind = .algebraic,
+            .config_json =
+            \\{"version":2,"table":"items","capability_fingerprint":"schema","materializations":[]}
+            ,
+        })) orelse return error.TestUnexpectedResult;
+        db.shadow_index_repair_hook = .{ .ptr = &owner, .after_snapshot_build = Owner.afterSnapshot };
+        const stopped = try db.advanceIndexRepairIntent(a, repair_id, repair);
+        db.shadow_index_repair_hook = null;
+        try std.testing.expect(stopped.attempted and stopped.deferred and !stopped.repaired);
+        try db.batch(.{ .writes = &.{.{ .key = "r1", .value = pro }}, .deletes = &.{"r0"}, .sync_level = .write });
+    }
+    var reopened = try DB.open(a, tmp.path(), open_options);
+    defer reopened.close();
+    var pending = try reopened.loadIndexRepairEntryById(a, repair_id);
+    defer pending.deinit(a);
+    try std.testing.expectEqual(index_repair_state.Phase.catching_up, pending.intent.phase);
+    try std.testing.expect(pending.intent.candidate_applied_sequence < reopened.core.nextDerivedSequence());
+    owner.active = true;
+    repair.owner_epoch += 1;
+    for (0..16) |_| {
+        const resumed = try reopened.advanceIndexRepairIntent(a, repair_id, repair);
+        try std.testing.expectEqual(0, resumed.documents_reprocessed);
+        if (resumed.repaired) break;
+        try std.testing.expect(!resumed.terminal and resumed.next_retry_at_ms == 0);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(!reopened.core.index_manager.repairUnavailable("paths"));
+    try Check.run(&reopened, "paths", "r1");
 }
 
 test "SQL ordered lock admission yields without holding snapshot or writer ownership" {
@@ -198088,6 +198894,77 @@ test "time series graph repair requires authoritative lifetimes across clock rol
         try db.core.store.put(lifetime_key, "invalid");
         try std.testing.expectError(error.InvalidGraphEdgeTtlLifetime, projectGraphFieldContributionsForRepair(db.async_context, "g", "a"));
     }
+}
+
+test "external vector compatibility declaration refuses index roles in stored row fallback" {
+    try std.testing.expectError(error.UnsupportedQueryRequest, db_query_search.prepareVectorRowPredicate(std.testing.allocator,
+        \\{"bool":{"filter":[{"term":{"role":"body","path":"/tenant","value":"one"}}]}}
+    ));
+}
+
+test "external vector compatibility declaration pins complete scoped membership before ranking" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("published-recipe");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "vec",
+        .kind = .dense_vector,
+        .config_json =
+        \\{"field":"embedding","dims":2,"metric":"cosine","external":true,"external_vector_space":"recipe-v1"}
+        ,
+    });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value =
+        \\{"tenant":"one","content":{"uri":"a"},"metadata":{"embedding_spaces":{"vec":"recipe-v1"}},"_embeddings":{"vec":[1,0]}}
+        },
+        .{ .key = "b", .value =
+        \\{"tenant":"two","content":{"uri":"b"},"metadata":{"embedding_spaces":{"vec":"recipe-v1"}},"_embeddings":{"vec":[0,1]}}
+        },
+        .{ .key = "missing", .value =
+        \\{"tenant":"one","metadata":{"embedding_spaces":{"vec":"recipe-v1"}},"_embeddings":{"vec":[0,1]}}
+        },
+        .{ .key = "z", .value =
+        \\{"tenant":"one","content":{"uri":"z"},"metadata":{"embedding_spaces":{"vec":"recipe-v1"}},"_embeddings":{"vec":[0.2,1]}}
+        },
+    }, .sync_level = .full_index });
+    const dense: types.DenseKnnQuery = .{ .vector = &.{ 0, 1 }, .k = 1 };
+    var req: types.SearchRequest = .{
+        .index_name = "vec",
+        .limit = 1,
+        .read_mode = .published,
+        .include_stored = false,
+        .filter_query_json =
+        \\{"bool":{"filter":[{"term":{"path":"/tenant","value":"one"}},{"exists":{"path":"/content/uri"}},{"term":{"path":"/metadata/embedding_spaces/vec","value":"recipe-v1"}}]}}
+        ,
+    };
+    try waitForDerivedReplayTarget(&db);
+    const before = db.core.nextDerivedSequence();
+    for ([_]bool{ false, true }) |profile| {
+        var output = (try db.trySnapshotDenseSearch(a, req, dense, profile)) orelse return error.MissingDenseQueryBundle;
+        defer output.result.deinit();
+        try std.testing.expectEqual(before, output.result.read_revision.?);
+        try std.testing.expectEqual(1, output.result.hits.len);
+        try std.testing.expectEqualStrings("z", output.result.hits[0].id);
+        try std.testing.expectEqualStrings(
+            \\{"type":"embeddings","external":true,"dimension":2,"distance_metric":"cosine","external_vector_space":"recipe-v1"}
+        , output.result.read_projection.?);
+    }
+    req.exclusion_query_json =
+        \\{"term":{"path":"/content/uri","value":"a"}}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "z", .value =
+        \\{"tenant":"one","content":{"uri":"z"},"metadata":{}}
+    }}, .sync_level = .full_index });
+    try waitForDerivedReplayTarget(&db);
+    req.read_mode = .at_least;
+    req.minimum_revision = db.core.nextDerivedSequence();
+    var latest = (try db.trySnapshotDenseSearch(a, req, dense, false)) orelse return error.MissingDenseQueryBundle;
+    defer latest.result.deinit();
+    try std.testing.expect(latest.result.read_revision.? > before);
+    try std.testing.expectEqual(0, latest.result.hits.len);
+    try std.testing.expect(latest.result.read_projection != null);
 }
 
 test "external vector compatibility declaration rejects missing and mismatched writer identity" {
@@ -206570,6 +207447,11 @@ test "db query capture per-index distances gate votes and grouped evidence befor
         defer alloc.free(body);
         var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
         defer parsed.deinit(alloc);
+        if (prefix.len == 1) {
+            var strict = parsed.req;
+            strict.read_mode = .published;
+            try std.testing.expectError(error.UnsupportedQueryRequest, db.search(alloc, strict));
+        }
         var result = try db.search(alloc, parsed.req);
         defer result.deinit();
         try std.testing.expectEqual(1, result.hits.len);

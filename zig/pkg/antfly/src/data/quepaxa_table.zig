@@ -1340,13 +1340,15 @@ pub const TableHost = struct {
     }
 
     pub fn forwardedResult(batch: anyerror!void) !?void {
-        batch catch |err| return switch (err) {
-            // Read repair and profile activation precede the caller's row.
-            // The mount wraps uncertainty from the row proposal separately.
-            error.TableNotMounted, error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.StorageReadTemporarilyUnavailable,
-            error.ConfigurationSealed, error.PreDispatchCatalogGenerationChanged => error.TopologyChanged,
-            error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion => error.InvalidBatchRequest,
-            else => err,
+        @import("statement_recovery.zig").mountedDelivery(batch) catch |err| {
+            return switch (err) {
+                // Read repair and profile activation precede the caller's row.
+                // The mount wraps uncertainty from the row proposal separately.
+                error.ReadUnavailable, error.StorageOwnerAdmissionPending, error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable => error.StorageReadTemporarilyUnavailable,
+                error.ConfigurationSealed, error.PreDispatchCatalogGenerationChanged => error.TopologyChanged,
+                error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion => error.InvalidBatchRequest,
+                else => err,
+            };
         };
         return {};
     }

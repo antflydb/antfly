@@ -7172,6 +7172,10 @@ pub const AntflyApiHandler = struct {
             error.Canceled => textResponse(ctx, 408, "request canceled"),
             error.DeadlineExceeded => textResponse(ctx, 504, "request deadline exceeded"),
             error.PreDecisionDeadlineExceeded => textResponse(ctx, 504, "request deadline exceeded"),
+            error.RaftBatchWriteOutcomeUnknown => blk: {
+                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_unknown_v1);
+                break :blk textResponse(ctx, 504, "transaction outcome unknown");
+            },
             error.TransactionPreDecisionOutcomeUnknown => textResponse(ctx, 504, "transaction outcome unknown"),
             error.RetainedEffectsFull => retainedPressureResponse(ctx, false),
             error.EnrichmentWaitCanceled,
@@ -7281,7 +7285,7 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing installation request");
         const installer = self.api_server.cfg.statement_install orelse return textResponse(ctx, 503, "installation unavailable");
         const ack = distributed_txn.installStatement(installer, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| {
-            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0)
+            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                 std.log.warn("statement installation deferred err={s}", .{@errorName(err)});
             switch (err) {
                 error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
@@ -18454,6 +18458,27 @@ test "internal transaction HTTP responses prove not-proposed only before decisio
         try std.testing.expectEqual(@as(u16, 503), response.status.code);
         try std.testing.expectEqualStrings("storage read temporarily unavailable", response.body.?);
         try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
+    }
+
+    inline for (.{
+        .{ error.DeadlineExceeded, 504 },
+        .{ error.RaftBatchWriteOutcomeUnknown, 504 },
+        .{ error.StorageReadTemporarilyUnavailable, 503 },
+        .{ error.Canceled, 408 },
+    }) |case| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/resolve");
+        defer request.deinit();
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, case[0], .resolve);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, case[1]), response.status.code);
+        try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
+        const outcome = response.headers.get(internal_batch_forwarding.outcome_header);
+        if (case[0] == error.RaftBatchWriteOutcomeUnknown)
+            try std.testing.expectEqualStrings(internal_batch_forwarding.outcome_unknown_v1, outcome.?)
+        else
+            try std.testing.expect(outcome == null);
     }
 
     var unavailable_request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn");

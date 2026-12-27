@@ -314,13 +314,6 @@ def fresh_roster(response, shards):
     return groups
 
 
-def check_activation_probes(probes):
-    # Never let eventual readiness erase an earlier user-visible failure.
-    assert probes["active"] and not (probes["http_503"] or probes["query_503"]), dict(
-        probes
-    )
-
-
 def test_pending_create_waits_for_statement_readiness():
     class Fixture:
         def __init__(self):
@@ -346,13 +339,6 @@ def test_pending_create_waits_for_statement_readiness():
         api, "events", response(202, status="committed_visibility_pending")
     )
     assert api.reads == 2 and result["statement_ready"] is True
-
-
-def test_activation_failure_survives_successful_probe():
-    check_activation_probes(Counter(legacy=1, active=1))
-    for failure in ("http_503", "query_503"):
-        with pytest.raises(AssertionError):
-            check_activation_probes(Counter([failure, "active"]))
 
 
 def test_activation_requires_a_complete_statement():
@@ -1989,8 +1975,7 @@ def hourly_config(shards, mode):
 @pytest.mark.parametrize(
     "mode,n,shards,rounds",
     [
-        # Query throughout owner-by-owner enrollment, without waiting
-        # between successful legacy probes or seeding a large table.
+        # Probe only once after CREATE, before the first mutation.
         *[
             pytest.param(
                 cadence,
@@ -2002,9 +1987,7 @@ def hourly_config(shards, mode):
                     reason="requires an isolated timeline qualification cluster",
                 ),
             )
-            # The seal failure happened before the first write, while
-            # polling every 250 ms. Exercise both that cadence and a tight
-            # loop, since frequent probes can keep a cold owner resident.
+            # A cold owner and a recently active owner must both serve reads.
             for cadence, width in (
                 ("activation_paced", 4),
                 ("activation", 4),
@@ -2026,7 +2009,7 @@ def hourly_config(shards, mode):
         ("indexed", 8192, 4, 40),
         ("plain", 32000, 1, 80),
         ("indexed", 32000, 1, 80),
-        # Fast #2164 gates for the isolated migration fixture. Select
+        # Fast #2164 gates for the isolated fresh timeline fixture. Select
         # [stress-small] or [stress-medium] with the same timeline and
         # retirement tracing settings as the sustained qualification run.
         # Keep the 120k release gate independent of the short profiles.
@@ -2145,86 +2128,43 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     initial_groups = None
     boundaries = []
     if qualified:
-        # Admission happens on the metadata maintenance worker. Wait for
-        # the actual reader proof before beginning the measured workload.
+        # CREATE (including a pending 202) has completed. A legacy reader
+        # or an unavailable first query is a qualification failure.
+        if mode == "activation_paced":
+            time.sleep(0.25)
         started = time.monotonic()
-        deadline = started + 90
-        probes = Counter()
-        first_unavailable = {}
-        while True:
-            response = api.s.post(
-                api.url + table + "/query",
-                json={
-                    "limit": 0,
-                    "count": True,
-                    "profile": True,
-                    "aggregations": {
-                        "h": {
-                            "type": "date_histogram",
-                            "field": "at",
-                            "calendar_interval": "hour",
-                            "min_doc_count": 1,
-                        }
-                    },
+        response = api.s.post(
+            api.url + table + "/query",
+            json={
+                "limit": 0,
+                "count": True,
+                "profile": True,
+                "aggregations": {
+                    "h": {
+                        "type": "date_histogram",
+                        "field": "at",
+                        "calendar_interval": "hour",
+                        "min_doc_count": 1,
+                    }
                 },
-                timeout=10,
-            )
-            if response.status_code >= 400:
-                print_admission_failure(api.debug_logs())
-                # Empty-table admission can fail before the write loop starts.
-                # Record the same bounded phase diagnostics before teardown.
-                report_failure_phases()
-            state, initial_groups = activation_observation(response, shards)
-            if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
-                assert state == "active", (state, response.text[:512])
-            probes[state] += 1
-            if state in ("http_503", "query_503") and state not in first_unavailable:
-                # This synthetic table is still empty. Capture only the first
-                # failure per layer before setup retries obscure its origin.
-                first_unavailable[state] = (
-                    round(time.monotonic() - started, 3),
-                    response.text[:512],
-                )
-                print(
-                    "hourly setup unavailable",
-                    state,
-                    first_unavailable[state],
-                    flush=True,
-                )
-            now = time.monotonic()
-            assert now < deadline, (
-                "timeline not active",
-                Counter(
-                    re.findall(
-                        r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
-                    )
-                ).most_common(8),
-                dict(probes),
-            )
-            if state == "active":
-                if probes["http_503"] or probes["query_503"]:
-                    # The diagnostic tail is correlated with setup only. It
-                    # may include background tasks, so report names separately
-                    # from the actual probe counts without assigning causality.
-                    names = re.findall(
-                        r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
-                    )
-                    print("hourly setup error names", Counter(names).most_common(8))
-                print(
-                    f"hourly activated shards={shards} seconds={now - started:.3f}"
-                    f" probes={dict(probes)}",
-                    flush=True,
-                )
-                path = api._server.data_log_path
-                if mode in ("activation", "activation_paced"):
-                    check_statement_admission(path, boundaries)
-                    check_activation_probes(probes)
-                    return
-                check_activation_probes(probes)
-                boundaries.append((path.stat().st_size, "seed"))
-                break
-            if mode != "activation" or state != "legacy":
-                time.sleep(min(0.25, deadline - now))
+            },
+            timeout=10,
+        )
+        try:
+            initial_groups = fresh_roster(response, shards)
+        except AssertionError:
+            print_admission_failure(api.debug_logs())
+            report_failure_phases()
+            raise
+        print(
+            f"hourly activated shards={shards} seconds={time.monotonic() - started:.3f}",
+            flush=True,
+        )
+        path = api._server.data_log_path
+        if mode in ("activation", "activation_paced"):
+            check_statement_admission(path, boundaries)
+            return
+        boundaries.append((path.stat().st_size, "seed"))
     hours, prefixes = hourly_fields()
     if mode == "empty_ranges":
         # A fresh shard has neither writes nor cached visibility metadata.
@@ -3237,7 +3177,7 @@ def sample_parked_worker(server):
 @pytest.mark.skipif(
     os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1"
     and os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") != "1",
-    reason="requires the traced local migration binary and ordered storage",
+    reason="requires the traced local fresh timeline binary and ordered storage",
 )
 def test_ordered_storage_managed_isolation(stateful_api):
     """A sleeping storage worker must not stall unrelated table progress."""
@@ -3270,24 +3210,8 @@ def test_ordered_storage_managed_isolation(stateful_api):
     for name in (parked, sibling):
         path = f"/tables/{name}"
         finish_create_table(api, name, api._request("POST", path, config))
-        deadline = time.monotonic() + 90
-        while True:
-            probe = api.s.post(
-                api.url + path + "/query",
-                json=query,
-                timeout=10,
-            )
-            state, roster = activation_observation(probe, 4)
-            if state == "active":
-                groups[name] = roster
-                break
-            # A migration build can still be serving legacy reads.
-            assert (
-                state == "legacy"
-                and os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh"
-            ), state
-            assert time.monotonic() < deadline, name
-            time.sleep(0.1)
+        probe = api.s.post(api.url + path + "/query", json=query, timeout=10)
+        groups[name] = fresh_roster(probe, 4)
 
     assert groups[parked].isdisjoint(groups[sibling])
     docs = {

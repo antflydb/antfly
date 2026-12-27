@@ -8566,6 +8566,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "published text query pins artifact source and parent scope",
             "published text query pins multiple chunks and parent scope",
             "published text query pins standalone multiple vector lists",
+            "statement repair publishes a replica local temporal generation",
+            "statement repair certifies an empty managed temporal generation",
+            "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",
+            "statement repair drops obsolete temporal recipes",
+            "cold algebraic schema reconciliation shares unchanged catalog",
+            "statement repair rejects mixed or unbound replica temporal recipes",
             "db query capture per-index distances gate votes and grouped evidence before fusion",
             "db lookup includes filtered relational fields from the logical row",
             "db lookup includes primary and derived fields from one pinned revision",
@@ -8634,13 +8640,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     db_test_mod.addImport("antfly_inference_execution_context", antfly_imports.inference_execution_context);
     db_test_mod.addImport("antfly_inference_work", antfly_imports.inference_work);
     db_test_mod.addImport("antfly_sparse_embedding", antfly_imports.sparse_embedding);
-    const transcribing_db_test_stub_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/testing/transcribing_stub.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    transcribing_db_test_stub_mod.addImport("httpx", httpx_mod);
-    db_test_mod.addImport("antfly_transcribing", transcribing_db_test_stub_mod);
+    // Catalog recovery can construct the same managed enrichment runtime as
+    // normal writes. Share its provider types and owned credential lifetime.
+    db_test_mod.addImport("antfly_transcribing", antfly_imports.transcribing);
     db_test_mod.addImport("vopr", vopr_mod);
 
     // Compile the query wire contract under its existing named module owner.

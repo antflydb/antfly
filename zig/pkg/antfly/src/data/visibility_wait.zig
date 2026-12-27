@@ -17,6 +17,21 @@
 const std = @import("std");
 const types = @import("antfly_local_sources").storage_db_types;
 const catalog = @import("../api/table_catalog.zig");
+const abi = @import("kernel_owner_abi");
+
+/// Bind the first sequence capture to the owner that proved the decision.
+/// Both calls borrow the same lease. Reading the binding only copies local
+/// metadata. Later slices are checked against the root stored in SyncTarget.
+pub fn waitSlice(owner: anytype, group: u64, table: []const u8, level: abi.SyncLevel, target: *abi.SyncTarget, expected_root: ?u128, cancellation: types.CancellationToken) !void {
+    if (target.captured == 0) {
+        if (expected_root) |root| {
+            try cancellation.check();
+            const timeline = try owner.timelineOwner(table, group);
+            if (root == 0 or timeline.binding.root != root) return error.StorageKernelOwnerStaleDescriptor;
+        }
+    }
+    try owner.waitForSyncTargetWithCancellation(table, level, target, cancellation);
+}
 
 pub const VisibilityWait = struct {
     clock: catalog.RoutingBudget,
@@ -25,6 +40,12 @@ pub const VisibilityWait = struct {
     pub fn waitOwner(self: *const VisibilityWait, owner: anytype, group: u64, table: []const u8, level: types.SyncLevel) !void {
         if (level == .propose or level == .write) return;
         owner.waitForCurrentSyncGroupLocalWithContext(group, table, level, self.requestContext()) catch |err| return self.classify(err);
+    }
+
+    pub fn waitAppliedOwner(self: *const VisibilityWait, owner: anytype, group: u64, table: []const u8, level: types.SyncLevel, expected_root: ?u128) !void {
+        if (level == .propose or level == .write) return;
+        const root = expected_root orelse return self.waitOwner(owner, group, table, level);
+        owner.waitForSyncGroupLocalAtRoot(group, table, level, self.requestContext(), root) catch |err| return self.classify(err);
     }
 
     pub fn token(self: *const VisibilityWait) types.CancellationToken {
@@ -58,6 +79,7 @@ pub const VisibilityWait = struct {
             error.StorageReadTemporarilyUnavailable,
             error.StorageBusy,
             error.StorageOwnerAdmissionPending,
+            error.StorageKernelOwnerStaleDescriptor,
             error.StorageKernelOwnerTransitionRequired,
             error.StorageKernelOwnerUnavailable,
             error.ResourceBudgetExceeded,
@@ -70,3 +92,51 @@ pub const VisibilityWait = struct {
         };
     }
 };
+
+test "retained read client search cohort binds the first projection wait to the terminal owner" {
+    const Owner = struct {
+        root: u128,
+        captures: usize = 0,
+        const Timeline = struct { binding: struct { root: u128 } };
+
+        pub fn timelineOwner(self: *@This(), table: []const u8, group: u64) !Timeline {
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(7, group);
+            return .{ .binding = .{ .root = self.root } };
+        }
+
+        pub fn waitForSyncTargetWithCancellation(self: *@This(), _: []const u8, level: abi.SyncLevel, target: ?*abi.SyncTarget, cancellation: types.CancellationToken) !void {
+            try cancellation.check();
+            try std.testing.expectEqual(abi.SyncLevel.full_index, level);
+            self.captures += 1;
+            target.?.captured = 1;
+            std.mem.writeInt(u128, &target.?.root_incarnation_le, self.root, .little);
+        }
+    };
+    const original: u128 = 41;
+    var lease = Owner{ .root = original };
+    var target: abi.SyncTarget = .{};
+    const wait = VisibilityWait{ .clock = .{}, .cancellation = .none };
+
+    // The replacement would report success immediately on its empty root.
+    // No target or replay budget may be captured there for the old receipt.
+    lease.root += 1;
+    const replacement = waitSlice(&lease, 7, "docs", .full_index, &target, original, wait.token());
+    if (replacement) |_| return error.MissingOwnerFence else |err| {
+        try std.testing.expectEqual(error.StorageKernelOwnerStaleDescriptor, err);
+        try std.testing.expectEqual(error.EnrichmentRetryInProgress, wait.classify(err));
+    }
+    try std.testing.expectEqual(0, lease.captures);
+    try std.testing.expectEqualDeep(abi.SyncTarget{}, target);
+
+    // Reacquiring the owner cannot give an expired request more time.
+    const expired = VisibilityWait{ .clock = .{ .deadline_ns = 0 }, .cancellation = .none };
+    try std.testing.expectError(error.Canceled, waitSlice(&lease, 7, "docs", .full_index, &target, lease.root, expired.token()));
+    try std.testing.expectEqual(error.EnrichmentWaitTimeout, expired.classify(error.Canceled));
+    try std.testing.expectEqual(0, lease.captures);
+
+    // A fresh proof on the replacement can start its own bounded wait.
+    try waitSlice(&lease, 7, "docs", .full_index, &target, lease.root, wait.token());
+    try std.testing.expectEqual(1, lease.captures);
+    try std.testing.expectEqual(lease.root, std.mem.readInt(u128, &target.root_incarnation_le, .little));
+}

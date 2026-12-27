@@ -990,6 +990,34 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectEqual(@as(u64, 0), try sink.appliedIndex(group_id));
     try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readBarrier(&sink, rng.random(), 1, 64));
     try std.testing.expectEqual(@as(u64, 1), try sink.appliedIndex(group_id));
+    // Validate the same pinned hash as a second entry is learned. Both
+    // writer admission failures must leave the durable cursor unchanged.
+    // Retrying the proof should apply the entry exactly once.
+    const Contended = struct {
+        inner: *antfly.quepaxa.Apply,
+        attempts: usize = 0,
+
+        pub fn appliedIndex(self: *const @This(), group: u64) !u64 {
+            return self.inner.appliedIndex(group);
+        }
+
+        pub fn applyEntry(self: *@This(), entry: anytype) !void {
+            self.attempts += 1;
+            switch (self.attempts) {
+                1 => return error.RaftApplyWriterUnavailable,
+                2 => return error.StorageOwnerAdmissionPending,
+                else => try self.inner.applyEntry(entry),
+            }
+        }
+    };
+    var contended: Contended = .{ .inner = &sink };
+    for (0..2) |_| {
+        try std.testing.expectError(error.ReadUnavailable, reader.validateRetainedPrefix(&contended, retained, rng.random(), 1, 64));
+        try std.testing.expectEqual(@as(u64, 1), try sink.appliedIndex(group_id));
+    }
+    try reader.validateRetainedPrefix(&contended, retained, rng.random(), 1, 64);
+    try std.testing.expectEqual(3, contended.attempts);
+    try std.testing.expectEqual(@as(u64, 2), try sink.appliedIndex(group_id));
     try std.testing.expectEqual(@as(u64, 2), try reader.readBarrier(&sink, rng.random(), 1, 64));
     const rows = try store.groupState(a, group_id);
     defer {
@@ -2873,27 +2901,34 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
         try std.testing.expectEqual(1, try peer.submitResult(1, "success", random.random(), 32, &restored, 0));
         try std.testing.expectError(error.IntentConflict, peer.submitResult(2, "reject", random.random(), 32, &restored, 0));
         // A lost reply can be resolved after recovery only from the exact
-        // checkpointed command. A busy peer must not delay that observation.
-        const late = try peer.tryCommandResult(1, 1, "success", &restored);
+        // checkpointed command. These two requests use explicit IDs.
+        const late = try peer.commandResult(1, 1, "success", &restored);
         try std.testing.expectEqual(1, try late.requireSuccess());
-        try std.testing.expectError(error.WrongApplicationResult, peer.tryCommandResult(1, 2, "success", &restored));
-        try std.testing.expectError(error.WrongApplicationResult, peer.tryCommandResult(1, 1, "different", &restored));
-        const rejected = try peer.tryCommandResult(2, 2, "reject", &restored);
+        try std.testing.expectError(error.WrongApplicationResult, peer.commandResult(1, 2, "success", &restored));
+        try std.testing.expectError(error.WrongApplicationResult, peer.commandResult(1, 1, "different", &restored));
+        const rejected = try peer.commandResult(2, 2, "reject", &restored);
         try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
-        {
-            try peer.mutex.lock(io);
-            defer peer.mutex.unlock(io);
-            try std.testing.expectError(error.ReadUnavailable, peer.tryCommandResult(1, 1, "success", &restored));
-        }
         const rejection = try restored.commandResult(group_id, 2, Log.digest(2, "reject"), try peer.log.prefixHash(2));
         try std.testing.expect(rejection.primary_effect_absent);
-        try std.testing.expectEqual(3, try peer.submitResult(3, "later", random.random(), 32, &restored, 1));
+        try std.testing.expectEqual(3, try peer.submitSlotBoundResultAfter(2, 73, "later", random.random(), 32, &restored, 1));
     }
     try Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer);
     try std.testing.expectEqual(3, app.installs);
     var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
     defer advanced.deinit();
     try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+    // A timed-out restore uses a slot-bound receipt. After reopening the
+    // journal, the slot, nonce and bytes must still agree. A busy peer
+    // cannot be queued behind when the original deadline has elapsed.
+    {
+        try peer.mutex.lock(io);
+        defer peer.mutex.unlock(io);
+        try std.testing.expectError(error.ReadUnavailable, peer.trySlotBoundCommandResult(3, 73, "later", &advanced));
+    }
+    const receipt = try peer.trySlotBoundCommandResult(3, 73, "later", &advanced);
+    try std.testing.expectEqual(3, try receipt.requireSuccess());
+    try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(3, 74, "later", &advanced));
+    try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(3, 73, "different", &advanced));
 }
 
 test "QuePaxa HTTP native snapshots resume installation against independently retained history" {

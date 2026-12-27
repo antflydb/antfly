@@ -460,82 +460,6 @@ pub const StatementProtocolObservation = struct {
     requires_mounted_split: bool = false,
 };
 
-pub const ActivationCandidate = struct { id: u64, target: system_catalog.Target };
-
-/// A bounded, restartable catalog walk. Cursors own only names and IDs.
-/// Names resolve afresh before prepare, so a concurrent rename, drop
-/// or namespace replacement cannot activate a different binding.
-pub const ActivationScan = struct {
-    pub const Position = struct {
-        id: u64 = 0,
-        bytes: [255]u8 = @splat(0),
-        len: usize = 0,
-
-        // Keep the original fixed-width projection for existing cursors.
-        // Only a long literal table name needs the optional suffix.
-        const head = system_catalog.max_name_bytes;
-        const Wire = struct {
-            id: u64,
-            bytes: [head]u8,
-            len: usize,
-            suffix: ?[255 - head]u8 = null,
-        };
-
-        pub fn jsonStringify(self: @This(), writer: anytype) !void {
-            const first = self.bytes[0..head].*;
-            if (self.len <= head) return writer.write(.{ .id = self.id, .bytes = first, .len = self.len });
-            try writer.write(Wire{ .id = self.id, .bytes = first, .len = self.len, .suffix = self.bytes[head..].* });
-        }
-
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-            const wire = try std.json.innerParse(Wire, allocator, source, options);
-            var pos: @This() = .{ .id = wire.id, .len = wire.len };
-            if (pos.len > pos.bytes.len or (pos.len > head) != (wire.suffix != null)) return error.UnexpectedToken;
-            pos.bytes[0..head].* = wire.bytes;
-            if (wire.suffix) |suffix| pos.bytes[head..].* = suffix;
-            return pos;
-        }
-
-        pub fn set(self: *@This(), resource: system_catalog.Resource) !void {
-            if (resource.kind == .table) try system_catalog.validateTableName(resource.name) else try system_catalog.validateName(resource.name);
-            self.bytes = @splat(0);
-            @memcpy(self.bytes[0..resource.name.len], resource.name);
-            self.len = resource.name.len;
-            self.id = resource.id;
-        }
-        pub fn name(self: *const @This()) []const u8 {
-            return self.bytes[0..self.len];
-        }
-        pub fn after(self: *const @This()) ?[]const u8 {
-            return if (self.len == 0) null else self.name();
-        }
-    };
-
-    database: Position = .{},
-    namespace: Position = .{},
-    table: Position = .{},
-    advance_database: bool = true,
-    advance_namespace: bool = true,
-
-    pub fn validate(self: *const ActivationScan) !void {
-        inline for (.{ self.database, self.namespace, self.table }, 0..) |pos, i| {
-            if (pos.len > pos.bytes.len or (pos.id == 0) != (pos.len == 0)) return error.InvalidCatalogName;
-            if (pos.len != 0) {
-                if (i == 2) try system_catalog.validateTableName(pos.name()) else try system_catalog.validateName(pos.name());
-            }
-        }
-    }
-
-    pub fn candidate(self: *const ActivationScan) !ActivationCandidate {
-        try self.validate();
-        if (self.database.id == 0 or self.namespace.id == 0 or self.table.id == 0 or self.advance_namespace or self.advance_database)
-            return error.InvalidCatalogName;
-        return .{ .id = self.table.id, .target = .{ .database = self.database.name(), .namespace = self.namespace.name(), .table = self.table.name() } };
-    }
-};
-
-pub const ActivationScanPage = struct { scan: ActivationScan, found: bool };
-
 pub const PendingStatementPage = struct { after: u64, table: ?u64 };
 
 /// Read-only discovery for a pending activated split. Placement comes
@@ -822,7 +746,6 @@ pub const CatalogProjectionRequest = union(enum) {
     has_index_alias_lifecycle_state: void,
     statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
     statement_frontier: u64,
-    statement_activation_page: struct { prefix: ?[]const u8, scan: ActivationScan },
     statement_fresh_page: u64,
     statement_pending_page: u64,
     statement_split_page: u64,

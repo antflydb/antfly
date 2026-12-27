@@ -14955,6 +14955,20 @@ fn singleFieldString(value: std.json.Value, value_key: []const u8) !FieldString 
     return .{ .field = entry.key_ptr.*, .value = entry.value_ptr.string };
 }
 
+/// A vector residual may check stored fields in the pinned primary.
+/// Role-bearing predicates need their original index semantics and value
+/// searches require a separately admitted verification budget.
+pub fn prepareVectorRowPredicate(alloc: Allocator, json: []const u8) !graph_exec.PreparedPatternFilter {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const tree = try graph_exec.parsePatternJsonLeaky(scratch.allocator(), json);
+    if (patternFilterValueHasRole(tree)) return error.UnsupportedQueryRequest;
+    var result = try graph_exec.PreparedPatternFilter.initValue(alloc, tree);
+    errdefer result.deinit();
+    if (result.compiled.hasLogicalValues()) return error.UnsupportedQueryRequest;
+    return result;
+}
+
 fn patternFilterValueHasRole(value: std.json.Value) bool {
     return switch (value) {
         .object => |object| {

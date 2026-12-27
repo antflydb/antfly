@@ -24,13 +24,13 @@ from types import SimpleNamespace
 import pytest
 import requests
 import test_backup_restore as backup
-from test_hourly_statement import activated_read, histogram_errors
+from test_hourly_statement import activated_read, fresh_roster, histogram_errors
 
 replicated_cluster = backup.three_by_three_backup_cluster
 
 
 def activation_errors(cluster):
-    # A pending migration and a completed migration with unavailable
+    # A pending activation and a completed activation with unavailable
     # readers need different investigations. Keep only error classes.
     counts = Counter()
     for path in cluster.metadata_log_paths + cluster.data_log_paths:
@@ -162,22 +162,8 @@ def test_hourly_owner_replacement(replicated_cluster):
         print("hourly replicated", flush=True)
         urls = [u + table for u in cluster.data_api_urls]
         activation_started = time.monotonic()
-        deadline = activation_started + 90
-        while True:
-            response = s.post(urls[0] + "/query", json=query, timeout=10)
-            state = activated_read(response, len(groups))
-            if state == "active":
-                break
-            pending = (
-                {"http_503", "query_503"}
-                if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh"
-                else {"legacy"}
-            )
-            assert state in pending and time.monotonic() < deadline, (
-                state,
-                activation_errors(cluster),
-            )
-            time.sleep(0.5)
+        response = s.post(urls[0] + "/query", json=query, timeout=10)
+        assert fresh_roster(response, len(groups)) == groups
         print(
             f"hourly activated elapsed_s={time.monotonic() - activation_started:.3f}",
             flush=True,
@@ -226,12 +212,10 @@ def test_hourly_owner_replacement(replicated_cluster):
             )
             return token
 
-        # A recovery-only replacement must serve the installed timeline even
-        # though it cannot nominate a new migration. Keep both survivors on
-        # the migration build and reuse each victim's original Raft directory.
+        # Reuse the victim's Raft directory. A recovery-only replacement
+        # must serve the timeline installed by the fresh CREATE build.
         recover = os.getenv("ANTFLY_HOURLY_RECOVER_BIN")
         if recover:
-            assert os.environ["ANTFLY_HOURLY_ACTIVATION_SCAN"] == "migrate"
             assert os.path.isabs(recover) and os.access(recover, os.X_OK)
             for prefix in (
                 cluster.data_command_prefix,
@@ -322,7 +306,7 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
     source = {}
     urls = [url + table for url in cluster.data_api_urls]
 
-    def read(session, node, hour, *, activating=False, minimum=None):
+    def read(session, node, hour, *, restoring=False, minimum=None):
         body = dict(query)
         if minimum:
             body["consistency"] = {
@@ -332,7 +316,7 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
         deadline = time.monotonic() + 90
         while True:
             reply = session.post(urls[node] + "/query", json=body, timeout=30)
-            if activating and os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
+            if restoring:
                 state = activated_read(reply, 3)
                 if state != "active":
                     assert (
@@ -348,13 +332,8 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
             data = reply.json()
             row = data.get("responses", [data])[0]
             status = row.get("status", reply.status_code)
-            if status == 200 and row.get("profile", {}).get("statement_read_time"):
-                break
-            assert activating and status == 200 and time.monotonic() < deadline, (
-                status,
-                activation_errors(cluster),
-            )
-            time.sleep(0.25)
+            assert status == 200 and row.get("profile", {}).get("statement_read_time")
+            break
         token = row["revision_token"]
         assert token.startswith("rev3_")
         assert len({item["group_id"] for item in row["shard_reads"]}) == 3
@@ -377,7 +356,7 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
 
     def seed(cluster, session, table_name, docs):
         assert table_name == name
-        read(session, 0, None, activating=True)
+        read(session, 0, None)
         for doc in docs.values():
             doc["at"] = first
         source["docs"] = docs
@@ -390,7 +369,7 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
     )
     with requests.Session() as session:
         session.headers["Connection"] = "close"
-        fresh = read(session, 2, first, activating=True)
+        fresh = read(session, 2, first, restoring=True)
         assert fresh != source["token"]
         # Even a byte-identical restore under the same public name is a new
         # history. The old lower bound cannot authorize any rows or buckets.
@@ -405,27 +384,30 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
             ),
             timeout=30,
         )
-        # Request validation may reject a foreign timeline before query dispatch.
-        if not (
-            stale.status_code == 400 and stale.text.strip() == "invalid query request"
-        ):
-            result = stale.json()
-            row = result.get("responses", [result])[0]
-            assert row.get("status", stale.status_code) in (400, 409, 422), stale.text[
-                :256
-            ]
-            assert not row.get("aggregations") and not row.get("hits")
+        assert_foreign_timeline_rejected(stale)
         write(session, 1, {k: dict(v, at=second) for k, v in source["docs"].items()})
         for node in range(3):
             read(session, node, second, minimum=fresh)
 
 
+def assert_foreign_timeline_rejected(response):
+    # Request validation may reject a foreign timeline before dispatch.
+    if response.status_code == 400 and response.text.strip() == "invalid query request":
+        return
+    payload = response.json()
+    row = payload.get("responses", [payload])[0]
+    assert row.get("status", response.status_code) in (400, 409, 422), response.text[
+        :256
+    ]
+    assert not row.get("aggregations") and not row.get("hits")
+
+
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") not in {"1", "migrate"},
-    reason="requires an isolated hourly_* or automatic migration build",
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires an isolated fresh timeline build",
 )
 def test_hourly_catalog_activation(replicated_cluster):
-    """A scan must wrap, honor the public prefix and isolate revision tokens."""
+    """CREATE activates every eligible table regardless of its name or catalog order."""
     cluster = replicated_cluster
     assert cluster.host == "127.0.0.1"
     with requests.Session() as session:
@@ -433,56 +415,36 @@ def test_hourly_catalog_activation(replicated_cluster):
 
         def create(name):
             config, path, query = hourly_fixture(name)
-            config["num_shards"] = 1
+            config["num_shards"] = 2
             backup._create_cluster_table_when_admitted(cluster, session, name, config)
             deadline = time.monotonic() + 90
-            while not cluster.fully_replicated_topology(name, shard_count=1):
+            while not (
+                topology := cluster.fully_replicated_topology(name, shard_count=2)
+            ):
                 assert time.monotonic() < deadline, name
                 time.sleep(0.5)
-            return cluster.data_api_urls[0] + path, query
+            _, groups = topology
+            return cluster.data_api_urls[0] + path + "/query", query, groups
 
-        def read(table, *, activated, enrolling=True):
-            url, query = table
-            deadline = time.monotonic() + 90
-            while True:
-                response = session.post(url + "/query", json=query, timeout=15)
-                assert response.status_code == 200, response.text[:256]
-                payload = response.json()
-                result = payload.get("responses", [payload])[0]
-                assert result["status"] == 200, result
-                if result.get("profile", {}).get("statement_read_time"):
-                    assert activated, result
-                    assert result["revision_token"].startswith("rev3_")
-                    return result["revision_token"]
-                if not activated:
-                    return None
-                assert enrolling, (
-                    response.status_code,
-                    result,
-                    activation_errors(cluster),
-                )
-                assert time.monotonic() < deadline, activation_errors(cluster)
-                time.sleep(0.25)
+        def read(table):
+            url, query, groups = table
+            response = session.post(url, json=query, timeout=15)
+            assert fresh_roster(response, len(groups)) == groups
+            payload = response.json()
+            return payload.get("responses", [payload])[0]["revision_token"]
 
-        migrate = os.environ["ANTFLY_HOURLY_ACTIVATION_SCAN"] == "migrate"
         control = create("control_hourly")
+        control_token = read(control)
         last = create("hourly_zeta")
-        first_token = read(last, activated=True)
-        # Insert behind the scan cursor after the first activation.
+        first_token = read(last)
         earlier = create("hourly_alpha")
-        assert read(earlier, activated=True) != first_token
-        control_token = read(control, activated=migrate)
-        if migrate:
-            assert control_token and control_token != first_token
-        url, query = earlier
+        assert len({control_token, first_token, read(earlier)}) == 3
+        url, query, _ = earlier
         wrong = dict(
             query,
             consistency={"mode": "at_least", "minimum_revision_token": first_token},
         )
-        response = session.post(url + "/query", json=wrong, timeout=15)
-        assert response.status_code in (400, 409, 422), response.text[:256]
-        # Once the first table is serving, sibling activation and a rejected
-        # foreign token must not introduce a new availability window.
-        read(last, activated=True, enrolling=False)
-        read(earlier, activated=True, enrolling=False)
-        read(control, activated=migrate, enrolling=False)
+        assert_foreign_timeline_rejected(session.post(url, json=wrong, timeout=15))
+        # Sibling CREATE and a rejected token must leave all tables readable.
+        for table in (last, earlier, control):
+            read(table)

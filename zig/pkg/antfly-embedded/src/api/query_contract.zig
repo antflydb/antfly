@@ -3703,6 +3703,50 @@ test "api query contract published consistency checks activity before projection
     try std.testing.expectEqual(0, probe.starts);
 }
 
+test "api query contract published consistency identifies the physical vector index locally and per shard" {
+    const a = std.testing.allocator;
+    const projection =
+        \\{"type":"embeddings","external":true,"dimension":2,"distance_metric":"cosine","external_vector_space":"r1"}
+    ;
+    const lanes = [_]db_mod.types.NamedDenseQuery{
+        .{ .name = "images", .index_name = "image_v2", .query = .{ .vector = &.{ 0, 1 } } },
+        .{ .name = "more", .index_name = "other", .query = .{ .vector = &.{ 1, 0 } } },
+    };
+    try std.testing.expect(observedIndexName(.{ .dense_queries = &lanes }) == null);
+    for ([_]bool{ false, true }) |distributed| {
+        var result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0, .read_projection = try a.dupe(u8, projection) };
+        defer result.deinit();
+        var meta: QueryResponseMeta = .{ .revision_table_id = 17 };
+        defer meta.deinit(a);
+        if (distributed) {
+            meta.shard_count = 2;
+            meta.shard_reads = try a.dupe(QueryResponseMeta.ShardRead, &.{
+                .{ .group_id = 1, .read_revision = 3, .target_revision = 4 },
+                .{ .group_id = 2, .read_revision = 9, .target_revision = 9 },
+            });
+        } else {
+            result.read_revision = 3;
+            result.target_revision = 4;
+        }
+        var response = try encodeQueryResponses(a, "docs", .{
+            .read_mode = .published,
+            .dense_queries = lanes[0..1],
+            .full_text = .{ .match_all = {} },
+        }, meta, result);
+        defer response.deinit(a);
+        var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+        defer body.deinit();
+        const entries = body.value.object.get("responses").?.array.items;
+        const reads = if (distributed) entries[0].object.get("shard_reads").?.array.items else entries;
+        try std.testing.expectEqual(@as(usize, if (distributed) 2 else 1), reads.len);
+        for (reads) |entry| {
+            const observation = entry.object.get("consistency").?.object;
+            try std.testing.expectEqualStrings("image_v2", observation.get("index").?.string);
+            try std.testing.expectEqualStrings("r1", observation.get("config").?.object.get("external_vector_space").?.string);
+        }
+    }
+}
+
 test "api query contract published consistency reports independent shard revisions" {
     const a = std.testing.allocator;
     const reads = try a.dupe(QueryResponseMeta.ShardRead, &.{
@@ -5393,6 +5437,15 @@ const Revision = struct {
     }
 };
 
+fn observedIndexName(req: db_mod.types.SearchRequest) ?[]const u8 {
+    if (req.full_text_queries.len == 1) return req.full_text_queries[0].index_name;
+    if (req.dense_queries.len == 1 and req.dense == null and req.sparse_queries.len == 0 and req.sparse == null and
+        req.full_text_queries.len == 0 and (req.full_text == null or req.full_text.? == .match_all) and req.query == .match_all and
+        req.graph_retrievers.len == 0)
+        return req.dense_queries[0].index_name;
+    return req.index_name;
+}
+
 fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, meta: QueryResponseMeta, result: db_mod.types.SearchResult) !?[]const metadata_openapi.SearchShardRead {
     if (meta.shard_reads.len == 0) return null;
     const mode = req.read_mode orelse .published;
@@ -5418,7 +5471,7 @@ fn observedShardReads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, met
     // The coordinator checks projection agreement before releasing the
     // participant results. Share the parsed descriptor in the response arena.
     const config = if (result.read_projection) |raw| try takeOpenApiObjectMap(a, try ant_json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) else null;
-    const index = if (req.full_text_queries.len == 1) req.full_text_queries[0].index_name else req.index_name;
+    const index = observedIndexName(req);
     for (meta.shard_reads, reads) |proof, *read| {
         if (proof.group_id == 0 or proof.read_revision > proof.target_revision or
             (try groups.getOrPut(a, proof.group_id)).found_existing) return error.InvalidQueryRequest;
@@ -5444,7 +5497,7 @@ fn observedRead(a: std.mem.Allocator, req: db_mod.types.SearchRequest, result: d
         (result.read_domain == null or !std.meta.eql(req.minimum_revision_domain, result.read_domain))) return error.InvalidQueryRequest;
     if (revision < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
     const config = if (result.read_projection) |raw| try takeOpenApiObjectMap(a, try ant_json.parseFromSliceLeaky(std.json.Value, a, raw, .{})) else null;
-    return .{ .mode = @tagName(mode), .read_revision = revision, .index = if (req.full_text_queries.len == 1) req.full_text_queries[0].index_name else req.index_name, .config = config };
+    return .{ .mode = @tagName(mode), .read_revision = revision, .index = observedIndexName(req), .config = config };
 }
 
 pub fn encodeQueryResponsesWithDelivery(

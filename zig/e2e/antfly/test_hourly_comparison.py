@@ -2104,7 +2104,7 @@ def test_control_rejects_torn_bins_and_wrong_mode():
 def test_hourly_comparison(stateful_api):
     api = stateful_api
     arm = os.environ["ANTFLY_COMPARISON_ARM"]
-    assert arm in ("upstream", "v03", "off", "migrate", "fresh")
+    assert arm in ("upstream", "v03", "off", "fresh")
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
@@ -2117,7 +2117,7 @@ def test_hourly_comparison(stateful_api):
     }[os.environ["ANTFLY_COMPARISON_SIZE"]]
     hours, prefixes = hourly_fields()
     expected = Counter({h: rows // 24 for h in hours})
-    active = arm in ("migrate", "fresh")
+    active = arm == "fresh"
     api.s.headers["Connection"] = "keep-alive"
     require_disk_headroom(api._server.root)
     enroll_local_owner(api)
@@ -2146,36 +2146,19 @@ def test_hourly_comparison(stateful_api):
     url = api.url + table + "/query"
     startup_failure = None
     initial_groups = None
-    pending_reads = Counter()
-    deadline = time.monotonic() + 90
-    while True:
-        response = api.s.post(
-            url, json=hourly_query(hours, "h", 0, False, False), timeout=10
-        )
-        # A legacy server may lack an empty-shard query path. Preserve
-        # that failure without repeating the query. Separate the measured
-        # traffic on populated shards from this setup diagnostic.
-        if not active and response.status_code == 404:
-            startup_failure = "empty_query_404"
-            print(startup_failure, flush=True)
-            break
-        if response.status_code not in (200, 503):
-            pytest.fail(
-                f"activation HTTP {response.status_code}: {response.text[:512]}"
-            )
+    response = api.s.post(
+        url, json=hourly_query(hours, "h", 0, False, False), timeout=10
+    )
+    # A legacy server may lack an empty-shard query path. Record it as a
+    # setup failure, independently of the measured populated-shard queries.
+    if not active and response.status_code == 404:
+        startup_failure = "empty_query_404"
+        print(startup_failure, flush=True)
+    else:
         state, initial_groups = activation_observation(response, shards)
-        if state == ("active" if active else "legacy"):
-            break
-        # A completed fresh CREATE owes a serving reader on the first
-        # request. Only historical migration controls can start on legacy.
-        assert arm == "migrate" and state == "legacy" and time.monotonic() < deadline, (
-            state,
-            response.text[:512],
-        )
-        time.sleep(0.25)
-
+        assert state == ("active" if active else "legacy"), (state, response.text[:512])
     activation_ms = round((time.monotonic() - started) * 1000)
-    print(f"activation after {activation_ms} ms, pending {pending_reads}", flush=True)
+    print(f"activation after {activation_ms} ms", flush=True)
 
     sync = os.getenv("ANTFLY_COMPARISON_SYNC", "full_index")
     assert sync in ("write", "full_index")
@@ -2585,7 +2568,6 @@ def test_hourly_comparison(stateful_api):
         startup_failure=startup_failure,
         visibility_ms=ready_ms,
         activation_ms=activation_ms,
-        pending_reads=dict(pending_reads),
         catalog_misses=missing,
         stopped=stopped,
         admission=admission_evidence(api._server.data_log_path),

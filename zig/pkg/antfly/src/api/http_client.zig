@@ -5961,13 +5961,16 @@ pub const ApiHttpClient = struct {
             .cancellation = cancellation,
         });
         defer resp.deinit(self.alloc);
-        if (unsupported_route) if (resp.header(internal_batch_forwarding.outcome_header)) |outcome| {
+        const resolving = std.mem.eql(u8, suffix_name, routes.Routes.txn_resolve_suffix);
+        if (unsupported_route or resolving) if (resp.header(internal_batch_forwarding.outcome_header)) |outcome| {
             if (std.mem.eql(u8, outcome, internal_batch_forwarding.outcome_unknown_v1)) return error.RaftBatchWriteOutcomeUnknown;
         };
-        // Preserve a participant's explicit decision deadline. A generic
-        // gateway 504 is not evidence about the participant's state.
-        if (resp.status == 504 and std.mem.eql(u8, suffix_name, routes.Routes.txn_resolve_suffix) and
-            std.mem.eql(u8, resp.body, "request deadline exceeded")) return error.DeadlineExceeded;
+        // A gateway timeout alone says nothing about participant state.
+        if (resolving) {
+            if (resp.status == 504 and std.mem.eql(u8, resp.body, "request deadline exceeded")) return error.DeadlineExceeded;
+            if (resp.status == 408 and std.mem.eql(u8, resp.body, "request canceled")) return error.Canceled;
+            if (resp.status == 503 and std.mem.eql(u8, resp.body, "storage read temporarily unavailable")) return error.StorageReadTemporarilyUnavailable;
+        }
         switch (resp.status) {
             200 => return .{},
             202 => {
@@ -9334,6 +9337,8 @@ fn consumerTests() type {
         test "api http client transports txn resolve cancellation and visibility reason" {
             const ResolveExecutor = struct {
                 body: []const u8,
+                status: u16 = 202,
+                unknown: bool = false,
                 expected_timeout_ms: ?u32 = null,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
@@ -9344,7 +9349,10 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expect(req.cancellation != null);
                     try std.testing.expectEqual(self.expected_timeout_ms, req.timeout_ms);
-                    return .{ .status = 202, .body = try alloc.dupe(u8, self.body) };
+                    if (self.unknown) return @import("http_route_helpers.zig").textResponseWithHeaders(alloc, self.status, self.body, &.{
+                        .{ .name = internal_batch_forwarding.outcome_header, .value = internal_batch_forwarding.outcome_unknown_v1 },
+                    });
+                    return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
                 }
             };
 
@@ -9365,6 +9373,16 @@ fn consumerTests() type {
                 error.EnrichmentWorkerFailed,
                 client.fetchGroupTxnResolveWithControlAndTimeout("http://127.0.0.1:1", 7, "docs", "{}", 137, &cancellation),
             );
+            inline for (.{
+                .{ 504, "request deadline exceeded", false, error.DeadlineExceeded },
+                .{ 504, "transaction outcome unknown", true, error.RaftBatchWriteOutcomeUnknown },
+                .{ 504, "gateway timeout", false, error.UnexpectedHttpStatus },
+                .{ 408, "request canceled", false, error.Canceled },
+                .{ 503, "storage read temporarily unavailable", false, error.StorageReadTemporarilyUnavailable },
+            }) |case| {
+                executor = .{ .status = case[0], .body = case[1], .unknown = case[2] };
+                try std.testing.expectError(case[3], client.fetchGroupTxnResolveWithControl("http://127.0.0.1:1", 7, "docs", "{}", &cancellation));
+            }
         }
 
         test "api http client preserves transaction size admission failures" {

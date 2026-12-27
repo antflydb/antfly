@@ -1887,7 +1887,14 @@ pub fn Peer(comptime Log: type) type {
                 }
             };
             var capture: Capture = .{ .log = self.log, .expected = expected };
-            _ = try self.readSnapshot(sink, random, max_entries, max_rounds, &capture);
+            // A fresh quorum may force application of a newer entry. A
+            // busy writer cannot certify the prefix yet. Leave the old pin
+            // in place for the caller's bounded authority check, without
+            // restarting the operation or treating contention as a new owner.
+            _ = self.readSnapshot(sink, random, max_entries, max_rounds, &capture) catch |err| switch (err) {
+                error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return error.ReadUnavailable,
+                else => return err,
+            };
         }
 
         const ReadRepair = struct {

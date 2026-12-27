@@ -760,6 +760,17 @@ test "retained read client search cohort intersects native primary pins after co
             return self.sample;
         }
     };
+    const Confirmation = struct {
+        latest: Peer,
+        reads: usize = 0,
+        failed: ?anyerror = null,
+
+        pub fn readCurrent(self: *@This(), group: u64, requested: tx.TxnId) !ordered.ParticipantProbe {
+            self.reads += 1;
+            if (self.failed) |err| return err;
+            return self.latest.read(group, requested);
+        }
+    };
     var replies: [2]ordered.ParticipantProbe = undefined;
     for (&replies, votes, 0..) |*reply, vote, i| {
         reply.* = .{ .phase = .prepared, .count = 2, .ordinal = @intCast(i), .timestamp = 100 };
@@ -826,6 +837,31 @@ test "retained read client search cohort intersects native primary pins after co
         defer decoded.deinit(a);
         try std.testing.expect(decoded.rows == null and decoded.committed_participant);
         for (0..2) |_| try ordered.apply(a, &right, idle_target, .{ .term = 6, .index = 113 }, delivery, false);
+        // A foreground collector read the prepared follower and the durable
+        // coordinator. Recovery applied the delivery before the collector
+        // refreshed its prefix. Only an independent proof may suppress append.
+        var resolved = peer.sample;
+        resolved.ordinal = 1;
+        var confirmation = Confirmation{ .latest = .{ .expected = id, .sample = resolved } };
+        const confirm = ordered.confirmReplay;
+        try std.testing.expect(!try confirm(a, idle_target.table, ids[1], resolve_request, replies[1], null, &confirmation));
+        try std.testing.expectEqual(0, confirmation.reads);
+        try std.testing.expect(try confirm(a, idle_target.table, ids[1], resolve_request, resolved, &follower_plan, &confirmation));
+        try std.testing.expectEqual(1, confirmation.reads);
+        confirmation.failed = error.Canceled;
+        try std.testing.expectError(error.Canceled, confirm(a, idle_target.table, ids[1], resolve_request, resolved, &follower_plan, &confirmation));
+        confirmation.failed = null;
+        confirmation.latest.sample = replies[1];
+        try std.testing.expectError(error.ReadUnavailable, confirm(a, idle_target.table, ids[1], resolve_request, resolved, &follower_plan, &confirmation));
+        confirmation.latest.sample = resolved;
+        confirmation.latest.sample.groups[0] += 100;
+        try std.testing.expectError(error.InvalidTimelineDecision, confirm(a, idle_target.table, ids[1], resolve_request, resolved, &follower_plan, &confirmation));
+        confirmation.latest.sample = resolved;
+        confirmation.latest.sample.logical = @splat(9);
+        try std.testing.expectError(error.DecisionConflict, confirm(a, idle_target.table, ids[1], resolve_request, resolved, &follower_plan, &confirmation));
+        confirmation.latest.sample = resolved;
+        confirmation.latest.sample.timestamp += 1;
+        try std.testing.expectError(error.DecisionConflict, confirm(a, idle_target.table, ids[1], resolve_request, resolved, &follower_plan, &confirmation));
         decisions[1].route = .{ .roster = &wrong, .ordinal = 1 };
         try std.testing.expectError(error.InvalidTimelineDecision, right.resolveTimelineDecision(recovered.id, recovered.resolutionTimestamp(), decisions[1]));
     }
@@ -980,11 +1016,45 @@ test "retained read client search cohort intersects native primary pins after co
         pending_seal.certified = 0;
         try std.testing.expect(!ordered.needsReplayConfirmation(a, target.table, ids[0], seal_retry, pending_seal));
         try std.testing.expect(try ordered.terminalReplay(a, target.table, ids[0], seal_retry, coordinator_sample));
+        var confirmation = Confirmation{ .latest = .{ .expected = terminal.id, .sample = coordinator_sample } };
+        try std.testing.expect(try ordered.confirmReplay(a, target.table, ids[0], seal_retry, coordinator_sample, &sealing, &confirmation));
+        confirmation.latest.sample = pending_seal;
+        try std.testing.expectError(error.ReadUnavailable, ordered.confirmReplay(a, target.table, ids[0], seal_retry, coordinator_sample, &sealing, &confirmation));
         const retire_retry = db_mod.types.BatchRequest{ .transaction = .{ .acknowledge_many = .{ .txn_id = terminal.id, .participants = &roster } } };
         try std.testing.expect(ordered.needsReplayConfirmation(a, target.table, ids[0], retire_retry, pending_seal));
         try std.testing.expect(!ordered.needsReplayConfirmation(a, target.table, ids[1], retire_retry, after_release));
         try std.testing.expect(!ordered.needsReplayConfirmation(a, target.table, ids[0], retire_retry, coordinator_sample));
         try std.testing.expect(!try ordered.terminalReplay(a, target.table, ids[0], retire_retry, coordinator_sample));
+        {
+            // Sampled before the seal, but the follower already retired
+            // while we were reading it. Neither an unchanged coordinator
+            // nor a retired follower alone can prove the local operation.
+            const check_completion = ordered.DecisionPlan.completionOrReplay;
+            var ahead = after_release;
+            ahead.retired = 1;
+            const retired_peer = Peer{ .expected = terminal.id, .sample = ahead };
+            var local_receipt = Confirmation{ .latest = prior };
+            local_receipt.latest.sample = pending_seal;
+            try std.testing.expectError(error.ReadUnavailable, check_completion(a, target.table, ids[0], seal_retry, pending_seal, retired_peer, &local_receipt));
+            local_receipt.latest.sample = coordinator_sample;
+            try std.testing.expect(try check_completion(a, target.table, ids[0], seal_retry, pending_seal, retired_peer, &local_receipt) == null);
+            try std.testing.expectEqual(2, local_receipt.reads);
+            local_receipt.latest.sample.timestamp += 1;
+            try std.testing.expectError(error.InvalidTimelineDecision, check_completion(a, target.table, ids[0], seal_retry, pending_seal, retired_peer, &local_receipt));
+            local_receipt.failed = error.Canceled;
+            try std.testing.expectError(error.Canceled, check_completion(a, target.table, ids[0], seal_retry, pending_seal, retired_peer, &local_receipt));
+
+            // The opposite race sees a retired coordinator during follower
+            // delivery. Never upgrade an incomplete roster to a receipt.
+            var done = coordinator_sample;
+            done.retired = 1;
+            const retired_owner = Peer{ .expected = terminal.id, .sample = done };
+            var follower_receipt = Confirmation{ .latest = retired_peer };
+            try std.testing.expectError(error.IncompleteDelivery, check_completion(a, target.table, ids[1], retire_retry, after_release, prior, &follower_receipt));
+            try std.testing.expectEqual(0, follower_receipt.reads);
+            try std.testing.expect(try check_completion(a, target.table, ids[1], retire_retry, after_release, retired_owner, &follower_receipt) == null);
+            try std.testing.expectEqual(1, follower_receipt.reads);
+        }
         var mixed_retry = seal_retry;
         mixed_retry.deletes = &.{"outside-transaction"};
         try std.testing.expect(ordered.needsReplayConfirmation(a, target.table, ids[0], mixed_retry, coordinator_sample));
@@ -2011,36 +2081,22 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         reduce.aggregations_json =
             \\{"total":{"type":"sum","field":"n"}}
         ;
-        const catalog = @import("table_catalog.zig");
-        const records = @import("../metadata/table_manager.zig");
-        var tables = [_]records.TableRecord{.{ .table_id = 7, .name = "docs" }};
-        var ranges = [_]records.RangeRecord{
-            .{ .table_id = 7, .group_id = 21, .start_key = "", .end_key = "x" },
-            .{ .table_id = 7, .group_id = 34, .start_key = "x" },
-        };
-        const generation = try catalog.RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .catalog_revision = 1, .tables = &tables, .ranges = &ranges }, .{});
-        var session = generation.session(alloc, coordinator.catalog, true);
-        defer session.deinit();
-        {
-            generation.retain();
-            var earlier = generation.session(alloc, coordinator.catalog, true);
-            defer earlier.deinit();
-            var warm = try Owner.acquireAt(&coordinator, alloc, shard, false, earlier.rankedFrontier(7));
-            warm.deinit();
-        }
-        try std.testing.expect(routes.publishedRankedFrontier(&session, 7, shard, .read_index) == null);
+        try std.testing.expect(!routes.permitsPublishedCut(shard, .read_index));
         var published = shard;
         published.read_mode = .published;
-        const frontier = routes.publishedRankedFrontier(&session, 7, published, .read_index) orelse return error.MissingFrontier;
-        try std.testing.expect(frontier == routes.publishedRankedFrontier(&session, 7, shard, .stale).?);
+        try std.testing.expect(routes.permitsPublishedCut(published, .read_index));
+        try std.testing.expect(routes.permitsPublishedCut(shard, .stale));
         var barrier = published;
         barrier.read_mode = .at_least;
         barrier.minimum_revision = 2;
-        try std.testing.expect(routes.publishedRankedFrontier(&session, 7, barrier, .stale) == null);
+        try std.testing.expect(!routes.permitsPublishedCut(barrier, .stale));
         barrier.minimum_revision = null;
         barrier.minimum_shard_revisions = &.{.{ .group_id = 1, .read_revision = 2 }};
-        try std.testing.expect(frontier == routes.publishedRankedFrontier(&session, 7, barrier, .read_index).?);
+        try std.testing.expect(routes.permitsPublishedCut(barrier, .read_index));
         {
+            // Only a live statement can reuse the earlier physical cut.
+            var previous = try Owner.acquire(&coordinator, alloc, published, false);
+            defer previous.deinit();
             try std.testing.expect(try right.executor.pauseWorker("text"));
             var armed = false;
             defer if (!armed or peer.overtake_alignment) right.executor.resumeWorker("text");
@@ -2048,13 +2104,9 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             // Isolate the intended text lag from unrelated in-flight
             // algebraic replay competing for the acquisition fence.
             try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"counts"});
-            var cold = sc.Frontier.init(alloc);
-            defer cold.deinit();
-            try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, &cold));
             try std.testing.expectError(error.IndexRebuilding, Owner.acquire(&coordinator, alloc, shard, false));
+            try std.testing.expectError(error.IndexRebuilding, Owner.acquire(&coordinator, alloc, published, false));
             {
-                var previous = try Owner.acquireAt(&coordinator, alloc, published, false, frontier);
-                defer previous.deinit();
                 var info = query_api.QueryResponseMeta{};
                 defer info.deinit(alloc);
                 var rows = try routes.executeRankedCohort(alloc, &ids, reduce, &previous, &info);
@@ -2062,20 +2114,20 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
                 try std.testing.expectEqual(1, rows.hits.len);
                 try std.testing.expectEqualStrings("x", rows.hits[0].id);
                 try std.testing.expectEqual(@as(f64, 107), try std.fmt.parseFloat(f64, info.aggregation_results[0].value_json.?));
-                try std.testing.expectEqual(info.shard_reads[1].read_revision + 1, info.shard_reads[1].target_revision);
+                try std.testing.expectEqual(info.shard_reads[1].read_revision, info.shard_reads[1].target_revision);
                 peer.revoke_at_delivery = true;
                 defer peer.revoke_at_delivery = false;
                 try std.testing.expectError(error.RetainedReadScopeChanged, previous.readers[1].value.owner.remote.validateCurrent());
             }
-            // Combining an advanced donor with a lagging receiver has no witness.
+            // A newer donor cannot join the lagging receiver on this cut.
             try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"archive\",\"n\":10}" }}, .sync_level = .full_index });
-            try std.testing.expectError(error.IndexRebuilding, Owner.acquireAt(&coordinator, alloc, shard, false, frontier));
+            try std.testing.expectError(error.IndexRebuilding, Owner.acquire(&coordinator, alloc, shard, false));
 
             // No routing history. Resume the peer only after releasing
             // all fences, then overtake the original target before polling.
             armed = true;
             peer.overtake_alignment = true;
-            var aligned = try Owner.acquireWithBudget(&coordinator, alloc, published, false, null, .init(null));
+            var aligned = try Owner.acquireWithBudget(&coordinator, alloc, published, false, .init(null));
             defer aligned.deinit();
             try std.testing.expect(!peer.overtake_alignment);
             var proof = query_api.QueryResponseMeta{};
@@ -2098,7 +2150,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             armed = true;
             peer.overtake_alignment = true;
             peer.lose_alignment_reply = true;
-            try std.testing.expectError(error.ConnectionResetByPeer, Owner.acquireWithBudget(&coordinator, alloc, published, false, null, .init(null)));
+            try std.testing.expectError(error.ConnectionResetByPeer, Owner.acquireWithBudget(&coordinator, alloc, published, false, .init(null)));
             try std.testing.expect(!peer.overtake_alignment and !peer.lose_alignment_reply);
             try std.testing.expect(local.held == null and peer.held == null);
             var after: usize = 0;
@@ -2106,7 +2158,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try std.testing.expectEqual(before, after);
         }
         try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive\",\"n\":108}" }}, .sync_level = .full_index });
-        var advanced = try Owner.acquireAt(&coordinator, alloc, shard, false, frontier);
+        var advanced = try Owner.acquire(&coordinator, alloc, shard, false);
         defer advanced.deinit();
         var current = query_api.QueryResponseMeta{};
         defer current.deinit(alloc);
@@ -2253,26 +2305,19 @@ fn namedTextLists() !void {
     defer cohort.deinit();
     var first: Group = .{ .db = &left, .request = &shard, .group_id = ids[0], .table_id = 7, .topology_epoch = 5 };
     var second: Group = .{ .db = &right, .request = &shard, .group_id = ids[1], .table_id = 7, .topology_epoch = 5 };
-    var witness = sc.Frontier.init(a);
-    defer witness.deinit();
     var ranked = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5 });
     defer ranked.deinit();
     try std.testing.expect(first.held == null and second.held == null);
     {
-        // Only alpha + primary certifies this primary vector. The first
-        // witnessed alpha + beta query below arrives during beta replay.
-        var other = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ l.participant(), r.participant() }, &ids, .{ .table_id = 7, .topology_epoch = 5, .frontier = &witness });
-        defer other.deinit();
-    }
-    {
+        const options = sc.Options{ .table_id = 7, .topology_epoch = 5, .allow_single_publication = true };
+        var old = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, options);
+        defer old.deinit();
         try std.testing.expect(try right.executor.pauseWorker("beta"));
         var paused = true;
         defer if (paused) right.executor.resumeWorker("beta");
         try right.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"body\":\"replacement\",\"n\":79}" }}, .sync_level = .write });
         try right.executor.waitForIndexes(right.core.nextDerivedSequence(), &.{"alpha"});
-        const options = sc.Options{ .table_id = 7, .topology_epoch = 5, .frontier = &witness };
-        var old = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, options);
-        defer old.deinit();
+        try std.testing.expectError(error.IndexRebuilding, sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, options));
         var info = query_api.QueryResponseMeta{};
         defer info.deinit(a);
         var rows = try routes.executeRankedCohort(a, &ids, req, &old, &info);
@@ -2280,10 +2325,10 @@ fn namedTextLists() !void {
         try std.testing.expectEqual(2, rows.hits.len);
         try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, info.aggregation_results[0].value_json.?));
         try std.testing.expectEqual(1, info.shard_reads[1].read_revision);
-        try std.testing.expectEqual(2, info.shard_reads[1].target_revision);
+        try std.testing.expectEqual(1, info.shard_reads[1].target_revision);
         // Alpha already published 2. Beta still owns the pending primary.
         // Complete and supersede both lists before polling this reader.
-        var pending = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{ first.participant(), second.participant() }, &ids, options);
+        var pending = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{second.participant()}, ids[1..], options);
         defer pending.deinit();
         const pin = try pending.reader(ids[1]);
         try std.testing.expect(pin.canAlign());

@@ -13529,61 +13529,25 @@ pub const MetadataHttpService = struct {
         try self.publishStatementSplit(term, .{ .table = table, .decision = id, .owners = responses }, request);
     }
 
+    /// Fresh CREATE queues the physical table id in the same transaction as
+    /// the definition. That entry survives PREPARE, snapshots and leader
+    /// replacement, and disappears on activation or DROP. A recovery-only
+    /// build can resume durable preparations but cannot start new ones.
     pub const ActivationCursor = struct {
-        pending: u64 = 0,
-        fresh_after: u64 = 0,
-        scan: metadata_storage.RaftApplyStore.ActivationScan = .{},
+        after: u64 = 0,
 
-        const Selection = enum {
-            recover,
-            fresh,
-
-            fn configured() Selection {
-                const runtime = @import("root");
-                if (@hasDecl(runtime, "statement_fresh") and runtime.statement_fresh) return .fresh;
-                return .recover;
-            }
-
-            // This restriction applies only to new work. An elected owner
-            // must finish an existing preparation even on a legacy table.
-            fn allowsInitial(self: Selection, table: metadata_table_manager.TableRecord) bool {
-                return self != .fresh or table.requires_statement_timeline;
-            }
-        };
-
-        const Work = union(enum) {
-            initialize: u64,
-            recover_pending: u64,
-            start: struct {
-                target: @import("antfly_local_sources").system_catalog_domain.Target,
-                id: ?u64,
-            },
-        };
-
-        // Give recovery the first page every turn. An all-receipt page
-        // advances its own cursor and leaves this turn's installation
-        // budget available to the isolated qualification fixture.
-        fn next(self: *@This(), a: std.mem.Allocator, store: anytype, group: u64, deadline: u64, comptime selection: Selection, comptime name: []const u8) !?Work {
-            // A marked table stays queued through prepare and is removed
-            // atomically on activation or DROP. No historical receipt scan.
-            if (comptime selection == .fresh) {
-                const id = try store.nextFreshStatement(group, &self.fresh_after, .{ .deadline_ns = deadline }) orelse return null;
-                return .{ .initialize = id };
-            }
-            if (try store.nextPendingStatement(group, &self.pending, .{ .deadline_ns = deadline })) |id|
-                return .{ .recover_pending = id };
-            if (comptime std.mem.endsWith(u8, name, "*")) {
-                const prefix = name[0 .. name.len - 1];
-                const candidate = try store.nextActivationCandidate(a, group, prefix, &self.scan, .{ .deadline_ns = deadline }) orelse return null;
-                return .{ .start = .{ .target = candidate.target, .id = candidate.id } };
-            }
-            if (comptime name.len != 0) return .{ .start = .{ .target = .{ .table = name }, .id = null } };
-            return null;
+        fn next(self: *@This(), store: anytype, group: u64, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget, comptime fresh: bool) !?u64 {
+            if (fresh) return store.nextFreshStatement(group, &self.after, budget);
+            return store.nextPendingStatement(group, &self.after, budget);
         }
     };
 
-    /// The scan is a hint. Re-read the plan under current authority before
-    /// proposing anything, including on a metadata-only replacement node.
+    fn canInitializeStatement(table: metadata_table_manager.TableRecord) bool {
+        return table.awaitingStatementTimeline() and table.eligibleForFreshTimeline();
+    }
+
+    /// A queue entry is only a hint. Recheck under current leader authority
+    /// before proposing anything, including on a metadata-only replacement.
     pub fn resumePreparedStatement(self: *MetadataHttpService, cursor: *ActivationCursor, installer: StatementInstaller, cancellation: api_operation.CancellationToken) !void {
         return resumeStatementFor(self, cursor, installer, cancellation);
     }
@@ -13597,21 +13561,14 @@ pub const MetadataHttpService = struct {
             else => return err,
         };
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const runtime = @import("root");
-        const name = if (@hasDecl(runtime, "statement_qualification_table")) runtime.statement_qualification_table else "";
-        const selection = comptime ActivationCursor.Selection.configured();
+        const fresh = @hasDecl(@import("root"), "statement_fresh") and @import("root").statement_fresh;
+        const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{ .deadline_ns = deadline, .cancellation = cancellation };
+        const table = try cursor.next(store, self.metadata_group_id, budget, fresh) orelse return;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const work = try cursor.next(a, store, self.metadata_group_id, deadline, selection, name) orelse return;
-        const table = switch (work) {
-            .start => |candidate| return initializeStatementTimeline(self, candidate.target, candidate.id, installer, deadline, cancellation),
-            .recover_pending, .initialize => |id| id,
-        };
-        // Bound scanning independently of delivery.
-        const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, .{ .deadline_ns = deadline }) orelse {
-            if (work == .initialize)
-                return initializeStatementTimeline(self, null, table, installer, deadline, cancellation);
+        const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, budget) orelse {
+            if (fresh) try initializeStatementTimeline(self, table, installer, deadline, cancellation);
             return;
         };
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
@@ -13620,30 +13577,19 @@ pub const MetadataHttpService = struct {
         try activateStatementFor(self, table, null, installer, .{ .deadline_ns = deadline +| allowance, .cancellation = cancellation });
     }
 
-    fn initializeStatementTimeline(self: anytype, target: ?@import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64, cancellation: api_operation.CancellationToken) !void {
+    fn initializeStatementTimeline(self: anytype, table: u64, installer: StatementInstaller, deadline: u64, cancellation: api_operation.CancellationToken) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const group = self.metadata_group_id;
-        const binding = (if (target) |qualified|
-            try store.resolveSystemCatalogTable(scratch.allocator(), group, qualified)
-        else
-            try store.getTable(scratch.allocator(), group, expected_id orelse return error.InvalidTableTransitionFence)) orelse return;
-        if (expected_id) |id| if (binding.table_id != id) return;
-        if (binding.statement_timeline != null) return;
-        const name = binding.name;
-        const view = try store.captureCatalogTableDefinition(scratch.allocator(), group, name, deadline);
+        const binding = try store.getTable(scratch.allocator(), group, table) orelse return;
+        if (binding.table_id != table or !canInitializeStatement(binding)) return;
+        const view = try store.captureCatalogTableDefinition(scratch.allocator(), group, binding.name, deadline);
         if (view.tables.len != 1 or view.ranges.len == 0 or view.ranges.len > 4096) return;
         const record = view.tables[0];
-        if (record.table_id != binding.table_id or record.statement_timeline != null or !std.mem.eql(u8, record.name, name)) return;
-        if (!ActivationCursor.Selection.configured().allowsInitial(record)) return;
-        // Never prepare a partial restore or an in-flight storage/schema
-        // migration. The durable prepare CAS rechecks the full definition,
-        // transition generation, active locks and SQL participants.
-        if (record.storage.engine != .local or record.storage_migration != null or
-            record.sql_persistence != null or record.sql_materialized_view_id != null or
-            record.read_schema_json.len != 0 or record.relational_retirement_json.len != 0 or
-            record.restore_backup_id.len != 0 or record.restore_location.len != 0) return;
+        if (record.table_id != table or !std.mem.eql(u8, record.name, binding.name) or !canInitializeStatement(record)) return;
+        // A restore can still be pending at the range level. The durable
+        // prepare CAS rechecks the full definition, active locks and owners.
         for (view.ranges) |range| {
             if (range.restore_backup_id.len != 0 or range.restore_artifact_backup_id.len != 0 or
                 range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or
@@ -13653,7 +13599,7 @@ pub const MetadataHttpService = struct {
         }
         const fence = try store.getTableTransitionFence(group, record.table_id);
         if (fence.active_count != 0) return;
-        const incarnation = (try store.statementProtocol(group, .{ .deadline_ns = deadline })).incarnation orelse return error.MissingMetadataIncarnation;
+        const incarnation = (try store.statementProtocol(group, .{ .deadline_ns = deadline, .cancellation = cancellation })).incarnation orelse return error.MissingMetadataIncarnation;
         try activateStatementFor(self, record.table_id, .{
             .incarnation = incarnation,
             .generation = fence.generation,
@@ -13970,9 +13916,9 @@ pub const MetadataHttpService = struct {
         if (!metadata_api.timeline_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
     }
 
-    /// Bind a maintenance request to the catalog observed by the operator.
-    /// No caller can supply an owner, baseline, placement or route.
-    pub const ActivationRequest = struct {
+    /// Bind a fresh installation to the definition observed on dequeue.
+    /// No caller supplies an owner, baseline, placement or route.
+    const ActivationRequest = struct {
         incarnation: [32]u8,
         generation: u64,
         definition: [32]u8,
@@ -14393,12 +14339,8 @@ pub const MetadataHttpService = struct {
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
     }
 
-    /// Only the maintenance owner may start a migration. A new leader
-    /// resumes by table id alone. Do not hold a catalog lock across RPCs.
-    pub fn runStatementActivation(self: *MetadataHttpService, table_id: u64, initial: ?ActivationRequest, installer: StatementInstaller, context: api_operation.RequestContext) !void {
-        return activateStatementFor(self, table_id, initial, installer, context);
-    }
-
+    /// Only the CREATE queue starts new work. A replacement leader resumes
+    /// by table id alone. Do not hold a catalog lock across RPCs.
     fn activateStatementFor(self: anytype, table_id: u64, initial: ?ActivationRequest, installer: StatementInstaller, context: api_operation.RequestContext) !void {
         var phase: enum { admission, capture, validate, prepare, confirm_prepare, drain, collect, activate, confirm_activation } = .admission;
         errdefer std.log.debug("statement activation deferred phase={s}", .{@tagName(phase)});
@@ -14434,9 +14376,9 @@ pub const MetadataHttpService = struct {
                 return driver.checkpoint();
             }
             const expected = initial orelse return error.MissingStatementPreparation;
-            // Recheck the authoritative record after the leader read barrier.
-            // The scan and the catalog binding are only discovery hints.
-            if (!ActivationCursor.Selection.configured().allowsInitial(current)) return error.InvalidTableTransitionFence;
+            // A stale marker must not activate a replacement or a restore.
+            // A pending preparation instead resumes from its durable proof.
+            if (!canInitializeStatement(current)) return error.InvalidTableTransitionFence;
             phase = .capture;
             const intent = try driver.captureOwners(a, table_id, current.name, expected.incarnation, budget, null);
             phase = .validate;
@@ -15059,9 +15001,8 @@ pub const MetadataHttpService = struct {
         try self.proposeTransitionCommand(.{ .remove_store = .{ .store_id = store_id } });
     }
 
-    // The startup selector only chooses a table to migrate. Once a
-    // timeline exists, its physical table record owns every split phase,
-    // including recovery under another leader or a different selector.
+    // The physical table record owns every split phase, including recovery
+    // under another leader or a recovery-only build.
     fn isStatementSplit(self: *MetadataHttpService, a: std.mem.Allocator, row: transition_state.SplitTransitionRecord) !bool {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const contract = row.table_contract;
@@ -25092,32 +25033,17 @@ test "relation reconciliation worker HTTP capability observation does not append
     try checkMetadataPublication(false);
 }
 
-test "statement recovery cursor owns its catalog binding across the projection wire" {
+test "statement recovery cursor carries only the physical queue key across the projection wire" {
     const a = std.testing.allocator;
     const wire = @import("storage/raft_apply_contract.zig");
-    var cursor: wire.ActivationScan = .{};
-    try std.testing.expectError(error.InvalidCatalogName, cursor.candidate());
-    try cursor.database.set(.{ .kind = .database, .id = 10, .name = "tenant" });
-    try cursor.namespace.set(.{ .kind = .namespace, .id = 11, .parent_id = 10, .name = "private" });
-    try cursor.table.set(.{ .kind = .table, .id = 12, .parent_id = 11, .name = "events" });
-    cursor.advance_database = false;
-    cursor.advance_namespace = false;
-    const input = wire.CatalogProjectionRequest{ .statement_activation_page = .{ .prefix = null, .scan = cursor } };
-    const data = try std.json.Stringify.valueAlloc(a, input, .{});
-    defer a.free(data);
-    const decoded = try std.json.parseFromSlice(wire.CatalogProjectionRequest, a, data, .{});
-    defer decoded.deinit();
-    const page = decoded.value.statement_activation_page;
-    try std.testing.expect(page.prefix == null);
-    cursor = .{};
-    const candidate = try page.scan.candidate();
-    try std.testing.expectEqual(12, candidate.id);
-    try std.testing.expectEqualStrings("tenant", candidate.target.database);
-    try std.testing.expectEqualStrings("private", candidate.target.namespace);
-    try std.testing.expectEqualStrings("events", candidate.target.table);
-    var invalid = page.scan;
-    invalid.table.len = invalid.table.bytes.len + 1;
-    try std.testing.expectError(error.InvalidCatalogName, invalid.candidate());
+    inline for (.{ "statement_fresh_page", "statement_pending_page" }) |tag| {
+        const input = @unionInit(wire.CatalogProjectionRequest, tag, @as(u64, 93));
+        const data = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(data);
+        const decoded = try std.json.parseFromSlice(wire.CatalogProjectionRequest, a, data, .{});
+        defer decoded.deinit();
+        try std.testing.expectEqual(93, @field(decoded.value, tag));
+    }
 }
 
 test "statement recovery selects mounted commands from the entire durable cover" {
@@ -25220,66 +25146,48 @@ test "statement frontier legacy replay preserves later split ranges after slow n
     try std.testing.expectEqual(69 * std.time.ns_per_s, request.deadline_ns.?);
 }
 
-test "statement frontier legacy replay fresh selection requires a durable table marker" {
-    const Selection = MetadataHttpService.ActivationCursor.Selection;
+test "statement recovery starts only on a marked eligible CREATE" {
     var table: metadata_table_manager.TableRecord = .{ .table_id = 17, .name = "hourly_events" };
-    try std.testing.expect(!Selection.fresh.allowsInitial(table));
+    try std.testing.expect(!MetadataHttpService.canInitializeStatement(table));
     table.requires_statement_timeline = true;
-    try std.testing.expect(Selection.fresh.allowsInitial(table));
-    try std.testing.expect(table.awaitingStatementTimeline());
+    try std.testing.expect(MetadataHttpService.canInitializeStatement(table));
+    table.restore_backup_id = "in-progress";
+    try std.testing.expect(!MetadataHttpService.canInitializeStatement(table));
+    table.restore_backup_id = "";
+    table.read_schema_json = "{}";
+    try std.testing.expect(!MetadataHttpService.canInitializeStatement(table));
+    table.read_schema_json = "";
     table.statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), table.table_id, 1);
-    try std.testing.expect(!table.awaitingStatementTimeline());
-    table.statement_timeline = null;
-    table.requires_statement_timeline = false;
-    try std.testing.expect(!Selection.fresh.allowsInitial(table));
+    try std.testing.expect(!MetadataHttpService.canInitializeStatement(table));
 }
 
-test "statement frontier legacy replay isolates fresh work and limits discovery to qualification fixtures" {
+test "statement recovery follows the durable queue without catalog discovery" {
     const Cursor = MetadataHttpService.ActivationCursor;
-    const Store = struct {
-        scans: usize = 0,
+    const Fresh = struct {
         fn nextFreshStatement(_: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
             after.* += 1;
             return after.*;
         }
+    };
+    const Recover = struct {
         fn nextPendingStatement(_: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
-            // 65 completed receipts followed by one unresolved preparation.
+            // Two pages of receipts followed by one unresolved preparation.
             after.* = @min(after.* + 32, 66);
             return if (after.* == 66) 66 else null;
         }
-        fn nextActivationCandidate(self: *@This(), _: std.mem.Allocator, _: u64, prefix: ?[]const u8, _: anytype, _: anytype) !?@import("storage/raft_apply_contract.zig").ActivationCandidate {
-            try std.testing.expectEqualStrings("hourly_", prefix.?);
-            self.scans += 1;
-            return .{ .id = self.scans, .target = .{ .table = "eligible" } };
-        }
     };
-    inline for (.{ .{ Cursor.Selection.recover, "" }, .{ Cursor.Selection.fresh, "" }, .{ Cursor.Selection.recover, "hourly_*" } }) |fixture| {
-        const selection = fixture[0];
-        const name = fixture[1];
-        var store = Store{};
-        var cursor = Cursor{};
-        if (selection == .fresh) {
-            for (1..4) |id| {
-                const work = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, name)).?;
-                try std.testing.expectEqual(id, work.initialize);
-            }
-            try std.testing.expectEqual(0, cursor.pending);
-            try std.testing.expectEqual(0, store.scans);
-            continue;
-        }
-        for (1..3) |step| {
-            const result = try cursor.next(std.testing.allocator, &store, 1, 0, selection, name);
-            if (name.len == 0) {
-                try std.testing.expect(result == null);
-            } else {
-                try std.testing.expectEqual(@as(?u64, step), result.?.start.id);
-            }
-            try std.testing.expectEqual(step * 32, cursor.pending);
-        }
-        const pending = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, name)).?;
-        try std.testing.expectEqual(66, pending.recover_pending);
-        try std.testing.expectEqual(@as(usize, if (name.len == 0) 0 else 2), store.scans);
+    // Neither store implements a catalog listing, name lookup or the other
+    // queue. The production mode chooses its only work source at compile time.
+    var fresh_store = Fresh{};
+    var recovering_store = Recover{};
+    var fresh = Cursor{};
+    var recovering = Cursor{};
+    for (1..4) |id| try std.testing.expectEqual(@as(?u64, id), try fresh.next(&fresh_store, 1, .{}, true));
+    for (1..3) |step| {
+        try std.testing.expect(try recovering.next(&recovering_store, 1, .{}, false) == null);
+        try std.testing.expectEqual(step * 32, recovering.after);
     }
+    try std.testing.expectEqual(@as(?u64, 66), try recovering.next(&recovering_store, 1, .{}, false));
 }
 
 test "statement frontier legacy replay requires explicit commands and preserves the head across service rounds" {
@@ -25368,7 +25276,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         // Retain replay compatibility with previously committed records.
         _ = try svc.proposeTransitionCommandAndWaitApplied(.{ .apply_table_topology = .{ .create = .{
             .expected_transition_generation = 0,
-            .table = .{ .table_id = head.table, .name = "docs", .min_ranges = 1 },
+            .table = .{ .table_id = head.table, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true },
             .ranges = &.{.{ .group_id = 100, .range_id = 100, .table_id = head.table, .start_key = "" }},
         } } });
         const seed: [32]u8 = @splat(5);
@@ -25449,9 +25357,9 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const expected = MetadataHttpService.ActivationRequest{ .incarnation = incarnation, .generation = published.generation, .definition = published.definition };
         var stale_request = expected;
         stale_request.generation += 1;
-        try std.testing.expectError(error.InvalidTableTransitionFence, svc.runStatementActivation(99, stale_request, transport, request));
+        try std.testing.expectError(error.InvalidTableTransitionFence, MetadataHttpService.activateStatementFor(&svc, 99, stale_request, transport, request));
         try std.testing.expectEqual(@as(usize, 0), receiver.attempts);
-        try std.testing.expectError(error.Timeout, svc.runStatementActivation(99, expected, transport, request));
+        try std.testing.expectError(error.Timeout, MetadataHttpService.activateStatementFor(&svc, 99, expected, transport, request));
         var activation_cursor: MetadataHttpService.ActivationCursor = .{};
         var recovery = std.heap.ArenaAllocator.init(a);
         defer recovery.deinit();
@@ -25472,7 +25380,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         var replacement_cursor: MetadataHttpService.ActivationCursor = .{};
         try svc.resumePreparedStatement(&replacement_cursor, transport, .none);
         try std.testing.expectEqual(@as(usize, 3), receiver.attempts);
-        try svc.runStatementActivation(99, expected, transport, request);
+        try MetadataHttpService.activateStatementFor(&svc, 99, expected, transport, request);
         try std.testing.expectEqual(@as(usize, 3), receiver.attempts);
         // A correctly signed request without a matching pending transition
         // can be ordered but must never authorize successor installation.

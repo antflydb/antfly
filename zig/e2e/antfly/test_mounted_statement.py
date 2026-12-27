@@ -16,7 +16,6 @@
 """Native statement activation across mounted catalog and data voters."""
 
 import os
-import time
 from collections import Counter
 
 import pytest
@@ -24,9 +23,9 @@ import requests
 import test_backup_restore as backups
 from test_hourly_statement import (
     activated_read,
-    check_activation_probes,
     check_statement_admission,
     cluster_terminal_events,
+    fresh_roster,
     histogram_errors,
     hourly_config,
 )
@@ -47,7 +46,7 @@ def test_mounted_hourly_activation(three_by_three_backup_cluster):
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh",
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
     reason="requires a disposable Raft cluster and a fresh timeline build",
 )
 @pytest.mark.parametrize(
@@ -113,25 +112,8 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
                 }
             },
         }
-        probes = Counter()
-        deadline = time.monotonic() + 90
-        while True:
-            response = session.post(url, json=query, timeout=15)
-            state = activated_read(response, len(groups))
-            probes[state] += 1
-            if state in ("http_503", "query_503") or (
-                os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh"
-                and state != "active"
-            ):
-                pytest.fail(
-                    f"Activation {dict(probes)} {response.text[:512]}\n{cluster.debug_logs()}"
-                )
-            if state == "active":
-                break
-            if time.monotonic() >= deadline:
-                pytest.fail(f"Activation probes {dict(probes)}\n{cluster.debug_logs()}")
-            time.sleep(0.25)
-        check_activation_probes(probes)
+        response = session.post(url, json=query, timeout=15)
+        assert fresh_roster(response, len(groups)) == groups
         # Exercise every group and require the preceding token on a different
         # data coordinator. No retries are permitted for the measured reads.
         prefixes = "*7KTyÖѐ愛𐌰"

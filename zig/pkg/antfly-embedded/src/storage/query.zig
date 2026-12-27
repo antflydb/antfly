@@ -534,7 +534,10 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
     var capturing = true;
     defer if (capturing) lease.release();
     _ = try db.currentIdentityReadGenerationForRequest(req.identity_read_generation);
-    const entry = db_mod.aggregations.resolveTemporalAlgebraicIndex(db.core.index_manager, req.index_name) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_missing_temporal_index, .{});
+    const entry = switch (db_mod.aggregations.selectTemporalAlgebraicIndex(db.core.index_manager, req.index_name)) {
+        .ready => |ready| ready,
+        .decline => |reason| return std.json.Stringify.valueAlloc(alloc, reason, .{}),
+    };
     const mutex = entry.apply_mutex;
     if (!mutex.tryLock()) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
     defer if (capturing) mutex.unlock();

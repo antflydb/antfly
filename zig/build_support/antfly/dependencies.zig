@@ -235,26 +235,17 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
-    // Decoder rollout must precede any proposal. Recovery-only nodes
-    // finish durable work but never nominate a new migration.
-    const timeline_mode = b.option(enum { off, recover, fresh }, "statement-timeline", "Distributed statement timeline rollout (off, recover, fresh for marked tables only)") orelse .off;
-    const qualification_table = b.option([]const u8, "statement-qualification-table", "Activate a named table or hourly_* in an isolated Raft qualification cluster") orelse "";
-    if (qualification_table.len != 0 and (!std.mem.startsWith(u8, qualification_table, "hourly_") or qualification_table.len > 96))
-        @panic("statement qualification requires a dedicated hourly_ fixture table");
-    if (qualification_table.len != 0 and timeline_mode != .off)
-        @panic("isolated qualification cannot be combined with production activation");
-    production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off or qualification_table.len != 0);
+    // CREATE marks eligible distributed tables. Recovery installs durable
+    // preparations only. Neither mode discovers candidates by catalog name.
+    const timeline_mode = b.option(enum { off, recover, fresh }, "statement-timeline", "Distributed statement timelines (off, recover existing preparations, fresh for eligible creates)") orelse .off;
+    production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off);
     production_build_options.addOption(bool, "statement_fresh", timeline_mode == .fresh);
-    production_build_options.addOption([]const u8, "statement_qualification_table", qualification_table);
-    // Fresh CREATE covers both consensus implementations. Recovery
-    // always derives the participant protocol from the durable intent.
-    const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in coordinator retirement traces for isolated qualification") orelse false;
-    // Recovery and fresh activation must run the same WAL worker policy as
-    // qualification. Allow the off control to isolate activation overhead.
+    // The off control can run identical WAL workers for the comparison.
+    // Instrumentation must never change which storage scheduler is selected.
     const ordered_apply = b.option(bool, "statement-ordered-apply", "Use ordered WAL workers even with timeline rollout disabled") orelse false;
-    production_build_options.addOption(bool, "statement_close_experiment", b.option(bool, "statement-close-experiment", "Enable local frontier pacing controls for qualification only") orelse false);
-    production_build_options.addOption(bool, "statement_ordered_apply", timeline_mode != .off or ordered_apply or trace_terminal or qualification_table.len != 0);
-    production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal or qualification_table.len != 0);
+    production_build_options.addOption(bool, "statement_ordered_apply", timeline_mode != .off or ordered_apply);
+    const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in statement timeline traces for isolated qualification") orelse false;
+    production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal);
     if (b.option(bool, "test-ttl-handoff", "Enable the Debug-only distributed TTL handoff fixture") orelse false) {
         if (optimize != .debug) @panic("-Dtest-ttl-handoff requires -Doptimize=Debug");
         production_build_options.addOption(bool, "test_ttl_handoff", true);

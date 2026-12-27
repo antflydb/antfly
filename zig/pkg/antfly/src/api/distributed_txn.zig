@@ -267,12 +267,7 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     }
     if (parsed.value.copy) {
         const inspect = installer.copy orelse return error.InvalidInstallRequest;
-        return .{ .copy = inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) catch |err| {
-            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0) {
-                if (err != error.NotLeader) std.log.warn("statement copy unavailable group={d} err={s}", .{ group_id, @errorName(err) });
-            }
-            return err;
-        } };
+        return .{ .copy = try inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
     }
     if (parsed.value.parent) |action| {
         const handle = installer.parent orelse return error.InvalidInstallRequest;
@@ -1666,7 +1661,7 @@ pub const HostedParticipantWorker = struct {
 
     fn decisionRouteUnavailable(err: anyerror) bool {
         return switch (err) {
-            error.ConnectionRefused, error.ConnectionFailed, error.ConnectionReset, error.ConnectionResetByPeer, error.ConnectionClosed, error.HostUnreachable, error.NetworkUnreachable, error.GroupLeaderUnavailable, error.NotLeader, error.LeaderUnavailable => true,
+            error.ConnectionRefused, error.ConnectionFailed, error.ConnectionReset, error.ConnectionResetByPeer, error.ConnectionClosed, error.HostUnreachable, error.NetworkUnreachable, error.GroupLeaderUnavailable, error.NotLeader, error.LeaderUnavailable, error.StorageReadTemporarilyUnavailable => true,
             else => false,
         };
     }
@@ -4383,6 +4378,12 @@ fn executeMultiTableCommitOnce(
                 switch (durable_status.status) {
                     .committed => barrier: {
                         abort_on_error = false;
+                        // In the two-pass path this request only proposed
+                        // the durable decision. A current committed status
+                        // satisfies that step, even when its reply was lost.
+                        // All owners (including this one) must still pass
+                        // the original sync level in awaitStatementProjections.
+                        if (defer_visibility) break :barrier;
                         var failure = durable_status.barrier_failure orelse break :barrier;
                         // A status lookup may find the durable decision after
                         // leadership changes. Reissue only that same decision
@@ -8218,6 +8219,8 @@ fn implementationTests() type {
                 barrier: ?db_mod.types.SyncLevel = null,
                 barrier_failure: ?anyerror = null,
                 decision: ?TxnResolveRequest = null,
+                lose_decision_reply: bool = false,
+                status_probes: usize = 0,
                 followers: [2]?TxnResolveRequest = @splat(null),
                 follower_waited: usize = 0,
                 waited: usize = 0,
@@ -8299,6 +8302,9 @@ fn implementationTests() type {
                     if (req.sync_level == .write) {
                         try std.testing.expect(self.decision == null);
                         self.decision = req;
+                        // The durable coordinator applied the write before the
+                        // reply was lost. No projection has been checked yet.
+                        if (self.lose_decision_reply) return error.RaftBatchWriteOutcomeUnknown;
                         return;
                     }
                     // Deterministic dependency on a follower with no
@@ -8325,6 +8331,18 @@ fn implementationTests() type {
                     return .pending;
                 }
 
+                fn statusUntil(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, id: db_mod.types.TxnId, deadline: u64) !db_mod.types.TxnStatus {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (!self.lose_decision_reply) return .pending;
+                    try std.testing.expect(deadline > platform_time.monotonicNs());
+                    try std.testing.expectEqual(7001, group);
+                    try std.testing.expectEqualStrings("docs", table);
+                    try std.testing.expectEqualDeep(self.decision.?.txn_id, id);
+                    try std.testing.expectEqual(0, self.deliveries);
+                    self.status_probes += 1;
+                    return .committed;
+                }
+
                 fn legacy(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnAcknowledgeRequest) !void {
                     return error.UnexpectedLegacyAck;
                 }
@@ -8347,7 +8365,7 @@ fn implementationTests() type {
             };
             var fixture = Fixture{ .tables = .{.{ .table_id = 7, .name = "docs", .placement_role = "data", .statement_timeline = try manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1) }} };
             const source = table_catalog.CatalogSource{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.release } };
-            const worker = ParticipantWorker{ .ptr = &fixture, .vtable = &.{ .begin_group = Fixture.begin, .prepare_group = Fixture.prepare, .resolve_group = Fixture.resolve, .resolve_group_until = Fixture.resolveUntil, .status_group = Fixture.status, .acknowledge_group = Fixture.legacy, .acknowledge_many_group = Fixture.complete } };
+            const worker = ParticipantWorker{ .ptr = &fixture, .vtable = &.{ .begin_group = Fixture.begin, .prepare_group = Fixture.prepare, .resolve_group = Fixture.resolve, .resolve_group_until = Fixture.resolveUntil, .status_group = Fixture.status, .status_group_until = Fixture.statusUntil, .acknowledge_group = Fixture.legacy, .acknowledge_many_group = Fixture.complete } };
             const outcome = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
                 .table_name = "docs",
                 .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
@@ -8355,24 +8373,29 @@ fn implementationTests() type {
             try std.testing.expect(outcome == .committed);
             try std.testing.expectEqual(3, fixture.delivered);
             for ([_]db_mod.types.SyncLevel{ .full_index, .enrichments, .full_text }) |level| {
-                for ([_]?anyerror{ null, error.LeaderUnavailable, error.EnrichmentWorkerFailed, error.RaftBatchWriteOutcomeUnknown }) |fault| {
-                    fixture = .{ .tables = fixture.tables, .barrier = level, .barrier_failure = fault };
-                    const result = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
-                        .table_name = "docs",
-                        .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:n", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
-                    }}, level, null, .{ .report_post_commit_failure = false });
-                    try std.testing.expect(result == .committed);
-                    try std.testing.expect(!result.committed.propagation_pending);
-                    const repair = fault != null and fault.? == error.EnrichmentWorkerFailed;
-                    const pending = fault != null and fault.? == error.RaftBatchWriteOutcomeUnknown;
-                    const retry = fault != null and fault.? == error.LeaderUnavailable;
-                    try std.testing.expectEqual(repair, result.committed.visibility_repair_required);
-                    try std.testing.expectEqual(pending, result.committed.visibility_retry_pending);
-                    try std.testing.expectEqual(pending or repair, result.committed.visibility_pending);
-                    try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), fixture.waited);
-                    try std.testing.expectEqual(2, fixture.deliveries);
-                    try std.testing.expectEqual(2, fixture.follower_waited);
-                    try std.testing.expectEqual(4, fixture.delivered);
+                // A status probe proves durability only. The final barrier
+                // receipts must decide visibility identically in both cases.
+                for ([_]bool{ false, true }) |lost| {
+                    for ([_]?anyerror{ null, error.LeaderUnavailable, error.EnrichmentWorkerFailed, error.RaftBatchWriteOutcomeUnknown }) |fault| {
+                        fixture = .{ .tables = fixture.tables, .barrier = level, .barrier_failure = fault, .lose_decision_reply = lost };
+                        const result = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
+                            .table_name = "docs",
+                            .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:n", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+                        }}, level, null, .{ .report_post_commit_failure = false });
+                        try std.testing.expect(result == .committed);
+                        try std.testing.expectEqual(@as(usize, @intFromBool(lost)), fixture.status_probes);
+                        try std.testing.expect(!result.committed.propagation_pending);
+                        const repair = fault != null and fault.? == error.EnrichmentWorkerFailed;
+                        const pending = fault != null and fault.? == error.RaftBatchWriteOutcomeUnknown;
+                        const retry = fault != null and fault.? == error.LeaderUnavailable;
+                        try std.testing.expectEqual(repair, result.committed.visibility_repair_required);
+                        try std.testing.expectEqual(pending, result.committed.visibility_retry_pending);
+                        try std.testing.expectEqual(pending or repair, result.committed.visibility_pending);
+                        try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), fixture.waited);
+                        try std.testing.expectEqual(2, fixture.deliveries);
+                        try std.testing.expectEqual(2, fixture.follower_waited);
+                        try std.testing.expectEqual(4, fixture.delivered);
+                    }
                 }
             }
             // Cancellation and deadline expiry after commit only affect
@@ -9337,6 +9360,9 @@ fn consumerTests() type {
         };
 
         test "distributed txn metadata recovery uses the same decision and deadline on surviving voters" {
+            try std.testing.expect(HostedParticipantWorker.decisionRouteUnavailable(error.StorageReadTemporarilyUnavailable));
+            try std.testing.expect(!HostedParticipantWorker.decisionRouteUnavailable(error.RaftBatchWriteOutcomeUnknown));
+            try std.testing.expect(!HostedParticipantWorker.decisionRouteUnavailable(error.DeadlineExceeded));
             const Fake = struct {
                 calls: usize = 0,
                 status: bool = false,
@@ -9375,7 +9401,8 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings(self.original, req.body);
                     if (self.calls == 2) {
                         try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://node-2/"));
-                        return .{ .status = 503 };
+                        if (self.status) return .{ .status = 503 };
+                        return .{ .status = 503, .body = try alloc.dupe(u8, "storage read temporarily unavailable") };
                     }
                     try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://node-3/"));
                     if (self.status) return .{ .status = 200, .body = try encodeTxnStatusResponse(alloc, .{ .status = .committed }) };

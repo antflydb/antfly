@@ -217,6 +217,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const applyDenseArtifactCounterDelta = materialization.applyDenseArtifactCounterDelta;
         pub const artifactMaterializationsReady = materialization.artifactMaterializationsReady;
         pub const batchContext = commit.batchContext;
+        pub const batchContextForRows = commit.batchContextForRows;
         pub const batchInternalPrepared = commit.batchInternalPrepared;
         pub const batchInternalWithPreparationAllocator = commit.batchInternalWithPreparationAllocator;
         pub const captureGeneratedWriteReadSnapshot = preparation.captureGeneratedWriteReadSnapshot;

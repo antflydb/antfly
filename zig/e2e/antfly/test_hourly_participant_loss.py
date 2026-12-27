@@ -30,7 +30,7 @@ from helpers import wait_until
 from test_hourly_failover import activation_errors, hourly_fixture
 from test_hourly_statement import (
     recovery_evidence,
-    activated_read,
+    fresh_roster,
     cluster_terminal_events,
     admission_wait_counts,
     failure_category,
@@ -46,15 +46,11 @@ debt_cluster = split.debt_cluster
 three_by_three_backup_cluster = backup.three_by_three_backup_cluster
 
 
-def participant_read(response, shards, cluster, node, *, activation=False):
-    # A 504 or a failed child can raise inside activated_read before the
-    # caller sees a state. Keep the original failure and diagnose it before
-    # teardown discards the cluster logs. Never print the response body.
+def participant_read(response, shards, cluster, node):
+    # Diagnose the original failure before teardown discards the logs.
+    # Never print the response body.
     try:
-        state = activated_read(response, shards)
-        if not activation:
-            assert state == "active", state
-        return state
+        return fresh_roster(response, shards)
     except AssertionError:
         report_participant_failure(response, cluster, node)
         raise
@@ -422,7 +418,7 @@ def test_hourly_committed_participant_loss(
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh",
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
     reason="requires the fresh distributed timeline binary",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
@@ -431,7 +427,7 @@ def test_hourly_remote_proposal(request, owner_link_fault, tmp_path, monkeypatch
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh",
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
     reason="requires the fresh distributed timeline binary",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
@@ -440,7 +436,7 @@ def test_hourly_lost_receipt_proposal(request, owner_link_fault, tmp_path, monke
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh",
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
     reason="requires the fresh distributed timeline binary",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
@@ -452,8 +448,6 @@ def test_hourly_index_ddl_during_resolution(
 
 
 def pending_decision(request, owner_link_fault, tmp_path, monkeypatch, cut):
-    if not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"):
-        pytest.skip("requires a timeline table")
     marker = tmp_path / "hold-remote-proposal"
     monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
     cluster = request.getfixturevalue("debt_cluster")
@@ -616,18 +610,8 @@ def exercise_participant_loss(
             assert left.isdisjoint(right), voters
             (frontend,) = set(cluster.data_node_ids) - left - right
 
-        def active():
-            response = session.post(urls[0] + "/query", json=query, timeout=10)
-            state = participant_read(response, len(groups), cluster, 0, activation=True)
-            if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
-                assert state in ("http_503", "query_503", "active"), state
-            else:
-                assert state in ("legacy", "active"), state
-            return state == "active"
-
-        assert wait_until(active, timeout_s=90, interval_s=0.25), activation_errors(
-            cluster
-        )
+        response = session.post(urls[0] + "/query", json=query, timeout=10)
+        assert participant_read(response, len(groups), cluster, 0) == groups
 
         # A fallback can be exact yet never resume acceleration. Keep a
         # bounded record for each observer, without probing index status or

@@ -79,6 +79,24 @@ fn indexRootEpoch(selection: u64) !u64 {
     return @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(selection) catch error.PrivateIndexRootRecoveryRequired;
 }
 
+// Only the initial owner-local proof may translate lost leadership into
+// an admission miss. No reader has escaped. The statement must unwind
+// and rediscover placement before trying a new capture. Validation of
+// an existing prefix and transport errors keep their original semantics.
+fn initialPublishedPrefixError(err: anyerror) anyerror {
+    return switch (err) {
+        error.NotLeader, error.UnknownGroup, error.GroupLeaderUnavailable, error.LeaderUnavailable => error.ReadUnavailable,
+        else => err,
+    };
+}
+
+test "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" {
+    inline for (.{ error.NotLeader, error.UnknownGroup, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |err|
+        try std.testing.expectEqual(error.ReadUnavailable, initialPublishedPrefixError(err));
+    inline for (.{ error.RetainedReadRestartRequired, error.ConnectionResetByPeer, error.SqlRelationOwnerChanged, error.DeadlineExceeded, error.Canceled }) |err|
+        try std.testing.expectEqual(err, initialPublishedPrefixError(err));
+}
+
 test "native index owner adapter rejects cancellation deadline and foreign group before acquisition" {
     // Deliberately uninitialized: all failures must precede catalog/owner access.
     var source: ProvisionedKernelOwnerSource = undefined;
@@ -5354,6 +5372,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         sync_level: db_types.SyncLevel,
         original: request_operation.RequestContext,
     ) !void {
+        return self.waitForSyncGroupLocalAtRoot(group_id, table_name, sync_level, original, null);
+    }
+
+    pub fn waitForSyncGroupLocalAtRoot(
+        self: *ProvisionedKernelOwnerSource,
+        group_id: u64,
+        table_name: []const u8,
+        sync_level: db_types.SyncLevel,
+        original: request_operation.RequestContext,
+        expected_root: ?u128,
+    ) !void {
         switch (sync_level) {
             .propose, .write => return,
             .full_text, .enrichments, .full_index => {},
@@ -5391,7 +5420,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 var lease = try self.acquireWithControls(group_id, table_name, controls);
                 defer lease.deinit();
                 const slice = Slice{ .outer = cancellation, .until = @min(platform_time.monotonicNs() +| 50 * std.time.ns_per_ms, deadline orelse std.math.maxInt(u64)) };
-                lease.owner().waitForSyncTargetWithCancellation(table_name, owner_sync_level, &target, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
+                @import("../data/visibility_wait.zig").waitSlice(lease.owner(), group_id, table_name, owner_sync_level, &target, expected_root, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
                     // The storage owner preserves enrichment cancellation's
                     // typed identity across the native boundary. An expired
                     // local slice must yield the lease and resume; only the
@@ -14146,7 +14175,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     if (trace) |*t| t.enter(.proof);
                     proof = barrier.vtable.published_prefix.?(barrier.ptr, group, null) catch |err| {
                         candidate.deinit();
-                        return err;
+                        return initialPublishedPrefixError(err);
                     };
                 } else if (barrier.vtable.capture_frozen) |certify| {
                     if (trace) |*t| t.enter(.proof);

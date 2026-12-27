@@ -2,8 +2,11 @@
 
 Design target for [#2172](https://github.com/antflydb/antfly/issues/2172)
 on main and v0.3.x. Track deployment and evidence in the
-[release checklist](published-search-reads.md). The shared commit timeline
-below requires a storage migration. Existing databases cannot advertise it.
+[release checklist](published-search-reads.md). Fresh Raft and QuePaxa tables
+initialize their own timeline when activation is enabled. Existing Lite
+databases retain their native single-statement capability. No installed
+distributed fleet requires a background nomination or migration sweep.
+Never infer a new timeline from an existing table's local counters.
 
 ## Decision and evidence
 
@@ -18,12 +21,12 @@ be able to read a previously unseen cut from the participants alone.
 | What advances safety? | Replicated admission floors, applied prefixes, resolved transactions and gap-free replay. A leader's wall clock, a local replay high-water mark or a decision ACK alone is insufficient. |
 | Must queries write metadata? | No. Owners advance floors on writes and idle heartbeats. Read admission inspects existing state and takes bounded native references. Explicitly requested retained snapshots have their own lifetime. |
 
-Today overlapping primary fences, resolution checks and route validation
-can establish a coexisting cut. A metadata log orders records about cuts.
-It does not order user commits. Keep exact legacy evidence readable during
-migration. Do not roll out a replicated history of observed combinations.
-An old proof cannot certify different readers. A legacy miss must acquire
-a valid cut, wait within budget or fail closed.
+On activated tables the data owners establish visibility at commit and
+apply. A new coordinator needs the descriptor and current owner proofs.
+No remembered combination of local revisions or read-triggered metadata
+write can establish this proof. An inactive control can still use
+overlapping primary fences for comparison. Never fall back to that
+protocol when an activated owner has a missing or foreign lineage.
 
 ## Write protocol
 
@@ -311,6 +314,15 @@ it once. Cancellation or resampling frees any unconsumed buffer.
 
 ### Delivery and retirement
 
+Map pre-dispatch mount failures to portable admission errors inside
+the storage worker. A coordinator can rediscover a live voter only for
+a known availability failure with time left on the original deadline.
+An expired deadline, cancellation or a proposal without a receipt must
+preserve its distinct outcome through the runtime callback and the
+private HTTP response. Never assert that a decision was unproposed
+based on a failed resolve or status request. A recovered coordinator
+must consult the durable decision before acting on ambiguous delivery.
+
 Treat an acknowledgement as a request to inspect durable state. Seal the
 decision after every participant reports the matching roster, ordinal,
 outcome and timestamp. Followers verify the coordinator seal before
@@ -406,6 +418,44 @@ immutable windows. Release its rejected reader, fence and unused remote
 preparation before reusing the participant. Never retry a changed
 lineage or a wrong owner as contention. Bound both attempts and total
 elapsed time by the original admission budget.
+
+When windows do not intersect, keep compatible readers while recapturing
+the lagging participants. If progress stops through the bounded backoff,
+release the entire cohort before reacquiring. Retaining a healthy reader
+can otherwise prevent catalog replacement or participant repair required
+by another range. This happens before execution. A running operator can
+never splice a newer reader into the statement.
+
+### Temporal coverage on replicas
+
+A replica without the maintenance assignment may rebuild an index only
+from local committed data. Fixed schema-bound timestamp counts qualify
+when every recipe is deterministic and local. A join, grouped recipe,
+adaptive materialization or external dependency disqualifies the entire
+index from that repair path. Preserve declarations when rederiving the
+schema and validate their dependencies before replacing the live plan.
+
+A physical owner may miss a catalog revision. Reconcile withdrawn
+definitions before checking surviving recipes against the new schema.
+Prepare all changed plans and their name maps before publishing any
+of them. Exchange the validated set under catalog ownership and advance
+the write-plan generation once. Failed validation keeps the previous
+set intact.
+
+An empty managed namespace can prove coverage while admission still
+holds the primary visibility fence. Persist that proof in the generation
+before clearing admission. A crash before the proof leaves activation
+to the fenced repair worker. An ordinary index add or a caught-up
+cursor alone cannot authorize a new projection.
+
+A replay cursor at the target says nothing about a shadow generation's
+publication. Use a retained serving namespace if valid. Otherwise fold
+the exact rows of the pinned primary, distinguishing a missing index from
+a repair in progress. After a restart, resume the durable cursor under
+the current ownership fence. No new write or reader is required for
+progress. Check physical replicas independently of frontend routing.
+
+### Aligning participating readers
 
 When individually valid intervals do not intersect, keep the readers
 that can still cover the latest lower bound. Refresh an empty interval,
@@ -690,21 +740,24 @@ Validate lineage, incarnation and applied close positions even for empty
 histories. Equal read and target revisions on every owner do not prove
 atomic decision visibility. If the intervals are disjoint or empty, or
 a minimum excludes a reader, release every pin before bounded admission
-retries. Only an entirely legacy cohort may align to physical fences or
-use previously witnessed cuts. The logical instant stays internal until the write protocol
-and every participating operator negotiate the same timeline.
+retries. A cohort without a logical timeline must align all participants
+to overlapping physical fences. A sole published reader may serve its
+own compatible versions when no other operator needs a common cut.
+Minimum revisions still apply.
 
 ### Retirement of query-driven publication
 
-Metadata service rounds no longer drain a candidate queue. There is no
-background writer for shard combinations. Existing Raft commands still
-decode and replay against their original incarnation, route and predecessor.
-An explicit legacy publication may advance that head. Ordinary rounds
-may advance the shared Raft checkpoint for unrelated maintenance, so the
-regression compares the table predecessor and protocol activation directly.
-Legacy fallback remains isolated from timeline admission. Once activated,
-an owner with no compatible interval must release its pins and wait within
-budget. A historical proof cannot fill a gap in transaction visibility.
+Statement acquisition neither records nor looks up combinations of shard
+revisions. A newly started coordinator uses current storage evidence.
+Historical commands remain decodable for replay under their original
+incarnation, route and predecessor. They cannot prove visibility for a
+new query.
+
+In fresh mode CREATE queues the eligible table ID with its definition.
+Before PREPARE the metadata leader rechecks identity, eligibility, locks
+and ownership. The queue cannot activate another incarnation, an incomplete
+restore or an unmarked existing table. Recovery-only servers resume durable
+preparations. Neither mode enumerates tables by name.
 
 ## Migration and failure tests
 

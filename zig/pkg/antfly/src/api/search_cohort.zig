@@ -23,126 +23,7 @@ const time = @import("antfly_platform").time;
 
 const max_statement_lag = @import("antfly_local_sources").storage_statement_read_fence.max_statement_lag;
 
-/// A witness describes primary versions coexisting under all owner fences.
-/// The engine has already bound each index, scope and document reader to
-/// that owner's primary version. No query plans, readers or grants live here.
-pub const Frontier = struct {
-    const Witness = struct { ordinal: u128, digest: [32]u8 };
-
-    alloc: std.mem.Allocator,
-    mutex: std.atomic.Mutex = .unlocked,
-    observations: std.AutoHashMapUnmanaged(u128, Witness) = .empty,
-    high_water: u128 = 0,
-
-    pub fn init(alloc: std.mem.Allocator) Frontier {
-        return .{ .alloc = alloc };
-    }
-
-    /// The last routing generation reference owns this call.
-    pub fn deinit(self: *Frontier) void {
-        self.observations.deinit(self.alloc);
-        self.* = undefined;
-    }
-
-    // Canonical, ordered evidence for a live statement. A publication
-    // includes a process lease, so this digest cannot certify a reopened
-    // owner by itself. Absent cluster metadata stays in a separate domain.
-    const Cut = struct {
-        hash: std.crypto.hash.Blake3 = .init(.{}),
-
-        fn number(self: *Cut, n: u64) void {
-            var buf: [8]u8 = undefined;
-            std.mem.writeInt(u64, &buf, n, .big);
-            self.hash.update(&buf);
-        }
-
-        fn init(opts: Options, count: usize) !Cut {
-            try opts.checkDomain();
-            var cut = Cut{};
-            cut.hash.update("antfly.statement.live.v2");
-            cut.number(opts.metadata_group_id);
-            cut.hash.update(&.{@intFromBool(opts.metadata_incarnation != null)});
-            if (opts.metadata_incarnation) |id| {
-                cut.hash.update(&id);
-            }
-            cut.number(count);
-            return cut;
-        }
-
-        fn append(self: *Cut, proof: Proof, identity: u64, revision: u64) void {
-            self.number(proof.table_id);
-            self.number(proof.group_id);
-            self.number(proof.topology_epoch);
-            // Schema versions are u32. Encode absence outside their domain.
-            self.number(if (proof.schema_version) |v| v else std.math.maxInt(u64));
-            self.number(identity);
-            self.hash.update(&proof.range_digest.?);
-            self.hash.update(&proof.publication.?);
-            // A lease identifies a running owner. The replay domain also
-            // identifies its physical history and document namespace.
-            self.hash.update(&.{@intFromBool(proof.sequence_domain != null)});
-            if (proof.sequence_domain) |domain| self.hash.update(&domain);
-            self.number(revision);
-        }
-    };
-
-    fn verify(self: *Frontier, readers: anytype, opts: Options) !void {
-        var observed = try Cut.init(opts, readers.len);
-        var target = observed;
-        var observed_key: u128 = 0;
-        var target_key: u128 = 0;
-        var complete = true;
-        for (readers) |*entry| {
-            try opts.check();
-            const p = entry.proof;
-            if (p.read_revision > p.target_revision) return error.CatalogGenerationChanged;
-            if (p.target_revision - p.read_revision > max_statement_lag) return error.IndexRebuilding;
-            observed_key += p.read_revision;
-            target_key += p.target_revision;
-            if (p.publication == null or p.range_digest == null) {
-                complete = false;
-                continue;
-            }
-            observed.append(p, p.identity_generation, p.read_revision);
-            target.append(p, try p.fencedIdentity(), p.target_revision);
-        }
-        const current = observed_key == target_key;
-        if (!complete) {
-            if (!current) return error.IndexRebuilding;
-            return;
-        }
-        var wanted: [32]u8 = undefined;
-        var fenced: [32]u8 = undefined;
-        observed.hash.final(&wanted);
-        target.hash.final(&fenced);
-        // The sum is only a sparse ring address. Every owner can lag by
-        // max_statement_lag commits. Even if they all advance independently, no
-        // two distinct sums in the recoverable window alias a slot.
-        // Only an exact ordered digest can prove a read, never arithmetic.
-        const span = @as(u128, max_statement_lag) * readers.len + 1;
-        while (!self.mutex.tryLock()) {
-            try opts.check();
-            std.atomic.spinLoopHint();
-        }
-        defer self.mutex.unlock();
-        const prior = self.observations.get(observed_key % span);
-        const proven = current or (prior != null and prior.?.ordinal == observed_key and std.mem.eql(u8, &prior.?.digest, &wanted));
-        // After validating all fences, even a lagging read has observed
-        // an exact primary target vector. Remember it for later replay.
-        // A delayed coordinator must not evict a newer observation.
-        if (self.high_water -| target_key < span) {
-            self.high_water = @max(self.high_water, target_key);
-            self.observations.put(self.alloc, target_key % span, .{ .ordinal = target_key, .digest = fenced }) catch {
-                // Failure to save optional history cannot invalidate a
-                // current or previously certified statement.
-                if (!proven) return error.IndexRebuilding;
-                return;
-            };
-        }
-        if (!proven) return error.IndexRebuilding;
-    }
-};
-
+pub const Placement = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement;
 const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
 /// Stable across coordinator replacement. Do not use a process publication
@@ -162,70 +43,6 @@ pub fn revisionDomain(group: u64, incarnation: ?[32]u8, table: u64, epoch: u64) 
     hash.final(&digest);
     return digest;
 }
-
-const durable = @import("../metadata/storage/statement_frontier.zig");
-
-/// Supplied by the storage route owner only. Lookup must verify the live
-/// table transition generation, definition, placement and enrollment in
-/// one metadata read. Never take this evidence from the query payload.
-pub const Placement = durable.Placement;
-
-pub const Recovery = struct {
-    ptr: *anyopaque,
-    lookup: *const fn (*anyopaque, std.mem.Allocator, u64, u64, RoutingBudget) anyerror!?[]u8,
-
-    fn covers(self: Recovery, alloc: std.mem.Allocator, readers: anytype, opts: Options) !bool {
-        const incarnation = opts.metadata_incarnation orelse return false;
-        const budget = opts.replay_budget orelse return false;
-        var lagging = false;
-        for (readers) |entry| {
-            const proof = entry.proof;
-            if (proof.publication == null or proof.range_digest == null or proof.sequence_domain == null or
-                proof.target_revision - proof.read_revision > max_statement_lag) return false;
-            lagging = lagging or proof.target_revision > proof.read_revision;
-        }
-        if (!lagging) return false;
-        try opts.check();
-        try budget.checkpoint();
-        const bytes = (self.lookup(self.ptr, alloc, opts.metadata_group_id, opts.table_id, budget) catch |err| switch (err) {
-            // A missing optimization may cost replay time. It cannot relax
-            // identity, cancellation, or the original admission deadline.
-            error.CatalogRoutingUnavailable, error.MissingMetadataStore, error.MetadataLinearizableReadTimeout, error.LeaderUnavailable, error.NotLeader => {
-                try opts.check();
-                try budget.checkpoint();
-                return false;
-            },
-            else => return err,
-        }) orelse return false;
-        defer alloc.free(bytes);
-        try opts.check();
-        try budget.checkpoint();
-        var recovered = try durable.decode(alloc, bytes);
-        defer recovered.deinit();
-        const head = recovered.value;
-        if (head.metadata_group != opts.metadata_group_id or head.table != opts.table_id or
-            !std.mem.eql(u8, &head.incarnation, &incarnation) or !head.matchesReaders(readers)) return false;
-        if (comptime !@hasDecl(@TypeOf(readers[0].value), "retainedPlacement")) return false;
-        for (head.participants, readers) |expected, *reader| {
-            try opts.check();
-            try budget.checkpoint();
-            const actual = (reader.value.retainedPlacement() catch |err| switch (@as(anyerror, err)) {
-                error.ConnectionResetByPeer, error.ConnectionRefused, error.BrokenPipe, error.EndOfStream, error.Timeout, error.DeadlineExceeded, error.RetainedReadRestartRequired => {
-                    try opts.check();
-                    try budget.checkpoint();
-                    // The failed RPC may still own an exclusive loan. Only
-                    // a fresh pin at the original exact cut may replace it.
-                    reader.placement_in_doubt = true;
-                    return false;
-                },
-                else => return err,
-            }) orelse return false;
-            if (!std.meta.eql(actual, expected.placement)) return false;
-        }
-        try budget.checkpoint();
-        return true;
-    }
-};
 
 /// Per storage runtime, partitioned by table. Routing snapshots can retire
 /// while a reader is waiting. Keep scheduling independent of their lifetime.
@@ -342,6 +159,8 @@ pub const CaptureQueue = struct {
         // service time nor proof validation. Preserve the last phase
         // for re-admission and error classification across a sleep.
         capture_wait_ns: u64 = 0,
+        // A newer hot reader moves the target on every full attempt.
+        alignment_grace_ns: u64 = AlignmentPace.initial_grace,
         alignment_wait_ns: u64 = 0,
 
         pub fn stopPhase(self: *Turn) void {
@@ -731,8 +550,7 @@ pub const Options = struct {
     /// timestamps are not comparable to this table's logical clock.
     companion: ?Companion = null,
     capture_turn: ?*CaptureQueue.Turn = null,
-    /// Only the storage coordinator enables replay alignment. A null
-    /// history is valid, including on the first query after failover.
+    /// A bound for aligning physical owners without a logical timeline.
     replay_budget: ?RoutingBudget = null,
     /// Validated by the route owner and ordered exactly like participants.
     minimums: []const u64 = &.{},
@@ -741,8 +559,9 @@ pub const Options = struct {
     /// Supplied by the pinned table definition, independently of owner
     /// replies. A replacement set cannot elect its own history.
     required_lineage: ?[16]u8 = null,
-    recovery: ?Recovery = null,
-    frontier: ?*Frontier = null,
+    /// Only a complete single-owner partition can use its published
+    /// version without coordinating physical overlap with other owners.
+    allow_single_publication: bool = false,
     metadata_group_id: u64 = 0,
     metadata_incarnation: ?[32]u8 = null,
     table_id: u64,
@@ -837,7 +656,6 @@ pub fn Reader(comptime Pin: type) type {
         proof: Proof,
         value: Pin,
         remote: bool = false,
-        placement_in_doubt: bool = false,
         // Copied only from the original owner under the overlapping fences.
         // A later pin can report a newer freshness target, never a newer cut.
         fenced: ?struct { revision: u64, identity: u64 } = null,
@@ -1067,7 +885,7 @@ fn releaseFences(fences: []Fence, held: *usize) void {
 // Until a replicated position covers all query-visible mutations, a
 // derived sequence belongs to a physical primary. A higher local sequence
 // on a different replica cannot satisfy it. Keep this distinct from the
-// logical catalog domain and from the volatile replay witness.
+// logical catalog domain and from a process-local publication.
 fn sequenceDomain(opts: Options, readers: anytype) ?[16]u8 {
     var hash = std.crypto.hash.Blake3.init(.{});
     // A physical replay floor is meaningful only in the history that
@@ -1138,7 +956,7 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
     const selected = visibility_clock.select(components[0..present], @fromBackingInt(opts.floor_time orelse 0), cursors[0..present]) catch return error.CatalogGenerationChanged;
     if (present != readers.len) {
         // A legacy route may overlap the initial installation. Never serve
-        // a subset or fall back to a physical witness. Once the catalog
+        // a subset or fall back to a physical cut. Once the catalog
         // binds the lineage, a missing window is a broken proof.
         if (opts.required_lineage != null) return error.CatalogGenerationChanged;
         return error.GenerationTransitionActive;
@@ -1328,45 +1146,16 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .catalog_timeline = opts.required_lineage != null, .read_time = selected orelse return error.IndexRebuilding };
     }
 
-    // Only legacy owners use physical fence alignment and witnesses.
+    // Without a shared timeline only the primary versions captured by
+    // this statement's overlapping fences are comparable. Earlier queries
+    // and metadata archives cannot certify a different version vector.
     for (readers) |*entry| {
         entry.fenced = .{
             .revision = entry.proof.target_revision,
             .identity = try entry.proof.fencedIdentity(),
         };
     }
-    if (opts.frontier == null and opts.replay_budget == null) {
-        for (readers) |entry| {
-            if (entry.proof.read_revision < entry.proof.target_revision) return error.IndexRebuilding;
-        }
-    }
-    var needs_target = false;
-    for (opts.minimums, 0..) |floor, i| {
-        const proof = readers[i].proof;
-        if (proof.target_revision < floor) return error.StatementFloorPending;
-        if (proof.read_revision < floor) needs_target = true;
-    }
-    const below_floor = needs_target;
-    if (opts.frontier) |frontier| {
-        // A complete one-owner partition has no cross-group decision
-        // to prove. Its native published reader already binds all rows
-        // and indexes. Explicit freshness still wins over a lagging cut.
-        const first = readers[0].proof;
-        const single = readers.len == 1 and first.publication != null and first.range_digest != null and
-            first.target_revision - first.read_revision <= max_statement_lag;
-        if (!single) frontier.verify(readers, opts) catch |err| {
-            if (err != error.IndexRebuilding) return err;
-            needs_target = true;
-        };
-    } else if (opts.replay_budget != null) {
-        needs_target = true;
-    }
-    // No storage fence or history mutex survives the metadata lookup.
-    // Even a certified vector cannot relax an explicit read floor.
-    if (needs_target and !below_floor) {
-        if (opts.recovery) |recovery| needs_target = !try recovery.covers(alloc, readers, opts);
-    }
-    if (needs_target) try alignAtFence(Pin, alloc, participants, readers, opts);
+    if (try requiresPhysicalAlignment(readers, opts)) try alignAtFence(Pin, alloc, participants, readers, opts);
     try opts.check();
     return .{ .alloc = alloc, .readers = readers, .revision_domain = domain };
 }
@@ -1499,30 +1288,49 @@ const Alignment = struct {
 };
 
 const AlignmentPace = struct {
+    const ceiling = 25 * std.time.ns_per_ms;
+
+    const initial_grace = 2 * ceiling;
+    const max_grace = 32 * ceiling;
+
+    // A stalled owner may need our leases to drain. After a full release,
+    // allow slower closes a longer selective window under the same deadline.
+    // A fixed grace shorter than the close interval can starve a hot shard.
+    fn yieldCohort(self: *const AlignmentPace, round: Alignment, turn: ?*CaptureQueue.Turn) bool {
+        const grace = if (turn) |t| t.alignment_grace_ns else max_grace;
+        if (self.idle_ns < grace or round.improved(self.best orelse return false)) return false;
+        if (turn) |t| t.alignment_grace_ns = @min(grace * 2, max_grace);
+        return true;
+    }
+
+    idle_ns: u64 = 0,
     best: ?Alignment = null,
     delay: u64 = std.time.ns_per_ms,
 
     fn next(self: *AlignmentPace, round: Alignment) u64 {
         if (self.best) |best| {
             if (!round.improved(best)) {
-                self.delay = @min(self.delay * 2, 25 * std.time.ns_per_ms);
+                self.delay = @min(self.delay * 2, ceiling);
+                self.idle_ns += self.delay;
                 return self.delay;
             }
             self.delay = @max(self.delay / 2, std.time.ns_per_ms);
         }
         self.best = round;
+        self.idle_ns = self.delay;
         return self.delay;
     }
 };
 
 /// A busy range can advance on every new acquisition while an idle
 /// range closes just behind it. Keep the busy reader. Only durable
-/// logical intervals permit this, never a physical fence or witness.
+/// only logical intervals permit this, never a physical fence.
 /// No fence spans a wait. At most one bounded capture wave is held in
 /// addition to the retained readers, regardless of the number of shards.
 fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), readers: []Reader(Pin), opts: Options) !?visibility_clock.Time {
     const budget = opts.replay_budget.?;
     var pace: AlignmentPace = .{};
+    var reported_disjoint = false;
     for (0..128) |_| {
         try opts.check();
         budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
@@ -1531,12 +1339,26 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         // No shard has reached the requested floor. Release all pins.
         if (opts.floor_time != null and round.max_upper <= floor) return error.StatementFloorPending;
         if (opts.capture_turn) |turn| {
+            // The fault ladder releases delivery only once the original
+            // statement observes incompatible windows. No key or request
+            // payload is emitted, even in a qualification build.
+            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
+                if (!reported_disjoint and round.empty == 0 and round.replay == 0 and round.upper <= round.lower and
+                    opts.floor_time == null and std.c.getenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY") != null)
+                {
+                    reported_disjoint = true;
+                    std.debug.print("statement_alignment waiting_for_visibility disjoint\n", .{});
+                }
+            }
             turn.alignment_rounds +|= 1;
             turn.waiting_group = round.group;
             turn.waiting_lower = round.lower;
             turn.waiting_upper = round.upper;
             turn.waiting_lag = round.lag;
         }
+        // Return through the normal cohort unwind. The caller drops
+        // structural admission too, and retains the original deadline.
+        if (pace.yieldCohort(round, opts.capture_turn)) return null;
         var wait = pace.next(round);
         if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
@@ -1584,6 +1406,21 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
     return null;
 }
 
+fn requiresPhysicalAlignment(readers: anytype, opts: Options) !bool {
+    var lagging = false;
+    for (readers, 0..) |entry, i| {
+        const p = entry.proof;
+        const floor = if (opts.minimums.len == 0) 0 else opts.minimums[i];
+        if (p.target_revision < floor) return error.StatementFloorPending;
+        if (p.read_revision == p.target_revision) continue;
+        if (readers.len == 1 and opts.allow_single_publication and opts.companion == null and
+            p.publication != null and p.range_digest != null and p.read_revision >= floor and
+            p.target_revision - p.read_revision <= max_statement_lag) continue;
+        lagging = true;
+    }
+    return lagging;
+}
+
 /// The validated, overlapping fences establish one exact primary vector.
 /// A later pin can join that cut only at the *original* target, even if
 /// newer writes committed in the meantime. Never combine arbitrary local
@@ -1592,7 +1429,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
     const budget = opts.replay_budget orelse return error.IndexRebuilding;
     var pending: usize = 0;
     for (readers) |entry| {
-        if (!entry.placement_in_doubt and entry.proof.read_revision == entry.proof.target_revision) continue;
+        if (entry.proof.read_revision == entry.proof.target_revision) continue;
         if (entry.proof.publication == null or entry.proof.range_digest == null) return error.IndexRebuilding;
         pending += 1;
     }
@@ -1611,12 +1448,12 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         for (participants, readers) |part, *entry| {
             const original = entry.fenced orelse return error.CatalogGenerationChanged;
             const target = original.revision;
-            if (!entry.placement_in_doubt and entry.proof.read_revision == target) continue;
+            if (entry.proof.read_revision == target) continue;
             try opts.check();
             budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
             // Prefer a native pair retained by the original owner. Replay
             // may already have replaced its latest published generation.
-            if (!entry.placement_in_doubt and try consumeReservation(Pin, entry, target)) {
+            if (try consumeReservation(Pin, entry, target)) {
                 pending -= 1;
                 continue;
             }
@@ -1638,7 +1475,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             if (next.read_revision > target) {
                 // Publication can race the poll above. Once a later view is
                 // visible, only the original reservation can supply this cut.
-                if (entry.placement_in_doubt or !try consumeReservation(Pin, entry, target)) return error.IndexRebuilding;
+                if (!try consumeReservation(Pin, entry, target)) return error.IndexRebuilding;
                 pending -= 1;
                 continue;
             }
@@ -1719,9 +1556,7 @@ fn repin(comptime Pin: type, parent: std.mem.Allocator, part: Participant(Pin), 
 
 const Fixture = struct {
     independent: bool = false,
-    drop_placement: bool = false,
     successor: ?*CaptureQueue.Turn = null,
-    frontier: ?*Frontier = null,
     changed: enum { none, missing, replaced, identity, bounds } = .none,
     width: usize = 2,
     admitted: usize = 0,
@@ -1761,12 +1596,6 @@ const Fixture = struct {
             if (self.state.fault == .lost and self.state.validated == 2) return error.NotLeader;
         }
 
-        pub fn retainedPlacement(self: *@This()) !?Placement {
-            try std.testing.expectEqual(0, self.state.held);
-            if (self.state.drop_placement) return error.ConnectionResetByPeer;
-            return .{ .node = 1, .store = 2, .replica = 3, .version = 4, .root = 5 };
-        }
-
         pub fn deinit(self: *@This()) void {
             std.debug.assert(self.state.held == 0);
             self.state.pinned -= 1;
@@ -1801,7 +1630,9 @@ const Fixture = struct {
             }
             if (state.independent) {
                 try std.testing.expectEqual(0, state.held);
-                if (!state.interval_check) try std.testing.expectEqual(state.validated, state.pinned);
+                // Validation counts replacements too. A successful swap
+                // keeps only one pin per participant between attempts.
+                if (!state.interval_check) try std.testing.expectEqual(@min(state.validated, state.width), state.pinned);
             }
             if (state.unavailable_fence and state.validated == 1) {
                 state.unavailable_fence = false;
@@ -1929,7 +1760,6 @@ const Fixture = struct {
         var left: Owner = .{ .state = state, .id = 10 };
         var right: Owner = .{ .state = state, .id = 4 };
         var opts = options;
-        opts.frontier = state.frontier;
         opts.cancellation = .fromAtomic(&state.signal);
         var cohort = try acquire(Pin, alloc, &.{ left.participant("", "m"), right.participant("m", null) }, opts);
         defer cohort.deinit();
@@ -2045,6 +1875,69 @@ test "retained read client search cohort only rewards progress of limiting windo
     try std.testing.expectEqual(8 * stride, pace.next(Alignment.inspect(&owners, floor)));
     for (0..20) |_| _ = pace.next(limiting);
     try std.testing.expectEqual(25 * stride, pace.delay);
+}
+
+test "retained read client search cohort preserves hot ranges across slower idle closes" {
+    const ms = std.time.ns_per_ms;
+    var turn: CaptureQueue.Turn = .{};
+    var now: u64 = 200 * ms;
+    var aligned = false;
+    for (0..8) |_| {
+        const pinned = now;
+        var pace: AlignmentPace = .{};
+        for (0..128) |_| {
+            const closed = (now / (100 * ms)) * (100 * ms) - 150 * ms;
+            if (closed > pinned) {
+                aligned = true;
+                break;
+            }
+            const round: Alignment = .{ .lower = pinned, .upper = closed };
+            if (pace.yieldCohort(round, &turn)) break;
+            now += pace.next(round);
+        }
+        if (aligned) break;
+        turn.leave();
+    }
+    try std.testing.expect(aligned);
+    try std.testing.expect(turn.alignment_grace_ns > AlignmentPace.initial_grace);
+
+    // Permanently stalled owners must still see periodic full release.
+    const stuck: Alignment = .{ .lower = 8, .upper = 3 };
+    for (0..10) |_| {
+        var pace: AlignmentPace = .{};
+        for (0..128) |_| {
+            if (pace.yieldCohort(stuck, &turn)) break;
+            _ = pace.next(stuck);
+        } else return error.ExpectedCohortRelease;
+        try std.testing.expect(pace.idle_ns < AlignmentPace.max_grace + AlignmentPace.ceiling);
+    }
+    try std.testing.expectEqual(AlignmentPace.max_grace, turn.alignment_grace_ns);
+}
+
+test "retained read client search cohort releases all owners when selective alignment stalls" {
+    const T = visibility_clock.Time;
+    const lagging = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(8) }, 40, 41);
+    var state = Fixture{ .independent = true, .alignment = .recover, .windows = .{
+        visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+        lagging,
+    }, .next_idle = lagging };
+    var hot = Fixture.Owner{ .state = &state, .id = 10 };
+    var idle = Fixture.Owner{ .state = &state, .id = 4 };
+    var parts = [_]Participant(Fixture.Pin){ hot.participant("", "m"), idle.participant("m", null) };
+    var opts = Fixture.options;
+    opts.required_lineage = @splat(1);
+    opts.replay_budget = .init(null);
+    var turn: CaptureQueue.Turn = .{};
+    opts.capture_turn = &turn;
+    try std.testing.expectError(error.IndexRebuilding, acquire(Fixture.Pin, std.testing.allocator, &parts, opts));
+    try std.testing.expect(turn.alignment_repins > 1 and turn.alignment_repins <= 8);
+    try std.testing.expectEqual(0, state.pinned + state.held);
+    // The next capture can observe a newly installed owner.
+    state = .{ .independent = true, .windows = state.windows };
+    state.windows.?[1] = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42);
+    var ready = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+    defer ready.deinit();
+    try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(ready.read_time.?));
 }
 
 test "retained read client search cohort keeps a hot pin while an idle range closes" {
@@ -2397,15 +2290,12 @@ test "retained read client search cohort certifies a bound prefix outside the fe
 test "retained read client search cohort selects a cold logical cut across unrelated owner revisions" {
     const a = std.testing.allocator;
     const T = visibility_clock.Time;
-    var frontier = Frontier.init(a);
-    defer frontier.deinit();
-    var state = Fixture{ .fault = .stale, .frontier = &frontier, .windows = .{
+    var state = Fixture{ .fault = .stale, .windows = .{
         visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(2), .upper = T.tick(8) }, 5, 6),
         visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(5), .upper = T.tick(10) }, 40, 41),
     } };
     try state.run(a);
-    try std.testing.expectEqual(0, frontier.observations.count());
-    // A replacement coordinator has neither a ring nor a replay budget.
+    // A replacement coordinator needs no prior statement or replay budget.
     state = .{ .fault = .stale, .windows = state.windows };
     try state.run(a);
     const original = state.windows;
@@ -2416,7 +2306,6 @@ test "retained read client search cohort selects a cold logical cut across unrel
     const parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
     var opts = Fixture.options;
     opts.required_lineage = @splat(1);
-    opts.frontier = &frontier;
     state = .{ .independent = true };
     try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, opts));
     try std.testing.expectEqual(0, state.pinned);
@@ -2424,7 +2313,6 @@ test "retained read client search cohort selects a cold logical cut across unrel
     state = .{ .independent = true, .windows = original };
     for (&state.windows.?) |*window| window.lineage = @splat(9);
     try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, opts));
-    try std.testing.expectEqual(0, frontier.observations.count());
     try std.testing.expectEqual(0, state.pinned);
     try std.testing.expectEqual(0, state.held);
     state = .{ .independent = true, .windows = original };
@@ -2449,7 +2337,6 @@ test "retained read client search cohort selects a cold logical cut across unrel
     prior = try acquire(Fixture.Pin, a, &parts, opts);
     opts.floor_time = null;
     opts.required_lineage = null;
-    opts.frontier = null;
     prior.deinit();
     opts.minimums = &.{ 1230, 493 };
     state = .{ .windows = original, .fault = .stale };
@@ -2515,14 +2402,14 @@ test "retained read client search cohort selects a cold logical cut across unrel
     state.windows.?[0].since = @splat(0);
     state.windows.?[0].upper = @splat(0);
     try std.testing.expectError(error.IndexRebuilding, state.run(a));
-    state = .{ .fault = .stale, .frontier = &frontier, .windows = original };
+    state = .{ .fault = .stale, .windows = original };
     state.windows.?[1].incarnation = @splat(3);
     try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
-    state = .{ .fault = .stale, .frontier = &frontier, .windows = state.windows };
+    state = .{ .fault = .stale, .windows = state.windows };
     state.windows.?[1].incarnation = @splat(4);
     state.windows.?[1].lineage = @splat(9);
     try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
-    state = .{ .fault = .stale, .frontier = &frontier, .windows = state.windows };
+    state = .{ .fault = .stale, .windows = state.windows };
     state.windows.?[1].lineage = @splat(1);
     state.windows.?[1].since = state.windows.?[0].upper;
     try std.testing.expectError(error.IndexRebuilding, state.run(a));
@@ -2577,7 +2464,7 @@ test "retained read client search cohort rejects incomplete and duplicate routes
         .{ left.participant("", "m"), right.participant("m", "z") },
     }) |parts| try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, std.testing.allocator, &parts, Fixture.options));
     var opts = Fixture.options;
-    // A cold coordinator has no witness ring to validate the token domain.
+    // A cold coordinator validates the token against the pinned domain.
     opts.metadata_group_id = 1;
     opts.metadata_incarnation = @as([32]u8, @splat('0'));
     try std.testing.expectError(error.CatalogGenerationChanged, acquireRouted(Fixture.Pin, std.testing.allocator, &.{left.participant("", null)}, &.{1}, opts));
@@ -2592,33 +2479,25 @@ test "retained read client search cohort rejects incomplete and duplicate routes
 
 test "retained read client search cohort binds lag to validated publications on every owner" {
     const a = std.testing.allocator;
-    var frontier = Frontier.init(a);
-    defer frontier.deinit();
-    var state = Fixture{ .fault = .lost, .frontier = &frontier };
+    var state = Fixture{ .fault = .lost };
     try std.testing.expectError(error.ReadUnavailable, state.run(a));
-    try std.testing.expect(frontier.observations.count() == 0);
-    state = .{ .fault = .stale, .frontier = &frontier };
+    state = .{ .fault = .stale };
     try std.testing.expectError(error.IndexRebuilding, state.run(a));
-    state = .{ .frontier = &frontier };
+    state = .{};
     try state.run(a);
-    const expected = frontier.observations.count();
     // Change the current participant while its peer lags. Even identical
     // local sequences cannot prove that a replacement coexisted with it.
     for ([_]@FieldType(Fixture, "changed"){ .missing, .replaced, .identity, .bounds }) |change| {
-        state = .{ .fault = .stale, .frontier = &frontier, .changed = change };
+        state = .{ .fault = .stale, .changed = change };
         try std.testing.expectError(error.IndexRebuilding, state.run(a));
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
-        try std.testing.expectEqual(expected, frontier.observations.count());
     }
-    state = .{ .fault = .stale, .frontier = &frontier };
-    try state.run(a);
-    try std.testing.expectEqual(expected, frontier.observations.count());
+    state = .{ .fault = .stale };
+    try std.testing.expectError(error.IndexRebuilding, state.run(a));
 }
 
 test "retained read client search cohort never infers a primary identity across lag" {
-    var frontier = Frontier.init(std.testing.allocator);
-    defer frontier.deinit();
     const opts = Options{ .table_id = 7, .topology_epoch = 8 };
     const Entry = struct { proof: Proof };
     var rows = [_]Entry{.{ .proof = .{
@@ -2633,106 +2512,20 @@ test "retained read client search cohort never infers a primary identity across 
     } }};
     const p = &rows[0].proof;
     try std.testing.expectError(error.CatalogGenerationChanged, p.check(opts, 1));
-    try std.testing.expectError(error.CatalogGenerationChanged, frontier.verify(&rows, opts));
-    try std.testing.expectEqual(0, frontier.observations.count());
+    try std.testing.expectError(error.CatalogGenerationChanged, p.fencedIdentity());
     p.read_revision = 11;
     p.target_revision = 12;
     p.target_identity_generation = 8;
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    try std.testing.expect(try requiresPhysicalAlignment(&rows, opts));
     p.read_revision = 12;
     try std.testing.expectError(error.CatalogGenerationChanged, p.check(opts, 1));
     p.identity_generation = 8;
     p.target_identity_generation = null;
     try p.check(opts, 1);
-    try frontier.verify(&rows, opts);
-}
-
-test "retained read client search cohort refuses foreign cluster and absent schema aliases" {
-    var frontier = Frontier.init(std.testing.allocator);
-    defer frontier.deinit();
-    var opts = Options{ .metadata_group_id = 1, .metadata_incarnation = @as([32]u8, @splat('a')), .table_id = 7, .topology_epoch = 8 };
-    const Entry = struct { proof: Proof };
-    var rows = [_]Entry{.{ .proof = .{
-        .table_id = 7,
-        .group_id = 1,
-        .topology_epoch = 8,
-        .read_revision = 10,
-        .target_revision = 10,
-        .identity_generation = 7,
-        .publication = @splat(1),
-        .range_digest = @splat(2),
-    } }};
-    try frontier.verify(&rows, opts);
-    rows[0].proof.target_revision = 11;
-    rows[0].proof.target_identity_generation = 8;
-    const domain = revisionDomain(1, opts.metadata_incarnation, 7, 8);
-    try std.testing.expect(!std.meta.eql(domain, revisionDomain(1, opts.metadata_incarnation, 7, 9)));
-    opts.metadata_incarnation = @as([32]u8, @splat('b'));
-    try std.testing.expect(!std.meta.eql(domain, revisionDomain(1, opts.metadata_incarnation, 7, 8)));
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-    opts.metadata_incarnation = null;
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-    opts.metadata_incarnation = @as([32]u8, @splat('0'));
-    try std.testing.expectError(error.CatalogGenerationChanged, frontier.verify(&rows, opts));
-    opts.metadata_incarnation = @as([32]u8, @splat('a'));
-    rows[0].proof.schema_version = std.math.maxInt(u32);
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-    rows[0].proof.schema_version = null;
-    rows[0].proof.sequence_domain = @as([16]u8, @splat(0));
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-    rows[0].proof.sequence_domain = null;
-    try frontier.verify(&rows, opts);
-}
-
-test "retained read client search cohort remembers fenced primaries through replay without mixing owners" {
-    var frontier = Frontier.init(std.testing.allocator);
-    defer frontier.deinit();
-    const opts = Options{ .table_id = 7, .topology_epoch = 8 };
-    const Entry = struct { proof: Proof };
-    var rows: [2]Entry = undefined;
-    for (&rows, 1..) |*row, n| row.* = .{ .proof = .{
-        .table_id = 7,
-        .group_id = n,
-        .topology_epoch = 8,
-        .read_revision = 1,
-        .target_revision = 2,
-        .identity_generation = 3,
-        .target_identity_generation = 4,
-        .publication = @splat(@intCast(n)),
-        .range_digest = @splat(@intCast(n)),
-    } };
-    // No evidence for [1,1]. The validated primary fences prove [2,2]
-    // even though neither index has caught up.
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-    for (&rows) |*row| {
-        row.proof.read_revision = 2;
-        row.proof.identity_generation = 4;
-    }
-    for (3..64) |step| {
-        for (&rows) |*row| row.proof.target_revision = step;
-        try frontier.verify(&rows, opts);
-    }
-    rows[0].proof.read_revision = 3;
-    rows[1].proof.read_revision = 1;
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-    rows[1].proof.read_revision = 3;
-    try frontier.verify(&rows, opts);
-    // Wrap the retention horizon and reject a stale collision.
-    const capacity = 2 * max_statement_lag + 1;
-    for (64..capacity + 70) |step| {
-        rows[0].proof.target_revision = step;
-        rows[0].proof.read_revision = step;
-        rows[1].proof.read_revision = 63;
-        try frontier.verify(&rows, opts);
-    }
-    try std.testing.expect(frontier.observations.count() <= capacity);
-    rows[0].proof.read_revision -= max_statement_lag + 1;
-    try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
+    try std.testing.expect(!try requiresPhysicalAlignment(&rows, opts));
 }
 
 test "retained read client search cohort never splices lagging owners from two atomic batches" {
-    var frontier = Frontier.init(std.testing.allocator);
-    defer frontier.deinit();
     const opts = Options{ .table_id = 7, .topology_epoch = 8 };
     const Entry = struct { proof: Proof };
     var rows: [4]Entry = undefined;
@@ -2749,297 +2542,27 @@ test "retained read client search cohort never splices lagging owners from two a
         .publication = @splat(@intCast(n)),
         .range_digest = @splat(@intCast(n)),
     } };
-    try frontier.verify(&rows, opts);
-    for (&rows) |*row| row.proof.target_revision += 1;
-    try frontier.verify(&rows, opts);
+    try std.testing.expect(!try requiresPhysicalAlignment(&rows, opts));
     for (&rows) |*row| row.proof.target_revision += 1;
     for (0..16) |mask| {
         for (&rows, 0..) |*row, i| {
             row.proof.read_revision = 10 * (i + 1) + ((mask >> @intCast(i)) & 1);
         }
-        if (mask == 0 or mask == 15) {
-            try frontier.verify(&rows, opts);
-        } else {
-            try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
-        }
+        // A complete old vector and every mixed vector need alignment.
+        // The original target itself is the sole already proven cut.
+        try std.testing.expectEqual(mask != 15, try requiresPhysicalAlignment(&rows, opts));
     }
-    // A fresh coordinator knows neither earlier vector. Learning the
-    // current target cannot certify a different set of lagging readers.
-    var cold = Frontier.init(std.testing.allocator);
-    defer cold.deinit();
-    try std.testing.expectError(error.IndexRebuilding, cold.verify(&rows, opts));
-    for (&rows) |*row| row.proof.read_revision = row.proof.target_revision;
-    try cold.verify(&rows, opts);
-}
-
-// Test-only encoder for recovery of records produced by legacy servers.
-// Production reads have no metadata publication capability.
-const LegacyRecordFixture = struct {
-    pub const Range = durable.Base.Range;
-
-    generation: u64,
-    definition: [32]u8,
-    predecessor: ?[32]u8,
-    ranges: []const Range,
-
-    // The original overlapping fence identifies the cut even after replay alignment.
-    // A declined participant discards the entire candidate. Only return
-    // bytes to the owner after successful statement admission.
-    fn capture(self: LegacyRecordFixture, alloc: std.mem.Allocator, readers: anytype, opts: Options) !?[]u8 {
-        if (comptime !@hasDecl(@TypeOf(readers[0].value), "retainedPlacement")) return null;
-        const incarnation = opts.metadata_incarnation orelse return null;
-        const budget = opts.replay_budget orelse return null;
-        if (self.ranges.len != readers.len or readers.len > 4096) return null;
-        // Suppress duplicate and stale publications before allocating the
-        // proposal or requesting any owner placement attestations. Apply
-        // still validates the complete predecessor and every placement.
-        if (self.predecessor != null) {
-            var advanced = false;
-            for (self.ranges, readers) |route, *entry| {
-                try opts.check();
-                try budget.checkpoint();
-                const previous = route.previous orelse return null;
-                const domain = entry.proof.sequence_domain orelse return null;
-                const original = entry.fenced orelse return null;
-                if (route.group != entry.proof.group_id or !std.mem.eql(u8, &previous.domain, &domain)) return null;
-                if (original.revision < previous.revision) return null;
-                if (original.revision == previous.revision and original.identity != previous.identity) return null;
-                advanced = advanced or original.revision > previous.revision;
-            }
-            if (!advanced) return null;
-        }
-        const vector = try alloc.alloc(durable.Participant, readers.len);
-        defer alloc.free(vector);
-        for (readers, self.ranges, vector) |*entry, route, *item| {
-            try opts.check();
-            try budget.checkpoint();
-            const proof = entry.proof;
-            const original = entry.fenced orelse return null;
-            if (proof.group_id != route.group or proof.publication == null or
-                !std.meta.eql(proof.range_digest, @as(?[32]u8, route.bounds))) return null;
-            item.* = .{
-                .group = route.group,
-                .shard = route.shard,
-                .range = route.range,
-                .bounds = route.bounds,
-                .domain = proof.sequence_domain orelse return null,
-                .revision = original.revision,
-                .identity = original.identity,
-                .placement = (try entry.value.retainedPlacement()) orelse return null,
-            };
-        }
-        try opts.check();
-        try budget.checkpoint();
-        const head = durable.Head{
-            .incarnation = incarnation,
-            .metadata_group = opts.metadata_group_id,
-            .table = opts.table_id,
-            .generation = self.generation,
-            .definition = self.definition,
-            .schema_version = readers[0].proof.schema_version,
-            .predecessor = self.predecessor,
-            .participants = vector,
-        };
-        try head.validate(alloc);
-        return try std.json.Stringify.valueAlloc(alloc, head, .{});
-    }
-};
-
-test "retained read client search cohort transfers an issued asymmetric frontier without coordinator state" {
-    const a = std.testing.allocator;
-    const Lookup = struct {
-        state: *Fixture,
-        bytes: []const u8,
-        calls: usize = 0,
-
-        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: u64, _: RoutingBudget) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try std.testing.expectEqual(0, self.state.held);
-            try std.testing.expectEqual(3, self.state.validated);
-            try std.testing.expectEqual(1, group);
-            try std.testing.expectEqual(7, table);
-            self.calls += 1;
-            return try alloc.dupe(u8, self.bytes);
-        }
-    };
-    const ids = [_]u64{ 10, 4, 8 };
-    const cut = [_]u64{ 103, 206, 305 };
-    const lag = [_]u64{ 2, 1, 4 };
-    const keys = [_][]const u8{ "", "g", "m" };
-    var state = Fixture{ .width = 3, .alignment = .recover };
-    var owners: [3]Fixture.Owner = undefined;
-    var parts: [3]Participant(Fixture.Pin) = undefined;
-    var route: [3]LegacyRecordFixture.Range = undefined;
-    for (ids, 0..) |id, i| {
-        owners[i] = .{ .state = &state, .id = id, .initial = cut[i], .lag = 0 };
-        parts[i] = owners[i].participant(keys[i], if (i + 1 == keys.len) null else keys[i + 1]);
-        route[i] = .{ .group = id, .shard = id, .range = id, .bounds = @splat(@intCast(id)) };
-    }
-    var opts = Fixture.options;
-    opts.metadata_group_id = 1;
-    opts.metadata_incarnation = @as([32]u8, @splat('a'));
-    opts.replay_budget = .init(null);
-    const bytes = capture: {
-        // Construct a legacy record explicitly. Routed acquisition and
-        // reader teardown have no callback for writing such records.
-        const legacy = LegacyRecordFixture{ .generation = 3, .definition = @splat(1), .predecessor = null, .ranges = &route };
-        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
-        defer cohort.deinit();
-        break :capture (try legacy.capture(a, cohort.readers, opts)) orelse return error.MissingStatementFrontier;
-    };
-    defer a.free(bytes);
-    try std.testing.expectEqual(0, state.pinned);
-
-    // A quiet cut must not append another metadata command. A newer
-    // owner cannot compensate for another owner's rewind or reset.
-    for (&route, cut) |*range, revision|
-        range.previous = .{ .domain = @splat(@intCast(range.group)), .revision = revision, .identity = revision + 1000 };
-    for (0..5) |trial| {
-        state = .{ .width = 3, .alignment = .recover };
-        const issuer = LegacyRecordFixture{ .generation = 3, .definition = @splat(1), .predecessor = durable.digest(bytes), .ranges = &route };
-        const saved = route[2];
-        defer route[2] = saved;
-        owners[0].initial = cut[0] + @as(u64, @intFromBool(trial != 0));
-        switch (trial) {
-            1 => route[2].previous.?.revision += 1,
-            2 => route[2].previous.?.domain = @splat(99),
-            3 => route[2].previous.?.identity += 1,
-            else => {},
-        }
-        var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
-        defer cohort.deinit();
-        const candidate = try issuer.capture(a, cohort.readers, opts);
-        defer if (candidate) |data| a.free(data);
-        try std.testing.expectEqual(trial == 4, candidate != null);
-    }
-    try std.testing.expectEqual(0, state.pinned);
-
-    // Only the storage record survives. A second capture would lose
-    // leadership, so an accepted read must use exactly the certified cut.
-    var lookup = Lookup{ .state = &state, .bytes = bytes };
-    opts.recovery = .{ .ptr = &lookup, .lookup = Lookup.load };
-    for (&owners, lag) |*owner, delta| owner.lag = delta;
-    for (0..4) |trial| {
-        state = .{ .width = 3, .alignment = .lost };
-        for (&owners, 0..) |*owner, i| owner.initial = cut[i] + @as(u64, @intFromBool(i == trial));
-        if (trial < 3) {
-            // One component is already at a later batch. It cannot be
-            // spliced into the earlier publication even if others match.
-            try std.testing.expectError(error.ReadUnavailable, acquireRouted(Fixture.Pin, a, &parts, &ids, opts));
-        } else {
-            var recovered = try acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
-            defer recovered.deinit();
-            try std.testing.expectEqual(3, state.validated);
-            for (ids, cut) |id, revision| try std.testing.expectEqual(revision, (try recovered.reader(id)).revision);
-        }
-        try std.testing.expectEqual(0, state.held);
-        try std.testing.expectEqual(0, state.pinned);
-    }
-    try std.testing.expectEqual(4, lookup.calls);
-}
-
-test "retained read client search cohort cold recovery checks the exact vector after releasing fences" {
-    const Lookup = struct {
-        state: *Fixture,
-        head: durable.Head,
-        unavailable: bool = false,
-        calls: usize = 0,
-
-        fn load(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: u64, _: RoutingBudget) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try std.testing.expectEqual(0, self.state.held);
-            try std.testing.expectEqual(2, self.state.validated);
-            try std.testing.expectEqual(self.head.metadata_group, group);
-            try std.testing.expectEqual(self.head.table, table);
-            self.calls += 1;
-            if (self.unavailable) return error.CatalogRoutingUnavailable;
-            return try std.json.Stringify.valueAlloc(a, self.head, .{});
-        }
-    };
-    var state = Fixture{ .alignment = .recover };
-    var left = Fixture.Owner{ .state = &state, .id = 10, .lag = 2 };
-    var right = Fixture.Owner{ .state = &state, .id = 4, .lag = 1 };
-    const parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
-    const placement: durable.Placement = .{ .node = 1, .store = 2, .replica = 3, .version = 4, .root = 5 };
-    var vector = [_]durable.Participant{
-        .{ .placement = placement, .group = 10, .shard = 10, .range = 10, .bounds = @splat(10), .domain = @splat(10), .revision = 1230, .identity = 2230 },
-        .{ .placement = placement, .group = 4, .shard = 4, .range = 4, .bounds = @splat(4), .domain = @splat(4), .revision = 492, .identity = 1492 },
-    };
-    var lookup = Lookup{ .state = &state, .head = .{ .metadata_group = 1, .table = 7, .schema_version = 9, .definition = @splat(1), .generation = 3, .incarnation = @splat('a'), .participants = &vector } };
-    var opts = Fixture.options;
-    opts.metadata_group_id = 1;
-    opts.metadata_incarnation = lookup.head.incarnation;
-    opts.replay_budget = .init(null);
-    var route = [_]LegacyRecordFixture.Range{
-        .{ .group = 10, .shard = 10, .range = 10, .bounds = @splat(10) },
-        .{ .group = 4, .shard = 4, .range = 4, .bounds = @splat(4) },
-    };
-    for (&route, vector) |*range, row|
-        range.previous = .{ .domain = row.domain, .revision = row.revision, .identity = row.identity };
-    const issuer = LegacyRecordFixture{ .generation = 3, .definition = @splat(1), .predecessor = @splat(17), .ranges = &route };
-    for (0..8) |trial| {
-        route[1].bounds = @splat(if (trial == 6) 99 else 4);
-        // The request policy controls recovery. A cacheless routing
-        // session can still use storage evidence for a published read.
-        opts.recovery = if (trial == 4) null else .{ .ptr = &lookup, .lookup = Lookup.load };
-        vector[1].placement.root = if (trial == 6) 9 else 5;
-        lookup.unavailable = trial == 5;
-        // A new coordinator has no observation history. Strict queries
-        // deliberately omit the published frontier, including on restart.
-        var cold = Frontier.init(std.testing.allocator);
-        defer cold.deinit();
-        opts.frontier = if (trial == 4 or trial == 7) null else &cold;
-        state = .{ .alignment = .recover };
-        vector[0].domain = @splat(if (trial == 1) 99 else 10);
-        vector[1].revision = if (trial == 2) 493 else 492;
-        opts.minimums = if (trial == 3) &.{ 1232, 493 } else &.{};
-        var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
-        defer cohort.deinit();
-        opts.floor_domain = cohort.revision_domain;
-        try std.testing.expectEqual(@as(u64, 1232), cohort.readers[0].fenced.?.revision);
-        try std.testing.expectEqual(@as(u64, 2232), cohort.readers[0].fenced.?.identity);
-        try std.testing.expectEqual(@as(u64, 493), cohort.readers[1].fenced.?.revision);
-        const candidate = try issuer.capture(std.testing.allocator, cohort.readers, opts);
-        defer if (candidate) |data| std.testing.allocator.free(data);
-        if (trial == 6) {
-            try std.testing.expect(candidate == null);
-        } else {
-            var captured = try durable.decode(std.testing.allocator, candidate.?);
-            defer captured.deinit();
-            try std.testing.expectEqual(@as(u64, 1232), captured.value.participants[0].revision);
-            try std.testing.expectEqual(@as(u64, 2232), captured.value.participants[0].identity);
-            try std.testing.expectEqual(@as(u64, 493), captured.value.participants[1].revision);
-            try std.testing.expectEqual(@as(u64, 1493), captured.value.participants[1].identity);
-            try std.testing.expectEqual(placement, captured.value.participants[1].placement);
-            try std.testing.expectEqual(@as([32]u8, @splat(17)), captured.value.predecessor.?);
-        }
-        const recovered = trial == 0 or trial == 7;
-        if (!recovered) try std.testing.expectEqual(@as(u64, 1233), cohort.readers[0].proof.target_revision);
-        try std.testing.expectEqual(@as(u64, if (recovered) 1230 else 1232), cohort.readers[0].proof.read_revision);
-        try std.testing.expectEqual(@as(u64, if (recovered) 492 else 493), cohort.readers[1].proof.read_revision);
-    }
-    try std.testing.expectEqual(6, lookup.calls);
-    state = .{ .alignment = .recover, .drop_placement = true };
-    var aligned = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
-    try std.testing.expectEqual(@as(u64, 1232), aligned.readers[0].proof.read_revision);
-    try std.testing.expectEqual(@as(u64, 493), aligned.readers[1].proof.read_revision);
-    try std.testing.expectEqual(7, lookup.calls);
-    aligned.deinit();
-    try std.testing.expectEqual(0, state.pinned);
 }
 
 test "retained read client search cohort applies freshness floors before choosing historical readers" {
     const a = std.testing.allocator;
-    var frontier = Frontier.init(a);
-    defer frontier.deinit();
     var opts = Fixture.options;
-    opts.frontier = &frontier;
     opts.replay_budget = .init(null);
     var state = Fixture{ .alignment = .recover };
     var left = Fixture.Owner{ .state = &state, .id = 10, .lag = 0 };
     var right = Fixture.Owner{ .state = &state, .id = 4, .lag = 0 };
     const parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
-    // Certify the old vector. Only one range requires a newer revision.
+    // A previous statement establishes only the floor domain.
     var initial = try acquire(Fixture.Pin, a, &parts, opts);
     opts.floor_domain = initial.revision_domain;
     try std.testing.expect(opts.floor_domain != null);
@@ -3049,7 +2572,7 @@ test "retained read client search cohort applies freshness floors before choosin
     state = .{ .alignment = .recover };
     opts.minimums = &.{ 1230, 492 };
     var covered = try acquire(Fixture.Pin, a, &parts, opts);
-    try std.testing.expectEqual(2, state.validated);
+    try std.testing.expectEqual(4, state.validated);
     covered.deinit();
 
     state = .{ .alignment = .recover };
@@ -3169,11 +2692,9 @@ test "retained read client search cohort drops local fences before remote cleanu
 
 test "retained read client search cohort one owner needs no coordinator history during replay" {
     const a = std.testing.allocator;
-    var frontier = Frontier.init(a);
-    defer frontier.deinit();
     var opts = Fixture.options;
-    opts.frontier = &frontier;
     opts.replay_budget = .init(null);
+    opts.allow_single_publication = true;
     var state = Fixture{ .width = 1, .alignment = .recover };
     var owner = Fixture.Owner{ .state = &state, .id = 1, .initial = 103, .lag = 2 };
     const parts = [_]Participant(Fixture.Pin){owner.participant("", null)};
@@ -3182,7 +2703,6 @@ test "retained read client search cohort one owner needs no coordinator history 
     try std.testing.expectEqual(103, page.readers[0].proof.read_revision);
     try std.testing.expectEqual(105, page.readers[0].proof.target_revision);
     try std.testing.expectEqual(1, state.admitted);
-    try std.testing.expectEqual(0, frontier.observations.count());
 }
 
 test "retained read client search cohort selects complete logical history without witnesses" {

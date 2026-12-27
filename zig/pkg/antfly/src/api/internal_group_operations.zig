@@ -39,11 +39,16 @@ const platform_time = @import("antfly_platform").time;
 var next_unknown_transition_log_ns: std.atomic.Value(u64) = .init(0);
 var next_unknown_topology_read_log_ns: std.atomic.Value(u64) = .init(0);
 
-fn logUnknownTransitionFailure(group_id: u64, action: metadata_mod.TransitionAction, err: anyerror) void {
+var next_resolution_log_ns: std.atomic.Value(u64) = .init(0);
+
+fn diagnosticDue(slot: *std.atomic.Value(u64)) bool {
     const now = platform_time.monotonicNs();
-    const next = next_unknown_transition_log_ns.load(.monotonic);
-    if (now < next) return;
-    if (next_unknown_transition_log_ns.cmpxchgStrong(next, now +| 5 * std.time.ns_per_s, .monotonic, .monotonic) != null) return;
+    const next = slot.load(.monotonic);
+    return now >= next and slot.cmpxchgStrong(next, now +| 5 * std.time.ns_per_s, .monotonic, .monotonic) == null;
+}
+
+fn logUnknownTransitionFailure(group_id: u64, action: metadata_mod.TransitionAction, err: anyerror) void {
+    if (!diagnosticDue(&next_unknown_transition_log_ns)) return;
     // ShardOperationAdapter translates foreign failures to this unit's error
     // domain before they reach this diagnostic.
     std.log.warn("private transition failed group_id={} action={s} err={s}", .{ group_id, @tagName(action), @errorName(err) });
@@ -328,6 +333,21 @@ test "hidden generation handoff identity requires exact scoped read-index reques
     invalid.options.restore_staging_scope = null;
     invalid.options.restore_staging_plan_id = null;
     try std.testing.expectError(error.InvalidArgument, validateHandoffReceiptLookup(invalid, .{ .catalog_route_fence_json = "{}" }));
+}
+
+test "participant resolution separates admission from ambiguous delivery" {
+    for ([_]anyerror{ error.ReadUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.StorageOwnerAdmissionPending }) |err|
+        try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, Operations.acknowledgementFailure(err));
+    try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, Operations.acknowledgementFailure(error.RaftBatchWriteOutcomeUnknown));
+    try std.testing.expectEqual(error.DecisionConflict, Operations.acknowledgementFailure(error.InvalidParticipant));
+    for ([_]bool{ false, true }) |committed| {
+        for ([_]anyerror{ error.Timeout, error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded }) |err|
+            try std.testing.expectEqual(error.DeadlineExceeded, Operations.resolutionFailure(err, committed));
+        for ([_]anyerror{ error.ReadUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.StorageOwnerAdmissionPending }) |err|
+            try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, Operations.resolutionFailure(err, committed));
+        try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, Operations.resolutionFailure(error.RaftBatchWriteOutcomeUnknown, committed));
+        try std.testing.expectEqual(error.Internal, Operations.resolutionFailure(error.UnexpectedHttpStatus, committed));
+    }
 }
 
 pub const Operations = struct {
@@ -1004,29 +1024,45 @@ pub const Operations = struct {
         }) orelse return error.NotFound;
     }
 
+    fn resolutionFailure(err: anyerror, committed: bool) Error {
+        return switch (err) {
+            error.OnlineSourcePinPending => error.EnrichmentRetryInProgress,
+            error.RetainedEffectsFull, error.HistoryFull => if (committed) error.EnrichmentRetryInProgress else error.Unavailable,
+            error.DecisionNotProposed => error.DecisionNotProposed,
+            error.DecisionConflict => error.DecisionConflict,
+            error.TopologyChanged => error.TopologyChanged,
+            error.DocIdentityNamespaceMismatch => error.DocIdentityNamespaceMismatch,
+            error.EnrichmentWaitCanceled => error.EnrichmentWaitCanceled,
+            error.EnrichmentWaitTimeout => error.EnrichmentWaitTimeout,
+            error.EnrichmentRetryInProgress => error.EnrichmentRetryInProgress,
+            error.EnrichmentWorkerFailed => error.EnrichmentWorkerFailed,
+            error.LeaderUnavailable, error.NotLeader, error.GroupLeaderUnavailable => error.GroupLeaderUnavailable,
+            error.DeadlineExceeded, error.Timeout, error.CatalogRoutingSnapshotTimeout => error.DeadlineExceeded,
+            error.Canceled, error.Cancelled => error.Canceled,
+            // Only failed admission is rediscoverable. The mounted writer
+            // distinguishes a proposal with an uncertain result explicitly.
+            error.ReadUnavailable,
+            error.RaftApplyWriterUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.StorageOwnerAdmissionPending,
+            error.PreDispatchDecisionAdmissionUnavailable,
+            error.QuorumUnavailable,
+            => error.StorageReadTemporarilyUnavailable,
+            error.RaftBatchWriteOutcomeUnknown => error.RaftBatchWriteOutcomeUnknown,
+            error.UnsupportedOperation => error.Unsupported,
+            error.UnknownGroup, error.TxnNotFound => error.NotFound,
+            else => @import("external_transaction_errors.zig").classify(err) orelse error.Internal,
+        };
+    }
+
     pub fn txnResolve(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnResolveRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.resolveGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
-            error.OnlineSourcePinPending => return error.EnrichmentRetryInProgress,
-            error.RetainedEffectsFull, error.HistoryFull => return if (input.status == .committed) error.EnrichmentRetryInProgress else error.Unavailable,
-            error.DecisionNotProposed => return error.DecisionNotProposed,
-            error.DecisionConflict => return error.DecisionConflict,
-            error.TopologyChanged => return error.TopologyChanged,
-            error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
-            error.EnrichmentWaitCanceled => return error.EnrichmentWaitCanceled,
-            error.EnrichmentWaitTimeout => return error.EnrichmentWaitTimeout,
-            error.EnrichmentRetryInProgress => return error.EnrichmentRetryInProgress,
-            error.EnrichmentWorkerFailed => return error.EnrichmentWorkerFailed,
-            error.LeaderUnavailable, error.NotLeader, error.GroupLeaderUnavailable => return error.GroupLeaderUnavailable,
-            error.ReadUnavailable, error.RaftApplyWriterUnavailable, error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
-            error.UnsupportedOperation => return error.Unsupported,
-            error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            else => {
-                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
-                std.log.debug("transaction resolution rejected group_id={} err={s}", .{ group_id, @errorName(err) });
-                return error.Internal;
-            },
+        _ = (distributed_txn.resolveGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| {
+            const mapped = resolutionFailure(err, input.status == .committed);
+            if ((mapped == error.Internal or mapped == error.DeadlineExceeded or mapped == error.RaftBatchWriteOutcomeUnknown) and diagnosticDue(&next_resolution_log_ns))
+                std.log.warn("transaction resolution failed group_id={} err={s} mapped={s}", .{ group_id, @errorName(err), @errorName(mapped) });
+            return mapped;
         }) orelse return error.NotFound;
     }
 
@@ -1051,39 +1087,35 @@ pub const Operations = struct {
             error.Timeout,
             error.DeadlineAwareTxnStatusUnsupported,
             => return error.GroupLeaderUnavailable,
+            error.ReadUnavailable, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
+            error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout => return error.DeadlineExceeded,
+            error.Canceled, error.Cancelled => return error.Canceled,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
             else => return error.Internal,
         }) orelse error.NotFound;
     }
 
+    fn acknowledgementFailure(err: anyerror) Error {
+        return switch (err) {
+            error.InvalidTxnRequest, error.RestoreStagingScopeChanged => error.InvalidArgument,
+            error.InvalidParticipant => error.DecisionConflict,
+            else => resolutionFailure(err, false),
+        };
+    }
+
     pub fn txnAcknowledge(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
-            error.InvalidTxnRequest, error.RestoreStagingScopeChanged => return error.InvalidArgument,
-            error.InvalidParticipant, error.DecisionConflict => return error.DecisionConflict,
-            error.UnsupportedOperation => return error.Unsupported,
-            error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            else => return error.Internal,
-        }) orelse return error.NotFound;
+        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err|
+            return acknowledgementFailure(err)) orelse return error.NotFound;
     }
 
     pub fn txnAcknowledgeMany(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeManyRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
-            error.InvalidTxnRequest, error.RestoreStagingScopeChanged => return error.InvalidArgument,
-            error.InvalidParticipant, error.DecisionConflict => return error.DecisionConflict,
-            error.LeaderUnavailable, error.NotLeader, error.GroupLeaderUnavailable => return error.GroupLeaderUnavailable,
-            error.ReadUnavailable, error.RaftApplyWriterUnavailable, error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
-            error.UnsupportedOperation => return error.Unsupported,
-            error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            error.RaftBatchWriteOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
-            error.Canceled => return error.Canceled,
-            error.DeadlineExceeded => return error.DeadlineExceeded,
-            else => return error.Internal,
-        }) orelse return error.NotFound;
+        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err|
+            return acknowledgementFailure(err)) orelse return error.NotFound;
     }
 
     pub fn updateDocumentArtifactChildRangePlacement(
@@ -1350,9 +1382,7 @@ pub const Operations = struct {
                         else => mapCommonReadError(err) orelse mapLookupError(err),
                     };
                     if (mapped == error.Internal) {
-                        const now = platform_time.monotonicNs();
-                        const next = next_unknown_topology_read_log_ns.load(.monotonic);
-                        if (now >= next and next_unknown_topology_read_log_ns.cmpxchgStrong(next, now +| 5 * std.time.ns_per_s, .monotonic, .monotonic) == null)
+                        if (diagnosticDue(&next_unknown_topology_read_log_ns))
                             std.log.warn("private topology read failed group_id={} mode={s} err={s}", .{ input.group_id, @tagName(scoped.value.mode), @errorName(err) });
                     }
                     return mapped;
