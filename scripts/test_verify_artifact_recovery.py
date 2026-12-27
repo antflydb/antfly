@@ -22,6 +22,8 @@ import subprocess
 import pytest
 
 import verify_artifact_recovery as recovery
+import verify_key_retirement_evidence as fleet
+import verify_retained_backup_keys as audit
 from recovery import artifact_roots as retention, generations
 
 
@@ -104,6 +106,79 @@ def drill(tmp_path, monkeypatch):
 
     monkeypatch.setattr(retention, "native_report", native)
     return scopes, proofs, calls, run
+
+
+def test_workflow_recovery_binds_owner_and_independent_namespace(
+    drill, tmp_path, capsys
+):
+    scopes, proofs, calls, run = drill
+    path = tmp_path / "cdc.json"
+    inventory = json.loads(path.read_bytes())
+    owner = "sessions/17"
+    del scopes["lake"]
+    inventory["copies"] = [
+        dict(inventory["copies"][0], format="workflow_artifacts", owner=owner)
+    ]
+    shutil.copytree(tmp_path / "cdc", tmp_path / "source-cdc")
+    path.write_text(json.dumps(inventory))
+    scopes["cdc"]["inventory_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    proof = proofs["cdc"]
+    proof.update(
+        format="workflow_artifacts",
+        key_dependency=dict(
+            version=1,
+            role="root_envelope",
+            scope="antfly/artifact-store/root/v1",
+            member="255e0e2fab43d56f75a6521116f63461d01512f3266a3bf82396c42780454fa9",
+            revision=1,
+            key_reference="cdc",
+            key_version=None,
+            cipher="aes256-gcm",
+            recovery="cold_reopen_and_read",
+        ),
+    )
+    proofs["source-cdc"] = proof
+    assert (
+        audit.main(
+            [
+                str(path),
+                "--workflow-keyring",
+                str(tmp_path / "cdc.keys"),
+                "--retiring-key",
+                "cdc",
+            ]
+        )
+        == 1
+    )
+    retained = json.loads(capsys.readouterr().out)
+    assert retained["copies"][0]["status"] == "requires_key"
+    assert retained["copies"][0]["owner"] == owner
+    assert run() == 0
+    assert calls[-1][2:5] == ["verify-workflow-artifacts", tmp_path / "cdc", owner]
+    raw = capsys.readouterr().out.encode()
+    row = json.loads(raw)["copies"][0]
+    assert row["verification"] == dict(proof, owner=owner)
+    plan = dict(sha256=hashlib.sha256(raw).hexdigest(), recovery_identity="reader")
+    reports = {
+        "cdc": (
+            dict(scopes["cdc"], audit=fleet.LOCAL),
+            retained,
+            fleet.FleetEvidence({"cdc"}),
+        )
+    }
+    now = fleet.timestamp(row["recovered_at"])
+    assert fleet.match_artifact_recovery(plan, raw, reports, now)["copy_count"] == 1
+    retained["copies"][0]["owner"] = "sessions/99"
+    with pytest.raises(ValueError):
+        fleet.match_artifact_recovery(plan, raw, reports, now)
+    for change in (
+        {"namespace": "dd" * 32},
+        {"key_dependency": None},
+        {"key_dependency": dict(proof["key_dependency"], member="aa" * 32)},
+    ):
+        proofs["cdc"] = dict(proof, **change)
+        assert run() == 2
+        assert "copies" not in json.loads(capsys.readouterr().out)
 
 
 def test_reopen_every_scope_with_its_own_ring(drill, capsys, tmp_path):

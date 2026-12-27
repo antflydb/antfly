@@ -126,7 +126,7 @@ from recovery.envelope_rotation import (
 from recovery.retained_bindings import (
     RETIREMENT_CIPHERS,
     RAFT_DIRECTORY_SCANS,
-    ROOT_EVIDENCE,
+    root_evidence,
     load_destruction_records,
     directory_artifact_identity,
     RAFT_ARTIFACT_FIELDS,
@@ -1000,7 +1000,7 @@ def verify_artifact_root(
         copy,
         {
             **descriptor_fields(proof),
-            **{field: proof[field] for field in ROOT_EVIDENCE},
+            **root_evidence(proof),
         },
     )
 
@@ -1989,6 +1989,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--spool-keyring", help="logical replication spool recovery keyring"
+    )
+    parser.add_argument(
+        "--workflow-keyring", help="workflow document artifact recovery keyring"
     )
     parser.add_argument("--file-keyring", help="authorized Lite recovery keyring")
     parser.add_argument(

@@ -7995,3 +7995,71 @@ def test_offline_artifact_encryption_and_data_key_replacement(tmp_path):
     assert second == run(
         "verify-artifacts", replacement, second["namespace"], successor
     )
+
+
+def test_workflow_artifact_migration_and_retained_key_recovery(tmp_path):
+    from retained_root import check_retained_root
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    source = tmp_path / "plaintext"
+    protected = tmp_path / "protected"
+    replacement = tmp_path / "rekeyed"
+    owner = "sessions/17"
+    first, next_ring = tmp_path / "first.json", tmp_path / "next.json"
+    for path, name in ((first, "first"), (next_ring, "next")):
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(
+                dict(active=name, keys=[dict(id=name, key=os.urandom(32).hex())])
+            )
+        )
+    data = os.urandom(1024 * 1024 + 19)
+    digest = hashlib.sha256(data).hexdigest()
+    relative = Path("sha256") / digest[:2] / digest[2:]
+    (source / relative).parent.mkdir(parents=True)
+    (source / relative).write_bytes(data)
+
+    def storage(*args, reject=False):
+        result = subprocess.run(
+            [binary, "storage", *args], capture_output=True, timeout=45
+        )
+        assert (result.returncode == 0) != reject, (args, result.stderr)
+        assert not list(tmp_path.glob(".antfly-object-copy-*"))
+        if not reject and result.stdout:
+            return json.loads(result.stdout)
+
+    encrypt = ("encrypt-workflow-artifacts", source, owner, protected, first)
+    storage(*encrypt, "--max-input-bytes", "32", reject=True)
+    assert not protected.exists()
+    original = storage(*encrypt)
+    assert original["logical_bytes"] == len(data)
+    assert data[:64] not in (protected / relative).read_bytes()
+    assert (source / relative).read_bytes() == data
+    namespace = original["namespace"]
+    storage("verify-workflow-artifacts", protected, "sessions/18", first, reject=True)
+    assert original == check_retained_root(
+        binary, protected, namespace, first, "first", workflow_owner=owner
+    )
+    storage("rewrap-workflow-artifacts", protected, owner, namespace, first, next_ring)
+    storage("verify-workflow-artifacts", protected, owner, first, reject=True)
+    changed = storage(
+        "rekey-workflow-artifacts",
+        protected,
+        owner,
+        namespace,
+        next_ring,
+        replacement,
+        next_ring,
+    )
+    assert changed["namespace"] != namespace
+    assert changed["data_key_id"] != original["data_key_id"]
+    current = check_retained_root(
+        binary,
+        protected,
+        namespace,
+        next_ring,
+        "next",
+        workflow_owner=owner,
+        rekeyed=(replacement, changed, next_ring),
+    )
+    assert current["data_key_id"] == original["data_key_id"]

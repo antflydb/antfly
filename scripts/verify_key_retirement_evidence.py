@@ -249,7 +249,8 @@ from recovery.retained_bindings import (
     EMPTY_SHA256,
     RAFT_ARTIFACT_FIELDS,
     RETIREMENT_CIPHERS,
-    ROOT_EVIDENCE,
+    ROOT_EVIDENCE as ROOT_EVIDENCE,
+    root_evidence,
     directory_artifact_identity,
     directory_bindings,
     history_bindings,
@@ -1554,6 +1555,8 @@ def match_local_artifact(item, row):
         fields = ("owner",)
     elif fmt in ARTIFACT_ROOTS:
         fields = ("namespace", "envelope_sha256")
+        if fmt == "workflow_artifacts":
+            fields += ("owner",)
     elif fmt == "directory_primary_checkpoint" and "manifest_sha256" in item:
         fields = ("manifest_sha256",)
     elif fmt == "directory_index_checkpoint":
@@ -2959,7 +2962,7 @@ def match_artifact_recovery(recovery, raw, reports, now):
                     "format": copy["format"],
                     "sha256": copy["expected_sha256"],
                     **descriptor_fields(copy),
-                    **{field: copy[field] for field in ROOT_EVIDENCE},
+                    **root_evidence(copy),
                 },
             )
     if not required or len(rows) != len(required):

@@ -90,6 +90,13 @@ ROOT_EVIDENCE = (
 )
 
 
+def root_evidence(row):
+    fields = {field: row[field] for field in ROOT_EVIDENCE}
+    if row["format"] == "workflow_artifacts":
+        fields["owner"] = row["owner"]
+    return fields
+
+
 def load_destruction_records(path):
     path = path.absolute()
     observed = recovery_generation(path)
@@ -379,7 +386,9 @@ def local_copy_bindings(copy):
         # Rewraps can change every envelope byte without changing the
         # root key. A spool key can also bind different inventory IDs.
         yield ("root_namespace", copy["namespace"]), (fmt, copy["data_key_id"])
-        if fmt == "artifact_root":
+        if fmt == "workflow_artifacts":
+            yield ("workflow_owner", copy["namespace"]), copy["owner"]
+        if fmt != "pgwire_spool":
             yield ("artifact_data", copy["data_key_id"]), copy["namespace"]
         # An envelope may span many generations. Only a complete tree
         # digest pins the payload counts and observed page ciphers.
@@ -393,7 +402,7 @@ def local_copy_bindings(copy):
                 copy["envelope_cipher"],
             ),
         )
-        yield copy["expected_sha256"], (fmt, {k: copy[k] for k in ROOT_EVIDENCE})
+        yield copy["expected_sha256"], (fmt, root_evidence(copy))
         return
     if fmt == "raft_snapshot":
         # An offline voter can retain a different cut. A fleet cannot

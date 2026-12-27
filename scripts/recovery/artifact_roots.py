@@ -68,7 +68,7 @@ def authenticate_artifact_root(
         "storage",
         ARTIFACT_ROOTS[copy["format"]][0],
         root,
-        copy["namespace"],
+        copy["owner"] if copy["format"] == "workflow_artifacts" else copy["namespace"],
         keyring,
     ]
     if args.max_input_bytes is not None:
@@ -86,6 +86,8 @@ def authenticate_artifact_root(
     ):
         raise RootVerificationError("root_inventory_mismatch")
     proof = {field: report[field] for field in ("format", "sha256", *ROOT_EVIDENCE)}
+    if copy["format"] == "workflow_artifacts":
+        proof["owner"] = copy["owner"]
     proof.update(descriptor_fields(report))
     retained_dependencies(proof, False)
     return proof, observed

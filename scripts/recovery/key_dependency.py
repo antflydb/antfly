@@ -61,6 +61,7 @@ DIRECTORY_REPORTS = frozenset(
 ROOT_MEMBERS = {
     "artifact_root": "antfly/filesystem-objects/root/v1",
     "pgwire_spool": "antfly/pgwire/replication-spool/v1",
+    "workflow_artifacts": None,  # Derived from the pinned session owner.
 }
 
 
@@ -519,7 +520,7 @@ class EnvelopeDependency:
         if "key_dependency" not in row:
             # Source files always had owner-bound descriptors. Never downgrade
             # them to legacy key-ID-only evidence, even in key-only audits.
-            if required or fmt == "directory_source_artifact":
+            if required or fmt in ("directory_source_artifact", "workflow_artifacts"):
                 raise ValueError("missing required native key dependency")
             return None
         raw = row["key_dependency"]
@@ -599,6 +600,15 @@ class EnvelopeDependency:
         elif fmt in ROOT_MEMBERS:
             scope, role = "antfly/artifact-store/root/v1", "root_envelope"
             member = ROOT_MEMBERS[fmt]
+            if fmt == "workflow_artifacts":
+                # Match workflow_directory.Role.document.owner in Zig. The
+                # session owner must come from the inventory, never the CLI.
+                session = row.get("owner")
+                if not valid_name(session) or (owner is not None and owner != session):
+                    raise ValueError("invalid workflow session owner")
+                member = hashlib.sha256(
+                    b"antfly/api-workflow/v1/document/" + session.encode()
+                ).hexdigest()
         elif fmt == "lake_cache_key":
             scope, role = "antfly/lake-range-cache/v1", "cache_envelope"
             recovery = "disposable"

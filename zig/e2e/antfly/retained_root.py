@@ -131,7 +131,15 @@ def _verify_fleet_recovery(binary, inventory, audit, rings):
 
 
 def check_retained_root(
-    binary, root, namespace, keyring, active_key, *, spool=False, rekeyed=None
+    binary,
+    root,
+    namespace,
+    keyring,
+    active_key,
+    *,
+    spool=False,
+    rekeyed=None,
+    workflow_owner=None,
 ):
     staged = root.parent / f"retained-{active_key}"
     root = shutil.copytree(root, staged)
@@ -140,7 +148,12 @@ def check_retained_root(
         if spool
         else ("verify-artifacts", "--artifact-keyring", "artifact_root")
     )
-    verify = [binary, "storage", command, root, namespace, keyring]
+    if workflow_owner is not None:
+        assert not spool
+        command = "verify-workflow-artifacts"
+        option = "--workflow-keyring"
+        fmt = "workflow_artifacts"
+    verify = [binary, "storage", command, root, workflow_owner or namespace, keyring]
     report = json.loads(subprocess.check_output(verify, timeout=30))
     assert report["format"] == fmt and report["namespace"] == namespace
     assert report["wrapping_key_id"] == active_key
@@ -180,6 +193,8 @@ def check_retained_root(
         field: report[field]
         for field in ("format", "namespace", "sha256", "envelope_sha256")
     }
+    if workflow_owner is not None:
+        copy["owner"] = workflow_owner
     inventory.write_text(
         json.dumps(
             {"version": 1, "copies": [dict(copy, ref="retained", path=root.name)]}
@@ -254,7 +269,10 @@ def check_retained_root(
             rings["replacement"] = replacement_ring
             copies.append(
                 dict(
-                    {field: proof[field] for field in copy},
+                    {
+                        field: proof[field] if field != "owner" else copy[field]
+                        for field in copy
+                    },
                     ref="replacement",
                     path=replacement.name,
                     recovery_profile="replacement",

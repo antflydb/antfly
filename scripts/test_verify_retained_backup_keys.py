@@ -5494,7 +5494,7 @@ def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
         fleet.local_dependencies(report, True)
 
 
-@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
+@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool", "workflow_artifacts"])
 def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     root = tmp_path / "root"
     root.mkdir()
@@ -5510,6 +5510,13 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         namespace="cd" * 32,
         envelope_sha256="ee" * 32,
     )
+    if fmt == "workflow_artifacts":
+        for owner in (None, "", " ", "a\x00b", "é" * 513):
+            with pytest.raises(ValueError, match="workflow session owner"):
+                retention.inventory(
+                    json.dumps(dict(version=1, copies=[dict(copy, owner=owner)]))
+                )
+        copy["owner"] = "sessions/17"
     raw = json.dumps(dict(version=1, copies=[copy]))
     assert retention.inventory(raw) == [copy]
     for field in ("namespace", "envelope_sha256"):
@@ -5543,13 +5550,27 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         physical_bytes=28,
     )
 
+    if fmt == "workflow_artifacts":
+        del report["owner"]
+        report["key_dependency"] = dict(
+            version=1,
+            role="root_envelope",
+            scope="antfly/artifact-store/root/v1",
+            member="255e0e2fab43d56f75a6521116f63461d01512f3266a3bf82396c42780454fa9",
+            revision=1,
+            key_reference="old",
+            key_version=None,
+            cipher="aes256-gcm",
+            recovery="cold_reopen_and_read",
+        )
+
     def native(argv, timeout):
         assert argv == [
             "antfly",
             "storage",
             command,
             root,
-            copy["namespace"],
+            copy.get("owner", copy["namespace"]),
             ring,
             "--max-input-bytes",
             "35",
@@ -5573,6 +5594,18 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     fleet.match_local_artifact(copy, row)
     with pytest.raises(ValueError):
         fleet.match_local_artifact(copy, dict(row, namespace="ff" * 32))
+    if fmt == "workflow_artifacts":
+        assert row["owner"] == copy["owner"]
+        with pytest.raises(ValueError):
+            fleet.match_local_artifact(dict(copy, owner="sessions/99"), row)
+        with pytest.raises(ValueError):
+            fleet.match_local_artifact(copy, dict(row, owner="sessions/99"))
+        with monkeypatch.context() as patch:
+            patch.delitem(report, "key_dependency")
+            assert retention.verify(copy, args, {})["status"] == "unverified"
+        with monkeypatch.context() as patch:
+            patch.setitem(report["key_dependency"], "member", "01" * 32)
+            assert retention.verify(copy, args, {})["status"] == "unverified"
     bindings = dict(
         fleet.retained_bindings(
             {"audit": fleet.LOCAL, "inventory": "plan"},
@@ -5596,6 +5629,8 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         envelope_sha256="ae" * 32,
         expected_sha256="bb" * 32,
     )
+    if fmt == "workflow_artifacts":
+        rewrapped["key_dependency"] = dict(row["key_dependency"], key_reference="new")
     reports = {
         name: (
             {"audit": fleet.LOCAL, "inventory": name},

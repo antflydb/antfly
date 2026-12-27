@@ -63,6 +63,7 @@ from recovery.index_controls import (
 )
 from recovery.key_dependency import (
     valid_source_pin,
+    valid_name,
     valid_snapshot_pin,
     quepaxa_generation,
     quepaxa_package_digest,
@@ -119,6 +120,7 @@ LAKE_CACHE_FORMAT = "lake_cache_key"
 ARTIFACT_ROOTS = {
     "artifact_root": ("verify-artifacts", "artifact_keyring"),
     "pgwire_spool": ("verify-pgwire-spool", "spool_keyring"),
+    "workflow_artifacts": ("verify-workflow-artifacts", "workflow_keyring"),
 }
 
 
@@ -478,6 +480,8 @@ def inventory(raw):
                 raise ValueError(f"{fmt} requires {field} at index {i}")
         if fmt == LAKE_CACHE_FORMAT and not valid_cache_owner(copy.get("owner")):
             raise ValueError(f"invalid lake cache owner at index {i}")
+        if fmt == "workflow_artifacts" and not valid_name(copy.get("owner")):
+            raise ValueError(f"invalid workflow session owner at index {i}")
         if fmt in ARTIFACT_ROOTS and any(
             not isinstance(copy.get(field), str)
             or not re.fullmatch("[0-9a-f]{64}", copy[field])
