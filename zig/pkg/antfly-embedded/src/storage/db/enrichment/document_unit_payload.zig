@@ -155,7 +155,15 @@ fn matches(comptime T: type, expected: T, actual: std.json.Value) bool {
         .@"struct" => |info| blk: {
             if (actual != .object) break :blk false;
             inline for (info.field_names, info.field_types) |reflected_name, field_type| {
-                const item = actual.object.get(reflected_name) orelse break :blk false;
+                // Older v0.3 pages omit these observations in every mirror.
+                // Their absence has exactly the same fingerprint as the default.
+                const item: std.json.Value = actual.object.get(reflected_name) orelse
+                    if (comptime T == extraction.NativeTextDiagnostics and std.mem.eql(u8, reflected_name, "glyph_mappings"))
+                        .null
+                    else if (comptime T == extraction.NativeTextDiagnostics and std.mem.eql(u8, reflected_name, "startxref_corrected"))
+                        .{ .bool = false }
+                    else
+                        break :blk false;
                 if (!matches(field_type, @field(expected, reflected_name), item)) break :blk false;
             }
             break :blk true;
