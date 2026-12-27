@@ -1027,6 +1027,8 @@ def recovery_keys(copy, args):
         keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
         if keyring is not None:
             profile_generation = args.keyring_profiles_generation
+    elif fmt == "auth_seed":
+        keyring = getattr(args, "auth_seed_keyring", None)
     elif fmt == LAKE_CACHE_FORMAT:
         keyring = getattr(args, "lake_cache_keyring", None)
     elif fmt in ARTIFACT_ROOTS:
@@ -1221,7 +1223,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
     command = [args.antfly]
     transfer_keyring = None
-    if fmt == "raft_snapshot":
+    if fmt == "auth_seed":
+        command.extend(
+            ("storage", "verify-auth-seed", source_path, copy["generation"], keyring)
+        )
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    elif fmt == "raft_snapshot":
         if "transfer_scope" in copy:
             transfer_profile = copy.get("transfer_recovery_profile")
             transfer_keyring = snapshot_transfer_keyring(args, transfer_profile)
@@ -1485,7 +1493,17 @@ def verify(copy, args, verified_sources, blob_reports=None):
             protection = source["file_protection"]
             object_id, key = protection["file_id"], protection["wrapping_key_id"]
         else:
-            if report["format"] != "afe":
+            if fmt == "auth_seed":
+                if (
+                    report["format"] != fmt
+                    or report["generation"] != copy["generation"]
+                    or report["size_bytes"] != initial.st_size
+                ):
+                    raise ValueError("standby auth seed differs from inventory")
+                compaction.update(
+                    generation=copy["generation"], payload_bytes=report["payload_bytes"]
+                )
+            elif report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}
             source = report
             object_id, key = source["stream_id"], source["wrapping_key_id"]
@@ -1545,7 +1563,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         "wrapping_key_id": key,
         "object_id": object_id,
     }
-    if fmt in ("afe", "aflite", "managed_afe"):
+    if fmt in ("afe", "aflite", "managed_afe", "auth_seed"):
         result["size_bytes"] = initial.st_size
     if fmt == "aflite":
         inventory = report.get("inventory")
@@ -1980,6 +1998,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--field-keyring", help="authorized managed Raft primary field keyring"
+    )
+    parser.add_argument(
+        "--auth-seed-keyring", help="standby authentication seed wrapping keyring"
     )
     parser.add_argument(
         "--lake-cache-keyring", help="external lake range cache wrapping keyring"

@@ -7713,3 +7713,94 @@ def test_standalone_inventory_binds_workflow_roles_to_session(lite):
         ):
             with pytest.raises(ValueError, match="standalone workflow"):
                 parse(json.dumps(document | invalid))
+
+
+def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
+    seed = tmp_path / "auth-seed.afe"
+    seed.write_bytes(b"encrypted")
+    ring = tmp_path / "keyring"
+    ring.write_bytes(b"keyring")
+    item = dict(
+        ref="ha",
+        format="auth_seed",
+        path=seed.name,
+        generation="ha-1",
+        sha256=hashlib.sha256(seed.read_bytes()).hexdigest(),
+    )
+
+    def inventory(row):
+        return retention.inventory(json.dumps({"version": 1, "copies": [row]}))
+
+    assert inventory(item) == [item]
+    for invalid in (None, "", "x\x00y"):
+        with pytest.raises(ValueError):
+            inventory(dict(item, generation=invalid))
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=5,
+        antfly="antfly",
+        auth_seed_keyring=ring,
+        retiring_keys={"seed-key"},
+        max_input_bytes=9,
+    )
+    dependency = dict(
+        version=1,
+        revision=1,
+        key_reference="seed-key",
+        key_version=None,
+        cipher="aes256-gcm",
+        role="backup_stream",
+        recovery="restore_and_read",
+        scope="antfly/standby/auth-seed/v1",
+        member=hashlib.sha256(b"ha-1").hexdigest(),
+    )
+    proof = dict(
+        format="auth_seed",
+        generation="ha-1",
+        size_bytes=9,
+        payload_bytes=3,
+        stream_id="aa" * 16,
+        sha256=item["sha256"],
+        cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        wrapping_key_id="seed-key",
+        key_dependency=dependency,
+    )
+
+    def verify(command, timeout):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-auth-seed",
+            seed,
+            "ha-1",
+            ring,
+            "--max-input-bytes",
+            "9",
+        ]
+        return proof
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    sources = {}
+    row = retention.verify(item, args, sources)
+    assert row["status"] == "requires_key", row
+    assert {path for path, _ in sources["ha"]} == {seed, ring}
+    args.retiring_keys = {"other"}
+    assert retention.verify(item, args, {})["status"] == "verified_other_key"
+    args.retiring_archive_ciphers = ["aes256-gcm"]
+    assert retention.verify(item, args, {})["status"] == "uses_retiring_archive_cipher"
+    for field, bad in (
+        ("generation", "ha-2"),
+        ("size_bytes", 7),
+        ("payload_bytes", True),
+        ("sha256", "aa" * 32),
+        ("format", "afe"),
+        ("cipher", "unknown"),
+        ("key_dependency", dict(dependency, member="ab" * 32)),
+        ("key_dependency", dict(dependency, role="file")),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(proof, field, bad)
+            assert retention.verify(item, args, {})["status"] == "unverified", field
+    del proof["key_dependency"]
+    assert retention.verify(item, args, {})["status"] == "unverified"

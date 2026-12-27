@@ -1489,7 +1489,8 @@ def match_report(entry, report, start, end, now, fleet):
                 "secondary index coverage requires pinned inventory and audit"
             )
         if "inventory" not in entry and any(
-            copy.get("format") in (LAKE_CACHE_FORMAT, "directory_source_artifact")
+            copy.get("format")
+            in (LAKE_CACHE_FORMAT, "directory_source_artifact", "auth_seed")
             or "quepaxa_history" in copy
             or "quepaxa_generation" in copy
             for copy in report["copies"]
@@ -1551,6 +1552,8 @@ def match_local_artifact(item, row):
             "fenced",
         ):
             raise ValueError("invalid retained selection phase")
+    elif fmt == "auth_seed":
+        fields = ("generation",)
     elif fmt == LAKE_CACHE_FORMAT:
         fields = ("owner",)
     elif fmt in ARTIFACT_ROOTS:

@@ -26,6 +26,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zlib
@@ -2432,7 +2433,99 @@ def _start_captured_standby(
     return checkpoint_lsn
 
 
+def _auth_ring(root, role):
+    path = root / f"auth-{role}.json"
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_text(
+        json.dumps(
+            {
+                "active": role,
+                "keys": [{"id": role, "key": os.urandom(32).hex()}],
+            }
+        )
+    )
+    return path
+
+
+def _audit_auth_seed(binary, root, seed, generation):
+    wire = seed.read_bytes()
+    assert wire.startswith(b"ANTFLYE\n")
+    assert b"usermgr_users" not in wire
+    assert not seed.with_suffix(".json").exists()
+    digest = hashlib.sha256(wire).hexdigest()
+    inventory = root / "seed-inventory.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "path": str(seed),
+                        "format": "auth_seed",
+                        "ref": "ha",
+                        "generation": generation,
+                        "sha256": digest,
+                    }
+                ],
+            }
+        )
+    )
+    verifier = (
+        Path(__file__).resolve().parents[3] / "scripts/verify_retained_backup_keys.py"
+    )
+    command = [
+        sys.executable,
+        verifier,
+        inventory,
+        "--antfly",
+        binary,
+        "--require-key-descriptors",
+        "--retiring-key",
+        "seed",
+        "--auth-seed-keyring",
+        root / "auth-seed.json",
+    ]
+    result = subprocess.run(command, capture_output=True, timeout=30)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    (row,) = json.loads(result.stdout)["copies"]
+    assert row["status"] == "requires_key"
+    assert row["generation"] == generation
+    assert (
+        row["key_dependency"]["member"]
+        == hashlib.sha256(generation.encode()).hexdigest()
+    )
+    return digest
+
+
+def test_standby_auth_seed_offline_retirement(tmp_path):
+    binary = os.getenv("ANTFLY_STORAGE_CONTRACT_BIN")
+    if not binary:
+        pytest.skip("requires antfly-storage-contract-bin")
+    ring = _auth_ring(tmp_path, "seed")
+    seed = tmp_path / "fixture.afe"
+    seed.write_bytes(
+        subprocess.check_output(
+            [binary, "storage", "fixture-auth-seed", ring], timeout=30
+        )
+    )
+    _audit_auth_seed(binary, tmp_path, seed, "auth-seed-1")
+    for generation, keyring in (
+        ("wrong", ring),
+        ("auth-seed-1", _auth_ring(tmp_path, "directory")),
+    ):
+        result = subprocess.run(
+            [binary, "storage", "verify-auth-seed", seed, generation, keyring],
+            capture_output=True,
+            timeout=30,
+        )
+        assert result.returncode != 0 and not result.stdout
+
+
 def _start_context_primary(cluster, monkeypatch, *, sources=()):
+    for role in ("directory", "seed"):
+        monkeypatch.setenv(
+            f"ANTFLY_AUTH_{role.upper()}_KEYRING", str(_auth_ring(cluster.root, role))
+        )
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     for node in (cluster.primary, cluster.standby):
         node.extra_runtime_args += ["--auth", "true"]
@@ -2993,6 +3086,14 @@ def _seed_context_standby(
     capture = cluster.primary.admin_post(
         "/base-backups/capture",
         {"slot_name": "standby-a", "generation": generation, **binding},
+    )
+    content = Path(capture["content_root"])
+    artifact = json.loads((content / "TOPOLOGY.json").read_text())["auth_artifact"]
+    assert artifact["path"] == "auth/auth-seed.afe"
+    seed = content / artifact["path"]
+    assert artifact["size_bytes"] == seed.stat().st_size
+    assert artifact["sha256"] == _audit_auth_seed(
+        cluster.primary.binary, cluster.root, seed, generation
     )
     _assert_standby_verifier(api, identity)
     capture = _recover_captured_verifiers(cluster, capture)

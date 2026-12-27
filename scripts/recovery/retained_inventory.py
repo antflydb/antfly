@@ -525,6 +525,8 @@ def inventory(raw, *, key_descriptors=None, workflow_pins=None):
         for field in required.get(fmt, ()):
             if not isinstance(copy.get(field), str) or not copy[field].strip():
                 raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == "auth_seed" and not valid_name(copy.get("generation")):
+            raise ValueError("invalid standby auth generation")
         if fmt == LAKE_CACHE_FORMAT and not valid_cache_owner(copy.get("owner")):
             raise ValueError(f"invalid lake cache owner at index {i}")
         if fmt == "workflow_artifacts" and not valid_name(copy.get("owner")):

@@ -45,14 +45,17 @@ pub const Protection = struct {
     }
 
     pub fn init(a: std.mem.Allocator, io: std.Io, path: []const u8, fallback: ?[]const u8) !Protection {
+        return open(a, io, path, keyringPath(fallback), true);
+    }
+
+    pub fn keyringPath(fallback: ?[]const u8) ?[]const u8 {
         const env = @import("antfly_platform").env;
-        const ring = env.getenvSlice("ANTFLY_AUTH_DIRECTORY_KEYRING") orelse
+        return env.getenvSlice("ANTFLY_AUTH_DIRECTORY_KEYRING") orelse
             env.getenvSlice("ANTFLY_STANDALONE_WORKFLOW_KEYRING") orelse
             fallback orelse env.getenvSlice("ANTFLY_RAFT_METADATA_KEYRING") orelse
             env.getenvSlice("ANTFLY_QUEPAXA_METADATA_KEYRING") orelse
             env.getenvSlice("ANTFLY_RAFT_PRIMARY_KEYRING") orelse
             env.getenvSlice("ANTFLY_QUEPAXA_PRIMARY_KEYRING");
-        return open(a, io, path, ring, true);
     }
 
     fn open(a: std.mem.Allocator, io: std.Io, path: []const u8, keyring: ?[]const u8, create: bool) !Protection {
@@ -180,13 +183,49 @@ test "auth directory protection survives seed installation and rejects unprotect
     try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
         \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     });
-    const seed = try contract.parse(a, "seed",
+    const body =
         \\{"format_version":1,"generation":"seed","entries":[
         \\{"namespace":"usermgr_casbin","key_base64":"cDo6dGVzdA==","value_base64":"eA=="},
         \\{"namespace":"usermgr_users","key_base64":"dXNlcnBhc3M6dGVzdA==","value_base64":"eA=="}]}
-    );
+    ;
+    const topology = @import("hot_standby/seed_topology.zig");
+    var encoded = std.Io.Writer.Allocating.init(a);
+    defer encoded.deinit();
+    try topology.writeAuthArtifact(a, io, &encoded.writer, path, "seed", body);
+    const wire = encoded.written();
+    try std.testing.expect(std.mem.indexOf(u8, wire, "usermgr_users") == null);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const artifact = topology.AuthArtifact{ .path = topology.authPath(path), .size_bytes = wire.len, .sha256 = &hex };
+    try std.testing.expectError(error.AuthSeedArtifactMismatch, topology.parseAuthWithKeyring(a, "seed", artifact, wire, null));
+    const sealed = try std.fs.path.join(a, &.{ root, "seed.afe" });
+    defer a.free(sealed);
+    try tmp.dir.writeFile(io, .{ .sub_path = "seed.afe", .data = wire });
+    const audit = try local.common_backup_files.verifyAuthSeed(a, io, sealed, "seed", path, wire.len);
+    defer a.free(audit);
+    const evidence = try std.json.parseFromSlice(std.json.Value, a, audit, .{});
+    defer evidence.deinit();
+    try std.testing.expectEqualStrings(&hex, evidence.value.object.get("sha256").?.string);
+    try std.testing.expectEqualStrings("a", evidence.value.object.get("wrapping_key_id").?.string);
+    try std.testing.expectEqualStrings("antfly/standby/auth-seed/v1", evidence.value.object.get("key_dependency").?.object.get("scope").?.string);
+    const seed = try topology.parseAuthWithKeyring(a, "seed", artifact, wire, path);
     defer seed.deinit();
+    if (Protection.keyringPath(null) == null)
+        try std.testing.expectError(error.MissingAuthDirectoryKeyring, seed.install(a, lsm.BackendHandle, db));
     try seed.installWithKeyring(a, lsm.BackendHandle, db, path);
+    if (topology.parseAuthWithKeyring(a, "different", artifact, wire, path)) |unexpected| {
+        unexpected.deinit();
+        return error.ExpectedGenerationBinding;
+    } else |_| {}
+    // Keep the outer hash consistent and verify the stream still rejects a
+    // modified terminal frame before any credentials reach the installer.
+    wire[wire.len - 1] ^= 1;
+    std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+    const modified = std.fmt.bytesToHex(digest, .lower);
+    var damaged = artifact;
+    damaged.sha256 = &modified;
+    try std.testing.expectError(error.InvalidEncryptedBackup, topology.parseAuthWithKeyring(a, "seed", damaged, wire, path));
     const report = try verify(a, io, db, path);
     defer a.free(report);
     const decoded = try std.json.parseFromSlice(std.json.Value, a, report, .{});

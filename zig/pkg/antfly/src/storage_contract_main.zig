@@ -22,5 +22,19 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     if (!std.mem.eql(u8, args.next() orelse return error.InvalidArguments, "storage")) return error.InvalidArguments;
     const kind = args.next() orelse return error.InvalidArguments;
+    // Exercise the production standby writer without starting a full HA pair.
+    if (std.mem.eql(u8, kind, "fixture-auth-seed")) {
+        const keyring = args.next() orelse return error.InvalidArguments;
+        if (args.next() != null) return error.InvalidArguments;
+        const seed =
+            \\{"format_version":1,"generation":"auth-seed-1","entries":[
+            \\{"namespace":"usermgr_casbin","key_base64":"cDo6dGVzdA==","value_base64":"eA=="},
+            \\{"namespace":"usermgr_users","key_base64":"dXNlcnBhc3M6dGVzdA==","value_base64":"eA=="}]}
+        ;
+        var buffer: [8192]u8 = undefined;
+        var writer = std.Io.File.stdout().writer(init.io, &buffer);
+        try @import("storage/hot_standby/seed_topology.zig").writeAuthArtifact(init.gpa, init.io, &writer.interface, keyring, "auth-seed-1", seed);
+        return writer.interface.flush();
+    }
     try @import("cmd/storage.zig").runLocalStorage(init, kind, &args);
 }

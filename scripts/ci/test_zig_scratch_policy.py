@@ -3602,7 +3602,25 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                 )
                 self.assertNotIn("beginBatch(", flow)
         topology = (standby / "seed_topology.zig").read_text()
-        bound = function_flow(topology, "parseAuthArtifact")
+        self.assertIn(
+            "parseAuthWithKeyring(alloc,generation,artifact,body,authKeyring())",
+            function_flow(topology, "parseAuthArtifact"),
+        )
+        capture = function_flow(
+            (root / "data/runtime.zig").read_text(),
+            "prepareDefaultHotStandbySeedSnapshot",
+        )
+        self.assertIn("ring=topology.authKeyring()", capture)
+        self.assertIn("relative=topology.authPath(ring)", capture)
+        self.assertIn(
+            "topology.writeAuthArtifact(alloc,io,&writer.interface,ring,request.generation,auth_json)",
+            capture,
+        )
+        self.assertNotIn("writeStreamingAll(io,auth_json)", capture)
+        bound = function_flow(topology, "parseAuthWithKeyring")
+        self.assertLess(
+            bound.index("openAuthArtifact("), bound.index("auth_seed.parse(")
+        )
         self.assertLess(
             bound.index("Sha256.hash(body,"), bound.index("auth_seed.parse(")
         )

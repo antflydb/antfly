@@ -402,6 +402,23 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             if check_ciphers:
                 unknown = copy["native_unclassified_artifacts"]
                 complete = complete and type(unknown) is int and unknown == 0
+    elif fmt == "auth_seed":
+        if (
+            copy["archive_cipher"] != "aes256-gcm"
+            or copy["envelope_cipher"] != "aes256-gcm"
+            or not re.fullmatch("[0-9a-f]{32}", copy["object_id"])
+            or type(copy["size_bytes"]) is not int
+            or type(copy["payload_bytes"]) is not int
+            or not 0 < copy["payload_bytes"] < copy["size_bytes"]
+        ):
+            raise ValueError("invalid standby auth evidence")
+        add(
+            "backup_stream",
+            copy["wrapping_key_id"],
+            copy["generation"],
+            backup_suites(copy),
+            descriptor=envelope,
+        )
     elif fmt == LAKE_CACHE_FORMAT:
         if (
             copy["scope"] != "antfly/lake-range-cache/v1"

@@ -2013,3 +2013,35 @@ and API key, including rewrap and wrong-key rejection. The stripped
 `antfly-auth-directory-test` installed a portable seed, rejected a
 second installation over populated state and read both namespaces
 after cold reopen. The packaged server restart case is pending.
+
+### Standby credential capture and retirement
+
+A protected auth directory now passes its environment keyring policy
+to the standby seed writer. Set `ANTFLY_AUTH_SEED_KEYRING` to use a
+separate recovery keyring. Supply `ANTFLY_AUTH_DIRECTORY_KEYRING`
+or a shared directory fallback to both HA roles and the installer.
+A Lite-only CLI keyring cannot be inferred by a separate installer.
+Protected seeds require a protected destination. Without either policy,
+released plaintext captures still use `auth/auth-seed.json`.
+
+The capture writes `auth/auth-seed.afe` directly through the authenticated
+backup stream with scope `antfly/standby/auth-seed/v1` and member equal
+to the lowercase SHA-256 of the UTF-8 generation. The topology pins the
+encrypted length and digest. Both validation and installation check the
+exact bytes and the embedded generation. Directory rewrap leaves existing
+seed copies dependent on their original wrapping keys.
+
+For each immutable seed add an `auth_seed` copy with `ref`, `path`,
+`generation` and `sha256` from the trusted topology to the retained
+inventory. Run `scripts/verify_retained_backup_keys.py` with
+`--auth-seed-keyring` or a per-copy recovery profile. The underlying
+`antfly storage verify-auth-seed <file> <generation> <keyring>`
+authenticates the stream through EOF and emits its key dependency.
+This evidence covers an individual credential artifact. Full restore
+still requires installation, reopen and permission checks.
+
+The offline storage fixture exercised the production writer, CLI and
+Python retirement verifier with distinct directory and seed providers.
+Focused tests covered rejection of changed ciphertext, missing descriptors,
+wrong generations and cross-voter dependencies. Live ranked and vector
+promotion checks with encrypted captures await a rebuilt server.

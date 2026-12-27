@@ -249,9 +249,15 @@ pub const PortableAuthSeed = struct {
 // paths use this object so validation and installation consume the same rows.
 pub const Validated = struct {
     parsed: std.json.Parsed(PortableAuthSeed),
+    // Encrypted captures own the verified cleartext borrowed by parsed.
+    decrypted: ?struct { alloc: std.mem.Allocator, bytes: []u8 } = null,
 
     pub fn deinit(self: Validated) void {
         self.parsed.deinit();
+        if (self.decrypted) |owned| {
+            std.crypto.secureZero(u8, owned.bytes);
+            owned.alloc.free(owned.bytes);
+        }
     }
 
     pub fn install(self: Validated, alloc: std.mem.Allocator, comptime Backend: type, target: []const u8) !void {
@@ -261,7 +267,12 @@ pub const Validated = struct {
     pub fn installWithKeyring(self: Validated, alloc: std.mem.Allocator, comptime Backend: type, target: []const u8, fallback: ?[]const u8) !void {
         var executor = std.Io.Threaded.init(alloc, .{});
         defer executor.deinit();
-        var protection = try @import("../storage/auth_directory.zig").Protection.init(alloc, executor.io(), target, fallback);
+        const Protection = @import("../storage/auth_directory.zig").Protection;
+        // A seed recovery provider does not authorize writing credentials
+        // into an unprotected destination. Check before creating any files.
+        if (self.decrypted != null and Protection.keyringPath(fallback) == null)
+            return error.MissingAuthDirectoryKeyring;
+        var protection = try Protection.init(alloc, executor.io(), target, fallback);
         defer protection.deinit();
         var backend = try Backend.open(alloc, target, .{ .flush_threshold = 1, .directory_key = protection.key() });
         defer backend.close();
@@ -284,7 +295,10 @@ pub const Validated = struct {
             const key = try decodeBase64Alloc(alloc, entry.key_base64);
             defer alloc.free(key);
             const value = try decodeBase64Alloc(alloc, entry.value_base64);
-            defer alloc.free(value);
+            defer {
+                std.crypto.secureZero(u8, value);
+                alloc.free(value);
+            }
             try batch.put(.{ .name = entry.namespace }, key, value);
         }
         try batch.commit();

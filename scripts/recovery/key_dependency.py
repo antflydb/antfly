@@ -523,7 +523,11 @@ class EnvelopeDependency:
         if "key_dependency" not in row:
             # Source files always had owner-bound descriptors. Never downgrade
             # them to legacy key-ID-only evidence, even in key-only audits.
-            if required or fmt in ("directory_source_artifact", "workflow_artifacts"):
+            if required or fmt in (
+                "directory_source_artifact",
+                "workflow_artifacts",
+                "auth_seed",
+            ):
                 raise ValueError("missing required native key dependency")
             return None
         raw = row["key_dependency"]
@@ -610,6 +614,13 @@ class EnvelopeDependency:
                 if not valid_name(session) or (owner is not None and owner != session):
                     raise ValueError("invalid workflow session owner")
                 member = workflow_owner(session, "document")
+        elif fmt == "auth_seed":
+            generation = row.get("generation")
+            if not valid_name(generation):
+                raise ValueError("invalid standby auth generation")
+            scope, role = "antfly/standby/auth-seed/v1", "backup_stream"
+            recovery = "restore_and_read"
+            member = hashlib.sha256(generation.encode()).hexdigest()
         elif fmt == "lake_cache_key":
             scope, role = "antfly/lake-range-cache/v1", "cache_envelope"
             recovery = "disposable"
@@ -1204,6 +1215,7 @@ SINGLE_ENVELOPES = frozenset(
         "aflite",
         "managed_afe",
         "lake_cache_key",
+        "auth_seed",
         "raft_snapshot",
     }
 )

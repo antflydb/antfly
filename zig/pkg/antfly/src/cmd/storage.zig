@@ -726,6 +726,14 @@ pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.
         defer init.gpa.free(json);
         return printVerification(init.io, json);
     }
+    if (std.mem.eql(u8, kind, "verify-auth-seed")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const generation = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const report = try @import("antfly_local_sources").common_backup_files.verifyAuthSeed(init.gpa, init.io, path, generation, keyring, try parseInputLimit(iterator));
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     const migrate_auth = std.mem.eql(u8, kind, "encrypt-auth-store");
     if (migrate_auth or std.mem.eql(u8, kind, "verify-auth-store")) {
         const auth = @import("../storage/auth_directory.zig");
@@ -1046,6 +1054,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage restore-checkpoint-verifiers <incomplete-checkpoint> <archive> <checkpoint-out> <trusted-checkpoint-sha256>\n", .{});
     std.debug.print("Usage: antfly storage verify-restore-spool-key <source.spool.key> <primary-owner> <scope-hex> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage encrypt-auth-store <stopped-plaintext-directory> <new-directory> <keyring>\n", .{});
+    std.debug.print("Usage: antfly storage verify-auth-seed <file> <generation> <keyring> [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-auth-store <stopped-encrypted-directory> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring> [--table-id N | --workflow ROLE]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});

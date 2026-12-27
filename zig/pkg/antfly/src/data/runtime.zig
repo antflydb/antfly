@@ -18768,21 +18768,27 @@ pub const DataServer = struct {
         var auth_digest_owned: ?[]u8 = null;
         defer if (auth_digest_owned) |digest| alloc.free(digest);
         if (request.auth_artifact_json) |auth_json| {
-            const auth_path = try std.fs.path.join(alloc, &.{ building_root, "auth/auth-seed.json" });
+            const topology = antfly.hot_standby.seed_topology;
+            const ring = topology.authKeyring();
+            const relative = topology.authPath(ring);
+            const auth_path = try std.fs.path.join(alloc, &.{ building_root, relative });
             defer alloc.free(auth_path);
             const auth_parent = std.fs.path.dirname(auth_path) orelse return error.InvalidHASeedSnapshotRoot;
             try fs_paths.createDirPathPortable(io, auth_parent);
             {
                 var auth_file = try std.Io.Dir.cwd().createFile(io, auth_path, .{ .exclusive = true });
                 defer auth_file.close(io);
-                try auth_file.writeStreamingAll(io, auth_json);
+                var auth_buffer: [8192]u8 = undefined;
+                var writer = auth_file.writer(io, &auth_buffer);
+                try topology.writeAuthArtifact(alloc, io, &writer.interface, ring, request.generation, auth_json);
+                try writer.end();
                 try auth_file.sync(io);
             }
             try fs_paths.syncDirPortable(io, auth_parent);
             auth_digest_owned = try hotStandbySeedSnapshotFileSha256HexAlloc(alloc, io, auth_path);
             topology_auth_artifact = .{
-                .path = "auth/auth-seed.json",
-                .size_bytes = auth_json.len,
+                .path = relative,
+                .size_bytes = (try std.Io.Dir.cwd().statFile(io, auth_path, .{ .follow_symlinks = false })).size,
                 .sha256 = auth_digest_owned.?,
             };
         }
@@ -19307,7 +19313,10 @@ pub const DataServer = struct {
         var auth_lease: ?antfly.usermgr.UserManager.SeedCaptureLease = null;
         defer if (auth_lease) |*auth_capture_lease| auth_capture_lease.release();
         var auth_artifact_json: ?[]u8 = null;
-        defer if (auth_artifact_json) |body| alloc.free(body);
+        defer if (auth_artifact_json) |body| {
+            std.crypto.secureZero(u8, body);
+            alloc.free(body);
+        };
         if (self.api_server_cfg.auth_enabled) {
             const manager = self.api_server_cfg.user_manager orelse return error.HASeedCaptureAuthManagerMissing;
             auth_lease = manager.acquireSeedCaptureLease();

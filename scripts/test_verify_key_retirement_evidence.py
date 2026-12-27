@@ -18816,3 +18816,77 @@ def test_tenant_reads_exact_preflight_generation(
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
     assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "generation", "descriptor", "missing_inventory"]
+)
+def test_standby_auth_retirement_requires_pinned_generation(
+    backup_plan, tmp_path, fault
+):
+    plan, reports, _, _, _, publish, now = backup_plan
+    entry = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
+    entry.update(
+        id="standby", report="standby.json", inventory="standby.inventory.json"
+    )
+    entry["scope"] = {"directory_envelope_roots": [], "repository_roots": []}
+    item = dict(ref="seed", format="auth_seed", generation="ha-1")
+    inventory = tmp_path / entry["inventory"]
+    digest = "71" * 32
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [dict(**item, path="auth-seed.afe", sha256=digest)],
+            }
+        )
+    )
+    row = dict(
+        **item,
+        expected_sha256=digest,
+        object_id="ab" * 16,
+        size_bytes=256,
+        payload_bytes=100,
+        wrapping_key_id="previous",
+        archive_cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        status="verified_other_key",
+    )
+    if fault == "generation":
+        row["generation"] = "ha-2"
+    if fault != "descriptor":
+        row["key_dependency"] = dict(
+            version=1,
+            revision=1,
+            key_reference="previous",
+            key_version=None,
+            cipher="aes256-gcm",
+            role="backup_stream",
+            recovery="restore_and_read",
+            scope="antfly/standby/auth-seed/v1",
+            member=hashlib.sha256(row["generation"].encode()).hexdigest(),
+        )
+    audit = deepcopy(reports["local"])
+    audit.update(directory_envelope_coverage=[], copies=[row])
+    audit["inventory_sha256"] = entry["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    if fault == "missing_inventory":
+        del entry["inventory"]
+        with pytest.raises(ValueError, match="pinned inventory"):
+            evidence.match_report(
+                entry, audit, evidence.timestamp(plan["not_before"]), now, now, None
+            )
+        return
+    reports["standby"] = audit
+    plan["scopes"].append(entry)
+    result = evidence.reconcile(publish(), lambda: now)
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED, result
+        return
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["fleet"]["backup_recovery"]["copy_count"] == 2
+    previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+    assert previous["dependencies"] == [
+        {"scope_id": "standby", "ref": "seed", "format": "auth_seed"}
+    ]

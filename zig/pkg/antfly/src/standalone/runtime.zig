@@ -7729,6 +7729,18 @@ pub fn runFromIterator(
     try ensureDirPath(setup_io.io(), resolved.auth_store_root_dir);
 
     const auth_enabled = resolveAuthEnabled(cli, if (loaded_config) |*cfg| cfg else null);
+    // Seed installation runs out of process and cannot inherit a Lite CLI
+    // keyring. Both HA roles must resolve the same directory policy.
+    if (auth_enabled and hot_standby_role_requested) {
+        const Policy = @import("../storage/auth_directory.zig").Protection;
+        const installed = Policy.keyringPath(null);
+        if (Policy.keyringPath(lite_file_keyring)) |live| {
+            if (!std.mem.eql(u8, live, installed orelse return error.MissingAuthDirectoryKeyring))
+                return error.AuthDirectoryKeyringMismatch;
+        } else if (antfly.hot_standby.seed_topology.authKeyring() != null) {
+            return error.MissingAuthDirectoryKeyring;
+        }
+    }
     const oauth = @import("../api/oauth.zig");
     var oauth_arena = std.heap.ArenaAllocator.init(alloc);
     defer oauth_arena.deinit();

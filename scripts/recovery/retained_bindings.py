@@ -376,6 +376,23 @@ def local_copy_bindings(copy):
             if field in copy:
                 yield (field, copy["expected_sha256"]), copy[field]
         return
+    if fmt == "auth_seed":
+        proof = {
+            k: copy[k]
+            for k in (
+                "generation",
+                "object_id",
+                "wrapping_key_id",
+                "key_dependency",
+                "size_bytes",
+                "payload_bytes",
+                "archive_cipher",
+                "envelope_cipher",
+            )
+        }
+        yield copy["expected_sha256"], (fmt, proof)
+        yield (fmt, copy["object_id"]), copy["expected_sha256"]
+        return
     if fmt == LAKE_CACHE_FORMAT:
         # Different nodes may use the same cache root and owner. Only
         # identical marker bytes must authenticate the same envelope.

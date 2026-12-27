@@ -123,6 +123,38 @@ pub const verifySourcePath = @import("backup_generation.zig").verifySourcePath;
 pub const keyringStat = @import("backup_generation.zig").keyringStat;
 
 pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64) !Verification {
+    return verifyStream(alloc, io, path, keyring, max_input, max_expanded, null);
+}
+
+pub const auth_seed_scope = "antfly/standby/auth-seed/v1";
+
+pub fn authSeedMember(generation: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(generation, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+pub fn verifyAuthSeed(alloc: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyring: []const u8, limit: u64) ![]u8 {
+    if (generation.len == 0) return error.InvalidArgument;
+    const member = authSeedMember(generation);
+    const record = @import("secret_record.zig");
+    const binding: record.Identity = .{ .scope = auth_seed_scope, .key = &member, .revision = 1 };
+    const scanned = try verifyStream(alloc, io, path, keyring, limit, limit, binding);
+    defer scanned.archive.deinit(alloc);
+    if (scanned.archive.manifest_bytes != 8 or scanned.archive.payload_bytes == 0) return error.InvalidEncryptedBackup;
+    const dependency = record.KeyDependency{ .identity = binding, .key_id = scanned.archive.wrapping_key_id, .cipher = scanned.archive.envelope_cipher };
+    return dependency.reportJson(alloc, .backup_stream, .{
+        .format = "auth_seed",
+        .generation = generation,
+        .size_bytes = scanned.size_bytes,
+        .sha256 = scanned.sha256[0..],
+        .stream_id = scanned.archive.stream_id[0..],
+        .cipher = scanned.archive.cipher.name(),
+        .payload_bytes = scanned.archive.payload_bytes,
+    }, .{});
+}
+
+fn verifyStream(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64, binding: ?@import("secret_record.zig").Identity) !Verification {
     var source = try Dir.cwd().openFile(io, path, .{});
     defer source.close(io);
     const stat = try source.stat(io);
@@ -137,7 +169,7 @@ pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u
     var hashed = limited.interface.hashed(&hash, &hb);
     const ring_stat = try keyringStat(io, keyring);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
-    const archive = try codec.verify(alloc, ring.provider(), &hashed.reader, max_expanded);
+    const archive = try codec.verifyScoped(alloc, ring.provider(), &hashed.reader, binding, max_expanded);
     errdefer archive.deinit(alloc);
     var extra: [1]u8 = undefined;
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;

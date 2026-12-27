@@ -219,6 +219,7 @@ PAYLOAD_FILES = (
     - {"directory_key", "directory_primary_checkpoint", "directory_index_checkpoint"}
 ) | {
     "afe",
+    "auth_seed",
     "managed_afe",
     NATIVE_PRIMARY_AFE_FORMAT,
     "aflite",
