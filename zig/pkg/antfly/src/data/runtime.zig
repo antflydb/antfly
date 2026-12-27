@@ -1376,13 +1376,19 @@ pub const RaftTableApplyStateMachine = struct {
             }
             const prepared = &job.prepared.?;
             if (!prepared.decoded.independentStorageApply()) return;
-            if (DataServer.statement_test_faults and prepared.decoded.participant_commit != null and
-                @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_COMMIT") and
-                !parked.swap(true, .acq_rel))
-            {
-                std.log.warn("ordered commit parked group={d} index={d}", .{ job.group, job.index });
-                platform_time.sleepNs(10 * std.time.ns_per_s);
-                std.log.warn("ordered commit resumed group={d} index={d}", .{ job.group, job.index });
+            if (DataServer.statement_test_faults) {
+                const env = @import("antfly_platform").env;
+                const stage: ?[]const u8 = if (prepared.decoded.participant_commit != null and env.getenvBool("ANTFLY_TEST_PARK_ORDERED_COMMIT"))
+                    "commit"
+                else if (prepared.decoded.rows != null and env.getenvBool("ANTFLY_TEST_PARK_ORDERED_ROWS"))
+                    "rows"
+                else
+                    null;
+                if (stage != null and !parked.swap(true, .acq_rel)) {
+                    std.log.warn("ordered {s} parked group={d} index={d}", .{ stage.?, job.group, job.index });
+                    platform_time.sleepNs(10 * std.time.ns_per_s);
+                    std.log.warn("ordered {s} resumed group={d} index={d}", .{ stage.?, job.group, job.index });
+                }
             }
             const start = platform_time.monotonicNs();
             var result: []const u8 = "ok";

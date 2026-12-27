@@ -3419,6 +3419,7 @@ def sample_parked_worker(server):
 
 @pytest.mark.skipif(
     os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1"
+    and os.getenv("ANTFLY_TEST_PARK_ORDERED_ROWS") != "1"
     and os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") != "1",
     reason="requires a local fresh timeline build with -Dstatement-test-faults=true",
 )
@@ -3430,7 +3431,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
     enroll_local_owner(api)
     stages = [
         operation
-        for operation in ("commit", "projection")
+        for operation in ("commit", "rows", "projection")
         if os.getenv(f"ANTFLY_TEST_PARK_ORDERED_{operation.upper()}") == "1"
     ]
     assert len(stages) == 1, "select exactly one ordered worker to park"
@@ -3453,13 +3454,16 @@ def test_ordered_storage_managed_isolation(stateful_api):
             }
         },
     }
-    config, _ = hourly_config(4, "indexed")
     groups = {}
     for name in (parked, sibling):
+        # Only a single-range table guarantees a direct row entry for
+        # the whole batch. Keep the sibling's distributed path unchanged.
+        shards = 1 if stage == b"rows" and name == parked else 4
+        config, _ = hourly_config(shards, "indexed")
         path = f"/tables/{name}"
         finish_create_table(api, name, api._request("POST", path, config))
         probe = api.s.post(api.url + path + "/query", json=query, timeout=10)
-        groups[name] = fresh_roster(probe, 4)
+        groups[name] = fresh_roster(probe, shards)
 
     assert groups[parked].isdisjoint(groups[sibling])
     docs = {
@@ -3471,6 +3475,11 @@ def test_ordered_storage_managed_isolation(stateful_api):
         # The deliberate delay can exceed the decision probe deadline if
         # the worker owns the coordinator. Never retry a stateless batch.
         if response.status_code == 409:
+            if stage == b"rows":
+                # The single-range request can time out after proposal.
+                # Check eventual delivery below without replaying it.
+                assert response.text.strip() == "write outcome unknown"
+                return
             outcome = response.json()
             assert outcome["code"] == "transaction_outcome_unknown"
             assert outcome["retryable"] is False
@@ -3529,6 +3538,18 @@ def test_ordered_storage_managed_isolation(stateful_api):
                 timeout=8,
             )
             assert fresh_roster(proof, 4) == groups[sibling]
+        if stage == b"rows":
+            # The projection has committed, but the worker still owns the
+            # row effect. No reader may see that unapplied prefix.
+            before = api.s.post(
+                api.url + f"/tables/{parked}/query", json=query, timeout=8
+            )
+            assert fresh_roster(before, 1) == groups[parked]
+            result = before.json()
+            snapshot = result.get("responses", [result])[0]
+            assert snapshot["hits"]["total"]["relation"] == "exact"
+            assert snapshot["hits"]["total"]["value"] == 0
+            assert not snapshot["aggregations"]["h"].get("buckets")
         if pending.done():
             check_outcome(pending.result(), released=False)
         evidence += trace.read()
@@ -3556,7 +3577,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
             # Require evidence from the metric refresher, independently of
             # terminal tracing and without forwarding arbitrary log lines.
             expected_op = (
-                "consensus_apply" if stage == b"commit" else "consensus_projection"
+                "consensus_projection" if stage == b"projection" else "consensus_apply"
             )
             deadline = time.monotonic() + 45
             while True:

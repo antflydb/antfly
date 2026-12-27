@@ -32,7 +32,7 @@ for key in "${!ANTFLY_EXPERIMENT_@}" "${!ANTFLY_BENCH_@}" "${!ANTFLY_STATEMENT_@
 done
 unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
     ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
-    ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
+    ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_ROWS ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_LOG_FLIGHT_RECORDER ANTFLY_SLOW_OPERATION_MS ANTFLY_READER_PERIOD_MS
 targets=(statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
@@ -459,6 +459,7 @@ run_convergence handoff small isolated 0
 # Each pause is confined to one disposable fixture. The sibling must
 # finish its writes, read barriers and aggregations before release.
 ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_COMMIT=1 run_case test_ordered_storage_managed_isolation isolation-commit
+ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_ROWS=1 run_case test_ordered_storage_managed_isolation isolation-rows
 ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
 # Probe empty tables immediately after CREATE and after a short idle period.
 # Both paths must serve a consistent first read without retries.
@@ -547,6 +548,11 @@ unset ANTFLY_HOURLY_CRASH_DECISION
 # Keep resource convergence separate from the release timings. A scrape
 # may reuse observations, so require independent per-owner samples.
 run_convergence drain medium concurrent 100
+# Reproduce the single-range controls from #2164 before the 16-shard soak.
+# A seed write with an ambiguous outcome fails both profiles immediately.
+for profile in plain-32000-1-80 indexed-32000-1-80; do
+    ANTFLY_HOURLY_TIMELINE_TABLE= ANTFLY_HOURLY_ENROLL_LOCAL=1 run_profile "$profile"
+done
 # With no temporal index, the bounded histogram must stream beyond the
 # flat candidate budget and exclude rows outside the requested window.
 run_profile bounded_scan-120000-16-0

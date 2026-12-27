@@ -789,10 +789,12 @@ pub const Owned = struct {
 
     const trace_enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
 
-    // Split source controls can wrap a close. Their projection and
-    // visibility effects must remain on the topology driver's lane.
+    // Validated rows are literal storage effects. Apply them under the
+    // same per-group ordering as participant mutations. The driver still
+    // owns outcome publication and cursor advancement. Split source
+    // controls can wrap a close and must stay on the topology lane.
     pub fn independentStorageApply(self: *const Owned) bool {
-        return self.source == null and (self.closes_frontier or self.participant_body != null);
+        return self.source == null and (self.rows != null or self.closes_frontier or self.participant_body != null);
     }
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
@@ -1544,6 +1546,7 @@ pub fn checkOrderedEnvelope() !void {
         var recovered = try decode(a, target, wire);
         defer recovered.deinit(a);
         try std.testing.expect(recovered.rows == null and recovered.backup_body != null);
+        try std.testing.expect(!recovered.independentStorageApply());
         const control = try Stamp.decode(&recovered.stamp, &fence);
         const decoded = try BackupControl.parse(a, &fence, control.backup, recovered.backup_body.?);
         try std.testing.expectEqual(action, decoded.relational_topology.?.action);
@@ -1582,6 +1585,7 @@ pub fn checkOrderedEnvelope() !void {
     var identified = try decode(a, target, tagged);
     defer identified.deinit(a);
     try std.testing.expectEqual(17, identified.rows.?.req.timestamp_ns);
+    try std.testing.expect(identified.independentStorageApply());
     const nested = try identities.addToBatch(a, @splat(8), tagged);
     defer a.free(nested);
     try std.testing.expect(!looksLikeEntry(nested));
@@ -1634,6 +1638,7 @@ pub fn checkOrderedEnvelope() !void {
     defer decoded.deinit(a);
     try std.testing.expectEqualDeep(payload, try Stamp.decode(&decoded.stamp, &fence));
     try std.testing.expectEqual(17, decoded.rows.?.req.timestamp_ns);
+    try std.testing.expect(decoded.independentStorageApply());
     const closed = try encode(a, target, close, null);
     defer a.free(closed);
     var idle = try decode(a, target, closed);
