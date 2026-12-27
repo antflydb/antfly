@@ -26,7 +26,8 @@ behavior.
   released plaintext upgrades. Remove compatibility with PR-only formats.
 - [ ] Exercise resumable migration, rewrap, rotation and restore through crash
   and retry boundaries. Verify progress, cold reads and quorum before retirement.
-- [ ] Update the coverage record with tested boundaries and unresolved cases.
+- [x] Update the coverage record with tested boundaries and unresolved cases.
+  See [December 27 replacement and authorization reruns](#december-27-replacement-and-authorization-reruns).
 
 ## Deployment qualification
 
@@ -2620,3 +2621,133 @@ dependencies even while live peers advance. The corresponding inventory,
 recovery and architecture run on `0c75117eea23` with the local library
 passed 2,308 tests and 924 subtests. Cloud provider results in this
 section use offline fixtures.
+
+### December 27 replacement and authorization reruns
+
+The stripped Debug arm64 CLI with SHA-256 prefix `98a17de3b49a` passed
+both `remote-document-grants` cases at `a61cdcfeb1`. The local runner
+checked six observations on each backend. Revocable scan pages stay
+buffered until the serving task confirms the admission, including empty
+pages and credential-only requests. Protected pages are bounded at
+16 MiB. Three additional cases at `f88555e612` passed across encrypted
+Raft, encrypted QuePaxa and standby promotion. They withdrew a credential
+during embedding, withheld the pending query from the reranker and
+checked a fresh authorized request.
+
+At `49e22bae9f`, snapshot repair opens LEANN in the receiving replica's
+mode and verifies local vector bindings independently of committed graph
+records. Seven native snapshot tests and 36 origin tests passed. The
+interruption fixture starts recovery with 300 graph entries and no local
+bindings. The same packaged CLI passed mixed chained replacement on
+Raft and QuePaxa and cold lost-volume recovery on QuePaxa. All three ran
+on spiderbeetle with vector seed 683 in 978 seconds total. The
+earlier `c675c3631453` run passed cold loss but could not serve the
+generated index after chained replacement.
+
+The proof fixtures at `ba24eec707` distinguish a stripped countersignature
+from a newly signed classical receipt after activation. Both are rejected.
+The focused Debug run with diagnostic tracing passed 30 prerequisite and
+14 policy and recovery tests. Snapshot admission checks the separate
+source and completion records, including the QuePaxa decoder floor and
+the historical classical row. Completion may advance to the stronger
+policy across an activation.
+
+### Recovery, rotation and connection evidence
+
+The offline runs at `cdc85c8f82` and `8e9d9244b8` passed 5,906 tests
+with 284 subtests and 1,721 tests with 284 subtests respectively. These
+suites overlap. They check directory index enrollment, required WAL
+cipher, and Lite count and dependency completeness before accepting
+recovery evidence. The 914 lifecycle and rolling tests at `f7a1799775`
+passed using the local embedded library. A rotation cursor binds the
+reserved successor as well as the row count. An absent pending file
+blocks copying while cancellation can release the original verified
+fence. Row-only intermediate PR rotation cursors are unsupported.
+
+On `c675c3631453`, the Raft rollback retention case and both session
+expiry cases passed. The fresh QuePaxa reconnect case failed during
+startup with quorum loss. At `1f4491b98b`, two protocol tests and 40
+budget, contention and terminal receipt cases passed. The reconnect
+harness only retries definite pre-SQL refusals. When a terminal reply
+is lost it checks the original decision without resubmitting the command.
+Live deployment and provider identity checks are separate from these runs.
+
+The same `98a17de3b49a` binary passed all six consensus peer TLS cases
+and all four encrypted peer recovery cases on loopback. At `eb0b908b68`
+the latter took 573 seconds. The data-only and full-cluster Raft cases
+each verified 51 rotated directory roots. The cold and rolling QuePaxa
+cases each verified 27. The previous fixture restarted Raft metadata
+twice and undercounted the catalog roots. Each metadata voter contributes
+its WAL, projection and account store. Each data voter contributes two
+shared directories and four per shard. The tests require a cold read after
+the key change.
+
+At `f51a0f2669` the four offline suites for managed lifecycle, consensus
+rotation, rolling recovery and stopped rewrap passed 1,036 tests. A
+16-test overlapping rerun covered interrupted cleanup and lost replies.
+For an offline plaintext import, use `managed_lifecycle.py` with the
+original directory, options and operator secret file. Run
+`pending-migrations` to identify the unverified copy. Use the same plan
+and external checkpoint for `advance --cancel --copy-file-id ID`, first
+with `--dry-run`, then with `--expect-progress FILE` pointing to that
+preview. The fleet command takes the same cancellation flags. Check
+`verify --phase cancelled` before discarding the checkpoint. The copy
+can be absent on retry after cleanup. A verified file, published table,
+changed reservation or missing original checkpoint blocks cancellation.
+The source can stay unmounted.
+
+At `de3701c46b`, the offline provider suites passed 3,239 tests and 284
+subtests. An overlapping 714-test run restored 258 documents through the
+packaged CLI against a simulated GCS endpoint. When required, transport
+observations must identify the actual media reads, object generations,
+deployment and run. Kind receipts remain local. No live provider or
+deployed route was exercised. At `e55fdf2de3` nine fixture tests passed,
+including OAuth, native directory membership and both Raft and QuePaxa
+distributed secret recovery. OAuth settings stay in the child environment.
+File-based projections publish complete owner-only files.
+
+### Protected snapshots and transfer identity
+
+The stripped Debug builds at `239f5ce0aa` and `8b2e3fb038` passed
+23 storage protection tests on spiderbeetle, plus 36 Raft storage tests
+and transport suites of 104 and five tests on both Macs. The shared
+private-file helper checks reopened spools before writing and preserves
+private staging on retained copies. A protected native upload records
+the required format in its local manifest. The format check precedes
+staging. Authentication of the complete image is still required for
+installation. At `7ce83a3509`, replacement donors recheck ownership and
+membership after peer probes and the activation floor binds the cohort
+selected by metadata. The single-host tests do not qualify a live fleet.
+
+At `8510edc72d`, the two Raft transport suites and the storage suite
+passed all 145 tests on spiderbeetle. The receiver now distinguishes an
+ordinary snapshot, a protected native image and a signed cohort transfer
+before creating its spool. Length and prefix checks also apply on reopen.
+The focused QuePaxa package and cut check at `67e6ba01a6` passed.
+The donor must match the compacted WAL anchor even when the receiving
+projection has advanced beyond that anchor.
+
+At `6f9a9493f8`, the managed recovery selection passed 21 tests. The
+requester and peer pins, reporter, bootstrap file reservation, policy
+revision and cohort now come from one metadata read per transfer.
+The selection included the hidden three-voter fixture and the
+typed SQL and document grant cases at `fcda183c38`. The scoped
+architecture suite passed 214 tests at `8931b81560`.
+
+### Cluster recovery and retirement evidence
+
+With the `98a17de3b49a` CLI, three encrypted cluster restore cases passed
+on spiderbeetle in 64 seconds. They covered quorum loss at the same
+generation, checking each shard's roster and restarting every member of
+a five-voter cluster. Eight document and relational handoff and lost
+volume cases passed there in 533 seconds. These exercised both Raft and
+QuePaxa. Those binaries predate the transfer checks above.
+
+At `85bba50553`, 3,349 offline tests and 37 subtests passed. Fleet
+reconciliation compares generations and detached envelopes across
+inventory scopes. Four additional version 9 retirement tests at
+`11a64e9e78` exercised a mounted handoff through the packaged CLI with
+simulated provider inventories. A changed departing envelope, an
+incomplete incoming transfer keyring or a mismatched snapshot ID
+prevented clearance. Cloud permissions and retained provider bytes still
+require an isolated hosted drill.
