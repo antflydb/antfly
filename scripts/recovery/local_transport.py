@@ -215,6 +215,12 @@ VERIFIER_ARCHIVE = {
         "test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash": (None,),
     },
     "test_cli": {"test_released_store_root_proof_status_only": (None,)},
+    "test_released_root_proofs": {
+        "test_released_receipts_verify_only_with_original_enrollment": (
+            "child-fk",
+            "fk-child",
+        ),
+    },
     "test_released_enrollment_archive": {
         "test_released_enrollment_and_hybrid_successor": ("child", "fk"),
     },

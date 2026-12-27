@@ -23,15 +23,21 @@ The loopback recorder observes local validation before metadata admission.
 import hashlib
 import json
 import os
+import struct
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import conftest as harness
 import pytest
 import test_checkpoint_verifier_archive as archive_helpers
+from blake3 import blake3
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
 from helpers import start_http_server
 
 storage = archive_helpers.storage
+ENROLLMENT_CONTEXT = b"antfly/store-root-enrollment/v2/ml-dsa-87"
 
 
 def _compact(value):
@@ -42,6 +48,47 @@ def _identity_row(identity):
     store, root = identity["store_id"], identity["root_incarnation"]
     key = f"metadata:{21:016x}:store-root-enrollment:{store:016x}:{root:032x}"
     return key.encode(), _compact(identity)
+
+
+def _verify_replacement(proof, previous, predecessor):
+    """Verify both signatures against an independently encoded replacement."""
+    identity = proof["identity"]
+    assert proof["replaces_root"] == str(predecessor)
+    for field in ("metadata_incarnation", "node_id", "store_id"):
+        assert identity[field] == previous[field]
+    incarnation = int(identity["root_incarnation"])
+    assert str(incarnation) == identity["root_incarnation"]
+    assert incarnation not in (0, predecessor)
+    classical = bytes.fromhex(identity["public_key"])
+    assert classical != bytes(previous["public_key"])
+    public = bytes.fromhex(proof["mldsa87"]["public_key"])
+    pin = hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).digest()
+    assert identity["pq_key_id"] == pin.hex()
+    root = blake3(
+        ENROLLMENT_CONTEXT
+        + pin
+        + previous["metadata_incarnation"].encode("ascii")
+        + struct.pack("<QQ", previous["node_id"], previous["store_id"])
+        + incarnation.to_bytes(16, "little")
+        + classical
+    ).digest()
+    digest = blake3(
+        b"antfly/store-root-replacement/v1" + root + predecessor.to_bytes(16, "little")
+    ).digest()
+    ed = Ed25519PublicKey.from_public_bytes(classical)
+    pq = MLDSA87PublicKey.from_public_bytes(public)
+    ed_signature = bytes.fromhex(proof["signature"])
+    pq_signature = bytes.fromhex(proof["mldsa87"]["signature"])
+    ed.verify(ed_signature, digest)
+    pq.verify(pq_signature, digest, context=ENROLLMENT_CONTEXT)
+    # A replacement and an initial enrollment share the same verifier.
+    # Each signature must distinguish the two operations on its own.
+    with pytest.raises(InvalidSignature):
+        ed.verify(ed_signature, root)
+    with pytest.raises(InvalidSignature):
+        pq.verify(pq_signature, root, context=ENROLLMENT_CONTEXT)
+    with pytest.raises(InvalidSignature):
+        pq.verify(pq_signature, digest)
 
 
 @pytest.mark.parametrize("vector", ["child", "fk"])
@@ -82,15 +129,14 @@ def test_released_enrollment_and_hybrid_successor(storage, tmp_path, vector):
             timeout=20,
         )
         assert result.returncode == 0, result.stderr
-        return json.loads(result.stdout)
+        proof = json.loads(result.stdout)
+        _verify_replacement(proof, previous, predecessor)
+        return proof
 
     successor = issue(previous["root_incarnation"])
-    assert successor["replaces_root"] == str(previous["root_incarnation"])
     identity = successor["identity"]
-    assert identity["public_key"] != bytes(previous["public_key"]).hex()
     public = bytes.fromhex(successor["mldsa87"]["public_key"])
-    pin = hashlib.sha256(b"antfly/root-key/v2/ml-dsa-87" + public).digest()
-    assert identity["pq_key_id"] == pin.hex()
+    pin = bytes.fromhex(identity["pq_key_id"])
     new_row = _identity_row(
         {
             **identity,
@@ -105,23 +151,42 @@ def test_released_enrollment_and_hybrid_successor(storage, tmp_path, vector):
     # independently authorize both the decoder and the root-specific policy.
     incarnation = previous["metadata_incarnation"].encode()
     activation = archive_helpers._activation(version=339, owner=incarnation)
-    rows = [old_row, new_row, verifier, marker]
-    original = archive_helpers._checkpoint([activation, *rows])
+    public_rows = [old_row, new_row, verifier]
+    original = archive_helpers._checkpoint([activation, marker, *public_rows])
     digest = hashlib.sha256(original).hexdigest()
     checkpoint = tmp_path / "checkpoint"
     archive = tmp_path / "public"
     restored = tmp_path / "restored"
+    captured = tmp_path / "captured.afver"
+
+    def public_archive(checksum):
+        return (
+            b"AFVER001"
+            + bytes.fromhex(checksum)
+            + archive_helpers._checkpoint(public_rows)[8:]
+        )
+
     # Use the digest of each candidate to isolate activation from integrity.
+    # Check both export and recovery from an independently encoded archive.
     for private in (
-        [],
-        [archive_helpers._activation(version=338, owner=incarnation)],
-        [archive_helpers._activation(version=339, owner=b"2" * 32)],
+        [marker],
+        [archive_helpers._activation(version=338, owner=incarnation), marker],
+        [archive_helpers._activation(version=339, owner=b"2" * 32), marker],
+        [activation, (old_row[0] + b":native-restore-mldsa87", pin)],
+        [activation, (marker[0], bytes([pin[0] ^ 1]) + pin[1:])],
     ):
-        candidate = archive_helpers._checkpoint([*private, *rows])
+        candidate = archive_helpers._checkpoint([*private, *public_rows])
+        checksum = hashlib.sha256(candidate).hexdigest()
         checkpoint.write_bytes(candidate)
-        storage(checkpoint, archive, hashlib.sha256(candidate).hexdigest(), reject=True)
+        storage(checkpoint, archive, checksum, reject=True)
+        captured.write_bytes(public_archive(checksum))
+        checkpoint.write_bytes(archive_helpers._checkpoint(private))
+        storage(checkpoint, restored, checksum, archive=captured, reject=True)
     checkpoint.write_bytes(original)
     storage(checkpoint, archive, digest, pq_verifiers=1)
+    # Recover exactly the enrolled public keys. The private checkpoint
+    # retains sole authority over activation and the decoder version.
+    assert archive.read_bytes() == public_archive(digest)
 
     # Missing activation policy or a conflicting enrollment must block recovery.
     for surviving in ([activation], [marker]):
@@ -210,6 +275,7 @@ def _check_submission(binary, tmp_path, historical, fresh, other):
             invoke(
                 "enroll", dict(fresh, signature=historical["signature"]), reject=True
             )
+            invoke("enroll", dict(fresh, signature=other["signature"]), reject=True)
             invoke(
                 "enroll",
                 dict(fresh, mldsa87=other["mldsa87"]),

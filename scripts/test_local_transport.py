@@ -374,11 +374,20 @@ def test_remote_document_inventory_matches_pytest_collection():
     assert cases == sorted(local.expected_cases(matrix))
 
 
+@pytest.mark.parametrize(
+    "module", ("test_released_root_proofs", "test_released_enrollment_archive")
+)
+def test_released_proof_inventory_matches_pytest_collection(module):
+    cases = collected_cases(f"{module}.py")
+    matrix = {module: local.VERIFIER_ARCHIVE[module]}
+    assert cases == sorted(local.expected_cases(matrix))
+
+
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 66),
-        (local.SIGNED_SERVER, 68),
+        (local.SERVER, 68),
+        (local.SIGNED_SERVER, 70),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -523,7 +532,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 67
+    assert len(report["passed"]) == 69
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -578,7 +587,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 69
+    assert len(report["passed"]) == 71
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -628,7 +637,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-quepaxa-derived-grants", 31, {"antfly"}),
         ("encrypted-raft-derived-grants", 41, {"antfly"}),
         ("encrypted-derived-grants", 26, {"antfly"}),
-        ("checkpoint-verifier-archive", 17, {"antfly"}),
+        ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("encrypted-replica-recovery", 54, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
