@@ -67489,8 +67489,8 @@ test "CUDA routed experts over BF16 banks agree with a host reference" {
                             g += xv * bf(gate_up[(e * 2 * inner + j) * hidden + h]);
                             u += xv * bf(gate_up[(e * 2 * inner + inner + j) * hidden + h]);
                         }
-                        const gelu = 0.5 * g * (1 + std.math.tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
-                        act[j] = round(@floatCast(gelu * u));
+                        const activated_gate = 0.5 * g * (1 + std.math.tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
+                        act[j] = round(@floatCast(activated_gate * u));
                     }
                     var y: f64 = 0;
                     for (0..inner) |j| y += act[j] * bf(down[(e * hidden + c) * inner + j]);
