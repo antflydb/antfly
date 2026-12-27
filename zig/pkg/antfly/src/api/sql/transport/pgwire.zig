@@ -1681,9 +1681,7 @@ pub const Adapter = struct {
             if (admitted.live_user_manager == null or admitted.user_instance_id == null) return;
         }
         var job: Job = .{ .adapter = self, .alloc = a, .credential = credential, .request = request, .kind = .notification_connect };
-        // Notification discovery reads the catalog before ReadyForQuery.
-        // A missing quorum here cannot have run a client statement.
-        self.dispatch(&job) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
+        try self.dispatch(&job);
     }
 
     fn hasNotifications(_: *anyopaque, identity: wire.Identity) bool {
@@ -4117,7 +4115,12 @@ const Job = struct {
                 !std.mem.eql(u8, self.request.namespace orelse "public", "public")) return error.Forbidden;
         }
         if (self.kind == .discard_connection) return self.runDiscard();
-        if (self.kind == .notification_connect) return self.runNotificationConnect();
+        if (self.kind == .notification_connect) {
+            // Discovery reads the catalog before ReadyForQuery. Classify a
+            // refusal before Job.run captures the diagnostic for the wire.
+            self.runNotificationConnect() catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
+            return;
+        }
         if (self.kind == .notifications) return self.runNotifications();
         // Every SQL completion boundary, including streamed/routine execution
         // and errors, must observe incoming messages beyond an older cache cut.
