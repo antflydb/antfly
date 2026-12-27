@@ -28,6 +28,14 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             if (!context.setting_admin) return error.Forbidden;
             if (id == 0) return error.InvalidStoreReporterFence;
         },
+        .managed_table_point_route,
+        .managed_table_range_plan,
+        .managed_table_enrollment_status,
+        .managed_table_readiness,
+        => {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+        },
         .sql_catalog_outcome, .sql_population_lineage => {
             if (!context.setting_admin) return error.Forbidden;
         },
@@ -79,6 +87,10 @@ pub fn project(
 ) ![]u8 {
     try context.ensureActive();
     const bytes = try switch (input) {
+        .managed_table_point_route => |request| (try store.managedTablePointRouteJson(a, group, request)) orelse a.dupe(u8, "null"),
+        .managed_table_range_plan => |request| (try store.managedTableRangePlanJson(a, group, request)) orelse a.dupe(u8, "null"),
+        .managed_table_enrollment_status => |request| std.json.Stringify.valueAlloc(a, try store.managedTableEnrollmentStatus(group, request), .{}),
+        .managed_table_readiness => |request| std.json.Stringify.valueAlloc(a, try store.managedTableReadiness(group, request), .{}),
         .store_report_basis => |id| std.json.Stringify.valueAlloc(a, try store.storeReportBasis(a, group, id), .{}),
         .write_validation_revision => std.json.Stringify.valueAlloc(a, metadata_api.MetadataHead{
             .metadata_group_id = group,

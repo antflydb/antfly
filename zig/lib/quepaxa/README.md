@@ -1259,6 +1259,15 @@ Compare these paths when a new SQL or REST action is added.
 | [SQL lifecycle](../../pkg/antfly/src/api/sql/catalog/catalog.zig) | Coordinated database retirement owns SQL DROP DATABASE. The ordinary REST restricted drop has a separate content and owner check. |
 | [Replication DDL](../../pkg/antfly/src/api/sql/catalog/replication_ddl.zig) | Publication DDL carries its own envelope. Subscription create, alter and drop use prepared commands. |
 
+[Managed table reads](../../pkg/antfly/src/system_catalog/replicated_reads.zig)
+share administrative authorization and projection for point routes, range
+plans, enrollment status and readiness. Each engine obtains a quorum read
+before consulting the local catalog. An ordinary table returns JSON `null`
+for all four calls, including after a cold restart. A voter that cannot
+establish a quorum must report unavailability even when no grant exists.
+Managed cohort creation, publication and native primary lifecycle still
+depend on Raft authority. These read checks do not qualify those writes.
+
 The [paired catalog tests](../../e2e/antfly/test_system_catalog.py) cover
 cold recovery for these SQL payloads. Connected subscriptions require
 a dedicated PostgreSQL logical publisher. Both engines passed initial

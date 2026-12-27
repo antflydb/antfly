@@ -348,6 +348,38 @@ def test_large_batch_repairs_a_lagging_cold_voter(three_by_three_backup_cluster)
                 rows.update(marker)
 
 
+def _assert_no_managed_route(cluster, table, table_id):
+    """Ordinary tables must never acquire managed grants or destinations."""
+    if cluster.backend == "raft":
+        leader = cluster.metadata_leader_id(timeout_s=30)
+        assert leader is not None, cluster.debug_logs()
+        voter = leader - 1
+    else:
+        voter = 1  # This voter survives both cold quorum restarts.
+    target = {"table": table}
+    policy = [1] * 16
+    queries = {
+        "managed_table_point_route": {
+            "target": target,
+            "key_hex": b"doc:first".hex(),
+            "include_grant_authority": True,
+            "require_serving": True,
+        },
+        "managed_table_range_plan": {
+            "target": target,
+            "sql_principal": {"kind": "user", "instance": [4] * 16},
+        },
+        "managed_table_enrollment_status": {"target": target, "policy_id": policy},
+        "managed_table_readiness": {"table_id": table_id, "policy_id": policy},
+    }
+    for name, query in queries.items():
+        response = cluster._admin_catalog(
+            cluster.metadata_admin_urls[voter], {name: query}
+        )
+        assert response.status_code == 200, (name, response.text)
+        assert response.json() is None, (name, response.text)
+
+
 @backups.both_replication_backends
 def test_document_mutations_survive_cold_catalog_and_data_quorums(
     three_by_three_backup_cluster,
@@ -365,6 +397,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             timeout_s=90,
         ), cluster.debug_logs()
         table_id = int(definition["table_id"])
+        _assert_no_managed_route(cluster, table, table_id)
         receipt = backups._batch_cluster_docs_when_writable(
             cluster, session, table, inserts=INITIAL_ROWS
         )
@@ -442,6 +475,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
 
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         cluster.restart_cold_majority(metadata=False, voters=survivors)
+        _assert_no_managed_route(cluster, table, table_id)
         for voter in survivors:
             if identified_reply is not None:
                 _assert_identified_replay(

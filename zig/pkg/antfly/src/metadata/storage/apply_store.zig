@@ -106867,6 +106867,10 @@ fn runManagedHiddenTableRecovery() !void {
         last_registration = registration;
     }
     const ready = (try store.managedTableReadiness(group, readiness)).?;
+    const reads = @import("../../system_catalog/replicated_reads.zig");
+    const admin: @import("antfly_local_sources").api_operation.RequestContext = .{ .setting_admin = true };
+    const ready_json = try reads.project(&store, scratch, group, null, admin, .{ .managed_table_readiness = readiness });
+    try std.testing.expectEqualDeep(ready, try std.json.parseFromSliceLeaky(managed_birth.Ready, scratch, ready_json, .{}));
     try std.testing.expectEqual(@as(u32, 2), ready.ranges);
     try std.testing.expectEqual(@as(u32, 6), ready.copies);
     try std.testing.expectEqual(second_pending.definition.policy.catalog_epoch, ready.catalog_epoch);
@@ -107103,6 +107107,9 @@ fn runManagedHiddenTableRecovery() !void {
         try receiver.managedTableSealControl(group, ready, true);
         try std.testing.expectEqualDeep(expected_enrollment, (try receiver.managedTableEnrollmentStatus(group, enrollment_request)).?);
         try std.testing.expectEqualStrings(point_json, (try receiver.managedTablePointRouteJson(scratch, group, point)).?);
+        const status_json = try reads.project(&receiver, scratch, group, null, admin, .{ .managed_table_enrollment_status = enrollment_request });
+        try std.testing.expectEqualDeep(expected_enrollment, try std.json.parseFromSliceLeaky(managed_birth.EnrollmentStatus, scratch, status_json, .{}));
+        try std.testing.expectEqualStrings(point_json, try reads.project(&receiver, scratch, group, null, admin, .{ .managed_table_point_route = point }));
         try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
     }
     const revision_update: managed_birth.GrantRevisionUpdate = .{

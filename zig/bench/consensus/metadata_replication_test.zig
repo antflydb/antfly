@@ -120,6 +120,46 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
     try std.testing.expect(submitted);
 }
 
+const managed_read_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver.catalogCall{
+    .{ .managed_table_point_route = .{ .target = .{ .table = "unpublished" }, .key_hex = "61", .include_grant_authority = true } },
+    .{ .managed_table_range_plan = .{ .target = .{ .table = "unpublished" }, .sql_principal = .{ .kind = .user, .instance = @splat(4) } } },
+    .{ .managed_table_enrollment_status = .{ .target = .{ .table = "unpublished" }, .policy_id = @splat(1) } },
+    .{ .managed_table_readiness = .{ .table_id = 42, .policy_id = @splat(1) } },
+};
+
+test "QuePaxa HTTP managed routing and enrollment reads require admin and a live quorum" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/managed-reads", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const source = adapter.adminSource(&first);
+    const call = source.vtable.system_catalog.?;
+    const admin: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
+    for (&managed_read_requests) |*query| {
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
+        try std.testing.expectEqualStrings("null", try call(source.ptr, tmp, admin, query.*));
+    }
+    try std.testing.expectEqual(@as(u64, 0), first.system_catalog_proposals.snapshot().committed);
+    cluster.stop(1);
+    cluster.stop(2);
+    first.max_rounds = 2;
+    for (&managed_read_requests) |*query| {
+        try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, query.*));
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, call(source.ptr, tmp, admin, query.*));
+    }
+}
+
 test "QuePaxa HTTP session compare marks only the matching proposal and preserves read failure evidence" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -4099,8 +4139,14 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     } };
     _ = client.withSettingAuthority("wrong-catalog-test-setting-secret", credentials.setting_authority_issuer);
     try std.testing.expectError(error.Forbidden, client.readSystemCatalog(follower_uri, parent_decision, 5000, null));
+    try std.testing.expectError(error.Forbidden, client.readSystemCatalog(follower_uri, managed_read_requests[0], 5000, null));
     _ = client.withSettingAuthority(credentials.setting_authority_secret, credentials.setting_authority_issuer);
     try std.testing.expectError(error.GenerationPublicationNotFound, client.readSystemCatalog(follower_uri, parent_decision, 5000, null));
+    for (&managed_read_requests) |*query| {
+        var observation = try client.readSystemCatalog(follower_uri, query.*, 5000, null);
+        defer observation.deinit(a);
+        try std.testing.expectEqualStrings("null", observation.body);
+    }
     var basis = try client.readSystemCatalog(follower_uri, .{ .store_report_basis = registration.store_id }, 5000, null);
     defer basis.deinit(a);
     var parsed_basis = try std.json.parseFromSlice(struct { cursor: @TypeOf(patched) }, tmp, basis.body, .{ .ignore_unknown_fields = true });

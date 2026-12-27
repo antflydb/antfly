@@ -1805,10 +1805,6 @@ fn AdapterFor(comptime Group: type) type {
                 .prepare_native_primary_create,
                 .managed_file_provision_ticket,
                 .managed_file_work_page,
-                .managed_table_readiness,
-                .managed_table_enrollment_status,
-                .managed_table_point_route,
-                .managed_table_range_plan,
                 .seal_managed_table,
                 .publish_managed_table,
                 .advance_managed_table_grants,
@@ -1921,6 +1917,10 @@ fn AdapterFor(comptime Group: type) type {
                 .fk_initial_retirement_page => return error.InitialFkRetirementNotActivated,
                 // Keep this switch exhaustive. A new command must choose its
                 // submission or read path before the server can expose it.
+                .managed_table_point_route,
+                .managed_table_range_plan,
+                .managed_table_enrollment_status,
+                .managed_table_readiness,
                 .store_report_basis,
                 .write_validation_revision,
                 .write_validation,
