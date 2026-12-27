@@ -316,10 +316,11 @@ pub const Planned = struct {
 
     /// Serve image requests' vision tower from a planned forward over the
     /// Gemma 4 tower's backend ops, with its weights resident on the wrapped
-    /// backend. `ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER=0` leaves images on the
-    /// resident session's source arithmetic.
+    /// backend (`ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER=1`). Off by default: on
+    /// the GB10 it gives the same answers but projects an image 1.6 to 1.7
+    /// times slower than the source tower (invoice 721 against 425 ms).
     pub fn attachProjector(self: *Planned, projector: *projector_mod.ProjectorStore) !void {
-        if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER", true)) return;
+        if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_PLANNED_TOWER", false)) return;
         const weights = try self.allocator.create(projector_mod.PlannedTowerWeights);
         errdefer self.allocator.destroy(weights);
         weights.* = .init(&self.cb, self.allocator, projector);
@@ -349,6 +350,7 @@ pub const Planned = struct {
                     break :blk err;
                 };
                 self.notePeak(plan, .tower, guided_before);
+                if (plan_mod.stats_requested()) plan_mod.logStats(plan);
                 return projected;
             };
             plan.abandon();
