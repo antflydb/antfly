@@ -24,6 +24,7 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
 | Managed columns | Both shared-role and separate-role replacements passed on spiderbeetle in 150 seconds. Two runs under local contention hit deadlines. | [Managed enrollment](../../zig/e2e/antfly/test_managed_enrollment.py) on `fbd96d0bebe2` |
 | File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
+| Cluster admission and recovery | Voters must finish replay before contributing to readiness. An interrupted recovery discards scratch references while retaining observations of external files and permissions. | [Catalog merge and recovery retries](#december-27-catalog-merge-and-recovery-retries) |
 
 ## Local correctness and architecture
 
@@ -3074,3 +3075,34 @@ The follow-up at `b0d7de9b37` passed 271 focused checks for Lite locks,
 private staging and mounted replay with the macOS embedded library.
 Keep the [maintenance fence](../operations/managed-retirement.md)
 active throughout recovery and retirement.
+
+### December 27 catalog merge and recovery retries
+
+The [follow-up PR](https://github.com/antflydb/antfly/pull/2274) incorporated
+`origin/main` at `2070d57fa3` in `dfaafd0d8e`. The relational-index adapter
+at `dcc61e8d85` waits only when the coordinator admitted a proposal. A
+repeat reads the original journal entry and still checks pending standby
+effects. QuePaxa snapshot pins now take their protection policy from the
+same observer that owns the projection. A protected recipient refuses a
+plaintext transfer before creating a pending restore.
+
+The focused stripped Debug runs on macOS arm64 covered the following
+changes during integration.
+
+| Checks | Scope and result |
+|---|---|
+| Metadata and shard HTTP | All 93 cases passed on spiderbeetle. A rolling voter held the registration floor at 214. A fully upgraded roster activated 391 and kept it after proposer loss. The paired-signature read still required enrollment. |
+| Checkpoint roster | All 70 metadata proof-policy checks passed, including learner promotion, joint consensus and a three-to-five-to-three voter transition. Four storage transfer cases passed for protected snapshots and key dependencies. |
+| Architecture and transport | At `35d51001e9`, the architecture and local transport runner tests passed 995 cases and 1,005 subtests. The runner now has an `encrypted-managed-sql` focus for the two role layouts and a 256-row sparse join. |
+| Recovery retries | At `df8169a758`, five recovery and retained-backup suites passed 1,255 tests and 311 subtests with the local embedded library and server `c91582773ece`. Interrupted native staging reuses complete private blobs and authenticates the entire selection before publishing references. |
+
+The HTTP and proof checks ran against focused source changes during
+the merge. They do not qualify a packaged cluster. The provider tests
+used offline fixtures, including GCS and AWS responses. Hosted IAM,
+deployed TLS and production retention remain separate checks.
+
+Before the merge, server `c91582773ece` passed both remote document
+revocation cases in 83 seconds. Six further cases took 1,128 seconds
+on encrypted Raft and QuePaxa clusters. They exercised generated graph
+and ranked results, shuffled joins and artifact vector search. These
+runs predate the reverse graph probe changes in `79a21a1daf`.
