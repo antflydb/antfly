@@ -1188,6 +1188,8 @@ antfly_statement_close_deferred_clock_total antfly_statement_close_deferred_pref
 antfly_statement_close_deferred_timeout_total
 antfly_statement_close_ns_total antfly_statement_close_admission_ns_total
 antfly_statement_close_capture_ns_total antfly_statement_close_catalog_ns_total
+antfly_statement_close_projection_loads_total antfly_statement_close_projection_ns_total
+antfly_statement_close_slice_reuses_total
 antfly_statement_close_observe_ns_total antfly_statement_close_validate_ns_total
 antfly_statement_close_append_ns_total antfly_statement_close_release_ns_total
 antfly_statement_peer_barriers_total antfly_statement_peer_barrier_ns_total
@@ -1198,7 +1200,10 @@ antfly_statement_visibility_waits_total antfly_statement_visibility_wait_ns_tota
 
 
 CAPTURE_CONFLICT = re.compile(
-    r'antfly_statement_capture_conflicts_total\{observed="((?:primary|replay)_(?:mutation|capture|other)|transaction)"\} (\d+)'
+    r'antfly_statement_capture_conflicts_total\{observed="('
+    r"(?:primary|replay)_(?:mutation|capture|other)|transaction|"
+    r"owner_(?:registry|transition|cold_slot|unavailable)|pin_(?:native|prefix)"
+    r')"\} (\d+)'
 )
 
 
@@ -1215,6 +1220,13 @@ def test_native_capture_conflicts_keep_only_bounded_states(monkeypatch):
                 ("primary_other", 2),
                 ("replay_capture", 4),
                 ("transaction", 0),
+                ("owner_registry", 12),
+                ("owner_cold_slot", 1),
+                ("owner_unavailable", 3),
+                ("owner_transition", 0),
+                ("pin_native", 5),
+                ("pin_prefix", 2),
+                ("owner_unrecognized", 4),
                 ("unknown", 1),
             ]
         ),
@@ -1225,6 +1237,12 @@ def test_native_capture_conflicts_keep_only_bounded_states(monkeypatch):
         "capture_primary_other_total": 2,
         "capture_replay_capture_total": 4,
         "capture_transaction_total": 0,
+        "capture_owner_registry_total": 12,
+        "capture_owner_cold_slot_total": 1,
+        "capture_owner_unavailable_total": 3,
+        "capture_owner_transition_total": 0,
+        "capture_pin_native_total": 5,
+        "capture_pin_prefix_total": 2,
     }
 
 
@@ -1910,6 +1928,19 @@ def check_read(
     return "ok"
 
 
+def timed_read(client, url, query, *args, **kwargs):
+    """Time the buffered response separately while keeping checks inside the total."""
+    delivered = None
+    try:
+        response = client.post(url, json=query, timeout=180)
+        delivered = time.monotonic_ns()
+        status = check_read(response, *args, **kwargs)
+    except requests.RequestException as exc:
+        # Response.json() can also raise RequestException, after delivery.
+        status = type(exc).__name__
+    return status, delivered, time.monotonic_ns()
+
+
 def route_rates(counts, elapsed_ns):
     """Count verified completions over the same wall interval across routes."""
     if elapsed_ns <= 0:
@@ -2050,6 +2081,62 @@ def test_reader_stream_unpaced_has_no_imputed_schedule():
         assert data[field] is None
 
 
+def pacing_by_intent(streams):
+    """Compare actual request mix with the slots offered to each reader."""
+    total = sum(s["issued"] for s in streams)
+    scheduled = sum(s["scheduled"] or 0 for s in streams)
+    result = {}
+    for kind in ("normal", "forced"):
+        readers = [s for s in streams if s["kind"] == kind]
+        if not readers:
+            continue
+        issued = sum(s["issued"] for s in readers)
+        offered = (
+            sum(s["scheduled"] for s in readers)
+            if readers[0]["scheduled"] is not None
+            else None
+        )
+        result[kind] = dict(
+            readers=len(readers),
+            issued=issued,
+            issued_share=issued / total if total else None,
+            scheduled=offered,
+            scheduled_share=offered / scheduled if scheduled else None,
+            missed=offered - issued if offered is not None else None,
+            issued_fraction=issued / offered if offered else None,
+        )
+    return result
+
+
+def test_pacing_by_intent_keeps_missed_slots_and_drained_failures_in_mix():
+    normal = [(0, 10, 1, "scan"), (100, 110, 2, "scan"), (200, 210, 3, "scan")]
+    forced = [(0, 300, 1, None)]
+    streams = [
+        dict(kind=kind, **reader_stream(events, 0, 250, 100))
+        for kind, events in [("normal", normal)] * 3 + [("forced", forced)]
+    ]
+    paced = pacing_by_intent(streams)
+    assert paced["normal"]["issued_share"] == 0.9
+    assert paced["normal"]["scheduled_share"] == 0.75
+    assert paced["normal"]["issued_fraction"] == 1
+    assert paced["forced"] == dict(
+        readers=1,
+        issued=1,
+        issued_share=0.1,
+        scheduled=3,
+        scheduled_share=0.25,
+        missed=2,
+        issued_fraction=1 / 3,
+    )
+    unpaced = pacing_by_intent(
+        [dict(kind="normal", **reader_stream(normal, 0, 250, 0))]
+    )
+    assert unpaced["normal"]["issued_share"] == 1
+    for field in ("scheduled", "scheduled_share", "missed", "issued_fraction"):
+        assert unpaced["normal"][field] is None
+    assert pacing_by_intent([]) == {}
+
+
 def latency_quantiles(bins):
     """Convert the merged microsecond histogram only after measurement."""
     return {
@@ -2101,6 +2188,110 @@ def client_latencies(latency):
         ),
         forced=summary(forced),
     )
+
+
+def reader_clocks(streams, deliveries):
+    """Reduce paired response and validation times after all readers stop.
+
+    Include drained requests and failed checks. A POST that raised has only
+    a time to failure. The official latency still covers the whole attempt.
+    """
+    groups = defaultdict(
+        lambda: dict(delivery=Counter(), validation=Counter(), post_failure=Counter())
+    )
+    for (kind, events), stamps in zip(streams, deliveries, strict=True):
+        for (started, finished, _, route), delivered in zip(
+            events, stamps, strict=True
+        ):
+            for key in (kind, kind + "/" + (route or "failed")):
+                bins = groups[key]
+                if delivered is None:
+                    bins["post_failure"][duration_bin_us(finished - started)] += 1
+                else:
+                    bins["delivery"][duration_bin_us(delivered - started)] += 1
+                    bins["validation"][duration_bin_us(finished - delivered)] += 1
+    return {
+        key: {
+            stage: dict(samples=values.total(), **latency_quantiles(values))
+            for stage, values in bins.items()
+        }
+        for key, bins in groups.items()
+    }
+
+
+def test_reader_clocks_keep_delayed_validation_in_target_and_drain(monkeypatch):
+    ms = 1_000_000
+    now = 0
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+
+    class Client:
+        def post(self, url, *, json, timeout):
+            nonlocal now
+            now += 4 * ms
+            return self
+
+    def delayed_check(response):
+        nonlocal now
+        now += 52 * ms
+        return "ok"
+
+    monkeypatch.setitem(globals(), "check_read", delayed_check)
+    status, delivered, finished = timed_read(Client(), "/query", {})
+    assert status == "ok"
+    key = "normal/materialized_temporal"
+    streams = [("normal", [(0, finished, 1, "materialized_temporal")])]
+    clocks = reader_clocks(streams, [[delivered]])
+    assert clocks[key] == clocks["normal"]
+    assert clocks[key]["delivery"]["p99_ms"] == 4
+    assert clocks[key]["validation"]["p99_ms"] == 52
+    assert clocks[key]["post_failure"]["p99_ms"] is None
+    clients = started_latencies(streams, 0, 10 * ms)["first"]
+    targets = p99_observations(
+        dict(
+            latency_by_route={key: clients["normal"]},
+            latency_by_client=clients,
+            reader_clocks=clocks,
+        )
+    )
+    for target in ("normal", "materialized"):
+        assert targets[target]["p99_ms"] == 56
+        assert targets[target]["below_target"] is False
+
+
+def test_reader_clocks_separate_failed_post_from_invalid_response(monkeypatch):
+    ms = 1_000_000
+    ticks = iter([20 * ms, 25 * ms, 55 * ms])
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(ticks))
+
+    class Client:
+        status_code = 200
+
+        def post(self, url, *, json, timeout):
+            if json["timeout"]:
+                raise requests.Timeout()
+            return self
+
+        def json(self):
+            raise requests.exceptions.JSONDecodeError("invalid", "", 0)
+
+    events, stamps = [], []
+    for start, timeout, error in (
+        (0, True, "Timeout"),
+        (20 * ms, False, "JSONDecodeError"),
+    ):
+        status, delivered, finished = timed_read(
+            Client(), "/query", {"timeout": timeout}, {}, False, True
+        )
+        assert status == error
+        events.append((start, finished, 0, None))
+        stamps.append(delivered)
+    clocks = reader_clocks([("forced", events)], [stamps])
+    assert clocks["forced"] == clocks["forced/failed"]
+    for stage, elapsed in (("post_failure", 20), ("delivery", 5), ("validation", 30)):
+        assert clocks["forced"][stage]["samples"] == 1
+        assert clocks["forced"][stage]["p99_ms"] == elapsed
+    with pytest.raises(ValueError):
+        reader_clocks([("forced", events)], [stamps[:1]])
 
 
 def started_latencies(streams, origin, end):
@@ -3261,6 +3452,7 @@ def test_hourly_comparison(stateful_api):
     initial = quiet(0)
 
     failed_windows = [[] for _ in range(4)]
+    deliveries = [[] for _ in range(reader_count)]
     data_path = api._server.data_log_path
 
     def reader(index):
@@ -3290,22 +3482,20 @@ def test_hourly_comparison(stateful_api):
                 if attempt is None:
                     break
                 started, slot = attempt
-                try:
-                    response = client.post(url, json=queries[exact], timeout=180)
-                    status = check_read(
-                        response,
-                        expected,
-                        active,
-                        exact,
-                        route,
-                        shards=shards,
-                        expected_groups=initial_groups,
-                        sample=sample,
-                    )
-                except requests.RequestException as exc:
-                    status = type(exc).__name__
-                finished = time.monotonic_ns()
+                status, delivered, finished = timed_read(
+                    client,
+                    url,
+                    queries[exact],
+                    expected,
+                    active,
+                    exact,
+                    route,
+                    shards=shards,
+                    expected_groups=initial_groups,
+                    sample=sample,
+                )
                 elapsed_ns = finished - started
+                deliveries[index].append(delivered)
                 if status != "ok" and len(failed_windows[index]) < 4:
                     failed_windows[index].append(
                         (started, finished, status, offset, data_path.stat().st_size)
@@ -3543,6 +3733,8 @@ def test_hourly_comparison(stateful_api):
         native_phases=native.report(),
         native_phases_by_route={k: v.report() for k, v in by_route.items()},
         admission_by_intent=admission_by_intent(admission_samples, streams),
+        reader_clocks=reader_clocks(reader_events, deliveries),
+        pacing_by_intent=pacing_by_intent(streams),
         reader_period_ns=period,
         data_control_tick_ms=data_control_tick_ms(),
         reader_streams=streams,
