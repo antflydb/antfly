@@ -22,7 +22,7 @@ selects 68 encrypted replica cases. This record combines focused reruns.
 | Managed Raft replacement | Resumed a partial checkpoint, replaced one voter and verified the published successor after a cold restart. | [Four physical roots on an encrypted volume](../../zig/e2e/antfly/test_managed_checkpoint_replacement.py) on `f742eaf5cb5d` |
 | Remote grants | Both backends denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `98a17de3b49a` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
 | Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
-| Managed columns | Both shared-role and separate-role replacements passed on spiderbeetle in 150 seconds. Two runs under local contention hit deadlines. | [Managed enrollment](../../zig/e2e/antfly/test_managed_enrollment.py) on `fbd96d0bebe2` |
+| Managed columns | Both role layouts, a 256-row sparse join, failover and prepared reads after revocation passed in 789 seconds. | [Managed SQL qualification](#december-27-managed-sql-after-the-catalog-merge) on `d2ce1f90da19` |
 | File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
 | Cluster admission and recovery | Voters must finish replay before contributing to readiness. An interrupted recovery discards scratch references while retaining observations of external files and permissions. | [Catalog merge and recovery retries](#december-27-catalog-merge-and-recovery-retries) |
 
@@ -3106,3 +3106,22 @@ revocation cases in 83 seconds. Six further cases took 1,128 seconds
 on encrypted Raft and QuePaxa clusters. They exercised generated graph
 and ranked results, shuffled joins and artifact vector search. These
 runs predate the reverse graph probe changes in `79a21a1daf`.
+
+### December 27 managed SQL after the catalog merge
+
+On spiderbeetle, the stripped Debug server built from `79a21a1daf`
+passed all three [managed SQL cases](../../zig/e2e/antfly/test_managed_enrollment.py)
+on disposable encrypted APFS volumes. The `encrypted-managed-sql` runner
+validated the recorded checks and server digest
+`d2ce1f90da196944e6afc38d516691345681712718354f49e0499027071ee4dc`.
+
+| Case | Observations | Seconds |
+|---|---|---:|
+| Shared role | Cold reopen, revoked decryption and retained public reads | 66.7 |
+| Separate roles | Cold reopen, revoked decryption and retained public reads | 71.5 |
+| Sparse range and join | 256 rows, leader failover, prepared reads after revocation, public reads and spill cleanup | 649.5 |
+
+The suite took 788.92 seconds including setup and teardown. This run
+used the local Antfly cluster without the optional PostgreSQL oracle.
+The timings describe correctness tests. Production measurements use
+stripped ReleaseFast builds.
