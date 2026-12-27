@@ -217,10 +217,10 @@ from recovery.standby import validate_pin as validate_standby_pin
 from recovery.standby import pin_standby_inputs, verify_standby
 from recovery.evidence import VerificationError
 from recovery.aws_inventory import (
-    S3_KMS_ALGORITHMS,
     backup_vault_inventory,
     backup_point_bindings,
     validate_backup_vault_report,
+    s3_encryption,
     s3_retirement_inventory,
     validate_s3_heads,
     validate_s3_key,
@@ -910,7 +910,13 @@ def retained_bindings(entry, report, scan):
     # require a consistent set of new audits before clearing the fleet.
     if "inventory" in entry and entry["audit"] in (S3, GCS):
         fields = (
-            ("bucket_owner", "region", "bucket_key_arn")
+            (
+                "bucket_owner",
+                "region",
+                "bucket_key_arn",
+                "bucket_encryption",
+                "bucket_key_enabled",
+            )
             if entry["audit"] == S3
             else (
                 "project_number",
@@ -953,8 +959,6 @@ def retained_bindings(entry, report, scan):
             yield from local_copy_bindings(copy)
             continue
         version = (S3, report["bucket"], copy["object_key"], copy["version_id"])
-        if "object_encryption" in copy:
-            yield (*version, "object_encryption"), copy["object_encryption"]
         yield (
             version,
             (
@@ -963,6 +967,8 @@ def retained_bindings(entry, report, scan):
                 copy["sha256"],
                 copy["size_bytes"],
                 copy["kms_key_arn"],
+                copy["object_encryption"],
+                copy["object_bucket_key_enabled"],
             ),
         )
         fmt = copy.get("format", "afe")
@@ -1406,11 +1412,6 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             string_set([report["bucket_key_arn"]])
         matches.append(default_in_use(report["bucket_key_arn"], "bucket"))
         for copy in copies:
-            if (
-                "object_encryption" in copy
-                and copy["object_encryption"] not in S3_KMS_ALGORITHMS
-            ):
-                raise ValueError("invalid S3 object encryption evidence")
             dependencies = application_dependencies(
                 s3_dependencies, copy, ciphers, fleet and fleet.fleet_ciphers
             )
@@ -2615,6 +2616,17 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
     report = read_restore_receipt(pin, audit, sources, now, roster)
     managed = "managed_checks_sha256" in pin
     fmt = "managed_afe" if managed else "afe"
+    # The current default and the immutable version can legitimately differ.
+    # Compare each observation to its own independently audited scope.
+    try:
+        bucket = s3_encryption(
+            report["bucket_encryption"], report["bucket_key_enabled"]
+        )
+        version = s3_encryption(
+            report["object_encryption"], report["object_bucket_key_enabled"]
+        )
+    except VerificationError as exc:
+        raise ValueError("invalid S3 restore encryption evidence") from exc
     if (
         copy.get("format", "afe") != fmt
         or report["audit"] != ("s3-managed-restore" if managed else "s3-restore")
@@ -2631,9 +2643,8 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
         or report["object_key"] != copy["object_key"]
         or report["version"] != copy["version_id"]
         or report["object_key_arn"] != copy["kms_key_arn"]
-        or report["object_encryption"] not in S3_KMS_ALGORITHMS
-        or copy.get("object_encryption", report["object_encryption"])
-        != report["object_encryption"]
+        or bucket != (audit["bucket_encryption"], audit["bucket_key_enabled"])
+        or version != (copy["object_encryption"], copy["object_bucket_key_enabled"])
         or type(report["verified_recovery_bytes"]) is not int
         or report["verified_recovery_bytes"] != copy["size_bytes"]
     ):
@@ -2670,11 +2681,8 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
 def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
     def verify(pin, copy):
         receipt = match_s3_restore(pin, audit, copy, sources, now, roster)
-        encryption = receipt["object_encryption"]
         if scan.receipts is not None:
             scan.receipts.verified_archive(pin, receipt)
-        version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
-        scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
         scan.envelope_bindings.extend(recovery_bindings(receipt))
 
     count, errors = reconcile_archive_restores(

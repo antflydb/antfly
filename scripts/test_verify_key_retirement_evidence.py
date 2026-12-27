@@ -137,6 +137,8 @@ def retirement(tmp_path):
     s3_copy = dict(
         object_key="vault/backup",
         version_id="pinned",
+        object_encryption="aws:kms",
+        object_bucket_key_enabled=False,
         kms_key_arn="current",
         wrapping_key_id="current",
         cipher="aes256-gcm",
@@ -167,6 +169,8 @@ def retirement(tmp_path):
         dict(
             **bucket,
             bucket_key_arn="current",
+            bucket_encryption="aws:kms",
+            bucket_key_enabled=False,
             copies=[s3_copy],
             latest_versions=[
                 dict(
@@ -1026,6 +1030,8 @@ def inventories(retirement, tmp_path):
                         "uses_retiring_archive_cipher",
                         "managed_tables",
                         "object_id",
+                        "object_encryption",
+                        "object_bucket_key_enabled",
                         "cipher",
                         "envelope_cipher",
                         "wrapping_key_id",
@@ -1317,6 +1323,15 @@ def test_disjoint_prefixes_reconcile_bucket_defaults(
             dict(object_key="empty/removed", version_id="marker", delete_marker=True)
         ]
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+        for field, changed in (
+            ("bucket_key_enabled", True),
+            ("bucket_encryption", "aws:kms:dsse"),
+        ):
+            previous = report[field]
+            report[field] = changed
+            expected = evidence.UNVERIFIED if same_bucket else evidence.CLEAR
+            assert evidence.reconcile(write(), lambda: now)["status"] == expected
+            report[field] = previous
         report["bucket_key_arn"] = "arn:aws:kms:us-west-2:111111111111:key/other"
     else:
         report["bucket_default_kms_key_name"] = (
@@ -1335,6 +1350,8 @@ def test_disjoint_prefixes_reconcile_bucket_defaults(
     "provider,change,conflict",
     [
         ("s3", {}, False),
+        ("s3", {"object_bucket_key_enabled": True}, True),
+        ("s3", {"version_id": "other", "object_bucket_key_enabled": True}, False),
         ("s3", {"sha256": "12" * 32}, True),
         ("s3", {"size_bytes": 65}, True),
         ("s3", {"version_id": "other", "size_bytes": 65}, True),
@@ -8349,7 +8366,10 @@ def s3_recovery_receipt(audit, copy, principal, **recovery):
         object_key=copy["object_key"],
         version=copy["version_id"],
         object_key_arn=copy["kms_key_arn"],
-        object_encryption="aws:kms",
+        bucket_encryption=audit["bucket_encryption"],
+        bucket_key_enabled=audit["bucket_key_enabled"],
+        object_encryption=copy["object_encryption"],
+        object_bucket_key_enabled=copy["object_bucket_key_enabled"],
         verified_recovery_bytes=copy["size_bytes"],
         archive=dict(
             **{
@@ -10449,6 +10469,33 @@ def test_manifest_links_identical_s3_versions_by_location(pinned_s3_versions):
                 "documents": receipt["lite_restore"]["file_protection"]["documents"]
             },
         }
+
+
+@pytest.mark.parametrize(
+    "field,changed",
+    [
+        ("bucket_encryption", "aws:kms:dsse"),
+        ("bucket_key_enabled", True),
+        ("object_bucket_key_enabled", True),
+        ("object_bucket_key_enabled", 0),
+        ("bucket_key_enabled", 0),
+    ],
+)
+def test_s3_restore_encryption_matches_audited_version(
+    pinned_s3_versions, field, changed
+):
+    _, reports, receipts, verify = pinned_s3_versions
+    receipts[0][field] = changed
+    assert verify()["status"] == evidence.UNVERIFIED
+    if type(changed) is int:
+        return
+    if field.startswith("bucket"):
+        reports["s3"][field] = receipts[1][field] = changed
+    else:
+        reports["s3"]["copies"][0][field] = changed
+    assert verify()["status"] == evidence.CLEAR
+    del receipts[0][field]
+    assert verify()["status"] == evidence.UNVERIFIED
 
 
 def test_s3_identical_versions_require_consistent_recovery_evidence(pinned_s3_versions):

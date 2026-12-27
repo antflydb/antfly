@@ -53,6 +53,9 @@ class AwsEncryptionTest(unittest.TestCase):
         key = "tenant/a/../é"
         report = dict(
             prefix="tenant/",
+            bucket_encryption="aws:kms",
+            bucket_key_enabled=False,
+            copies=[dict(object_encryption="aws:kms", object_bucket_key_enabled=False)],
             latest_versions=[
                 dict(object_key=key, version_id="deleted", delete_marker=True)
             ],
@@ -64,6 +67,38 @@ class AwsEncryptionTest(unittest.TestCase):
             with self.subTest(version=version):
                 with self.assertRaises(VerificationError):
                     validate_s3_heads(report, {(key, version)})
+
+    def test_s3_retirement_replays_encryption_below_delete_markers(self):
+        archived = dict(
+            object_key="backup",
+            version_id="old",
+            object_encryption="aws:kms",
+            object_bucket_key_enabled=True,
+        )
+        report = dict(
+            prefix="",
+            latest_versions=[
+                dict(object_key="backup", version_id="deleted", delete_marker=True)
+            ],
+            pending_multipart_uploads=0,
+            delete_marker_count=1,
+            bucket_encryption="aws:kms:dsse",
+            bucket_key_enabled=False,
+            copies=[archived],
+        )
+        versions = {("backup", "old")}
+        validate_s3_heads(report, versions)
+        for fault in (
+            {"bucket_key_enabled": True},
+            {"bucket_encryption": None},
+            {"bucket_key_enabled": 0},
+            {"copies": [dict(archived, object_encryption="aws:kms:dsse")]},
+            {"copies": [dict(archived, object_bucket_key_enabled=None)]},
+            {"copies": [dict(archived, object_bucket_key_enabled=1)]},
+            {"copies": [{"object_encryption": "aws:kms"}]},
+        ):
+            with self.subTest(fault=fault), self.assertRaises(VerificationError):
+                validate_s3_heads(report | fault, versions)
 
     def test_retirement_requires_complete_kms_and_ec2_pages(self):
         for field, page in (
@@ -2033,6 +2068,51 @@ class AwsEncryptionTest(unittest.TestCase):
             with self.assertRaises(VerificationError):
                 check(Mock(side_effect=[head, invalid]))
 
+        # A matching KMS ARN cannot override contradictory encryption
+        # metadata. Both observations must describe the same version.
+        for extra in (
+            {"SSECustomerAlgorithm": "AES256"},
+            {"SSECustomerKeyMD5": None},
+            {"BucketKeyEnabled": 1},
+            {"BucketKeyEnabled": None},
+            {"BucketKeyEnabled": True, "ServerSideEncryption": "aws:kms:dsse"},
+        ):
+            for point in ("head", "read"):
+                with self.subTest(point=point, extra=extra):
+                    recovery = Mock(
+                        side_effect=[
+                            head | extra if point == "head" else head,
+                            read | extra if point == "read" else read,
+                        ]
+                    )
+                    with self.assertRaises(VerificationError):
+                        check(recovery)
+                    self.assertEqual(recovery.call_count, 1 if point == "head" else 2)
+        with self.assertRaises(VerificationError):
+            check(Mock(side_effect=[head, dict(read, BucketKeyEnabled=True)]))
+        rule = default["ServerSideEncryptionConfiguration"]["Rules"][0]
+        policy = rule["ApplyServerSideEncryptionByDefault"]
+        for algorithm, enabled in (
+            ("aws:kms", None),
+            ("aws:kms", 0),
+            ("aws:kms:dsse", True),
+        ):
+            policy["SSEAlgorithm"] = algorithm
+            rule["BucketKeyEnabled"] = enabled
+            with self.subTest(algorithm=algorithm, enabled=enabled):
+                with self.assertRaises(VerificationError):
+                    check(Mock(side_effect=[head, read]))
+        # Older versions need not use the bucket's current encryption mode.
+        policy["SSEAlgorithm"] = "aws:kms:dsse"
+        rule["BucketKeyEnabled"] = False
+        enabled = {"BucketKeyEnabled": True}
+        report = check(Mock(side_effect=[head | enabled, read | enabled]))
+        self.assertTrue(report["object_bucket_key_enabled"])
+        self.assertFalse(report["bucket_key_enabled"])
+        self.assertEqual(report["bucket_encryption"], "aws:kms:dsse")
+        policy["SSEAlgorithm"] = "aws:kms"
+        del rule["BucketKeyEnabled"]
+
         role_id = "AROAEXAMPLERECOVERY"
         identity = {
             "Arn": "arn:aws:sts::123456789012:assumed-role/recovery/restore-job",
@@ -2344,7 +2424,12 @@ class AwsEncryptionTest(unittest.TestCase):
                                 "Rules": [
                                     {
                                         "ApplyServerSideEncryptionByDefault": {
-                                            "SSEAlgorithm": "aws:kms",
+                                            "SSEAlgorithm": (
+                                                "aws:kms:dsse"
+                                                if document_read
+                                                and changed_after_read == "default"
+                                                else "aws:kms"
+                                            ),
                                             "KMSMasterKeyID": "current",
                                         },
                                     }
@@ -2357,6 +2442,8 @@ class AwsEncryptionTest(unittest.TestCase):
                         arguments[arguments.index("--version-id") + 1], "v2"
                     )
                     if operation == "head-object":
+                        if document_read and changed_after_read == "bucket_key":
+                            return {**read, "BucketKeyEnabled": True}
                         if document_read and changed_after_read == "object":
                             return {**read, "ETag": '"changed"'}
                         return {**read, "VersionId": "v2"}
@@ -2406,6 +2493,8 @@ class AwsEncryptionTest(unittest.TestCase):
                 bucket="backups",
                 bucket_owner="123456789012",
                 bucket_key_arn="current",
+                bucket_encryption="aws:kms",
+                bucket_key_enabled=False,
                 recovery_role_id=role_id,
                 recovery_principal=identity["Arn"],
                 region="us-west-2",
@@ -2415,6 +2504,8 @@ class AwsEncryptionTest(unittest.TestCase):
                         object_key="retained.afe",
                         version_id="v2",
                         kms_key_arn="historical",
+                        object_encryption="aws:kms",
+                        object_bucket_key_enabled=False,
                         size_bytes=len(retained),
                         sha256=digest,
                         object_id=archive["stream_id"],
@@ -2497,6 +2588,12 @@ class AwsEncryptionTest(unittest.TestCase):
             for invalid, options, error in (
                 (damaged, {}, "could not authenticate"),
                 (retained, {"changed_after_read": "object"}, "S3 object changed"),
+                (retained, {"changed_after_read": "bucket_key"}, "S3 object changed"),
+                (
+                    retained,
+                    {"changed_after_read": "default"},
+                    "S3 bucket encryption changed",
+                ),
                 (retained, {"changed_after_read": "mount"}, "keyrings changed"),
                 (
                     retained,
@@ -2603,6 +2700,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 omit_stream=False,
                 verification_seconds=0,
                 changed_head=None,
+                changed_default=None,
             ):
                 inventory.write_text(
                     json.dumps(
@@ -2638,7 +2736,12 @@ class AwsEncryptionTest(unittest.TestCase):
                                         "ApplyServerSideEncryptionByDefault": {
                                             "SSEAlgorithm": "aws:kms",
                                             "KMSMasterKeyID": current_key,
-                                        }
+                                        },
+                                        **(
+                                            changed_default
+                                            if downloads and changed_default
+                                            else {}
+                                        ),
                                     }
                                 ]
                             }
@@ -2944,6 +3047,9 @@ class AwsEncryptionTest(unittest.TestCase):
                 {"changed_head": {"SSEKMSKeyId": retiring_key}},
                 {"changed_head": {"ServerSideEncryption": "aws:kms:dsse"}},
                 {"changed_head": {"DeleteMarker": True}},
+                {"changed_head": {"BucketKeyEnabled": True}},
+                {"changed_head": {"SSECustomerAlgorithm": "AES256"}},
+                {"changed_default": {"BucketKeyEnabled": True}},
                 {"copies": (entries["v2"],)},
                 {"final": {**listing, "DeleteMarkers": []}},
                 {"initial": {**listing, "NextToken": "truncated"}},
@@ -2958,7 +3064,11 @@ class AwsEncryptionTest(unittest.TestCase):
                     status, report, _ = retire(
                         "--retiring-key", retiring_key, **options
                     )
-                    if "changed_head" in options or "final" in options:
+                    if (
+                        "changed_head" in options
+                        or "changed_default" in options
+                        or "final" in options
+                    ):
                         self.assertEqual((status, report["status"]), (2, "unverified"))
                         self.assertEqual(
                             report["incomplete_reasons"], ["s3_confirmation_failed"]

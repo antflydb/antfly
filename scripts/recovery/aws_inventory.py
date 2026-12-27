@@ -186,6 +186,20 @@ def s3_version_ref(prefix, key, version):
     return key, version
 
 
+def s3_encryption(algorithm, enabled):
+    """Normalize the encryption observations used at acquisition and replay."""
+    # S3 can omit a disabled flag on the wire. A captured observation always
+    # records a boolean. Dual-layer KMS cannot use S3 Bucket Keys.
+    if (
+        not isinstance(algorithm, str)
+        or algorithm not in S3_KMS_ALGORITHMS
+        or type(enabled) is not bool
+        or (enabled and algorithm != "aws:kms")
+    ):
+        raise VerificationError("invalid S3 encryption algorithm or bucket key flag")
+    return algorithm, enabled
+
+
 def validate_s3_heads(report, identities):
     pending = report.get("pending_multipart_uploads")
     if type(pending) is not int or pending != 0:
@@ -220,6 +234,12 @@ def validate_s3_heads(report, identities):
     count = report["delete_marker_count"]
     if type(count) is not int or count != len(deleted) or not keys.issubset(heads):
         raise ValueError("incomplete S3 latest version evidence")
+
+    s3_encryption(report.get("bucket_encryption"), report.get("bucket_key_enabled"))
+    for copy in evidence_rows(report["copies"]):
+        s3_encryption(
+            copy.get("object_encryption"), copy.get("object_bucket_key_enabled")
+        )
 
 
 def validate_s3_key(arn, region):

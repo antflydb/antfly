@@ -29,12 +29,12 @@ from copy import copy as copy_args
 from pathlib import Path
 
 from recovery.aws_inventory import (
-    S3_KMS_ALGORITHMS,
     BACKUP_VAULT_ARN,
     RECOVERY_POINT_ARN,
     POINT_STATES,
     validate_backup_points,
     backup_vault_inventory,
+    s3_encryption,
     s3_retirement_inventory,
     s3_version_ref,
     validate_s3_key,
@@ -632,17 +632,27 @@ def verify_backup_vault_retirement(request, args, partial=None):
     return report
 
 
+def s3_object_encryption(row, expected_key):
+    if (
+        row.get("SSEKMSKeyId") != expected_key
+        or "SSECustomerAlgorithm" in row
+        or "SSECustomerKeyMD5" in row
+    ):
+        raise VerificationError("unexpected object KMS key or customer encryption")
+    algorithm = row.get("ServerSideEncryption")
+    return s3_encryption(algorithm, row.get("BucketKeyEnabled", False))
+
+
 def verify_bucket_key(audit, scope, bucket_key):
     defaults = audit("s3api", "get-bucket-encryption", *scope)
     rules = defaults["ServerSideEncryptionConfiguration"]["Rules"]
-    if len(rules) != 1:
+    if not isinstance(rules, list) or len(rules) != 1:
         raise VerificationError("expected one bucket encryption rule")
     default = rules[0]["ApplyServerSideEncryptionByDefault"]
-    if (
-        default["SSEAlgorithm"] not in S3_KMS_ALGORITHMS
-        or default.get("KMSMasterKeyID") != bucket_key
-    ):
-        raise VerificationError("unexpected bucket default KMS key or algorithm")
+    if not isinstance(default, dict) or default.get("KMSMasterKeyID") != bucket_key:
+        raise VerificationError("unexpected bucket default KMS key")
+    algorithm = default.get("SSEAlgorithm")
+    return s3_encryption(algorithm, rules[0].get("BucketKeyEnabled", False))
 
 
 def verify_object(
@@ -658,10 +668,16 @@ def verify_object(
     download=None,
 ):
     scope = ["--bucket", bucket, "--expected-bucket-owner", owner]
-    verify_bucket_key(audit, scope, bucket_key)
+    algorithm, enabled = verify_bucket_key(audit, scope, bucket_key)
     return read_s3_version(
         recover, scope, key, version, object_key, download=download
-    ) | {"bucket": bucket, "bucket_owner": owner, "bucket_key_arn": bucket_key}
+    ) | {
+        "bucket": bucket,
+        "bucket_owner": owner,
+        "bucket_key_arn": bucket_key,
+        "bucket_encryption": algorithm,
+        "bucket_key_enabled": enabled,
+    }
 
 
 def valid_s3_object(row):
@@ -686,11 +702,7 @@ def read_s3_version(
         raise VerificationError("S3 object ETag differs from the version listing")
     if not valid_s3_object(head):
         raise VerificationError("expected a nonempty S3 object with an ETag")
-    if (
-        head.get("ServerSideEncryption") not in S3_KMS_ALGORITHMS
-        or head.get("SSEKMSKeyId") != object_key
-    ):
-        raise VerificationError("unexpected object KMS key or algorithm")
+    encryption = s3_object_encryption(head, object_key)
     pinned = head.get("VersionId")
     if version and pinned != version:
         raise VerificationError("S3 returned a different object version")
@@ -722,8 +734,7 @@ def read_s3_version(
         or result.get("ContentRange") != content_range
         or result.get("VersionId") != pinned
         or result["ETag"] != head["ETag"]
-        or result.get("SSEKMSKeyId") != object_key
-        or result.get("ServerSideEncryption") != head["ServerSideEncryption"]
+        or s3_object_encryption(result, object_key) != encryption
     ):
         raise VerificationError("object changed or recovery read failed verification")
     return {
@@ -732,7 +743,8 @@ def read_s3_version(
         "etag": head["ETag"],
         "object_key_arn": object_key,
         "verified_recovery_bytes": size,
-        **({"object_encryption": head["ServerSideEncryption"]} if download else {}),
+        "object_encryption": encryption[0],
+        "object_bucket_key_enabled": encryption[1],
     }
 
 
@@ -804,7 +816,7 @@ def verify_s3_recovery(
     return report
 
 
-def confirm_s3_version(recover, scope, key, version, size, etag, kms_key, algorithm):
+def confirm_s3_version(recover, scope, key, version, size, etag, kms_key, observed):
     head = recover(
         "s3api", "head-object", *scope, "--key", key, "--version-id", version
     )
@@ -813,15 +825,19 @@ def confirm_s3_version(recover, scope, key, version, size, etag, kms_key, algori
         or head["VersionId"] != version
         or head["ContentLength"] != size
         or head["ETag"] != etag
-        or head.get("SSEKMSKeyId") != kms_key
-        or head.get("ServerSideEncryption") != algorithm
+        or s3_object_encryption(head, kms_key)
+        != (observed["object_encryption"], observed["object_bucket_key_enabled"])
     ):
         raise VerificationError("S3 object changed during recovery")
 
 
 def confirm_s3_restore(audit, recover, args, report):
     scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
-    verify_bucket_key(audit, scope, args.bucket_key_arn)
+    if verify_bucket_key(audit, scope, args.bucket_key_arn) != (
+        report["bucket_encryption"],
+        report["bucket_key_enabled"],
+    ):
+        raise VerificationError("S3 bucket encryption changed during recovery")
     confirm_s3_version(
         recover,
         scope,
@@ -830,7 +846,7 @@ def confirm_s3_restore(audit, recover, args, report):
         args.archive_size,
         report["etag"],
         args.object_key_arn,
-        report["object_encryption"],
+        report,
     )
 
 
@@ -1013,13 +1029,15 @@ def verify_s3_retirement(audit, recover, args, partial=None):
     targets = RetirementTargets(args.retiring_key)
 
     def snapshot():
-        verify_bucket_key(audit, scope, args.bucket_key_arn)
+        encryption = verify_bucket_key(audit, scope, args.bucket_key_arn)
         versioning = audit("s3api", "get-bucket-versioning", *scope)
         if not isinstance(versioning, dict) or versioning.get("Status") != "Enabled":
             raise VerificationError("S3 bucket versioning must be enabled")
-        return list_s3_retirement_versions(audit, scope, args.bucket, args.prefix)
+        return list_s3_retirement_versions(
+            audit, scope, args.bucket, args.prefix
+        ), encryption
 
-    versions, markers = snapshot()
+    (versions, markers), bucket_encryption = snapshot()
     if versions.keys() != copies.keys():
         raise VerificationError(
             f"S3 inventory coverage differs from listing "
@@ -1137,6 +1155,9 @@ def verify_s3_retirement(audit, recover, args, partial=None):
                 **descriptor_fields(protection),
                 "payload_format": payload,
                 "object_encryption": observed_version["object_encryption"],
+                "object_bucket_key_enabled": observed_version[
+                    "object_bucket_key_enabled"
+                ],
                 "wrapping_key_id": wrapping_key,
                 **suites,
                 "object_id": stream,
@@ -1177,6 +1198,8 @@ def verify_s3_retirement(audit, recover, args, partial=None):
         "bucket_owner": args.bucket_owner,
         "prefix": args.prefix,
         "bucket_key_arn": args.bucket_key_arn,
+        "bucket_encryption": bucket_encryption[0],
+        "bucket_key_enabled": bucket_encryption[1],
         "bucket_default_uses_retiring_key": default_in_use,
         "recovery_principal": identity["Arn"],
         "recovery_role_id": args.recovery_role_id,
@@ -1215,11 +1238,13 @@ def verify_s3_retirement(audit, recover, args, partial=None):
                 size,
                 etag,
                 copy["kms_key_arn"],
-                copy["object_encryption"],
+                copy,
             )
 
-        if snapshot() != (versions, markers):
-            raise VerificationError("S3 version listing changed during verification")
+        if snapshot() != ((versions, markers), bucket_encryption):
+            raise VerificationError(
+                "S3 version listing or bucket encryption changed during verification"
+            )
     report["pending_multipart_uploads"] = 0
     confirm_recovery_identity(recover, identity)
     if not current_generations(observed):
