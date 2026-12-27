@@ -7466,6 +7466,27 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def protected_ordered_text():
+            # Both output IDs are public. One private column determines
+            # their order and the other selects the delimiter for each row.
+            return reads.execute(
+                "SELECT string_agg(r._id, CASE WHEN l.notes = %s THEN '/' ELSE ',' END "
+                "ORDER BY r.notes = %s, r.visits) FILTER (WHERE l.visits > 0) "
+                + joined,
+                (label_marker, rows[0][2]),
+                prepare=True,
+            ).fetchone()
+
+        def mixed_ordered_scores():
+            # Only the hidden order and filter read the protected table.
+            return reads.execute(
+                "SELECT array_agg(n.score ORDER BY l.notes = %s, n.score) "
+                "FILTER (WHERE l.notes IS NOT NULL) FROM range_native n "
+                "JOIN range_labels l ON n.id = l._id",
+                (label_marker,),
+                prepare=True,
+            ).fetchone()
+
         def protected_cosine():
             return reads.execute(
                 "SELECT cosine_similarity("
@@ -8138,6 +8159,8 @@ def test_clustered_managed_relational_range_reads(
             assert protected_escape() == [(True,), (False,), (False,)]
             assert protected_rank() == [(rows[0][0],)]
             assert protected_cosine() == [(1.0,), (-1.0,), (-1.0,)]
+            assert protected_ordered_text() == ("z-upper/0-lower",)
+            assert read_mixed(mixed_ordered_scores) == ([11, 9],)
             assert protected_text_part() == [
                 ("second",),
                 ("first-second",),
@@ -8386,6 +8409,7 @@ def test_clustered_managed_relational_range_reads(
             protected_escape,
             protected_rank,
             protected_cosine,
+            protected_ordered_text,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -8429,6 +8453,7 @@ def test_clustered_managed_relational_range_reads(
             distinct_predicate,
             ordered_predicate,
             mixed_predicate_order,
+            mixed_ordered_scores,
             shadowed_order,
             distinct_count,
             ambiguous_key,
@@ -8522,6 +8547,7 @@ def test_clustered_managed_relational_range_reads(
             protected_escape,
             protected_rank,
             protected_cosine,
+            protected_ordered_text,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -8565,6 +8591,7 @@ def test_clustered_managed_relational_range_reads(
             distinct_predicate,
             ordered_predicate,
             mixed_predicate_order,
+            mixed_ordered_scores,
             shadowed_order,
             distinct_count,
             ambiguous_key,
@@ -9349,6 +9376,7 @@ def test_clustered_managed_relational_range_reads(
             protected_escape,
             protected_rank,
             protected_cosine,
+            protected_ordered_text,
             protected_text_part,
             protected_text_slice,
             protected_padding,
@@ -9391,6 +9419,7 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
         assert read_after_election(mixed_predicate_order) == [(11,), (9,)]
+        assert read_after_election(mixed_ordered_scores) == ([11, 9],)
         assert shadowed_order() == [(9,), (15,), (13,), (42,)]
         assert read_after_election(mixed_boolean_filter) == [(9,)]
         assert branch_residual() == [("0-lower",), ("z-upper",)]

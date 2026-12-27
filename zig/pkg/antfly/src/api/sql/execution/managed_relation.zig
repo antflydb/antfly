@@ -315,7 +315,7 @@ const ScalarInputs = struct {
             },
             .call => |call| {
                 if (call.operator or call.aggregate != null or call.window != null or
-                    call.subquery != null or call.within_group != null) return error.Forbidden;
+                    call.subquery != null) return error.Forbidden;
                 if (rowFunction(call.name)) |function| {
                     if (!scalarCall(call, function)) return error.Forbidden;
                     // Bind all operands, even after a non-null COALESCE input.
@@ -325,15 +325,27 @@ const ScalarInputs = struct {
                 }
                 if (!allow_aggregate) return error.Forbidden;
                 if (call.star) {
-                    if (call.distinct or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
+                    if (call.distinct or call.within_group != null or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
                 } else {
-                    if (call.args.len != 1) return error.Forbidden;
-                    // Even numeric outputs can disclose private conditions,
-                    // for example SUM(CASE WHEN notes = $1 THEN 1 ELSE 0 END).
-                    for ([_][]const u8{ "count", "bool_and", "bool_or", "sum", "min", "max", "avg" }) |name| {
-                        if (std.mem.eql(u8, call.name, name)) break;
-                    } else return error.Forbidden;
-                    try visit(inputs, call.args[0], false, depth - 1);
+                    // Ordinary aggregate ORDER BY expressions are trailing
+                    // arguments in the scalar IR. Count them separately when
+                    // checking arity, then bind all of them along with the
+                    // value, any delimiter and the independent FILTER.
+                    const ordered = if (call.within_group) |clause| blk: {
+                        if (!clause.ordinary or clause.orders.len == 0) return error.Forbidden;
+                        break :blk clause.orders.len;
+                    } else 0;
+                    if (ordered >= call.args.len) return error.Forbidden;
+                    const arity = call.args.len - ordered;
+                    if (std.mem.eql(u8, call.name, "string_agg")) {
+                        if (arity != 2) return error.Forbidden;
+                    } else {
+                        if (arity != 1) return error.Forbidden;
+                        for ([_][]const u8{ "count", "bool_and", "bool_or", "sum", "min", "max", "avg", "array_agg" }) |name| {
+                            if (std.mem.eql(u8, call.name, name)) break;
+                        } else return error.Forbidden;
+                    }
+                    for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
                 }
                 if (call.filter) |filter| try visit(inputs, filter, false, depth - 1);
             },
@@ -2360,4 +2372,55 @@ test "managed ranking binds table-specific projection and hidden sort dependenci
         try ScalarInputs.visitProjection(inputs, rank);
         try std.testing.expect(selected.count() == 2 and selected.isSet(i + 2));
     }
+}
+
+test "managed ordered aggregates bind delimiters, order keys and filters on their own join inputs" {
+    const a = std.testing.allocator;
+    var compiled = try local.sql_compiler.compile(a, "SELECT string_agg(n.id, CASE WHEN l.separator IS NULL THEN ',' ELSE '/' END " ++
+        "ORDER BY l.rank_key DESC, n.score) FILTER (WHERE l.visibility IS NOT NULL), " ++
+        "array_agg(n.score ORDER BY l.rank_key) FROM native_records n " ++
+        "JOIN labels l ON n.id = l.id", .{});
+    defer compiled.deinit();
+    var adapter: Adapter = undefined;
+    try std.testing.expect(configureJoinedRead(&adapter, compiled.statement));
+    const text = adapter.managed_plaintext_projections[0].expression.?;
+    const scores = adapter.managed_plaintext_projections[1].expression.?;
+    try std.testing.expect(directAggregate(text) and directAggregate(scores));
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = adapter.managed_join,
+        .target = .{ .table = "labels" },
+        .names = &.{ "separator", "rank_key", "visibility", "score", "id" },
+        .selected = &selected,
+    };
+    try ScalarInputs.visitProjection(inputs, scores);
+    try std.testing.expect(selected.count() == 1 and selected.isSet(1));
+    try ScalarInputs.visitProjection(inputs, text);
+    try std.testing.expect(selected.count() == 3 and selected.isSet(0) and selected.isSet(2));
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visit(inputs, text, false, 32));
+}
+
+test "managed ordered aggregates reject malformed order metadata and nested aggregates" {
+    const Scalar = local.sql_ast.Scalar;
+    const value: Scalar = .{ .column = "name" };
+    const key: Scalar = .{ .column = "private_key" };
+    const nested: Scalar = .{ .call = .{ .name = "min", .args = &.{&key} } };
+    const ordinary: Scalar.WithinGroup = .{ .ordinary = true, .orders = &.{.{}} };
+    var expr: Scalar = .{ .call = .{ .name = "string_agg", .args = &.{ &value, &key }, .within_group = &ordinary } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.name = "array_agg";
+    try ScalarInputs.visitProjection(null, &expr);
+    expr.call.args = &.{ &value, &nested };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.args = &.{ &value, &key };
+    expr.call.within_group = &.{ .orders = ordinary.orders };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.within_group = &.{ .ordinary = true, .orders = &.{} };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.within_group = &.{ .ordinary = true, .orders = &.{ .{}, .{} } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
+    expr.call.name = "lower";
+    expr.call.within_group = &ordinary;
+    expr.call.args = &.{&value};
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(null, &expr));
 }
