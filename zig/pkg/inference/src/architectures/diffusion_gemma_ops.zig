@@ -400,16 +400,28 @@ pub const Planned = struct {
 
     /// One planned forward over `ids` at `prior.positions`; returns the new
     /// retained caches (detached), leaving `prior` untouched.
+    /// Prompt chunks run at a multiple of this many rows: rows past the
+    /// prompt follow it (a causal row never sees them) and are cut from the
+    /// retained keys and values, so every prompt of a bucket replays one
+    /// recording, its planned memory and its graphs instead of recording its
+    /// own.
+    pub const row_bucket: usize = 256;
+
     fn encodeChunk(self: *Planned, ids: []const i64, prior: *const Cache, media: ?Media) !Cache {
         const plan = self.plan;
+        const rows = std.mem.alignForward(usize, ids.len, row_bucket);
+        const padded = try self.allocator.alloc(i64, rows);
+        defer self.allocator.free(padded);
+        @memcpy(padded[0..ids.len], ids);
+        @memset(padded[ids.len..], 0);
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             const guided_before = plan.stats.guided_forwards;
-            plan.begin(plan_mod.key("diffusiongemma-encode", &.{ ids.len, prior.positions, @intFromBool(media != null) }));
+            plan.begin(plan_mod.key("diffusiongemma-encode", &.{ rows, prior.positions, @intFromBool(media != null) }));
             var forward = plan.backend();
             var made = try Cache.init(self.allocator, prior.layers.len);
             const failure: anyerror = blk: {
-                self.encodeForward(&forward, ids, prior, &made, media) catch |err| break :blk err;
+                self.encodeForward(&forward, padded, ids.len, prior, &made, media) catch |err| break :blk err;
                 plan.end() catch |err| break :blk err;
                 self.notePeak(plan, if (ids.len == block_diffusion.canvas_length and prior.positions != 0 and media == null) .encode else .prefill, guided_before);
                 made.positions = prior.positions + ids.len;
@@ -423,7 +435,8 @@ pub const Planned = struct {
         }
     }
 
-    fn encodeForward(self: *Planned, f: *const ComputeBackend, ids: []const i64, prior: *const Cache, made: *Cache, media: ?Media) !void {
+    /// `ids` holds the chunk's `real` rows, then padding.
+    fn encodeForward(self: *Planned, f: *const ComputeBackend, ids: []const i64, real: usize, prior: *const Cache, made: *Cache, media: ?Media) !void {
         const text = self.text;
         var hidden = try embed(f, text, ids);
         defer f.free(hidden);
@@ -444,7 +457,7 @@ pub const Planned = struct {
         @memset(pending, .{ null, null });
         defer for (pending) |pair| for (pair) |maybe| if (maybe) |t| f.free(t);
         for (text.layers, prior.layers, made.layers, pending, 0..) |layer, entry, *out, *pair, i| {
-            const result = try self.layerForward(f, layer, i, hidden, ids.len, prior.positions, entry, .encoder, spans, i + 1 < text.layers.len);
+            const result = try self.layerForward(f, layer, i, hidden, ids.len, real, prior.positions, entry, .encoder, spans, i + 1 < text.layers.len);
             f.free(hidden);
             hidden = result.hidden;
             pair.* = .{ result.key, result.value };
@@ -498,7 +511,7 @@ pub const Planned = struct {
         defer f.free(hidden);
         for (text.layers, cache.layers, 0..) |layer, entry, i| {
             if (entry.key == null) return error.InvalidCheckpoint;
-            const result = try self.layerForward(f, layer, i, hidden, rows, cache.positions, entry, .decoder, &.{}, true);
+            const result = try self.layerForward(f, layer, i, hidden, rows, rows, cache.positions, entry, .decoder, &.{}, true);
             f.free(hidden);
             hidden = result.hidden;
         }
@@ -525,7 +538,7 @@ pub const Planned = struct {
     /// keys and values (in the result; the caller detaches them); the
     /// decoder side (a canvas) sees every prefix and canvas key and returns
     /// only the hidden rows.
-    fn layerForward(self: *Planned, f: *const ComputeBackend, layer: model.Layer, index: usize, input: CT, rows: usize, position: usize, prefix: LayerCache, side: model.LayerFeedForward.Side, spans: []const [2]u32, need_hidden: bool) !LayerResult {
+    fn layerForward(self: *Planned, f: *const ComputeBackend, layer: model.Layer, index: usize, input: CT, rows: usize, real: usize, position: usize, prefix: LayerCache, side: model.LayerFeedForward.Side, spans: []const [2]u32, need_hidden: bool) !LayerResult {
         const att = layer.attention;
         const ffn = layer.ffn;
         const width = ffn.width;
@@ -597,7 +610,7 @@ pub const Planned = struct {
         const hidden = if (!need_hidden) try f.primReshape(residual, &.{ @intCast(rows), @intCast(width) }) else try self.feedForward(f, layer, index, residual, rows, side);
         if (side != .encoder) return .{ .hidden = hidden, .key = undefined, .value = undefined, .kept = 0 };
         errdefer f.free(hidden);
-        return self.retain(f, att, prefix, rows, hidden, key, value, &key_owned, &value_owned);
+        return self.retain(f, att, prefix, rows, real, hidden, key, value, &key_owned, &value_owned);
     }
 
     fn feedForward(self: *Planned, f: *const ComputeBackend, layer: model.Layer, index: usize, residual: CT, rows: usize, side: model.LayerFeedForward.Side) !CT {
@@ -622,8 +635,18 @@ pub const Planned = struct {
         return hidden;
     }
 
-    fn retain(_: *Planned, f: *const ComputeBackend, att: model.DecoderAttentionWeights, prefix: LayerCache, rows: usize, hidden: CT, key: CT, value: CT, key_owned: *bool, value_owned: *bool) !LayerResult {
+    fn retain(_: *Planned, f: *const ComputeBackend, att: model.DecoderAttentionWeights, prefix: LayerCache, padded_rows: usize, rows: usize, hidden: CT, padded_key: CT, padded_value: CT, key_owned: *bool, value_owned: *bool) !LayerResult {
         const kv_width = att.kv_heads * att.dim;
+        // Padding rows (a bucketed prompt chunk) leave the retained rows.
+        var cut: [2]?CT = .{ null, null };
+        defer for (cut) |maybe| if (maybe) |t| f.free(t);
+        if (rows != padded_rows) {
+            const shape = [2]i64{ @intCast(padded_rows), @intCast(kv_width) };
+            for ([_]CT{ padded_key, padded_value }, &cut) |source, *out|
+                out.* = try f.primSlice(source, &.{ 0, 0 }, &.{ @intCast(rows), @intCast(kv_width) }, &.{ 1, 1 }, &shape);
+        }
+        const key = cut[0] orelse padded_key;
+        const value = cut[1] orelse padded_value;
         // The new retained prefix: the old rows then these, cut to the
         // window's last `window - 1` on sliding layers.
         const total = prefix.kept + rows;
@@ -645,9 +668,9 @@ pub const Planned = struct {
             }
             made += 1;
         }
-        f.free(key);
+        f.free(padded_key);
         key_owned.* = false;
-        f.free(value);
+        f.free(padded_value);
         value_owned.* = false;
         return .{ .hidden = hidden, .key = retained[0], .value = retained[1], .kept = keep };
     }
@@ -721,10 +744,12 @@ pub fn embed(f: *const ComputeBackend, text: *const model.TextModel, ids: []cons
 }
 
 /// Bias-free gated-GELU (tanh) MLP.
+/// The gate and up projections share one staged input (`linearNoBiasPair`).
 fn gatedGelu(f: *const ComputeBackend, input: CT, gate_w: CT, up_w: CT, down_w: CT, rows: usize, width: usize, inner: usize) !CT {
-    const gate = try f.linearNoBias(input, gate_w, rows, width, inner);
+    const pair = try f.linearNoBiasPair(input, gate_w, up_w, rows, width, inner);
+    const gate = pair.first;
     defer f.free(gate);
-    const up = try f.linearNoBias(input, up_w, rows, width, inner);
+    const up = pair.second;
     defer f.free(up);
     const activated = try f.geluNew(gate);
     defer f.free(activated);
