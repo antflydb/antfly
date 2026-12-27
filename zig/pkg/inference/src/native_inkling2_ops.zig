@@ -193,6 +193,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
     }
     defer model.deinit(cb);
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan: ?*plan_mod.PlanCompute = if (use_plan) try plan_mod.PlanCompute.create(allocator, cb.*, plan_options) else null;
+    defer if (plan) |p| p.destroy();
+
     if (check_rows != 0) return checkRows(cb, allocator, &model, prompt.suffix, max_tokens, check_rows);
     if (use_dspark) {
         if (speculative_k == 0 or speculative_k > dspark.proposal_rows or prefill_rows == 0 or prefill_rows > inkling2.max_step_rows) return error.InvalidArguments;
@@ -203,8 +208,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         std.log.info("inkling2 ops: dspark load={d:.2}s", .{@as(f64, @floatFromInt(load_clock() - draft_started)) / 1e9});
         var reference: ?Generated = null;
         defer if (reference) |*r| r.deinit(allocator);
-        if (baseline) reference = try generate(cb, allocator, &model, null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
-        var speculative = try generate(cb, allocator, &model, &draft, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
+        if (baseline) reference = try generate(cb, plan, allocator, &model, null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
+        var speculative = try generate(cb, plan, allocator, &model, &draft, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k);
         defer speculative.deinit(allocator);
         for ([_]?*const Generated{ if (reference) |*r| r else null, &speculative }, [_][]const u8{ "greedy", "dspark" }) |maybe, label| {
             const g = maybe orelse continue;
@@ -231,11 +236,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     var seq = try inkling2.Sequence.init(cb, allocator, &model, @intCast(prompt.suffix.len + max_tokens + 1));
     defer seq.deinit(cb);
-
-    var plan_options = plan_mod.optionsFor(cb);
-    plan_options.adopt_foreign = true;
-    const plan: ?*plan_mod.PlanCompute = if (use_plan) try plan_mod.PlanCompute.create(allocator, cb.*, plan_options) else null;
-    defer if (plan) |p| p.destroy();
 
     const S = struct {
         /// Time spent choosing the token after its step, which is a second
@@ -390,7 +390,7 @@ fn greedyRow(values: []const f32, row: usize, vocab: usize) u32 {
 /// confirmed prefix and the target's own next token. Without a drafter
 /// every pass is a one-row step. The prompt runs in steps of
 /// `prefill_rows` rows on both arms.
-fn generate(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32) !Generated {
+fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32) !Generated {
     const vocab: usize = model.text.unpadded_vocab_size;
     const max_rows: u32 = if (draft != null) inkling2.max_step_rows else prefill_rows;
     const capacity: u32 = @intCast(prompt.len + max_tokens + inkling2.max_step_rows);
@@ -409,7 +409,7 @@ fn generate(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: 
     while (position < prompt.len) {
         const take: usize = @min(prefill_rows, prompt.len - position);
         for (tokens[0..take], prompt[position..][0..take]) |*t, id| t.* = @intCast(id);
-        var step = try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..take], features);
+        var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[0..take], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..take], features);
         defer step.deinit();
         try step.commit(@intCast(take));
         if (draft) |d| try d.stageContext(cb, @intCast(position), @intCast(take));
@@ -437,7 +437,7 @@ fn generate(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: 
             rows += count;
             result.proposed += count;
         };
-        var step = try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..rows], features);
+        var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[0..rows], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..rows], features);
         defer step.deinit();
         const values = try cb.toFloat32(step.logits.?, allocator);
         defer allocator.free(values);

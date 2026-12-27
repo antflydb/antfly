@@ -375,6 +375,10 @@ pub const Sequence = struct {
     /// views of the side it wrote, so the next step writes the other side.
     windows: [2][visit_count][4]?CT = @splat(@splat(@splat(null))),
     window_side: u1 = 0,
+    /// Several-row steps that attend row by row gather the rows' attended
+    /// heads here (`[max_rows, q_heads * head_dim]`) before the output
+    /// projection.
+    attention_rows: ?CT = null,
     /// Each group's device page table and the ids it holds: a table is
     /// uploaded again only when a page opens, not every step (an upload
     /// synchronizes the stream on CUDA).
@@ -447,6 +451,11 @@ pub const Sequence = struct {
         try made.append(allocator, self.bank);
         self.windows = @splat(@splat(@splat(null)));
         self.window_side = 0;
+        self.attention_rows = null;
+        if (max_rows > 1) {
+            self.attention_rows = try zerosBf16(cb, allocator, max_rows, @as(usize, text.num_attention_heads) * text.head_dim);
+            try made.append(allocator, self.attention_rows.?);
+        }
         if (max_rows > 1) for (&self.windows) |*side| for (side) |*kinds| for (kinds, [_]usize{ kv_width, kv_width, hidden, hidden }) |*window, cols| {
             window.* = try zerosBf16(cb, allocator, 3 + @as(usize, max_rows), cols);
             try made.append(allocator, window.*.?);
@@ -465,6 +474,7 @@ pub const Sequence = struct {
         for (self.histories) |kinds| for (kinds) |history| cb.free(history);
         for ([_]CT{ self.stack, self.prelude, self.bank }) |t| cb.free(t);
         for (self.windows) |side| for (side) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
+        if (self.attention_rows) |t| cb.free(t);
         for (&self.page_tables, &self.page_ids) |table, *ids| {
             if (table) |t| cb.free(t);
             ids.deinit(self.allocator);
@@ -927,7 +937,7 @@ const Step = struct {
         // One attention call per row, each the call a one-row decode step at
         // that position would make: the K/V stencil carries its history from
         // row to row and each row sees keys through its own position.
-        const heads_out = try self.need(try zerosBf16(self.raw_cb, self.allocator, self.rows, q_width));
+        const heads_out = try self.rowsView(self.seq.attention_rows orelse return error.InvalidInkling2Context, 0, self.rows, q_width);
         for (0..self.rows) |row_index| {
             var one = request;
             one.query = try self.rowsView(q_norm, row_index, 1, q_width);
@@ -1170,21 +1180,24 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
 /// has to flush and keep the trace. Kept separate from `stepPlanned` so a
 /// forward that the plan declines (see there) can be discarded and retried
 /// from a clean `Step` without the retry loop duplicating this body.
-fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, token: u32, detached: *[visit_count][4]?CT) !CT {
+fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, tokens: []const u32, detached: *[visit_count][4]?CT) !CT {
     const text = model.text;
+    const rows: u32 = @intCast(tokens.len);
     try state.uploadPageIds();
-    const embedded = try state.need(try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
-    try state.copyRows(seq.stack, 0, embedded, 0, 1);
+    const embedded = try state.need(try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    try state.copyRows(seq.stack, 0, embedded, 0, rows);
     for (model.schedule, 0..) |visit, ordinal| {
         try state.advance(visit);
+        try state.captureTap(ordinal);
         try state.visitLayer(visit, ordinal);
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    if (state.features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, rows);
     const logits = (try forward.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
-        .rows = 1,
+        .rows = rows,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
         .f32_output = true,
@@ -1215,6 +1228,15 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
 /// recording guides every later token at the same key. Returns F32 logits
 /// `[1, unpadded_vocab_size]` detached to `cb` (the wrapped, unplanned
 /// backend); the caller frees them on `cb`, as with `step`.
+pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+    var pending = try stepRowsPlanned(cb, plan, allocator, model, seq, &.{token}, null);
+    defer pending.deinit();
+    try pending.commit(1);
+    return pending.takeLogits();
+}
+
+/// `stepRows` through a recorded plan (see `stepPlanned`). The plan key
+/// carries the row count, so each block width keeps its own recording.
 ///
 /// Retries once on `error.PlanDiverged`, same as `plan.Session.run` and
 /// `plan.runOnce`: a CUDA segment that stream capture can't record (the
@@ -1222,12 +1244,15 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
 /// asks for the whole forward again, unframed. `uploadPageIds` and the KV
 /// append live outside the plan and are idempotent for the same position,
 /// so rerunning the body on the same `append` is safe.
-pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, token: u32) !CT {
+pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features) !Rows {
     const text = model.text;
-    if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
-    var append = try seq.pages.prepareAppend(1);
-    var committed = false;
-    defer if (!committed) append.abort();
+    if (tokens.len == 0 or tokens.len > seq.max_rows) return error.InvalidInkling2Context;
+    for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    const rows: u32 = @intCast(tokens.len);
+    var result: Rows = .{ .cb = cb, .seq = seq, .append = try seq.pages.prepareAppend(rows), .rows = rows, .logits = null, .next = @splat(@splat(null)), .windows = @splat(@splat(null)), .widths = .{
+        @as(u32, text.num_key_value_heads) * text.head_dim, @as(u32, text.num_key_value_heads) * text.head_dim, text.hidden_size, text.hidden_size,
+    } };
+    errdefer result.deinit();
     const position: usize = seq.position();
 
     var attempt: usize = 0;
@@ -1239,26 +1264,23 @@ pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, alloc
         // plain value that is different every step, so the guide breaks on
         // every local layer's `pagedRelativeAttention` call once past the
         // window.
-        plan.beginStepWithExtra(plan_mod.key("inkling2-ops-step", &.{}), position, position + 1, &.{position -| @as(usize, text.sliding_window_size)});
+        const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{}) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null) });
+        plan.beginStepWithExtra(key, position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
         var forward = plan.backend();
-        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &append, .position = @intCast(position) };
+        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(position), .rows = rows, .features = features };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
         const failure: anyerror = blk: {
-            const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, token, &detached) catch |err| break :blk err;
+            const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, tokens, &detached) catch |err| break :blk err;
             plan.end() catch |err| {
                 cb.free(raw_logits);
                 for (&detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
                 break :blk err;
             };
+            result.windows = state.windows;
             state.deinit();
-            append.commit();
-            committed = true;
-            for (&seq.histories, &detached) |*kinds, *next| for (kinds, next) |*history, *candidate| if (candidate.*) |tensor| {
-                cb.free(history.*);
-                history.* = tensor;
-                candidate.* = null;
-            };
-            return raw_logits;
+            result.logits = raw_logits;
+            result.next = detached;
+            return result;
         };
         state.deinit();
         plan.abandon();
