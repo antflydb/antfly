@@ -48360,7 +48360,7 @@ pub const DB = struct {
             defer read.abort();
             const owner = (try @import("../source_authority.zig").publicationOwner(&read)) orelse return error.ArtifactCatalogDrift;
             if (owner.mode != .ordered) return;
-            action = (try completion.discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{})) orelse return;
+            action = (try completion.discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{ .resume_ordered = can_resume_locally })) orelse return;
             switch (action.?) {
                 .control => |*prepared| {
                     const command = try prepared.command();

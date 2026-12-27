@@ -722,7 +722,10 @@ pub const Rejection = enum(u8) {
         };
     }
 };
-pub const Rejected = struct { publication_digest: Digest, applied_index: u64, reason: Rejection };
+// An ordered page may stop at the sender's time budget. Its bounds let a
+// receiver rediscover the same page, but cannot certify any local work.
+pub const RetryPage = struct { before: Digest, visits: u32, bytes: u32 };
+pub const Rejected = struct { publication_digest: Digest, applied_index: u64, reason: Rejection, page: ?RetryPage = null };
 const receipt_prefix = "\x00\x00__artifact_publication__:receipt:";
 const receipt_bytes = 4 + 32 + 32 + 8 + 8 + Position.encoded_len + 32 + 32;
 const input_prefix = "\x00\x00__artifact_publication__:input:";
@@ -1085,19 +1088,29 @@ fn rejectionSlotKey(command: Command, slot: RejectionSlot) RejectionKey {
     // one retry per document and pass, independent of other control replies.
     if (slot == .retry and command.mode == .complete_streams and command.completion != null) {
         const page = command.completion.?;
-        var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly-artifact-completion-retry-v1\x00");
-        hash.update(&command.namespace);
-        number(&hash, command.authority_epoch);
-        number(&hash, @intFromBool(page.group_producers));
-        bytes(&hash, page.document_key);
-        var key: RejectionKey = undefined;
-        @memcpy(key[0..receipt_prefix.len], receipt_prefix);
-        hash.final(key[receipt_prefix.len..][0..32]);
-        key[key.len - 1] = @backingInt(slot);
-        return key;
+        return completionRetryKey(command.namespace, command.authority_epoch, page.group_producers, page.document_key);
     }
     return rejectionKeyForSource(command, responseSource(command), slot);
+}
+
+fn completionRetryKey(namespace: Namespace, epoch: u64, grouped: bool, document: []const u8) RejectionKey {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-artifact-completion-retry-v1\x00");
+    hash.update(&namespace);
+    number(&hash, epoch);
+    number(&hash, @intFromBool(grouped));
+    bytes(&hash, document);
+    var key: RejectionKey = undefined;
+    @memcpy(key[0..receipt_prefix.len], receipt_prefix);
+    hash.final(key[receipt_prefix.len..][0..32]);
+    key[key.len - 1] = @backingInt(RejectionSlot.retry);
+    return key;
+}
+
+pub fn completionRetryPage(txn: anytype, active: Authority, document: []const u8) !?RetryPage {
+    const key = completionRetryKey(active.namespace, active.epoch, false, document);
+    const rejection = (try readRejectionSlot(txn, &key, .retry)) orelse return null;
+    return rejection.page;
 }
 
 /// A separate bounded response slot must never overwrite accepted provenance
@@ -1109,6 +1122,18 @@ pub fn stageRejection(txn: anytype, command: Command, index: u64, reason: Reject
     raw[4] = @backingInt(reason);
     @memcpy(raw[5..37], &command.publication_digest);
     std.mem.writeInt(u64, raw[37..45], index, .little);
+    if (reason == .baseline_pending and command.mode == .complete_streams and !command.completion.?.group_producers) {
+        const page = command.completion.?;
+        try page.validate();
+        var pending: [117]u8 = undefined;
+        @memcpy(pending[0..4], "ACR1");
+        @memcpy(pending[4..45], raw[4..45]);
+        @memcpy(pending[45..77], &page.before);
+        std.mem.writeInt(u32, pending[77..81], page.visits, .little);
+        std.mem.writeInt(u32, pending[81..85], page.bytes, .little);
+        std.crypto.hash.Blake3.hash(pending[0..85], pending[85..117], .{});
+        return txn.put(&rejectionKey(command), &pending);
+    }
     std.crypto.hash.Blake3.hash(raw[0..45], raw[45..77], .{});
     if (reason != .graph_cycle) return txn.put(&rejectionSlotKey(command, .retry), &raw);
     _ = try stageCycleSlot(txn, command, responseSource(command), .cycle, index, &raw);
@@ -1237,15 +1262,24 @@ fn readRejectionSlot(txn: anytype, key: []const u8, slot: RejectionSlot) !?Rejec
         error.NotFound => return null,
         else => return err,
     };
-    if (raw.len != 77 or !std.mem.eql(u8, raw[0..4], "APX1")) return error.ArtifactCatalogCorrupt;
+    const retry = raw.len == 117 and std.mem.eql(u8, raw[0..4], "ACR1");
+    if (!retry and (raw.len != 77 or !std.mem.eql(u8, raw[0..4], "APX1"))) return error.ArtifactCatalogCorrupt;
     var digest: Digest = undefined;
-    std.crypto.hash.Blake3.hash(raw[0..45], &digest, .{});
-    if (!std.mem.eql(u8, &digest, raw[45..77])) return error.ArtifactCatalogCorrupt;
+    const end = raw.len - digest.len;
+    std.crypto.hash.Blake3.hash(raw[0..end], &digest, .{});
+    if (!std.mem.eql(u8, &digest, raw[end..])) return error.ArtifactCatalogCorrupt;
     const reason = std.enums.fromInt(Rejection, raw[4]) orelse return error.ArtifactCatalogCorrupt;
     const index = std.mem.readInt(u64, raw[37..45], .little);
     if (index == 0) return error.ArtifactCatalogCorrupt;
     if ((reason == .graph_cycle) != (slot != .retry)) return error.ArtifactCatalogCorrupt;
-    return .{ .publication_digest = raw[5..37].*, .applied_index = index, .reason = reason };
+    var rejected_page: ?RetryPage = null;
+    if (retry) {
+        const visits = std.mem.readInt(u32, raw[77..81], .little);
+        const size = std.mem.readInt(u32, raw[81..85], .little);
+        if (reason != .baseline_pending or visits == 0 or visits > 128 or size == 0 or size > 64 * 1024) return error.ArtifactCatalogCorrupt;
+        rejected_page = .{ .before = raw[45..77].*, .visits = visits, .bytes = size };
+    }
+    return .{ .publication_digest = raw[5..37].*, .applied_index = index, .reason = reason, .page = rejected_page };
 }
 
 pub fn readReceipt(txn: anytype, command: Command, source: Source) !?Receipt {
@@ -2475,9 +2509,10 @@ test "ordered artifact inventory completion retries survive interleaved document
     // Reconstruct the old shared slot without changing the APX1 encoding.
     const historical = rejectionKeyForSource(first, responseSource(first), .retry);
     try std.testing.expectEqualDeep(historical, rejectionKey(activation));
-    try stageRejection(&txn, first, 4, .baseline_pending);
-    try txn.put(&historical, try txn.get(&rejectionKey(first)));
-    try txn.delete(&rejectionKey(first));
+    var prior = activation;
+    prior.publication_digest = first.publication_digest;
+    try stageRejection(&txn, prior, 4, .baseline_pending);
+    try std.testing.expectEqual(@as(usize, 77), (try txn.get(&historical)).len);
     try std.testing.expectEqual(@as(u64, 4), (try rejected(&txn, first)).?.applied_index);
     try std.testing.expectEqual(null, try rejected(&txn, second));
     try std.testing.expectEqual(null, try rejected(&txn, grouped));
@@ -2496,6 +2531,18 @@ test "ordered artifact inventory completion retries survive interleaved document
     try stageRejection(&txn, activation, 8, .stale_catalog);
     try stageRejection(&txn, second, 9, .baseline_pending);
     try std.testing.expectEqual(@as(usize, 4), txn.rows.count());
+    const active: Authority = .{ .namespace = activation.namespace, .epoch = activation.authority_epoch, .catalog_digest = activation.catalog_digest };
+    try std.testing.expectEqualDeep(RetryPage{ .before = @splat(1), .visits = 1, .bytes = 1024 }, (try completionRetryPage(&txn, active, "")).?);
+    try std.testing.expectEqual(null, try completionRetryPage(&txn, active, "another"));
+    const slot = rejectionKey(second);
+    var damaged = (try txn.get(&slot))[0..117].*;
+    damaged[77] ^= 1;
+    try txn.put(&slot, &damaged);
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, completionRetryPage(&txn, active, ""));
+    std.crypto.hash.Blake3.hash(damaged[0..85], damaged[85..117], .{});
+    try txn.put(&slot, &damaged);
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, completionRetryPage(&txn, active, ""));
+    try stageRejection(&txn, second, 9, .baseline_pending);
     try std.testing.expectEqual(@as(u64, 5), (try rejected(&txn, next)).?.applied_index);
     try std.testing.expectEqual(@as(u64, 9), (try rejectedAt(&txn, rejectionKey(second), second.publication_digest)).?.applied_index);
     try clearRetryRejection(&txn, second);

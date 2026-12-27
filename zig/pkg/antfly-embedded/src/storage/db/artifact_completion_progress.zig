@@ -136,6 +136,7 @@ fn catalogStamp(txn: anytype) !?[40]u8 {
 
 pub const Limits = struct {
     group_producers: bool = false,
+    resume_ordered: bool = false,
     visits: usize = 128,
     bytes: usize = 64 * 1024,
     time_budget_ns: ?u64 = 2 * std.time.ns_per_ms,
@@ -430,10 +431,24 @@ fn start(alloc: std.mem.Allocator, txn: anytype, root: u128, plan: *const Plan, 
     return .{ .state = state, .selected = selected, .expected = expected };
 }
 
-pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, plan: *const Plan, document: []const u8, verifier: anytype, limits: Limits) !?Prepared(@TypeOf(verifier.*).Witness) {
+pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, plan: *const Plan, document: []const u8, verifier: anytype, requested: Limits) !?Prepared(@TypeOf(verifier.*).Witness) {
     const Witness = @TypeOf(verifier.*).Witness;
-    const initial_state = (try start(alloc, txn, root, plan, document, limits)) orelse return null;
+    const initial_state = (try start(alloc, txn, root, plan, document, requested)) orelse return null;
     var state = initial_state.state;
+    var limits = requested;
+    // A different wall-clock cut would produce a different command digest.
+    // Admission still requires every local witness and an exact receipt
+    // match under the apply fence before any progress can be committed.
+    if (requested.resume_ordered and !requested.group_producers) {
+        if (try publication.completionRetryPage(txn, state.observation.authority, document)) |page| {
+            const before = try fingerprint(state);
+            if (page.visits <= requested.visits and page.bytes <= requested.bytes and std.mem.eql(u8, &page.before, &before)) {
+                limits.visits = page.visits;
+                limits.bytes = page.bytes;
+                limits.time_budget_ns = null;
+            }
+        }
+    }
     const selected = initial_state.selected;
     const expected = initial_state.expected;
     const catalog_stamp = try catalogStamp(txn);
@@ -1013,7 +1028,8 @@ test "ordered artifact inventory completion control verifies independent roots b
     var prepared = blk: {
         var read = try source.core.store.beginReadTxn();
         defer read.abort();
-        break :blk (try discover(alloc, &read, source.root_incarnation, "doc", pin.plan(), .{})).?;
+        // A non-default byte bound is part of the authenticated command.
+        break :blk (try discover(alloc, &read, source.root_incarnation, "doc", pin.plan(), .{ .bytes = 8192 })).?;
     };
     defer prepared.deinit();
     const command = try prepared.command();
@@ -1396,10 +1412,37 @@ test "ordered artifact inventory completion checkpoint resumes all requirements 
     var first = blk: {
         var read = try store.beginReadTxn();
         defer read.abort();
-        break :blk (try prepare(alloc, &read, 41, &plan, "doc", &verifier, .{ .visits = 17 })).?;
+        break :blk (try prepare(alloc, &read, 41, &plan, "doc", &verifier, .{ .visits = 17, .bytes = 32768, .time_budget_ns = null })).?;
     };
     defer first.deinit();
-    try std.testing.expect(first.verified() > 0 and first.verified() <= 17 and !first.atEnd());
+    try std.testing.expect(first.verified() == 17 and !first.atEnd());
+    {
+        // Simulate a receiver that exhausts its scheduling quantum at the
+        // first witness, and one that can visit all 128. Both must reproduce
+        // the same ordered page without accepting an incomplete prefix.
+        const command = try first.command();
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try publication.stageRejection(&txn, command, 17, .baseline_pending);
+        for ([_]?u64{ 0, null }) |budget| {
+            var retry = (try prepare(alloc, &txn, 41, &plan, "doc", &verifier, .{ .resume_ordered = true, .time_budget_ns = budget })).?;
+            defer retry.deinit();
+            try std.testing.expectEqualDeep(command, try retry.command());
+            try std.testing.expect(try orderedRetryPending(&txn, try retry.command()));
+        }
+        var smaller = (try prepare(alloc, &txn, 41, &plan, "doc", &verifier, .{ .visits = 1, .resume_ordered = true })).?;
+        defer smaller.deinit();
+        try std.testing.expectEqual(@as(usize, 1), smaller.verified());
+        try std.testing.expect(!try orderedRetryPending(&txn, try smaller.command()));
+        var stale = command;
+        stale.completion.?.before[0] ^= 1;
+        stale.publication_digest = stale.digest();
+        try publication.stageRejection(&txn, stale, 18, .baseline_pending);
+        var current = (try prepare(alloc, &txn, 41, &plan, "doc", &verifier, .{ .resume_ordered = true, .time_budget_ns = 0 })).?;
+        defer current.deinit();
+        try std.testing.expectEqual(@as(usize, 1), current.verified());
+        try std.testing.expect(!try orderedRetryPending(&txn, try current.command()));
+    }
     {
         var read = try store.beginReadTxn();
         defer read.abort();
