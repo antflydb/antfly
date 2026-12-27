@@ -407,6 +407,9 @@ def load_managed_recovery_checks(path, observed):
         raise VerificationError("invalid managed recovery checks")
     tables, _ = managed_table_inventory(config)
     covered = set()
+    grant_roles = {}
+    projected = set()
+    private_reads = set()
     fingerprints = {}
     required = {
         "table",
@@ -423,7 +426,14 @@ def load_managed_recovery_checks(path, observed):
     for probe in config["probes"]:
         if (
             not isinstance(probe, dict)
-            or probe.keys() != required
+            or not (
+                probe.keys() == required
+                or (
+                    config["version"] == 2
+                    and probe.keys() == required | {"projected_decrypt"}
+                    and probe["projected_decrypt"] is True
+                )
+            )
             or probe["table"] not in tables
             or any(
                 not isinstance(probe[field], str) or not probe[field]
@@ -448,6 +458,15 @@ def load_managed_recovery_checks(path, observed):
             )
         ):
             raise VerificationError("invalid protected column digests")
+        # A projected document grant may legitimately omit every secret.
+        # Such a control alone cannot establish private data recovery.
+        if probe.get("projected_decrypt"):
+            projected.add(probe["table"])
+        if (
+            columns is not None
+            or probe["public_sha256"] != probe["decrypted_json_sha256"]
+        ):
+            private_reads.add(probe["table"])
         # The checks digest binds paths, so a copied grant must still count
         # only once. Keep content pins private to this invocation and its
         # cold reader. The public receipt contains no grant identifiers.
@@ -469,12 +488,24 @@ def load_managed_recovery_checks(path, observed):
         probe["proof_pins"] = proof_pins
         if len(set(proof_pins.values())) != len(proof_fields):
             raise VerificationError("expected independent public and decrypt proofs")
+        # One grant cannot both allow and deny the same read on the
+        # restored snapshot, even if the plan uses different file paths.
+        for field, digest in proof_pins.items():
+            grant = (probe["table"], probe["key"], digest)
+            role = (
+                field,
+                field == "proof_file" and probe.get("projected_decrypt", False),
+            )
+            if grant_roles.setdefault(grant, role) != role:
+                raise VerificationError("conflicting managed recovery grant roles")
         identity = (probe["table"], probe["key"], tuple(proof_pins.values()))
         if identity in covered:
             raise VerificationError("duplicate managed recovery probe")
         covered.add(identity)
     if {table for table, _, _ in covered} != set(tables):
         raise VerificationError("expected a recovery probe for each managed table")
+    if not projected <= private_reads:
+        raise VerificationError("expected a private read for each projected table")
     return config, hashlib.sha256(raw).hexdigest()
 
 

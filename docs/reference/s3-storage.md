@@ -536,14 +536,28 @@ table names), `ordinary_tables` (ordinary named tables, if present), and
 Mount two separate files containing short-lived raw proofs issued by the
 enrolled authority. Paths can be relative to the checks file.
 
-- `proof_file` authorizes the public read and the expected decrypted values.
+- By default, `proof_file` authorizes the public read and the expected
+  decrypted values. If the issuer restricts this grant to a signed SQL
+  or document projection, set `"projected_decrypt": true` on that probe.
+  The worker then requires an ordinary read with this proof to return
+  `Forbidden` before and after the authorized decrypt read. Omit the
+  flag for unrestricted grants.
 - `public_proof_file` authorizes the same public projection with no decrypt
   permission. The worker requires a successful public read, denial of an
   explicit decrypt request, and a second successful public read. An expired
   proof, missing row or service failure cannot establish access denial.
   Both grants use the same reader, `get` for documents and `get_columns`
-  for relational rows. After the last probe, the worker authenticates each
-  table's file and field envelopes again and rejects changed dependencies.
+  for relational rows. After the decrypt read, the worker checks both
+  grants again on the same handle to detect changes in access or leaked
+  private values. After the last probe, it authenticates each table's file
+  and field envelopes again and rejects changed dependencies.
+
+For each table using projected grants, include at least one probe that
+reveals a private value. A document projection that hides every protected
+field can serve as an additional redaction check. For a relational probe,
+the public and decrypted JSON digests can match because the private
+column digests are verified separately. Pin the SHA-256 of the updated
+checks file in the recovery plan.
 
 Version 1 checks remain readable and omit `public_proof_file`. They only
 check redaction and authorized reads with the decrypt-capable grant. Pin

@@ -42,6 +42,22 @@ def check_public_projection(read, proof, probe):
         raise ValueError("recovered public projection differs from expected digest")
 
 
+def check_decrypt_grant_projection(read, proof, probe):
+    # Signed document and SQL projection grants only authorize decrypt=True.
+    # Their public control must come from a separate, live read-only grant.
+    if not probe.get("projected_decrypt", False):
+        return check_public_projection(read, proof, probe)
+    from antfly_embedded.errors import InvalidArgumentError
+
+    try:
+        read(proof, probe["key"])
+    except InvalidArgumentError as exc:
+        if exc.message != "Forbidden":
+            raise
+    else:
+        raise ValueError("projected grant allowed an ordinary read")
+
+
 def check_managed_recovery_rows(db, probes):
     for probe in probes:
         table = db.protected_table(probe["table"])
@@ -58,12 +74,15 @@ def check_managed_recovery_rows(db, probes):
             check_public_projection(read, public, probe)
             try:
                 read(public, probe["key"], decrypt=True)
-            except InvalidArgumentError:
-                # A failed read with an expired proof cannot establish denial.
+            except InvalidArgumentError as exc:
+                # An expired proof or an unavailable wrapping key cannot
+                # establish that the live public grant denied decryption.
                 check_public_projection(read, public, probe)
+                if exc.message != "Forbidden":
+                    raise ValueError("unexpected public grant rejection") from None
             else:
                 raise ValueError("public recovery grant allowed decryption")
-        check_public_projection(read, proof, probe)
+        check_decrypt_grant_projection(read, proof, probe)
         decrypted, private = read(proof, probe["key"], decrypt=True)
         if expected_columns is None:
             if private is not None:
@@ -79,6 +98,11 @@ def check_managed_recovery_rows(db, probes):
                 )
         if recovery_json_sha256(decrypted) != probe["decrypted_json_sha256"]:
             raise ValueError("recovered decrypted value differs from expected digest")
+        # Repeat the unprivileged reads on the same handle after revealing
+        # private data. A cached privileged result must never be returned.
+        check_decrypt_grant_projection(read, proof, probe)
+        if "public_proof_file" in probe:
+            check_public_projection(read, public, probe)
 
 
 def check_directory_access(af, database, mount):

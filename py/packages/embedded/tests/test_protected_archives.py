@@ -391,6 +391,14 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
     assert scratch.read_bytes() == b"no plaintext scratch"
 
 
+def _bucket_encryption(kms_key):
+    rule = {
+        "ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": kms_key},
+        "BucketKeyEnabled": True,
+    }
+    return {"ServerSideEncryptionConfiguration": {"Rules": [rule]}}
+
+
 def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, options, operator, scratch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "scripts"))
     import verify_aws_storage_encryption as storage_audit
@@ -442,7 +450,6 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
         scratch_dir=scratch,
         antfly=binary,
     )
-    monkeypatch.setattr(storage_audit, "verify_bucket_key", lambda *_: None)
     monkeypatch.setattr(
         storage_audit, "list_s3_retirement_versions", lambda *_: ({(key, version): (True, len(ciphertext), etag)}, {})
     )
@@ -480,11 +487,16 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
         }
 
     def audit(*operation):
+        assert operation[2:] == ("--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner)
+        if operation[:2] == ("s3api", "get-bucket-encryption"):
+            return _bucket_encryption(kms_key)
         assert operation[:2] == ("s3api", "get-bucket-versioning")
         return {"Status": "Enabled"}
 
     report = storage_audit.verify_s3_retirement(audit, recover, args)
     assert report["status"] == "retirement_dependency"
+    assert report["bucket_encryption"] == "aws:kms"
+    assert report["bucket_key_enabled"] is True
     assert downloads == [version]
     report["completed_at"] = storage_audit.audit_timestamp()
     (verified,) = report["copies"]
@@ -685,8 +697,7 @@ def _drill_pinned_managed_rows(
 
     def recover(*operation):
         if operation[:2] == ("s3api", "get-bucket-encryption"):
-            default = {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": kms_key}
-            return {"ServerSideEncryptionConfiguration": {"Rules": [{"ApplyServerSideEncryptionByDefault": default}]}}
+            return _bucket_encryption(kms_key)
         if operation[:2] in (("s3api", "head-object"), ("s3api", "get-object")):
             selection = (
                 "--bucket",
@@ -850,6 +861,7 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
     from recovery import gcp
 
     cloud_key = "projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage/cryptoKeyVersions/4"
+    deleted = "2026-01-02T00:00:00Z"
     bucket_path = "/storage/v1/b/backups"
     object_path = bucket_path + "/o/vault%2Fmixed.afe"
 
@@ -864,6 +876,7 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
             name=key,
             generation="42",
             metageneration="3",
+            timeDeleted=deleted,
             size=str(len(ciphertext)),
             kmsKeyName=cloud_key,
         )
@@ -898,6 +911,7 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
     with redirect_stdout(io.StringIO()) as output:
         assert gcs.main(flags) == 0, output.getvalue()
     recovered = json.loads(output.getvalue())
+    assert recovered["state"] == "noncurrent" and recovered["deleted_at"] == deleted
     assert recovered["archive"] == receipt["archive"]
     assert recovered["managed_restore"] == receipt["managed_restore"]
     assert recovered["managed_restore"]["ordinary_tables"] == ["ordinary"]
@@ -932,6 +946,7 @@ def _drill_managed_gcs(monkeypatch, args, archive, checks, ciphertext, receipt):
                 generation="42",
                 metageneration="3",
                 state="noncurrent",
+                deleted_at=deleted,
                 kms_key_name=cloud_key,
                 size_bytes=len(ciphertext),
             )

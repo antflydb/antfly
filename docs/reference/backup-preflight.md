@@ -2020,6 +2020,10 @@ Use the [version 2 managed checks format](s3-storage.md#recovering-managed-rows-
 shared with S3 and local recovery. Include every managed and ordinary
 table name and at least one probe per managed table. Mount the operator
 secret, a public-only proof and a decrypt-capable proof in separate files.
+For a grant restricted to a signed SQL or document projection, add
+`"projected_decrypt": true` to its probe and include at least one
+private-value check for that table. The public proof must still read
+the redacted row and reject decryption.
 Pin the updated checks digest in the fleet plan. A version 1 receipt
 cannot satisfy that pin.
 
