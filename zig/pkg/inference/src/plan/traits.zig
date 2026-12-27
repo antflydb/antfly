@@ -34,6 +34,10 @@ pub const Entry = struct {
         borrowed, // Settle producers before translating nested operands.
         free,
         weight,
+        // Reads host data only, no tensor: runs at once on the wrapped
+        // backend without ending the pending segment, so a host upload never
+        // lands inside a segment's frame (a CUDA graph refuses host copies).
+        immediate,
     } = .ordinary,
     trace: ?[]const u8 = null,
     tensor: ?@import("ml").graph.calls.Instruction = null,
@@ -82,7 +86,8 @@ pub fn entry(comptime op: Op) Entry {
         .disentangledRelativeAttention => .{ .trace = "debertaOp" },
         .disentangledRelativeAttentionBackward => .{ .trace = "debertaBackwardOp" },
         .compactDebertaRelativeProjectionEnabled => .{ .behavior = .query },
-        .boundaryUpload, .boundaryWeight, .boundaryLinear, .boundaryEmbedding, .boundaryKernel, .relativeBoundaryAttention, .boundaryFusedFfn => .{ .behavior = .pure },
+        .boundaryUpload => .{ .behavior = .immediate },
+        .boundaryWeight, .boundaryLinear, .boundaryEmbedding, .boundaryKernel, .relativeBoundaryAttention, .boundaryFusedFfn => .{ .behavior = .pure },
         .boundaryFusedFfnAvailable => .{ .behavior = .query },
         .stageReadback => .{ .behavior = .pure },
         .windowedSelfAttention => .{ .trace = "windowedSelfAttentionOp" },

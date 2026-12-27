@@ -2701,6 +2701,15 @@ fn paramKind(comptime T: type) ParamKind {
 /// A request struct passed by const pointer whose fields are themselves
 /// tensors, plain values or slices of plain values. It is copied when the
 /// call is deferred, so the caller's struct need not outlive the call.
+fn requestHoldsTensor(comptime T: type) bool {
+    const S = @typeInfo(T).pointer.child;
+    for (@typeInfo(S).@"struct".field_types) |field_type| switch (fieldKind(field_type)) {
+        .tensor, .opt_tensor, .tensors, .opt_tensors => return true,
+        else => {},
+    };
+    return false;
+}
+
 fn isRequest(comptime T: type) bool {
     @setEvalBranchQuota(200_000);
     const info = @typeInfo(T);
@@ -2963,6 +2972,14 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
+    if (behavior == .immediate) {
+        inline for (info.param_types[1..]) |param| switch (comptime paramKind(param.?)) {
+            .tensor, .opt_tensor, .tensors, .opt_tensors => @compileError("an immediate entry reads no tensor: " ++ name),
+            .request => if (comptime requestHoldsTensor(param.?)) @compileError("an immediate entry reads no tensor: " ++ name),
+            else => {},
+        };
+        return .eager;
+    }
     if (deferrable and (R == anyerror!void or R == anyerror!bool) and behavior == .write) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
     const exempt_view = comptime traits.entry(op).device_view;
@@ -3362,7 +3379,7 @@ fn Wrapper(comptime op: Op) type {
                 const handle = PlanCompute.handleOf(args[1]) catch break :blk false;
                 if (!handle.persistent) self.readback = handle;
                 break :blk handle.persistent;
-            } else false;
+            } else comptime traits.entry(op).behavior == .immediate;
             defer self.readback = null;
             if (!settled) self.flush_cause = name;
             if (!settled) self.flush() catch |err| {
