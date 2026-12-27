@@ -787,8 +787,9 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
 
 def _strict_peer_requests(trace, route):
     """Only count successful peer calls with the required negotiated parameters."""
+    routes = (route,) if isinstance(route, str) else route
     for line in trace.splitlines():
-        if route not in line:
+        if not any(candidate in line for candidate in routes):
             continue
         fields = line.split()
         if len(fields) != 9 or not line.endswith('"'):
@@ -836,6 +837,7 @@ def _raft_tls_proxy(
     *,
     snapshot_log=False,
     peer_log=False,
+    idle_timeout_s=15,
 ):
     config, log = directory / "raft.cfg", directory / "raft.log"
     directory.mkdir()
@@ -861,8 +863,8 @@ def _raft_tls_proxy(
         "    log global\n"
         "    option httplog\n"
         "    timeout connect 2s\n"
-        "    timeout client 15s\n"
-        "    timeout server 15s\n"
+        f"    timeout client {idle_timeout_s}s\n"
+        f"    timeout server {idle_timeout_s}s\n"
         + "".join(
             f"listen peer{index}\n"
             f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
@@ -955,6 +957,15 @@ def test_recovered_peer_requires_fresh_tls_on_the_expected_listener(
             _require_peer_listeners(log, route, {"peer2~"}, offset=offset)
     log.write_text(row + row)
     _require_peer_listeners(log, route, {"peer2~"}, offset=offset)
+
+    head = '"GET /metadata/v1/head '
+    snapshot = '"GET /metadata/v1/catalog/routing-snapshot '
+    for candidate in (head, snapshot):
+        log.write_text(row + row.replace(route, candidate))
+        _require_peer_listeners(log, (head, snapshot), {"peer2~"}, offset=offset)
+    log.write_text(row + row.replace(route, '"GET /metadata/v1/capabilities '))
+    with pytest.raises(AssertionError):
+        _require_peer_listeners(log, (head, snapshot), {"peer2~"}, offset=offset)
 
 
 def _remount_peer_cluster(
@@ -1053,25 +1064,29 @@ def _routed_api_proxy(cluster, haproxy, directory, pem, group, *, reserved):
         list(zip(ports, cluster.data_ports, strict=True)),
         start_process,
         peer_log=True,
+        # An admitted SQL operation has a 30s foreground budget. The
+        # public API proxy must allow the owner to return its disposition.
+        idle_timeout_s=35,
     )
 
 
 def _assert_sql_forwarding(cluster, session, log):
     """Only a fresh request to the issuing gateway proves the admitted SQL hop."""
     owner, gateway = cluster.data_api_urls[:2]
-    opened = session.post(owner + "/sql/connections", json={}, timeout=15)
+    opened = session.post(owner + "/sql/connections", json={}, timeout=40)
     assert opened.status_code == 200, opened.text
     connection = opened.json()["connection_id"]
     offset = log.stat().st_size
     result = session.post(
         gateway + "/sql",
         json={"statement": "SELECT 4242", "connection_id": connection},
-        timeout=25,
+        headers={"X-Antfly-Timeout-Ms": "30000"},
+        timeout=40,
     )
     assert result.status_code == 200, result.text
     assert result.json()["rows"] == [["4242"]], result.text
     _require_peer_listeners(log, '"POST /db/v1/sql ', {"peer0~"}, offset=offset)
-    closed = session.delete(owner + "/sql/connections/" + connection, timeout=15)
+    closed = session.delete(owner + "/sql/connections/" + connection, timeout=40)
     assert closed.status_code == 200, closed.text
 
 
@@ -1566,6 +1581,13 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
             # traffic alone cannot witness all three control listeners.
             capabilities = '"GET /metadata/v1/capabilities '
             catalog_read = '"GET /metadata/v1/head '
+            # A freshly restarted data voter may fetch a complete routing
+            # snapshot instead of validating an existing cut with /head.
+            routing_reads = (
+                catalog_read,
+                '"GET /metadata/v1/catalog/routing-snapshot ',
+                '"POST /internal/v2/catalog/table-routing-snapshot ',
+            )
             peer_rpc = '"POST /quepaxa/v1/peer '
             if rolling:
                 controls = []
@@ -1760,7 +1782,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                     witnessed.update(batch)
                     require_peer_traffic(
                         log,
-                        catalog_read if role == "control" else peer_rpc,
+                        routing_reads if role == "control" else peer_rpc,
                         single=True,
                     )
                 roll_trust(new_ca, "contract")
