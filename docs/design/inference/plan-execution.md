@@ -9867,6 +9867,35 @@ fix and the batch bound):
 Our scores equal the sigmoid of PyTorch fp32's logits within 1.2e-7 to
 1.2e-6 on CUDA.
 
+With `ANTFLY_CUDA_VENDOR_ATTENTION=1` (8426da998d, and 873f50ef22, which
+lets it run inside a plan's graph frame), same host and protocol, a later
+session at 873f50ef22. "Plan + vendor" is the planned path
+(`ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert`); its outputs equal eager +
+vendor at every shape; rows under 128 tokens keep the kernels and the same
+hashes as eager. Milliseconds, warm medians of two rounds:
+
+| Model, request | Eager | Plan | Eager + vendor | Plan + vendor | PyTorch fp32 | Fastest reference |
+|---|---|---|---|---|---|---|
+| all-MiniLM-L6-v2, 1 x 510 | 41.01 / 40.90 | 41.23 / 41.40 | 7.29 / 7.40 | 7.38 / 7.33 | 3.50 | 1.64 (PyTorch fp16) |
+| all-MiniLM-L6-v2, 8 x 510 | 284.6 / 284.4 | 284.7 / 284.4 | 25.08 / 24.89 | 24.70 / 25.10 | 17.32 | 6.65 (PyTorch bf16) |
+| all-MiniLM-L6-v2, 32 mixed | 100.7 / 101.1 | 100.8 / 100.6 | 22.55 / 22.65 | 21.68 / 21.92 | 17.49 | 8.03 (PyTorch bf16) |
+| all-MiniLM-L6-v2, 8 mixed | 288.5 / 288.3 | 288.6 / 288.6 | 20.69 / 20.65 | 20.02 / 20.66 | 18.13 | 8.52 (PyTorch bf16) |
+| bge-base, 1 x 510 | 89.82 / 89.89 | | 21.03 / 20.90 | 20.83 / 21.25 | 10.97 | 5.63 (PyTorch fp16) |
+| bge-base, 8 x 510 | 636.1 / 635.5 | | 97.18 / 96.57 | 95.20 / 94.79 | 77.91 | 19.52 (PyTorch bf16) |
+| bge-base, 32 mixed | 255.6 / 254.5 | | 97.70 / 97.04 | 95.41 / 95.72 | 82.27 | 24.53 (PyTorch fp16) |
+| bge-base, 8 mixed | 635.0 / 634.0 | | 87.78 / 87.92 | 87.04 / 87.45 | 79.78 | 23.22 (PyTorch fp16) |
+
+Seven to fourteen times faster at the long rows, the planned path slightly
+ahead of eager; still 1.1 to 1.4 times PyTorch fp32 and 3 to 5 times its
+fp16 and bf16, where bge-base's projections are now the larger share. Device
+memory: all-MiniLM-L6-v2 544 MiB eager + vendor, 583 plan + vendor (485 and
+515 without); bge-base 1,097 and 1,160 (1,027 and 1,085). The PyTorch rows
+are the first CUDA session's. Outputs: cosine 1.000000 (six places) between eager + vendor and eager
+at every long and mixed row of both models (eager is 1.000000 to PyTorch
+fp32); plan + vendor is byte-identical to eager + vendor. The vendor rows
+for ms-marco, the direct cosine to PyTorch and a frame-stats check of plan +
+vendor were queued behind other jobs on the GPU lock and were not taken.
+
 Device memory (nvidia-smi, the worker, after all shapes): all-MiniLM-L6-v2
 485 MiB eager, 515 planned; bge-base 1,027 and 1,085; its Q8_0 GGUF 816
 and 874; ms-marco 393 and 437. PyTorch's reserved peak: 224 to 232 MiB
@@ -9896,6 +9925,16 @@ mask test is CPU-only and compiles with the CUDA tests).
   the CUDA attention family, with the PTX regenerated and the Q4 receipts
   re-bound on glowworm, is the real fix; it would also let BERT take a CUDA
   plan default.
+- **Eager-only BERT routes.** On Metal the plan (the default) is at least
+  as fast as eager at every row with identical outputs, and the opt-in
+  TensorOps attention is reached through the plan as well. The eager
+  encoder's dedicated Metal route (`preplanMetalEncoder`, its submission
+  frame and resident-slot calls in `bert.zig`) cannot go yet: BGE-M3's exact
+  F32 projections and the mirror overrides in the environment run only
+  there, because the plan rewrites ask for F16 mirrors
+  (`bert.metalPlannedSlotsMatchEager`). Porting that F32 slot mode into the
+  rewrites comes first. CUDA BERT has no eager-only route (both paths take
+  the same ops); its plan is at parity, not ahead.
 - **CUDA projections** at width 768 (bge-base): 14.6 ms of 22 for 32 texts
   against 11.6 for PyTorch's whole fp32 forward; not traced beyond the
   per-op time.
