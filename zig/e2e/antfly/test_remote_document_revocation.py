@@ -330,13 +330,16 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
 
         withdrawn = reads.during(match, revoke_key, fetch, expected, owner_method)
         denied(withdrawn, (401, 403))
+
         # Authentication must stop the retry before any owner dispatch,
         # including a different transport or a dropped credential filter.
+        def is_owner_read(path, _body):
+            return path.startswith(prefix) and (
+                "/document" in path or path.endswith("/query")
+            )
+
         retry, dispatched = reads.observe_during(
-            lambda path, _body: (
-                path.startswith(prefix)
-                and ("/document" in path or path.endswith("/query"))
-            ),
+            is_owner_read,
             lambda: None,
             fetch,
         )
