@@ -30,6 +30,105 @@ test "antfly client pkg compiles" {
     _ = @import("client.zig");
 }
 
+test "artifact model client distinguishes immediate and queued changes without replay" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Assert = struct {
+        fn request(info: httpx.testing_mod.RequestInfo) !void {
+            var body = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, info.body, .{});
+            defer body.deinit();
+            const fields = body.value.object;
+            try std.testing.expectEqualStrings("reviewer", fields.get("role").?.string);
+            try std.testing.expectEqualStrings("openai", fields.get("provider").?.string);
+            try std.testing.expectEqualStrings("next", fields.get("model").?.string);
+            try std.testing.expect(!fields.contains("revision"));
+            if (fields.get("reprocess")) |options| {
+                try std.testing.expectEqualStrings("previous_model", options.object.get("selection").?.string);
+            }
+        }
+    };
+    const job: types.DocumentArtifactReprocessJob = .{
+        .selection = "previous_model",
+        .job_id = 23,
+        .attempt_id = 0,
+        .table_name = "docs",
+        .artifact_name = "advice",
+        .phase = "queued",
+        .reprocess_status = "in_progress",
+        .from_key = "",
+        .to_key = "",
+        .limit = 10,
+        .scanned = 0,
+        .reprocessed = 0,
+        .skipped = 0,
+        .failed = 0,
+        .pending_shards = 0,
+        .failures = &.{},
+        .shard_cursors = &.{},
+        .cancel_requested = false,
+        .created_at_millis = 1,
+        .last_updated_at_millis = 1,
+        .expires_at_millis = 2,
+    };
+    const queued = try std.json.Stringify.valueAlloc(alloc, job, .{});
+    defer alloc.free(queued);
+    var invalid = job;
+    invalid.job_id = 0;
+    const malformed = try std.json.Stringify.valueAlloc(alloc, invalid, .{});
+    defer alloc.free(malformed);
+    const cases = [_]struct { status: u16, body: []const u8, invalid: bool = false }{
+        .{ .status = 200, .body = "{}" },
+        .{ .status = 202, .body = queued },
+        .{ .status = 202, .body = malformed, .invalid = true },
+        .{ .status = 503, .body = "{\"message\":\"unknown commit\"}" },
+    };
+    for (cases) |case| {
+        const status = case.status;
+        const body = case.body;
+        var server = try httpx.TestServer.start(alloc, io, &.{.{
+            .method = .PATCH,
+            .path = "/db/v1/tables/docs/artifacts/advice/enrichment",
+            .respond = .{ .status = status, .body = body },
+            .assert_request = Assert.request,
+        }});
+        defer server.deinit();
+        var serving = try io.concurrent(httpx.TestServer.handleOne, .{&server});
+        defer serving.cancel(io) catch {};
+        var http = httpx.Client.initWithConfig(alloc, io, .{
+            .retry_policy = .{ .retry_only_idempotent = false, .max_retries = 3, .initial_delay_ms = 0 },
+            .timeouts = .{ .request_ms = 1000 },
+        });
+        defer http.deinit();
+        var client = try AntflyClient.init(alloc, &http, server.baseUrl());
+        defer client.deinit();
+        const request: types.ArtifactModelReplacement = .{
+            .role = "reviewer",
+            .provider = "openai",
+            .model = "next",
+            .reprocess = if (status == 200) null else .{ .selection = "previous_model" },
+        };
+        if (case.invalid) {
+            try std.testing.expectError(error.InvalidApiResponse, client.replaceArtifactModel("docs", "advice", request));
+        } else {
+            var response = try client.replaceArtifactModel("docs", "advice", request);
+            defer response.deinit();
+            try std.testing.expectEqual(status, response.status_code);
+            switch (status) {
+                200 => try std.testing.expect(response.data.?.value == .status_200),
+                202 => {
+                    const accepted = response.data.?.value.status_202;
+                    try std.testing.expectEqual(job.job_id, accepted.job_id);
+                    try std.testing.expectEqualStrings("previous_model", accepted.selection.?);
+                    try std.testing.expectEqualStrings(job.reprocess_status, accepted.reprocess_status);
+                },
+                else => try std.testing.expectEqualStrings(body, response.err_body.?),
+            }
+        }
+        try serving.await(io);
+        try std.testing.expectEqual(@as(usize, 1), server.route_hits[0]);
+    }
+}
+
 test "SQL client preserves typed parameters receipts and forbids replay" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

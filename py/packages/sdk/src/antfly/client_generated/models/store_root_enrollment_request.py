@@ -37,6 +37,7 @@ class StoreRootEnrollmentRequest:
         signature = self.signature
 
         mldsa87 = self.mldsa87.to_dict()
+
         replaces_root = self.replaces_root
 
         field_dict: dict[str, Any] = {}
@@ -64,6 +65,7 @@ class StoreRootEnrollmentRequest:
         signature = d.pop("signature")
 
         mldsa87 = StoreRootMldsa87Binding.from_dict(d.pop("mldsa87"))
+
         replaces_root = d.pop("replaces_root", UNSET)
 
         store_root_enrollment_request = cls(

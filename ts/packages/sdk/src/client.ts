@@ -3713,7 +3713,18 @@ export class AntflyClient {
         );
         const refused = refusal("Failed to replace artifact model", error, response);
         if (refused) throw refused;
-        return response.status === 202 ? data : undefined;
+        if (response.status === 200) return undefined;
+        if (
+          response.status !== 202 ||
+          !data ||
+          typeof data !== "object" ||
+          !("job_id" in data) ||
+          !Number.isSafeInteger(data.job_id) ||
+          data.job_id <= 0
+        ) {
+          throw new Error("Expected an artifact reprocess job with a valid ID");
+        }
+        return data;
       },
 
       /**

@@ -2601,6 +2601,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_client_pkg_mod,
         .filters = &.{
             "antfly client pkg compiles",
+            "artifact model client",
             "backup and restore client",
             "personal connections",
             "query builder transport",

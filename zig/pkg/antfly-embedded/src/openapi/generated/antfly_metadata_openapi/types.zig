@@ -4231,7 +4231,7 @@ pub const DocumentArtifactReprocessFailure = struct {
 pub const DocumentArtifactReprocessJob = struct {
     /// Select pages matching any reason. Only valid for needs_review.
     reasons: ?[]const []const u8 = null,
-    /// all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+    /// all requests a full pass over eligible records. incomplete retries missing or incomplete extractions, including failed OCR pages. For model changes it can also select missing direct assets. needs_review selects flagged pages from compatible completed PDFs. page_digests verifies the original PDF and stored page identities before publishing missing source_sha256 values without inference. previous_model is specific to model changes and selects only outputs attributed to the outgoing model for the chosen role. Jobs retain selection and cursors. Acceptance does not certify completion.
     selection: ?[]const u8 = null,
     /// Server-assigned durable repair job identifier.
     job_id: u64,
@@ -21122,6 +21122,8 @@ pub const WebSearchConnection = struct {
         try jw.endObject();
     }
 };
+
+pub const OpenApiReplaceArtifactModelResponse200 = struct {};
 
 pub const OpenApiUpdateSchemaResponse202 = union(enum) {
     restore_job: *RestoreJob,

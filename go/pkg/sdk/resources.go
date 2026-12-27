@@ -396,6 +396,9 @@ func (c *AntflyClient) ReplaceArtifactModel(ctx context.Context, tableName, arti
 	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
 		return nil, fmt.Errorf("parsing artifact reprocess job: %w", err)
 	}
+	if job.JobId == 0 {
+		return nil, fmt.Errorf("artifact reprocess job is missing a valid ID")
+	}
 	return &job, nil
 }
 

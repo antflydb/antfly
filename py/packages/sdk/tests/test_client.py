@@ -1224,9 +1224,23 @@ def test_replace_artifact_model_uses_one_patch_per_change() -> None:
     client = AntflyClient(base_url="http://localhost:8080")
     replacement = {"role": "reviewer", "provider": "openai", "model": "next"}
     queued = {"job_id": 23, "phase": "queued", "selection": "previous_model"}
-    with patch.object(client, "_request", side_effect=[{}, queued]) as send:
+    replay = {**replacement, "reprocess": {"selection": "previous_model"}}
+    responses = iter([(200, {}), (202, queued), (202, {}), (503, {"error": "unknown commit"})])
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "PATCH"
+        assert request.url.raw_path == b"/db/v1/tables/a%2Fb/artifacts/advice%20%23/enrichment"
+        calls.append(json.loads(request.content))
+        status, data = next(responses)
+        return httpx.Response(status, json=data)
+
+    install_transport(client, httpx.MockTransport(handler))
+    with client:
         assert client.replace_artifact_model("a/b", "advice #", replacement) == {}
-        send.assert_called_once_with("PATCH", "/db/v1/tables/a%2Fb/artifacts/advice%20%23/enrichment", json=replacement)
-        replay = {**replacement, "reprocess": {"selection": "previous_model"}}
         assert client.replace_artifact_model("a/b", "advice #", replay) == queued
-        assert send.call_count == 2
+        with pytest.raises(AntflyException, match="valid ID"):
+            client.replace_artifact_model("a/b", "advice #", replay)
+        with pytest.raises(AntflyException, match="unknown commit"):
+            client.replace_artifact_model("a/b", "advice #", replay)
+    assert calls == [replacement, replay, replay, replay]

@@ -2509,6 +2509,7 @@ from .repair_remaining_failure import RepairRemainingFailure
 from .repair_run_request import RepairRunRequest
 from .repair_run_request_control import RepairRunRequestControl
 from .repair_target import RepairTarget
+from .replace_artifact_model_response_200 import ReplaceArtifactModelResponse200
 from .replication_route import ReplicationRoute
 from .replication_source import ReplicationSource
 from .replication_source_action_hint import ReplicationSourceActionHint
@@ -5223,6 +5224,7 @@ __all__ = (
     "RepairRunRequest",
     "RepairRunRequestControl",
     "RepairTarget",
+    "ReplaceArtifactModelResponse200",
     "ReplicationRoute",
     "ReplicationSource",
     "ReplicationSourceActionHint",
