@@ -13607,6 +13607,118 @@ check` (Metal and `-Dcuda=true`) passed on the laptop.
 - The cross projection goes through an F32 temporary a layer (4.6 MB small,
   6.3 MB medium); a projection that stores half would remove it.
 
+## Whisper on Metal: every checkpoint on the planned decoder, 2026-12-26
+
+Wolfspider, ReleaseFast with `-Dstrip=true`, three timed requests after two
+warm-ups, two rounds. `w3` is the reverted non-plan decoder; `r2` is the
+previous section's tree run with F32 cross K/V slots (its final setup for
+F32 checkpoints); `r3` is this section's tree. Every transcript has the
+same hash as `w3`'s unless noted.
+
+### F32 checkpoints, final tree against non-plan
+
+ms, plan (`r2`) / non-plan (`w3`); peak MB plan / non-plan:
+
+| Size | 5 s | 30 s | 180 s | dense | peak |
+|------|-----|------|-------|-------|------|
+| tiny | 20.8, 20.9 / 21.7, 21.8 | 29.6, 30.0 / 31.4, 30.7 | 351.4, 351.0 / 366.1, 375.4 | 343.2, 341.2 / 352.6, 351.4 | 390 to 410 / 393 to 416 |
+| base | 32.9, 31.8 / 33.8, 34.6 | 44.2, 43.6 / 46.3, 46.4 | 551.6, 533.6 / 594.5, 602.0 | 551.8, 554.4 / 567.7, 560.4 | 481 to 504 / 487 to 513 |
+| small | 86.4, 86.2 / 88.3, 88.0 | 211.5, 194.4 / 219.1, 201.0 | 1,320.1, 1,347.1 / 1,387.9, 1,345.3 | 1,122.8, 1,151.0 / 1,179.1, 1,151.6 | 859 to 895 / 884 to 917 |
+| medium | 222.3, 224.3 / 226.4, 226.6 | 489.5, 503.4 / 510.2, 511.7 | 3,363.5, 3,434.9 / 3,476.5, 3,482.4 | 2,696.7, 2,704.6 / 2,654.4, 2,744.2 | 1,925 to 1,996 / 2,006 to 2,052 |
+
+The plan is ahead everywhere except medium's dense clip (level: 1.6%
+behind in round one, 1.4% ahead in round two), and its peak is below the
+non-plan decoder's at every size (medium by 70 to 86 MB).
+
+### Against PyTorch MPS float16
+
+Same session (`refsess.sh`: ours, PyTorch, ours, one lock), ms; PyTorch's
+long clips run its own long-form algorithm (other transcripts), so only
+5 s and 30 s compare like for like:
+
+| Size | Clip | Plan (`r2`), two runs | PyTorch MPS float16 | PyTorch peak MB |
+|------|------|-----------------------|---------------------|-----------------|
+| tiny | 5 s | 20.6, 21.0 | 26.2 | 1,706 |
+| | 30 s | 30.0, 29.4 | 33.8 | |
+| base | 5 s | 31.4, 32.5 | 36.5 | 1,812 |
+| | 30 s | 44.1, 44.6 | 46.6 | |
+| small | 5 s | 86.2, 86.4 | 84.4 | 2,259 |
+| | 30 s | 211.7, 214.4 | 202.8 | |
+| medium | 5 s | 223.5, 223.5 | 220.0 | 3,630 |
+| | 30 s | 500.8, 501.8 | 499.3 | |
+
+PyTorch is still 2% (small 5 s), 4 to 6% (small 30 s), 1.6% (medium 5 s)
+and level (medium 30 s) ahead on short clips, at more than twice our
+peak memory. Not closed here.
+
+### float16 checkpoints: the half token table
+
+The previous section left large-v3 and large-v3-turbo behind
+`ANTFLY_METAL_PLANNED_F16_SOURCES=1` because the plan read an F32 token
+table. Now a float16 checkpoint's token and position tables stay float16
+(the raw 16-bit rows the device-token lookup already reads, mapped from the
+file where possible) and a planned gather widens the rows it reads
+(`retainPreparedEmbeddingF16`, `decoderRuntimeGatherHalfRowsInto`: a raw-row
+gather, then a cast into the plan's F32 output). The switch is gone.
+
+Running large-v3 on the plan also found a slot exhaustion: a 32-layer
+program prepares 97 layer-norm slots, request slots retire only after the
+operation ends, and a window's temperature fallback keeps several programs
+alive, so the dense clip's third window found none of the 256 layer-norm
+slots free (`MissingPreparedWhisperSchedule`; traced with
+`ANTFLY_WHISPER_TRACE_SETUP=1`, which now names the step that declined).
+The capacity is 512.
+
+### Quantized checkpoints
+
+A Whisper GGUF export (`antflydb/whisper-large-v3-turbo`, Q8_0) now runs the
+planned decoder too: an F32-logical held witness for quantized matrices
+(`heldQuantizedPlane`), a quantized slot as an assigned linear
+(`PreparedDenseLinear` dispatches `tryApplyQuantizedCacheLinearInto` when
+`quantizedLinearIntoReady`), the cross projection over quantized slots, and
+a planned gather over the quantized token table
+(`decoderRuntimeQuantEmbeddingLookupIdsInto`). The device-token lookup
+cannot read a quantized table, so these requests keep synchronous steps
+(`setPipelined` now declines up front instead of failing the lookahead).
+Debug on stinkbug, 5 s and 30 s: the non-plan transcripts (`59e3d794`,
+`45df3ec9`), peak 691 MB against the non-plan decoder's 700.
+
+On Metal every Whisper checkpoint now runs the planned decoder; a declined
+program is the request's error. A session that can prepare no program at
+all (a foreign or independent encoder session) still prepares none.
+
+### large-v3 and large-v3-turbo on the plan
+
+ms, plan (`r3`) / non-plan (`w3`), one session; peak MB plan / non-plan:
+
+| Model | Clip | Plan | Non-plan | Peak |
+|-------|------|------|----------|------|
+| turbo | 5 s | 265.6, 265.4 | 267.1, 266.8 | 2,084 to 2,089 / 2,075 to 2,078 |
+| | 30 s | 353.5, 353.7 | 355.4, 356.3 | 2,097 to 2,099 / 2,079 to 2,081 |
+| | 180 s | 2,433.6, 2,437.9 | 2,447.9, 2,450.5 | 2,121 to 2,125 / 2,106 to 2,108 |
+| | dense | 1,743.6, 1,740.6 | 1,752.8, 1,752.8 | 2,121 to 2,125 / 2,121 to 2,123 |
+| large-v3 | 5 s | 423.1, 421.6 | 423.7, 425.6 | 3,760 / 3,746 to 3,752 |
+| | 30 s | 902.5, 902.1 | 905.9, 906.6 | 3,768 to 3,771 / 3,750 to 3,756 |
+| | 180 s | 6,180.7, 6,181.5 | 6,232.6, 6,241.8 | 3,842 / 3,817 to 3,823 |
+| | dense | 5,068.8, 5,075.3 | 5,233.8, 5,242.1 | 3,887 / 3,935 to 3,940 |
+
+The plan is ahead at every clip (large-v3's dense clip by 3%). Its peak is
+6 to 25 MB (0.2 to 1%) above the non-plan decoder's on the 5 s to 180 s
+clips and 0 to 53 MB below on the dense clip. Not closed; the likeliest
+part is the cross projection's F32 temporary (7.7 MB a projection at this
+width), inferred, not measured.
+
+### Tests
+
+Debug, `-Dstrip=true`, stinkbug, this tree: the previous section's filters
+plus `"Metal packed assigned pair and QKV" "Metal planned" embedding "layer
+norm slot"`: the inference binary 1,005 selected, 909 passed, 96 skipped;
+every other binary's selected tests passed; the failed step is
+`finetune-tests` with no matching test. A first run failed five
+`pipelines.transcription` tests whose fixture backend cannot answer the
+device-token question; `setPipelined` now declines only when the backend
+says the table cannot be read. `zig build check` passed on the laptop.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
