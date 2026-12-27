@@ -180,8 +180,20 @@ pub const Client = struct {
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
         var preproposal_timeout = false;
         const first = if (self.voters) |voters| voters.first(route) else 0;
-        for (0..route.data_urls.len) |offset| {
-            const index = (first + offset) % route.data_urls.len;
+        // A leadership change can leave every voter temporarily unable to
+        // serve the same read. Allow one more pass under the original grant
+        // and deadline. Each voter still verifies the route, grant and read
+        // barrier. A write never enters the second pass.
+        const count = route.data_urls.len;
+        const probes = if (is_write) count else 2 * count;
+        var attempted = false;
+        for (0..probes) |offset| {
+            if (offset == count) {
+                const backoff_ms = 10;
+                if (!attempted or (try context.remainingTimeoutMs()).? <= backoff_ms) break;
+                @import("antfly_platform").time.sleepNs(backoff_ms * std.time.ns_per_ms);
+            }
+            const index = (first + offset) % count;
             const base = route.data_urls[index] orelse continue;
             if (!validDataUrl(base)) continue;
             try context.ensureActive();
@@ -191,6 +203,7 @@ pub const Client = struct {
             // write cannot. Give the voter the remaining shared deadline for
             // catalog validation, application and the committed response.
             const remaining = (try context.remainingTimeoutMs()).?;
+            attempted = true;
             var delivery: http.RequestDeliveryTracker = .{};
             var response = self.executor.execute(a, .{
                 .method = .POST,
@@ -221,7 +234,7 @@ pub const Client = struct {
                 response.deinit(a);
                 continue;
             }
-            if (response.status == 200) {
+            if (response.status == 200 or (!is_write and response.status == 404 and std.mem.eql(u8, response.body, "row not found"))) {
                 if (self.voters) |voters| voters.remember(route, index);
             }
             return response;
@@ -253,7 +266,7 @@ fn responseFailure(status: u16) anyerror {
 test "managed coordinator retries only definitely unsubmitted writes" {
     const a = std.testing.allocator;
     const Fixture = struct {
-        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, invalid_commit, denied, stale, duplicate, upgrade, read };
+        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, invalid_commit, denied, stale, duplicate, upgrade, read, read_handoff, read_unavailable, read_forbidden };
         mode: Scenario,
         calls: usize = 0,
         timeout_ms: u32 = 0,
@@ -265,11 +278,16 @@ test "managed coordinator retries only definitely unsubmitted writes" {
             const token = request.header(auth.header_name) orelse return error.TestUnexpectedResult;
             try auth.verifyToken(alloc, token, .{ .secret = "0123456789abcdef0123456789abcdef", .issuer = "managed-tests" }, 41);
             try std.testing.expectEqual(.POST, request.method);
-            if (self.mode == .read) {
+            if (self.mode == .read or self.mode == .read_handoff or self.mode == .read_unavailable or self.mode == .read_forbidden) {
                 try std.testing.expect(request.delivery_tracker == null);
                 try std.testing.expect(self.timeout_ms <= 1100);
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
-                if (self.calls == 1) return .{ .status = 503 };
+                if (self.mode == .read_forbidden) return .{ .status = 403 };
+                if (self.mode == .read_unavailable or self.calls == 1) return .{ .status = 503 };
+                if (self.mode == .read_handoff) {
+                    if (self.calls == 2) return .{ .status = 503 };
+                    return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
+                }
                 const row: ops.Row = .{ .json = "{}", .private_value = "\x00\xff" };
                 return .{ .status = 200, .body = try row.encode(alloc) };
             }
@@ -303,7 +321,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                     },
                     .upgrade => return reply(alloc, 409, outcome.raft_mutation_outcome_not_proposed, "TableTopologyProtocolUpgradeRequired"),
                     .rejected_by_follower => return reply(alloc, 503, outcome.raft_mutation_outcome_not_proposed, ""),
-                    .read => unreachable,
+                    .read, .read_handoff, .read_unavailable, .read_forbidden => unreachable,
                 }
             }
             try std.testing.expect(std.mem.startsWith(u8, request.uri, "https://leader.invalid/"));
@@ -419,6 +437,16 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.write(a, route, conditional, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 
+    const lookup_request: ops.Request = .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .decrypt = true };
+    fixture = .{ .mode = .read_handoff };
+    try std.testing.expectEqual(null, try client.read(a, route, lookup_request, .{}));
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    fixture = .{ .mode = .read_unavailable };
+    try std.testing.expectError(error.ReadUnavailable, client.read(a, route, lookup_request, .{}));
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+    fixture = .{ .mode = .read_forbidden };
+    try std.testing.expectError(error.Forbidden, client.read(a, route, lookup_request, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     fixture = .{ .mode = .read };
     var result = (try client.read(a, route, .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .decrypt = true }, .{})).?;
     defer result.deinit();

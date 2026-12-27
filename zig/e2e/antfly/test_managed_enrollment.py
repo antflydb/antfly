@@ -177,6 +177,7 @@ def _document_confirmation_cluster(resources):
             self.point_proxies = {}
             self.before_confirmation = None
             self.observe_read = None
+            self.unavailable_once = set()
             super().__init__(*args, **kwargs)
 
         def _data_command(self, index):
@@ -196,6 +197,12 @@ def _document_confirmation_cluster(resources):
             ]
 
         def _observe_confirmation(self, index, path, body):
+            if (
+                path == "/internal/v1/managed/point-read-v1"
+                and index in self.unavailable_once
+            ):
+                self.unavailable_once.remove(index)
+                return True
             if observe := self.observe_read:
                 observe(index, path, body)
             if (
@@ -224,14 +231,28 @@ def _document_confirmation_cluster(resources):
             )
             membership = memberships[issuer]
 
+            # Keep both role changes inside the intercepted confirmation.
+            # Two password checks on a busy host can consume the entire
+            # voter deadline before the second grant check reaches its issuer.
+            keys = (
+                self.data_api_urls[issuer].removesuffix("/db/v1")
+                + "/auth/v1/users/admin/api-keys"
+            )
+            created = requests.post(
+                keys, auth=admin, json={"name": "confirmation-test"}, timeout=5
+            )
+            created.raise_for_status()
+            key = created.json()
+            authority = {"Authorization": f"ApiKey {key['encoded']}"}
+
             def authorize():
                 requests.post(
-                    membership, auth=admin, json={"role": role}, timeout=5
+                    membership, headers=authority, json={"role": role}, timeout=5
                 ).raise_for_status()
 
             def revoke():
                 requests.delete(
-                    membership, auth=admin, params={"role": role}, timeout=5
+                    membership, headers=authority, params={"role": role}, timeout=5
                 ).raise_for_status()
 
             def read():
@@ -274,7 +295,12 @@ def _document_confirmation_cluster(resources):
                 def fetch():
                     return session.get(url, params=params, timeout=5)
 
-                assert fetch().status_code == allowed_status
+                probe = fetch()
+                assert probe.status_code == allowed_status, (
+                    probe.text if probe.status_code >= 400 else probe.status_code,
+                    [(path, status) for _, path, status, _ in traffic[-5:]],
+                    self.debug_logs(),
+                )
                 start = len(traffic)
                 registration = None
                 challenges = []
@@ -343,12 +369,12 @@ def _document_confirmation_cluster(resources):
 
             def authorize_write():
                 requests.post(
-                    membership, auth=admin, json={"role": writer}, timeout=5
+                    membership, headers=authority, json={"role": writer}, timeout=5
                 ).raise_for_status()
 
             def revoke_write():
                 requests.delete(
-                    membership, auth=admin, params={"role": writer}, timeout=5
+                    membership, headers=authority, params={"role": writer}, timeout=5
                 ).raise_for_status()
 
             def replace_write_grant():
@@ -399,6 +425,9 @@ def _document_confirmation_cluster(resources):
                 assert read().json() == row
             if issuer != 0:
                 revoke()
+            requests.delete(
+                f"{keys}/{key['key_id']}", auth=admin, timeout=5
+            ).raise_for_status()
 
     return ConfirmationCluster
 
@@ -1522,7 +1551,19 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             )
             assert artifact_seed.status_code == 400
             assert "artifact seeds are unsupported" in artifact_seed.text
-            assert session.get(document, timeout=5).status_code == 404
+            # An election can exhaust a complete pass through the route.
+            # The retry must still prove absence through a live voter.
+            if hasattr(self, "unavailable_once"):
+                self.unavailable_once = set(self.point_proxies)
+            missing = session.get(document, timeout=5)
+            assert missing.status_code == 404, (missing.status_code, missing.text)
+            if hasattr(self, "unavailable_once"):
+                assert not self.unavailable_once
+                assert any(
+                    status == 404 and body
+                    for _, traffic in self.point_proxies.values()
+                    for _, _, status, body in traffic
+                )
             written = wait_until(put, timeout_s=20, interval_s=0.25)
             assert written is not None, self.debug_logs()
             assert written.status_code == 201, written.text
