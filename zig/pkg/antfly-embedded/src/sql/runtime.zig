@@ -290,17 +290,17 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
         var profile: @import("execution_profile.zig").Profile = .{ .allocator = arena, .io = backend.execution_io, .timing = explanation.timingEnabled(), .summary = explanation.summaryEnabled(), .buffers = explanation.buffersEnabled(), .wal = explanation.wal };
         const planning_start = if (explanation.summaryEnabled()) profile.wallNow() else null;
         const binding = try describe.bind(arena, backend, &inner, &.{});
-        if (backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, alloc, binding);
+        const admitted = try admitBinding(alloc, backend, binding, limits);
         if (binding.parameter_invocation) |invocation| try invocation.prepareNativeOrJson(alloc, parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = backend.error_context, .payload_owner = limits.parameter_owner });
         defer if (binding.parameter_invocation) |invocation| invocation.deinitFrame();
         const prepared_parameters = if (binding.parameter_invocation) |invocation| try invocation.compatibilityValues(arena) else parameters;
-        if (inner.statement == .select) try @import("execution_prepare.zig").validate(alloc, backend, binding);
+        if (inner.statement == .select) try @import("execution_prepare.zig").validate(alloc, admitted, binding);
         const planning_ns = profile.wallDuration(planning_start);
         const preparation_peak = if (limits.memory_accounting) |budget| @as(?usize, budget.peak) else null;
         if (explanation.analyze) {
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
-            var drain: AnalyzeDrain = .{ .profile = &profile, .scratch = &scratch, .backend = backend };
+            var drain: AnalyzeDrain = .{ .profile = &profile, .scratch = &scratch, .backend = admitted };
             const started = if (explanation.summaryEnabled()) profile.wallNow() else null;
             var measured_limits = limits;
             measured_limits.profile = &profile;
@@ -308,12 +308,12 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
             // The response is one plan row. Execution retains the original
             // scan/work/memory/spill bounds, rather than a transport row quota.
             measured_limits.result_rows = std.math.maxInt(i64);
-            const measured = try runWithBinding(alloc, arena, backend, &inner, binding, prepared_parameters, measured_limits, .{ .ptr = &drain, .append = AnalyzeDrain.append, .append_batch = AnalyzeDrain.appendBatch }, true);
+            const measured = try runWithBinding(alloc, arena, admitted, &inner, binding, prepared_parameters, measured_limits, .{ .ptr = &drain, .append = AnalyzeDrain.append, .append_batch = AnalyzeDrain.appendBatch }, true);
             profile.result_rows = std.math.add(usize, profile.result_rows, measured.rowCount()) catch return error.SqlProgramLimitExceeded;
             profile.elapsed_ns = profile.wallDuration(started);
             if (limits.memory_accounting) |budget| profile.retained_peak_bytes = budget.peak;
         }
-        const rendered = try @import("explain.zig").renderMeasuredWithContext(arena, explanation, binding, if (explanation.analyze) &profile else null, backend, prepared_parameters, .{ .planning_ns = planning_ns, .preparation_peak_bytes = preparation_peak, .memory_bytes = limits.retained_bytes, .scan_rows = limits.scan_rows, .scan_pages = limits.scan_pages, .batch_rows = limits.execution_batch_rows });
+        const rendered = try @import("explain.zig").renderMeasuredWithContext(arena, explanation, binding, if (explanation.analyze) &profile else null, admitted, prepared_parameters, .{ .planning_ns = planning_ns, .preparation_peak_bytes = preparation_peak, .memory_bytes = limits.retained_bytes, .scan_rows = limits.scan_rows, .scan_pages = limits.scan_pages, .batch_rows = limits.execution_batch_rows });
         const row = try arena.dupe(Json, &.{.{ .string = rendered }});
         return .{ .columns = try arena.dupe(Column, &.{.{ .name = "QUERY PLAN", .type = .string }}), .rows = try arena.dupe([]const Json, &.{row}), .command_tag = "EXPLAIN", .resolved_indexes = try resolvedGraphIndexNames(arena, binding) };
     }
@@ -351,7 +351,8 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
     // Resolve exactly once so validation and execution cannot pin different
     // catalog identities within one statement.
     const binding = try describe.bind(arena, backend, compiled, &.{});
-    return runWithBinding(alloc, arena, backend, compiled, binding, parameters, limits, sink, false);
+    const admitted = try admitBinding(alloc, backend, binding, limits);
+    return runWithBinding(alloc, arena, admitted, compiled, binding, parameters, limits, sink, false);
 }
 
 /// SQL expressions, temporary relations and ordinary columns can contain
@@ -377,20 +378,24 @@ pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits
     };
 }
 
-fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, binding: describe.BoundStatement, parameters: []const Json, limits: Limits, sink: ?RowSink, expressions_prepared: bool) !Output {
-    // All statement sources have now been bound and authorized. Transaction
-    // providers may establish their immutable cut here, including scalar-only
-    // statements; denied bindings never acquire physical owner resources.
-    if (backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, alloc, binding);
-    var statement_backend = backend;
-    statement_backend.execution_binding_validator = null;
-    statement_backend.parameter_invocation = binding.parameter_invocation;
-    const protected_read = binding.projectsManagedPlaintext();
-    if (protected_read) {
+/// Admit the complete binding once, before parameter preparation or owner
+/// access. Planning and execution share the same protected memory, join
+/// restrictions and grant snapshot, including both phases of ANALYZE.
+fn admitBinding(alloc: std.mem.Allocator, backend: catalog.Backend, binding: describe.BoundStatement, limits: Limits) !catalog.Backend {
+    var admitted = backend;
+    if (binding.projectsManagedPlaintext()) {
         const budget = limits.memory_accounting orelse return error.UnsupportedSqlExecution;
         budget.erase_on_free = true;
-        statement_backend.distributed_join = null;
+        admitted.distributed_join = null;
     }
+    if (backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, alloc, binding);
+    admitted.execution_binding_validator = null;
+    return admitted;
+}
+
+fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, binding: describe.BoundStatement, parameters: []const Json, limits: Limits, sink: ?RowSink, expressions_prepared: bool) !Output {
+    var statement_backend = backend;
+    statement_backend.parameter_invocation = binding.parameter_invocation;
     statement_backend.spill_manager = null;
     var owns_frame = false;
     if (binding.parameter_invocation) |invocation| if (invocation.phase == .binding) {

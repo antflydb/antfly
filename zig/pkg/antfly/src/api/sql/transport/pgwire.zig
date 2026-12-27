@@ -4288,7 +4288,11 @@ const Job = struct {
         // Sample before loading grants so a concurrent revocation can only
         // cause a cache miss, never attest a descriptor built under old grants.
         const mutation_revision = if (tenant_mutation) self.credential.readRevision() else null;
-        const cursor_revision = if (self.request.capture_cursor_authority != .none and compiled.statement == .select) self.credential.readRevision() else null;
+        // EXPLAIN ANALYZE can disclose match counts through its single
+        // buffered plan row. Extended-protocol portals classify it as a
+        // command, so capture the inner read even without a SELECT cursor.
+        const explain_read = managed_relation.explainsSelect(compiled.statement);
+        const cursor_revision = if (explain_read or (self.request.capture_cursor_authority != .none and compiled.statement == .select)) self.credential.readRevision() else null;
         const authority_revision = if (self.kind == .describe) try self.credential.descriptionRevision() else 0;
         var identity: ?http.AuthenticatedIdentity = try self.credential.identity(server.alloc);
         defer identity.?.deinit(server.alloc);
@@ -4369,7 +4373,7 @@ const Job = struct {
             .expected_setting_epoch = self.request.setting_epoch,
         };
         if (self.request.session_id == null and self.request.capture_cursor_authority == .none) {
-            if (self.request.retained_result_allocator == null)
+            if (explain_read or self.request.retained_result_allocator == null)
                 managed_relation.configurePlaintextRead(&native_adapter, compiled.statement);
             // Execute uses the portal allocator even for a mutation that
             // produces only a completion tag. No protected rows are retained.
@@ -4972,7 +4976,7 @@ test "SQL pgwire point write completion needs no allocation" {
 }
 
 fn commandTag(alloc: std.mem.Allocator, command: []const u8, rows: u64, affected: u64) ![]const u8 {
-    if (std.mem.eql(u8, command, "DDL PENDING")) return alloc.dupe(u8, command);
+    if (std.mem.eql(u8, command, "DDL PENDING") or std.mem.eql(u8, command, "EXPLAIN")) return alloc.dupe(u8, command);
     if (std.mem.eql(u8, command, "SELECT")) return std.fmt.allocPrint(alloc, "SELECT {d}", .{rows});
     if (std.mem.eql(u8, command, "COPY")) return std.fmt.allocPrint(alloc, "COPY {d}", .{affected});
     if (std.mem.eql(u8, command, "INSERT")) return std.fmt.allocPrint(alloc, "INSERT 0 {d}", .{affected});
@@ -7786,6 +7790,68 @@ test "SQL pgwire retained reads track the serving policy of hidden join keys in 
     const req: wire.Request = .{ .statement = "", .limit = 1, .io = t.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &cancel };
     try retained.check(a, credential, req, true);
     try t.expectEqual(@as(usize, 1), fake.managed_calls);
+    {
+        // Bind a real plan, then withdraw either grant between execution
+        // and delivery. Neither private key appears in the result schema.
+        const Tables = struct {
+            bound: []const catalog.Table,
+            admissions: usize = 0,
+            fn validate(raw: *anyopaque, _: std.mem.Allocator, _: describe_sql.BoundStatement) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.admissions += 1;
+            }
+            fn resolve(raw: *anyopaque, _: std.mem.Allocator, name: ast.Name, _: catalog.Action) !catalog.Table {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                for (self.bound) |table| if (std.mem.eql(u8, name.table, table.scope.?.name)) return table;
+                return error.TableNotFound;
+            }
+            fn checkpoint(_: *anyopaque) !void {}
+        };
+        var memory = std.heap.ArenaAllocator.init(a);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var caller: ?http.AuthenticatedIdentity = try credential.identity(arena);
+        defer caller.?.deinit(arena);
+        var source: execution.Adapter = .{ .server = &api, .context = .{}, .identity = &caller };
+        defer source.releaseExecutionOwners();
+        var plan = try compiler.compile(a, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT r.visits FROM records r JOIN labels l ON r.notes = l.tags", .{});
+        defer plan.deinit();
+        @import("../execution/managed_relation.zig").configureMaterializedRead(&source, plan.statement);
+        var tables: Tables = .{ .bound = try source.resolveMany(arena, &.{ .{ .table = "records" }, .{ .table = "labels" } }, .read) };
+        var backend: catalog.Backend = .{ .ptr = &tables, .vtable = &.{ .resolve = Tables.resolve, .scan = undefined, .mutate = undefined, .checkpoint = Tables.checkpoint } };
+        var opening: CursorAdmission = .{
+            .out = arena,
+            .adapter = &adapter,
+            .native = &source,
+            .credential = credential,
+            .admitted = credential.readRevision(),
+            .lease_epoch = null,
+        };
+        backend.execution_binding_validator = .{ .ptr = &tables, .validate = Tables.validate };
+        opening.install(&backend);
+        var inspected = try native.execute(a, backend, &plan, &.{}, .{});
+        defer inspected.deinit();
+        const tag = try completionTag(arena, inspected.output.command_tag, inspected.output.rowCount(), inspected.output.rows_affected);
+        try t.expectEqualStrings("EXPLAIN", tag);
+        try t.expect(inspected.state.budget.erase_on_free);
+        try t.expectEqual(@as(usize, 1), tables.admissions);
+        var captured = opening.captured orelse return error.TestUnexpectedResult;
+        try captured.check(a, credential, req, true);
+        fake.grants = .left;
+        try t.expectError(error.Forbidden, captured.check(a, credential, req, true));
+        fake.grants = .right;
+        try t.expectError(error.Forbidden, captured.check(a, credential, req, true));
+        fake.grants = .both;
+
+        // ANALYZE reuses its admitted binding when execution starts.
+        var public_plan = try compiler.compile(a, "EXPLAIN ANALYZE SELECT 1", .{});
+        defer public_plan.deinit();
+        opening.captured = null;
+        var measured = try native.execute(a, backend, &public_plan, &.{}, .{});
+        defer measured.deinit();
+        try t.expectEqual(@as(usize, 2), tables.admissions);
+        try t.expect(opening.captured != null and opening.captured.?.policies.len == 0);
+    }
     // The next page may be entirely buffered. No data cursor has to run.
     fake.revision += 1;
     fake.grants = .left;

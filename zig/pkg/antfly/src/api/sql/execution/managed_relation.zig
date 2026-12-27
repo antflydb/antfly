@@ -27,9 +27,16 @@ const protected = local.storage_lite_protected_documents;
 const row_log = @import("../../../data/managed_row_log.zig");
 const range_wire = @import("../../managed_range_operations.zig");
 
-/// Direct projections and filter operands in a top-level SELECT request
-/// plaintext independently. Even count(*) can consume a private input.
-pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+/// The SQL binder inspects the inner read before it replaces the output
+/// with QUERY PLAN. Keep write plans outside the managed read path.
+pub fn explainsSelect(statement: local.sql_ast.Statement) bool {
+    return statement == .explain and statement.explain.statement.* == .select;
+}
+
+/// Direct projections and filter operands request plaintext independently.
+/// Even count(*) and EXPLAIN can consume a private input.
+pub fn configurePlaintextRead(root: *Adapter, outer: local.sql_ast.Statement) void {
+    const statement = if (explainsSelect(outer)) outer.explain.statement.* else outer;
     if (configureJoinedRead(root, statement)) return;
     if (!directRead(statement)) return;
     const select = statement.select;
@@ -45,6 +52,8 @@ pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement
 /// identically on the buffered path so the retained authority includes
 /// hidden partition keys as well as columns returned to the client.
 pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+    // EXPLAIN is always buffered, even for a streaming inner SELECT.
+    if (explainsSelect(statement)) return configurePlaintextRead(root, statement);
     if (statement == .select and (statement.select.count_all or statement.select.having != null or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns) or hasExpressionOrder(statement.select.order_by))) {
         configurePlaintextRead(root, statement);
     } else {
@@ -2371,6 +2380,43 @@ test "managed point assignments accept deterministic pgcrypto without row access
     const cell = insert.statement.insert.expressions[0][1].?;
     try std.testing.expect(constantAssignment(cell, 32));
     try std.testing.expect(!constantAssignment(cell, 1));
+}
+
+test "managed EXPLAIN inherits hidden inputs on direct and prepared buffered reads" {
+    const t = std.testing;
+    const names = [_][]const u8{ "notes", "tags", "unused" };
+    for ([_][]const u8{ "EXPLAIN ", "EXPLAIN (ANALYZE, FORMAT JSON) " }) |prefix| {
+        const sql = try std.mem.concat(t.allocator, u8, &.{ prefix, "SELECT n.score FROM native_rows n LEFT JOIN records r ON n.code = r.notes ORDER BY r.tags = $1" });
+        defer t.allocator.free(sql);
+        var plan = try local.sql_compiler.compile(t.allocator, sql, .{});
+        defer plan.deinit();
+        try t.expect(explainsSelect(plan.statement));
+        for ([_]bool{ false, true }) |buffered| {
+            var root: Adapter = undefined;
+            root.managed_join = null;
+            if (buffered) configureMaterializedRead(&root, plan.statement) else configurePlaintextRead(&root, plan.statement);
+            const join = root.managed_join orelse return error.TestUnexpectedResult;
+            var selected: PrivateColumns = .empty;
+            const target: domain.Target = .{ .table = "records" };
+            try selectJoinKeys(join, target, &names, &selected);
+            try t.expect(selected.count() == 1 and selected.isSet(0));
+            const order = root.managed_plaintext_order[0].expression.?;
+            try ScalarInputs.visitProjection(.{ .source = join, .target = target, .names = &names, .selected = &selected }, order);
+            try t.expect(selected.count() == 2 and selected.isSet(1));
+        }
+    }
+
+    var filter = try local.sql_compiler.compile(t.allocator, "EXPLAIN SELECT visits FROM records WHERE notes = $1", .{});
+    defer filter.deinit();
+    var adapter: Adapter = undefined;
+    adapter.managed_plaintext_predicate = null;
+    configureMaterializedRead(&adapter, filter.statement);
+    var selected: PrivateColumns = .empty;
+    try ScalarInputs.visitFilter(.{ .source = null, .target = .{ .table = "records" }, .names = &names, .selected = &selected }, adapter.managed_plaintext_predicate orelse return error.TestUnexpectedResult, 32);
+    try t.expect(selected.count() == 1 and selected.isSet(0));
+    var mutation = try local.sql_compiler.compile(t.allocator, "EXPLAIN ANALYZE DELETE FROM records", .{});
+    defer mutation.deinit();
+    try t.expect(!explainsSelect(mutation.statement));
 }
 
 test "managed ranking binds table-specific projection and hidden sort dependencies after SQL compilation" {

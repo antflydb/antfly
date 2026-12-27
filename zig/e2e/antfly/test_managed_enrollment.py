@@ -9326,6 +9326,24 @@ def test_clustered_managed_relational_range_reads(
                 [*unmatched, ("label-only", None)]
             )
 
+        def explain_mixed(analyze):
+            # Treat the buffered plan row as derived data. The join key and
+            # the filter consume different grants. Neither is projected.
+            options = "ANALYZE, " if analyze else ""
+            (raw,) = reads.execute(
+                f"EXPLAIN ({options}FORMAT JSON, COSTS OFF) "
+                "SELECT n.score FROM range_native n "
+                "JOIN range_records r ON n.id = r._id "
+                "JOIN range_labels l ON n.notes = l.notes "
+                "WHERE r.notes IS NOT NULL AND n.score >= %s",
+                (9,),
+                prepare=True,
+            ).fetchone()
+            plan = json.loads(raw)
+            assert plan["planning_only"] is (not analyze)
+            if analyze:
+                assert plan["runtime"]["result_rows"] == 1
+
         def mixed_key_rows(composite=False):
             extra = " AND l.visits = n.score" if composite else ""
             return reads.execute(
@@ -9427,6 +9445,9 @@ def test_clustered_managed_relational_range_reads(
                 query()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             hidden_order()
+        for analyze in (False, True):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                explain_mixed(analyze)
         change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
         assert joined_private(both=True) == [
             (*expected_private[0], label_marker),
@@ -9473,7 +9494,12 @@ def test_clustered_managed_relational_range_reads(
                 "DECLARE held_distinct CURSOR WITH HOLD FOR "
                 "SELECT DISTINCT ON (notes) visits FROM range_labels ORDER BY notes"
             )
+        for analyze in (False, True):
+            explain_mixed(analyze)
         change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
+        for analyze in (False, True):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                explain_mixed(analyze)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -10339,6 +10365,9 @@ def test_clustered_managed_relational_range_reads(
             _managed_sql_check(record_property, "leader-failover")
         change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
         check_bare_denied()
+        for analyze in (False, True):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                explain_mixed(analyze)
         assert label_pairs() == expected_pairs
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             ambiguous_private()
