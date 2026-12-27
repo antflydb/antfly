@@ -5894,6 +5894,7 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "resume_busy",
         "resume_published",
         "recheck_complete",
+        "recheck_final_sync",
         "recheck_detached",
         "recheck_detached_revision",
         "recheck_detached_receipt",
@@ -6140,6 +6141,41 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             p.name: p.read_bytes() for p in (dest / "blobs/sha256").iterdir()
         }
         assert not checked
+        return
+    if case == "recheck_final_sync":
+        import errno
+
+        sync = os.fsync
+        failures = []
+
+        def interrupted(fd):
+            if (
+                (dest / "refs").is_dir()
+                and not list(dest.glob(".antfly-stage-*"))
+                and os.path.samestat(os.fstat(fd), dest.stat())
+            ):
+                failures.append(True)
+                raise OSError(errno.EIO, "final directory sync failed")
+            sync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupted)
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+            assert (dest / "refs/daily").read_bytes() == original
+            assert not list(dest.glob(".antfly-stage-*"))
+            assert len(failures) == 1
+            (root / "blobs").rename(tmp_path / "offline")
+            rechecking = True
+            retry = [*arguments, "--verify-published"]
+            assert staging.main(retry) == 2
+            assert not capsys.readouterr().out
+            assert len(failures) == 2
+
+        checked.clear()
+        assert staging.main(retry) == 0
+        assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+        assert checked == ["verify-manifest", "verify", "verify"]
         return
     if case.startswith("recheck_"):
         assert staging.main(arguments) == 0

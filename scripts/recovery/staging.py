@@ -141,6 +141,12 @@ class NativeStage:
                 # staging marker will also fail the exact roster check.
                 if not self.published:
                     raise ValueError("missing published refs")
+                # A publisher can lose its final sync after removing the
+                # staging marker. Confirm that removal on the locked root
+                # before reauthenticating its contents for a new receipt.
+                os.fsync(fd)
+                if not os.path.samestat(info, self.check(self.root, stat.S_ISDIR)):
+                    raise ValueError("staging directory replaced")
             else:
                 self.directories[self.marker] = self.check(
                     self.marker, stat.S_ISDIR
