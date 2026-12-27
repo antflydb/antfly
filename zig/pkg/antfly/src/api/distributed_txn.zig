@@ -608,7 +608,7 @@ test "retained read client search cohort only resamples a busy statement partici
     try http_client_mod.expectStatementParticipantBusyForTest();
 }
 
-fn statementReadbackFixture() !StatementParticipantRequest {
+fn statementReadbackFixture(epoch: u64) !StatementParticipantRequest {
     const incarnation: [32]u8 = @splat('a');
     const Timeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
     return .{
@@ -620,7 +620,7 @@ fn statementReadbackFixture() !StatementParticipantRequest {
             .catalog_revision = 2,
             .table_id = 3,
             .topology_epoch = 4,
-            .statement_timeline = try Timeline.derive(incarnation, 3, 1),
+            .statement_timeline = try Timeline.derive(incarnation, 3, epoch),
             .route = .{ .group_id = 6, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 6, .range_id = 6 } },
         },
     };
@@ -628,7 +628,7 @@ fn statementReadbackFixture() !StatementParticipantRequest {
 
 test "retained read client search cohort samples committed row clocks only on the bound maintenance route" {
     const a = std.testing.allocator;
-    const req = try statementReadbackFixture();
+    const req = try statementReadbackFixture(1);
     const body = try std.json.Stringify.valueAlloc(a, StatementClockRequest{ .table = req.table, .fence = req.fence }, .{});
     defer a.free(body);
     const Clock = struct {
@@ -725,7 +725,7 @@ test "retained read client search cohort binds participant readback to transacti
     };
     var probe: Probe = .{};
     const reader: StatementParticipantReader = .{ .ptr = &probe, .read = Probe.read };
-    const req = try statementReadbackFixture();
+    const req = try statementReadbackFixture(1);
     const bytes = try std.json.Stringify.valueAlloc(a, req, .{});
     defer a.free(bytes);
     const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
@@ -829,7 +829,7 @@ test "retained read client search cohort binds participant readback to transacti
     wrong[1].group_id = 10;
     bindDecisionReceipt(options, &wrong, @splat(255), 42, response_ack);
     wrong = participants;
-    wrong[0].route_fence.?.statement_timeline = try Timeline.derive(incarnation, 3, 2);
+    wrong[0].route_fence = (try statementReadbackFixture(2)).fence;
     bindDecisionReceipt(options, &wrong, @splat(255), 42, response_ack);
     try std.testing.expect(floor == null);
     bindDecisionReceipt(options, &participants, @splat(255), 42, response_ack);
