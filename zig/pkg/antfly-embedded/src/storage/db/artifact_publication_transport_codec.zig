@@ -42,7 +42,7 @@ pub fn baselineAdmissionHint(bytes: []const u8) bool {
     return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
 }
 comptime {
-    if (@typeInfo(publication.Command).@"struct".field_names.len != 22 or
+    if (@typeInfo(publication.Command).@"struct".field_names.len != 23 or
         @typeInfo(publication.Source).@"struct".field_names.len != 5 or
         @typeInfo(publication.ArtifactSource).@"struct".field_names.len != 4 or
         @typeInfo(publication.Mutation).@"struct".field_names.len != 4 or
@@ -79,6 +79,7 @@ fn positionSize(size: *usize, value: ?Position) !void {
 pub fn encodedLength(command: publication.Command) !usize {
     var size: usize = 4 + 1 + 1 + 24 + 8 + 32 + 8 + 32 + 4 * 4 + 32 + 4;
     if (command.invocation_digest != null) try add(&size, 33);
+    if (command.invocation_input != null) try add(&size, 32);
     if (command.invocation_replay) |page| {
         try add(&size, 8 + 4);
         for (page.rows) |row| {
@@ -180,7 +181,8 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
     writer.write(&command.publication_digest);
     if (command.invocation_digest) |value| {
         writer.write(&value);
-        writer.byte(@intFromBool(command.execution_identity != null));
+        writer.byte(publication.InvocationFlags.encode(&command));
+        if (command.invocation_input) |input| writer.write(&input);
     }
     if (command.execution_identity) |value| writer.write(&value);
     writer.blob(command.producer_name);
@@ -362,12 +364,12 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     const producer_generation = try cursor.readU64();
     const publication_digest: Digest = (try cursor.take(32))[0..32].*;
     const invocation_digest: ?Digest = if (invocation) (try cursor.take(32))[0..32].* else null;
-    const bound = if (invocation) switch (try cursor.byte()) {
-        0 => false,
-        1 => true,
-        else => return error.InvalidBatchRequest,
-    } else extended;
-    const execution_identity: ?Digest = if (bound) (try cursor.take(32))[0..32].* else null;
+    const flags: publication.InvocationFlags = if (invocation)
+        publication.InvocationFlags.decode(try cursor.byte()) orelse return error.InvalidBatchRequest
+    else
+        .{ .execution = extended };
+    const invocation_input: ?Digest = if (flags.input) (try cursor.take(32))[0..32].* else null;
+    const execution_identity: ?Digest = if (flags.execution) (try cursor.take(32))[0..32].* else null;
     const producer_name = try cursor.blob();
     const producer_artifact_name = try cursor.blob();
     const producer_scope_key = try cursor.blob();
@@ -517,6 +519,7 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         .producer_generation = producer_generation,
         .execution_identity = execution_identity,
         .invocation_digest = invocation_digest,
+        .invocation_input = invocation_input,
         .invocation_replay = replay,
         .producer_artifact_name = producer_artifact_name,
         .producer_scope_key = producer_scope_key,

@@ -286,7 +286,9 @@ pub const ReplaySelections = struct {
             const epoch = try cursor.readInt(u64);
             const start = cursor.index;
             const name = try cursor.readBytes(try cursor.readInt(u32));
-            if (epoch == 0 or generation > std.math.maxInt(i64) or name.len == 0 or cursor.remaining() != record.changed_doc_keys.len *| 32) return error.InvalidBinaryRecord;
+            // Epoch zero identifies a local deployment. It is never a
+            // valid ordered command or an unversioned local selection.
+            if ((epoch == 0 and generation == 0) or generation > std.math.maxInt(i64) or name.len == 0 or cursor.remaining() != record.changed_doc_keys.len *| 32) return error.InvalidBinaryRecord;
             return .{ .cursor = cursor, .index = null, .model = .{
                 .name = key[start..cursor.index],
                 .target = .{ .generation = generation, .epoch = epoch, .digest = undefined },

@@ -96,18 +96,10 @@ fn requestContext(writes: anytype) ?@import("antfly_inference_execution_context"
     return if (@hasField(@TypeOf(writes.*), "context")) writes.context else null;
 }
 
-/// The caller owns one atomic batch reader. Reject misses using only
-/// the small receipt, then borrow the output and its exact receipt from
-/// the same commit. A probe can advance between these two reads.
-fn matchingAsset(read: anytype, key: []const u8, state: docstore_mod.KVPair) !?struct { output: []const u8, receipt: []const u8 } {
-    const prior = read.get(state.key) catch |err| if (err == error.NotFound) return null else return err;
-    if (!asset_producer_mod.ModelReceipt.sameInput(prior, state.value)) return null;
-    comptime std.debug.assert(internal_keys.artifact_kind < internal_keys.asset_state_kind);
-    var values: [2]?[]const u8 = undefined;
-    try read.getManySorted(&.{ key, state.key }, &values);
-    const receipt = values[1] orelse return null;
-    if (!asset_producer_mod.ModelReceipt.sameInput(receipt, state.value)) return null;
-    return .{ .output = values[0] orelse return null, .receipt = receipt };
+const MatchedAsset = asset_producer_mod.ModelReceipt.Matched;
+
+fn matchingAsset(read: anytype, key: []const u8, state: docstore_mod.KVPair) !?MatchedAsset {
+    return asset_producer_mod.ModelReceipt.match(read, key, state.key, state.value);
 }
 
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {

@@ -32,6 +32,7 @@ pub const Token = struct {
     producer_scope_key: []const u8 = "",
     execution_identity: ?publication.Digest = null,
     invocation_digest: ?publication.Digest = null,
+    invocation_input: ?publication.Digest = null,
     effect_protocol: u16 = 14,
     /// Census readers accept any execution; producers explicitly bind even a null revision.
     execution_bound: bool = false,
@@ -251,6 +252,7 @@ pub const Token = struct {
             .producer_scope_key = self.producer_scope_key,
             .execution_identity = self.execution_identity,
             .invocation_digest = self.invocation_digest,
+            .invocation_input = self.invocation_input,
             .sources = self.sources(),
             .artifact_sources = self.reads.items,
             .mutation_preconditions = self.preconditions.items,

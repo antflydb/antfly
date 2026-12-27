@@ -29,6 +29,7 @@ const Wire = struct {
     producer_generation: u64,
     execution_identity: ?publication.Digest = null,
     invocation_digest: ?publication.Digest = null,
+    invocation_input: ?publication.Digest = null,
     invocation_replay: ?publication.InvocationPage = null,
     producer_artifact_name: []const u8 = "",
     producer_scope_key: []const u8 = "",
@@ -58,7 +59,7 @@ pub fn writeCompact(command: publication.Command, stream: anytype) @TypeOf(strea
 
 fn writeMode(command: publication.Command, stream: anytype, comptime compact: bool) @TypeOf(stream.*).Error!void {
     try stream.beginObject();
-    inline for (.{ "execution_identity", "invocation_digest" }) |name| {
+    inline for (.{ "execution_identity", "invocation_digest", "invocation_input" }) |name| {
         if (@field(command, name)) |identity| {
             try stream.objectField(name);
             try binary.write(identity, stream);
@@ -72,7 +73,7 @@ fn writeMode(command: publication.Command, stream: anytype, comptime compact: bo
             }
             continue;
         }
-        if (comptime std.mem.eql(u8, reflected_name, "execution_identity") or std.mem.eql(u8, reflected_name, "invocation_digest")) continue;
+        if (comptime std.mem.eql(u8, reflected_name, "execution_identity") or std.mem.eql(u8, reflected_name, "invocation_digest") or std.mem.eql(u8, reflected_name, "invocation_input")) continue;
         try stream.objectField(reflected_name);
         if (comptime std.mem.eql(u8, reflected_name, "mutations")) {
             try stream.beginArray();

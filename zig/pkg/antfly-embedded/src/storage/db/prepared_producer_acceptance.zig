@@ -222,9 +222,12 @@ pub const Prepared = struct {
         const owned = arena.allocator();
         var records = std.ArrayList(Record).empty;
         var documents = std.ArrayList(Document).empty;
-        var txn = try store.beginReadTxn();
-        defer txn.abort();
-        if (try publication.authority(&txn)) |authority| {
+        if (producers.len != 0) ordered: {
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            const authority = try publication.authority(&txn) orelse break :ordered;
+            const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+            const protocol = try @import("artifact_producer_input.zig").authorizeTemplateCatalog(a, &txn, plan, authority);
             var final: std.StringHashMapUnmanaged([]const u8) = .empty;
             for (writes) |write| try final.put(owned, write.key, write.value);
             var by_scope: std.AutoHashMapUnmanaged([32]u8, std.ArrayList(publication.Mutation)) = .empty;
@@ -247,21 +250,21 @@ pub const Prepared = struct {
                 if (!entry.found_existing) entry.value_ptr.* = .empty;
                 try entry.value_ptr.append(owned, .{ .family = family, .key = key, .value = null, .source_index = 0 });
             }
-            var definitions: std.AutoHashMapUnmanaged([32]u8, requests.GeneratedEnrichmentRequest) = .empty;
-            for (plan.generated_templates) |request| try definitions.put(owned, @import("artifact_producer_input.zig").definitionDigest(request), request);
             var images: std.StringHashMapUnmanaged(SourceImage) = .empty;
             for (producers) |produced| {
-                var request = definitions.get(produced.definition) orelse return error.ArtifactCatalogDrift;
+                const requirement = try completion.providerForDefinition(produced.definition);
+                const ordinal = requirement.template orelse return error.ArtifactCatalogDrift;
+                if (ordinal >= plan.generated_templates.len) return error.ArtifactCatalogDrift;
+                var request = plan.generated_templates[ordinal];
                 request.doc_key = produced.doc_key;
                 const revision = produced.revision;
                 if (@import("commit_requirements.zig").directEligibility(request) != .eligible) return error.InvalidBatchRequest;
-                const binding = (try @import("artifact_producer_input.zig").authorizeTemplate(owned, &txn, request, plan)) orelse return error.ArtifactCatalogDrift;
                 const doc_key = try keys.documentKeyAlloc(owned, request.doc_key);
                 const row_key = try keys.relationalRowKeyAlloc(owned, request.doc_key);
                 const primary = if (final.contains(row_key)) row_key else doc_key;
                 const source = if (final.get(primary)) |bytes| bytes else txn.get(primary) catch return error.EnrichmentSourceChanged;
                 const ttl_key = try keys.ttlKeyAlloc(owned, request.doc_key);
-                const ttl_bytes = if (final.get(ttl_key)) |bytes| bytes else txn.get(ttl_key) catch return error.EnrichmentSourceChanged;
+                const ttl_bytes = if (final.get(ttl_key)) |bytes| bytes else txn.get(ttl_key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
                 const timestamp = @import("../ttl.zig").writeVersion(ttl_bytes) orelse return error.InvalidBatchRequest;
                 const image = try internSource(owned, &images, request.doc_key, source, ttl_bytes);
                 if (image.index == null) {
@@ -279,12 +282,14 @@ pub const Prepared = struct {
                     }
                 }.less);
                 const is_index = request.kind == .dense_embedding or request.kind == .sparse_embedding;
-                try records.append(owned, .{ .requirement = binding.requirement.id, .document_index = image.index.?, .command = .{
+                const invocation: Invocation = if (request.kind == .asset and protocol >= @import("artifact_inventory.zig").model_rotation_protocol)
+                    try preparedInvocation(a, &txn, &final, request.doc_key, name, mutations.items)
+                else
+                    .{};
+                try records.append(owned, .{ .requirement = requirement.id, .document_index = image.index.?, .command = .{
                     .execution_identity = revision,
-                    .invocation_digest = if (request.kind == .asset and binding.effect_protocol >= @import("artifact_inventory.zig").model_rotation_protocol)
-                        try preparedInvocation(a, &txn, &final, request.doc_key, name, mutations.items)
-                    else
-                        null,
+                    .invocation_digest = invocation.model,
+                    .invocation_input = invocation.input,
                     .namespace = authority.namespace,
                     .authority_epoch = authority.epoch,
                     .catalog_digest = authority.catalog_digest,
@@ -388,22 +393,30 @@ fn scopeIdentity(document: []const u8, stream: []const u8) [32]u8 {
     return result;
 }
 
+const Invocation = struct {
+    model: ?publication.Digest = null,
+    input: ?publication.Digest = null,
+};
+
 /// A dispatch carries its own receipt. A cache hit carries only the
 /// output, guarded by the packet's materialization revision. Use the same
 /// immutable preimage as acceptance, never the current execution policy.
-fn preparedInvocation(a: std.mem.Allocator, txn: anytype, writes: *const std.StringHashMapUnmanaged([]const u8), document: []const u8, name: []const u8, mutations: []const publication.Mutation) !?publication.Digest {
-    if (mutations.len != 1 or mutations[0].family != .document_artifact or !keys.isAssetArtifactKey(mutations[0].key)) return null;
-    const output = mutations[0].value orelse return null;
+fn preparedInvocation(a: std.mem.Allocator, txn: anytype, writes: *const std.StringHashMapUnmanaged([]const u8), document: []const u8, name: []const u8, mutations: []const publication.Mutation) !Invocation {
+    if (mutations.len != 1 or mutations[0].family != .document_artifact or !keys.isAssetArtifactKey(mutations[0].key)) return .{};
+    const output = mutations[0].value orelse return .{};
     const state_key = try keys.assetStateKeyAlloc(a, document, name);
     defer a.free(state_key);
-    if (writes.get(state_key)) |state|
-        return @import("enrichment/asset_producer.zig").ModelReceipt.invocationForOutput(state, output);
+    if (writes.get(state_key)) |state| {
+        const receipt = @import("enrichment/asset_producer.zig").ModelReceipt;
+        const model = receipt.invocationForOutput(state, output) orelse return .{};
+        return .{ .model = model, .input = receipt.inputDigest(state)[0..32].* };
+    }
     var prior = (provenance.readCurrentForArtifact(a, txn, mutations[0].key, output) catch |err| switch (err) {
-        error.EnrichmentSourceChanged => return null,
+        error.EnrichmentSourceChanged => return .{},
         else => return err,
-    }) orelse return null;
+    }) orelse return .{};
     defer prior.deinit();
-    return prior.proof.invocation_digest;
+    return .{ .model = prior.proof.invocation_digest, .input = prior.proof.invocation_input };
 }
 
 fn familyFor(key: []const u8) ?publication.Family {
