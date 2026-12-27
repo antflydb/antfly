@@ -526,11 +526,19 @@ operation for a repair of the second page is
 }
 ```
 
-Submit one page per transaction with `sync_level: write`. The repair
-record and reprocess receipt share an acceptance sequence. The source
-row and its version stay unchanged. Wait for publication of the new
+Submit one page per transaction with `sync_level: write`. Each receipt
+identifies the accepted page edits. The source row and its version stay
+unchanged. Wait for publication of the new
 generation and check the event, page digest, literal text and downstream
 index before verification. A pending refresh blocks cutover.
+
+On replicated shards the first repair requests artifact effect protocol
+30. Publication waits for all applying peers and the configured standbys
+to support that reader. This upgrade preserves the catalog epoch and
+existing pages. Each replica checks any pending legacy edit against its
+local receipt and the shared page digest before adopting the same ordered
+position. No page data needs to be resubmitted. Model rotation alone
+continues to require protocol 29.
 
 The page is one-based within the source window. Use lowercase SHA-256
 hex digests and at most 65,536 UTF-8 bytes of text. A stale command cannot

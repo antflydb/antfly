@@ -7032,6 +7032,12 @@ pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
     return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").scalar_window_retirement_protocol);
 }
 
+pub fn requiresOrderedRepairReader(req: BatchRequest) bool {
+    if (req.artifact_publication) |command| if (command.adoptsRepair()) return true;
+    if (req.artifact_publication_transport) |upload| if (upload.repair_reader) return true;
+    return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").ordered_repair_protocol);
+}
+
 pub fn requiresModelRotationReader(req: BatchRequest) bool {
     if (req.artifact_publication) |command| if (command.requiresModelReader()) return true;
     if (req.artifact_publication_transport) |upload| if (upload.model_reader) return true;

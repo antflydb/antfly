@@ -649,6 +649,11 @@ pub const Fence = struct {
                     // Later source edits inherit a completed replay sequence.
                     // Only the guarded prior root can prove it already applied.
                     if (requested < directory.generation and directory.prior_sequence != directory.sequence) return error.EnrichmentSourceChanged;
+                    // Every accepted edit now changes the ordered receipt
+                    // in the same transaction. Its guarded digest authorizes
+                    // publication and subsequent replays without rereading
+                    // the accumulated page record under the writer.
+                    if (try @import("artifact_catalog_activation.zig").repairFenced(txn, spec.authority)) return;
                 }
                 const absent = [_][]const u8{ directory.intent, directory.receipt, directory.repair };
                 for (absent[if (directory.sequence == 0) @as(usize, 0) else 2..]) |key| {

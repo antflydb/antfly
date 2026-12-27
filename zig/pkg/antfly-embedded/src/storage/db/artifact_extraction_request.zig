@@ -22,6 +22,8 @@ const publication = @import("artifact_publication.zig");
 const keys = @import("../internal_keys.zig");
 const extraction = @import("artifact_extraction_generation.zig");
 const intent = @import("artifact_reprocess_intent.zig");
+const records = @import("artifact_seed_chunks.zig");
+const activation = @import("artifact_catalog_activation.zig");
 const Token = @import("artifact_producer_context.zig").Token;
 
 fn optional(txn: anytype, key: []const u8) !?[]const u8 {
@@ -29,6 +31,10 @@ fn optional(txn: anytype, key: []const u8) !?[]const u8 {
 }
 
 pub fn capture(a: Allocator, txn: anytype, document: []const u8, producer: []const u8) !Token {
+    return captureForReplay(a, txn, document, producer, null);
+}
+
+pub fn captureForReplay(a: Allocator, txn: anytype, document: []const u8, producer: []const u8, recipe: ?[]const u8) !Token {
     const authority = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
     var token: Token = .{
         .arena = std.heap.ArenaAllocator.init(a),
@@ -49,10 +55,34 @@ pub fn capture(a: Allocator, txn: anytype, document: []const u8, producer: []con
     const root = try keys.artifactNamedPrefixAlloc(owned, document, "asset", producer);
     const head = try extraction.headKeyAlloc(owned, document, producer);
     const receipt = try intent.receiptKeyAlloc(owned, document, producer);
-    for ([_][]const u8{ root, head }) |key|
-        try token.observePrecondition(key, try optional(txn, key), try publication.artifactRevision(txn, authority.namespace, key));
-    try token.observe(receipt, try optional(txn, receipt), try publication.artifactRevision(txn, authority.namespace, receipt));
+    const manifest = try optional(txn, root);
+    const current = try optional(txn, receipt);
+    if (recipe) |config| if (current) |raw| {
+        if (intent.orderedRepairDigest(raw) != null or intent.orderedDigest(raw) == null) {
+            const generation = if (manifest) |value| (try @import("enrichment/document_extraction_completion.zig").snapshot(a, value)).generation else 0;
+            records.checkPublicationSlot(a, txn, document, producer, config, generation, null, 0) catch |err| switch (err) {
+                error.VersionConflict => return error.ArtifactReplayNotSubmitted,
+                else => return err,
+            };
+        }
+    };
+    try token.observePrecondition(root, manifest, try publication.artifactRevision(txn, authority.namespace, root));
+    try token.observePrecondition(head, try optional(txn, head), try publication.artifactRevision(txn, authority.namespace, head));
+    try token.observe(receipt, current, try publication.artifactRevision(txn, authority.namespace, receipt));
     return token;
+}
+
+/// An older ordered write stamped both the edit and receipt with a
+/// replica-local journal position. Propose only the shared edit digest.
+/// The root, selected head, source and catalog stay guarded by the token.
+pub fn adoptRepair(token: *Token, repair_key: []const u8, digest: publication.Digest) !publication.Command {
+    var command = try request(token);
+    const owned = token.arena.allocator();
+    const guard = try owned.alloc(publication.ArtifactSource, 1);
+    guard[0] = .{ .source_index = 0, .key = try owned.dupe(u8, repair_key), .content_digest = digest, .input_position = null };
+    command.artifact_sources = guard;
+    command.publication_digest = command.digest();
+    return command;
 }
 
 pub fn request(token: *Token) !publication.Command {
@@ -119,6 +149,8 @@ pub const Prepared = struct {
     arena: std.heap.ArenaAllocator,
     command: publication.Command,
     root_guard: publication.ArtifactSource,
+    receipt_guard: publication.ArtifactSource,
+    repair_digest: ?publication.Digest = null,
     target_key: []const u8,
     target: [intent.encoded_len]u8,
 
@@ -139,9 +171,14 @@ pub const Prepared = struct {
         const root = try keys.artifactNamedPrefixAlloc(owned, document, "asset", config.name);
         const head = try extraction.headKeyAlloc(owned, document, config.name);
         const receipt = try intent.receiptKeyAlloc(owned, document, config.name);
-        if (!std.mem.eql(u8, receipt, command.artifact_sources[0].key)) return error.InvalidBatchRequest;
-        for (command.mutation_preconditions) |guard| {
-            if (!std.mem.eql(u8, root, guard.key) and !std.mem.eql(u8, head, guard.key)) return error.InvalidBatchRequest;
+        const adopting = command.adoptsRepair();
+        var guard = command.artifact_sources[0];
+        if (adopting) {
+            if (!std.mem.eql(u8, try records.repairKeyAlloc(owned, document, config.name), guard.key))
+                return error.InvalidBatchRequest;
+        } else if (!std.mem.eql(u8, receipt, guard.key)) return error.InvalidBatchRequest;
+        for (command.mutation_preconditions) |output| {
+            if (!std.mem.eql(u8, root, output.key) and !std.mem.eql(u8, head, output.key)) return error.InvalidBatchRequest;
         }
         try publication.validateArtifactSources(a, txn, command.namespace, command.sources, command.mutation_preconditions);
         const manifest = try optional(txn, root);
@@ -154,7 +191,42 @@ pub const Prepared = struct {
         const generation = if (manifest) |raw| (try @import("enrichment/document_extraction_completion.zig").snapshot(a, raw)).generation else 0;
         const next = std.math.add(u64, generation, 1) catch return error.InvalidBatchRequest;
         const key = try intent.keyAlloc(owned, document, config.name);
-        return .{ .arena = arena, .command = command, .root_guard = root_guard, .target_key = key, .target = if (command.extraction_model_binding != null) intent.modelTarget(config.producer_json, next) else intent.encodeExtraction(config.producer_json, next, command.extraction_digest_only) };
+        const target = if (command.extraction_model_binding != null) intent.modelTarget(config.producer_json, next) else intent.encodeExtraction(config.producer_json, next, command.extraction_digest_only);
+        if (adopting) {
+            // Validate the old pair in one snapshot, including each voter's
+            // own sequence. A replacement necessarily changes the receipt.
+            const current = (try optional(txn, key)) orelse return error.EnrichmentSourceChanged;
+            const prior = (try optional(txn, receipt)) orelse return error.EnrichmentSourceChanged;
+            if (generation == 0 or !std.mem.eql(u8, current, &target) or intent.orderedDigest(prior) != null or
+                intent.incompleteOnly(prior)) return error.EnrichmentSourceChanged;
+            const sequence = intent.receiptSequence(prior, current) orelse return error.EnrichmentSourceChanged;
+            const record = records.readRepairHeader(a, txn, guard.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+            const revision = (try records.repairRevision(&record)).?;
+            if (!std.meta.eql(guard.content_digest.?, revision.digest) or
+                !try records.repairPending(&record, generation, sequence)) return error.EnrichmentSourceChanged;
+            guard = .{
+                .source_index = 0,
+                .key = receipt,
+                .content_digest = try publication.guardDigest(receipt, prior),
+                .input_position = try publication.artifactRevision(txn, command.namespace, receipt),
+            };
+        } else if (guard.content_digest != null and try activation.repairFenced(txn, try publication.requireCommandAuthority(txn, command))) {
+            // A pending correction owns this generation. Enforce at apply as
+            // well as submission, including unconditional full replays.
+            records.checkPublicationSlot(a, txn, document, config.name, config.producer_json, generation, null, 0) catch |err| switch (err) {
+                error.VersionConflict => return error.EnrichmentSourceChanged,
+                else => return err,
+            };
+        }
+        return .{
+            .arena = arena,
+            .command = command,
+            .root_guard = root_guard,
+            .receipt_guard = guard,
+            .repair_digest = if (adopting) command.artifact_sources[0].content_digest else null,
+            .target_key = key,
+            .target = target,
+        };
     }
 
     pub fn stage(self: *const @This(), a: Allocator, txn: anytype, index: u64) !void {
@@ -163,15 +235,20 @@ pub const Prepared = struct {
         try publication.validateSources(a, txn, c.namespace, c.sources);
         try publication.validateArtifactSources(a, txn, c.namespace, c.sources, &.{self.root_guard});
         try publication.validateArtifactSources(a, txn, c.namespace, c.sources, c.mutation_preconditions);
-        try publication.validateArtifactSources(a, txn, c.namespace, c.sources, c.artifact_sources);
+        try publication.validateArtifactSources(a, txn, c.namespace, c.sources, &.{self.receipt_guard});
+        if (self.repair_digest != null and !try activation.repairFenced(txn, authority)) return error.ArtifactCatalogDrift;
         const source = c.sources[0];
         if (c.extraction_guarded_all or c.extraction_model_binding != null) {
             const marker = try @import("artifact_seed_chunks.zig").extractionKeyAlloc(a, source.document_key, c.producer_name);
             defer a.free(marker);
             if (try @import("artifact_seed_chunks.zig").protectsExtraction(a, try optional(txn, self.root_guard.key), try optional(txn, marker))) return error.EnrichmentSourceChanged;
         }
-        const receipt_key = c.artifact_sources[0].key;
+        const receipt_key = self.receipt_guard.key;
         if (!try @import("artifact_producer_obligations.zig").mark(a, txn, authority, source.document_key, source.input_position)) return error.ArtifactCatalogDrift;
+        if (self.repair_digest) |digest| {
+            const receipt = try intent.orderedRepairReceipt(&intent.newReceipt(&self.target), digest, index);
+            return txn.put(receipt_key, &receipt);
+        }
         try txn.put(self.target_key, &self.target);
         if (c.extraction_model_binding) |binding| {
             var buffer: intent.OrderedModelBuffer = undefined;

@@ -19,6 +19,7 @@
 const std = @import("std");
 const inventory = @import("artifact_inventory.zig");
 const publication = @import("artifact_publication.zig");
+const repair_fence_key = "\x00\x00__metadata__:artifact_ordered_repair_fence";
 const recovery_fence_key = "\x00\x00__metadata__:artifact_ocr_recovery_fence";
 const window_fence_key = "\x00\x00__metadata__:artifact_window_set_fence";
 const reader_provenance_fence_key = "\x00\x00__metadata__:artifact_reader_provenance_fence";
@@ -31,6 +32,10 @@ pub fn windowSetFenced(txn: anytype, active: publication.Authority) !bool {
 
 pub fn readerProvenanceFenced(txn: anytype, active: publication.Authority) !bool {
     return hasAuthorityMarker(txn, reader_provenance_fence_key, active);
+}
+
+pub fn repairFenced(txn: anytype, active: publication.Authority) !bool {
+    return hasAuthorityMarker(txn, repair_fence_key, active);
 }
 
 pub fn recoveryFenced(txn: anytype, active: publication.Authority) !bool {
@@ -55,6 +60,8 @@ fn stageReaderMarkers(txn: anytype, command: inventory.Command) !void {
         @memcpy(marker[8..32], &command.namespace);
         @memcpy(marker[32..64], &command.binding.digest);
         try txn.put(window_fence_key, &marker);
+        if (command.binding.effect_protocol >= inventory.ordered_repair_protocol)
+            try txn.put(repair_fence_key, &marker);
         if (command.binding.effect_protocol >= inventory.ocr_recovery_protocol)
             try txn.put(recovery_fence_key, &marker);
         if (command.binding.effect_protocol >= inventory.document_reader_provenance_protocol)

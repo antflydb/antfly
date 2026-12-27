@@ -416,6 +416,11 @@ pub const Command = struct {
         return command;
     }
 
+    pub fn adoptsRepair(self: Command) bool {
+        return self.mode == .request_extraction and self.artifact_sources.len == 1 and
+            @import("artifact_seed_chunks.zig").isRepairKey(self.artifact_sources[0].key);
+    }
+
     pub fn requiresModelReader(self: Command) bool {
         return self.mode == .request_invocation or self.invocation_digest != null or self.extraction_model_binding != null or self.extraction_guarded_all;
     }
@@ -724,6 +729,10 @@ pub const Command = struct {
             return;
         }
         if (self.mode == .request_extraction) {
+            if (self.adoptsRepair() and (self.mutation_preconditions.len != 2 or self.artifact_sources[0].content_digest == null or
+                self.artifact_sources[0].input_position != null or self.extraction_model_binding != null or
+                self.extraction_review_mask != null or self.extraction_digest_only or self.extraction_guarded_all))
+                return error.InvalidBatchRequest;
             if (self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
                 self.producer_generation != self.authority_epoch or !std.mem.eql(u8, self.producer_name, self.producer_artifact_name) or
                 self.sources.len != 1 or !self.sources[0].exists or self.artifact_sources.len != 1 or
@@ -763,10 +772,13 @@ pub const Command = struct {
         }
         var mutations: std.StringHashMapUnmanaged(void) = .empty;
         defer mutations.deinit(alloc);
-        for ([_][]const ArtifactSource{ self.artifact_sources, self.mutation_preconditions }) |guards| {
+        for ([_][]const ArtifactSource{ self.artifact_sources, self.mutation_preconditions }, 0..) |guards, set| {
             mutations.clearRetainingCapacity();
             for (guards, 0..) |source, source_order| {
-                if (source.source_index >= self.sources.len or !guardedArtifactKey(source.key)) return error.InvalidBatchRequest;
+                // The repair record can authorize only a one-time adoption.
+                // Ordinary publications continue to guard the receipt.
+                if (source.source_index >= self.sources.len or
+                    (!guardedArtifactKey(source.key) and !(set == 0 and self.adoptsRepair()))) return error.InvalidBatchRequest;
                 if (source_order != 0 and std.mem.order(u8, guards[source_order - 1].key, source.key) != .lt) return error.InvalidBatchRequest;
                 try consume(&identities, source.key.len);
                 if (source.input_position) |position| position.requireNamespace(namespaceFromBytes(self.namespace)) catch return error.InvalidBatchRequest;

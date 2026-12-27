@@ -158,7 +158,9 @@ pub const batch_protocol_version: u16 = batch_restore_query_lineage_protocol_ver
 
 // Catalog-only decoder capability. The adjacent batch numbers independently
 // opt into snapshot formats, so a higher batch number cannot signal support.
-pub const artifact_effect_protocol: u16 = 29;
+pub const model_rotation_protocol: u16 = 29;
+pub const ordered_repair_protocol: u16 = 30;
+pub const artifact_effect_protocol = ordered_repair_protocol;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     if (req.context_dependency) |command| if (command.carries_inherited_rows) return batch_context_inherited_rows_protocol_version;

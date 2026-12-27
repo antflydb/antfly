@@ -2389,7 +2389,7 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
     api.batch_write(table, inserts={"pdf": row}, sync_level="write")
     doc = f"/tables/{table}/documents/pdf"
 
-    def pages():
+    def fetch_pages():
         response = api.post(
             f"/tables/{table}/query",
             {
@@ -2413,6 +2413,13 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
             )
             for item in response["responses"][0]["hits"]["hits"]
         ]
+
+    def pages():
+        result = wait_until(
+            fetch_pages, timeout_s=20, ready_when=lambda value: value is not None
+        )
+        assert result is not None
+        return result
 
     def pub(after=0):
         m = _manifest_ready(api, table, "pdf")
@@ -2482,21 +2489,24 @@ def test_pdf_seed_rotation_check(stateful_api, pdf_ocr_e2e_server, mode):
         },
     )
     assert r.ok, r.text
-    job = api.post(path + f"/reprocess-jobs/{r.json()['job_id']}/advance", {})
+    job = _advance_generator_job(
+        api, path + f"/reprocess-jobs/{r.json()['job_id']}/advance"
+    )
     assert not job.get("failed"), job
-    if job["reprocessed"]:
-        assert wait_until(lambda: pub(m["generation"]), timeout_s=20)
+    after = m["generation"] if job["reprocessed"] else 0
+    current = wait_until(lambda: pub(after), timeout_s=20)
+    assert current
     if mode == "partial":
         assert (
             server.stats()["png_requests"] == reads + 1
-            and pub()["generation"] == m["generation"] + 1
+            and current["generation"] == m["generation"] + 1
             and pages()[1][0] == "KEEPSEEDED"
         )
     else:
         assert (
             job["skipped"] == 1
             and reads == server.stats()["png_requests"]
-            and pub()["generation"] == m["generation"]
+            and current["generation"] == m["generation"]
             and prior == pages()
         )
 
@@ -2757,7 +2767,9 @@ def test_pdf_reader_rotation_superseded_by_source_or_producer(
     job = response.json()
     server.reader_release.clear()
     try:
-        job = api.post(path + f"/reprocess-jobs/{job['job_id']}/advance", {})
+        job = _advance_generator_job(
+            api, path + f"/reprocess-jobs/{job['job_id']}/advance"
+        )
         assert job["reprocessed"] == 1, job
         assert wait_until(lambda: server.stats()["png_requests"] == 2, timeout_s=60)
         accepted = _manifest_ready(api, table, "first")["reprocess"]
@@ -2795,8 +2807,7 @@ def test_pdf_reader_rotation_superseded_by_source_or_producer(
     current = wait_until(settled, timeout_s=60)
     assert current, _manifest_ready(api, table, "first")
     assert current["reprocess"]["accepted_sequence"] == accepted["accepted_sequence"]
-    if not replace_pdf:
-        assert current["generation"] == first["generation"]
+    assert current["generation"] == first["generation"] + int(replace_pdf)
     if mode == "recreate":
         # A stranded retry on the old deployment cannot block new work.
         assert insert("later")

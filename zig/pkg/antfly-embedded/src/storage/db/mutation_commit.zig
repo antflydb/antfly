@@ -2917,6 +2917,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const prepare_generated = opts.seed_preparation != null or opts.seed_plan != null or
                 !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds;
 
+            var ordered_repair_index: ?u64 = null;
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
             defer precomputed_generated.deinit(preparation_alloc);
             // Whether this batch's own rows needed nothing further from the
@@ -3029,7 +3030,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try document_child_range_effects.partitionRemoteDocumentChildRangeGeneratedBatch(childRangeManifestReader(self), preparation_alloc, &precomputed_generated, &remote_child_range_dispatches, .{ .ptr = dispatcher.ptr, .select = dispatcher.select_destination });
                 }
 
-                for (precomputed_generated.artifact_writes) |write| {
+                var checked_receipts = false;
+                for (precomputed_generated.artifact_writes) |*write| {
+                    // Defer the marker probe to the first seed receipt. This
+                    // walk is already required, even for mapped documents
+                    // with thousands of generated outputs and no repairs.
+                    if (opts.ordered_apply_receipt) |entry| {
+                        if (!checked_receipts and (carries_artifact_seeds or seed_packet) and
+                            @import("artifact_reprocess_intent.zig").isSeedReceipt(write.value) and
+                            internal_keys.isAssetReprocessReceiptKey(write.key))
+                        {
+                            checked_receipts = true;
+                            const probe = try batchProbe(&batch_probe, self);
+                            if (try @import("artifact_publication.zig").authority(probe)) |active| {
+                                if (try @import("artifact_catalog_activation.zig").repairFenced(probe, active) and
+                                    try @import("artifact_seed_chunks.zig").orderRepairReceipts(preparation_alloc, precomputed_generated.artifact_writes, entry))
+                                    ordered_repair_index = entry.index;
+                            }
+                        }
+                    }
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
                         .key = write.key,
                         .value = write.value,
@@ -3237,10 +3256,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or seed_packet) {
                 for (precomputed_generated.artifact_writes) |write| {
                     const records = @import("artifact_seed_chunks.zig");
-                    if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);
+                    if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), ordered_repair_index orelse sequence);
                     if (!internal_keys.isAssetReprocessReceiptKey(write.key)) continue;
-                    try @import("artifact_reprocess_intent.zig").stampReceipt(@constCast(write.value), sequence);
-                    staged_reprocess_sequence = sequence;
+                    const intent = @import("artifact_reprocess_intent.zig");
+                    if (ordered_repair_index != null and intent.orderedRepairDigest(write.value) != null) {
+                        staged_reprocess_sequence = ordered_repair_index.?;
+                    } else {
+                        try intent.stampReceipt(@constCast(write.value), sequence);
+                        staged_reprocess_sequence = sequence;
+                    }
                 }
             }
             if (group_plan) |plan| {

@@ -113,6 +113,7 @@ pub const consensus_proof_decoder_version = protocol.batch_protocol_version;
 pub const generation_successor_decoder_version: u16 = protocol.maximum_decodable_batch_protocol_version + 1;
 pub const context_capability: u64 = 1 << 8;
 pub const model_rotation_capability: u64 = 1 << 9;
+pub const ordered_repair_capability: u64 = 1 << 10;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
@@ -2686,8 +2687,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
-            if (types.installsCatalogEffectProtocol(req, protocol.artifact_effect_protocol)) {
-                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, model_rotation_capability });
+            if (types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
+                const required = if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol))
+                    model_rotation_capability | ordered_repair_capability
+                else
+                    model_rotation_capability;
+                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
             }
 
             var prepared_json: ?[]u8 = null;

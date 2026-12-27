@@ -57,6 +57,7 @@ pub const Request = struct {
     /// The first record of a fragmented publication advertises the decoder
     /// needed for the assembled command. Keep legacy upload bytes unchanged.
     model_reader: bool = false,
+    repair_reader: bool = false,
     /// Selected before Begin and retained for every stage of this upload.
     /// False is omitted so legacy Raft batch bytes keep their original shape.
     standby_journal: bool = false,
@@ -80,7 +81,7 @@ pub const Request = struct {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(Request)) |name| {
             const value = @field(self, name);
-            const emit = if (comptime std.mem.eql(u8, name, "model_reader") or std.mem.eql(u8, name, "standby_journal") or std.mem.eql(u8, name, "graph_journal"))
+            const emit = if (comptime std.mem.eql(u8, name, "model_reader") or std.mem.eql(u8, name, "repair_reader") or std.mem.eql(u8, name, "standby_journal") or std.mem.eql(u8, name, "graph_journal"))
                 value
             else if (comptime @typeInfo(@TypeOf(value)) == .optional)
                 value != null or writer.options.emit_null_optional_fields
@@ -96,7 +97,8 @@ pub const Request = struct {
 
     pub fn validate(self: Request) !void {
         if (self.graph_journal and (self.action != .begin or !self.standby_journal or self.control)) return error.InvalidBatchRequest;
-        if (self.action != .begin and (self.control or self.model_reader)) return error.InvalidBatchRequest;
+        if (self.repair_reader and (self.model_reader or self.graph_journal)) return error.InvalidBatchRequest;
+        if (self.action != .begin and (self.control or self.model_reader or self.repair_reader)) return error.InvalidBatchRequest;
         if (self.action != .finalize and self.action != .abandon and self.action != .discard and self.created_index != 0) return error.InvalidBatchRequest;
         if (self.action != .abandon and !std.mem.allEqual(u8, &self.observed_progress, 0)) return error.InvalidBatchRequest;
         if (self.action == .abandon and (self.created_index == 0 or std.mem.allEqual(u8, &self.observed_progress, 0))) return error.InvalidBatchRequest;
@@ -1196,6 +1198,7 @@ test "artifact publication upload controls are single-purpose and bound to one b
     const legacy = try std.json.Stringify.valueAlloc(alloc, begin, .{});
     defer alloc.free(legacy);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "model_reader") == null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "repair_reader") == null);
     var upgraded = begin;
     upgraded.model_reader = true;
     try upgraded.validate();
@@ -1204,7 +1207,19 @@ test "artifact publication upload controls are single-purpose and bound to one b
     const parsed = try std.json.parseFromSlice(Request, alloc, encoded, .{});
     defer parsed.deinit();
     try std.testing.expectEqualDeep(upgraded, parsed.value);
+    upgraded.repair_reader = true;
+    try std.testing.expectError(error.InvalidBatchRequest, upgraded.validate());
+    upgraded.model_reader = false;
+    try upgraded.validate();
+    const repair = try std.json.Stringify.valueAlloc(alloc, upgraded, .{});
+    defer alloc.free(repair);
+    const decoded_repair = try std.json.parseFromSlice(Request, alloc, repair, .{});
+    defer decoded_repair.deinit();
+    try std.testing.expectEqualDeep(upgraded, decoded_repair.value);
     var mixed = chunk;
+    mixed.repair_reader = true;
+    try std.testing.expectError(error.InvalidBatchRequest, mixed.validate());
+    mixed = chunk;
     mixed.model_reader = true;
     try std.testing.expectError(error.InvalidBatchRequest, mixed.validate());
     mixed = chunk;

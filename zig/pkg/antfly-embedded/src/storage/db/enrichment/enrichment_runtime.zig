@@ -22040,7 +22040,7 @@ fn resubmitPendingAssetOutputs(
             };
         }
         if (acquired == .claimed and trackDirectSubmission(runtime, item) and
-            try runtime.publication_flights.awaitingDirectReceipt(runtime, logicalRequestFingerprint(item.request)))
+            try runtime.publication_flights.awaitingTrackedReceipt(runtime, logicalRequestFingerprint(item.request)))
             acquired = .busy;
         if (acquired == .claimed) {
             if (item.retained_output == null) continue;
@@ -23642,7 +23642,9 @@ const ExtractionReprocess = struct {
 
     fn fromReceipt(raw: []const u8, sequence: u64) @This() {
         const intent = @import("../artifact_reprocess_intent.zig");
+        const ordered = intent.orderedDigest(raw) != null;
         if (intent.modelSelection(raw)) |target| return .{
+            .ordered = ordered,
             .pending = true,
             .sequence = sequence,
             .model = target,
@@ -23650,7 +23652,16 @@ const ExtractionReprocess = struct {
             .review_only = target.kind == .needs_review,
             .review_mask = target.review_mask,
         };
-        return .{ .pending = true, .sequence = sequence, .digest_only = intent.digestOnly(raw), .review_only = intent.reviewOnly(raw), .review_mask = intent.reviewMask(raw), .only_incomplete = intent.incompleteOnly(raw) };
+        return .{
+            .pending = true,
+            .sequence = sequence,
+            .ordered = ordered,
+            .repair_digest = intent.orderedRepairDigest(raw),
+            .digest_only = intent.digestOnly(raw),
+            .review_only = intent.reviewOnly(raw),
+            .review_mask = intent.reviewMask(raw),
+            .only_incomplete = intent.incompleteOnly(raw),
+        };
     }
 
     // Do not report a permanent provider failure for a superseded job.
@@ -23680,6 +23691,8 @@ const ExtractionReprocess = struct {
     }
 
     digest_only: bool = false,
+    ordered: bool = false,
+    repair_digest: ?[32]u8 = null,
     model: ?reprocess_intent.ModelSelection = null,
     local_primary: ?u64 = null,
     review_only: bool = false,
@@ -24364,6 +24377,34 @@ fn processDocumentExtractionAsset(
     var reprocess = try runtimeDocumentExtractionReprocess(runtime, request.doc_key, artifact_name, request.producer_json, published);
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
+    if (reprocess.repair_digest) |expected| {
+        const revision = repair_revision orelse return error.EnrichmentSourceChanged;
+        if (!std.meta.eql(expected, revision.digest) or
+            !try records.repairPending(header.?, from_generation, revision.acceptance)) return error.EnrichmentSourceChanged;
+    }
+    if (ordered) |token| if (repair_revision) |revision| {
+        const ready = blk: {
+            var read = try runtime.store.beginProbe();
+            defer read.abort();
+            try token.validate(runtime.alloc, &read);
+            break :blk try @import("../artifact_catalog_activation.zig").repairFenced(&read, .{
+                .namespace = token.namespace,
+                .epoch = token.epoch,
+                .catalog_digest = token.catalog_digest,
+            });
+        };
+        if (!ready) {
+            _ = try proposeReaderFloor(runtime, @import("../artifact_inventory.zig").ordered_repair_protocol);
+            return error.ArtifactPublicationPending;
+        }
+        // Upgrade a pending legacy pair once, before creating any private
+        // generation. New repairs already carry the ordered receipt.
+        if (reprocess.pending and !reprocess.ordered and try records.repairPending(header.?, from_generation, reprocess.sequence)) {
+            const adoption = try @import("../artifact_extraction_request.zig").adoptRepair(token, repair_key, revision.digest);
+            try submitProducerCommand(runtime, token, .{ .command = adoption }, scope, .{});
+            return error.ArtifactPublicationPending;
+        }
+    };
     if (reprocess.model != null) {
         // Request sequence is the scheduler's wakeup. A retry, backfill or
         // unrelated producer can advance it without changing this input.
@@ -24382,13 +24423,16 @@ fn processDocumentExtractionAsset(
     if (previous_binding != null and (published.pdf_sha256 == null or !config.ocr_enabled)) return error.OcrResumeRequiresFullReprocess;
     if (reprocess.review_only and (!published.complete() or published.review_pages == 0 or published.pdf_sha256 == null or (published.retained_ocr orelse 0) < published.review_pages)) return error.OcrResumeRequiresFullReprocess;
     if (reprocess.digest_only and (!published.canRepairDigests() or reprocess.review_only or config.ocr_mode == .visual_descriptions)) return error.OcrResumeRequiresFullReprocess;
-    // A first publication has no replay receipt. It can still be interrupted
-    // between the last append and head selection. Only resume that generation
-    // with no prior output or repair, under the same source and catalog.
-    const initial = existing_manifest == null and existing_state == null and header == null and
-        !reprocess.pending and request.reprocess_generation == 0;
-    if (initial or (reprocess.pending and reprocess.sequence != 0)) {
-        if (ordered) |token| try resumeStagedExtraction(runtime, request, token, manifest_key, reprocess.sequence, to_generation);
+    // A newer source may have superseded the replay before this pass.
+    // Its own completed append is still reusable. Never reissue provider
+    // work while a tracked append or selection can settle this generation.
+    const publication = reprocess.publication(prior);
+    if (ordered) |token| {
+        if (comptime builtin.os.tag != .freestanding) {
+            if (try runtime.publication_flights.awaitingTrackedReceipt(runtime, logicalRequestFingerprint(request)))
+                return error.ArtifactPublicationPending;
+        }
+        try resumeStagedExtraction(runtime, request, token, manifest_key, publication, to_generation);
     }
     // Resume complete staged work before proposing any decoder upgrade.
     var recovery_ready: ?bool = null;
@@ -24406,7 +24450,8 @@ fn processDocumentExtractionAsset(
     const protect_ocr = retry_literal or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
-    const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
+    const pending_repair = repair_bound and (reprocess.repair_digest != null or
+        (!reprocess.ordered and try records.repairPending(header.?, from_generation, reprocess.sequence)));
 
     // A prior owner may have crashed after spilling finalized units. Scavenge
     // under the current lease epoch before either fingerprint fast path so an
@@ -24436,7 +24481,7 @@ fn processDocumentExtractionAsset(
         .header = prior,
         .complete = published.complete(),
         .accepted_sequence = if (reprocess.sequence != 0) reprocess.sequence else request.reprocess_generation,
-        .publication = reprocess.publication(prior),
+        .publication = publication,
         .page_repair = .{ .key = repair_key, .revision = repair_revision },
         .window = window,
         .scope = scope,
@@ -24624,8 +24669,13 @@ fn processDocumentExtractionAsset(
     const repair = if (repair_parsed) |parsed| try @import("../artifact_seeds.zig").extractionRepair(parsed.value) else null;
     const repair_matches = if (repair) |guard| same_pdf and std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) else false;
     if (pending_repair and !same_pdf) return error.ArtifactSeedNotAccepted;
-    if (pending_repair and !repair_matches and request.sequence <= reprocess.sequence)
-        return error.ArtifactSeedNotAccepted;
+    if (pending_repair and !repair_matches) {
+        const observed = if (ordered) |token| blk: {
+            const position = token.source.input_position orelse return error.ArtifactSeedNotAccepted;
+            break :blk if (position == .raft) position.raft.index else 0;
+        } else request.sequence;
+        if (observed <= reprocess.sequence) return error.ArtifactSeedNotAccepted;
+    }
     const repair_retained = pending_repair and repair_matches;
     if (repair_retained) {
         const pages = (try extraction_completion.repairPageCount(collection_alloc, existing_manifest, source_url, source_fingerprint)) orelse return error.InvalidDocumentExtractionState;
@@ -39459,10 +39509,10 @@ const PublicationFlights = struct {
         return self.reconcileLocked(runtime, if (owner) |value| .{ .owner = value } else .all);
     }
 
-    /// Reconcile under the provider claim. If a prior attempt settled
+    /// Reconcile before invoking a provider. If a prior attempt settled
     /// during input preparation, revisit its durable proof on the next pass
     /// before authorizing another invocation. Unrelated siblings can run.
-    fn awaitingDirectReceipt(self: *PublicationFlights, runtime: *EnrichmentRuntime, owner: u64) !bool {
+    fn awaitingTrackedReceipt(self: *PublicationFlights, runtime: *EnrichmentRuntime, owner: u64) !bool {
         const io = concurrencyIo(runtime);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -43743,7 +43793,7 @@ const OrderedExtractionUnits = struct {
 
 /// A committed append can outlive its worker or receive a deferred head
 /// publication. Retry the selection without fetching or rendering the PDF.
-fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8, sequence: u64, generation: u64) !void {
+fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, root: []const u8, expected: reprocess_intent.Publication, generation: u64) !void {
     const recovery = @import("../artifact_generation_recovery.zig");
     const store = runtime.artifact_store orelse return;
     const a = runtime.alloc;
@@ -43768,8 +43818,11 @@ fn resumeStagedExtraction(runtime: *EnrichmentRuntime, request: enrichment_types
                 defer read.abort();
                 try token.validate(a, &read);
                 const bytes = try plan.stagedRoot(a, &read);
-                const snapshot = try @import("document_extraction_completion.zig").snapshot(a, bytes);
-                if (snapshot.generation != generation or snapshot.reprocess_sequence != sequence) continue;
+                const header = try extraction_completion.parseHeader(a, bytes);
+                defer header.deinit();
+                const snapshot = try extraction_completion.snapshotFromHeader(&header.value);
+                if (snapshot.generation != generation or snapshot.reprocess_sequence != expected.sequence or
+                    header.value.reprocess_superseded != expected.superseded) continue;
                 break :blk try a.dupe(u8, bytes);
             };
             defer a.free(manifest);

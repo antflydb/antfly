@@ -16943,7 +16943,7 @@ pub const DB = struct {
                     if (try completion.isComplete(alloc, raw)) return error.ArtifactReplayAlreadyComplete;
                 }
             }
-            break :blk requests.capture(alloc, &read, document, name) catch |err| switch (err) {
+            break :blk requests.captureForReplay(alloc, &read, document, name, cfg.producer_json) catch |err| switch (err) {
                 error.ArtifactCatalogDrift => return error.ArtifactReplayNotSubmitted,
                 error.EnrichmentSourceChanged => return error.NotFound,
                 else => return err,

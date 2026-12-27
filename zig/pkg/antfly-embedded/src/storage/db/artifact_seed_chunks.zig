@@ -490,9 +490,63 @@ fn repairPayloadOffset(bytes: []const u8) !usize {
     return repair_header_size;
 }
 
+/// Upgrade only paired repair receipts, before any store write borrows
+/// their values. Index borrowed keys once. A packet can span many documents
+/// and producers, in any order. Never copy or hash the accumulated pages.
+pub fn orderRepairReceipts(a: Allocator, writes: []@import("types.zig").BatchWrite, entry: @import("types.zig").OrderedApplyReceipt) !bool {
+    const intent = @import("artifact_reprocess_intent.zig");
+    var receipts: std.StringHashMapUnmanaged(*@import("types.zig").BatchWrite) = .empty;
+    defer receipts.deinit(a);
+    for (writes) |*write| {
+        if (internal_keys.isAssetReprocessReceiptKey(write.key)) try receipts.put(a, write.key, write);
+    }
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(a);
+    var paired = false;
+    for (writes) |write| {
+        const name = seedName(write.key) orelse continue;
+        const producer = seedSuffix(name, repair_record_name_prefix) orelse continue;
+        // Reuse the encoded document and producer components, including
+        // any escaped NULs. Only the record kind and seed prefix change.
+        key.clearRetainingCapacity();
+        try key.appendSlice(a, write.key[0 .. write.key.len - name.len - 1]);
+        try key.append(a, internal_keys.asset_reprocess_receipt_kind);
+        try key.appendSlice(a, producer);
+        try key.appendSlice(a, name[name.len - 2 ..]);
+        const receipt = receipts.get(key.items) orelse return error.InvalidArtifactSeed;
+        const revision = (try repairRevision(write.value)).?;
+        const ordered = try intent.orderedRepairReceipt(receipt.value, revision.digest, entry.index);
+        const owned = try a.dupe(u8, &ordered);
+        a.free(receipt.value);
+        receipt.value = owned;
+        paired = true;
+    }
+    return paired;
+}
+
 pub fn stampRepairSequence(record: []u8, sequence: u64) !void {
     if (try repairPayloadOffset(record) == repair_header_size)
         std.mem.writeInt(u64, record[44..52], sequence, .little);
+}
+
+// Both encodings include at least the magic after the original 40 bytes.
+// This also covers the current sequence header and the first payload byte.
+const RepairHeader = [40 + partial_magic.len]u8;
+
+/// Read from the caller's pinned snapshot. A range-capable store need
+/// only fetch the header. Release other stores' value pins immediately.
+pub fn readRepairHeader(a: Allocator, txn: anytype, key: []const u8) !RepairHeader {
+    const size = @sizeOf(RepairHeader);
+    if (comptime @hasDecl(@TypeOf(txn.*), "openReadScope")) {
+        var scope = try txn.openReadScope(a);
+        defer scope.close();
+        const raw = if (scope.supportsRange()) try scope.probePrefix(key, size) else try scope.get(key);
+        if (raw.len < size) return error.InvalidArtifactSeed;
+        return raw[0..size].*;
+    }
+    const raw = try txn.get(key);
+    if (raw.len < size) return error.InvalidArtifactSeed;
+    return raw[0..size].*;
 }
 
 /// A pending review and a reprocess both target generation + 1. Let the
@@ -504,21 +558,28 @@ pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: 
     defer a.free(id);
     const current = read.get(id) catch |err| if (err == error.NotFound) return else return err;
     if (!try intents.pending(current, producer_json, generation)) return;
+    const receipt_id = try intents.receiptKeyAlloc(a, key, name);
+    defer a.free(receipt_id);
+    const raw = read.get(receipt_id) catch |err| if (err == error.NotFound) null else return err;
+    if (review_execution == null) if (raw) |receipt| {
+        // Ordered requests carry their kind. Only legacy local receipts
+        // need to consult the potentially large accumulated repair record.
+        if (intents.orderedRepairDigest(receipt) != null) return error.VersionConflict;
+        if (intents.orderedDigest(receipt) != null) return;
+    };
     const record = if (review_execution == null) blk: {
         const repair_id = try repairKeyAlloc(a, key, name);
         defer a.free(repair_id);
-        break :blk read.get(repair_id) catch |err| if (err == error.NotFound) return else return err;
+        break :blk readRepairHeader(a, read, repair_id) catch |err| if (err == error.NotFound) return else return err;
     } else null;
-    const receipt_id = try intents.receiptKeyAlloc(a, key, name);
-    defer a.free(receipt_id);
-    const receipt = read.get(receipt_id) catch |err| if (err == error.NotFound) return error.VersionConflict else return err;
+    const receipt = raw orelse return error.VersionConflict;
     const sequence = intents.receiptSequence(receipt, current) orelse return error.VersionConflict;
     if (review_execution) |policy| {
         // A superseded model job cannot publish. Do not let its abandoned
         // generation block the next correction. Missing evidence fails shut.
         if (!try intents.sourceSuperseded(a, read, key, receipt, sequence) and
             try intents.stillApplies(a, receipt, producer_json, policy, observed)) return error.VersionConflict;
-    } else if (try repairPending(record.?, generation, sequence)) return error.VersionConflict;
+    } else if (try repairPending(&record.?, generation, sequence)) return error.VersionConflict;
 }
 
 test "content aware OCR model rotation releases only superseded slots to transcript reviewers" {
@@ -998,6 +1059,51 @@ test "seeded chunk records bind to their exact input" {
     const key = try keyAlloc(alloc, "doc:a", "body_chunks_v1");
     defer alloc.free(key);
     try std.testing.expect(internal_keys.isRestoreArtifactKey(key));
+}
+
+test "content aware OCR ordered repairs pair interleaved producers and keep the page digest through retry" {
+    const a = std.testing.allocator;
+    const intent = @import("artifact_reprocess_intent.zig");
+    const target = intent.encode("recipe", 2);
+    const Harness = struct {
+        fn run(alloc: Allocator, selected: *const [intent.encoded_len]u8) !void {
+            // Fixture allocations are independent of the receipt allocator.
+            const fixture = std.testing.allocator;
+            var writes: [4]@import("types.zig").BatchWrite = undefined;
+            var initialized: usize = 0;
+            defer for (0..initialized) |i| {
+                fixture.free(writes[i].key);
+                fixture.free(writes[i].value);
+                fixture.free(writes[3 - i].key);
+                alloc.free(writes[3 - i].value);
+            };
+            const names = [_][]const u8{ "a\x00b", "a" };
+            for (names, 0..) |name, i| {
+                const key = try repairKeyAlloc(fixture, "p\x00df", name);
+                errdefer fixture.free(key);
+                const edit_value = try mergeRepairAlloc(fixture, null, "pdf", name,
+                    \\{"repair":{"generation":1,"source_fingerprint":"old"},"units":[{"page_number":1,"text":"edit"}]}
+                );
+                errdefer fixture.free(edit_value);
+                const receipt = try intent.receiptKeyAlloc(fixture, "p\x00df", name);
+                errdefer fixture.free(receipt);
+                writes[i] = .{ .key = key, .value = edit_value };
+                writes[3 - i] = .{ .key = receipt, .value = try alloc.dupe(u8, &intent.newReceipt(selected)) };
+                initialized += 1;
+            }
+            try std.testing.expect(try orderRepairReceipts(alloc, &writes, .{ .term = 1, .index = 103 }));
+            for (0..names.len) |i| {
+                const revision = (try repairRevision(writes[i].value)).?.digest;
+                const receipt = writes[3 - i].value;
+                try std.testing.expectEqual(@as(?u64, 103), intent.receiptSequence(receipt, selected));
+                try std.testing.expectEqual(revision, intent.orderedRepairDigest(receipt).?);
+                var buffer: intent.RetryBuffer = undefined;
+                const retried = intent.retryInto(&buffer, receipt, 103, .{ .retry_at_ms = 90, .reason = .transient, .stage = .publication }).?;
+                try std.testing.expectEqual(revision, intent.orderedRepairDigest(retried).?);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Harness.run, .{&target});
 }
 
 test "page repair accumulation binds all supplied outputs to the exact source" {

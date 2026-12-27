@@ -137,7 +137,14 @@ pub const ordered_restore_query_lineage_version: u32 = 59;
 // Reader capability for catalog execution overrides, independent of the
 // bound publication envelope. Older standbys must upgrade before rotation.
 pub const model_rotation_reader: u32 = bound_artifact_publication_version + 1;
-pub const artifact_journal_format = model_rotation_reader;
+pub const ordered_repair_reader: u32 = model_rotation_reader + 1;
+pub const artifact_journal_format = ordered_repair_reader;
+
+fn artifactReader(request: db_types.BatchRequest) ?u32 {
+    if (db_types.requiresOrderedRepairReader(request)) return ordered_repair_reader;
+    if (db_types.requiresModelRotationReader(request)) return model_rotation_reader;
+    return null;
+}
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -326,9 +333,9 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
     // Capability checks at proposal time cannot protect a new standby
     // streaming retained records. Mark the enclosing record as well. The
     // independent apply version still owns all receipt/graph semantics.
-    if (db_types.requiresModelRotationReader(input.request)) {
+    if (artifactReader(input.request)) |reader| {
         payload.apply_schema_version = input.schema_version;
-        payload.schema_version = model_rotation_reader;
+        payload.schema_version = reader;
         return std.json.Stringify.valueAlloc(alloc, payload, .{});
     }
     // The audience formats independently require a decoder that understands
@@ -366,8 +373,8 @@ fn unwrapSchemaVersion(version: *u32, inner: *?u32) !void {
     } else if (inner.* != null) return error.UnsupportedBatchMutationPayloadVersion;
 }
 
-fn unwrapModelReader(version: *u32, inner: *?u32) !void {
-    if (version.* != model_rotation_reader) return;
+fn unwrapArtifactReader(version: *u32, inner: *?u32) !void {
+    if (version.* != model_rotation_reader and version.* != ordered_repair_reader) return;
     const apply = inner.* orelse return error.UnsupportedBatchMutationPayloadVersion;
     if (apply == 0 or apply >= model_rotation_reader or apply == 20 or apply == graph_apply_envelope_version)
         return error.UnsupportedBatchMutationPayloadVersion;
@@ -1272,11 +1279,11 @@ test "storage.hot_standby ordered artifact inventory model rotation fences retai
         .catalogs = cut,
         .binding = .{ .epoch = 1, .digest = cut.digest(), .semantic_digest = try cut.semanticDigest(a), .effect_protocol = 15 },
     } };
-    for ([_]u16{ 15, inventory.model_rotation_protocol }) |floor| {
+    for ([_]u16{ 15, inventory.model_rotation_protocol, inventory.ordered_repair_protocol }, [_]u32{ 12, model_rotation_reader, ordered_repair_reader }) |floor, outer| {
         request.artifact_catalog.?.binding.effect_protocol = floor;
         const encoded = try encodeArtifactCatalogMutationRequestAlloc(a, request, entry);
         defer a.free(encoded);
-        try t.expectEqual(@as(u32, if (floor == 15) 12 else model_rotation_reader), try batchMutationEnvelopeVersion(a, encoded));
+        try t.expectEqual(outer, try batchMutationEnvelopeVersion(a, encoded));
         var record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = encoded };
         var decoded = try decodeBatchMutationRequest(a, record);
         defer decoded.deinit();
@@ -1309,6 +1316,18 @@ test "storage.hot_standby ordered artifact inventory model rotation fences retai
     try t.expectEqual(artifact_upload_journal_version, decoded.value.schema_version);
     try t.expectEqualDeep(fragmented, decoded.value.request);
     try t.expect((try decodeRestoreFinishForReplay(a, record)) == null);
+    var repair = fragmented;
+    repair.artifact_publication_transport.?.model_reader = false;
+    repair.artifact_publication_transport.?.repair_reader = true;
+    const repair_bytes = try encodeArtifactPublicationTransportMutationRequestAlloc(a, repair, entry);
+    defer a.free(repair_bytes);
+    try t.expectEqual(ordered_repair_reader, try batchMutationEnvelopeVersion(a, repair_bytes));
+    var repair_record = record;
+    repair_record.payload = repair_bytes;
+    var replay = try decodeBatchMutationRequest(a, repair_record);
+    defer replay.deinit();
+    try t.expectEqual(artifact_upload_journal_version, replay.value.schema_version);
+    try t.expectEqualDeep(repair, replay.value.request);
 }
 
 test "storage.hot_standby ordered artifact inventory standby finalization carries only the upload control and exact Raft identity" {
@@ -1614,9 +1633,11 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
-    if ((parsed.value.schema_version == model_rotation_reader) != db_types.requiresModelRotationReader(parsed.value.request))
+    const outer_version = parsed.value.schema_version;
+    const reader: ?u32 = if (outer_version == model_rotation_reader or outer_version == ordered_repair_reader) outer_version else null;
+    if (reader != artifactReader(parsed.value.request))
         return error.UnsupportedBatchMutationPayloadVersion;
-    try unwrapModelReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
+    try unwrapArtifactReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null) {
         if (parsed.value.schema_version != dag_receipt_release_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
         const strict = std.json.parseFromSlice(DagReceiptReleaseEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
@@ -1905,7 +1926,7 @@ pub fn decodeRestoreFinishForReplay(
     defer parsed.deinit();
     // The full decoder has already authorized the original apply. Preserve
     // the projection for duplicate publications, including large assets.
-    try unwrapModelReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
+    try unwrapArtifactReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null or
         parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null or
         parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null or

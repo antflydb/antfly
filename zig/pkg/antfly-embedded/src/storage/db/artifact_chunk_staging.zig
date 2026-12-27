@@ -1061,6 +1061,80 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     // a new payload under a retained unit identifier.
     try txn.put(root, manifest);
     try txn.put(head, &encoded);
+    {
+        // The same edit can have a different local sequence on each voter.
+        // Adoption must compare the page digest and each original receipt,
+        // and must not write the page set back into the transaction.
+        const records = @import("artifact_seed_chunks.zig");
+        const activation_mod = @import("artifact_catalog_activation.zig");
+        const prior_target = try a.dupe(u8, try txn.get(directory.intent));
+        defer a.free(prior_target);
+        const prior_receipt = try a.dupe(u8, try txn.get(directory.receipt));
+        defer a.free(prior_receipt);
+        const next_target = intent.encode(directory.config, 2);
+        const record = try records.mergeRepairAlloc(a, null, "pdf", "recipe",
+            \\{"repair":{"generation":1,"source_fingerprint":"source"},"units":[{"page_number":1,"text":"corrected"}]}
+        );
+        defer a.free(record);
+        const revision = (try records.repairRevision(record)).?.digest;
+        var shared_digest: ?publication.Digest = null;
+        for ([_]u64{ 7, 91 }) |local_sequence| {
+            var legacy = intent.newReceipt(&next_target);
+            try records.stampRepairSequence(record, local_sequence);
+            try intent.stampReceipt(&legacy, local_sequence);
+            try txn.put(directory.repair, record);
+            try txn.put(directory.intent, &next_target);
+            try txn.put(directory.receipt, &legacy);
+            try std.testing.expectError(error.ArtifactReplayNotSubmitted, requests.captureForReplay(a, &txn, "doc", "units", directory.config));
+            var captured = try requests.capture(a, &txn, "doc", "units");
+            defer captured.deinit();
+            const adoption = try requests.adoptRepair(&captured, directory.repair, revision);
+            if (shared_digest) |digest| try std.testing.expectEqual(digest, adoption.publication_digest);
+            shared_digest = adoption.publication_digest;
+            const bytes = try codec.encodeAlloc(a, adoption);
+            defer a.free(bytes);
+            var typed = try codec.decodeBorrowed(a, bytes);
+            defer typed.deinit();
+            try std.testing.expect(typed.command.adoptsRepair());
+            var adopt = try requests.Prepared.init(a, &txn, typed.command, catalogs);
+            defer adopt.deinit();
+            if (local_sequence == 7) {
+                try std.testing.expectError(error.ArtifactCatalogDrift, adopt.stage(a, &txn, 45));
+                try activation_mod.stage(a, &txn, .{
+                    .namespace = authority.namespace,
+                    .catalogs = catalogs,
+                    .binding = .{
+                        .epoch = authority.epoch,
+                        .digest = authority.catalog_digest,
+                        .semantic_digest = try catalogs.semanticDigest(a),
+                        .effect_protocol = inventory.ordered_repair_protocol,
+                    },
+                });
+            }
+            try std.testing.expectError(error.EnrichmentSourceChanged, requests.Prepared.init(a, &txn, try requests.unconditionalRequest(&captured), catalogs));
+            try std.testing.expectError(error.EnrichmentSourceChanged, requests.Prepared.init(a, &txn, try requests.adoptRepair(&captured, directory.repair, @splat(9)), catalogs));
+            try intent.stampReceipt(&legacy, local_sequence + 1);
+            try txn.put(directory.receipt, &legacy);
+            try std.testing.expectError(error.EnrichmentSourceChanged, adopt.stage(a, &txn, 45));
+            try intent.stampReceipt(&legacy, local_sequence);
+            try txn.put(directory.receipt, &legacy);
+            try adopt.stage(a, &txn, 45);
+            try std.testing.expectEqualSlices(u8, record, try txn.get(directory.repair));
+            const ordered = try txn.get(directory.receipt);
+            try std.testing.expectEqual(@as(?u64, 45), intent.receiptSequence(ordered, &next_target));
+            try std.testing.expectEqual(revision, intent.orderedRepairDigest(ordered).?);
+            try std.testing.expectError(error.EnrichmentSourceChanged, requests.Prepared.init(a, &txn, typed.command, catalogs));
+            try std.testing.expectError(error.ArtifactReplayNotSubmitted, requests.captureForReplay(a, &txn, "doc", "units", directory.config));
+            var repaired = fence;
+            repaired.extraction_directory.?.sequence = 45;
+            repaired.extraction_directory.?.generation = 2;
+            try repaired.requireCurrent(&txn);
+            try std.testing.expectError(error.EnrichmentSourceChanged, fence.requireCurrent(&txn));
+        }
+        try txn.put(directory.intent, prior_target);
+        try txn.put(directory.receipt, prior_receipt);
+        try txn.delete(directory.repair);
+    }
     var selected = try requests.capture(a, &txn, "doc", "units");
     defer selected.deinit();
     var replay = try requests.Prepared.init(a, &txn, try requests.unconditionalRequest(&selected), catalogs);

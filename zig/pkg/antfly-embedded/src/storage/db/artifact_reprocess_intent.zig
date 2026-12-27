@@ -47,7 +47,16 @@ fn modelAuthority(raw: []const u8) ?u64 {
     return std.mem.readInt(u64, suffix[0..8], .little);
 }
 
+/// Ordered repair receipts bind the immutable repair revision. This lets
+/// an upgrade adopt a pending edit without rewriting its accumulated pages
+/// or relying on the local sequence in its original record.
+pub fn orderedRepairDigest(raw: []const u8) ?[32]u8 {
+    if (raw.len != ordered_len or !std.mem.eql(u8, raw[0..4], "ARR7") or raw[receipt_len] & selection_bits != 0) return null;
+    return raw[diagnostic_receipt_len..][0..32].*;
+}
+
 pub fn orderedDigest(raw: []const u8) ?[32]u8 {
+    if (orderedRepairDigest(raw)) |digest| return digest;
     if (modelSuffix(raw) != null or (raw.len == ordered_len and std.mem.eql(u8, raw[0..4], "ARR3") and !hasModel(raw)))
         return raw[raw.len - 32 ..][0..32].*;
     return null;
@@ -115,6 +124,22 @@ pub const RetryObservation = struct {
 /// It describes a replay sequence in the accepting store's journal.
 pub fn receiptKeyAlloc(alloc: std.mem.Allocator, document: []const u8, producer: []const u8) ![]u8 {
     return keyForKindAlloc(alloc, document, producer, keys.asset_reprocess_receipt_kind);
+}
+
+/// The prepared seed packet predates the ordered acceptance. Bind its
+/// target to this exact edit and commit, independently of the local journal.
+pub fn orderedRepairReceipt(raw: []const u8, revision: [32]u8, index: u64) ![ordered_len]u8 {
+    if (!isSeedReceipt(raw)) return error.InvalidArtifactPayload;
+    var result: [ordered_len]u8 = @splat(0);
+    @memcpy(result[0..4], "ARR7");
+    @memcpy(result[4..36], raw[4..36]);
+    @memcpy(result[diagnostic_receipt_len..], &revision);
+    try stampReceipt(&result, index);
+    return result;
+}
+
+pub fn isSeedReceipt(raw: []const u8) bool {
+    return raw.len == receipt_len and std.mem.eql(u8, raw[0..4], "ARR1");
 }
 
 pub fn newReceipt(intent: *const [encoded_len]u8) [receipt_len]u8 {
