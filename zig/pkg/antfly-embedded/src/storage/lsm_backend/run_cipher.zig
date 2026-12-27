@@ -35,21 +35,53 @@ fn mappedBytes(source: Source) ?[]const u8 {
 }
 
 /// Sequential view over the same authenticated pages used for random reads.
-/// The caller owns the reader and any plaintext buffering above this layer.
+/// Keep one partially consumed page across scalar reads and nested frames.
+/// Full aligned pages decrypt directly into the consumer's destination.
 pub const ReadStream = struct {
     source: *const Reader,
     offset: u64 = 0,
     err: ?anyerror = null,
+    page: [block_len]u8 = undefined,
+    cursor: usize = 0,
+    end: usize = 0,
     reader: std.Io.Reader = .{ .buffer = &.{}, .vtable = &.{ .stream = stream }, .end = 0, .seek = 0 },
+
+    pub fn deinit(self: *ReadStream) void {
+        std.crypto.secureZero(u8, &self.page);
+    }
+
+    fn read(self: *ReadStream, target: []u8) !usize {
+        const remaining = self.source.length - self.offset;
+        const n: usize = @intCast(@min(remaining, target.len));
+        if (n == 0) return 0;
+        if (self.offset < pages.prefix_len) {
+            // The prefix is resident in the authenticated footer.
+            const count: usize = @intCast(@min(n, pages.prefix_len - self.offset));
+            try self.source.readInto(self.offset, target[0..count]);
+            return count;
+        }
+        if (self.cursor == self.end) {
+            if (n == remaining or n >= block_len) {
+                const count = if (n == remaining) n else n - n % block_len;
+                try self.source.readInto(self.offset, target[0..count]);
+                return count;
+            }
+            const len: usize = @intCast(@min(block_len, remaining));
+            try self.source.readInto(self.offset, self.page[0..len]);
+            self.end = len;
+            self.cursor = 0;
+        }
+        const count = @min(n, self.end - self.cursor);
+        @memcpy(target[0..count], self.page[self.cursor..][0..count]);
+        self.cursor += count;
+        return count;
+    }
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *ReadStream = @fieldParentPtr("reader", r);
         if (self.offset == self.source.length) return error.EndOfStream;
         const target = limit.slice(try w.writableSliceGreedy(1));
-        var n: usize = @intCast(@min(self.source.length - self.offset, target.len));
-        // The prefix lives in the footer. Keep the next read page-aligned.
-        if (self.offset < pages.prefix_len) n = @intCast(@min(n, pages.prefix_len - self.offset));
-        self.source.readInto(self.offset, target[0..n]) catch |err| {
+        const n = self.read(target) catch |err| {
             self.err = err;
             return error.ReadFailed;
         };

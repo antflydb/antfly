@@ -1316,6 +1316,7 @@ pub const LeannStore = struct {
         var reader = try graph_cipher.Reader.open(source, scope, @intFromBool(self.opts.replicated));
         defer reader.deinit();
         var stream: graph_cipher.ReadStream = .{ .source = &reader };
+        defer stream.deinit();
         const len = std.math.cast(usize, reader.length) orelse return error.FileTooBig;
         self.readCheckedGraph(&stream.reader, len) catch |err| return stream.err orelse err;
         self.published_graph = NativeFileGeneration.fromStat(stat);
@@ -2720,6 +2721,58 @@ test "directory LEANN graph authenticates checkpoint bytes and pending vectors o
     captured[45] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "snapshot/" ++ file_name, .data = captured });
     try testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, copy, opts));
+}
+
+test "LEANN sequential graph reads authenticate each page once across nested frame edges" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
+    defer parent.deinit();
+    var scope = directoryGraphProtection(&parent, io, "profiles");
+    defer scope.deinit();
+    var clear: [graph_cipher.block_len * 4 + 95]u8 = undefined;
+    for (&clear, 0..) |*b, i| b.* = @truncate(i * 13);
+    var wire: std.Io.Writer.Allocating = .init(a);
+    defer wire.deinit();
+    const writer = try a.create(graph_cipher.Writer);
+    defer a.destroy(writer);
+    try writer.pages_writer.init(.{ .staged = &wire.writer }, &scope, 0);
+    defer writer.deinit();
+    try writer.pages_writer.append(&clear);
+    try writer.finish();
+
+    const Counter = struct {
+        bytes: []const u8,
+        consumed: usize = 0,
+
+        fn read(raw: *anyopaque, offset: u64, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            @memcpy(out, self.bytes[@intCast(offset)..][0..out.len]);
+            self.consumed += out.len;
+        }
+
+        fn close(_: *anyopaque) void {}
+    };
+    var counter = Counter{ .bytes = wire.written() };
+    var reader = try graph_cipher.Reader.open(.{ .ranges = .{
+        .ptr = &counter,
+        .length = counter.bytes.len,
+        .read_into = Counter.read,
+        .close = Counter.close,
+    } }, &scope, 0);
+    defer reader.deinit();
+    var stream: graph_cipher.ReadStream = .{ .source = &reader };
+    defer stream.deinit();
+    var decoded: [clear.len]u8 = undefined;
+    // Header, scalar fragments, several full pages and two embedded CRCs.
+    var offset: usize = 0;
+    for ([_]usize{ 3, 22, 1, 4096, 7, 8197, 4, 23, 4019 }) |n| {
+        try stream.reader.readSliceAll(decoded[offset..][0..n]);
+        offset += n;
+    }
+    try stream.reader.readSliceAll(decoded[offset..]);
+    try testing.expectEqualSlices(u8, &clear, &decoded);
+    try testing.expectEqual(counter.bytes.len, counter.consumed);
 }
 
 test "protected LEANN sync and cold reopen stream both roles within a fixed allocation budget" {
