@@ -32534,6 +32534,7 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const blas = if (self.cublaslt) |*value| value else return null;
     if (request.softcap > 0 and !request.f32_output) return null;
+    if (request.plane_ends.len != 0) return null;
     if (request.f32_output and request.activation != .none) return null;
     if (request.bias != null) {
         const biased = (try @import("block_decoder_ops.zig").biasedBf16Linear(self, request)) orelse return null;

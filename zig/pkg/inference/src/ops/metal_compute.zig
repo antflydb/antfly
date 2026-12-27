@@ -9387,11 +9387,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (request.f32_output) .f32 else .i16, .private, &.{ @intCast(request.rows), @intCast(request.out_width) });
         var live = true;
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        if (request.plane_ends.len > 6) return null;
         const projection: metal_runtime.DenseBf16Projection = .{
             .rows = request.rows,
             .input_width = request.in_width,
             .output_width = request.out_width,
             .softcap = request.softcap,
+            .plane_ends = request.plane_ends,
         };
         const bias = if (request.bias) |t| metalTensorOf(t) orelse return null else null;
         const frame_owned = try self.beginDeviceRouteFrame();

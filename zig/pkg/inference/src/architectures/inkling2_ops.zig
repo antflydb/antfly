@@ -639,6 +639,7 @@ const Step = struct {
         self.row_ids = &.{};
         self.releaseBankMessages();
         for (self.next) |kinds| for (kinds) |maybe| if (maybe) |t| self.cb.free(t);
+        for (self.windows) |kinds| for (kinds) |maybe| if (maybe) |t| self.cb.free(t);
     }
 
     fn releaseBankMessages(self: *Step) void {
@@ -769,9 +770,28 @@ const Step = struct {
     fn project(self: *Step, input: CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
         if (self.rows > 1) {
             // Output columns of a stacked projection are not contiguous
-            // across rows, so each part projects on its own rows of the
-            // stacked weight. Every output is the same dot product either
-            // way.
+            // across rows: one projection stores each part as its own
+            // `[rows, width]` plane where the backend has planes, otherwise
+            // each part projects on its own rows of the stacked weight.
+            // Every output is the same dot product either way.
+            var ends: [8]u32 = undefined;
+            var plane_count: usize = 0;
+            var total_cols: u32 = 0;
+            for (widths) |cols| if (cols != 0) {
+                total_cols += cols;
+                ends[plane_count] = total_cols;
+                plane_count += 1;
+            };
+            if (try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = total_cols, .plane_ends = ends[0..plane_count] })) |planar| {
+                const stored = try self.keep(planar);
+                var begin: usize = 0;
+                for (parts, widths) |*part, cols| {
+                    if (cols == 0) continue;
+                    part.* = try self.need(try self.cb.elementView(&.{ .tensor = stored, .first = begin * self.rows, .rows = self.rows, .cols = cols }));
+                    begin += cols;
+                }
+                return;
+            }
             var first_row: usize = 0;
             for (parts, widths) |*part, cols| {
                 if (cols == 0) continue;
@@ -826,16 +846,14 @@ const Step = struct {
         self.next[ordinal][kind] = tensor;
     }
 
-    /// Steps of several rows keep `[history; input]` so a partial commit can
-    /// take its next history from any prefix of the rows.
+    /// Steps of several rows keep a view of each stencil's input rows, so a
+    /// partial commit can take its next history from any prefix of the rows
+    /// (`Rows.commit`) without copying anything during the step.
     fn keepWindow(self: *Step, ordinal: usize, kind: usize, input: CT, cols: u32) !void {
         if (self.rows == 1 or self.wide) return;
-        const window = self.seq.windows[self.seq.window_side][ordinal][kind] orelse return error.InvalidInkling2Context;
-        const history_rows = self.seq.histories[ordinal][kind];
-        if (!try self.cb.copyElements(&.{ .dst = window, .dst_first = 0, .src = history_rows, .src_first = 0, .count = 3 * @as(usize, cols) }) or
-            !try self.cb.copyElements(&.{ .dst = window, .dst_first = 3 * @as(usize, cols), .src = input, .src_first = 0, .count = @as(usize, self.rows) * cols }))
-            return error.UnsupportedOperation;
-        self.windows[ordinal][kind] = window;
+        const view = (try self.cb.elementView(&.{ .tensor = input, .first = 0, .rows = self.rows, .cols = cols })) orelse return error.UnsupportedOperation;
+        if (self.windows[ordinal][kind]) |old| self.cb.free(old);
+        self.windows[ordinal][kind] = view;
     }
 
     fn tapConv(self: *Step, ordinal: usize, kind: usize, input: CT, weight: CT) !CT {
@@ -962,7 +980,9 @@ const Step = struct {
         const dynamic_width: u32 = if (layer.local) 0 else kv_width / text.head_dim * text.sconv_kernel_size;
         const widths = [_]u32{ q_width, r_width, q_width, heads, kv_width, dynamic_width, kv_width, dynamic_width };
         var parts: [widths.len]?CT = @splat(null);
-        if (inputs[1] == inputs[0] and inputs[2] == inputs[0]) {
+        // Several rows store a projection's parts as planes, at most six a
+        // call: one projection per input group.
+        if (self.rows == 1 and inputs[1] == inputs[0] and inputs[2] == inputs[0]) {
             try self.project(inputs[0], layer.projections, hidden_width, &widths, &parts);
         } else {
             try self.project(inputs[0], layer.query, hidden_width, widths[0..4], parts[0..4]);
@@ -1197,11 +1217,27 @@ pub const Rows = struct {
             };
         } else {
             try self.append.commitPrefix(count);
-            for (&seq.histories, &self.windows) |*kinds, *windows| for (kinds, windows, self.widths) |*history, window, cols| if (window) |rows| {
-                const kept = (try cb.elementView(&.{ .tensor = rows, .first = @as(usize, count) * cols, .rows = 3, .cols = cols })) orelse return error.UnsupportedOperation;
+            // The next history is rows `count .. count + 3` of `[history;
+            // inputs]`: the inputs alone from three rows on, otherwise a
+            // copy into this side's window, all in one frame.
+            const framed = count < 3 and try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            for (&seq.histories, &self.windows, &seq.windows[seq.window_side]) |*kinds, *inputs, *windows| for (kinds, inputs, windows, self.widths) |*history, input, window, cols| if (input) |rows| {
+                const width: usize = cols;
+                const kept = if (count >= 3)
+                    (try cb.elementView(&.{ .tensor = rows, .first = (count - 3) * width, .rows = 3, .cols = cols })) orelse return error.UnsupportedOperation
+                else blk: {
+                    const target = window orelse return error.InvalidInkling2Context;
+                    const old_rows = 3 - count;
+                    if (!try cb.copyElements(&.{ .dst = target, .dst_first = 0, .src = history.*, .src_first = count * width, .count = old_rows * width }) or
+                        !try cb.copyElements(&.{ .dst = target, .dst_first = old_rows * width, .src = rows, .src_first = 0, .count = count * width }))
+                        return error.UnsupportedOperation;
+                    break :blk (try cb.elementView(&.{ .tensor = target, .first = 0, .rows = 3, .cols = cols })) orelse return error.UnsupportedOperation;
+                };
                 cb.free(history.*);
                 history.* = kept;
             };
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
             for (&self.next) |*kinds| for (kinds) |*candidate| if (candidate.*) |tensor| {
                 cb.free(tensor);
                 candidate.* = null;
@@ -1216,6 +1252,10 @@ pub const Rows = struct {
         // step of more pages than the staging keeps inline allocates.
         self.append.abort();
         if (self.logits) |t| self.cb.free(t);
+        for (&self.windows) |*kinds| for (kinds) |*view| if (view.*) |t| {
+            self.cb.free(t);
+            view.* = null;
+        };
         for (&self.next) |*kinds| for (kinds) |*candidate| if (candidate.*) |tensor| {
             self.cb.free(tensor);
             candidate.* = null;
@@ -1273,6 +1313,7 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
     result.next = state.next;
     state.next = @splat(@splat(null));
     result.windows = state.windows;
+    state.windows = @splat(@splat(null));
     return result;
 }
 
@@ -1326,6 +1367,10 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
     for (&state.next, detached) |*kinds, *out_kinds| for (kinds, out_kinds) |*candidate, *out| if (candidate.*) |tensor| {
         out.* = try plan.detach(tensor);
         candidate.* = null;
+    };
+    // The input views a partial commit reads go to `cb` as well.
+    for (&state.windows) |*kinds| for (kinds) |*view| if (view.*) |tensor| {
+        view.* = try plan.detach(tensor);
     };
     return raw_logits;
 }
@@ -1388,6 +1433,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
                 break :blk err;
             };
             result.windows = state.windows;
+            state.windows = @splat(@splat(null));
             state.deinit();
             result.logits = raw_logits;
             result.next = detached;

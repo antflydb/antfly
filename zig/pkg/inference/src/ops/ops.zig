@@ -1561,6 +1561,11 @@ pub const Bf16LinearRequest = struct {
     /// Applied to the BF16 output (BF16 outputs only); a backend without
     /// it declines.
     activation: Bf16LinearActivation = .none,
+    /// Cumulative output-column ends of planes stored one after another,
+    /// each `[rows, plane width]` row major (a stacked projection's parts
+    /// for several rows). Empty: one `[rows, out_width]` output. A backend
+    /// without planes declines.
+    plane_ends: []const u32 = &.{},
 };
 
 // BF16 block decoder ops: a small dense decoder over a block of rows (a
