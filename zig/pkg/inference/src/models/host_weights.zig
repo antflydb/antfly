@@ -2337,7 +2337,7 @@ test "GGUF inspection report unwinds every owned name and container allocation f
 pub fn requireGlideBackend(mf: manifest_mod.ModelManifest, backend: BackendType) !void {
     if (!mf.glide_declared) return;
     if (mf.glide_unsupported) return error.UnsupportedGlideCheckpoint;
-    if (mf.decider_joint and backend != .cuda) return error.UnsupportedGlideBackend;
+    if (mf.decider_joint and backend != .cuda and backend != .metal) return error.UnsupportedGlideBackend;
     if (mf.glide_midloop and backend != .cuda) return error.UnsupportedGlideLoopedCheckpoint;
     if (mf.glide_backbone == .decoder and backend != .metal and backend != .cuda) return error.GlideDecoderRequiresGpu;
 }

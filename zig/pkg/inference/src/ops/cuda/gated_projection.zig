@@ -139,7 +139,7 @@ pub const Residual = struct {
     };
 
     pub fn bind(cb: *const ops.ComputeBackend, input: CT, matrix: CT, rows: usize, width: usize, hidden: usize) !?Residual {
-        if (!cb.isDirect(.cuda) or rows < 1024 or rows > 16384 or width == 0 or width > 16384 or width % 128 != 0 or hidden == 0 or hidden > 16384) return null;
+        if (!cb.isDirect(.cuda) or rows < 1024 or rows > @import("families/qwen35/glide/compute.zig").sharedRowLimit() or width == 0 or width > 16384 or width % 128 != 0 or hidden == 0 or hidden > 16384) return null;
         const self: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.strict_f32_weights or self.cublaslt == null or !supported(&self.ctx, &self.cublaslt.?) or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.resident_training_cache) return null;

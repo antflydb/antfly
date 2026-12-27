@@ -595,6 +595,85 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     return output;
 }
 
+/// `ComputeBackend.depthwiseGatedDelta` over packed sequences on the GLiDE
+/// chunk schedule: each sequence runs `gatedDeltaLinearCore` from a zero
+/// history into its rows of one output. With a projection, the core's gated
+/// norm moves into the projection's staging (`gated_projection.Residual`)
+/// when every sequence takes the chunk schedule; otherwise the normalized
+/// core is projected and added. Backends serve the packed form; a request
+/// without `segments` declines, so single-sequence callers keep their paths.
+pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGatedDeltaRequest) anyerror!?CT {
+    if (comptime !cuda_enabled) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.segments.len == 0 or !self.glide.cuda) return null;
+    try request.validate();
+    const geometry = request.geometry;
+    if (geometry.key_dim != 128 or geometry.value_dim != 128 or request.kernel != 4) return null;
+    const cb = self.computeBackend();
+    const n: usize = geometry.rows;
+    const kh: usize = geometry.key_heads;
+    const vh: usize = geometry.value_heads;
+    const channels = (2 * kh + vh) * 128;
+    const width = vh * 128;
+    const Residual = @import("gated_projection.zig").Residual;
+    const projection: ?Residual = fused: {
+        const matrix = request.projection orelse break :fused null;
+        if (n < 1024) break :fused null;
+        const plan = (try Residual.bind(&cb, request.residual.?, matrix, n, width, request.hidden)) orelse break :fused null;
+        for (0..request.segmentCount()) |i| if (!canStartChunk(self, request.segment(i)[1], kh, vh)) break :fused null;
+        break :fused plan;
+    };
+    const core = (try allocUninitF32ShapeOp(self, &.{ @intCast(n), @intCast(width) })).?;
+    var core_owned = true;
+    defer if (core_owned) freeTensor(self, core);
+    // One page for every sequence, reset between them: the side weights
+    // stay staged once, and the last sequence's norm weight feeds the
+    // fused projection.
+    var state: @import("gated_delta.zig").State = .{};
+    defer state.deinit();
+    for (0..request.segmentCount()) |i| {
+        const start, const len = request.segment(i);
+        const views = [_]CT{
+            try cuda_compute.sliceRows2DOp(self, request.mixed, start, len, channels),
+            try cuda_compute.sliceRows2DOp(self, request.z, start, len, width),
+            try cuda_compute.sliceRows2DOp(self, request.beta, start, len, vh),
+            try cuda_compute.sliceRows2DOp(self, request.a, start, len, vh),
+            try cuda_compute.sliceRows2DOp(self, core, start, len, width),
+        };
+        defer for (views) |view| freeTensor(self, view);
+        state.reset();
+        const out = (try gatedDeltaLinearCore(&cb, &state, .{
+            .destination = @as(?CT, views[4]),
+            .glide_consume_mixed = request.consume_mixed,
+            .defer_chunk_norm = projection != null,
+            .mixed = views[0],
+            .z = views[1],
+            .beta = views[2],
+            .a = views[3],
+            .conv_weight = request.conv_weight,
+            .a_log = request.a_log,
+            .dt_bias = request.dt_bias,
+            .norm_weight = request.norm_weight,
+            .seq_len = len,
+            .key_heads = kh,
+            .value_heads = vh,
+            .dim = @as(usize, 128),
+            .value_dim = @as(usize, 128),
+            .conv_kernel = @as(usize, 4),
+            .eps = request.eps,
+        })) orelse return error.GlideDeltaNetCoreUnavailable;
+        freeTensor(self, out);
+    }
+    if (projection) |plan| return try plan.run(core, .{ .rms_silu = .{ .z = request.z, .norm = state.weights[3], .eps = request.eps } });
+    const matrix = request.projection orelse {
+        core_owned = false;
+        return core;
+    };
+    const projected = try cb.linearNoBias(core, matrix, n, width, request.hidden);
+    defer freeTensor(self, projected);
+    return try cb.add(projected, request.residual.?);
+}
+
 /// An f32 device copy of an immutable side weight, kept for the context's
 /// life: the step reads them every token. F32 weights are read in place.
 fn gatedDeltaStepWeight(self: *CudaCompute, weight: CT, count: usize) !?buffer_mod.DeviceBuffer {
@@ -1403,4 +1482,109 @@ fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.
     for (states[0], states[1]) |device_state, reference_state| {
         for (device_state, reference_state) |device, reference| try std.testing.expectApproxEqAbs(reference, device, 2e-4);
     }
+}
+
+test "GLiDE CUDA packed depthwise gated delta matches each sequence alone and its projected residual" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    compute.lighton.cached_recurrent_gates = true;
+    const cb = compute.computeBackend();
+    const kh: usize = 16;
+    const vh: usize = 32;
+    const channels = (2 * kh + vh) * 128;
+    const width = vh * 128;
+    const hidden: usize = 256;
+    const lengths = [_]usize{ 700, 324 };
+    const n = lengths[0] + lengths[1];
+    var weights: [4]CT = undefined;
+    var loaded: usize = 0;
+    defer for (weights[0..loaded]) |w| cb.free(w);
+    for (&weights, [_]usize{ channels * 4, vh, vh, 128 }, 0..) |*w, count, index| {
+        const values = try a.alloc(f32, count);
+        defer a.free(values);
+        for (values, 0..) |*value, i| value.* = switch (index) {
+            0 => @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.25,
+            1 => -1,
+            2 => -2,
+            else => 1,
+        };
+        w.* = try cb.fromFloat32Shape(values, &.{@intCast(count)});
+        loaded += 1;
+    }
+    var inputs: [4]CT = undefined;
+    var filled: usize = 0;
+    defer for (inputs[0..filled]) |input| cb.free(input);
+    for (&inputs, [_]usize{ channels, width, vh, vh }, 0..) |*input, columns, index| {
+        const values = try a.alloc(f32, n * columns);
+        defer a.free(values);
+        for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i + index * 17)) * 0.031) * 0.3;
+        input.* = try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(columns) });
+        filled += 1;
+    }
+    const segments = [_]u32{ 0, lengths[0], lengths[0], lengths[1] };
+    var request: ops.DepthwiseGatedDeltaRequest = .{
+        .mixed = inputs[0],
+        .z = inputs[1],
+        .beta = inputs[2],
+        .a = inputs[3],
+        .conv_weight = weights[0],
+        .a_log = weights[1],
+        .dt_bias = weights[2],
+        .norm_weight = weights[3],
+        .geometry = .{ .rows = n, .key_heads = kh, .value_heads = vh, .key_dim = 128, .value_dim = 128 },
+        .kernel = 4,
+        .eps = 1e-6,
+        .segments = &segments,
+    };
+    const packed_core = (try cb.depthwiseGatedDelta(&request)).?;
+    defer cb.free(packed_core);
+    const got = try cb.toFloat32(packed_core, a);
+    defer a.free(got);
+    // Each sequence alone from a fresh state: the same kernels, so the
+    // same bits.
+    var start: usize = 0;
+    for (lengths) |len| {
+        var views: [4]CT = undefined;
+        for (&views, inputs, [_]usize{ channels, width, vh, vh }) |*view, input, columns| view.* = try cb.sliceRows2D(a, input, start, len, columns);
+        defer for (views) |view| cb.free(view);
+        var state: @import("gated_delta.zig").State = .{};
+        defer state.deinit();
+        const alone = (try CudaCompute.gatedDeltaLinearCore(&cb, &state, .{ .mixed = views[0], .z = views[1], .beta = views[2], .a = views[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = len, .key_heads = kh, .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null) })).?;
+        defer cb.free(alone);
+        const want = try cb.toFloat32(alone, a);
+        defer a.free(want);
+        try std.testing.expectEqualSlices(f32, want, got[start * width ..][0 .. len * width]);
+        start += len;
+    }
+    // With the projection: the fused staging against core * W^T + residual
+    // computed on the host from the packed core.
+    const projection_values = try a.alloc(f32, hidden * width);
+    defer a.free(projection_values);
+    for (projection_values, 0..) |*value, i| value.* = @cos(@as(f32, @floatFromInt(i)) * 0.007) * 0.02;
+    const projection_f32 = try cb.fromFloat32Shape(projection_values, &.{ @intCast(hidden), @intCast(width) });
+    defer cb.free(projection_f32);
+    const projection = (try cb.vtable.convertDType.?(cb.ptr, projection_f32, .f16)) orelse return error.SkipZigTest;
+    defer cb.free(projection);
+    const residual_values = try a.alloc(f32, n * hidden);
+    defer a.free(residual_values);
+    for (residual_values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 0.011);
+    const residual = try cb.fromFloat32Shape(residual_values, &.{ @intCast(n), @intCast(hidden) });
+    defer cb.free(residual);
+    request.projection = projection;
+    request.residual = residual;
+    request.hidden = hidden;
+    const layer = (try cb.depthwiseGatedDelta(&request)).?;
+    defer cb.free(layer);
+    const out = try cb.toFloat32(layer, a);
+    defer a.free(out);
+    try std.testing.expectEqual(n * hidden, out.len);
+    var row: usize = 0;
+    while (row < n) : (row += 37) for (0..hidden) |col| {
+        var sum: f64 = residual_values[row * hidden + col];
+        for (0..width) |k| sum += @as(f64, got[row * width + k]) * projection_values[col * width + k];
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(sum)), out[row * hidden + col], 2e-2);
+    };
 }

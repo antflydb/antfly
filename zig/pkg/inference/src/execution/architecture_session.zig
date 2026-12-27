@@ -9079,11 +9079,12 @@ fn runGlideReadout(
     errdefer allocator.free(result);
     const logits = if (head.config.joint) blk: {
         if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
+        if (try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index)) |planned| break :blk planned;
         if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
             cuda_compute_mod.CudaCompute.beginReadoutRequest(cb);
         defer if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
             cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
-        break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index);
+        break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
     } else blk: {
         const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
         defer allocator.free(hidden_rows);
@@ -9097,6 +9098,44 @@ fn runGlideReadout(
     glide_mod.trace.mark("readout head");
     result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(rows), @intCast(glide_mod.max_options) }, logits);
     return result;
+}
+
+/// The joint Decider forward through a plan kept between requests (one
+/// per input shape): every call is a backend op, the plan defers them into
+/// segments and replays a shape's device allocations from its arena once
+/// it has seen that shape. Null when plans are off
+/// (`ANTFLY_INFERENCE_PLAN=0`), the hand-built forward is asked for, or the
+/// forward needed an entry plans cannot represent; the caller then runs it
+/// on `cb` directly.
+fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const glide_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
+    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested() or glide_decoder.handBuilt()) return null;
+    const batch, const seq_len, const rows = shape;
+    const cache = try planCache(self);
+    const Forward = struct {
+        config: @import("../models/gpt.zig").Config,
+        allocator: std.mem.Allocator,
+        ids: []const i64,
+        mask: []const i64,
+        batch: usize,
+        seq_len: usize,
+        markers: []const i64,
+        readout: []const f32,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
+            return glide_decoder.jointLogits(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.markers, f.readout);
+        }
+
+        pub fn discard(f: @This(), result: []f32) void {
+            f.allocator.free(result);
+        }
+    };
+    const forward = Forward{ .config = self.arch_config.gpt, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .markers = readout_index, .readout = head.readout };
+    // A long forward gains nothing from CUDA graphs, and its chunked
+    // recurrence and staged projections run outside captures.
+    const key = plan_mod.key("decider-joint", &.{ batch, seq_len, rows });
+    if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| return result;
+    self.plans_unsupported.store(true, .monotonic);
+    return null;
 }
 
 /// Extract one frozen feature per decision with the same padded layout and

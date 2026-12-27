@@ -240,9 +240,34 @@ pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     return runCached(allocator, backend, cache, plan_key, regions, Forward, context, Finish);
 }
 
+/// `runOnce` without recorded segment frames (CUDA graphs): a forward of a
+/// few long segments gains nothing from them, and entries that decline
+/// inside a capture keep their device paths. Command frames that only batch
+/// submissions (Metal) stay; the device arena still replays the forward's
+/// allocations.
+pub fn runOnceUncaptured(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const Finish = struct {
+        fn keep(_: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: anytype) !@TypeOf(result) {
+            _ = ctx;
+            _ = forward;
+            return result;
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: anytype) void {
+            _ = forward;
+            Forward.discard(ctx, result);
+        }
+    };
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false);
+}
+
 fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true);
+}
+
+fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     _ = allocator;
     var options = optionsFor(&backend);
+    if (!frames and backend.vtable.regions.plan_segment.begin != null) options.frames = false;
     options.regions = regions;
     // The resident encoders run here, and their eager forwards take no
     // parallel row kernels: a planned one-text all-MiniLM-L6-v2 request on

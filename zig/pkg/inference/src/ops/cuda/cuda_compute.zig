@@ -15415,7 +15415,7 @@ fn memorillaResearchGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoB
 
 fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (request.pre_norm_residual == null and q4_0I8TilesModel(self)) {
+    if (request.pre_norm_weight == null and q4_0I8TilesModel(self)) {
         if (try tryQ4_0I8TilesGatedFfn(self, tensorFromCt(request.input), tensorFromCt(request.gate_weight), tensorFromCt(request.up_weight), tensorFromCt(request.down_weight), request.rows, request.hidden_size, request.intermediate_size, request.activation)) |fused| return fused;
     }
     if (self.memorilla_research_bf16_mirror) return memorillaResearchGatedFfn(self, request);
@@ -28953,6 +28953,7 @@ fn gemma4MtpVerifyCommit(ctx: *anyopaque, request: *const ops.Gemma4MtpVerifyCom
 fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_weight: CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?ops.LinearNoBiasTripleResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (cudaDisableFusedQkv()) return null;
+    if (try glide_family.linearNoBiasQkvShared(self, input, q_weight, k_weight, v_weight, rows, in_dim, q_out_dim, kv_out_dim)) |shared| return shared;
     const input_tensor = tensorFromCt(input);
     const q_weight_tensor = tensorFromCt(q_weight);
     const k_weight_tensor = tensorFromCt(k_weight);
@@ -39578,6 +39579,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .begin_forward = &@import("plan_arena.zig").beginForward,
             .end_forward = &@import("plan_arena.zig").endForward,
             .forget_forward = &@import("plan_arena.zig").forgetForward,
+            .begin_temporaries = &@import("plan_arena.zig").beginTemporaries,
+            .end_temporaries = &@import("plan_arena.zig").endTemporaries,
         },
         .replay = .{
             .requested = &debugCudaGraphReplayRequested,
@@ -39717,6 +39720,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .copyRows2D = &copyRows2DOp,
     .cacheWrite = &cacheWriteOp,
     .gatedDeltaStep = &gated_delta_core.gatedDeltaStepOp,
+    .depthwiseGatedDelta = &gated_delta_core.depthwiseGatedDeltaOp,
+    .linearNoBiasQuad = &glide_family.linearNoBiasQuadOp,
     .kvCacheWrite = &kvCacheWriteOp,
     .cacheAppendAttention = &cacheAppendAttentionOp,
     .pagedKvView = &pagedKvViewOp,
@@ -65468,7 +65473,7 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
                 const norm = try cb.fromFloat32(values[0..hidden]);
                 defer cb.free(norm);
                 var block = request;
-                block.pre_norm_residual = .{ .weight = norm, .eps = 1e-6, .offset = 1 };
+                block.setPreNormResidual(.{ .weight = norm, .eps = 1e-6, .offset = 1 });
                 if (rows == 33) {
                     try std.testing.expect((try cb.gatedFfnNoBias(&block)) == null);
                 } else {
@@ -65494,7 +65499,7 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
                     const untouched = try cb.toFloat32(input, a);
                     defer a.free(untouched);
                     try std.testing.expectEqualSlices(f32, values, untouched);
-                    block.pre_norm_residual.?.weight = input;
+                    block.pre_norm_weight = input;
                     try std.testing.expectError(error.InvalidShape, cb.gatedFfnNoBias(&block));
                 }
             }

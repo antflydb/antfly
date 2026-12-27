@@ -638,6 +638,9 @@ pub const PlanCompute = struct {
     /// False while the backend records this forward's device allocations
     /// (`regions.plan_segment.begin_forward`): its segments run unframed.
     frames_ready: bool = true,
+    /// The backend's temporaries scope (`plan_segment.begin_temporaries`)
+    /// is open for the current forward.
+    temporaries_open: bool = false,
     /// The open frame is the backend's `regions.plan_segment`.
     segment_submission: bool = false,
     /// The open command frame holds a compute scope for its whole length.
@@ -1027,6 +1030,9 @@ pub const PlanCompute = struct {
         // replay them: an unguided forward allocates cold.
         self.frames_ready = self.inner.vtable.regions.plan_segment.begin_forward == null;
         self.stats.forwards += 1;
+        if (!self.temporaries_open) if (self.inner.vtable.regions.plan_segment.begin_temporaries) |begin_temporaries| {
+            self.temporaries_open = begin_temporaries(self.inner.ptr);
+        };
         // The arena follows guided forwards only: an unguided forward runs
         // optional operators at once and allocates in a different order.
         if (self.guide != null or self.options.assume_optional_answers) self.beginArenas(key);
@@ -1042,11 +1048,13 @@ pub const PlanCompute = struct {
         self.flush_cause = "end";
         self.flush() catch |err| {
             self.endArenas(false);
+            self.endTemporaries();
             return err;
         };
         const key = self.key orelse return;
         self.key = null;
         self.endArenas(true);
+        self.endTemporaries();
         const complete = self.guide_ok and self.guide.?.len == self.trace.items.len;
         if (complete) {
             self.stats.guided_forwards += 1;
@@ -1068,7 +1076,14 @@ pub const PlanCompute = struct {
         _ = self.arena.reset(.retain_capacity);
         self.deferred_error = null;
         if (self.key != null) self.endArenas(false);
+        self.endTemporaries();
         self.key = null;
+    }
+
+    fn endTemporaries(self: *PlanCompute) void {
+        if (!self.temporaries_open) return;
+        self.temporaries_open = false;
+        if (self.inner.vtable.regions.plan_segment.end_temporaries) |end_temporaries| end_temporaries(self.inner.ptr);
     }
 
     fn beginArenas(self: *PlanCompute, key: u64) void {

@@ -199,6 +199,18 @@ test "GLiDE CUDA cuDNN vision attention preserves BSHD positions and noncausal w
 }
 
 test "Decider CUDA v1.2 joint token and probability parity" {
+    try deciderParity(.cuda);
+}
+
+test "Decider Metal v1.2 joint token and probability parity" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    try deciderParity(.metal);
+}
+
+/// The joint Decider on `backend` against an upstream fixture: token ids,
+/// decision flips and the largest probability difference, then optional
+/// timings (`ANTFLY_DECIDER_BENCH_RUNS`).
+fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
     const std = @import("std");
     const env = @import("antfly_platform").env;
     const dir = env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.MissingDeciderCheckpoint;
@@ -233,8 +245,9 @@ test "Decider CUDA v1.2 joint token and probability parity" {
         for (case.markers) |marker| try std.testing.expectEqual(glide.marker_id, ids[marker]);
     }
     var manager = backends.SessionManager.initWithIo(gpa, std.testing.io);
-    manager.preferred_backends = &.{.cuda};
-    manager.required_backend = .cuda;
+    const preferred = [_]@TypeOf(backend){backend};
+    manager.preferred_backends = &preferred;
+    manager.required_backend = backend;
     const session = try manager.loadModel(dir);
     defer session.close();
     // Bisect three questions into [1,2] and keep both groups in request order.

@@ -92,6 +92,23 @@ pub fn forgetForward(ctx: *anyopaque, key: u64) void {
     if (state.planner) |*planner| planner.forget(key);
 }
 
+/// A keyed plan forward opens request high-water reuse of its idle
+/// temporaries (`request_high_water.zig`) where the model enabled it: what a
+/// replayed forward does not place in the arena, and every allocation of a
+/// forward that is unguided or still recorded, stays cached under the
+/// forward's in-use peak instead of going back to the driver.
+pub fn beginTemporaries(ctx: *anyopaque) bool {
+    const self = compute(ctx);
+    if (!self.request_high_water.enabled or self.request_high_water.active or self.resident_training_cache or
+        self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
+    cuda_compute.beginHighWaterRequest(self);
+    return self.request_high_water.active;
+}
+
+pub fn endTemporaries(ctx: *anyopaque) void {
+    cuda_compute.endHighWaterRequest(compute(ctx));
+}
+
 pub fn stats(self: *CudaCompute) Stats {
     return if (self.plan_arena.planner) |planner| planner.stats else .{};
 }

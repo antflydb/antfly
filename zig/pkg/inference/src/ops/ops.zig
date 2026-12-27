@@ -37,6 +37,11 @@ const ml = @import("ml");
 /// freed via the ComputeBackend that created them.
 pub const CT = backend_contracts.CT;
 pub const GatedDeltaParams = ml.graph.node.GatedDeltaAttrs;
+/// Zero-state Gated DeltaNet over `geometry.rows` packed tokens: the causal
+/// convolution, the recurrence and the gated RMS norm (`z * sigmoid(z)`).
+/// Returns the normalized core `[rows, value_heads * value_dim]`, or with
+/// `projection` the layer output `residual + core * projection^T`
+/// (`[rows, hidden]`).
 pub const DepthwiseGatedDeltaRequest = struct {
     mixed: CT,
     z: CT,
@@ -49,6 +54,50 @@ pub const DepthwiseGatedDeltaRequest = struct {
     geometry: GatedDeltaParams,
     kernel: u32,
     eps: f32,
+    /// Independent sequences packed back to back as (start, length) pairs
+    /// covering `geometry.rows`: each starts from a zero history and its
+    /// convolution taps stop at its first token. Empty: one sequence.
+    segments: []const u32 = &.{},
+    /// Output projection `[hidden, value_heads * value_dim]` and the
+    /// residual `[rows, hidden]` it is added to; both or neither.
+    projection: ?CT = null,
+    residual: ?CT = null,
+    hidden: usize = 0,
+    /// The caller grants `mixed`'s storage to the backend once the
+    /// convolution has read it (it has no other reader).
+    consume_mixed: bool = false,
+
+    /// Sequence `i`'s (start, length).
+    pub fn segment(self: *const DepthwiseGatedDeltaRequest, i: usize) [2]usize {
+        if (self.segments.len == 0) return .{ 0, self.geometry.rows };
+        return .{ self.segments[2 * i], self.segments[2 * i + 1] };
+    }
+
+    pub fn segmentCount(self: *const DepthwiseGatedDeltaRequest) usize {
+        return if (self.segments.len == 0) 1 else self.segments.len / 2;
+    }
+
+    /// The segments tile `[0, rows)` in order, none empty, and the
+    /// projection and residual come together.
+    pub fn validate(self: *const DepthwiseGatedDeltaRequest) !void {
+        if (self.segments.len % 2 != 0 or (self.projection == null) != (self.residual == null) or
+            (self.projection != null and self.hidden == 0)) return error.InvalidTensorShape;
+        var next: usize = 0;
+        for (0..self.segmentCount()) |i| {
+            const start, const len = self.segment(i);
+            if (start != next or len == 0) return error.InvalidTensorShape;
+            next = start + len;
+        }
+        if (next != self.geometry.rows) return error.InvalidTensorShape;
+    }
+};
+
+/// Results of `linearNoBiasQuad`, in weight order.
+pub const LinearNoBiasQuadResult = struct {
+    first: CT,
+    second: CT,
+    third: CT,
+    fourth: CT,
 };
 /// One Gated DeltaNet step over `rows` new tokens (Qwen 3.5's linear
 /// attention) with its causal-conv history (`conv_state`,
@@ -3341,6 +3390,13 @@ pub const ComputeBackend = struct {
         begin_forward: ?*const fn (ctx: *anyopaque, key: u64) bool = null,
         end_forward: ?*const fn (ctx: *anyopaque, keep: bool) void = null,
         forget_forward: ?*const fn (ctx: *anyopaque, key: u64) void = null,
+        /// Bracket every keyed forward, guided or not, for its temporaries:
+        /// those a replayed forward does not take from its arena (every one
+        /// of a forward that is still recorded or unguided). True when this
+        /// call opened the scope; the plan then closes it with
+        /// `end_temporaries`.
+        begin_temporaries: ?*const fn (ctx: *anyopaque) bool = null,
+        end_temporaries: ?*const fn (ctx: *anyopaque) void = null,
     };
 
     pub const CommandSubmissionRegion = struct {
@@ -3951,9 +4007,10 @@ pub const ComputeBackend = struct {
         /// halves of `[rows, 2 * dim]`, a centered depthwise convolution
         /// (`weight [dim, kernel_size]`, `bias [dim]`) and SiLU.
         gatedDepthwiseSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT = null,
-        /// Full-sequence zero-state recurrence: packed Q/K/V, sigmoid beta,
-        /// and exponential decay. Outputs F32 before gated normalization.
-        depthwiseGatedDelta: ?*const fn (ctx: *anyopaque, request: *const DepthwiseGatedDeltaRequest) anyerror!CT = null,
+        /// `DepthwiseGatedDeltaRequest`: zero-state recurrences over packed
+        /// sequences, optionally with the output projection and residual.
+        /// Null when the backend lacks the kernels for the geometry.
+        depthwiseGatedDelta: ?*const fn (ctx: *anyopaque, request: *const DepthwiseGatedDeltaRequest) anyerror!?CT = null,
         /// `GatedDeltaStepRequest`: a step that carries its states in place.
         gatedDeltaStep: ?*const fn (ctx: *anyopaque, request: *const GatedDeltaStepRequest) anyerror!?CT = null,
 
@@ -4132,6 +4189,8 @@ pub const ComputeBackend = struct {
         /// Backends return null when unsupported and the wrapper falls back to
         /// Q plus K/V pair projections.
         linearNoBiasQkv: ?*const fn (ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_weight: CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?LinearNoBiasTripleResult = null,
+        /// See `ComputeBackend.linearNoBiasQuad`.
+        linearNoBiasQuad: ?*const fn (ctx: *anyopaque, input: CT, weights: []const CT, rows: usize, in_dim: usize, out_dims: []const usize) anyerror!?LinearNoBiasQuadResult = null,
 
         /// Compute two biased linears that share the same input shape.
         /// Backends can apply bias inside their native quantized path;
@@ -7088,8 +7147,19 @@ pub const ComputeBackend = struct {
 
     pub fn depthwiseGatedDelta(self: *const ComputeBackend, request: *const DepthwiseGatedDeltaRequest) !?CT {
         const op = self.vtable.depthwiseGatedDelta orelse return null;
+        try request.validate();
         try self.checkExecutionControl();
         return try op(self.ptr, request);
+    }
+
+    /// Four bias-free projections of one input `[rows, in_dim]`
+    /// (`weights[i]` is `[out_dims[i], in_dim]`). Backends may stage the
+    /// input once for all four. Null when the backend has no shared path;
+    /// the caller then runs four `linearNoBias`.
+    pub fn linearNoBiasQuad(self: *const ComputeBackend, input: CT, weights: []const CT, rows: usize, in_dim: usize, out_dims: []const usize) !?LinearNoBiasQuadResult {
+        if (weights.len != 4 or out_dims.len != 4) return error.InvalidTensorShape;
+        const op = self.vtable.linearNoBiasQuad orelse return null;
+        return op(self.ptr, input, weights, rows, in_dim, out_dims);
     }
 
     pub fn gatedDeltaStep(self: *const ComputeBackend, request: *const GatedDeltaStepRequest) !?CT {
