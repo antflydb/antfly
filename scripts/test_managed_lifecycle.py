@@ -108,6 +108,65 @@ def test_rewrap_rejects_stale_pair_before_intent(tmp_path, rewrap_table, scope, 
     assert not path.exists()
 
 
+@pytest.mark.parametrize("present", [False, True])
+def test_rewrap_cancel_retry_binds_exact_native_copy(tmp_path, rewrap_table, present):
+    db = Mock()
+    db.protected_table.return_value = table = rewrap_table
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    plan = rewrap_plan(table, secret, "file", "new")
+    policy = table.policy.return_value
+    files = table.file_inventory.return_value["file_generations"]
+
+    def step(cancel):
+        return advance(db, plan, path, operator_secret=secret, cancel=cancel)
+
+    table.rewrap_key.side_effect = OSError("interrupted")
+    with pytest.raises(OSError, match="interrupted"):
+        step(False)
+    files.append(
+        dict(
+            role="pending", version="ee" * 16, presence="file" if present else "missing"
+        )
+    )
+    job = policy["file_rewrap"] = dict(
+        source_version=None,
+        file_id=[171] * 16,
+        published=False,
+        successor=dict(version=[238] * 16, wrapping_key_id="new"),
+    )
+    with pytest.raises(OSError, match="interrupted"):
+        step(True)
+    intent = path.read_bytes()
+    table.rewrap_key.reset_mock()
+
+    files[1]["presence"] = "missing" if present else "file"
+    with pytest.raises(ValueError, match="rewrap candidate changed"):
+        step(True)
+    files[1]["presence"] = "file" if present else "missing"
+
+    # Same source, key pair and target key, different reserved destination.
+    job["successor"]["version"] = [239] * 16
+    files[1]["version"] = "ef" * 16
+    with pytest.raises(ValueError, match="rewrap candidate changed"):
+        step(True)
+    table.rewrap_key.assert_not_called()
+    assert path.read_bytes() == intent
+
+    del policy["file_rewrap"]
+    files.pop()
+    if present:
+        with pytest.raises(ValueError, match="rewrap cancellation record"):
+            step(True)
+        assert path.read_bytes() == intent
+    else:
+        # No physical copy had been installed, so native cancellation
+        # releases the reservation without creating a retained generation.
+        assert step(True)["phase"] == "cancelled"
+        assert step(False)["phase"] == "cancelled"
+    table.rewrap_key.assert_not_called()
+
+
 def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     db = Mock()
     db.protected_table.return_value = table = rewrap_table
@@ -142,6 +201,19 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
         assert json.loads(path.read_bytes())["phase"] == "cancelling"
         del policy["file_rewrap"]
         files[1]["role"] = "cancelled"
+        policy["retired_generations"] = dict(
+            files=[
+                dict(
+                    version=[238] * 16,
+                    cancelled_rewrap=True,
+                    keys=dict(
+                        file_id=[171] * 16,
+                        file_wrapping_key_id="new",
+                        field_wrapping_key_id="old",
+                    ),
+                )
+            ]
+        )
         raise OSError("lost cancellation reply")
 
     table.rewrap_key.side_effect = cancel
@@ -155,6 +227,10 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
     assert step()["phase"] == "cancelled"
     assert table.rewrap_key.call_count == 2
     assert files[1]["presence"] == "file"
+    policy["retired_generations"]["files"][0]["keys"]["file_wrapping_key_id"] = "other"
+    with pytest.raises(ValueError, match="rewrap cancellation record"):
+        step()
+    assert table.rewrap_key.call_count == 2
 
 
 @pytest.mark.parametrize(
