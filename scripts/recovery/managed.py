@@ -149,6 +149,7 @@ class StorePin:
         self.migration = migration
         self.identity, self.tables = self._observe(occupied, preview)
         self.predecessor = None
+        self.active = None
 
     @staticmethod
     def _generation(path):
@@ -159,6 +160,30 @@ class StorePin:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected independent managed predecessor")
         return file_generation(info)
+
+    def pin_active(self, table_id, version):
+        """Hold the verified successor through peer checks and publication."""
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        generation = self._generation(path)
+        # Opening the active Lite writer for reclaim can checkpoint it in
+        # place after an earlier cold verification. The physical file must
+        # survive and its authenticated dependencies must still match.
+        if generation is None or (
+            self.active is not None
+            and (self.active[0] != path or self.active[1][:2] != generation[:2])
+        ):
+            raise ValueError("managed active generation changed during verification")
+        self.active = path, generation
+
+    def confirm_active_close(self):
+        # Lite can also checkpoint in place on close. Freeze the final
+        # generation before checking any other member or publishing progress.
+        if self.active is not None:
+            path, before = self.active
+            after = self._generation(path)
+            if after is None or after[:2] != before[:2]:
+                raise ValueError("managed active generation changed during close")
+            self.active = path, after
 
     def pin_predecessor(self, table_id, version, presence, *, removed=False):
         """Keep a read-only predecessor, or its absence, through the fleet cut."""
@@ -202,6 +227,12 @@ class StorePin:
         ):
             raise ValueError("managed store changed during operation")
         self.tables = tables
+        if self.active is not None:
+            path, generation = self.active
+            if self._generation(path) != generation:
+                raise ValueError(
+                    "managed active generation changed during verification"
+                )
         if self.predecessor is not None:
             path, generation = self.predecessor
             if self._generation(path) != generation:

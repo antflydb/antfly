@@ -3152,7 +3152,9 @@ def test_retirement_rechecks_authority_after_reading_unlink_intent(
     )
     secret = secrets.token_bytes(32)
     path = tmp_path / "receipt"
-    monkeypatch.setattr(lifecycle, "_predecessor_observation", lambda *_: ("file", {}))
+    monkeypatch.setattr(
+        lifecycle, "_predecessor_observation", lambda *_, **kwargs: ("file", {})
+    )
     assert advance(db, plan, path, operator_secret=secret)["phase"] == "verified"
     load = lifecycle._load
     revoked = False
@@ -3329,6 +3331,8 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
         ("recover", None, "replace"),
         ("retire", "ee" * 16, "modify"),
         ("retire", None, "reappear"),
+        ("recover", None, "replace_active"),
+        ("retire", None, "change_active"),
     ],
 )
 def test_fleet_rechecks_physical_predecessors_across_cold_opens(
@@ -3355,6 +3359,7 @@ def test_fleet_rechecks_physical_predecessors_across_cold_opens(
     def prepare(directory, table_id):
         tables = directory / "embedded/tables"
         tables.mkdir()
+        (tables / f"{table_id}-{'ab' * 16}.aflite").write_bytes(b"active")
         path = tables / (str(table_id) + ("-" + version if version else "") + ".aflite")
         path.write_bytes(b"retained")
         db = stores[directory] = Mock()
@@ -3403,6 +3408,21 @@ def test_fleet_rechecks_physical_predecessors_across_cold_opens(
     )
     assert call()["cursor"] == 1
     assert call()["phase"] == "verifying"
+    if fault == "replace_active":
+        active = files[0].with_name(f"5-{'ab' * 16}.aflite")
+
+        def replace_active(*args, **kwargs):
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(active.read_bytes())
+            replacement.replace(active)
+
+        right.verify_retired_file.side_effect = replace_active
+        with pytest.raises(ValueError, match="managed active generation changed"):
+            call()
+        assert call("--dry-run")["phase"] == "verifying"
+        right.verify_retired_file.side_effect = None
+        assert call()["phase"] == "complete"
+        return
     if fault == "replace":
         # A peer can lose the exact generation even with identical bytes,
         # signed catalog, mount, file inventory and member receipt.
@@ -3421,7 +3441,23 @@ def test_fleet_rechecks_physical_predecessors_across_cold_opens(
         return
 
     assert call()["phase"] == "verified"
-    if fault == "modify":
+    if fault == "change_active":
+        active = files[1].with_name(f"6-{'ab' * 16}.aflite")
+        save = lifecycle._save
+
+        def change_active(path, directory, progress, *args):
+            result = save(path, directory, progress, *args)
+            if progress["operation"] == "retire" and progress["phase"] == "reclaiming":
+                active.write_bytes(b"unexpected")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_save", change_active)
+            with pytest.raises(ValueError, match="managed active generation changed"):
+                call("--reclaim")
+        left.reclaim_retired_file.assert_not_called()
+        active.write_bytes(b"active")
+    elif fault == "modify":
         save = lifecycle._save
 
         def change_peer(path, directory, progress, *args):
@@ -3838,6 +3874,8 @@ def test_managed_verify_rechecks_receipt_without_progress(
             files=[dict(version=None, keys=dict(file_envelope_sha256=bytes(32)))]
         ),
     )
+    active_path = directory / f"embedded/tables/5-{active}.aflite"
+    active_path.write_bytes(b"active")
     predecessor = directory / "embedded/tables/5.aflite"
     if kind == "recover" or phase == "verified":
         predecessor.write_bytes(b"retained")
@@ -3902,8 +3940,23 @@ def test_managed_verify_rechecks_receipt_without_progress(
     if phase == "verified":
         assert managed_lifecycle.run(resume) == state
         assert table.verify_retired_file.call_count == 2
+    from contextlib import contextmanager
+
+    @contextmanager
+    def swap_active_on_close(*args, **kwargs):
+        yield db
+        replacement = tmp_path / "new-active"
+        replacement.write_bytes(active_path.read_bytes())
+        replacement.replace(active_path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(af.open, "side_effect", swap_active_on_close)
+        with pytest.raises(
+            ValueError, match="managed active generation changed during close"
+        ):
+            managed_lifecycle.run(args)
+
     if kind in ("recover", "retire"):
-        from contextlib import contextmanager
 
         @contextmanager
         def change_on_close(*args, **kwargs):

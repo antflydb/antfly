@@ -687,7 +687,7 @@ def require_finished_rewrap(policy):
     _require(policy.get("file_rewrap") is None, "unfinished file rewrap")
 
 
-def _active(table, expected, secret, *, allow_pending=False):
+def _active(table, expected, secret, *, allow_pending=False, pin_active=None):
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
     inventory = table.file_inventory(operator_secret=secret)
@@ -709,6 +709,12 @@ def _active(table, expected, secret, *, allow_pending=False):
     policy = table.policy()
     if not allow_pending:
         require_finished_rewrap(policy)
+    if pin_active is not None:
+        _require(
+            inventory["table_id"] == policy["policy"]["table_id"],
+            "managed table identity mismatch",
+        )
+        pin_active(inventory["table_id"], active[0]["version"])
     confirm_inventory(table, secret, keys, inventory, policy)
     return keys, files, policy
 
@@ -734,10 +740,10 @@ def _verified_stage_digest(db, plan, receipt, secret):
     return _hex(job.get("file_sha256"), 64)
 
 
-def _published_migration(db, table, plan, state, secret):
+def _published_migration(db, table, plan, state, secret, pin_active=None):
     # The table handle may predate publication. Confirm catalog visibility
     # after reading the active generation on initial completion and on retry.
-    active, _, _ = _active(table, state["file_id"], secret)
+    active, _, _ = _active(table, state["file_id"], secret, pin_active=pin_active)
     _require(plan["table"] in db.list_tables(), "migration no longer published")
     return _bind_active(state, active)
 
@@ -788,11 +794,15 @@ def _migrate(db, plan, state, secret, check):
     return dict(_published_migration(db, table, plan, state, secret), phase="complete")
 
 
-def _rewrap_observation(table, plan, secret):
+def _rewrap_observation(table, plan, secret, pin_active=None):
     """Identify the original pair or the authorized successor, including native fences."""
     scope = plan["scope"]
     active, files, policy = _active(
-        table, plan["expected_file_id"], secret, allow_pending=True
+        table,
+        plan["expected_file_id"],
+        secret,
+        allow_pending=True,
+        pin_active=pin_active,
     )
     managed_descriptors([dict(active, table=plan["table"])], required=True)
     details = active["key_dependencies"]
@@ -923,9 +933,11 @@ def _rotate(table, plan, state, secret, cancel):
     )
 
 
-def _cancelled_generation(table, plan, secret):
+def _cancelled_generation(table, plan, secret, pin_active=None):
     """Verify the signed cancellation and physical removal without repeating cleanup."""
-    active, files, policy = _active(table, plan["expected_file_id"], secret)
+    active, files, policy = _active(
+        table, plan["expected_file_id"], secret, pin_active=pin_active
+    )
     history = policy.get("retired_generations") or {}
     found = None
     for item in history.get("files", []):
@@ -959,9 +971,9 @@ def _raw(value):
     return value.encode() if isinstance(value, str) else bytes(value)
 
 
-def _verify_successor(table, plan, file_id, secret):
+def _verify_successor(table, plan, file_id, secret, pin_active=None):
     _require(file_id != plan["expected_file_id"], "rotation did not publish")
-    keys, _, _ = _active(table, file_id, secret)
+    keys, _, _ = _active(table, file_id, secret, pin_active=pin_active)
     for scope in ("file", "field"):
         _require(
             keys[scope + "_wrapping_key_id"] == plan[scope + "_key_id"],
@@ -970,9 +982,13 @@ def _verify_successor(table, plan, file_id, secret):
     return keys
 
 
-def _predecessor_observation(table, plan, secret, pin=None, *, removed=False):
+def _predecessor_observation(
+    table, plan, secret, pin=None, *, removed=False, pin_active=None
+):
     version = plan["version"]
-    active, files, policy = _active(table, plan["expected_file_id"], secret)
+    active, files, policy = _active(
+        table, plan["expected_file_id"], secret, pin_active=pin_active
+    )
     history = policy.get("retired_generations") or {}
     matches = [item for item in files if item["version"] == version]
     _require(
@@ -997,12 +1013,22 @@ def _predecessor_observation(table, plan, secret, pin=None, *, removed=False):
 
 
 def _historical(
-    table, plan, state, secret, reclaim, save, before_reclaim=None, pin_predecessor=None
+    table,
+    plan,
+    state,
+    secret,
+    reclaim,
+    save,
+    before_reclaim=None,
+    pin_predecessor=None,
+    pin_active=None,
 ):
     version = plan["version"]
     # A fleet may spend minutes opening other stores before the next
     # publication or unlink. Pin the exact generation before authenticating it.
-    observation = _predecessor_observation(table, plan, secret, pin_predecessor)
+    observation = _predecessor_observation(
+        table, plan, secret, pin_predecessor, pin_active=pin_active
+    )
     presence, active = observation
     state = _bind_active(state, active)
     if plan["operation"] == "retire" and state["phase"] == "complete":
@@ -1196,7 +1222,9 @@ def _require_resume_action(phase, cancel, reclaim):
 
 
 @contextmanager
-def open_offline(directory, mount, options, operator_secret, check_current):
+def open_offline(
+    directory, mount, options, operator_secret, check_current, *, store_pin=None
+):
     """Recheck the maintenance fence before each SDK boundary and after close."""
     import antfly_embedded as af
 
@@ -1206,6 +1234,10 @@ def open_offline(directory, mount, options, operator_secret, check_current):
         db.configure_protected_tables(options, signing_secret=operator_secret)
         check_current()
         yield db
+        if store_pin is not None:
+            check_current()
+    if store_pin is not None:
+        store_pin.confirm_active_close()
     check_current()
 
 
@@ -1224,7 +1256,7 @@ def advance_offline(
     reclaim=False,
     verify_phase=None,
     before_reclaim=None,
-    pin_predecessor=None,
+    store_pin=None,
 ):
     """Keep the same authority and receipt around each blocking SDK boundary."""
     plan = deepcopy(plan)
@@ -1257,7 +1289,9 @@ def advance_offline(
         # receipt before crossing the SDK boundary or returning after close.
         checkpoint_pin.check(before_resume=True)
 
-    with open_offline(directory, mount, options, operator_secret, admit) as db:
+    with open_offline(
+        directory, mount, options, operator_secret, admit, store_pin=store_pin
+    ) as db:
         return advance(
             db,
             plan,
@@ -1270,7 +1304,10 @@ def advance_offline(
             reclaim=reclaim,
             verify_phase=verify_phase,
             before_reclaim=before_reclaim,
-            pin_predecessor=pin_predecessor,
+            pin_predecessor=store_pin.pin_predecessor
+            if store_pin is not None
+            else None,
+            pin_active=store_pin.pin_active if store_pin is not None else None,
         )
 
 
@@ -1289,6 +1326,7 @@ def advance(
     verify_phase=None,
     checkpoint_pin=None,
     pin_predecessor=None,
+    pin_active=None,
 ):
     """Validate a plan or advance one durable step. Cancel only before publication."""
     # The caller may retain and edit the plan while opening a table or
@@ -1395,7 +1433,7 @@ def advance(
             table = db.protected_table(plan["table"])
             if state["phase"] in ("complete", "cancelled"):
                 active, published, pending = _rewrap_observation(
-                    table, plan, operator_secret
+                    table, plan, operator_secret, pin_active
                 )
                 _require(
                     not pending and published == (state["phase"] == "complete"),
@@ -1419,7 +1457,9 @@ def advance(
         if state["phase"] == "cancelled":
             check()
             table = db.protected_table(plan["table"])
-            version, active = _cancelled_generation(table, plan, operator_secret)
+            version, active = _cancelled_generation(
+                table, plan, operator_secret, pin_active
+            )
             _require(
                 version == state["cancelled_version"], "cancelled generation changed"
             )
@@ -1433,10 +1473,12 @@ def advance(
             # the caller repeats the original reclaim or publication request.
             table = db.protected_table(plan["table"])
             if kind == "migrate":
-                _published_migration(db, table, plan, state, operator_secret)
+                _published_migration(
+                    db, table, plan, state, operator_secret, pin_active
+                )
             elif kind == "rotate":
                 active = _verify_successor(
-                    table, plan, state["file_id"], operator_secret
+                    table, plan, state["file_id"], operator_secret, pin_active
                 )
                 _bind_active(state, active)
             else:
@@ -1448,6 +1490,7 @@ def advance(
                     False,
                     save,
                     pin_predecessor=pin_predecessor,
+                    pin_active=pin_active,
                 )
             return confirm_terminal()
         if cancel:
@@ -1491,6 +1534,7 @@ def advance(
                 save,
                 confirm_intent,
                 pin_predecessor,
+                pin_active,
             )
         return save(result)
     finally:
