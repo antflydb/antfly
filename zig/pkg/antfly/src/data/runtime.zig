@@ -51876,28 +51876,7 @@ const RemoteMetadataSource = struct {
     }
 
     fn systemCatalogInvalidatesCatalog(self: *RemoteMetadataSource, input: @import("../system_catalog/server_call.zig").Call) bool {
-        // This controls eager *catalog* invalidation only. Every call still
-        // uses its original mutation transport, body grant, outcome and
-        // receiver-side authority checks. Keep this closed, matching the
-        // backend's source-neutral controls; definition/publication writers
-        // and unknown future controls remain conservative even on ambiguity.
-        return switch (input) {
-            .transaction_session_compare, .sql_lock_mutate, .sql_prepared_mutate, .sql_sequence_counter_mutate, .sql_graph_preparation_admit, .lake_index_lifecycle_mutate, .backup_cohort_write, .restore_coordinator_ack => false,
-            // Delivery acceptance/completion write only private source/target
-            // inventories and publication owner/head progress. The catalog
-            // replacement is a separate publish command; cancellation ACKs
-            // can retire names and deliberately remain conservative below.
-            .relational_index_source_accept, .relational_index_source_complete => false,
-            .sql_publication_collection_ack, .sql_publication_slot_control => false,
-            .managed_table_file => false,
-            .sql_publication_advance => |advance| advance.action == .publish or advance.action == .cancel,
-            .sql_relation_boot_submit => |bytes| report: {
-                var parsed = @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request.parse(self.alloc, bytes) catch break :report true;
-                defer parsed.deinit();
-                break :report parsed.value.command != .group_report;
-            },
-            else => true,
-        };
+        return @import("../system_catalog/operation_policy.zig").invalidatesProjection(self.alloc, input);
     }
 
     fn remoteTableRecord(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8) !?antfly.metadata.TableRecord {

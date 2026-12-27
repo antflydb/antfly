@@ -83,9 +83,6 @@ pub const ServiceAuth = struct {
         if (ctx.request.method == .GET and (std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz"))) return next.call(ctx);
         if (self.restore) |restore| {
             const public_routes = @import("../api/http_routes.zig");
-            // The public handlers authorize the caller. Any voter can
-            // execute the scope CAS without owning the restore scheduler.
-            if (public_routes.isSecretCatalogPath(path)) return next.call(ctx);
             const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
                 public_routes.isPublicTableSchemaPath(path) and
                 std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
@@ -109,6 +106,11 @@ pub const ServiceAuth = struct {
                     return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
                 };
             }
+            // The generated kernel performs user authorization, tenant
+            // admission and service checks. Only worker-bound operations
+            // above require an active assignment on this catalog voter.
+            if (@import("../api/kernel_bridge.zig").isMetadataApiPath(path))
+                return next.call(ctx);
         }
         var token: ?[]const u8 = null;
         for (ctx.request.headers.iterator()) |header| {
@@ -564,11 +566,17 @@ pub fn Server(comptime voters: usize) type {
 
         pub fn runManagedEnrollment(self: *Self, io: std.Io) void {
             const catalog = &self.host.voter.catalog;
+            var cleanup: @import("service.zig").CanceledNativeRestoreCleanup = .{};
             var sweep: @import("managed_table_coordinator.zig").Sweep = .{};
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
                 io.sleep(.fromSeconds(1), .awake) catch return;
                 const owner = catalog.localWork() orelse continue;
+                catalog_http.reconcileCanceledRestore(catalog, &cleanup, .{
+                    .metadata_work = owner,
+                    .deadline_ns = time.monotonicNs() +| 2 * std.time.ns_per_s,
+                    .cancellation = .fromAtomic(&self.stopping),
+                });
                 sweep.assign(owner);
                 const request = sweep.workContext(&self.stopping) catch continue;
                 catalog_http.reconcileManagedEnrollment(catalog, &sweep, request) catch |err| {

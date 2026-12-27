@@ -1757,6 +1757,10 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const Runtime = catalog_runtime.Server(voters);
     const host = try Runtime.Host.open(alloc, io, options.profile, options.node, options.peers, options.root, options.key, options.storage_context);
     defer host.deinit();
+    // Backup and restore create private scratch directories beneath this
+    // existing root. Open the replica first so a nested staging path cannot
+    // accidentally create a fresh replica before enrollment or recovery.
+    if (options.api.backup_staging_root) |root| try ensureDirPath(io, root);
     const Secrets = @import("secret_store.zig").QuePaxaStore(@TypeOf(host.voter.catalog));
     var native: ?Secrets = null;
     defer if (native) |*store| store.deinit();

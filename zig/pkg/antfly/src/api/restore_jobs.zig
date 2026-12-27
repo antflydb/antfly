@@ -1432,6 +1432,7 @@ pub const Store = struct {
             defer alloc.free(proposal);
             const key = try jobKey(alloc, job_id);
             defer alloc.free(key);
+            const prior_uncertain = self.unconfirmed_sizes.contains(job_id);
             try self.reservePersistenceLocked(job_id, footprint);
             var retired_expired = false;
             while (true) {
@@ -1446,10 +1447,19 @@ pub const Store = struct {
                     error.MetadataTopologyCommandTooLarge,
                     error.RestoreJobRecordTooLarge,
                     error.NativeRestoreManifestRequired,
+                    error.NotLeader,
+                    error.MetadataMutationNotApplied,
                     => {
-                        self.releaseReservationLocked(job_id);
+                        // Only pre-admission failures or a proven losing
+                        // slot can release the new candidate. A previous
+                        // unknown submission still owns its reservation.
+                        if (!prior_uncertain) self.releaseReservationLocked(job_id);
                         if (submitted) |observed| observed.* = false;
-                        return if (err == error.MetadataTopologyCommandTooLarge) error.RestoreJobRecordTooLarge else err;
+                        return switch (err) {
+                            error.MetadataTopologyCommandTooLarge => error.RestoreJobRecordTooLarge,
+                            error.MetadataMutationNotApplied => error.RestoreJobPersistenceUnavailable,
+                            else => err,
+                        };
                     },
                     else => return .{ .unknown = encoded },
                 };
@@ -3904,6 +3914,7 @@ const TestReplicatedPersistence = struct {
     fail_put_private: bool = false,
     put_error: ?anyerror = null,
     timeout_after_create: bool = false,
+    reject_create: ?anyerror = null,
     timeout_after_new_create: bool = false,
     fail_delete: bool = false,
     timeout_after_delete: bool = false,
@@ -4014,6 +4025,7 @@ const TestReplicatedPersistence = struct {
 
     fn create(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, leadership_term: u64) ![]u8 {
         const self: *TestReplicatedPersistence = @ptrCast(@alignCast(ptr));
+        if (self.reject_create) |err| return err;
         if (!self.rows.contains(key)) {
             try put(ptr, key, value, leadership_term);
             if (self.timeout_after_new_create) return error.MetadataMutationOutcomeUnknown;
@@ -6065,6 +6077,14 @@ test "restore admission recovers generated identity with explicit submission evi
     try std.testing.expect(!submitted);
     try std.testing.expectEqual(@as(usize, 0), persistence.rows.count());
     req.location = "file:///backups";
+    for ([_]anyerror{ error.NotLeader, error.MetadataMutationNotApplied }) |err| {
+        persistence.reject_create = err;
+        try std.testing.expectError(if (err == error.NotLeader) error.NotLeader else error.RestoreJobPersistenceUnavailable, store.startRecoverableObserved(a, req, true, &submitted));
+        try std.testing.expect(!submitted);
+        try std.testing.expectEqual(@as(usize, 0), store.unconfirmed_new_jobs);
+        try std.testing.expectEqual(@as(usize, 0), persistence.rows.count());
+    }
+    persistence.reject_create = null;
     persistence.timeout_after_create = true;
     const uncertain = try store.startRecoverableObserved(a, req, true, &submitted);
     defer a.free(uncertain.unknown);

@@ -1328,6 +1328,14 @@ pub const AntflyApiHandler = struct {
         try self.registerRaftAdminRoutes(server);
     }
 
+    /// A hosted catalog with its own readiness and health checks uses the
+    /// same generated API, without the probes or Raft administration routes.
+    pub fn registerGeneratedRoutesWithoutProbes(self: *AntflyApiHandler, server: *httpx.Server, agent_mcp: bool) !void {
+        try self.installMiddleware(server);
+        try self.registerRoutesWithOptions(server, false, false);
+        if (agent_mcp) try self.registerMcpRoutes(server, routes.mcp_v1);
+    }
+
     fn installMiddleware(self: *AntflyApiHandler, server: *httpx.Server) !void {
         try server.use(httpx.Middleware.bind("antfly-request-stats", self, recordRequest));
         try server.use(httpx.Middleware.bind("antfly-internal-service-auth", self, enforceInternalServiceAuth));

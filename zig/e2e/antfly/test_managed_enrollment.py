@@ -754,12 +754,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     def cold_restart_metadata_voters(self):
         for process in self.metadata_procs:
             process.kill()
-        for index, process in enumerate(self.metadata_procs):
+        for process in self.metadata_procs:
             process.wait(timeout=10)
-            self.restart_crashed_node(metadata=True, index=index)
-        assert self.metadata_stable_leader_id(timeout_s=30) is not None, (
-            self.debug_logs()
+        # Readiness may require a quorum. Launch all voters before probing.
+        self.restart_crashed_nodes(
+            metadata=True, indices=range(len(self.metadata_procs))
         )
+        self.wait_for_metadata_work_owner()
 
     def cold_restart_data_voters(
         self, *, before_start: Callable[[], None] | None = None
@@ -2434,10 +2435,9 @@ def _drop_with_missing_data_voter(cluster, session, table, old_dirs):
 
 
 def _sdk_endpoint(cluster):
-    leader = cluster.metadata_leader_id_once(request_timeout_s=2)
-    assert leader is not None
+    voter = cluster.wait_for_metadata_work_owner()
     # SDKs send Basic auth separately. Fetch rejects URLs with userinfo.
-    endpoint = urlsplit(cluster.metadata_public_urls[leader - 1])
+    endpoint = urlsplit(cluster.metadata_public_urls[voter])
     base_url = endpoint._replace(netloc=endpoint.netloc.rsplit("@", 1)[-1]).geturl()
     env = os.environ.copy()
     for var in ("ANTFLY_TOKEN", "ANTFLY_TLS_CA_FILE"):
@@ -2617,19 +2617,30 @@ def _check_manifest_policy(job, policy):
         )
 
 
+_requires_manifest_verifier = pytest.mark.skipif(
+    not os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY"),
+    reason="set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path",
+)
+
+
 @pytest.mark.parametrize(
-    "signed_manifest",
+    "managed_enrollment_cluster,signed_manifest",
     [
-        pytest.param(False, id="unsigned"),
+        pytest.param({"backend": "raft"}, False, id="unsigned"),
         pytest.param(
+            {"backend": "raft"},
             True,
             id="signed-cold-worker",
-            marks=pytest.mark.skipif(
-                not os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY"),
-                reason="set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path",
-            ),
+            marks=_requires_manifest_verifier,
+        ),
+        _quepaxa_backend(False, test_id="unsigned-quepaxa"),
+        _quepaxa_backend(
+            True,
+            test_id="signed-cold-worker-quepaxa",
+            marks=(_requires_manifest_verifier,),
         ),
     ],
+    indirect=["managed_enrollment_cluster"],
 )
 def test_native_encrypted_document_lifecycle(
     managed_enrollment_cluster, signed_manifest, record_property
@@ -2669,7 +2680,7 @@ def test_native_encrypted_document_lifecycle(
             response = session.post(
                 table + "/batch", json={"inserts": {"account": row}}, timeout=12
             )
-            assert response.status_code == 201, response.text
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
             assert wait_until(read, timeout_s=30) == row, cluster.debug_logs()
 
         def replica_dirs(group):
@@ -2697,8 +2708,17 @@ def test_native_encrypted_document_lifecycle(
         repository = cluster.root / "native-backups"
         repository.mkdir()
         metadata_table = cluster.metadata_public_urls[
-            cluster.current_metadata_leader() - 1
+            cluster.wait_for_metadata_work_owner()
         ] + (f"/databases/default/namespaces/public/tables/{name}")
+        # An authenticated public handler must own this route on each
+        # catalog. Check before sending any backup destination or key IDs.
+        anonymous = urlsplit(metadata_table + "/backup")
+        denial = requests.post(
+            anonymous._replace(netloc=anonymous.netloc.rsplit("@", 1)[-1]).geturl(),
+            json={},
+            timeout=5,
+        )
+        assert denial.status_code == 401, denial.text
         packages = os.environ.get("ANTFLY_RESTORE_SDK_PACKAGES")
         writers = {"data": None, "metadata": None}
         if packages:
@@ -2723,6 +2743,8 @@ def test_native_encrypted_document_lifecycle(
                 endpoint = table if backup_id == "data" else metadata_table
                 response = session.post(endpoint + "/backup", json=body, timeout=45)
                 assert response.status_code == 201, (
+                    backup_id,
+                    response.status_code,
                     response.text,
                     cluster.debug_logs(),
                 )
@@ -3241,6 +3263,21 @@ def test_native_encrypted_document_lifecycle(
         }
 
         last_admission = None
+        admission_trace = []
+
+        def restore_leases():
+            return set((repository / "leases").glob("restore-*"))
+
+        def lease_diagnostics():
+            return (
+                admission_trace[-10:],
+                [
+                    line
+                    for log in cluster.metadata_log_paths
+                    for line in log.read_text(errors="replace").splitlines()
+                    if "restore persistence" in line or "lease release" in line
+                ][-12:],
+            )
 
         def admit_public_restore(
             table_name=public_restore_name,
@@ -3251,10 +3288,10 @@ def test_native_encrypted_document_lifecycle(
             expected_error=None,
         ):
             nonlocal last_admission
-            leader = cluster.metadata_leader_id_once(request_timeout_s=2)
-            if leader is None:
+            voter = cluster.metadata_work_owner_once()
+            if voter is None:
                 return None
-            base_url = cluster.metadata_public_urls[leader - 1]
+            base_url = cluster.metadata_public_urls[voter]
             response = session.post(
                 base_url
                 + f"/databases/default/namespaces/public/tables/{table_name}/restore",
@@ -3263,6 +3300,15 @@ def test_native_encrypted_document_lifecycle(
                 timeout=18,
             )
             last_admission = (response.status_code, response.text[:200])
+            admission_trace.append(
+                (
+                    table_name,
+                    voter,
+                    response.status_code,
+                    response.text[:130] if response.status_code >= 400 else "",
+                    sorted(path.name for path in restore_leases()),
+                )
+            )
             if response.status_code == 503 and (
                 expected_status != 503
                 or (expected_error is not None and expected_error not in response.text)
@@ -3340,18 +3386,20 @@ def test_native_encrypted_document_lifecycle(
 
         accepted_job = wait_until(admit_public_restore, timeout_s=65)
         assert accepted_job is not None, cluster.debug_logs()
-        (lease_path,) = (repository / "leases").glob("restore-*")
+        active_leases = restore_leases()
+        assert len(active_leases) == 1, lease_diagnostics()
+        (lease_path,) = active_leases
         original_lease = lease_path.read_bytes()
         assert json.loads(original_lease)["manifest_sha256"] == source_digest
         displaced_ref = repository / "stored-metadata-ref"
 
         def request_restore_job(job_id, *, cancel=False):
-            leader = cluster.metadata_leader_id_once(request_timeout_s=2)
-            if leader is None:
+            voter = cluster.metadata_work_owner_once()
+            if voter is None:
                 return None
             response = session.request(
                 "DELETE" if cancel else "GET",
-                cluster.metadata_public_urls[leader - 1] + f"/restore/jobs/{job_id}",
+                cluster.metadata_public_urls[voter] + f"/restore/jobs/{job_id}",
                 timeout=8,
             )
             if response.status_code in (404, 503):
@@ -3419,7 +3467,7 @@ def test_native_encrypted_document_lifecycle(
                     before_restart["attempt_id"]
                 )
                 downgrade_name = name + "_unsigned_downgrade"
-                retained_leases = set((repository / "leases").glob("restore-*"))
+                retained_leases = restore_leases()
                 refused = wait_until(
                     lambda: admit_public_restore(
                         downgrade_name,
@@ -3432,7 +3480,7 @@ def test_native_encrypted_document_lifecycle(
                 )
                 assert refused is not None, (last_admission, cluster.debug_logs())
                 assert "job_id" not in refused
-                assert set((repository / "leases").glob("restore-*")) == retained_leases
+                assert restore_leases() == retained_leases, lease_diagnostics()
                 assert rotated_policy is not None
                 cluster.configure_manifest_verifier(rotated_policy, library)
                 cluster.cold_restart_metadata_voters()
@@ -3524,7 +3572,9 @@ def test_native_encrypted_document_lifecycle(
         pending_job = wait_until(admit_cancelled_restore, timeout_s=40)
         assert pending_job is not None, cluster.debug_logs()
         pending_id = pending_job["job_id"]
-        (cancelled_lease,) = (repository / "leases").glob("restore-*")
+        active_leases = restore_leases()
+        assert len(active_leases) == 1, lease_diagnostics()
+        (cancelled_lease,) = active_leases
         assert (
             json.loads(cancelled_lease.read_bytes())["manifest_sha256"] == source_digest
         )
@@ -3620,15 +3670,13 @@ def test_native_encrypted_document_lifecycle(
                 return None
             return [int(store) for store in scope["pending_store_ids"]]
 
-        # Keep one voter offline across a metadata leader restart. The
-        # surviving leader must recover the retained cleanup obligation.
+        # Keep one voter offline across a catalog worker restart. The
+        # cleanup obligation must survive the loss of its original owner.
         pending_stores = wait_until(unresolved_cancelled_owners, timeout_s=40)
         assert pending_stores is not None and offline_cancel_store in pending_stores, (
             cluster.debug_logs()
         )
-        leader_before_cleanup = cluster.metadata_stable_leader_id(timeout_s=30)
-        assert leader_before_cleanup is not None, cluster.debug_logs()
-        restart_index = leader_before_cleanup - 1
+        restart_index = cluster.wait_for_metadata_work_owner()
         cluster.metadata_procs[restart_index].kill()
         cluster.metadata_procs[restart_index].wait(timeout=10)
         cluster.restart_crashed_node(metadata=True, index=restart_index)

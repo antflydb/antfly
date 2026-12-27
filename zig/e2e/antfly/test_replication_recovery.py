@@ -27,6 +27,7 @@ from helpers import execute_distributed_sql, wait_until
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
+    RECOVERY_INDEX,
     RECOVERY_SCHEMA,
     UPDATED_ROWS,
     assert_recovered_workload,
@@ -44,6 +45,125 @@ from test_catalog_resilience import read_pages
 from test_system_catalog import _committed_sql_catalog_receipt
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+
+
+@backups.both_replication_backends
+def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
+    """Drive DDL through metadata's public listener and read it on a data server."""
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    table = "catalog_dispatch"
+    path = f"/tables/{table}"
+    data_url = cluster.data_api_urls[0] + path
+
+    def catalog():
+        owner = cluster.wait_for_metadata_work_owner()
+        return cluster.metadata_admin_urls[owner] + "/db/v1"
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        created = session.post(catalog() + path, json={"num_shards": 1}, timeout=30)
+        assert created.status_code == 200, created.text
+        table_id = created.json()["table_id"]
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        updated = session.put(
+            catalog() + path + "/schema", json=RECOVERY_SCHEMA, timeout=30
+        )
+        assert updated.status_code == 200, updated.text
+        version = updated.json()["schema"]["version"]
+
+        def migrated():
+            observed = session.get(data_url, timeout=10)
+            observed.raise_for_status()
+            info = observed.json()
+            assert info["table_id"] == table_id
+            return not info.get("migration") and info["schema"]["version"] == version
+
+        assert wait_until(migrated, timeout_s=90), cluster.debug_logs()
+        create_recovery_index(session, catalog(), table)
+        index_path = f"/indexes/{RECOVERY_INDEX}"
+
+        # Metadata is authoritative. A different process may still be
+        # serving the previous projection while its routing watch advances.
+        def observe(path, expected_status):
+            observed = session.get(data_url + path, timeout=15)
+            assert observed.status_code in (200, 404), observed.text
+            return observed.status_code == expected_status
+
+        assert wait_until(lambda: observe(index_path, 200), timeout_s=30), (
+            cluster.debug_logs()
+        )
+        dropped = session.delete(catalog() + path + index_path, timeout=30)
+        assert dropped.status_code == 201, dropped.text
+        assert wait_until(lambda: observe(index_path, 404), timeout_s=30), (
+            cluster.debug_logs()
+        )
+        retired = session.delete(catalog() + path, timeout=30)
+        assert wait_until(lambda: observe("", 404), timeout_s=30), cluster.debug_logs()
+        assert retired.status_code == 204, (retired.text, cluster.debug_logs())
+    cluster.assert_processes_alive()
+
+
+@pytest.fixture
+def records_extension_store(monkeypatch):
+    from test_extensions import RECORDS_PACKAGE_STORE
+
+    monkeypatch.setenv("ANTFLY_EXTENSION_PACKAGE_STORE", str(RECORDS_PACKAGE_STORE))
+
+
+@backups.both_replication_backends
+def test_extension_lifecycle_survives_cold_catalog_quorum(
+    records_extension_store, three_by_three_backup_cluster
+):
+    from test_extensions import (
+        RECORDS_VERSION,
+        _check_response,
+        _exercise_extension_package_routes,
+    )
+
+    cluster = three_by_three_backup_cluster
+    _exercise_extension_package_routes(
+        cluster.data_urls[0],
+        cluster.data_api_urls[0],
+        cluster.backend,
+        cluster.debug_logs,
+    )
+    path = "/extensions/v1/installed/records"
+    with requests.Session() as session:
+
+        def change(index, action, body=None):
+            response = session.request(
+                "PUT" if action == "config" else "POST",
+                cluster.data_urls[index] + path + "/" + action,
+                json=body or {},
+                timeout=15,
+            )
+            return _check_response(response)
+
+        config = '{"retention_days":7}'
+        assert change(1, "config", {"config_json": config})["config_json"] == config
+        assert change(2, "disable")["status"] == "disabled"
+        cluster.restart_cold_majority(metadata=True)
+        enabled = change(0, "enable")
+        assert enabled["status"] == "ready" and enabled["config_json"] == config
+        updated = change(1, "update", {"target_version": RECORDS_VERSION})
+        assert updated["scope"] == enabled["scope"]
+        assert change(2, "drop", {"mode": "cascade"})["dropped"] == "records"
+
+        def removed():
+            installed = _check_response(
+                session.get(
+                    cluster.data_urls[0] + "/extensions/v1/installed", timeout=10
+                )
+            )
+            return all(item["name"] != "records" for item in installed)
+
+        assert wait_until(removed, timeout_s=30), cluster.debug_logs()
+    cluster.restart_crashed_node(metadata=True, index=0)
+    cluster.assert_processes_alive()
 
 
 @backups._replication_backends(auth_enabled=True)

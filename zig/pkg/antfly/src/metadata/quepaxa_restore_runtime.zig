@@ -78,7 +78,7 @@ pub fn Runtime(comptime Group: type) type {
             const router = self.router.routerWithProjectionWork(projectionWorkRoute);
             const executor = self.executor.executor();
             self.reads = ReadSource.init(root, catalog, @import("../raft/read_gate.zig").alreadyReadSafeBarrier(), router, executor);
-            self.writes = WriteSource.init(root, catalog, router, executor);
+            self.writes = WriteSource.initRoutedOnly(root, catalog, router, executor);
             _ = self.reads.withBackendRuntime(runtime);
             _ = self.writes.withBackendRuntime(runtime);
             _ = self.reads.withInternalServiceAuth(base.internal_service_secret, base.internal_service_issuer);
@@ -207,7 +207,7 @@ pub fn Runtime(comptime Group: type) type {
 
         fn register(ptr: *anyopaque, server: *@import("httpx").Server) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            try kernel.registerRestoreRoutes(&self.handler, server);
+            try self.handler.registerGeneratedRoutesWithoutProbes(server, true);
         }
 
         fn update(ptr: *anyopaque, token: ?WorkToken) !void {

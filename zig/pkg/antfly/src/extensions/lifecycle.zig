@@ -52,6 +52,8 @@ fn proposeCatalogMutation(service: anytype, command: metadata_storage.Transition
         .pointer => |pointer| pointer.child,
         else => ServiceType,
     };
+    if (@hasDecl(ServiceDeclType, "commitExtensionMutation"))
+        return service.commitExtensionMutation(command);
     if (@hasDecl(ServiceDeclType, "proposeTransitionCommandWithReceipt") and
         @hasDecl(ServiceDeclType, "waitForTransitionApplied"))
     {
@@ -63,10 +65,23 @@ fn proposeCatalogMutation(service: anytype, command: metadata_storage.Transition
     try service.proposeTransitionCommand(command);
 }
 
+// Keep the proof returned by the backend through preflight and admission.
+// A Raft proof includes its term. A conditional catalog session binds a
+// decoder version to its own certified cut.
+fn Readiness(comptime Service: type) type {
+    const S = switch (@typeInfo(Service)) {
+        .pointer => |pointer| pointer.child,
+        else => Service,
+    };
+    if (!@hasDecl(S, "ensureTableTopologyProtocolReadyWithContext")) return void;
+    const Result = @typeInfo(@TypeOf(S.ensureTableTopologyProtocolReadyWithContext)).@"fn".return_type.?;
+    return @typeInfo(Result).error_union.payload;
+}
+
 fn probeLifecycleProtocolReadiness(
     service: anytype,
     required: bool,
-) !?metadata_service.TableTopologyProtocolReadiness {
+) !?Readiness(@TypeOf(service)) {
     const ServiceType = @TypeOf(service);
     const ServiceDeclType = switch (@typeInfo(ServiceType)) {
         .pointer => |pointer| pointer.child,
@@ -84,7 +99,7 @@ fn probeLifecycleProtocolReadiness(
 
 fn validateLifecycleProtocolReadiness(
     service: anytype,
-    readiness: ?metadata_service.TableTopologyProtocolReadiness,
+    readiness: ?Readiness(@TypeOf(service)),
 ) !void {
     const expected = readiness orelse return;
     const ServiceType = @TypeOf(service);
@@ -99,8 +114,8 @@ fn validateLifecycleProtocolReadiness(
 fn lifecycleMutationReadiness(
     service: anytype,
     table_precondition_count: usize,
-    readiness: ?metadata_service.TableTopologyProtocolReadiness,
-) !?metadata_service.TableTopologyProtocolReadiness {
+    readiness: ?Readiness(@TypeOf(service)),
+) !?Readiness(@TypeOf(service)) {
     if (table_precondition_count == 0) return null;
     if (readiness) |ready| return ready;
     const ServiceType = @TypeOf(service);
@@ -247,7 +262,7 @@ fn verifyLifecycleProjection(
 
 fn proposeLifecycleMutation(
     service: anytype,
-    readiness: ?metadata_service.TableTopologyProtocolReadiness,
+    readiness: ?Readiness(@TypeOf(service)),
     delta: metadata_storage.ExtensionLifecycleDelta,
 ) !void {
     // The remote probe intentionally runs outside the catalog lane. Fence its
@@ -431,7 +446,7 @@ pub fn installOnServiceWithIo(
     extension_name: []const u8,
     request: extension_domain.InstallExtensionRequest,
 ) !extension_domain.InstalledExtension {
-    var protocol_readiness: ?metadata_service.TableTopologyProtocolReadiness = null;
+    var protocol_readiness: ?Readiness(@TypeOf(service)) = null;
     while (true) {
         return installOnServiceAttempt(
             service,
@@ -459,7 +474,7 @@ fn installOnServiceAttempt(
     io: std.Io,
     extension_name: []const u8,
     request: extension_domain.InstallExtensionRequest,
-    protocol_readiness: ?metadata_service.TableTopologyProtocolReadiness,
+    protocol_readiness: ?Readiness(@TypeOf(service)),
 ) !extension_domain.InstalledExtension {
     const catalog_locked = lockCatalogMutation(service);
     defer unlockCatalogMutation(service, catalog_locked);
@@ -506,7 +521,7 @@ pub fn updateOnService(
     extension_name: []const u8,
     request: extension_domain.UpdateExtensionRequest,
 ) !extension_domain.InstalledExtension {
-    var protocol_readiness: ?metadata_service.TableTopologyProtocolReadiness = null;
+    var protocol_readiness: ?Readiness(@TypeOf(service)) = null;
     while (true) {
         return updateOnServiceAttempt(
             service,
@@ -529,7 +544,7 @@ fn updateOnServiceAttempt(
     alloc: std.mem.Allocator,
     extension_name: []const u8,
     request: extension_domain.UpdateExtensionRequest,
-    protocol_readiness: ?metadata_service.TableTopologyProtocolReadiness,
+    protocol_readiness: ?Readiness(@TypeOf(service)),
 ) !extension_domain.InstalledExtension {
     const catalog_locked = lockCatalogMutation(service);
     defer unlockCatalogMutation(service, catalog_locked);
@@ -585,7 +600,7 @@ pub fn dropOnService(
     extension_name: []const u8,
     request: extension_domain.DropExtensionRequest,
 ) !void {
-    var protocol_readiness: ?metadata_service.TableTopologyProtocolReadiness = null;
+    var protocol_readiness: ?Readiness(@TypeOf(service)) = null;
     while (true) {
         return dropOnServiceAttempt(
             service,
@@ -608,7 +623,7 @@ fn dropOnServiceAttempt(
     alloc: std.mem.Allocator,
     extension_name: []const u8,
     request: extension_domain.DropExtensionRequest,
-    protocol_readiness: ?metadata_service.TableTopologyProtocolReadiness,
+    protocol_readiness: ?Readiness(@TypeOf(service)),
 ) !void {
     const catalog_locked = lockCatalogMutation(service);
     defer unlockCatalogMutation(service, catalog_locked);

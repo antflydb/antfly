@@ -58,7 +58,9 @@ pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecor
 /// Catalog commands that require a dedicated, membership-scoped activation
 /// above the ordinary QuePaxa topology profile.
 pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionCommand) !?u16 {
-    if (try @import("catalog_lifecycle.zig").decoder(a, command)) |version| return version;
+    const lifecycle = @import("catalog_lifecycle.zig");
+    if (try lifecycle.nativeRestoreJobDecoder(a, command)) |version| return version;
+    if (try lifecycle.decoder(a, command)) |version| return version;
     const document_views = topology_protocol.sql_document_view_indexes_version;
     return switch (command) {
         .apply_transaction_sessions => topology_protocol.transaction_sessions_version,
@@ -1120,6 +1122,12 @@ pub fn Group(comptime Peer: type) type {
                 .remove_job_state_if_matches => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
                 .apply_schema_validation => |bytes| if (!owns_work and
                     try @import("schema_validation/ledger.zig").requiresCoordinatorAuthority(self.peer.alloc, bytes)) return error.NotLeader,
+                .create_restore_job,
+                .upsert_restore_job,
+                .create_restore_job_with_staging,
+                .remove_restore_job,
+                .remove_restore_jobs,
+                .remove_restore_job_if_matches,
                 .publish_native_replication_bootstrap,
                 .upsert_replication_source_status,
                 .claim_replication_source_cutover,

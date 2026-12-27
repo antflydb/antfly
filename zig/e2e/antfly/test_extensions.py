@@ -604,8 +604,16 @@ def test_extension_table_binding_rejects_rename_and_name_reuse(
 
 
 def _assert_extension_package_routes(extension_server: _ExtensionProcess) -> None:
+    _exercise_extension_package_routes(
+        extension_server.url,
+        extension_server.api_url,
+        extension_server.mode,
+        extension_server.debug_logs,
+    )
+
+
+def _exercise_extension_package_routes(base_url, api_url, mode, debug_logs):
     session = requests.Session()
-    base_url = extension_server.url
 
     root = _check_response(session.get(f"{base_url}/extensions/v1", timeout=10))
     assert root == {
@@ -622,9 +630,7 @@ def _assert_extension_package_routes(extension_server: _ExtensionProcess) -> Non
         return None
 
     packages = wait_until(projected_packages, timeout_s=10.0, interval_s=0.25)
-    assert packages is not None, (
-        f"records package was not projected\n{extension_server.debug_logs()}"
-    )
+    assert packages is not None, f"records package was not projected\n{debug_logs()}"
     records_package = next(
         package for package in packages if package["name"] == "records"
     )
@@ -653,10 +659,10 @@ def _assert_extension_package_routes(extension_server: _ExtensionProcess) -> Non
         extension.get("name") != "records" for extension in installed_after_dry_run
     )
 
-    table_name = f"records_records_{extension_server.mode}"
+    table_name = f"records_records_{mode}"
     created_table = _check_response(
         session.post(
-            f"{extension_server.api_url}/tables/{table_name}",
+            f"{api_url}/tables/{table_name}",
             json={"num_shards": 1},
             timeout=30,
         )

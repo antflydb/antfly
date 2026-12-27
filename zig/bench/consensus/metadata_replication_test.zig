@@ -1511,6 +1511,63 @@ test "QuePaxa HTTP restore audience activation requires every catalog voter" {
     try antfly.metadata.quepaxa_catalog_http.ensureRestoreAdmissionReady(&mounted);
 }
 
+test "QuePaxa HTTP native restore admission fences the worker and pins signed manifest policy across retries" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const topology = antfly.metadata.topology_protocol;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/native-restore-jobs", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const owner = try mounted.claimWork(0);
+    const jobs = antfly.metadata.quepaxa_restore_jobs.Store(@TypeOf(mounted)).persistence(&mounted);
+    const encode = struct {
+        fn job(alloc: std.mem.Allocator, id: u64, signed: bool) ![]u8 {
+            var binding = antfly.public_api.restore_jobs.NativeBackupBinding{
+                .source = .{ .table_id = 12, .manifest_sha256 = @splat(2) },
+                .destination_policy_id = @splat(3),
+            };
+            if (signed) binding.manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) };
+            return std.json.Stringify.valueAlloc(alloc, .{ .format_version = binding.formatVersion(), .job_id = id, .scope = "table", .table_name = "target", .source_kind = "native_encrypted_table", .phase = "queued", .native_backup = binding }, .{});
+        }
+    }.job;
+    const key = "\x00\x00__api_restore_jobs__:0000000000000001";
+    const next = "\x00\x00__api_restore_jobs__:0000000000000002";
+    const fresh = "\x00\x00__api_restore_jobs__:0000000000000003";
+    const first_job = try encode(tmp, 1, false);
+    const signed_job = try encode(tmp, 2, true);
+    try std.testing.expectError(error.NotLeader, mounted.proposeAfter(try mounted.readCut(), 19, .{ .create_restore_job = .{ .key = key, .value = first_job } }));
+    try std.testing.expectError(error.NotLeader, jobs.create(tmp, key, first_job, owner.generation + 1));
+    for (&cluster.peers, 0..) |*peer, i| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = if (i == 2) topology.signed_native_backup_restore_version else topology.current_version;
+    }
+    try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, first_job, owner.generation));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, jobs.create(tmp, next, signed_job, owner.generation));
+    try std.testing.expectEqual(null, try jobs.get(tmp, next));
+    try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
+    {
+        const last = &cluster.peers[2];
+        last.mutex.lockUncancelable(last.io);
+        defer last.mutex.unlock(last.io);
+        last.config.decoder_version = topology.current_version;
+    }
+    try std.testing.expectEqualStrings(signed_job, try jobs.create(tmp, next, signed_job, owner.generation));
+    try std.testing.expect(try store.nativeRestoreManifestRequired(group));
+    try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, first_job, owner.generation));
+    try std.testing.expectError(error.NativeRestoreManifestRequired, jobs.create(tmp, fresh, try encode(tmp, 3, false), owner.generation));
+    try std.testing.expectEqual(null, try jobs.get(tmp, fresh));
+}
+
 test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from every voter" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -1781,6 +1838,75 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     const intents = try store.listShardPlacementIntents(a, group, shard);
     defer store.freePlacementIntents(a, intents);
     try std.testing.expectEqual(@as(usize, 0), intents.len);
+}
+
+test "QuePaxa HTTP restore progress shares validation, application and removal with the catalog service" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const group = 67;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const admin = adapter.adminSource(&mounted);
+    try std.testing.expect(admin.vtable.restore_table_with_context != null);
+    const first: antfly.metadata.RestoreProgressRecord = .{
+        .table_id = 7,
+        .node_id = 2,
+        .group_id = 71,
+        .backup_id = "original",
+        .artifact_backup_id = "attempt-1",
+        .location = "file:///backups",
+        .phase = "mounted",
+    };
+    var second = first;
+    second.node_id = 3;
+    _ = try mounted.waitForApplied(try mounted.propose(40, .{ .upsert_table = .{ .table_id = 7, .name = "restoring" } }));
+    _ = try mounted.waitForApplied(try mounted.propose(41, .{ .upsert_range = .{
+        .table_id = 7,
+        .group_id = 71,
+        .range_id = 71,
+        .start_key = "",
+        .restore_backup_id = first.backup_id,
+        .restore_location = first.location,
+        .restore_artifact_backup_id = first.artifact_backup_id,
+    } }));
+    const before = try mounted.readCut();
+    try std.testing.expectError(error.InvalidRestoreProgressRequest, admin.syncRestoreProgress(a, .{}, .{ .upserts = &.{ first, first } }));
+    try std.testing.expectError(error.InvalidRestoreProgressRequest, admin.syncRestoreProgress(a, .{}, .{ .upserts = &.{first}, .removals = &.{first.identity()} }));
+    try std.testing.expectError(error.DeadlineExceeded, admin.syncRestoreProgress(a, .{ .deadline_ns = 0 }, .{ .upserts = &.{first} }));
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+
+    try admin.syncRestoreProgress(a, .{}, .{ .upserts = &.{first} });
+    try admin.syncRestoreProgress(a, .{}, .{ .upserts = &.{second}, .removals = &.{first.identity()} });
+    var stale = second;
+    stale.artifact_backup_id = "attempt-0";
+    try admin.syncRestoreProgress(a, .{}, .{ .upserts = &.{stale} });
+    const rows = try store.listRestoreProgress(a, group);
+    defer store.freeRestoreProgress(a, rows);
+    // A cleanup without an artifact incarnation must not remove live
+    // progress. Nor can a delayed observation replace the new artifact.
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualDeep(first, rows[0]);
+    try std.testing.expectEqualDeep(second, rows[1]);
+    _ = try mounted.waitForApplied(try mounted.propose(42, .{ .upsert_range = .{
+        .table_id = 7,
+        .group_id = 71,
+        .range_id = 71,
+        .start_key = "",
+    } }));
+    try admin.syncRestoreProgress(a, .{}, .{ .removals = &.{first.identity()} });
+    try admin.syncRestoreProgress(a, .{}, .{ .removals = &.{second.identity()} });
+    const after = try store.listRestoreProgress(a, group);
+    defer store.freeRestoreProgress(a, after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
 }
 
 test "QuePaxa HTTP retirement retry fences delayed failures and requires every decoder" {
@@ -3720,8 +3846,8 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const first_jobs = RestoreJobs.persistence(&first);
     const second_jobs = RestoreJobs.persistence(&second);
     const key = "\x00\x00__api_restore_jobs__:000000000000002a";
-    const queued = "{\"job_id\":42,\"phase\":\"queued\"}";
-    const running = "{\"job_id\":42,\"phase\":\"running\"}";
+    const queued = "{\"format_version\":6,\"job_id\":42,\"phase\":\"queued\"}";
+    const running = "{\"format_version\":6,\"job_id\":42,\"phase\":\"running\"}";
     try std.testing.expectEqualStrings(queued, try first_jobs.create(tmp, key, queued, initial.generation));
     const feed_table: antfly.metadata.TableRecord = .{ .table_id = 8, .name = "feed_source" };
     const table_receipt = try first.propose(2, .{ .upsert_table = feed_table });

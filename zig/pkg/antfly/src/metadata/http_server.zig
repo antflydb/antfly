@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const table_mutations = @import("table_definition_mutations.zig");
 const store_report_baseline = @import("store_report_baseline.zig");
 const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
@@ -34,7 +35,6 @@ const table_operations = @import("table_operations.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const raft_mutation_forwarding = @import("../api/raft_mutation_forwarding.zig");
 const extension_domain = @import("../extensions/mod.zig");
-const extension_lifecycle = @import("../extensions/lifecycle.zig");
 const extension_table_ownership = @import("../extensions/table_ownership.zig");
 const metadata_table_manager = @import("table_manager.zig");
 const metadata_table_workflow = @import("table_workflow.zig");
@@ -455,20 +455,12 @@ pub const AdminSource = struct {
         report_store_status: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, report: metadata_table_manager.StoreStatusReport) anyerror!void = null,
         upsert_schema_progress_batch: ?*const fn (ptr: *anyopaque, context: operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) anyerror!void = null,
         upsert_schema_progress: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.SchemaProgressRecord) anyerror!void = null,
-        upsert_restore_progress: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.RestoreProgressRecord) anyerror!void = null,
-        remove_restore_progress: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, identity: metadata_table_manager.RestoreProgressIdentity) anyerror!void = null,
-        sync_restore_progress: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, sync: metadata_table_manager.RestoreProgressSync) anyerror!void = null,
+        sync_restore_progress: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, sync: metadata_table_manager.RestoreProgressSync) anyerror!void = null,
         trigger_reallocate: ?*const fn (ptr: *anyopaque) anyerror!void = null,
         request_split: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: SplitRequest) anyerror!void = null,
         request_merge: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: MergeRequest) anyerror!void = null,
         reseed_replication_source_exact_cutover: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, source_ordinal: u32) anyerror!ReseedExactCutoverResult = null,
-        install_extension: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.InstallExtensionRequest) anyerror!extension_domain.InstalledExtension = null,
-        update_extension: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.UpdateExtensionRequest) anyerror!extension_domain.InstalledExtension = null,
-        drop_extension: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.DropExtensionRequest) anyerror!void = null,
-        enable_extension: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) anyerror!extension_domain.InstalledExtension = null,
-        disable_extension: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) anyerror!extension_domain.InstalledExtension = null,
-        configure_extension: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.ConfigureExtensionRequest) anyerror!extension_domain.InstalledExtension = null,
-        restore_extensions: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, installed: []const extension_domain.InstalledExtension, members: []const extension_domain.ExtensionMember, dependencies: []const extension_domain.ExtensionDependency) anyerror!void = null,
+        extension_mutation: ?extension_operations.Submit = null,
         record_json_response_allocation: ?*const fn (ptr: *anyopaque, bytes: usize) void = null,
     };
 
@@ -739,19 +731,9 @@ pub const AdminSource = struct {
         return try fn_ptr(self.ptr, alloc, record);
     }
 
-    pub fn upsertRestoreProgress(self: AdminSource, alloc: std.mem.Allocator, record: metadata_table_manager.RestoreProgressRecord) !void {
-        const fn_ptr = self.vtable.upsert_restore_progress orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, record);
-    }
-
-    pub fn removeRestoreProgress(self: AdminSource, alloc: std.mem.Allocator, identity: metadata_table_manager.RestoreProgressIdentity) !void {
-        const fn_ptr = self.vtable.remove_restore_progress orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, identity);
-    }
-
-    pub fn syncRestoreProgress(self: AdminSource, alloc: std.mem.Allocator, sync: metadata_table_manager.RestoreProgressSync) !void {
+    pub fn syncRestoreProgress(self: AdminSource, alloc: std.mem.Allocator, request: operation.RequestContext, sync: metadata_table_manager.RestoreProgressSync) !void {
         const fn_ptr = self.vtable.sync_restore_progress orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, sync);
+        return try fn_ptr(self.ptr, alloc, request, sync);
     }
 
     pub fn triggerReallocate(self: AdminSource) !void {
@@ -774,50 +756,54 @@ pub const AdminSource = struct {
         return try fn_ptr(self.ptr, alloc, table_name, source_ordinal);
     }
 
-    pub fn installExtension(self: AdminSource, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.InstallExtensionRequest) !extension_domain.InstalledExtension {
-        const fn_ptr = self.vtable.install_extension orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, name, req);
-    }
-
-    pub fn updateExtension(self: AdminSource, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.UpdateExtensionRequest) !extension_domain.InstalledExtension {
-        const fn_ptr = self.vtable.update_extension orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, name, req);
-    }
-
-    pub fn dropExtension(self: AdminSource, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.DropExtensionRequest) !void {
-        const fn_ptr = self.vtable.drop_extension orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, name, req);
-    }
-
-    pub fn enableExtension(self: AdminSource, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const fn_ptr = self.vtable.enable_extension orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, name);
-    }
-
-    pub fn disableExtension(self: AdminSource, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const fn_ptr = self.vtable.disable_extension orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, name);
-    }
-
-    pub fn configureExtension(self: AdminSource, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.ConfigureExtensionRequest) !extension_domain.InstalledExtension {
-        const fn_ptr = self.vtable.configure_extension orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, name, req);
-    }
-
-    pub fn restoreExtensions(
-        self: AdminSource,
-        alloc: std.mem.Allocator,
-        installed: []const extension_domain.InstalledExtension,
-        members: []const extension_domain.ExtensionMember,
-        dependencies: []const extension_domain.ExtensionDependency,
-    ) !void {
-        const fn_ptr = self.vtable.restore_extensions orelse return error.UnsupportedOperation;
-        return try fn_ptr(self.ptr, alloc, installed, members, dependencies);
-    }
-
     pub fn recordJsonResponseAllocation(self: AdminSource, bytes: usize) void {
         const fn_ptr = self.vtable.record_json_response_allocation orelse return;
         fn_ptr(self.ptr, bytes);
+    }
+
+    /// Bind shared application handlers once. host contains the operations
+    /// that depend on how this service observes or advances its projection.
+    pub fn withCatalogSession(comptime Session: type, comptime host: VTable) VTable {
+        const Call = @import("catalog_session.zig").PublicCall(Session);
+        const Binding = struct {
+            fn restoreTable(
+                ptr: *anyopaque,
+                alloc: std.mem.Allocator,
+                table_name: []const u8,
+                location_uri: []const u8,
+                connection: []const u8,
+                artifact_backup_id: []const u8,
+                manifest: *const backups_api.TableBackupManifest,
+            ) !void {
+                return @This().restoreTableWithContext(ptr, alloc, .{}, table_name, location_uri, connection, artifact_backup_id, manifest);
+            }
+
+            fn restoreTableWithContext(
+                ptr: *anyopaque,
+                alloc: std.mem.Allocator,
+                request: operation.RequestContext,
+                table_name: []const u8,
+                location_uri: []const u8,
+                connection: []const u8,
+                artifact_backup_id: []const u8,
+                manifest: *const backups_api.TableBackupManifest,
+            ) !void {
+                return Call.invoke(ptr, request, table_mutations.persistRestoreTableIntent, .{ alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest });
+            }
+
+            fn progress(ptr: *anyopaque, _: std.mem.Allocator, request: operation.RequestContext, sync: metadata_table_manager.RestoreProgressSync) !void {
+                // A batch may have applied a prefix. Only the session can
+                // decide whether to retry the current entry.
+                var call = Call.init(ptr, request);
+                return service.syncRestoreProgressWithContext(call.servicePtr(), request, sync);
+            }
+        };
+        var methods = host;
+        methods.restore_table = Binding.restoreTable;
+        methods.restore_table_with_context = Binding.restoreTableWithContext;
+        methods.sync_restore_progress = Binding.progress;
+        methods.extension_mutation = extension_operations.forService(Session);
+        return methods;
     }
 
     pub fn fromMetadataService(svc: *service.MetadataService) AdminSource {
@@ -825,15 +811,15 @@ pub const AdminSource = struct {
             .ptr = svc,
             .source_scopes = @import("../api/source_scope_metadata.zig").Port.fromService(svc),
             .changefeeds = @import("../api/changefeed_metadata.zig").Port.fromService(svc),
-            .vtable = &.{
-                .system_catalog = comptime systemCatalogServiceCall(service.MetadataService),
-                .catalog_identity = comptime systemCatalogIdentityCall(service.MetadataService),
+            .vtable = &comptime withCatalogSession(service.MetadataService, .{
+                .system_catalog = systemCatalogServiceCall(service.MetadataService),
+                .catalog_identity = systemCatalogIdentityCall(service.MetadataService),
                 .head = metadataServiceHead,
                 .linearizable_head = metadataServiceLinearizableHead,
-                .ensure_store_root_readiness = comptime storeRootReadinessCall(service.MetadataService),
-                .ensure_store_root_signing_readiness = comptime storeDecoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").store_root_signing_decoder_version),
-                .ensure_schema_reader_readiness = comptime schemaReaderReadinessCall(service.MetadataService),
-                .ensure_graph_publication_journal_readiness = comptime decoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
+                .ensure_store_root_readiness = storeRootReadinessCall(service.MetadataService),
+                .ensure_store_root_signing_readiness = storeDecoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").store_root_signing_decoder_version),
+                .ensure_schema_reader_readiness = schemaReaderReadinessCall(service.MetadataService),
+                .ensure_graph_publication_journal_readiness = decoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
                 .linearizable_snapshot = metadataServiceLinearizableSnapshot,
                 .runtime_topology = metadataServiceRuntimeTopology,
                 .status = metadataServiceStatus,
@@ -861,8 +847,6 @@ pub const AdminSource = struct {
                 .create_table_with_context = metadataServiceCreateTableWithContext,
                 .replace_table_definition = metadataServiceReplaceTableDefinition,
                 .replace_table_definition_stamped = metadataServiceReplaceTableDefinitionStamped,
-                .restore_table = metadataServiceRestoreTable,
-                .restore_table_with_context = metadataServiceRestoreTableWithContext,
                 .drop_table = metadataServiceDropTable,
                 .drop_table_with_context = metadataServiceDropTableWithContext,
                 .drop_table_exact_with_context = metadataServiceDropTableExactWithContext,
@@ -880,22 +864,12 @@ pub const AdminSource = struct {
                 .report_store_status = metadataServiceReportStoreStatus,
                 .upsert_schema_progress = metadataServiceUpsertSchemaProgress,
                 .upsert_schema_progress_batch = metadataServiceUpsertSchemaProgressBatch,
-                .upsert_restore_progress = metadataServiceUpsertRestoreProgress,
-                .remove_restore_progress = metadataServiceRemoveRestoreProgress,
-                .sync_restore_progress = metadataServiceSyncRestoreProgress,
                 .trigger_reallocate = metadataServiceTriggerReallocate,
                 .request_split = metadataServiceRequestSplit,
                 .request_merge = metadataServiceRequestMerge,
                 .reseed_replication_source_exact_cutover = metadataServiceReseedReplicationSourceExactCutover,
-                .install_extension = metadataServiceInstallExtension,
-                .update_extension = metadataServiceUpdateExtension,
-                .drop_extension = metadataServiceDropExtension,
-                .enable_extension = metadataServiceEnableExtension,
-                .disable_extension = metadataServiceDisableExtension,
-                .configure_extension = metadataServiceConfigureExtension,
-                .restore_extensions = metadataServiceRestoreExtensions,
                 .record_json_response_allocation = metadataServiceRecordJsonResponseAllocation,
-            },
+            }),
         };
     }
 
@@ -904,15 +878,15 @@ pub const AdminSource = struct {
             .ptr = svc,
             .source_scopes = @import("../api/source_scope_metadata.zig").Port.fromService(svc),
             .changefeeds = @import("../api/changefeed_metadata.zig").Port.fromService(svc),
-            .vtable = &.{
-                .system_catalog = comptime systemCatalogServiceCall(service.MetadataHttpService),
-                .catalog_identity = comptime systemCatalogIdentityCall(service.MetadataHttpService),
+            .vtable = &comptime withCatalogSession(service.MetadataHttpService, .{
+                .system_catalog = systemCatalogServiceCall(service.MetadataHttpService),
+                .catalog_identity = systemCatalogIdentityCall(service.MetadataHttpService),
                 .head = metadataHttpServiceHead,
                 .linearizable_head = metadataHttpServiceLinearizableHead,
-                .ensure_store_root_readiness = comptime storeRootReadinessCall(service.MetadataHttpService),
-                .ensure_store_root_signing_readiness = comptime storeDecoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").store_root_signing_decoder_version),
-                .ensure_schema_reader_readiness = comptime schemaReaderReadinessCall(service.MetadataHttpService),
-                .ensure_graph_publication_journal_readiness = comptime decoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
+                .ensure_store_root_readiness = storeRootReadinessCall(service.MetadataHttpService),
+                .ensure_store_root_signing_readiness = storeDecoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").store_root_signing_decoder_version),
+                .ensure_schema_reader_readiness = schemaReaderReadinessCall(service.MetadataHttpService),
+                .ensure_graph_publication_journal_readiness = decoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
                 .linearizable_snapshot = metadataHttpServiceLinearizableSnapshot,
                 .runtime_topology = metadataHttpServiceRuntimeTopology,
                 .status = metadataHttpServiceStatus,
@@ -943,8 +917,6 @@ pub const AdminSource = struct {
                 .create_table_with_context = metadataHttpServiceCreateTableWithContext,
                 .replace_table_definition = metadataHttpServiceReplaceTableDefinition,
                 .replace_table_definition_stamped = metadataHttpServiceReplaceTableDefinitionStamped,
-                .restore_table = metadataHttpServiceRestoreTable,
-                .restore_table_with_context = metadataHttpServiceRestoreTableWithContext,
                 .drop_table = metadataHttpServiceDropTable,
                 .drop_table_with_context = metadataHttpServiceDropTableWithContext,
                 .drop_table_exact_with_context = metadataHttpServiceDropTableExactWithContext,
@@ -965,22 +937,12 @@ pub const AdminSource = struct {
                 .report_store_update = metadataHttpServiceReportStoreUpdate,
                 .upsert_schema_progress = metadataHttpServiceUpsertSchemaProgress,
                 .upsert_schema_progress_batch = metadataHttpServiceUpsertSchemaProgressBatch,
-                .upsert_restore_progress = metadataHttpServiceUpsertRestoreProgress,
-                .remove_restore_progress = metadataHttpServiceRemoveRestoreProgress,
-                .sync_restore_progress = metadataHttpServiceSyncRestoreProgress,
                 .trigger_reallocate = metadataHttpServiceTriggerReallocate,
                 .request_split = metadataHttpServiceRequestSplit,
                 .request_merge = metadataHttpServiceRequestMerge,
                 .reseed_replication_source_exact_cutover = metadataHttpServiceReseedReplicationSourceExactCutover,
-                .install_extension = metadataHttpServiceInstallExtension,
-                .update_extension = metadataHttpServiceUpdateExtension,
-                .drop_extension = metadataHttpServiceDropExtension,
-                .enable_extension = metadataHttpServiceEnableExtension,
-                .disable_extension = metadataHttpServiceDisableExtension,
-                .configure_extension = metadataHttpServiceConfigureExtension,
-                .restore_extensions = metadataHttpServiceRestoreExtensions,
                 .record_json_response_allocation = metadataHttpServiceRecordJsonResponseAllocation,
-            },
+            }),
         };
     }
 
@@ -1309,26 +1271,7 @@ pub const AdminSource = struct {
         _ = try replaceTableDefinitionOnServiceStamped(svc, expected, replacement);
     }
 
-    pub fn replaceTableDefinitionOnServiceStamped(
-        svc: anytype,
-        expected: metadata_table_manager.TableRecord,
-        replacement: metadata_table_manager.TableRecord,
-    ) !metadata_api.CatalogMutationStamp {
-        if (try service.admitPrivacyProgressOnService(svc, expected, replacement))
-            return svc.replaceTableDefinitionStamped(expected, replacement);
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        try service.validateCurrentTableDefinitionOnService(svc, &snapshot, expected, replacement);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(std.heap.page_allocator, replacement.indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(std.heap.page_allocator, replacement.indexes_json);
-        if (try extension_table_ownership.definitionMutationTouchesOwnedState(
-            std.heap.page_allocator,
-            &snapshot,
-            expected,
-            replacement,
-        )) return error.ExtensionOwnedObject;
-        return try svc.replaceTableDefinitionStamped(expected, replacement);
-    }
+    pub const replaceTableDefinitionOnServiceStamped = table_mutations.replaceStamped;
 
     fn metadataServiceCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) !void {
         return metadataServiceCreateTableWithContext(ptr, alloc, .{}, table_name, req);
@@ -1352,33 +1295,6 @@ pub const AdminSource = struct {
         return stamp;
     }
 
-    fn metadataServiceRestoreTable(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        location_uri: []const u8,
-        connection: []const u8,
-        artifact_backup_id: []const u8,
-        manifest: *const backups_api.TableBackupManifest,
-    ) !void {
-        return metadataServiceRestoreTableWithContext(ptr, alloc, .{}, table_name, location_uri, connection, artifact_backup_id, manifest);
-    }
-
-    fn metadataServiceRestoreTableWithContext(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        request: operation.RequestContext,
-        table_name: []const u8,
-        location_uri: []const u8,
-        connection: []const u8,
-        artifact_backup_id: []const u8,
-        manifest: *const backups_api.TableBackupManifest,
-    ) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try persistRestoreTableIntent(svc, alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest);
-        try flushMetadataServiceMutation(svc);
-    }
-
     fn metadataServiceDropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) !void {
         return metadataServiceDropTableWithContext(ptr, alloc, .{}, table_name);
     }
@@ -1393,45 +1309,7 @@ pub const AdminSource = struct {
         return try table_topology_mutations.drop(svc, alloc, request, table_name);
     }
 
-    pub fn mutateSchemaOnService(
-        svc: anytype,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        mode: tables_api.SchemaMutationMode,
-        body: []const u8,
-        expected_version: ?u32,
-    ) !tables_api.SchemaMutationResult {
-        // Unconditional mutations retry a generation race against the newest
-        // authoritative document. Conditional mutations must surface the race
-        // to the caller instead of silently changing their precondition.
-        const max_attempts = 8;
-        for (0..max_attempts) |attempt| {
-            var snapshot = try svc.adminSnapshot();
-            defer svc.freeAdminSnapshot(&snapshot);
-            const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-            if (extensionOwnsTableShape(&snapshot, table_name)) return error.ExtensionOwnedObject;
-            if (expected_version) |expected| {
-                if (try tables_api.schemaVersion(table.schema_json) != expected)
-                    return error.SchemaVersionChanged;
-            }
-
-            const updated = try tables_api.applySchemaMutationRecord(alloc, table, mode, body);
-            defer metadata_table_manager.freeTable(alloc, updated);
-            svc.replaceTableDefinition(table.*, updated) catch |err| switch (err) {
-                error.MetadataMutationNotApplied => if (attempt + 1 < max_attempts) continue else return err,
-                error.TableGenerationChanged => {
-                    if (expected_version != null) return error.SchemaVersionChanged;
-                    continue;
-                },
-                else => return err,
-            };
-            return .{
-                .version = try tables_api.schemaVersion(updated.schema_json),
-                .schema_json = try alloc.dupe(u8, updated.schema_json),
-            };
-        }
-        return error.TableGenerationChanged;
-    }
+    pub const mutateSchemaOnService = table_mutations.mutateSchema;
 
     fn metadataServiceUpdateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) !void {
         var result = try metadataServiceMutateSchema(ptr, alloc, table_name, .replace, schema_json, null);
@@ -1449,29 +1327,7 @@ pub const AdminSource = struct {
         return result;
     }
 
-    pub fn mutateIndexOnService(
-        svc: anytype,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        index_name: []const u8,
-        index_json: ?[]const u8,
-    ) !void {
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
-
-        const indexes_json = if (index_json) |definition|
-            try indexes_api.addIndexToTableIndexesJson(alloc, table.indexes_json, index_name, definition)
-        else
-            (try indexes_api.removeIndexFromTableIndexesJson(alloc, table.indexes_json, index_name)) orelse return error.IndexNotFound;
-        defer alloc.free(indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-        var replacement = table.*;
-        replacement.indexes_json = indexes_json;
-        try svc.replaceTableDefinition(table.*, replacement);
-    }
+    pub const mutateIndexOnService = table_mutations.mutateIndex;
 
     fn metadataServiceCreateIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
@@ -1485,22 +1341,7 @@ pub const AdminSource = struct {
         try flushMetadataServiceMutation(svc);
     }
 
-    pub fn mutateArtifactEnrichmentOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: ?[]const u8) !void {
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsEnrichment(&snapshot, table_name, enrichment_name)) return error.ExtensionOwnedObject;
-        const indexes = if (enrichment_json) |definition|
-            try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, enrichment_name, definition)
-        else
-            (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, enrichment_name)) orelse return error.EnrichmentNotFound;
-        defer alloc.free(indexes);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes);
-        var updated = table.*;
-        updated.indexes_json = indexes;
-        try svc.replaceTableDefinition(table.*, updated);
-    }
+    pub const mutateArtifactEnrichmentOnService = table_mutations.mutateArtifactEnrichment;
 
     fn metadataServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
@@ -1562,23 +1403,6 @@ pub const AdminSource = struct {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.upsertSchemaProgress(record);
         try flushMetadataServiceMutation(svc);
-    }
-
-    fn metadataServiceUpsertRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, record: metadata_table_manager.RestoreProgressRecord) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try svc.upsertRestoreProgress(record);
-        try flushMetadataServiceMutation(svc);
-    }
-
-    fn metadataServiceRemoveRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, identity: metadata_table_manager.RestoreProgressIdentity) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try svc.removeRestoreProgress(identity.table_id, identity.node_id, identity.group_id);
-        try flushMetadataServiceMutation(svc);
-    }
-
-    fn metadataServiceSyncRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, sync: metadata_table_manager.RestoreProgressSync) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try svc.syncRestoreProgress(sync);
     }
 
     fn metadataServiceTriggerReallocate(ptr: *anyopaque) !void {
@@ -1647,64 +1471,6 @@ pub const AdminSource = struct {
         svc.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
         defer svc.cdc_runtime_mutex.unlock(std.Options.debug_io);
         return try reseedReplicationSourceExactCutoverForService(service.MetadataService, svc, alloc, table_name, source_ordinal, flushMetadataServiceMutation);
-    }
-
-    fn metadataServiceInstallExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.InstallExtensionRequest) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.installOnService(svc, alloc, name, req);
-        errdefer installed.deinitOwned(alloc);
-        if (!req.dry_run) try flushMetadataServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataServiceUpdateExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.UpdateExtensionRequest) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.updateOnService(svc, alloc, name, req);
-        errdefer installed.deinitOwned(alloc);
-        if (!req.dry_run) try flushMetadataServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataServiceDropExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.DropExtensionRequest) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try extension_lifecycle.dropOnService(svc, alloc, name, req);
-        if (!req.dry_run) try flushMetadataServiceMutation(svc);
-    }
-
-    fn metadataServiceEnableExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.enableOnService(svc, alloc, name);
-        errdefer installed.deinitOwned(alloc);
-        try flushMetadataServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataServiceDisableExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.disableOnService(svc, alloc, name);
-        errdefer installed.deinitOwned(alloc);
-        try flushMetadataServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataServiceConfigureExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.ConfigureExtensionRequest) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.configureOnService(svc, alloc, name, req);
-        errdefer installed.deinitOwned(alloc);
-        try flushMetadataServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataServiceRestoreExtensions(
-        ptr: *anyopaque,
-        _: std.mem.Allocator,
-        installed: []const extension_domain.InstalledExtension,
-        members: []const extension_domain.ExtensionMember,
-        dependencies: []const extension_domain.ExtensionDependency,
-    ) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try extension_lifecycle.restoreOnService(svc, installed, members, dependencies);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceRecordJsonResponseAllocation(ptr: *anyopaque, bytes: usize) void {
@@ -1900,33 +1666,6 @@ pub const AdminSource = struct {
         return stamp;
     }
 
-    fn metadataHttpServiceRestoreTable(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        location_uri: []const u8,
-        connection: []const u8,
-        artifact_backup_id: []const u8,
-        manifest: *const backups_api.TableBackupManifest,
-    ) !void {
-        return metadataHttpServiceRestoreTableWithContext(ptr, alloc, .{}, table_name, location_uri, connection, artifact_backup_id, manifest);
-    }
-
-    fn metadataHttpServiceRestoreTableWithContext(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        request: operation.RequestContext,
-        table_name: []const u8,
-        location_uri: []const u8,
-        connection: []const u8,
-        artifact_backup_id: []const u8,
-        manifest: *const backups_api.TableBackupManifest,
-    ) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try persistRestoreTableIntent(svc, alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
     fn metadataHttpServiceDropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) !void {
         return metadataHttpServiceDropTableWithContext(ptr, alloc, .{}, table_name);
     }
@@ -2041,23 +1780,6 @@ pub const AdminSource = struct {
         try flushMetadataHttpServiceMutation(svc);
     }
 
-    fn metadataHttpServiceUpsertRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, record: metadata_table_manager.RestoreProgressRecord) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try svc.upsertRestoreProgress(record);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
-    fn metadataHttpServiceRemoveRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, identity: metadata_table_manager.RestoreProgressIdentity) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try svc.removeRestoreProgress(identity.table_id, identity.node_id, identity.group_id);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
-    fn metadataHttpServiceSyncRestoreProgress(ptr: *anyopaque, _: std.mem.Allocator, sync: metadata_table_manager.RestoreProgressSync) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try svc.syncRestoreProgress(sync);
-    }
-
     fn metadataHttpServiceTriggerReallocate(ptr: *anyopaque) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.requestReallocation(platform_clock.Clock.real().nowRealtimeMs());
@@ -2077,64 +1799,6 @@ pub const AdminSource = struct {
     fn metadataHttpServiceReseedReplicationSourceExactCutover(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, source_ordinal: u32) !ReseedExactCutoverResult {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         return try reseedReplicationSourceExactCutoverForService(service.MetadataHttpService, svc, alloc, table_name, source_ordinal, flushMetadataHttpServiceMutation);
-    }
-
-    fn metadataHttpServiceInstallExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.InstallExtensionRequest) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.installOnService(svc, alloc, name, req);
-        errdefer installed.deinitOwned(alloc);
-        if (!req.dry_run) try flushMetadataHttpServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataHttpServiceUpdateExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.UpdateExtensionRequest) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.updateOnService(svc, alloc, name, req);
-        errdefer installed.deinitOwned(alloc);
-        if (!req.dry_run) try flushMetadataHttpServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataHttpServiceDropExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.DropExtensionRequest) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try extension_lifecycle.dropOnService(svc, alloc, name, req);
-        if (!req.dry_run) try flushMetadataHttpServiceMutation(svc);
-    }
-
-    fn metadataHttpServiceEnableExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.enableOnService(svc, alloc, name);
-        errdefer installed.deinitOwned(alloc);
-        try flushMetadataHttpServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataHttpServiceDisableExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.disableOnService(svc, alloc, name);
-        errdefer installed.deinitOwned(alloc);
-        try flushMetadataHttpServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataHttpServiceConfigureExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.ConfigureExtensionRequest) !extension_domain.InstalledExtension {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var installed = try extension_lifecycle.configureOnService(svc, alloc, name, req);
-        errdefer installed.deinitOwned(alloc);
-        try flushMetadataHttpServiceMutation(svc);
-        return installed;
-    }
-
-    fn metadataHttpServiceRestoreExtensions(
-        ptr: *anyopaque,
-        _: std.mem.Allocator,
-        installed: []const extension_domain.InstalledExtension,
-        members: []const extension_domain.ExtensionMember,
-        dependencies: []const extension_domain.ExtensionDependency,
-    ) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try extension_lifecycle.restoreOnService(svc, installed, members, dependencies);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceRecordJsonResponseAllocation(ptr: *anyopaque, bytes: usize) void {
@@ -2276,14 +1940,6 @@ pub const MetadataHttpServer = struct {
         try self.registerTableLifecycleMutations(server);
         try self.registerTableDefinitionMutations(server);
         try self.registerTableTopologyMutations(server);
-    }
-
-    pub fn registerRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
-        try self.registerCatalogRoutes(server);
-        try server.get(routes.Routes.health, httpx.Handler.bind(self, metadataHealth));
-        try server.post(routes.Routes.internal_raft_snapshot_policy, httpx.Handler.bind(self, metadataRaftSnapshotPolicy));
-        try self.registerNodeRegistration(server);
-        try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
         try server.post(routes.Routes.internal_restore_progress, httpx.Handler.bind(self, metadataUpsertRestoreProgress));
         try server.postWithBodyLimit(
             routes.Routes.internal_restore_progress_sync,
@@ -2291,6 +1947,8 @@ pub const MetadataHttpServer = struct {
             httpx.Handler.bind(self, metadataSyncRestoreProgress),
         );
         try server.post(routes.Routes.internal_restore_progress_remove, httpx.Handler.bind(self, metadataRemoveRestoreProgress));
+        const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
+        try server.post(table_path ++ routes.Routes.internal_table_restore_suffix, httpx.Handler.bind(self, metadataRestoreTable));
         try server.post(routes.Routes.internal_extension_restore, httpx.Handler.bind(self, metadataRestoreExtensions));
         const extension_path = routes.Routes.internal_extensions_prefix ++ ":extension_name";
         try server.post(extension_path, httpx.Handler.bind(self, metadataInstallExtension));
@@ -2299,9 +1957,14 @@ pub const MetadataHttpServer = struct {
         try server.post(extension_path ++ routes.Routes.internal_extension_enable_suffix, httpx.Handler.bind(self, metadataEnableExtension));
         try server.post(extension_path ++ routes.Routes.internal_extension_disable_suffix, httpx.Handler.bind(self, metadataDisableExtension));
         try server.put(extension_path ++ routes.Routes.internal_extension_config_suffix, httpx.Handler.bind(self, metadataConfigureExtension));
+    }
 
-        const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
-        try server.post(table_path ++ routes.Routes.internal_table_restore_suffix, httpx.Handler.bind(self, metadataRestoreTable));
+    pub fn registerRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try self.registerCatalogRoutes(server);
+        try server.get(routes.Routes.health, httpx.Handler.bind(self, metadataHealth));
+        try server.post(routes.Routes.internal_raft_snapshot_policy, httpx.Handler.bind(self, metadataRaftSnapshotPolicy));
+        try self.registerNodeRegistration(server);
+        try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
     }
 
     pub fn registerTableTopologyMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -3507,8 +3170,6 @@ pub const MetadataHttpServer = struct {
                 .validate_group_retirement = validateGroupRetirementOperation,
                 .trigger_reallocate = triggerReallocateOperation,
                 .upsert_schema_progress = upsertSchemaProgressOperation,
-                .upsert_restore_progress = upsertRestoreProgressOperation,
-                .remove_restore_progress = removeRestoreProgressOperation,
                 .sync_restore_progress = syncRestoreProgressOperation,
             },
         } };
@@ -3542,19 +3203,9 @@ pub const MetadataHttpServer = struct {
         return self.source.upsertSchemaProgress(alloc, record);
     }
 
-    fn upsertRestoreProgressOperation(ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.RestoreProgressRecord) !void {
+    fn syncRestoreProgressOperation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, sync: metadata_table_manager.RestoreProgressSync) !void {
         const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.upsertRestoreProgress(alloc, record);
-    }
-
-    fn removeRestoreProgressOperation(ptr: *anyopaque, alloc: std.mem.Allocator, identity: metadata_table_manager.RestoreProgressIdentity) !void {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.removeRestoreProgress(alloc, identity);
-    }
-
-    fn syncRestoreProgressOperation(ptr: *anyopaque, alloc: std.mem.Allocator, sync: metadata_table_manager.RestoreProgressSync) !void {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.syncRestoreProgress(alloc, sync);
+        return self.source.syncRestoreProgress(alloc, request, sync);
     }
 
     fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
@@ -3724,50 +3375,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn extensionOperations(self: *MetadataHttpServer) extension_operations.Operations {
-        return .{ .source = .{ .ptr = self, .vtable = &.{
-            .install = installExtensionOperation,
-            .update = updateExtensionOperation,
-            .drop = dropExtensionOperation,
-            .enable = enableExtensionOperation,
-            .disable = disableExtensionOperation,
-            .configure = configureExtensionOperation,
-            .restore = restoreExtensionsOperation,
-        } } };
-    }
-
-    fn installExtensionOperation(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, request: extension_domain.InstallExtensionRequest) !extension_domain.InstalledExtension {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.installExtension(alloc, name, request);
-    }
-
-    fn updateExtensionOperation(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, request: extension_domain.UpdateExtensionRequest) !extension_domain.InstalledExtension {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.updateExtension(alloc, name, request);
-    }
-
-    fn dropExtensionOperation(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, request: extension_domain.DropExtensionRequest) !void {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.dropExtension(alloc, name, request);
-    }
-
-    fn enableExtensionOperation(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.enableExtension(alloc, name);
-    }
-
-    fn disableExtensionOperation(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !extension_domain.InstalledExtension {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.disableExtension(alloc, name);
-    }
-
-    fn configureExtensionOperation(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, request: extension_domain.ConfigureExtensionRequest) !extension_domain.InstalledExtension {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.configureExtension(alloc, name, request);
-    }
-
-    fn restoreExtensionsOperation(ptr: *anyopaque, alloc: std.mem.Allocator, installed: []const extension_domain.InstalledExtension, members: []const extension_domain.ExtensionMember, dependencies: []const extension_domain.ExtensionDependency) !void {
-        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return self.source.restoreExtensions(alloc, installed, members, dependencies);
+        return .{ .ptr = self.source.ptr, .submit = self.source.vtable.extension_mutation };
     }
 
     fn extensionName(ctx: *httpx.Context) ![]const u8 {
@@ -4822,76 +4430,6 @@ fn parseCreateTableRequest(alloc: std.mem.Allocator, body: []const u8) !tables_a
     return try tables_api.parseStoredCreateTableRequest(alloc, body);
 }
 
-const RestoreMetadataSpec = struct {
-    table: metadata_table_manager.TableRecord,
-    ranges: []metadata_table_manager.RangeRecord,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        metadata_table_manager.freeTable(alloc, self.table);
-        for (self.ranges) |record| metadata_table_manager.freeRange(alloc, record);
-        alloc.free(self.ranges);
-        self.* = undefined;
-    }
-};
-
-fn loadRestoreMetadataSpec(
-    alloc: std.mem.Allocator,
-    table_name: []const u8,
-    location_uri: []const u8,
-    connection: []const u8,
-    artifact_backup_id: []const u8,
-    manifest: *const backups_api.TableBackupManifest,
-) !RestoreMetadataSpec {
-    try backups_api.validateTableManifest(alloc, manifest, manifest.backup_id);
-    if (manifest.artifact_integrity_mode != .declared)
-        return error.BackupIntegrityMissing;
-    if (!std.mem.eql(u8, manifest.table_name, table_name) and
-        !(system_catalog.isRestoreTarget(table_name) catch false)) return error.InvalidBackupRequest;
-    const table = backups_api.deriveRestoreTableRecord(alloc, table_name, location_uri, manifest) catch {
-        return error.InvalidBackupRequest;
-    };
-    errdefer metadata_table_manager.freeTable(alloc, table);
-    const ranges = try backups_api.deriveRestoreRanges(
-        alloc,
-        table.table_id,
-        location_uri,
-        connection,
-        artifact_backup_id,
-        manifest,
-    );
-    errdefer {
-        for (ranges) |record| metadata_table_manager.freeRange(alloc, record);
-        alloc.free(ranges);
-    }
-    return .{
-        .table = table,
-        .ranges = ranges,
-    };
-}
-
-fn persistRestoreTableIntent(
-    service_impl: anytype,
-    alloc: std.mem.Allocator,
-    request: operation.RequestContext,
-    table_name: []const u8,
-    location_uri: []const u8,
-    connection: []const u8,
-    artifact_backup_id: []const u8,
-    manifest: *const backups_api.TableBackupManifest,
-) !void {
-    var spec = try loadRestoreMetadataSpec(
-        alloc,
-        table_name,
-        location_uri,
-        connection,
-        artifact_backup_id,
-        manifest,
-    );
-    defer spec.deinit(alloc);
-
-    try table_topology_mutations.restore(service_impl, alloc, request, spec.table, spec.ranges);
-}
-
 const ParsedGroupStatus = struct {
     group_id: u64,
     relocation_generation: ?u64 = null,
@@ -5785,29 +5323,11 @@ fn findTableByName(snapshot: *const metadata_api.AdminSnapshot, table_name: []co
     return null;
 }
 
-fn extensionMemberTableName(member: extension_domain.ExtensionMember) ?[]const u8 {
-    if (member.table_name.len != 0) return member.table_name;
-    if (member.scope.kind == .table) return member.scope.table_name;
-    return null;
-}
+const extensionMemberTableName = extension_table_ownership.memberTableName;
 
-fn extensionOwnsIndex(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, index_name: []const u8) bool {
-    for (snapshot.extension_members) |member| {
-        if (member.object_kind != .index) continue;
-        const member_table = extensionMemberTableName(member) orelse continue;
-        if (std.mem.eql(u8, member_table, table_name) and std.mem.eql(u8, member.object_name, index_name)) return true;
-    }
-    return false;
-}
+const extensionOwnsIndex = extension_table_ownership.ownsIndex;
 
-fn extensionOwnsEnrichment(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, enrichment_name: []const u8) bool {
-    for (snapshot.extension_members) |member| {
-        if (member.object_kind != .enrichment) continue;
-        const member_table = extensionMemberTableName(member) orelse continue;
-        if (std.mem.eql(u8, member_table, table_name) and std.mem.eql(u8, member.object_name, enrichment_name)) return true;
-    }
-    return false;
-}
+const extensionOwnsEnrichment = extension_table_ownership.ownsEnrichment;
 
 fn extensionOwnsTableSchema(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
     for (snapshot.extension_members) |member| {
@@ -5829,9 +5349,7 @@ fn extensionOwnsTableDataShape(snapshot: *const metadata_api.AdminSnapshot, tabl
     return false;
 }
 
-fn extensionOwnsTableShape(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
-    return extensionOwnsTableSchema(snapshot, table_name) or extensionOwnsTableDataShape(snapshot, table_name);
-}
+const extensionOwnsTableShape = extension_table_ownership.ownsTableShape;
 
 fn extensionOwnsTableScopedObject(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
     for (snapshot.extension_members) |member| {

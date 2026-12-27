@@ -803,11 +803,14 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     const metadata_incarnation = (try service.metadataIncarnation()) orelse
         return error.MissingMetadataIncarnation;
     try context.ensureActive();
-    const receipt = try proposeCatalogWithContext(service, context, .{ .compare_and_replace_table = .{
+    const command: metadata_storage.TransitionCommand = .{ .compare_and_replace_table = .{
         .expected = expected,
         .replacement = replacement,
         .relation_guard = relation_guard,
-    } });
+    } };
+    if (comptime validate_projection)
+        try ensureCoordinatedDecoderWithContext(service, command, context);
+    const receipt = try proposeCatalogWithContext(service, context, command);
     const position = if (comptime separate_replay_position) service.tableDefinitionApplyPosition(receipt) else receipt;
 
     service.waitForTransitionAppliedWithContext(receipt, context) catch |err| {
@@ -4259,22 +4262,7 @@ fn jobStateDecoderVersion(key: []const u8) u16 {
 }
 
 fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
-    switch (command) {
-        .create_restore_job, .upsert_restore_job => |record| {
-            const inputs = @import("../api/restore_job_inputs.zig");
-            if (try inputs.nativeBackupVersion(a, record.value)) |version| {
-                if (version == inputs.signed_native_backup_job_version)
-                    return if (command == .create_restore_job)
-                        GroupFloor.signed_manifest.version()
-                    else
-                        metadata_topology_protocol.signed_native_backup_restore_version;
-                // New submissions preserve terminal cleanup. Raft can still
-                // replay the historical writes from the previous floor.
-                return metadata_topology_protocol.native_primary_restore_cleanup_version;
-            }
-        },
-        else => {},
-    }
+    if (try @import("catalog_lifecycle.zig").nativeRestoreJobDecoder(a, command)) |version| return version;
     if (command == .promote_sql_extension_default) return metadata_topology_protocol.sql_extension_version;
     if (command == .upsert_extension_package and command.upsert_extension_package.sql != null) return metadata_topology_protocol.sql_extension_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresSqlExtension(command.apply_system_catalog)) return metadata_topology_protocol.sql_extension_version;
@@ -6780,6 +6768,15 @@ fn syncRestoreProgressBatch(
     service: anytype,
     sync: metadata_table_manager.RestoreProgressSync,
 ) !void {
+    return syncRestoreProgressWithContext(service, .{}, sync);
+}
+
+pub fn syncRestoreProgressWithContext(
+    service: anytype,
+    request: api_operation.RequestContext,
+    sync: metadata_table_manager.RestoreProgressSync,
+) !void {
+    try request.ensureActive();
     const total = std.math.add(usize, sync.upserts.len, sync.removals.len) catch
         return error.InvalidRestoreProgressRequest;
     if (total == 0 or total > metadata_table_manager.max_restore_progress_sync_records)
@@ -6827,8 +6824,16 @@ fn syncRestoreProgressBatch(
         command_index += 1;
     }
 
+    try request.ensureActive();
+    if (@hasDecl(@TypeOf(service.*), "applyRestoreProgressCommands"))
+        return service.applyRestoreProgressCommands(request, commands);
+
     const receipt = try service.proposeTransitionCommandsWithReceipt(commands);
-    service.waitForTransitionApplied(receipt) catch |err| {
+    const observed = if (@hasDecl(@TypeOf(service.*), "waitForTransitionAppliedWithContext"))
+        service.waitForTransitionAppliedWithContext(receipt, request)
+    else
+        service.waitForTransitionApplied(receipt);
+    observed catch |err| {
         // The final entry may have committed before leadership or local
         // visibility changed. Never attach a false non-admission proof to an
         // accepted batch; the idempotent reporter will safely converge on its
@@ -7344,27 +7349,41 @@ pub fn resolverNamespaceCommand(store: anytype, a: std.mem.Allocator, group: u64
     return .{ .compare_and_replace_table = .{ .expected = table, .replacement = table } };
 }
 
-const CanceledNativeRestoreCleanup = struct {
+pub const CanceledNativeRestoreCleanup = struct {
     const Scope = @import("native_primary_birth.zig").CanceledRestoreRange;
 
     lane: std.Io.Mutex = .init,
     next_scan_ns: u64 = 0,
     after: ?Scope.WorkCursor = null,
 
+    owner: ?api_operation.GroupWorkToken = null,
+
     fn run(self: *CanceledNativeRestoreCleanup, svc: anytype) void {
         if (svc.internal_service_secret == null or svc.internal_service_issuer == null or !self.lane.tryLock()) return;
         defer self.lane.unlock(std.Options.debug_io);
+        if (platform_time.monotonicNs() < self.next_scan_ns or !svc.runtime_mutex.tryLock()) return;
+        const captured = captureCatalogAssignmentLocked(svc) catch |err| {
+            svc.unlockRuntime();
+            std.log.warn("canceled restore cleanup authority unavailable err={s}", .{@errorName(err)});
+            return;
+        };
+        svc.unlockRuntime();
+        const assignment = captured orelse return;
+        self.runAssigned(svc, .{ .metadata_work = assignment });
+    }
+
+    /// One scheduler owns the cursor. Select work locally, then re-read
+    /// the durable intent under the original assignment before draining.
+    pub fn runAssigned(self: *CanceledNativeRestoreCleanup, svc: anytype, request: api_operation.RequestContext) void {
+        const assignment = request.metadata_work orelse return;
+        if (!std.meta.eql(self.owner, @as(?api_operation.GroupWorkToken, assignment))) {
+            self.after = null;
+            self.next_scan_ns = 0;
+            self.owner = assignment;
+        }
         const now = platform_time.monotonicNs();
         if (now < self.next_scan_ns) return;
         self.next_scan_ns = now +| std.time.ns_per_s;
-        if (!svc.runtime_mutex.tryLock()) return;
-        const host = if (@TypeOf(svc.*) == MetadataHttpService) svc.raft.host.http_host.host else svc.raft.host.host;
-        const leader = host.isLocalLeader(svc.metadata_group_id);
-        svc.unlockRuntime();
-        if (!leader) {
-            self.after = null;
-            return;
-        }
         const store = svc.projectedStore() orelse return;
         const candidate = store.nextCanceledRestoreWork(svc.alloc, svc.metadata_group_id, self.after) catch |err| {
             std.log.warn("canceled restore cleanup scan failed: {s}", .{@errorName(err)});
@@ -7377,11 +7396,10 @@ const CanceledNativeRestoreCleanup = struct {
         // Advance the cursor even when a reserved voter is down so pending
         // ranges elsewhere in the repository can finish.
         self.after = work.cursor;
-        const context: api_operation.RequestContext = .{
-            .deadline_ns = now +| 2 * std.time.ns_per_s,
-            .setting_admin = true,
-            .principal = .{ .kind = .internal, .subject = "canceled-native-restore-cleanup" },
-        };
+        var context = request;
+        context.deadline_ns = @min(request.deadline_ns orelse std.math.maxInt(u64), now +| 2 * std.time.ns_per_s);
+        context.setting_admin = true;
+        context.principal = .{ .kind = .internal, .subject = "canceled-native-restore-cleanup" };
         const bytes = advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group) catch |err| switch (err) {
             error.NotLeader,
             error.Canceled,
@@ -21685,7 +21703,7 @@ test "metadata lifecycle reconciles hidden generation phase commits without publ
     try std.testing.expect(!lifecycleKeyMatchesMetadataNamespace(group_id, .{ .metadata_group_id = group_id, .key = progress_key }));
 }
 
-fn waitForTableLifecycleConvergence(
+pub fn waitForTableLifecycleConvergence(
     service: anytype,
     table_name: []const u8,
     expected: TableLifecycleExpectation,
@@ -21705,7 +21723,7 @@ fn waitForTableLifecycleConvergence(
     }
 }
 
-fn waitForTableProjectionConvergence(
+pub fn waitForTableProjectionConvergence(
     service: anytype,
     table_name: []const u8,
     expected: TableProjectionExpectation,

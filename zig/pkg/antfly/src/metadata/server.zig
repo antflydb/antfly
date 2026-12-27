@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
+const restore_persistence = @import("restore_job_persistence.zig");
 const std = @import("std");
 const httpx = @import("httpx");
 const platform_sync = @import("antfly_platform").sync;
@@ -370,7 +370,6 @@ pub const MetadataServer = struct {
                 owned_kernel_owner_source = owner_source;
                 _ = public_read_source.withLocalReadSource(owner_source.readSource());
                 _ = public_write_source.withLocalWriteSource(owner_source.pairedWriteSource());
-                _ = owner_source.withDocumentChildRangeDispatchSource(public_write_source.source());
             }
             // The hosted cleanup owner also needs the process scheduler when
             // physical storage is behind the compiled kernel. Without it,
@@ -395,6 +394,9 @@ pub const MetadataServer = struct {
             );
             _ = public_write_source.withIndexActivationAdapter(owned_hosted_shard_db.?.adapter());
             _ = public_write_source.withDestinationAuthorization(cfg.api_server_cfg.destinationAuthorizer());
+            if (comptime control_only_storage_sources) {
+                _ = owned_kernel_owner_source.?.withDocumentChildRangeDispatchSource(public_write_source.source());
+            }
             owned_public_write_source = public_write_source;
 
             var api_server_cfg = cfg.api_server_cfg;
@@ -572,12 +574,6 @@ pub const MetadataServer = struct {
         if (self.owned_public_read_source) |read_source| {
             self.alloc.destroy(read_source);
         }
-        if (comptime control_only_storage_sources) {
-            if (self.owned_kernel_owner_source) |owner_source| {
-                owner_source.deinit();
-                self.alloc.destroy(owner_source);
-            }
-        }
         if (self.owned_reranker_runtime) |runtime| {
             runtime.deinit();
             self.alloc.destroy(runtime);
@@ -587,6 +583,13 @@ pub const MetadataServer = struct {
         }
         self.control_loop.deinit();
         self.svc.deinit();
+        // Service teardown drains durable cleanup jobs borrowing this owner.
+        if (comptime control_only_storage_sources) {
+            if (self.owned_kernel_owner_source) |owner_source| {
+                owner_source.deinit();
+                self.alloc.destroy(owner_source);
+            }
+        }
         self.alloc.destroy(self.svc);
         self.cdc_payload_store.deinit(self.alloc);
         if (self.owned_hosted_shard_db) |hosted_db| self.alloc.destroy(hosted_db);
@@ -1176,7 +1179,7 @@ const MetadataAdminHttpRuntime = struct {
         ctx: *httpx.Context,
         next: *httpx.Next,
     ) anyerror!httpx.Response {
-        if (!MetadataAdminMux.isRestoreApiRequest(ctx.request.uri.raw)) return next.call(ctx);
+        if (!@import("../api/http_routes.zig").isPublicRestorePath(ctx.request.uri.path)) return next.call(ctx);
         const local_leader = self.mux.ensureRestoreLeadershipIfLocalLeader() catch |err| {
             if (!metadata_authority.isRetryableLeadershipPreparationError(err)) return err;
             return self.metadataNotLeader(ctx);
@@ -1232,28 +1235,64 @@ const MetadataAdminMux = struct {
         self.restore_leadership_term = term;
         return true;
     }
+};
 
-    fn isRestoreApiRequest(uri: []const u8) bool {
-        const path = if (std.mem.indexOfScalar(u8, uri, '?')) |query| uri[0..query] else uri;
-        if (std.mem.eql(u8, path, "/db/v1/restore") or
-            std.mem.eql(u8, path, "/db/v1/restore/jobs") or
-            std.mem.startsWith(u8, path, "/db/v1/restore/jobs/")) return true;
-        return std.mem.startsWith(u8, path, "/db/v1/tables/") and std.mem.endsWith(u8, path, "/restore");
+const RaftRestoreSession = struct {
+    svc: *service.MetadataHttpService,
+    store: *metadata_storage.ApplyStore,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    term: u64,
+    locked: bool,
+
+    pub fn begin(ptr: *anyopaque, term: u64, command: metadata_storage.TransitionCommand, admission: restore_persistence.Admission) !@This() {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+        if (command == .create_restore_job_with_staging)
+            try service.ensureQueryPopulationDecoderWithContext(svc, command.create_restore_job_with_staging.plan_json, .{});
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        if (admission.version) |version| {
+            if (admission.durable) try service.ensureDurableDecoderActivation(svc, .{}, version);
+            const ready = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, version);
+            svc.lockCatalogMutation();
+            errdefer svc.unlockCatalogMutation();
+            try svc.validateTableTopologyProtocolReadinessWithContext(.{}, ready);
+            if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+        }
+        return .{
+            .svc = svc,
+            .store = store,
+            .alloc = svc.alloc,
+            .group_id = svc.metadata_group_id,
+            .term = term,
+            .locked = admission.version != null,
+        };
+    }
+
+    pub fn commit(self: *@This(), command: metadata_storage.TransitionCommand) !void {
+        const receipt = try self.svc.proposeTransitionCommandWithReceiptInTerm(command, self.term);
+        self.svc.waitForTransitionApplied(receipt) catch |err|
+            return @import("transition_commit.zig").outcomeUnknown(err);
+    }
+
+    pub fn end(self: *@This()) void {
+        if (self.locked) self.svc.unlockCatalogMutation();
     }
 };
 
 fn metadataRestoreJobPersistence(svc: *service.MetadataHttpService) restore_jobs.ReplicatedPersistence {
+    const mutations = restore_persistence.Mutations(RaftRestoreSession);
     return restore_jobs.ReplicatedPersistence.fromLocal(svc, .{
         .work_authority = .{ .acquire = metadataJobAcquire, .publish = metadataJobPublish },
         .job_state = .{ .get = metadataJobStateGet, .scan = metadataJobStateScan, .cas = metadataJobStateCas },
-        .delete_matching = metadataRestoreJobDeleteMatching,
-        .create = metadataRestoreJobCreate,
-        .create_with_staging = metadataRestoreJobCreateWithStaging,
+        .delete_matching = mutations.deleteMatching,
+        .create = mutations.create,
+        .create_with_staging = mutations.createWithStaging,
         .load = metadataRestoreJobLoad,
         .get = metadataRestoreJobGet,
-        .put = metadataRestoreJobPut,
-        .delete = metadataRestoreJobDelete,
-        .delete_many = metadataRestoreJobDeleteMany,
+        .put = mutations.put,
+        .delete = mutations.delete,
+        .delete_many = mutations.deleteMany,
     });
 }
 
@@ -1268,137 +1307,7 @@ fn metadataRestoreJobGet(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const
 fn metadataRestoreJobLoad(ptr: *anyopaque, alloc: std.mem.Allocator) ![]restore_jobs.ReplicatedPersistence.OwnedRow {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const rows = try store.listRestoreJobRows(alloc, svc.metadata_group_id);
-    defer store.freeRestoreJobRows(alloc, rows);
-    const out = try alloc.alloc(restore_jobs.ReplicatedPersistence.OwnedRow, rows.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (out[0..initialized]) |row| {
-            alloc.free(row.key);
-            alloc.free(row.value);
-        }
-        alloc.free(out);
-    }
-    for (rows, 0..) |row, i| {
-        out[i] = .{ .key = try alloc.dupe(u8, row.key), .value = try alloc.dupe(u8, row.value) };
-        initialized += 1;
-    }
-    return out;
-}
-
-fn metadataRestoreJobPut(ptr: *anyopaque, key: []const u8, value: []const u8, leadership_term: u64) !void {
-    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
-        .{ .upsert_restore_job = .{ .key = key, .value = value } },
-        leadership_term,
-    );
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const committed = (try store.getRestoreJobRecord(svc.alloc, svc.metadata_group_id, key)) orelse
-        return error.RestoreJobCommitNotApplied;
-    defer svc.alloc.free(committed);
-    if (!std.mem.eql(u8, committed, value)) {
-        if (try @import("../api/restore_job_inputs.zig").isCompletedNativeBackup(svc.alloc, committed))
-            return error.RestoreJobFenced;
-        return error.RestoreJobCommitNotApplied;
-    }
-}
-
-fn metadataRestoreJobCreate(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, leadership_term: u64) ![]u8 {
-    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    const protocol = @import("topology_protocol.zig");
-    const inputs = @import("../api/restore_job_inputs.zig");
-    const native = try inputs.nativeBackupVersion(alloc, value);
-    const required_version = if (native) |version|
-        if (version == inputs.signed_native_backup_job_version)
-            GroupFloor.signed_manifest.version()
-        else
-            protocol.native_primary_restore_verification_version
-    else if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value))
-        protocol.pinned_restore_job_version
-    else
-        protocol.restore_job_admission_version;
-    if (native != null) try service.ensureDurableDecoderActivation(svc, .{}, required_version);
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, required_version);
-    svc.lockCatalogMutation();
-    defer svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(.{}, readiness);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const unsigned_native = native == inputs.native_backup_job_version;
-    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id))
-        return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.NativeRestoreManifestRequired;
-    // Absence is not an admission proof: an earlier proposal can still apply.
-    // Both proposals use the same key and the Raft transaction claims it once.
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
-        .{ .create_restore_job = .{ .key = key, .value = value } },
-        leadership_term,
-    );
-    if (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) |committed| return committed;
-    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id)) return error.NativeRestoreManifestRequired;
-    return error.RestoreJobCommitNotApplied;
-}
-
-fn metadataRestoreJobCreateWithStaging(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, plan_json: []const u8, leadership_term: u64) ![]u8 {
-    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    try service.ensureQueryPopulationDecoderWithContext(svc, plan_json, .{});
-    const protocol = @import("topology_protocol.zig");
-    const guard = try @import("restore_staging.zig").PlanGuard.read(alloc, plan_json);
-    const required_version = if (guard.expected_incarnation != null) protocol.guarded_generation_admission_version else if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value)) protocol.pinned_restore_job_version else protocol.coordinated_lifecycle_version;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, required_version);
-    svc.lockCatalogMutation();
-    defer svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(.{}, readiness);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    try store.requireMetadataIncarnation(svc.metadata_group_id, guard.expected_incarnation);
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(.{ .create_restore_job_with_staging = .{ .key = key, .value = value, .plan_json = plan_json } }, leadership_term);
-    return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.RestoreJobCommitNotApplied;
-}
-
-fn metadataRestoreJobDeleteMatching(ptr: *anyopaque, key: []const u8, value_hash: []const u8, leadership_term: u64) !bool {
-    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").restore_job_expiry_version);
-    svc.lockCatalogMutation();
-    defer svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(.{}, readiness);
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
-        .{ .remove_restore_job_if_matches = .{ .key = key, .value_hash = value_hash } },
-        leadership_term,
-    );
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const current = (try store.getRestoreJobValue(svc.alloc, svc.metadata_group_id, key)) orelse return true;
-    defer svc.alloc.free(current);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(current, &digest, .{});
-    if (std.mem.eql(u8, &digest, value_hash)) return error.RestoreJobCommitNotApplied;
-    return false;
-}
-
-fn metadataRestoreJobDelete(ptr: *anyopaque, key: []const u8, leadership_term: u64) !void {
-    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
-        .{ .remove_restore_job = .{ .key = key } },
-        leadership_term,
-    );
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    if (try store.getRestoreJobValue(svc.alloc, svc.metadata_group_id, key)) |committed| {
-        svc.alloc.free(committed);
-        return error.RestoreJobCommitNotApplied;
-    }
-}
-
-fn metadataRestoreJobDeleteMany(ptr: *anyopaque, keys: []const []const u8, leadership_term: u64) !void {
-    if (keys.len == 0) return;
-    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
-        .{ .remove_restore_jobs = .{ .keys = keys } },
-        leadership_term,
-    );
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    for (keys) |key| {
-        if (try store.getRestoreJobValue(svc.alloc, svc.metadata_group_id, key)) |committed| {
-            svc.alloc.free(committed);
-            return error.RestoreJobCommitNotApplied;
-        }
-    }
+    return restore_persistence.load(store, svc.metadata_group_id, alloc);
 }
 
 fn metadataRestoreLeadershipIsCurrent(ptr: *anyopaque, leadership_term: u64) bool {

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const table_mutations = @import("../metadata/table_definition_mutations.zig");
 const inference_validation_errors = @import("inference_validation_errors.zig");
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
 const join_planning = @import("join_planning.zig");
@@ -3172,9 +3173,11 @@ pub const StatusSource = struct {
         return try BoundaryAbi.call("restore_extensions", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, installed, members, dependencies });
     }
 
-    fn makeServiceVTable(comptime T: type) VTable {
+    fn makeServiceVTable(comptime T: type, comptime command_ownership: bool) VTable {
+        const Call = @import("../metadata/catalog_session.zig").PublicCall(T);
         const Gen = struct {
             fn cast(ptr: *anyopaque) *T {
+                if (@hasDecl(T, "openPublicSession")) @compileError("scoped catalog service must be opened per request");
                 return @ptrCast(@alignCast(ptr));
             }
 
@@ -3204,7 +3207,8 @@ pub const StatusSource = struct {
             }
 
             fn cachedAdminSnapshot(ptr: *anyopaque) anyerror!?metadata_api.AdminSnapshot {
-                return try cast(ptr).adminSnapshot();
+                var call = Call.init(ptr, .{});
+                return try call.servicePtr().adminSnapshot();
             }
 
             fn linearizableSnapshot(ptr: *anyopaque, request: api_operation.RequestContext) anyerror!?metadata_api.AdminSnapshot {
@@ -3230,46 +3234,49 @@ pub const StatusSource = struct {
             }
 
             pub fn createTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void {
-                return try metadata_table_topology_mutations.create(cast(ptr), alloc, .{}, table_name, req);
+                return try Call.invoke(ptr, .{}, metadata_table_topology_mutations.create, .{ alloc, api_operation.RequestContext{}, table_name, req });
             }
 
             fn replaceTableDefinition(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!void {
-                return try replaceTableDefinitionOnService(cast(ptr), expected, replacement);
+                return try Call.invoke(ptr, .{}, replaceTableDefinitionOnService, .{ expected, replacement });
             }
 
             fn replaceTableDefinitionStamped(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!?metadata_api.CatalogMutationStamp {
-                return try replaceTableDefinitionOnServiceStamped(cast(ptr), expected, replacement);
+                return try Call.invoke(ptr, .{}, replaceTableDefinitionOnServiceStamped, .{ expected, replacement });
             }
 
             fn getLakeIndexLifecycle(ptr: *anyopaque, alloc: std.mem.Allocator, table_id: u64, request: api_operation.RequestContext) ![]u8 {
-                return @import("../metadata/lake_index_lifecycle.zig").readOnService(cast(ptr), alloc, table_id, request);
+                return Call.invoke(ptr, request, @import("../metadata/lake_index_lifecycle.zig").readOnService, .{ alloc, table_id, request });
             }
             fn mutateLakeIndexLifecycle(ptr: *anyopaque, table_id: u64, revision: u64, mutation: @import("../metadata/lake_index_lifecycle.zig").Mutation, request: api_operation.RequestContext) !void {
                 var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
                 defer arena.deinit();
-                try @import("../metadata/lake_index_lifecycle.zig").mutateOnService(cast(ptr), arena.allocator(), .{ .table_id = table_id, .expected_revision = revision, .mutation = mutation }, request);
+                try Call.invoke(ptr, request, @import("../metadata/lake_index_lifecycle.zig").mutateOnService, .{ arena.allocator(), @import("../metadata/lake_index_lifecycle.zig").Write{ .table_id = table_id, .expected_revision = revision, .mutation = mutation }, request });
             }
 
             fn getBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, job_id: u64, request: api_operation.RequestContext) !?[]u8 {
-                const svc = cast(ptr);
+                var call = Call.init(ptr, request);
+                const svc = call.servicePtr();
                 try svc.ensureLinearizableReadWithContext(request);
                 const store = svc.projectedStore() orelse return error.MissingMetadataStore;
                 return store.getBackupCohort(alloc, svc.metadata_group_id, job_id);
             }
 
             fn listBackupCohorts(ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: api_operation.RequestContext) ![]@import("antfly_local_sources").storage_docstore.OwnedKVPair {
-                const svc = cast(ptr);
+                var call = Call.init(ptr, request);
+                const svc = call.servicePtr();
                 try svc.ensureLinearizableReadWithContext(request);
                 const store = svc.projectedStore() orelse return error.MissingMetadataStore;
                 return store.listBackupCohorts(alloc, svc.metadata_group_id, after, limit);
             }
 
             fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
-                return @import("../metadata/backup_cohort_control.zig").compareAndSet(cast(ptr), alloc, write, request);
+                return Call.invoke(ptr, request, @import("../metadata/backup_cohort_control.zig").compareAndSet, .{ alloc, write, request });
             }
 
             fn getRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: api_operation.RequestContext) !?[]u8 {
-                const svc = cast(ptr);
+                var call = Call.init(ptr, request);
+                const svc = call.servicePtr();
                 try svc.ensureLinearizableReadWithContext(request);
                 const store = svc.projectedStore() orelse return error.MissingMetadataStore;
                 return @import("../metadata/restore_coordinator_control.zig").read(store, alloc, svc.metadata_group_id, id);
@@ -3280,21 +3287,23 @@ pub const StatusSource = struct {
             }
 
             fn getRestoreStagingProgress(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: api_operation.RequestContext) !?@import("../metadata/restore_staging.zig").Progress {
-                const svc = cast(ptr);
+                var call = Call.init(ptr, request);
+                const svc = call.servicePtr();
                 try svc.ensureLinearizableReadWithContext(request);
                 const store = svc.projectedStore() orelse return error.MissingMetadataStore;
                 return store.loadRestoreStagingProgress(alloc, svc.metadata_group_id, id);
             }
 
             fn getRestoreStagingReceipt(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, state: @import("../metadata/restore_staging.zig").State, owner_group: u64, request: api_operation.RequestContext) !?[]u8 {
-                const svc = cast(ptr);
+                var call = Call.init(ptr, request);
+                const svc = call.servicePtr();
                 try svc.ensureLinearizableReadWithContext(request);
                 const store = svc.projectedStore() orelse return error.MissingMetadataStore;
                 return store.loadRestoreStagingReceipt(alloc, svc.metadata_group_id, id, state, owner_group);
             }
 
             fn applyRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, command_json: []const u8, request: api_operation.RequestContext) ![]u8 {
-                return @import("../metadata/restore_coordinator_control.zig").apply(cast(ptr), alloc, command_json, request, false);
+                return Call.invoke(ptr, request, @import("../metadata/restore_coordinator_control.zig").apply, .{ alloc, command_json, request, false });
             }
 
             pub fn restoreTable(
@@ -3306,7 +3315,7 @@ pub const StatusSource = struct {
                 artifact_backup_id: []const u8,
                 manifest: *const backups_api.TableBackupManifest,
             ) anyerror!void {
-                return try persistRestoreTableIntent(cast(ptr), alloc, table_name, location_uri, connection, artifact_backup_id, manifest);
+                return try Call.invoke(ptr, .{}, persistRestoreTableIntent, .{ alloc, table_name, location_uri, connection, artifact_backup_id, manifest });
             }
 
             pub fn dropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!void {
@@ -3315,51 +3324,52 @@ pub const StatusSource = struct {
             }
 
             fn dropTableExact(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!metadata_table_topology_mutations.DropResult {
-                return try metadata_table_topology_mutations.drop(cast(ptr), alloc, .{}, table_name);
+                return try Call.invoke(ptr, .{}, metadata_table_topology_mutations.drop, .{ alloc, api_operation.RequestContext{}, table_name });
             }
 
             fn dropTableExpected(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, expected_table_id: u64) anyerror!void {
-                return try dropTableOnServiceExpected(cast(ptr), alloc, table_name, expected_table_id);
+                return try Call.invoke(ptr, .{}, dropTableOnServiceExpected, .{ alloc, table_name, expected_table_id });
             }
 
             pub fn updateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) anyerror!void {
-                _ = try updateSchemaOnService(cast(ptr), alloc, table_name, schema_json, null);
+                _ = try Call.invoke(ptr, .{}, updateSchemaOnService, .{ alloc, table_name, schema_json, null });
             }
 
             fn updateSchemaVersioned(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) anyerror!u32 {
-                return try updateSchemaOnService(cast(ptr), alloc, table_name, schema_json, null);
+                return try Call.invoke(ptr, .{}, updateSchemaOnService, .{ alloc, table_name, schema_json, null });
             }
 
             fn updateSchemaVersionedExpected(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8, expected_version: ?u32) anyerror!u32 {
-                return try updateSchemaOnService(cast(ptr), alloc, table_name, schema_json, expected_version);
+                return try Call.invoke(ptr, .{}, updateSchemaOnService, .{ alloc, table_name, schema_json, expected_version });
             }
 
             fn mutateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) anyerror!tables_api.SchemaMutationResult {
-                return try mutateSchemaOnService(cast(ptr), alloc, table_name, mode, body, expected_version);
+                return try Call.invoke(ptr, .{}, mutateSchemaOnService, .{ alloc, table_name, mode, body, expected_version });
             }
 
             pub fn createIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) anyerror!void {
-                return try createIndexOnService(cast(ptr), alloc, table_name, index_name, index_json);
+                return try Call.invoke(ptr, .{}, createIndexOnService, .{ alloc, table_name, index_name, index_json });
             }
 
             pub fn dropIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!void {
-                return try dropIndexOnService(cast(ptr), alloc, table_name, index_name);
+                return try Call.invoke(ptr, .{}, dropIndexOnService, .{ alloc, table_name, index_name });
             }
 
             fn dropIndexStamped(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!metadata_api.CatalogMutationStamp {
-                return try dropIndexOnServiceStamped(cast(ptr), alloc, table_name, index_name);
+                return try Call.invoke(ptr, .{}, dropIndexOnServiceStamped, .{ alloc, table_name, index_name });
             }
 
             pub fn putArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8, enrichment_json: []const u8) anyerror!void {
-                return try putArtifactEnrichmentOnService(cast(ptr), alloc, table_name, artifact_name, enrichment_json);
+                return try Call.invoke(ptr, .{}, putArtifactEnrichmentOnService, .{ alloc, table_name, artifact_name, enrichment_json });
             }
 
             pub fn deleteArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8) anyerror!void {
-                return try deleteArtifactEnrichmentOnService(cast(ptr), alloc, table_name, artifact_name);
+                return try Call.invoke(ptr, .{}, deleteArtifactEnrichmentOnService, .{ alloc, table_name, artifact_name });
             }
 
             fn waitTableLifecycle(ptr: *anyopaque, table_name: []const u8, expected: TableVisibility) anyerror!void {
-                return try cast(ptr).waitForTableLifecycle(table_name, switch (expected) {
+                var call = Call.init(ptr, .{});
+                return try call.servicePtr().waitForTableLifecycle(table_name, switch (expected) {
                     .present => .present,
                     .absent => .absent,
                 });
@@ -3384,54 +3394,55 @@ pub const StatusSource = struct {
                 return cast(ptr).acknowledgeCatalogReplay(context);
             }
             fn tableRecord(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?metadata_table_manager.TableRecord {
-                return cast(ptr).tableRecord(a, name);
+                return Call.invoke(ptr, .{}, T.tableRecord, .{ a, name });
             }
 
             fn waitTableProjection(ptr: *anyopaque, table_name: []const u8, schema_json: ?[]const u8, indexes_json: ?[]const u8) anyerror!void {
-                return try cast(ptr).waitForTableProjection(table_name, .{
+                var call = Call.init(ptr, .{});
+                return try call.servicePtr().waitForTableProjection(table_name, .{
                     .schema_json = schema_json,
                     .indexes_json = indexes_json,
                 });
             }
 
             fn runRound(ptr: *anyopaque) anyerror!void {
-                return try cast(ptr).runRound();
+                return try Call.invoke(ptr, .{}, T.runRound, .{});
             }
 
             fn getJoinShuffleLease(ptr: *anyopaque, job_id: u64) anyerror!?metadata_table_manager.ShuffleJoinLeaseRecord {
-                return try cast(ptr).getProjectedShuffleJoinLease(job_id);
+                return try Call.invoke(ptr, .{}, T.getProjectedShuffleJoinLease, .{job_id});
             }
 
             fn upsertJoinShuffleLease(ptr: *anyopaque, record: metadata_table_manager.ShuffleJoinLeaseRecord) anyerror!void {
-                try cast(ptr).upsertShuffleJoinLease(record);
+                try Call.invoke(ptr, .{}, T.upsertShuffleJoinLease, .{record});
             }
 
             fn removeJoinShuffleLease(ptr: *anyopaque, job_id: u64) anyerror!void {
-                try cast(ptr).removeShuffleJoinLease(job_id);
+                try Call.invoke(ptr, .{}, T.removeShuffleJoinLease, .{job_id});
             }
 
             fn installExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.InstallExtensionRequest) anyerror!extension_domain.InstalledExtension {
-                return try installExtensionOnService(cast(ptr), alloc, name, req);
+                return try Call.invoke(ptr, .{}, installExtensionOnService, .{ alloc, name, req });
             }
 
             fn updateExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.UpdateExtensionRequest) anyerror!extension_domain.InstalledExtension {
-                return try updateExtensionOnService(cast(ptr), alloc, name, req);
+                return try Call.invoke(ptr, .{}, updateExtensionOnService, .{ alloc, name, req });
             }
 
             fn dropExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.DropExtensionRequest) anyerror!void {
-                return try dropExtensionOnService(cast(ptr), alloc, name, req);
+                return try Call.invoke(ptr, .{}, dropExtensionOnService, .{ alloc, name, req });
             }
 
             fn enableExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) anyerror!extension_domain.InstalledExtension {
-                return try enableExtensionOnService(cast(ptr), alloc, name);
+                return try Call.invoke(ptr, .{}, enableExtensionOnService, .{ alloc, name });
             }
 
             fn disableExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8) anyerror!extension_domain.InstalledExtension {
-                return try disableExtensionOnService(cast(ptr), alloc, name);
+                return try Call.invoke(ptr, .{}, disableExtensionOnService, .{ alloc, name });
             }
 
             fn configureExtension(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, req: extension_domain.ConfigureExtensionRequest) anyerror!extension_domain.InstalledExtension {
-                return try configureExtensionOnService(cast(ptr), alloc, name, req);
+                return try Call.invoke(ptr, .{}, configureExtensionOnService, .{ alloc, name, req });
             }
 
             fn restoreExtensions(
@@ -3441,12 +3452,16 @@ pub const StatusSource = struct {
                 members: []const extension_domain.ExtensionMember,
                 dependencies: []const extension_domain.ExtensionDependency,
             ) anyerror!void {
-                return try restoreExtensionsOnService(cast(ptr), alloc, installed, members, dependencies);
+                return try Call.invoke(ptr, .{}, restoreExtensionsOnService, .{ alloc, installed, members, dependencies });
             }
         };
 
+        // Protocol-specific primitives capture and release a projection,
+        // prove ownership and submit system-catalog commands. Every hosted
+        // service installs the operations below from the same definition.
+        const Projection = if (@hasDecl(T, "PublicProjection")) T.PublicProjection else Gen;
         return .{
-            .system_catalog = Gen.systemCatalog,
+            .system_catalog = Projection.systemCatalog,
             .tracks_sql_submission = true,
             .supports_published_native_inventory = true,
             .supports_query_definitions = true,
@@ -3457,22 +3472,22 @@ pub const StatusSource = struct {
             .supports_sql_casts = true,
             .supports_sql_types = true,
             .supports_sql_authorization = true,
-            .supports_sql_command_ownership = true,
+            .supports_sql_command_ownership = command_ownership,
             .supports_graph_authority_probe = true,
             .supports_object_tables = true,
             .supports_resolver_catalog_read = true,
             .supports_resolver_authority = true,
-            .status = Gen.status,
-            .admin_snapshot = Gen.adminSnapshot,
-            .native_owner_data_uri = if (@hasDecl(T, "nativeOwnerDataUri")) Gen.nativeOwnerDataUri else null,
-            .control_snapshot = if (@hasDecl(T, "controlSnapshot")) Gen.controlSnapshot else null,
-            .acquire_join_planning = Gen.acquireJoinPlanning,
+            .status = Projection.status,
+            .admin_snapshot = Projection.adminSnapshot,
+            .native_owner_data_uri = Projection.nativeOwnerDataUri,
+            .control_snapshot = if (@hasDecl(T, "controlSnapshot") or @hasDecl(T, "PublicProjection")) Projection.controlSnapshot else null,
+            .acquire_join_planning = Projection.acquireJoinPlanning,
             .cached_admin_snapshot = Gen.cachedAdminSnapshot,
-            .linearizable_snapshot = Gen.linearizableSnapshot,
-            .free_admin_snapshot = Gen.freeAdminSnapshot,
-            .routing_snapshot = Gen.routingSnapshot,
-            .linearizable_routing_snapshot = Gen.linearizableRoutingSnapshot,
-            .free_routing_snapshot = Gen.freeRoutingSnapshot,
+            .linearizable_snapshot = Projection.linearizableSnapshot,
+            .free_admin_snapshot = Projection.freeAdminSnapshot,
+            .routing_snapshot = Projection.routingSnapshot,
+            .linearizable_routing_snapshot = Projection.linearizableRoutingSnapshot,
+            .free_routing_snapshot = Projection.freeRoutingSnapshot,
             .create_table = Gen.createTable,
             .replace_table_definition = Gen.replaceTableDefinition,
             .replace_table_definition_stamped = Gen.replaceTableDefinitionStamped,
@@ -3482,7 +3497,7 @@ pub const StatusSource = struct {
             .list_backup_cohorts = Gen.listBackupCohorts,
             .compare_and_set_backup_cohort = Gen.compareAndSetBackupCohort,
             .get_restore_staging = Gen.getRestoreStaging,
-            .get_restore_staging_authority = Gen.getRestoreStagingAuthority,
+            .get_restore_staging_authority = Projection.getRestoreStagingAuthority,
             .get_restore_staging_progress = Gen.getRestoreStagingProgress,
             .get_restore_staging_receipt = Gen.getRestoreStagingReceipt,
             .apply_restore_staging = Gen.applyRestoreStaging,
@@ -3499,11 +3514,11 @@ pub const StatusSource = struct {
             .put_artifact_enrichment = Gen.putArtifactEnrichment,
             .delete_artifact_enrichment = Gen.deleteArtifactEnrichment,
             .wait_table_lifecycle = Gen.waitTableLifecycle,
-            .replace_privacy_definition = if (T == metadata_service.MetadataService or T == metadata_service.MetadataHttpService) Gen.replacePrivacyDefinition else null,
-            .privacy_authority = if (@hasDecl(T, "privacyAuthority")) Gen.privacyAuthority else null,
-            .privacy_work = if (@hasDecl(T, "nextPrivacyWork")) Gen.nextPrivacyWork else null,
-            .table_record = if (@hasDecl(T, "tableRecord")) Gen.tableRecord else null,
-            .acknowledge_catalog_replay = if (@hasDecl(T, "acknowledgeCatalogReplay")) Gen.acknowledgeCatalogReplay else null,
+            .replace_privacy_definition = Projection.replacePrivacyDefinition,
+            .privacy_authority = Projection.privacyAuthority,
+            .privacy_work = Projection.nextPrivacyWork,
+            .table_record = Gen.tableRecord,
+            .acknowledge_catalog_replay = if (@hasDecl(T, "acknowledgeCatalogReplay")) Projection.acknowledgeCatalogReplay else null,
             .wait_table_projection = Gen.waitTableProjection,
             .run_round = Gen.runRound,
             .get_join_shuffle_lease = Gen.getJoinShuffleLease,
@@ -3519,18 +3534,17 @@ pub const StatusSource = struct {
         };
     }
 
-    /// The HTTP-backed metadata source runs behind a load-balanced public
-    /// Service, so table create/drop may arrive on a follower. Route those two
-    /// mutations to the current metadata Raft leader instead of failing
-    /// locally; every other operation keeps the generated local vtable.
-    fn makeHttpServiceVTable() VTable {
-        var vtable = makeServiceVTable(metadata_service.MetadataHttpService);
-        vtable.system_catalog = HttpRoutedCatalog.call;
-        vtable.tracks_sql_submission = true;
-        vtable.create_table = HttpRoutedTableMutations.createTable;
-        vtable.drop_table = HttpRoutedTableMutations.dropTable;
-        vtable.drop_table_exact = HttpRoutedTableMutations.dropTableExact;
-        return vtable;
+    // Routing to a leader is a transport concern. Keep the complete local
+    // dispatch and override only the calls with a remote forwarding path.
+    fn catalogDispatch(comptime T: type, comptime command_ownership: bool) VTable {
+        var methods = makeServiceVTable(T, command_ownership);
+        if (T == metadata_service.MetadataHttpService) {
+            methods.system_catalog = HttpRoutedCatalog.call;
+            methods.create_table = HttpRoutedTableMutations.createTable;
+            methods.drop_table = HttpRoutedTableMutations.dropTable;
+            methods.drop_table_exact = HttpRoutedTableMutations.dropTableExact;
+        }
+        return methods;
     }
 
     const HttpRoutedCatalog = struct {
@@ -3751,24 +3765,43 @@ pub const StatusSource = struct {
         };
     };
 
-    pub fn fromMetadataHttpService(svc: *metadata_service.MetadataHttpService) StatusSource {
+    pub fn fromCatalogSession(
+        comptime T: type,
+        host: *(if (@hasDecl(T, "openPublicSession")) T.Host else T),
+        catalog: table_catalog.CatalogSource,
+        changefeeds: @import("changefeed_metadata.zig").Port,
+        publications: @import("../metadata/pg_publication.zig").Port,
+        comptime command_ownership: bool,
+    ) StatusSource {
         return .{
-            .ptr = svc,
-            .vtable = &comptime makeHttpServiceVTable(),
-            .routing = table_catalog.CatalogSource.fromMetadataHttpService(svc).routingSource() catch unreachable,
-            .changefeeds = @import("changefeed_metadata.zig").Port.fromService(svc),
-            .pg_publications = @import("../metadata/pg_publication.zig").Port.fromService(svc),
+            .ptr = host,
+            .vtable = &comptime catalogDispatch(T, command_ownership),
+            .routing = catalog.routingSource() catch unreachable,
+            .changefeeds = changefeeds,
+            .pg_publications = publications,
         };
     }
 
+    pub fn fromMetadataHttpService(svc: *metadata_service.MetadataHttpService) StatusSource {
+        return fromCatalogSession(
+            metadata_service.MetadataHttpService,
+            svc,
+            table_catalog.CatalogSource.fromMetadataHttpService(svc),
+            @import("changefeed_metadata.zig").Port.fromService(svc),
+            @import("../metadata/pg_publication.zig").Port.fromService(svc),
+            true,
+        );
+    }
+
     pub fn fromMetadataService(svc: *metadata_service.MetadataService) StatusSource {
-        return .{
-            .ptr = svc,
-            .vtable = &comptime makeServiceVTable(metadata_service.MetadataService),
-            .routing = table_catalog.CatalogSource.fromMetadataService(svc).routingSource() catch unreachable,
-            .changefeeds = @import("changefeed_metadata.zig").Port.fromService(svc),
-            .pg_publications = @import("../metadata/pg_publication.zig").Port.fromService(svc),
-        };
+        return fromCatalogSession(
+            metadata_service.MetadataService,
+            svc,
+            table_catalog.CatalogSource.fromMetadataService(svc),
+            @import("changefeed_metadata.zig").Port.fromService(svc),
+            @import("../metadata/pg_publication.zig").Port.fromService(svc),
+            true,
+        );
     }
 
     pub fn fromMetadataServer(srv: *metadata_server.MetadataServer) StatusSource {
@@ -3784,46 +3817,7 @@ test "routed table mutation bounds the canonical create body before route select
     );
 }
 
-const RestoreMetadataSpec = struct {
-    table: metadata_table_manager.TableRecord,
-    ranges: []metadata_table_manager.RangeRecord,
-
-    pub fn deinit(self: *RestoreMetadataSpec, alloc: std.mem.Allocator) void {
-        metadata_table_manager.freeTable(alloc, self.table);
-        for (self.ranges) |record| metadata_table_manager.freeRange(alloc, record);
-        alloc.free(self.ranges);
-        self.* = undefined;
-    }
-};
-
-fn deriveRestoreMetadataSpec(
-    alloc: std.mem.Allocator,
-    table_name: []const u8,
-    location_uri: []const u8,
-    connection: []const u8,
-    artifact_backup_id: []const u8,
-    manifest: *const backups_api.TableBackupManifest,
-) !RestoreMetadataSpec {
-    try backups_api.validateRestoreManifest(alloc, manifest, manifest.backup_id);
-    if (manifest.artifact_integrity_mode != .declared)
-        return error.BackupIntegrityMissing;
-    if (!std.mem.eql(u8, manifest.table_name, table_name) and
-        !(system_catalog.isRestoreTarget(table_name) catch false)) return error.InvalidBackupRequest;
-    const table = backups_api.deriveRestoreTableRecord(alloc, table_name, location_uri, manifest) catch |err| switch (err) {
-        error.UnsupportedBackupMigrationState => return error.UnsupportedBackupMigrationState,
-        else => return err,
-    };
-    errdefer metadata_table_manager.freeTable(alloc, table);
-    const ranges = try backups_api.deriveRestoreRanges(alloc, table.table_id, location_uri, connection, artifact_backup_id, manifest);
-    errdefer {
-        for (ranges) |record| metadata_table_manager.freeRange(alloc, record);
-        alloc.free(ranges);
-    }
-    return .{
-        .table = table,
-        .ranges = ranges,
-    };
-}
+const deriveRestoreMetadataSpec = table_mutations.deriveRestoreMetadataSpec;
 
 const max_table_mutation_route_attempts: usize = 3;
 
@@ -4081,27 +4075,7 @@ fn replaceTableDefinitionOnService(
     if (!progress_only) runPostCommitMutationRound(svc, "replace_table_definition_legacy");
 }
 
-fn validateTableDefinitionReplacementOnService(
-    svc: anytype,
-    expected: metadata_table_manager.TableRecord,
-    replacement: metadata_table_manager.TableRecord,
-) !bool {
-    try metadata_service.ensureCoordinatedDecoderWithContext(svc, .{ .compare_and_replace_table = .{ .expected = expected, .replacement = replacement } }, .{});
-    if (try metadata_service.admitPrivacyProgressOnService(svc, expected, replacement)) return true;
-    var snapshot = try svc.adminSnapshot();
-    defer svc.freeAdminSnapshot(&snapshot);
-    try metadata_service.validateCurrentTableDefinitionOnService(svc, &snapshot, expected, replacement);
-    try metadata_table_manager.validateObjectTableMutation(std.heap.page_allocator, expected, replacement);
-    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(std.heap.page_allocator, replacement.indexes_json);
-    try managed_embedder.validateEmbeddingProducerOwnershipJson(std.heap.page_allocator, replacement.indexes_json);
-    if (try extension_table_ownership.definitionMutationTouchesOwnedState(
-        std.heap.page_allocator,
-        &snapshot,
-        expected,
-        replacement,
-    )) return error.ExtensionOwnedObject;
-    return false;
-}
+const validateTableDefinitionReplacementOnService = table_mutations.validateReplacement;
 
 fn replaceTableDefinitionOnServiceStamped(
     svc: anytype,
@@ -4153,52 +4127,14 @@ fn mutateSchemaOnService(
     body: []const u8,
     expected_version: ?u32,
 ) !tables_api.SchemaMutationResult {
-    var snapshot = try svc.adminSnapshot();
-    defer svc.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    if (extensionOwnsTableShape(&snapshot, table_name)) return error.ExtensionOwnedObject;
-    if (expected_version) |expected| {
-        if (try tables_api.schemaVersion(table.schema_json) != expected) return error.SchemaVersionChanged;
-    }
-
-    const updated = try tables_api.applySchemaMutationRecord(alloc, table, mode, body);
-    defer metadata_table_manager.freeTable(alloc, updated);
-    const version = try tables_api.schemaVersion(updated.schema_json);
-    svc.replaceTableDefinition(table.*, updated) catch |err| {
-        if (expected_version != null and err == error.TableGenerationChanged) return error.SchemaVersionChanged;
-        return err;
-    };
+    const result = try table_mutations.mutateSchema(svc, alloc, table_name, mode, body, expected_version);
     runPostCommitMutationRound(svc, "mutate_schema");
-    return .{
-        .version = version,
-        .schema_json = try alloc.dupe(u8, updated.schema_json),
-    };
+    return result;
 }
 
 fn createIndexOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
-    var snapshot = try svc.adminSnapshot();
-    defer svc.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    if (extensionOwnsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
-    const relational = @import("relational_index/mutation.zig");
-    if (try relational.isRelational(alloc, index_json)) {
-        const replacement = try relational.create(alloc, table.*, index_name, index_json);
-        defer metadata_table_manager.freeTable(alloc, replacement);
-        try svc.replaceTableDefinition(table.*, replacement);
-        runPostCommitMutationRound(svc, "create_relational_index");
-        return;
-    }
-    if (try relational.contains(alloc, table.schema_json, index_name)) return error.TableGenerationChanged;
-    const expanded_index_json = try tables_api.expandSchemaDerivedAlgebraicIndexAlloc(alloc, table_name, index_json, table.schema_json);
-    defer alloc.free(expanded_index_json);
-
-    var updated_record = table.*;
-    updated_record.indexes_json = try indexes_api.addIndexToTableIndexesJson(alloc, table.indexes_json, index_name, expanded_index_json);
-    defer alloc.free(updated_record.indexes_json);
-    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated_record.indexes_json);
-    try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated_record.indexes_json);
-    try svc.replaceTableDefinition(table.*, updated_record);
-    runPostCommitMutationRound(svc, "create_index_legacy");
+    try table_mutations.createIndex(svc, alloc, table_name, index_name, index_json);
+    runPostCommitMutationRound(svc, "create_index");
 }
 
 fn dropIndexOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
@@ -4206,56 +4142,18 @@ fn dropIndexOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []cons
 }
 
 fn dropIndexOnServiceStamped(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !metadata_api.CatalogMutationStamp {
-    var snapshot = try svc.adminSnapshot();
-    defer svc.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    if (extensionOwnsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
-    if (try @import("relational_index/mutation.zig").drop(alloc, table.*, index_name)) |replacement| {
-        defer metadata_table_manager.freeTable(alloc, replacement);
-        const stamp = try svc.replaceTableDefinitionStamped(table.*, replacement);
-        runPostCommitMutationRound(svc, "drop_relational_index");
-        return stamp;
-    }
-
-    const indexes_json = (try indexes_api.removeIndexFromTableIndexesJson(alloc, table.indexes_json, index_name)) orelse return error.IndexNotFound;
-    defer alloc.free(indexes_json);
-    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-    try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-    var updated_record = table.*;
-    updated_record.indexes_json = indexes_json;
-    const stamp = try svc.replaceTableDefinitionStamped(table.*, updated_record);
+    const stamp = try table_mutations.dropIndexStamped(svc, alloc, table_name, index_name);
     runPostCommitMutationRound(svc, "drop_index");
     return stamp;
 }
 
 fn putArtifactEnrichmentOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8, enrichment_json: []const u8) !void {
-    var snapshot = try svc.adminSnapshot();
-    defer svc.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    if (extensionOwnsEnrichment(&snapshot, table_name, artifact_name)) return error.ExtensionOwnedObject;
-
-    var updated_record = table.*;
-    updated_record.indexes_json = try indexes_api.addEnrichmentToTableIndexesJson(alloc, table.indexes_json, artifact_name, enrichment_json);
-    defer alloc.free(updated_record.indexes_json);
-    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated_record.indexes_json);
-    try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated_record.indexes_json);
-    try svc.replaceTableDefinition(table.*, updated_record);
+    try table_mutations.mutateArtifactEnrichment(svc, alloc, table_name, artifact_name, enrichment_json);
     runPostCommitMutationRound(svc, "put_artifact_enrichment");
 }
 
 fn deleteArtifactEnrichmentOnService(svc: anytype, alloc: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8) !void {
-    var snapshot = try svc.adminSnapshot();
-    defer svc.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    if (extensionOwnsEnrichment(&snapshot, table_name, artifact_name)) return error.ExtensionOwnedObject;
-
-    const indexes_json = (try indexes_api.removeEnrichmentFromTableIndexesJson(alloc, table.indexes_json, artifact_name)) orelse return error.EnrichmentNotFound;
-    defer alloc.free(indexes_json);
-    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-    try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-    var updated_record = table.*;
-    updated_record.indexes_json = indexes_json;
-    try svc.replaceTableDefinition(table.*, updated_record);
+    try table_mutations.mutateArtifactEnrichment(svc, alloc, table_name, artifact_name, null);
     runPostCommitMutationRound(svc, "delete_artifact_enrichment");
 }
 
@@ -4268,15 +4166,8 @@ fn persistRestoreTableIntent(
     artifact_backup_id: []const u8,
     manifest: *const backups_api.TableBackupManifest,
 ) !void {
-    var spec = try deriveRestoreMetadataSpec(alloc, table_name, location_uri, connection, artifact_backup_id, manifest);
-    defer spec.deinit(alloc);
-
-    try table_topology_mutations.restore(service, alloc, .{}, spec.table, spec.ranges);
-    // Topology is already committed. Reconciliation is continuously driven in
-    // the background, so an opportunistic local round must not turn a durable
-    // restore admission into a misleading retryable failure.
-    runPostMutationRound(service) catch |err|
-        std.log.warn("restore topology committed; immediate reconciliation deferred err={s}", .{@errorName(err)});
+    try table_mutations.persistRestoreTableIntent(service, alloc, .{}, table_name, location_uri, connection, artifact_backup_id, manifest);
+    runPostCommitMutationRound(service, "restore_table");
 }
 
 pub const default_metadata_mutation_retry_timeout_ns: u64 = 5 * std.time.ns_per_s;
@@ -33629,12 +33520,12 @@ pub const ApiHttpServer = struct {
             if (backend.garbage_collector == null) {
                 break :source recovery.pinSource(self.alloc, backend, request.backup_id);
             }
-            const lease_owner = try backup_repository.SnapshotRetentionOwner.issue(io);
             const now = std.Io.Timestamp.now(io, .real).toNanoseconds();
-            var retained = lease_owner.retain(self.alloc, backend, request.backup_id, now, self.nativeRestoreRetentionDeadline(now)) catch |err|
+            var candidate = backup_repository.SnapshotRetentionOwner.retainNew(io, self.alloc, backend, request.backup_id, now, self.nativeRestoreRetentionDeadline(now)) catch |err|
                 break :source err;
+            const retained = &candidate.retention;
             defer retained.deinit();
-            owner = lease_owner;
+            owner = candidate.owner;
             retained_digest = retained.lease.manifest_sha256[0..64].*;
             break :source recovery.pinResolvedSnapshot(retained.snapshot);
         } catch |err| return switch (err) {
@@ -38045,11 +37936,7 @@ fn installedExtensionMatchesProjected(expected: extension_domain.InstalledExtens
         std.mem.eql(u8, actual.scope.table_name, expected.scope.table_name);
 }
 
-fn extensionMemberTableName(member: extension_domain.ExtensionMember) ?[]const u8 {
-    if (member.table_name.len != 0) return member.table_name;
-    if (member.scope.kind == .table) return member.scope.table_name;
-    return null;
-}
+const extensionMemberTableName = extension_table_ownership.memberTableName;
 
 fn extensionIndexMemberTableName(member: extension_domain.ExtensionMember) ?[]const u8 {
     if (member.object_kind != .index) return null;
@@ -38103,25 +37990,9 @@ fn validateExtensionDataShapeSchema(alloc: std.mem.Allocator, schema_json: []con
     if (document_schemas != .object or document_schemas.object.count() == 0) return error.InvalidExtensionShape;
 }
 
-fn extensionOwnsIndex(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, index_name: []const u8) bool {
-    for (snapshot.extension_members) |member| {
-        const member_table = extensionIndexMemberTableName(member) orelse continue;
-        if (std.mem.eql(u8, member_table, table_name) and std.mem.eql(u8, member.object_name, index_name)) {
-            return true;
-        }
-    }
-    return false;
-}
+const extensionOwnsIndex = extension_table_ownership.ownsIndex;
 
-fn extensionOwnsEnrichment(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, enrichment_name: []const u8) bool {
-    for (snapshot.extension_members) |member| {
-        const member_table = extensionEnrichmentMemberTableName(member) orelse continue;
-        if (std.mem.eql(u8, member_table, table_name) and std.mem.eql(u8, member.object_name, enrichment_name)) {
-            return true;
-        }
-    }
-    return false;
-}
+const extensionOwnsEnrichment = extension_table_ownership.ownsEnrichment;
 
 fn extensionOwnsTableSchema(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
     for (snapshot.extension_members) |member| {
@@ -38132,14 +38003,7 @@ fn extensionOwnsTableSchema(snapshot: *const metadata_api.AdminSnapshot, table_n
     return false;
 }
 
-fn extensionOwnsTableShape(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
-    if (extensionOwnsTableSchema(snapshot, table_name)) return true;
-    for (snapshot.extension_members) |member| {
-        const member_table = extensionDataShapeMemberTableName(member) orelse continue;
-        if (std.mem.eql(u8, member_table, table_name)) return true;
-    }
-    return false;
-}
+const extensionOwnsTableShape = extension_table_ownership.ownsTableShape;
 
 fn extensionOwnsTableScopedObject(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
     for (snapshot.extension_members) |member| {

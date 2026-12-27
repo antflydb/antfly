@@ -41,6 +41,7 @@ pub fn compareAndSet(svc: anytype, alloc: std.mem.Allocator, write: store_mod.Ba
     defer alloc.free(canonical);
     var canonical_write = write;
     canonical_write.value = canonical;
+    if (@hasDecl(@TypeOf(svc.*), "ensureCatalogMutationReadWithContext")) try svc.ensureCatalogMutationReadWithContext(request);
     try metadata_service.ensureCoordinatedDecoderWithContext(svc, .{ .compare_and_set_backup_cohort = canonical_write }, request);
     request.markSQLSubmission();
     const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .compare_and_set_backup_cohort = canonical_write });

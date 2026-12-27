@@ -22,51 +22,35 @@ const protocol = @import("topology_protocol.zig");
 const Command = @import("storage/mod.zig").TransitionCommand;
 const Request = @import("antfly_local_sources").api_operation.RequestContext;
 const Handlers = struct {
-    const advance_managed_table = service.advanceManagedTable;
-    const reserve_managed_cohort_files = service.reserveManagedCohortFiles;
-    const publish_native_primary_routes = service.publishNativePrimaryRoutes;
-    const advance_native_canceled_restore_range = service.advanceNativeCanceledRestoreRange;
-    const confirm_native_canceled_restore_drained_voter = service.confirmNativeCanceledRestoreDrainedVoter;
-    const confirm_native_restore_range = service.confirmNativeRestoreRange;
-    const publish_native_restore_table = service.publishNativeRestoreTable;
-    const begin_native_primary_retirement = service.beginNativePrimaryRetirement;
-    const release_native_primary_name = service.releaseNativePrimaryName;
-    const drop_native_primary_table = service.dropNativePrimaryTable;
-    const drain_native_primary_table = service.drainNativePrimaryTable;
-    const advance_native_primary_retirement = service.advanceNativePrimaryRetirement;
-    const fence_native_primary_range = service.fenceNativePrimaryRange;
-    const prepare_native_primary_mounts = service.prepareNativePrimaryMounts;
-    const prepare_native_primary_create = service.prepareNativePrimaryCreate;
-    const managed_table_file = service.mutateManagedTableFile;
-    const reserve_managed_table = service.reserveManagedTable;
-    const seal_managed_table = service.sealManagedTable;
-    const publish_managed_table = service.publishManagedTable;
-    const advance_managed_table_grants = service.advanceManagedTableGrants;
-    const assemble_managed_replica_cohort = service.assembleManagedReplicaCohort;
-    const admit_managed_replica_cohort = service.admitManagedReplicaCohort;
-    const start_managed_checkpoint_policy = service.startManagedCheckpointPolicy;
-    const activate_managed_checkpoint_policy = service.activateManagedCheckpointPolicy;
+    pub const advance_managed_table = service.advanceManagedTable;
+    pub const reserve_managed_cohort_files = service.reserveManagedCohortFiles;
+    pub const publish_native_primary_routes = service.publishNativePrimaryRoutes;
+    pub const advance_native_canceled_restore_range = service.advanceNativeCanceledRestoreRange;
+    pub const confirm_native_canceled_restore_drained_voter = service.confirmNativeCanceledRestoreDrainedVoter;
+    pub const confirm_native_restore_range = service.confirmNativeRestoreRange;
+    pub const publish_native_restore_table = service.publishNativeRestoreTable;
+    pub const begin_native_primary_retirement = service.beginNativePrimaryRetirement;
+    pub const release_native_primary_name = service.releaseNativePrimaryName;
+    pub const drop_native_primary_table = service.dropNativePrimaryTable;
+    pub const drain_native_primary_table = service.drainNativePrimaryTable;
+    pub const advance_native_primary_retirement = service.advanceNativePrimaryRetirement;
+    pub const fence_native_primary_range = service.fenceNativePrimaryRange;
+    pub const prepare_native_primary_mounts = service.prepareNativePrimaryMounts;
+    pub const prepare_native_primary_create = service.prepareNativePrimaryCreate;
+    pub const managed_table_file = service.mutateManagedTableFile;
+    pub const reserve_managed_table = service.reserveManagedTable;
+    pub const seal_managed_table = service.sealManagedTable;
+    pub const publish_managed_table = service.publishManagedTable;
+    pub const advance_managed_table_grants = service.advanceManagedTableGrants;
+    pub const assemble_managed_replica_cohort = service.assembleManagedReplicaCohort;
+    pub const admit_managed_replica_cohort = service.admitManagedReplicaCohort;
+    pub const start_managed_checkpoint_policy = service.startManagedCheckpointPolicy;
+    pub const activate_managed_checkpoint_policy = service.activateManagedCheckpointPolicy;
 };
 
 pub fn dispatch(session: anytype, a: std.mem.Allocator, request: Request, comptime tag: std.meta.Tag(@import("../system_catalog/server_call.zig").Call), payload: anytype) anyerror![]u8 {
+    if (comptime !@hasDecl(Handlers, @tagName(tag))) @compileError("catalog operation lacks shared dispatch or protocol requirement: " ++ @tagName(tag));
     const handler = @field(Handlers, @tagName(tag));
-    // Only restart individual conditional mutations. A coordinator can
-    // already have published earlier steps when a later proposal loses.
-    const single = switch (tag) {
-        .seal_managed_table,
-        .advance_managed_table_grants,
-        .publish_managed_table,
-        .activate_managed_checkpoint_policy,
-        .managed_table_file,
-        .admit_managed_replica_cohort,
-        .reserve_managed_table,
-        .confirm_native_restore_range,
-        .confirm_native_canceled_restore_drained_voter,
-        => true,
-        else => false,
-    };
-    if (comptime single and @hasDecl(@TypeOf(session.*), "retryCatalogMutation"))
-        return session.retryCatalogMutation(request, handler, .{ a, request, payload });
     return handler(session, a, request, payload);
 }
 
@@ -80,12 +64,31 @@ pub fn supportsDecoder(version: u16) bool {
         protocol.managed_checkpoint_pq_version,
         protocol.managed_table_file_cipher_version,
         protocol.native_primary_readiness_version...protocol.native_primary_restore_cleanup_version,
+        protocol.signed_native_backup_restore_version,
+        protocol.native_restore_manifest_required_version,
         protocol.managed_initial_wrapping_keys_version,
         protocol.managed_file_rotation_version,
         protocol.managed_file_rotation_cutover_pq_version...protocol.managed_file_installation_pq_version,
         => true,
         else => false,
     };
+}
+
+/// A new signed job atomically installs the group-wide manifest policy.
+/// Progress only updates a pinned job. Unsigned jobs still require the
+/// cleanup identity needed to drain an interrupted restore.
+pub fn nativeRestoreJobDecoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
+    const inputs = @import("../api/restore_job_inputs.zig");
+    const record = switch (command) {
+        .create_restore_job, .upsert_restore_job => |job| job,
+        else => return null,
+    };
+    const version = try inputs.nativeBackupVersion(a, record.value) orelse return null;
+    if (version != inputs.signed_native_backup_job_version) return protocol.native_primary_restore_cleanup_version;
+    return if (command == .create_restore_job)
+        @import("hybrid_proof.zig").GroupFloor.signed_manifest.version()
+    else
+        protocol.signed_native_backup_restore_version;
 }
 
 /// Both voter admission and conditional submission use the wire payload's

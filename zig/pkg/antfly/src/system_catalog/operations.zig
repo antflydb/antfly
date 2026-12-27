@@ -2952,6 +2952,7 @@ fn fkGenerationProofMinimum(source: @FieldType(fk_publication.Command, "source_r
 
 pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.Command) ![]u8 {
     if (!context.fk_generation_publication_authority) return error.Forbidden;
+    try @import("dispatch.zig").prepareFkPublication(svc, alloc, context, command);
     try command.validateShape();
     try context.ensureActive();
     if (command.plan) |plan| try plan.requireAdmissionCoverage();
@@ -3835,9 +3836,26 @@ pub fn callSqlRestoreControl(svc: anytype, alloc: std.mem.Allocator, context: op
 
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
+    return @import("dispatch.zig").execute(svc, alloc, context, input, dispatchAtCut);
+}
+
+fn initialFkTransition(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand) anyerror![]u8 {
+    if (@hasDecl(@TypeOf(svc.*), "initialFkTransition")) return svc.initialFkTransition(alloc, context, command);
+    return mutateFkInitialCreate(svc, alloc, context, command, false);
+}
+
+/// One exhaustive application dispatcher for every public, internal and
+/// worker caller. A lifecycle tag missing a registered handler is a build
+/// error. Protocol-only tags must be classified before reaching this point.
+fn dispatchAtCut(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) anyerror![]u8 {
+    const T = @TypeOf(svc.*);
+    const dispatch = @import("dispatch.zig");
+    try dispatch.prepare(svc, alloc, context, input);
     return switch (input) {
-        .restore_worker_apply, .transaction_session_read, .transaction_session_compare => error.UnsupportedOperation,
-        .sql_population_lineage => |request| sqlPopulationLineage(svc, alloc, context, request),
+        inline .restore_worker_apply, .transaction_session_read, .transaction_session_compare, .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => |_, tag| {
+            if (comptime @import("operation_policy.zig").definition(tag).protocol == .application) @compileError("missing protocol requirement for " ++ @tagName(tag));
+            unreachable;
+        },
         .sql_snapshot_cohort => |request| sqlSnapshotCohort(svc, alloc, context, request),
         .resolver_authority_mutate => |write| @import("../metadata/resolver_authority.zig").mutateOnService(svc, alloc, write, context),
         .resolver_catalog_read => |read| readResolverCatalog(svc, alloc, context, read),
@@ -3874,7 +3892,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .backup_cohort_read,
         .backup_cohort_first,
         .backup_cohort_write,
-        => if (comptime @TypeOf(svc) == *@import("../metadata/service.zig").MetadataHttpService)
+        => if (comptime T == @import("../metadata/service.zig").MetadataHttpService or @hasDecl(T, "prepareRestoreChange"))
             callBackupRestore(svc, alloc, context, input)
         else
             error.UnsupportedOperation,
@@ -3883,12 +3901,11 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_relation_boot_submit,
         => callSqlRelationLifecycle(svc, alloc, context, input),
         .fk_generation_publication_begin => |plan| mutateFkGenerationPublication(svc, alloc, context, .{ .plan_id = plan.id, .child_table_id = plan.child_before.table_id, .expected_revision = 0, .action = .begin, .plan = plan, .catalog_coverage = plan.catalog_coverage }),
-        .fk_generation_publication_mutate => |command| mutateFkGenerationPublication(svc, alloc, context, command),
+        .fk_generation_publication_mutate => |command| if (command.action == .begin)
+            error.InvalidCatalogMutation
+        else
+            mutateFkGenerationPublication(svc, alloc, context, command),
         .sql_completion_ready, .sql_completion_reference, .sql_completion_reference_mutate, .fk_publication_completion => callSqlPublicationCompletion(svc, alloc, context, input),
-        .fk_generation_publication_status => |child_table_id| fkGenerationPublicationStatusJson(svc, alloc, context, child_table_id),
-        .fk_generation_publication_work => |after_child_table_id| fkGenerationPublicationWorkJson(svc, alloc, context, after_child_table_id),
-        .fk_generation_publication_decision => |request| fkGenerationPublicationDecisionJson(svc, alloc, context, request),
-        .fk_generation_publication_source_decision => |request| fkGenerationPublicationSourceDecisionJson(svc, alloc, context, request),
         .relational_index_status,
         .relational_index_prepare,
         .relational_index_begin,
@@ -3912,12 +3929,15 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .schema_validation_receipt_read,
         .schema_validation_submit,
         => callSchemaValidation(svc, alloc, context, input),
-        .query_population_job => |request| callQueryPopulationJob(svc, alloc, context, request, svc.query_population_jobs),
-        .query_population_prepare => |request| prepareQueryPopulation(svc, alloc, context, request, .activate),
+        .query_population_job => |request| callQueryPopulationJob(svc, alloc, context, request, if (@hasDecl(T, "catalogPopulationJobs")) svc.catalogPopulationJobs() else svc.query_population_jobs),
+        .query_population_prepare => |request| prepareQueryPopulation(svc, alloc, context, request, if (@hasDecl(T, "requirePopulationDecoder")) .require_active else .activate),
         .fk_initial_create_prepare => |request| prepareFkInitialCreate(svc, alloc, context, request),
         .constraint_name_prepare, .constraint_name_check => readConstraintNames(svc, alloc, context, input),
-        .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }, false),
-        .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command.*, false),
+        .fk_initial_create_begin => |plan| initialFkTransition(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }),
+        .fk_initial_create_mutate => |command| if (command.action == .begin or command.action == .cancel_unpublished)
+            error.InvalidCatalogMutation
+        else
+            initialFkTransition(svc, alloc, context, command.*),
         // A shared internal catalog read capability cannot attest to the
         // requested physical store. Leave the durable projection available to
         // a future store-bound transport, but never serve it through this
@@ -3926,10 +3946,15 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .store_root_enroll, .fk_initial_retirement_ack => storeRootMutation(svc, alloc, context, input),
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
         .store_root_pq_pins => |identities| storeRootPqPins(svc, alloc, context, identities),
-        .native_raft_return_cutover => |command| commitNativeRaftReturn(svc, alloc, context, command, protocol.native_return_cutover_version),
-        .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => error.UnsupportedOperation,
+        .native_raft_return_cutover => |command| commitNativeRaftReturn(svc, alloc, context, command, if (@hasDecl(T, "nativeReturnDecoder")) svc.nativeReturnDecoder() else protocol.native_return_cutover_version),
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
+        .sql_catalog_outcome,
+        .sql_population_lineage,
+        .fk_generation_publication_status,
+        .fk_generation_publication_work,
+        .fk_generation_publication_decision,
+        .fk_generation_publication_source_decision,
         .native_primary_point_route,
         .native_primary_backup_route,
         .native_primary_backup_plan,
@@ -3982,6 +4007,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
+            if (@hasDecl(T, "projectCatalogRead")) break :blk svc.projectCatalogRead(alloc, context, input);
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             const identity = if (input == .write_validation_revision) try svc.metadataIncarnation() else null;
@@ -4016,19 +4042,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_routine_outcome,
         => callSqlTypeCatalog(svc, alloc, context, input),
         .sql_publication_slot_control,
+        .sql_publication_capture_work,
         .sql_publication_collection_ack,
         .sql_publication_advance,
-        .sql_publication_capture_work,
         => callSqlPublication(svc, alloc, context, input),
         .sql_catalog_prepare => |request| prepareSqlCatalog(svc, alloc, context, request),
         .sql_catalog_mutate => |command| mutateSqlCatalog(svc, alloc, context, command),
-        .sql_catalog_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlCatalogOutcome(alloc, svc.metadata_group_id, request);
-        },
         .sql_native_index_mutate,
         .sql_native_index_prepare,
         .sql_native_index_outcome,

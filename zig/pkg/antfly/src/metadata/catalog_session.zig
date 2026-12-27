@@ -44,3 +44,31 @@ pub fn validateWorkAuthority(backend: anytype, request: Request) !void {
     const expected = request.metadata_work orelse return error.NotLeader;
     if (!@import("std").meta.eql(expected, try backend.acquireCatalogWork(request))) return error.NotLeader;
 }
+
+/// A public operation borrows the long-lived service or opens one local
+/// session on its host. The latter owns the read cut for this request only.
+/// Nothing stored in the public server may point at the per-call session.
+pub fn PublicCall(comptime Service: type) type {
+    const scoped = @hasDecl(Service, "openPublicSession");
+    return struct {
+        const Self = @This();
+        storage: if (scoped) Service else *Service,
+
+        pub fn init(ptr: *anyopaque, request: Request) Self {
+            return .{ .storage = if (scoped) Service.openPublicSession(ptr, request) else @ptrCast(@alignCast(ptr)) };
+        }
+
+        pub fn servicePtr(self: *Self) *Service {
+            return if (scoped) &self.storage else self.storage;
+        }
+
+        /// Only a backend with proof that an attempt was never applied may
+        /// re-enter a handler. Never replay a timeout or ambiguous admission.
+        pub fn invoke(ptr: *anyopaque, request: Request, comptime handler: anytype, args: anytype) anyerror!@typeInfo(@TypeOf(@call(.auto, handler, .{@as(*Service, undefined)} ++ args))).error_union.payload {
+            var call = init(ptr, request);
+            const svc = call.servicePtr();
+            if (scoped) return svc.executePublicRequest(request, handler, args);
+            return @call(.auto, handler, .{svc} ++ args);
+        }
+    };
+}
