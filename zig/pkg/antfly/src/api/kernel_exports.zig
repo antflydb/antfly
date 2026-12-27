@@ -364,6 +364,12 @@ pub fn contextStatement(context: *const CallContext) callconv(.c) abi.Status {
     return .ok;
 }
 
+pub fn runCatalogRecovery(context: *const CallContext) callconv(.c) abi.Status {
+    if (validateCall(abi.CatalogRecoveryInput, void, context)) |failure| return failure;
+    serverState(context).server.runCatalogRecovery(input(abi.CatalogRecoveryInput, context).*) catch |err| return fail(err);
+    return .ok;
+}
+
 pub fn scheduleSessionMaintenance(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(void, void, context)) |failure| return failure;
     serverState(context).server.scheduleSessionMaintenance() catch |err| return fail(err);
@@ -636,6 +642,7 @@ const function_table: abi.FunctionTable = .{
     .resume_restore_jobs = &resumeRestoreJobs,
     .poll_restore_jobs = &pollRestoreJobs,
     .prepare_restore_leadership = &prepareRestoreLeadership,
+    .run_catalog_recovery = &runCatalogRecovery,
     .schedule_session_maintenance = &scheduleSessionMaintenance,
     .storage_maintenance_active = &storageMaintenanceActive,
     .check_ready = &checkReady,

@@ -1901,6 +1901,10 @@ pub const RaftApplyStore = struct {
         };
     }
 
+    pub fn listPlanningTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]metadata.TableRecord {
+        return self.catalogProjection([]metadata.TableRecord, alloc, group_id, .planning_tables);
+    }
+
     pub fn listTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]metadata.TableRecord {
         return try self.projectionWithAllocator([]metadata.TableRecord, alloc, .{ .kind = .tables, .group_id = group_id });
     }

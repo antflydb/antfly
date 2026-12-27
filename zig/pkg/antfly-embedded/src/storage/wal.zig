@@ -73,6 +73,7 @@ pub const WalOptions = struct {
     directory_keyring: ?DirectoryKeyringOptions = null,
     map_size: usize = 64 * 1024 * 1024, // 64MB default
     no_sync: bool = false,
+    disable_compression: bool = false,
     artificial_sync_delay_ns: u64 = 0,
     group_commit_window_ns: u64 = 0,
     group_commit_max_requests: usize = 64,
@@ -273,6 +274,9 @@ pub const WAL = struct {
     store_owner: StoreOwner,
     directory_keys_mount: ?*directory_keys.Mount = null,
     next_lsn: std.atomic.Value(u64),
+    // Lower bound maintained under exclusive writer admission. Reopened
+    // timelines discover their retained prefix on the first truncation.
+    prefix_floor: ?u64 = null,
     // An ambiguous backend commit can leave both data and next-LSN metadata
     // ahead of the in-memory cursor. Reopen before admitting another writer.
     recovery_required: std.atomic.Value(bool) = .init(false),
@@ -454,6 +458,7 @@ pub const WAL = struct {
         var cur = try read_txn.cursor();
         defer cur.close();
 
+        cur.setKeysOnly();
         const last = try cur.last();
 
         if (last) |entry| {
@@ -469,6 +474,7 @@ pub const WAL = struct {
             .store_owner = store_owner,
             .directory_keys_mount = mount,
             .next_lsn = .init(next_lsn),
+            .prefix_floor = if (next_lsn == 1) 1 else null,
             .group_commit_window_ns = opts.group_commit_window_ns,
             .group_commit_max_requests = @max(@as(usize, 1), opts.group_commit_max_requests),
             .commit_completion_delay_ns = resolvedCommitCompletionDelayNs(opts),
@@ -778,12 +784,39 @@ pub const WAL = struct {
         var txn = try self.beginWriteTxn();
         errdefer txn.abort();
 
+        // A write cursor must pin a snapshot of the entire mutable
+        // memtable, including the checkpoint that just replaced this prefix.
+        // For a bounded run of assigned LSNs, delete their big-endian keys
+        // directly. Keep the cursor for unknown or very sparse histories.
+        const end = @min(self.nextLsn(), up_to_lsn +| 1);
+        if (self.prefix_floor) |first| {
+            if (end <= first) {
+                txn.abort();
+                return;
+            }
+            if (end - first <= 4096) {
+                var lsn = first;
+                while (lsn < end) : (lsn += 1) {
+                    const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
+                    txn.delete(&key) catch |err| switch (err) {
+                        error.NotFound => continue,
+                        else => return err,
+                    };
+                }
+                try self.commitWrite(&txn, backend_types.commit_progress);
+                self.prefix_floor = end;
+                return;
+            }
+        }
+
         var to_delete = std.ArrayListUnmanaged([8]u8).empty;
         defer to_delete.deinit(std.heap.page_allocator);
 
         {
             var cur = try txn.cursor();
             defer cur.close();
+            // Never materialize checkpoint payloads just to collect LSNs.
+            cur.setKeysOnly();
 
             var maybe_entry = try cur.first();
             while (maybe_entry) |entry| {
@@ -810,6 +843,7 @@ pub const WAL = struct {
         }
 
         try self.commitWrite(&txn, backend_types.commit_progress);
+        self.prefix_floor = end;
     }
 
     /// Truncate all entries with LSN > the given value and move the append
@@ -833,6 +867,8 @@ pub const WAL = struct {
         {
             var cur = try txn.cursor();
             defer cur.close();
+            // Never materialize checkpoint payloads just to collect LSNs.
+            cur.setKeysOnly();
 
             const start_key = std.mem.toBytes(std.mem.nativeToBig(u64, next_lsn));
             var maybe_entry = try cur.seekAtOrAfter(&start_key);
@@ -855,6 +891,7 @@ pub const WAL = struct {
         }
         try putNextLsnMeta(&txn, next_lsn);
         try self.commitWrite(&txn, backend_types.commit_progress);
+        if (self.prefix_floor) |first| self.prefix_floor = @min(first, next_lsn);
         self.next_lsn.store(next_lsn, .release);
     }
 
@@ -1176,6 +1213,7 @@ pub const WAL = struct {
             stats.inner_index_syncs = after.wal_index_syncs -| before.wal_index_syncs;
         }
         progress.maybe_applied = true;
+        if (initial) |first| self.prefix_floor = first;
         self.next_lsn.store(lsn, .release);
         if (self.sync_after_commit) {
             const sync_stats = self.store_owner.syncCommitDurability() catch |err| {
@@ -1279,6 +1317,7 @@ fn openStoreOwner(alloc: Allocator, path: [*:0]const u8, opts: WalOptions) !Stor
             }
 
             var lsm_options = opts.lsm_options;
+            if (opts.disable_compression) lsm_options.table_block_compression = .none;
             lsm_options.backend.read_only = opts.read_only;
             if (opts.read_only) lsm_options.backend.create_if_missing = false;
             lsm_options.backend.durability = if (opts.no_sync) .none else lsm_options.backend.durability;
@@ -3494,6 +3533,55 @@ test "wal reopen preserves state" {
         const lsn3 = try w.append("third");
         try std.testing.expectEqual(@as(u64, 3), lsn3);
     }
+}
+
+test "wal prefix floor follows a sparse bootstrap and rewind below a deleted prefix" {
+    var buf: [256]u8 = undefined;
+    const path = walTmpPath(&buf);
+    defer cleanupWalDir(path);
+    var wal = try WAL.open(path, .{});
+    defer wal.close();
+    const first = std.math.maxInt(u64) - 100;
+    try std.testing.expectEqual(first, try wal.appendAt(first, "bootstrap"));
+    try wal.truncate(std.math.maxInt(u64));
+    try wal.truncateAfter(6);
+    try std.testing.expectEqual(@as(u64, 7), try wal.append("new timeline"));
+    try wal.truncate(7);
+    try std.testing.expect((try wal.readAt(std.testing.allocator, 7)) == null);
+    try std.testing.expectEqual(@as(u64, 8), wal.nextLsn());
+}
+
+test "wal truncation preserves a large checkpoint across prefix deletion and suffix rewind" {
+    const alloc = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const path = walTmpPath(&buf);
+    defer cleanupWalDir(path);
+    const image = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(image);
+    @memset(image, 0x5a);
+    {
+        var wal = try WAL.open(path, .{});
+        defer wal.close();
+        _ = try wal.append(image);
+        _ = try wal.append("delta");
+        image[0] = 0x42;
+        _ = try wal.append(image);
+        _ = try wal.append("discard");
+        try wal.truncate(2);
+        try wal.truncateAfter(3);
+    }
+    var wal = try WAL.open(path, .{});
+    defer wal.close();
+    try std.testing.expectEqual(@as(u64, 4), try wal.append("replacement"));
+    const entries = try wal.iterateFrom(alloc, 1);
+    defer {
+        for (entries) |entry| alloc.free(@constCast(entry.data));
+        alloc.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(u64, 3), entries[0].lsn);
+    try std.testing.expectEqualSlices(u8, image, entries[0].data);
+    try std.testing.expectEqualStrings("replacement", entries[1].data);
 }
 
 test "wal truncate then reopen keeps monotonic lsns" {

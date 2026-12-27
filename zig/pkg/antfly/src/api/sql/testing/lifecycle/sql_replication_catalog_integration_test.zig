@@ -214,7 +214,7 @@ const PublicationCampaign = struct {
         while (time.monotonicNs() < deadline) {
             try ctx.checkDrivers();
             if (coordinator.subscriptionSnapshotSigner()) |signer| {
-                const proof = signer.sign(signer.ptr, ctx.alloc, expected, .{
+                const proof = signer.proof(ctx.alloc, expected, .{
                     .setting_admin = true,
                     .deadline_ns = @min(deadline, time.monotonicNs() +| std.time.ns_per_s),
                 }) catch |err| switch (err) {
@@ -288,7 +288,7 @@ const PublicationCampaign = struct {
             if (entry.action == .apply) {
                 const task = entry.action.apply;
                 if (server.cfg.publication_capture_driver) |driver| {
-                    _ = driver.execute(driver.ptr, a, task.table, .{ .apply = task.request }, .{
+                    _ = driver.control(.capture, a, task.table, .{ .apply = task.request }, .{
                         .setting_admin = true,
                         .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s,
                     }) catch |err| {

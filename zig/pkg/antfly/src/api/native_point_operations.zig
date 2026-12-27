@@ -18,6 +18,18 @@ const birth = @import("../metadata/native_primary_birth.zig");
 const local = @import("antfly_local_sources");
 
 pub const timeout_ms: u32 = 1_000;
+
+// The destination must resolve the route through a second catalog barrier
+// and then wait for durable apply. A single read timeout shared by both can
+// expire immediately after admission. Leave the caller's deadline in force.
+pub const write_apply_ms: u32 = 2_000;
+pub const write_timeout_ms: u32 = timeout_ms + write_apply_ms;
+
+pub fn requireApplyBudget(context: local.api_operation.RequestContext) !void {
+    if (try context.remainingTimeoutMs()) |remaining| {
+        if (remaining < timeout_ms) return error.DeadlineExceeded;
+    }
+}
 pub const max_request_bytes = 8 * 1024;
 pub const max_response_bytes = 16 * 1024 * 1024;
 pub const version_header = "X-Antfly-Version";

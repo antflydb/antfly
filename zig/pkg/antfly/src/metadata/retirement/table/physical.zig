@@ -144,7 +144,12 @@ pub const Evidence = union(enum) {
     }
 };
 pub const Receipt = struct { root: Lookup, ordinal: u16, step: Step, evidence: Evidence };
-pub const ReceiptRecord = records.Record(Receipt, "TRPR", 4096);
+// Native owners can countersign the receipt. The encoded signature alone
+// exceeds 4 KiB. Bound its canonical string separately from the root proof,
+// full-width positions, namespace, schema digests and retirement envelope.
+// The wire stores the actual body length and checksum, never the capacity.
+const receipt_capacity = 8 * 1024 + @sizeOf(@import("../../detached_proof.zig").EncodedSignature);
+pub const ReceiptRecord = records.Record(Receipt, "TRPR", receipt_capacity);
 pub const Prepared = struct { plan: fk.Plan, encoded: []const u8, owners: []Owner, summary: Summary };
 
 pub fn prepare(a: A, scratch: A, plan: fk.Plan) !Prepared {

@@ -223,9 +223,24 @@ pub const index_manager_vopr = @import("storage/index_manager_vopr.zig");
 pub const db_split_vopr = @import("storage/db_split_vopr.zig");
 
 test {
+    // Shared catalog contracts must run even when an engine adapter is
+    // omitted by a filtered test build.
+    _ = @import("system_catalog/operation_policy.zig");
+    _ = @import("metadata/catalog_admission.zig");
+    _ = @import("metadata/catalog_capabilities.zig");
+    _ = @import("metadata/catalog_maintenance.zig");
+    _ = @import("metadata/catalog_publication.zig");
+    _ = @import("metadata/catalog_client.zig");
+    _ = @import("metadata/restore_dispatch.zig");
+    _ = @import("metadata/catalog_watch.zig");
+    _ = @import("metadata/catalog_convergence.zig");
+    _ = @import("metadata/transition_commit.zig");
+    _ = @import("metadata/catalog_store_root.zig");
+    _ = @import("system_catalog/journaled_mutation.zig");
     // Explicit discovery for the metadata graph/logical contract gate.
     _ = @import("system_catalog/graph_preparation.zig");
     _ = @import("antfly_local_sources").sql_catalog.trigger_preparation;
+    _ = @import("api/dense_search_profile.zig");
     _ = @import("system_catalog/server_call.zig");
     _ = @import("system_catalog/operations.zig");
     _ = @import("vopr/index_maintenance.zig");

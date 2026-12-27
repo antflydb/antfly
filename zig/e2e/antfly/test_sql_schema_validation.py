@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 
 import requests
@@ -29,7 +28,7 @@ from conftest import (
     StandaloneAntflyServer,
     resolve_binary_path,
 )
-from helpers import execute_distributed_sql, wait_until
+from helpers import execute_distributed_sql, wait_for_schema_validation, wait_until
 from test_backup_restore import _replication_backends
 from test_backup_restore import (
     three_by_three_backup_cluster as replicated_cluster_fixture,
@@ -37,63 +36,6 @@ from test_backup_restore import (
 from test_online_merge_recovery import wait_for_constraint_activation
 
 three_by_three_backup_cluster = replicated_cluster_fixture
-
-
-def _wait_validation(client, path, token, logs, *, failure=False):
-    deadline = time.monotonic() + 45
-    last_response = None
-    last_progress = None
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AssertionError(
-                (
-                    "Schema publication polling timed out",
-                    token,
-                    last_response,
-                    last_progress,
-                    logs(),
-                )
-            )
-        # Re-read only the original receipt. Never repeat the ALTER on timeout.
-        try:
-            observed = client.get(
-                path + "/schema/publication",
-                headers={"X-Antfly-Schema-Validation-Token": token},
-                timeout=min(10, remaining),
-            )
-        except (requests.ConnectionError, requests.Timeout):
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.1)
-            continue
-        last_response = observed.status_code
-        if observed.status_code in (503, 504) and time.monotonic() < deadline:
-            time.sleep(0.1)
-            continue
-        assert observed.status_code == 200, (
-            observed.status_code,
-            observed.text,
-            logs(),
-        )
-        progress = observed.json()
-        last_progress = progress
-        assert progress["schema_validation_token"] == token
-        if progress["state"] == "succeeded":
-            assert not failure, progress
-            assert (
-                0
-                < progress["owner_count"]
-                == progress["ready"]
-                == progress["installed"]
-                == progress["released"]
-            ), progress
-            return progress
-        if progress["state"] == "failed":
-            assert failure and progress["failure"] == "not_null_violation", progress
-            return progress
-        assert progress["state"] in ("pending", "admission_unknown"), progress
-        time.sleep(0.05)
 
 
 def test_native_sql_validation_preserves_uuid_rows_through_failure_and_restart():
@@ -132,7 +74,7 @@ def test_native_sql_validation_preserves_uuid_rows_through_failure_and_restart()
                 return None
             token = result.get("ddl_receipt", {}).get("schema_validation_token")
             if token:
-                _wait_validation(
+                wait_for_schema_validation(
                     requests,
                     server.api_url + "/tables/usage_records",
                     token,
@@ -251,19 +193,19 @@ def test_distributed_sql_validation_receipts_survive_cold_majorities(
         validation = validate(allowed_error_code="23502")
         if validation.get("code") != "23502":
             rejected = validation["ddl_receipt"]["schema_validation_token"]
-            _wait_validation(
+            wait_for_schema_validation(
                 session, observer + scoped, rejected, cluster.debug_logs, failure=True
             )
         assert sql(observer, read)["rows"] == before
         sql(writer, "UPDATE usage_records SET status='ready' WHERE id=1")
         accepted = validate()["ddl_receipt"]
         token = accepted["schema_validation_token"]
-        progress = _wait_validation(
+        progress = wait_for_schema_validation(
             session, observer + scoped, token, cluster.debug_logs
         )
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
-        restored = _wait_validation(
+        restored = wait_for_schema_validation(
             session, reader + "/tables/usage_records", token, cluster.debug_logs
         )
         assert restored["owner_count"] == progress["owner_count"]

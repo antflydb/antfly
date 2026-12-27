@@ -68,13 +68,14 @@ pub const Gate = struct {
 
     pub fn barrier(self: *Gate, group: anytype) !u64 {
         const io = group.peer.io;
-        const ticket = self.tickets.fetchAdd(1, .monotonic) + 1;
+        const ticket = @import("../quepaxa/read_ticket.zig").register(&self.tickets);
         try self.batch.lock(io);
         defer self.batch.unlock(io);
+        try io.checkCancel();
         // Never let an arrival join a read that began before it arrived.
         // Only publish the high-water mark after a successful quorum.
-        if (ticket <= self.through) return self.verified_index;
-        const cohort = self.tickets.load(.monotonic);
+        if (ticket != null and ticket.? <= self.through) return self.verified_index;
+        const cohort = self.tickets.load(.seq_cst);
         const index = try group.activatedRankedBarrier(self.verified_index);
         self.verified_index = index;
         self.through = cohort;

@@ -30,3 +30,16 @@ Run `zig build antfly-api-retained-quota-test antfly-api-table-read-test -Dstrip
 ## Qualifying recovery
 
 The [common workload](../../../../e2e/antfly/replication_recovery_workload.py) withholds one response, confirms durability through the fixture, and checks table identity, updates, and deletion before failure. The [distributed fixture](../../../../e2e/antfly/test_replication_recovery.py) loses a quorum and reopens cold majorities. The [standby fixture](../../../../e2e/antfly/test_standby.py) waits for the applied position, isolates a later local write, and promotes with an explicit fence. Both verify the recovered prefix, scan pages, and index results. Set `ANTFLY_E2E_QUEPAXA=1` to include the QuePaxa parameter.
+
+### Reproducing ambiguous catalog writes
+
+From `zig/e2e/antfly/`, use the same server binary for both engines. Set `ANTFLY_BIN` to its absolute path and run the following in the E2E Python environment.
+
+```sh
+ANTFLY_E2E_QUEPAXA=1 ANTFLY_E2E_PRESERVE_ROOT_ON_FAILURE=1 \
+  python -m pytest -v --tb=short \
+  test_sql_population.py::test_population_and_lock_ownership_survive_cold_majorities \
+  test_online_merge_recovery.py::test_cdc_destination_grant_survives_handoff_and_revocation
+```
+
+For a timeout at `PREPARE TRANSACTION 'process_lock_custody'`, check the coordinator's durable transaction state and lock ownership before retrying. For a CDC setup failure, distinguish spool provisioning from target table creation. If creation returned an unknown outcome, preserve the original response and subsequent catalog observations. A single missing table observation cannot prove the write was rejected.

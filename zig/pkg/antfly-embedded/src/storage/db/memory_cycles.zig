@@ -363,34 +363,79 @@ fn vector(id: usize, cycle: usize) [dims]f32 {
     return values;
 }
 
-// Independent exhaustive reference for the fixed synthetic query. The
-// query norm is a positive constant. Equal scores retain ascending row ID.
-fn exactTopTen(rows: usize, cycle: usize, query_id: usize) [10]usize {
-    const query = vector(query_id, cycle);
-    var scores: [10]f64 = @splat(-std.math.inf(f64));
-    var ids: [10]usize = undefined;
-    for (0..rows) |id| {
-        const row = vector(id, cycle);
+// Four predicates select one of three local positions, two select one of
+// two. Each has 10% density overall. The remaining rows are distractors.
+const predicates = [_][]const u8{ "cohortalpha", "cohortbravo", "cohortcharlie", "cohortdelta", "cohortecho", "cohortfoxtrot" };
+const period = 5120;
+
+fn cohort(id: usize) ?usize {
+    const local = id % period;
+    if (local < 3072) {
+        const i = local % 3;
+        return if (i == 2) null else 2 * (local / 1536) + i;
+    }
+    return if (local % 2 == 0) 4 + (local - 3072) / 1024 else null;
+}
+
+// Independent exhaustive reference. The query norm is constant. Visit
+// rows in ID order and keep earlier rows on equal scores.
+const ExactProbe = struct {
+    query: [dims]f32,
+    scores: [10]f64 = @splat(-std.math.inf(f64)),
+    ids: [10]usize = @splat(0),
+
+    fn offer(self: *ExactProbe, id: usize, row: *const [dims]f32, norm: f64) void {
         var dot: f64 = 0;
-        var norm: f64 = 0;
-        for (row, query) |x, y| {
-            dot += @as(f64, x) * y;
-            norm += @as(f64, x) * x;
+        for (row, self.query) |x, y| dot += @as(f64, x) * y;
+        const score = dot / norm;
+        var pos = self.ids.len - 1;
+        if (score <= self.scores[pos]) return;
+        while (pos > 0 and self.scores[pos - 1] < score) : (pos -= 1) {
+            self.scores[pos] = self.scores[pos - 1];
+            self.ids[pos] = self.ids[pos - 1];
         }
-        const score = dot / @sqrt(norm);
-        var pos = @min(id, scores.len);
-        while (pos > 0 and scores[pos - 1] < score) : (pos -= 1) {
-            if (pos < scores.len) {
-                scores[pos] = scores[pos - 1];
-                ids[pos] = ids[pos - 1];
+        self.scores[pos] = score;
+        self.ids[pos] = id;
+    }
+};
+
+// Generate each row once, regardless of the number of held-out queries.
+// Only query vectors and ten candidates per query survive the iteration.
+fn exhaustive(probes: []ExactProbe, rows: usize, cycle: usize, mixed: bool) void {
+    const stride: usize = if (mixed) predicates.len else 1;
+    for (0..rows) |id| {
+        var q = if (mixed) cohort(id) orelse continue else @as(usize, 0);
+        const row = vector(id, cycle);
+        var squared: f64 = 0;
+        for (row) |x| squared += @as(f64, x) * x;
+        const norm = @sqrt(squared);
+        while (q < probes.len) : (q += stride) probes[q].offer(id, &row, norm);
+    }
+}
+
+fn exactTopTen(rows: usize, cycle: usize, query_id: usize) [10]usize {
+    var probes = [_]ExactProbe{.{ .query = vector(query_id, cycle) }};
+    exhaustive(&probes, rows, cycle, false);
+    return probes[0].ids;
+}
+
+test "ordinal transition recall agrees with individual searches for every cohort" {
+    var probes: [2 * predicates.len]ExactProbe = undefined;
+    for ([_]bool{ false, true }) |mixed| {
+        for (&probes, 0..) |*p, q| p.* = .{ .query = vector(period + q, 7) };
+        exhaustive(&probes, period, 7, mixed);
+        for (&probes, 0..) |*p, q| {
+            var single = ExactProbe{ .query = p.query };
+            for (0..period) |id| {
+                if (mixed and cohort(id) != q % predicates.len) continue;
+                const row = vector(id, 7);
+                var squared: f64 = 0;
+                for (row) |x| squared += @as(f64, x) * x;
+                single.offer(id, &row, @sqrt(squared));
             }
-        }
-        if (pos < scores.len) {
-            scores[pos] = score;
-            ids[pos] = id;
+            try std.testing.expectEqualSlices(usize, &single.ids, &p.ids);
         }
     }
-    return ids;
 }
 
 // Only bind mallinfo2 where the target libc exports it. Its arena
@@ -530,7 +575,17 @@ const Sample = struct {
     }
 };
 
+const OrdinalWork = struct {
+    positions: u64 = 0,
+    hits: u64 = 0,
+    windows: u64 = 0,
+    ranges: u64 = 0,
+    resolution_ns: u64 = 0,
+    hbc_ns: u64 = 0,
+};
+
 const Search = struct {
+    work: OrdinalWork = .{},
     us: u64,
     route: []const u8,
     scores: [10]?f32 = @splat(null),
@@ -542,6 +597,81 @@ const Search = struct {
 // point in a fixed sequence of reads. This is a benchmark-only operation.
 const Transition = struct {
     reference: []Search,
+    mixed: bool,
+
+    // Device counters cover the entire container. Process counters include
+    // the storage workers. Neither attributes a read to one query or thread.
+    const Device = @import("../benchmark_device_io.zig").Device;
+    const Interval = struct {
+        started: u64,
+        start_unix_ns: u64,
+        disk: ?platform.process_memory.DiskBytes,
+        device: ?Device,
+
+        fn start() !Interval {
+            const device = if (builtin.os.tag == .linux and builtin.link_libc)
+                if (platform.env.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE")) |dev|
+                    try Device.baselineFile(std.testing.io, "/sys/fs/cgroup/io.stat", dev)
+                else
+                    null
+            else
+                null;
+            return .{
+                .started = platform.time.monotonicNs(),
+                .start_unix_ns = platform.time.realtimeNs(),
+                .disk = platform.process_memory.processDiskBytes(),
+                .device = device,
+            };
+        }
+
+        fn finish(self: Interval, name: []const u8) !void {
+            const elapsed = platform.time.monotonicNs() - self.started;
+            const end_unix_ns = platform.time.realtimeNs();
+            const disk = platform.process_memory.processDiskBytes();
+            const measured = self.disk != null and disk != null;
+            if (measured and (disk.?.read < self.disk.?.read or disk.?.written < self.disk.?.written))
+                return error.ProcessDiskCountersReset;
+            const device = if (self.device) |prior| blk: {
+                const current = try Device.sample() orelse return error.MissingBenchmarkDevice;
+                break :blk try current.difference(prior);
+            } else null;
+            std.debug.print("memory_interval {f}\n", .{std.json.fmt(.{
+                .phase = name,
+                .start_unix_ns = self.start_unix_ns,
+                .end_unix_ns = end_unix_ns,
+                .duration_ns = elapsed,
+                .process_read_bytes = if (measured) disk.?.read - self.disk.?.read else null,
+                .process_written_bytes = if (measured) disk.?.written - self.disk.?.written else null,
+                .device = device,
+            }, .{})});
+        }
+    };
+
+    fn begin(self: Transition) !?Interval {
+        return if (self.reference.len > 0) try Interval.start() else null;
+    }
+
+    fn quality(self: Transition, rows: usize, seed: usize) !void {
+        if (self.reference.len == 0) return;
+        const probes = try std.heap.page_allocator.alloc(ExactProbe, self.reference.len);
+        defer std.heap.page_allocator.free(probes);
+        for (probes, 0..) |*p, q| p.* = .{ .query = vector(rows + q, seed) };
+        exhaustive(probes, rows, seed, self.mixed);
+        var matches: usize = 0;
+        for (self.reference, probes) |result, *probe| {
+            for (result.rows, 0..) |maybe_id, rank| {
+                const id = maybe_id orelse return error.IncompleteDenseFixtureHits;
+                if (id >= rows or std.mem.indexOfScalar(?usize, result.rows[0..rank], id) != null)
+                    return error.InvalidDenseFixtureHit;
+                if (std.mem.indexOfScalar(usize, &probe.ids, id) != null) matches += 1;
+            }
+        }
+        std.debug.print("memory_transition_truth {f}\n", .{std.json.fmt(.{
+            .queries = self.reference.len,
+            .matches = matches,
+            .total = self.reference.len * 10,
+        }, .{})});
+    }
 
     fn pass(self: Transition, fixture: Fixture, db: anytype, cycle: usize, phase: enum { indexed, idle, intervention, reopened, warm }) !void {
         if (self.reference.len == 0) return;
@@ -555,6 +685,8 @@ const Transition = struct {
         const faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
         var times: [512]u64 = undefined;
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var work: OrdinalWork = .{};
+        const window = try Interval.start();
         for (self.reference, 0..) |*ref, q| {
             const result = try fixture.runQuery(db, cycle, fixture.rows + q, 0.50) orelse return error.NoDenseFixtureHits;
             if (phase == .indexed) {
@@ -569,7 +701,14 @@ const Transition = struct {
                 digest.update(&buf);
             }
             times[q] = result.us;
+            if (self.mixed) {
+                try std.testing.expectEqual(fixture.rows / 10, result.work.positions);
+                try std.testing.expect(result.work.hits + result.work.ranges <= result.work.positions);
+                inline for (@typeInfo(OrdinalWork).@"struct".field_names) |field|
+                    @field(work, field) += @field(result.work, field);
+            }
         }
+        try window.finish(@tagName(phase));
         const n = self.reference.len;
         const first = times[0];
         const end_faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
@@ -577,6 +716,10 @@ const Transition = struct {
         const end = platform.process_memory.snapshot();
         std.mem.sort(u64, times[0..n], {}, std.sort.asc(u64));
         const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
+        if (self.mixed) std.debug.print("memory_filtered {f}\n", .{std.json.fmt(.{
+            .phase = @tagName(phase),
+            .work = work,
+        }, .{})});
         std.debug.print("memory_transition {f}\n", .{std.json.fmt(.{
             .phase = @tagName(phase),
             .queries = n,
@@ -605,6 +748,7 @@ const Fixture = struct {
     dense: bool,
     text: bool,
     search_mode: SearchMode,
+    mixed: bool,
 
     fn sample(self: Fixture, db: anytype, cycle: usize, phase: []const u8, search: ?Search) !void {
         const text_stats = db.snapshotTextMemoryAttributionStats();
@@ -696,7 +840,11 @@ const Fixture = struct {
             const batch = writes[0..@min(self.rows - first, writes.len)];
             for (batch, first..) |*w, id| {
                 const key = try std.fmt.allocPrint(a, "row-{d}", .{id});
-                const body = try std.fmt.allocPrint(a, "synthetic passage {d} variant {d}", .{ id, cycle % 2 });
+                const base = try std.fmt.allocPrint(a, "synthetic passage {d} variant {d}", .{ id, cycle % 2 });
+                const body = if (self.mixed)
+                    try std.fmt.allocPrint(a, "{s} {s}", .{ base, if (cohort(id)) |g| predicates[g] else "unselected" })
+                else
+                    base;
                 const values = vector(id, self.seed_offset + cycle);
                 const embeddings = if (self.dense) .{ .vec = &values } else null;
                 w.* = .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, .{
@@ -871,24 +1019,43 @@ const Fixture = struct {
         defer execution.passage_selected = previous_selected;
         execution.passage_route = if (self.search_mode == .filtered_hbc) "hbc" else "auto";
         execution.passage_selected = null;
-        const start = platform.time.monotonicNs();
-        var result = try db.search(if (filtered) arena.allocator() else a, .{
+        const group = if (self.mixed and held_out) (query_id - self.rows) % predicates.len else null;
+        const filter = if (group) |g|
+            try std.json.Stringify.valueAlloc(arena.allocator(), .{ .match = .{ .field = "body", .text = predicates[g] } }, .{})
+        else if (filtered) "{\"match\":{\"field\":\"body\",\"text\":\"synthetic\"}}" else "";
+        const req: types.SearchRequest = .{
             .index_name = "vec",
-            .filter_query_json = if (filtered) "{\"match\":{\"field\":\"body\",\"text\":\"synthetic\"}}" else "",
+            .filter_query_json = filter,
             .primary_text_index_name = if (self.text) "text" else null,
             .limit = 10,
             .dense = .{ .vector = &query, .k = 10 },
             .search_effort = effort,
             .fields = &.{ "page", "revision" },
             .include_all_fields = false,
-        });
+        };
+        var work: OrdinalWork = .{};
+        const start = platform.time.monotonicNs();
+        var result = if (group != null) blk: {
+            var profiled = try db.searchWithDenseProfile(arena.allocator(), req);
+            errdefer profiled.result.deinit();
+            const p = profiled.dense_profile orelse return error.MissingDenseProfile;
+            work = .{
+                .positions = p.ordinal_lookups,
+                .hits = p.ordinal_cache_hits,
+                .windows = p.ordinal_window_lookups,
+                .ranges = p.ordinal_range_lookups,
+                .resolution_ns = p.constraint_ordinals_ns,
+                .hbc_ns = p.hbc_search_ns,
+            };
+            break :blk profiled.result;
+        } else try db.search(if (filtered) arena.allocator() else a, req);
         defer result.deinit();
         const us = (platform.time.monotonicNs() - start) / std.time.ns_per_us;
         const route = execution.passage_selected orelse return error.MissingRouteDecision;
         if (self.search_mode == .filtered_hbc) try std.testing.expectEqualStrings("hbc", route);
         if (result.hits.len == 0) return error.NoDenseFixtureHits;
         try std.testing.expect(result.hits.len <= 10);
-        var search: Search = .{ .us = us, .route = route };
+        var search: Search = .{ .us = us, .route = route, .work = work };
         for (result.hits, 1..) |hit, rank| {
             if (std.mem.eql(u8, hit.id, key)) search.rank = rank;
             const projected = try std.json.parseFromSlice(Expected, a, hit.stored_data orelse return error.MissingUpdatedProjection, opts);
@@ -898,6 +1065,7 @@ const Fixture = struct {
             try std.testing.expect(std.mem.startsWith(u8, hit.id, "row-"));
             const id = try std.fmt.parseInt(usize, hit.id[4..], 10);
             try std.testing.expect(id < self.rows);
+            if (group != null) try std.testing.expectEqual(group, cohort(id));
             for (search.rows[0 .. rank - 1]) |previous| try std.testing.expect(previous.? != id);
             search.rows[rank - 1] = id;
             search.scores[rank - 1] = hit.score orelse return error.MissingVectorScore;
@@ -1077,7 +1245,11 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         .filtered_hbc
     else
         .filtered;
-    const transition: Transition = .{ .reference = try std.heap.page_allocator.alloc(Search, transition_count) };
+    const mixed = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_INTERLEAVED");
+    if (mixed and (transition_count == 0 or transition_count % predicates.len != 0 or rows % period != 0)) return error.InvalidFixture;
+    const mapping_slots = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_MAPPING_SLOTS") orelse 0;
+    if (mapping_slots != 0 and (!mixed or mapping_slots < 2 or mapping_slots > 2048 or !std.math.isPowerOfTwo(mapping_slots))) return error.InvalidFixture;
+    const transition: Transition = .{ .reference = try std.heap.page_allocator.alloc(Search, transition_count), .mixed = mixed };
     defer std.heap.page_allocator.free(transition.reference);
     std.debug.print("memory_config rows={} cycles={} dims={} dense={} text={} wait_ms={}\n", .{ rows, cycles, dims, dense, text, wait });
     var initial: Sample = .{ .phase = "baseline", .cycle = 0 };
@@ -1085,6 +1257,10 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     {
         var manager = initCycleManager();
         defer manager.deinit(a);
+        if (mapping_slots != 0) {
+            const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
+            mappings.test_mapping_slots = mapping_slots;
+        }
         if (paired) {
             // This field is immutable once workers start. Only change the
             // atomic admission level between the two reads of each query.
@@ -1094,7 +1270,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
-        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode };
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed };
         var db = try DB.open(a, path, .{
             .resource_manager = &manager,
             .lsm_cache = &cache,
@@ -1125,6 +1301,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             }, .{})});
             try transition.pass(f, &db, cycle, .indexed);
             try f.sample(&db, cycle, "indexed", try f.verify(&db, cycle));
+            const maintenance = try transition.begin();
             if (text) try db.forceCompactTextIndexes();
             try db.runUntilIdle();
             if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SYNC")) {
@@ -1132,9 +1309,11 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 try db.sync(collect);
                 if (collect and dense) try finishCollection(&db, rows, cycle);
             }
+            if (maintenance) |window| try window.finish("consolidation");
             try f.sample(&db, cycle, "consolidated", null);
             // Exercise the manager's ordinary deadlines. A bounded final
             // sample exposes any trim debt left at the idle deadline.
+            const quiet = try transition.begin();
             const start = platform.time.monotonicNs();
             const duration = wait * std.time.ns_per_ms;
             while (true) {
@@ -1143,6 +1322,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 if (elapsed >= duration) break;
                 platform.time.sleepNs(@min(duration - elapsed, 100 * std.time.ns_per_ms));
             }
+            if (quiet) |window| try window.finish("quiet");
             try f.sample(&db, cycle, "idle", null);
             try transition.pass(f, &db, cycle, .idle);
             if (counter.census) |ledger| {
@@ -1199,10 +1379,14 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         // process allocator and kernel cache. This is an embedded reopen.
         var manager = initCycleManager();
         defer manager.deinit(a);
+        if (mapping_slots != 0) {
+            const mappings = manager.snapshotOrdinalCache() orelse return error.MissingOrdinalCache;
+            mappings.test_mapping_slots = mapping_slots;
+        }
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
-        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode };
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text, .search_mode = search_mode, .mixed = mixed };
         var db = try DB.open(a, path, .{
             .resource_manager = &manager,
             .lsm_cache = &cache,
@@ -1232,6 +1416,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try std.testing.expectEqual(initial.references, final.references);
     try std.testing.expectEqual(initial.retired, final.retired);
     // Keep exhaustive reference computation out of every measured phase.
+    try transition.quality(rows, seed_offset);
     if (dense and truth) {
         for (0..cycles) |cycle| {
             std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, seed_offset + cycle, 0), .{})});

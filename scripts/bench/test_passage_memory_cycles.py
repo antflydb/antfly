@@ -28,6 +28,7 @@ from passage_memory_cycles import (
     exact_matches,
     history_summary,
     main,
+    ordinal_environment,
     paired_admission,
     pressure_counts,
     scratch_coverage,
@@ -164,6 +165,31 @@ class MemoryCycles(unittest.TestCase):
         with self.assertRaises(ValueError):
             cycle_progress([line], 1, 0)
 
+    def test_merge_read_cases_override_the_parent_switch(self):
+        key = "ANTFLY_EXPERIMENT_LSM_MERGE_READS"
+        args = ["cycles", "bench", "--cycles", "2", "--cases", "collect", "merge_reads"]
+        output = "\n".join("memory_cycle " + json.dumps(s) for s in receipt())
+        with (
+            patch.dict("os.environ", {key: "1"}),
+            patch("sys.argv", args),
+            patch(
+                "shutil.disk_usage",
+                return_value=SimpleNamespace(total=1 << 36, free=1 << 35),
+            ),
+            patch("builtins.print"),
+            patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=output),
+            ) as run,
+        ):
+            main()
+        envs = [call.kwargs["env"] for call in run.call_args_list]
+        self.assertEqual([env[key] for env in envs], ["0", "1"])
+        self.assertEqual(
+            {k: v for k, v in envs[0].items() if k != key},
+            {k: v for k, v in envs[1].items() if k != key},
+        )
+
     def test_transition_uses_same_queries_and_measures_after_idle_reads(self):
         def row(phase, order="a"):
             return "memory_transition " + json.dumps(
@@ -194,6 +220,104 @@ class MemoryCycles(unittest.TestCase):
             transition_summary(lines, 32, True)
         with self.assertRaises(ValueError):
             transition_summary(lines + [event], 32, True)
+
+    def test_mapping_comparison_drops_inherited_treatment_switches(self):
+        prefix = "ANTFLY_EXPERIMENT_ORDINAL_"
+        base = {
+            prefix + "MIB": "128",
+            prefix + "PARTIAL": "1",
+            "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS": "0",
+            "OTHER": "1",
+        }
+        switches = ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX")
+        cases = ("control", "expand", "fill", "cursor", "prefix")
+        for enabled, case in enumerate(cases):
+            with self.subTest(case=case):
+                self.assertEqual(
+                    ordinal_environment(base, "ordinal_" + case),
+                    {
+                        "OTHER": "1",
+                        "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS": "1",
+                        "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES": "1",
+                        **{
+                            prefix + key: "1" if i < enabled else "0"
+                            for i, key in enumerate(switches)
+                        },
+                    },
+                )
+        self.assertIs(ordinal_environment(base, "collect"), base)
+
+    def test_filtered_transition_requires_complete_counter_and_reference_evidence(self):
+        phases = ("indexed", "idle", "intervention", "reopened", "warm")
+        passes = [
+            "memory_transition "
+            + json.dumps(
+                dict(
+                    phase=p,
+                    queries=6,
+                    ordered="a" * 64,
+                    p50_us=1,
+                    p95_us=2,
+                    p99_us=3,
+                    anon_before=None,
+                    anon_after=None,
+                )
+            )
+            for p in phases
+        ]
+        work = dict(
+            positions=3072,
+            hits=2800,
+            windows=3072,
+            ranges=272,
+            resolution_ns=99,
+            hbc_ns=100,
+        )
+
+        def records(**overrides):
+            return [
+                "memory_filtered " + json.dumps(dict(phase=p, work=work | overrides))
+                for p in phases
+            ]
+
+        for bad in (
+            [],
+            records()[:-1],
+            records()[::-1],
+            records(hits=2801),
+            records(ranges=-1),
+            records(windows=True),
+            records(positions=3073),
+        ):
+            with self.assertRaisesRegex(ValueError, "interleaved"):
+                transition_summary(passes + bad, 6, False, interleaved_rows=5120)
+        with self.assertRaisesRegex(ValueError, "reference"):
+            transition_summary(passes + records(), 6, False, interleaved_rows=5120)
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            transition_summary(passes + records(), 6, False)
+        intervals = [
+            "memory_interval "
+            + json.dumps(
+                dict(
+                    phase=p,
+                    start_unix_ns=100 + 2 * i,
+                    end_unix_ns=101 + 2 * i,
+                    duration_ns=1,
+                    process_read_bytes=0,
+                    process_written_bytes=0,
+                    device=None,
+                )
+            )
+            for i, p in enumerate(("indexed", "consolidation", "quiet", *phases[1:]))
+        ]
+        lines = (
+            passes
+            + records()
+            + intervals
+            + ['memory_transition_truth {"queries":6,"matches":45,"total":60}']
+        )
+        report = transition_summary(lines, 6, False, interleaved_rows=5120)
+        self.assertEqual(report["passes"][-1]["ordinal_work"], work)
 
     def test_effort_sweep_requires_complete_pairs(self):
         def sample(q, hits=9, ids=range(10)):

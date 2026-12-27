@@ -94,6 +94,18 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
         )
         assert closed.status_code in (200, 204), closed.text
 
+    def post_sql(body, timeout, headers=None):
+        try:
+            return client.post(
+                api_url + "/sql", json=body, headers=headers, timeout=timeout
+            )
+        except requests.exceptions.Timeout as exc:
+            # Preserve owner and participant diagnostics before the
+            # fixture tears down. A timeout never authorizes replay.
+            raise AssertionError(
+                (body["statement"], "SQL transport timeout", server.debug_logs())
+            ) from exc
+
     def sql(statement, connection=None):
         if connection is None and statement.startswith("SELECT "):
             return execute_distributed_sql(
@@ -109,15 +121,14 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
                 pytest.fail("SQL request budget expired before admission")
             # Safe preparation retries share one outer budget. Leave room
             # for durable completion and response delivery on every attempt.
-            response = client.post(
-                api_url + "/sql",
-                json=body,
+            response = post_sql(
+                body,
+                timeout=remaining,
                 headers=(
                     {"x-antfly-timeout-ms": str(max(1, int(remaining * 500)))}
                     if connection is None
                     else {}
                 ),
-                timeout=remaining,
             )
             result = response.json()
             # Listening precedes initial catalog publication. Only these
@@ -222,10 +233,8 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
     }
 
     def unavailable(statement, owner):
-        response = client.post(
-            api_url + "/sql",
-            json={"statement": statement, "connection_id": owner},
-            timeout=10,
+        response = post_sql(
+            {"statement": statement, "connection_id": owner}, timeout=10
         )
         assert response.status_code >= 400, response.text
         assert response.json()["code"] == "55P03", (response.text, server.debug_logs())

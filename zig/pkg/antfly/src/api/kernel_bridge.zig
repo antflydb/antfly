@@ -226,6 +226,10 @@ const OpaqueApiHttpServer = struct {
         return out.result;
     }
 
+    pub fn runCatalogRecovery(self: *OpaqueApiHttpServer, task: abi.CatalogRecoveryInput) !void {
+        try callFallible(abi.CatalogRecoveryInput, void, self.functions.run_catalog_recovery, self.opaque_handle, &task, null);
+    }
+
     pub fn scheduleSessionMaintenance(self: *OpaqueApiHttpServer) !void {
         try callFallible(void, void, self.functions.schedule_session_maintenance, self.opaque_handle, null, null);
     }
@@ -377,12 +381,10 @@ fn callInfallible(
 pub const HandlerStats = abi.HandlerStats;
 
 const OpaqueHttpxHandler = struct {
-    const RouteSelection = enum {
+    const RouteSelection = union(enum) {
         all,
         all_without_probes,
-        generated_with_probes,
-        generated_with_probes_and_agent_mcp,
-        restore,
+        metadata: struct { probes: bool, agent_mcp: bool },
     };
 
     handle: *anyopaque,
@@ -410,7 +412,11 @@ const OpaqueHttpxHandler = struct {
     }
 
     pub fn registerGeneratedRoutesWithProbes(self: *OpaqueHttpxHandler, server: *httpx.Server, agent_mcp: bool) !void {
-        return self.registerRoutesWithOptions(server, if (agent_mcp) .generated_with_probes_and_agent_mcp else .generated_with_probes);
+        return self.registerRoutesWithOptions(server, .{ .metadata = .{ .probes = true, .agent_mcp = agent_mcp } });
+    }
+
+    pub fn registerGeneratedRoutesWithoutProbes(self: *OpaqueHttpxHandler, server: *httpx.Server, agent_mcp: bool) !void {
+        return self.registerRoutesWithOptions(server, .{ .metadata = .{ .probes = false, .agent_mcp = agent_mcp } });
     }
 
     fn installHostInternalServiceAuth(self: *OpaqueHttpxHandler, server: *httpx.Server) !void {
@@ -495,14 +501,9 @@ const OpaqueHttpxHandler = struct {
             switch (selection) {
                 .all => {},
                 .all_without_probes => if (is_probe) continue,
-                .generated_with_probes => if (!is_generated and !is_probe) continue,
-                .generated_with_probes_and_agent_mcp => if (!is_generated and !is_probe and
-                    !std.mem.eql(u8, path, @import("http_routes.zig").Routes.mcp_v1)) continue,
-                .restore => {
-                    const routes = @import("http_routes.zig");
-                    const schema_mutation = (entry.method == .patch or entry.method == .put) and routes.isPublicTableSchemaPath(path);
-                    const transaction_status = entry.method == .get and routes.isTransactionStatusPath(path);
-                    if (!schema_mutation and !transaction_status and !routes.isRestoreWorkerPath(path) and !routes.isAgentCatalogPath(path) and !routes.isSecretCatalogPath(path) and !routes.isPrivacyControlPath(path)) continue;
+                .metadata => |options| {
+                    if (!is_generated and !(options.probes and is_probe) and
+                        !(options.agent_mcp and std.mem.eql(u8, path, @import("http_routes.zig").Routes.mcp_v1))) continue;
                 },
             }
             const route = try alloc.create(RuntimeRoute);
@@ -650,11 +651,6 @@ fn copyKernelResponse(
 /// Installs kernel-owned authentication for host-registered `/internal/v1`
 /// routes. Test builds use the direct registrar, which already installs the
 /// same middleware; production opaque builds cross the ABI explicitly.
-pub fn registerRestoreRoutes(handler: *HttpxHandler, server: *httpx.Server) !void {
-    if (comptime direct_codegen) return error.UnsupportedOperation;
-    try handler.registerRoutesWithOptions(server, .restore);
-}
-
 pub fn installHostInternalServiceAuth(handler: *HttpxHandler, server: *httpx.Server) !void {
     if (comptime direct_codegen) return;
     try handler.installHostInternalServiceAuth(server);
@@ -935,6 +931,9 @@ pub fn isMetadataApiPath(path: []const u8) bool {
 
 test "identity and privacy controls survive compiled metadata registrar filtering" {
     try std.testing.expect(isMetadataApiPath("/identity/v1/directories/:directory/provision"));
+    try std.testing.expect(isMetadataApiPath("/db/v1/tables/:tableName/backup"));
+    try std.testing.expect(isMetadataApiPath("/db/v1/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/backup"));
+    try std.testing.expect(!isMetadataApiPath("/internal/v1/managed/point-read-v1"));
     try std.testing.expect(!isMetadataApiPath("/identity/v1/unrelated"));
     const routes = @import("http_routes.zig").Routes;
     try std.testing.expect(isMetadataApiPath(routes.privacy_control_pattern));

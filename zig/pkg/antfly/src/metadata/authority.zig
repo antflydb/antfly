@@ -17,22 +17,34 @@ const std = @import("std");
 
 pub const MutationOutcome = enum { unknown, not_applied };
 
+pub const unavailable_message = "metadata authority unavailable";
+const retryable = [_]anyerror{
+    error.NotLeader,
+    error.ProposalDropped,
+    error.LeaderTransferInProgress,
+    error.MetadataLinearizableReadTimeout,
+    error.MetadataSnapshotHeadMismatch,
+    error.MetadataSnapshotUnavailable,
+    error.ReconcileLeaseNotHeld,
+    error.NativeRestoreIdentityProtocolUnavailable,
+};
+
 /// Metadata operations that lost their linearizable authority may be retried
 /// against the current leader. Keep this classification shared so embedded,
 /// public HTTP, and metadata HTTP paths expose the same availability contract.
 pub fn isRetryableError(err: anyerror) bool {
-    return switch (err) {
-        error.NotLeader,
-        error.ProposalDropped,
-        error.LeaderTransferInProgress,
-        error.MetadataLinearizableReadTimeout,
-        error.MetadataSnapshotHeadMismatch,
-        error.MetadataSnapshotUnavailable,
-        error.ReconcileLeaseNotHeld,
-        error.NativeRestoreIdentityProtocolUnavailable,
-        => true,
-        else => false,
-    };
+    return std.mem.indexOfScalar(anyerror, &retryable, err) != null;
+}
+
+/// Recognize the authority diagnostic only. A mutating caller must
+/// independently establish non-admission before acting on it.
+pub fn isAuthorityUnavailable(status: u16, body: []const u8) bool {
+    if (status != 503) return false;
+    if (std.mem.eql(u8, body, unavailable_message)) return true;
+    inline for (retryable) |err| {
+        if (std.mem.eql(u8, body, @errorName(err))) return true;
+    }
+    return false;
 }
 
 /// Side-effecting clients may replay a mutation only when Raft rejected it

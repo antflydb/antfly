@@ -123,6 +123,16 @@ def test_distributed_failed_replacement(three_by_three_backup_cluster, replicate
         return issue
 
     before = repair_issue(replicated_api)
+    # A catalog issuer also owns durable cursors, independent of the
+    # data gateway and of the catalog voter that wins the next election.
+    jobs = (
+        cluster.metadata_public_urls[1]
+        + f"{table}/artifacts/{DOCUMENT_UNITS_ARTIFACT}/reprocess-jobs"
+    )
+    queued = replicated_api.s.post(jobs, json={"advance": False}, timeout=10)
+    assert queued.status_code == 202, queued.text
+    job = queued.json()
+    assert job["phase"] == "queued"
     # Only the other gateways return. Neither can use a result cached by
     # the gateway that admitted the replay.
     cluster.restart_cold_majority(metadata=True)
@@ -130,6 +140,9 @@ def test_distributed_failed_replacement(three_by_three_backup_cluster, replicate
     recovered = type(replicated_api)(replicated_api.s, cluster.data_api_urls[1], None)
     source = read_committed_document(recovered, path.split("/artifacts/")[0])
     assert source["version"] == "1"
+    restored = recovered.s.get(f"{jobs}/{job['job_id']}", timeout=10)
+    assert restored.status_code == 200, restored.text
+    assert restored.json() == job
     observed = wait_until(
         lambda: recovered.get(f"{path}?detail=raw"),
         timeout_s=15,

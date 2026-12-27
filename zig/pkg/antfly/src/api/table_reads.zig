@@ -4192,6 +4192,29 @@ pub const ProvisionedTableReadSource = struct {
         return true;
     }
 
+    /// Resolve the entire participant set again when a leader refuses
+    /// readiness. No cursor has opened and no statement rows have been
+    /// evaluated. An ambiguous remote call remains a hard restart.
+    fn admitStatementParticipant(
+        self: *ProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        route: table_router.GroupRoute,
+        fence: metadata_api.CatalogRouteFence,
+        group: u64,
+        table: []const u8,
+        schema_version: u32,
+        request: ProvisionedConsistencyRequest,
+        deadline_ns: ?u64,
+    ) !void {
+        switch (route) {
+            .local => admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, fence, group, table, request) catch |err| switch (err) {
+                error.NotLeader => return error.ReadUnavailable,
+                else => return err,
+            },
+            .remote => |remote| try @import("retained_read_client.zig").Client.admit(alloc, self.distributedInternalExecutor(), remote.base_uri, table, fence, schema_version, deadline_ns),
+        }
+    }
+
     fn openRelationalSnapshotCohort(ptr: *anyopaque, alloc: std.mem.Allocator, targets: []const @import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget, consistency: raft_mod.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
@@ -4245,10 +4268,16 @@ pub const ProvisionedTableReadSource = struct {
                 else
                     .local;
                 errdefer route.deinit(temp);
-                if (consistency != .stale) switch (route) {
-                    .local => try admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, cut.prepared.fenceAt(group_index, deadline_ns, cancellation), group, target.table, .{ .scan = .{ .from_key = "", .to_key = "", .opts = target_opts } }),
-                    .remote => |remote| try @import("retained_read_client.zig").Client.admit(alloc, self.distributedInternalExecutor(), remote.base_uri, target.table, cut.prepared.fenceAt(group_index, deadline_ns, cancellation), target.schema_version, deadline_ns),
-                };
+                if (consistency != .stale) try self.admitStatementParticipant(
+                    alloc,
+                    route,
+                    cut.prepared.fenceAt(group_index, deadline_ns, cancellation),
+                    group,
+                    target.table,
+                    target.schema_version,
+                    .{ .scan = .{ .from_key = "", .to_key = "", .opts = target_opts } },
+                    deadline_ns,
+                );
                 try participants.append(temp, .{ .cut = cut_index, .group = group_index, .route = route });
             }
         }
@@ -4333,12 +4362,16 @@ pub const ProvisionedTableReadSource = struct {
                 const row_request = input.opts.relational_query orelse try std.json.parseFromSliceLeaky(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .parse_numbers = false });
                 break :schema row_request.schema_version orelse return error.InvalidRetainedReadQuery;
             } else 0;
-            if (consistency != .stale) switch (route.*) {
-                .local => try admitRoutedStatementGroupWithRequest(alloc, self.catalog, self.read_safety_barrier, prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), group, input.table, .{ .scan = .{ .from_key = input.from, .to_key = input.to, .opts = input.opts } }),
-                .remote => |remote| {
-                    try @import("retained_read_client.zig").Client.admit(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), schema_version.*, input.opts.execution_deadline_ns);
-                },
-            };
+            if (consistency != .stale) try self.admitStatementParticipant(
+                alloc,
+                route.*,
+                prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation),
+                group,
+                input.table,
+                schema_version.*,
+                .{ .scan = .{ .from_key = input.from, .to_key = input.to, .opts = input.opts } },
+                input.opts.execution_deadline_ns,
+            );
         }
         const fences = try temporary.alloc(Fence, participants.items.len);
         var held: usize = 0;
@@ -4916,6 +4949,12 @@ pub const ProvisionedTableReadSource = struct {
     ) !bool {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
+        // A gateway may host only a subset of the requested ranges. Route
+        // each range before acquiring its local read barrier, as scan does.
+        if (self.distributed_router != null) {
+            var hosted = self.routedHostedSource();
+            return HostedProvisionedTableReadSource.scanStream(&hosted, alloc, table_name, from_key, to_key, opts, consistency, sink);
+        }
         if (try ordered_rows.isIndexScan(alloc, opts)) {
             var result = (try scan(ptr, alloc, table_name, from_key, to_key, opts, consistency)) orelse return false;
             defer result.deinit(alloc);
@@ -7873,11 +7912,11 @@ pub const HostedProvisionedTableReadSource = struct {
 
         const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| switch (err) {
             error.AuthoritativeLookupMissing => return null,
-            // A metadata ingress may still prefer the previous leader.
+            // The preferred replica can be local or remote during failover.
             // Only opt-in idempotent reads can try another active replica.
             // Keep the same catalog cut, proof, deadline and consistency.
-            error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                if (!opts.retry_remote_read_index or consistency != .read_index or route != .remote) return err;
+            error.Timeout, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
+                if (!opts.retry_remote_read_index or consistency != .read_index) return err;
                 try checkLookupOptionsActive(scoped_opts);
                 return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
             },
@@ -20556,7 +20595,21 @@ fn consumerTests() type {
             fixture.reads = 0;
             try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
             try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            // The ingress itself can be the preferred replica. Skip it
+            // after its barrier fails and require a fenced remote proof.
+            bounded_vtable.resolve_group_routes = Fixture.resolveRoutes;
+            fixture.route_unavailable = false;
             fixture.timeouts = 0;
+            fixture.failure = error.ReadIndexTimeout;
+            fixture.reads = 0;
+            try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            fixture.absence = "";
+            fixture.reads = 0;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+            try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+            fixture.failure = null;
+            fixture.absence = "1";
             hosted.router = router;
 
             // A raw client must not accept even valid headers for a stale

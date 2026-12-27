@@ -2535,6 +2535,8 @@ pub const Store = struct {
     }
 
     fn checkpointWithPolicy(self: *Store, online: bool) !void {
+        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.vector_checkpoint);
+        defer if (maintenance_io) |trace| trace.finish();
         self.lock();
         defer self.mutex.unlock();
         if (self.collection != null or self.marking != null or self.checkpoint_running) return;
@@ -8627,6 +8629,22 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     try std.testing.expectEqual(1, cold.stats.checkpoint_inventory_restores);
     try Put.check(a, &cold, key, refs[2], third);
     try std.testing.expect(try cold.loadCheckpointReceipt());
+    var pinned = try Store.openWithPolicy(a, storage, root, true, .float32, opts);
+    defer pinned.deinit();
+    try std.testing.expect(try pinned.loadCheckpointReceipt());
+    const generation = cold.opened.store.wal_generation;
+    vector[0] = 97.0;
+    const fourth = try codec.encodeDenseEmbeddingAlloc(a, 24, &vector);
+    defer a.free(fourth);
+    _ = try Put.commit(a, &cold, key, fourth);
+    try std.testing.expectEqual(generation, cold.opened.store.wal_generation);
+    try std.testing.expect(!try cold.loadCheckpointReceipt());
+    try cold.checkpoint();
+    try cold.saveCheckpointReceipt(null, null);
+    try std.testing.expect(cold.opened.store.wal_generation != generation);
+    try std.testing.expect(try cold.loadCheckpointReceipt());
+    try std.testing.expect(!try pinned.loadCheckpointReceipt());
+    try Put.check(a, &pinned, key, refs[2], third);
     var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));
     defer wrong.deinit();
     wrong.index_format = .graph;

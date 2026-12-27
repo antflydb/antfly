@@ -78,16 +78,23 @@ test "QuePaxa proof decoder advertisement matches catalog admission" {
     const testing = @import("std").testing;
     const expected = @import("topology_protocol.zig").quepaxa_generation_successor_version;
     try testing.expectEqual(expected, Application.decoder_version);
-    for (ProofPolicy.enrollment_versions) |version| {
-        const admitted = catalog.catalogDecoderVersion(version);
-        if (version == ProofPolicy.sql_binding.version() or version == ProofPolicy.native_initial_child.version() or
-            version == ProofPolicy.index_publication.version() or version == ProofPolicy.fk_generation.version() or
-            version == ProofPolicy.schema_validation.version() or version == ProofPolicy.logical_capture.version() or
-            version == ProofPolicy.logical_collection.version())
-        {
-            try testing.expectEqual(@as(?u16, version), admitted);
-        } else {
-            try testing.expectEqual(@as(?u16, null), admitted);
-        }
+    // A proof can be checked under a higher active floor without being an
+    // independently admissible activation. Keep these two cases distinct.
+    inline for (comptime @import("std").meta.tags(ProofPolicy).*) |policy| {
+        const version = policy.version();
+        const decoder: ?u16 = switch (policy) {
+            .managed_file,
+            .sql_binding,
+            .native_initial_child,
+            .index_publication,
+            .fk_generation,
+            .schema_validation,
+            .logical_capture,
+            .logical_collection,
+            => version,
+            .initial_fk_retirement, .native_restore, .native_reporter => null,
+        };
+        try testing.expectEqual(decoder, catalog.catalogDecoderVersion(version));
+        if (decoder) |required| try testing.expect(required <= Application.decoder_version);
     }
 }

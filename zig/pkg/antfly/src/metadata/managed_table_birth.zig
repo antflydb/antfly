@@ -161,6 +161,9 @@ pub const PointRoute = struct {
     /// Parallel to the enrolled voter order when the coordinator asks for
     /// the data directory. Null means this enrolled root cannot be reached.
     data_urls: []const ?[]const u8 = &.{},
+    /// Ordinal in the enrolled order. Only returned with the data directory.
+    /// A hint cannot authorize a request or change its grant.
+    preferred_voter: ?u8 = null,
     grant_authority: ?GrantAuthority = null,
     sql_authority: ?sql.Authority = null,
 
@@ -192,6 +195,8 @@ pub const PointRoute = struct {
         inline for (@typeInfo(PointRoute).@"struct".field_names) |field| {
             const emit = if (comptime std.mem.eql(u8, field, "data_urls"))
                 self.data_urls.len != 0
+            else if (comptime std.mem.eql(u8, field, "preferred_voter"))
+                self.data_urls.len != 0 and self.preferred_voter != null
             else if (comptime std.mem.eql(u8, field, "grant_authority"))
                 self.grant_authority != null
             else if (comptime std.mem.eql(u8, field, "administrative_grant_revision"))

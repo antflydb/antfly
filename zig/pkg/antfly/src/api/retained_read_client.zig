@@ -23,7 +23,12 @@ const http = @import("antfly_local_sources").common_http_http_common;
 const time = @import("antfly_platform").time;
 
 fn unpublishedAdmissionBusy(operation: @FieldType(rpc.Request, "operation"), status: u16, acknowledged: bool, body: []const u8) bool {
-    if (status != 503 or !acknowledged or !std.mem.eql(u8, body, "ReadUnavailable")) return false;
+    if (status != 503 or !acknowledged) return false;
+    // This RPC is a readiness barrier. It cannot allocate a snapshot or
+    // advance a cursor. Let the statement release every route and retry
+    // the whole admission under its original deadline after an election.
+    if (operation == .admit and std.mem.eql(u8, body, "NotLeader")) return true;
+    if (!std.mem.eql(u8, body, "ReadUnavailable")) return false;
     return switch (operation) {
         .admit, .admit_graph, .capture, .validate, .snapshot, .open => true,
         // These operations can run after query evaluation/row delivery. A
@@ -517,6 +522,10 @@ fn consumerTests() type {
                     .admit, .admit_graph, .capture, .validate, .snapshot, .open => true,
                     else => false,
                 };
+                try std.testing.expectEqual(operation == .admit, unpublishedAdmissionBusy(operation, 503, true, "NotLeader"));
+                try std.testing.expect(!unpublishedAdmissionBusy(operation, 503, false, "NotLeader"));
+                try std.testing.expect(!unpublishedAdmissionBusy(operation, 409, true, "NotLeader"));
+                try std.testing.expect(!unpublishedAdmissionBusy(operation, 503, true, "NotLeader\n"));
                 try std.testing.expectEqual(expected, unpublishedAdmissionBusy(operation, 503, true, "ReadUnavailable"));
                 try std.testing.expect(!unpublishedAdmissionBusy(operation, 503, false, "ReadUnavailable"));
                 try std.testing.expect(!unpublishedAdmissionBusy(operation, 409, true, "ReadUnavailable"));
@@ -652,6 +661,10 @@ fn consumerTests() type {
             };
             const Case = struct { operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, vector: bool = false, expected: anyerror = error.RetainedReadRestartRequired };
             for ([_]Case{
+                .{ .operation = .admit, .status = 503, .body = "NotLeader", .expected = error.ReadUnavailable },
+                .{ .operation = .admit, .status = 503, .body = "NotLeader", .ack = false },
+                .{ .operation = .capture, .status = 503, .body = "NotLeader" },
+                .{ .operation = .next, .status = 503, .body = "NotLeader" },
                 .{ .expected = error.RelationalCheckViolation },
                 .{ .body = "UniqueConstraintViolation", .expected = error.UniqueConstraintViolation },
                 .{ .body = "InvalidBatchRequest", .expected = error.InvalidBatchRequest },

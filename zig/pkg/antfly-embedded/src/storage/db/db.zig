@@ -181,6 +181,7 @@ const json_helpers = @import("../../api/json_helpers.zig");
 
 test {
     _ = durable_outbox;
+    _ = @import("memory_cycles.zig");
     _ = @import("artifact_seed_plan.zig");
     _ = @import("artifact_seed_chunks.zig");
     _ = @import("../../capi/batch_wire.zig");
@@ -9108,6 +9109,8 @@ pub const DB = struct {
     }
     const LocalGroupSourceContext = struct { db: *DB, state: *GroupSourceMaintenanceState };
     fn runGroupSourceSliceWithState(self: *DB, state: *GroupSourceMaintenanceState) !bool {
+        const maintenance_io = @import("../benchmark_device_io.zig").Maintenance.begin(.source);
+        defer if (maintenance_io) |trace| trace.finish();
         if (!state.slice_mutex.tryLock()) return false;
         defer state.slice_mutex.unlock();
         // The resident scheduler runs independently of foreground index DDL.
@@ -23223,7 +23226,10 @@ pub const DB = struct {
             // can be reconstructed locally. Topology and TTL need an owner.
             var graph = try index_manager_mod.parseGraphConfig(alloc, cfg.config_json);
             defer graph.deinit(alloc);
-            if (graph.artifact_sources.len == 0 or graph.shorthand_asset != null or
+            // The parser binds an inline asset to the same single named
+            // source as a separately declared producer. Both require a
+            // complete producer ledger before this replica can project.
+            if (graph.artifact_sources.len == 0 or
                 graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
             for (graph.edge_type_configs) |edge| {
                 if (edge.topology != .graph or edge.field_name != null) return false;
@@ -23245,7 +23251,7 @@ pub const DB = struct {
             const authority = (try @import("artifact_publication.zig").authority(&read)) orelse return false;
             const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
             if (!std.mem.eql(u8, &authority.namespace, &namespace) or cfg.coverage_generation == 0) return false;
-            const generation = try @import("artifact_inventory.zig").sourceGraphGeneration(alloc, &read, namespace, intent.index_name);
+            const generation = try @import("artifact_inventory.zig").activeSourceGraphGeneration(alloc, &read, authority, intent.index_name);
             if (generation != cfg.coverage_generation or !try orderedIndexRepairSummaryClean(alloc, &read, intent.index_name)) return false;
         } else if (try @import("artifact_publication.zig").authority(&read) == null) return false;
         if (!try @import("artifact_producer_readiness.zig").replicaSourcesComplete(alloc, &read, plan.plan(), self.root_incarnation, sources)) return false;
@@ -50523,6 +50529,8 @@ pub const DB = struct {
     pub const PostingRefreshProgress = hbc_mod.HBCIndex.PostingRefreshProgress;
 
     pub fn refreshDensePostingPayloadPageBestEffort(self: *DB) !PostingRefreshProgress {
+        const maintenance_io = @import("../benchmark_device_io.zig").Maintenance.begin(.posting_refresh);
+        defer if (maintenance_io) |trace| trace.finish();
         if (comptime storage_engine.enabled) return storage_engine.call("refreshDensePostingPayloadPageBestEffort", .{self});
         // Clean scanning needs only the catalog lifetime and per-index
         // mutation owner. It must not close query admission or queue behind
@@ -65644,6 +65652,7 @@ pub const DB = struct {
             result.profile.ordinal_cache_hits = captured.ordinal_cache_hits;
             result.profile.ordinal_window_lookups = captured.ordinal_window_lookups;
             result.profile.ordinal_partial_hits = captured.ordinal_partial_hits;
+            result.profile.ordinal_range_lookups = captured.ordinal_range_lookups;
             result.profile.db_access_wait_ns = read.admitted -| read.admission_started;
             result.profile.request_prepare_ns = started -| read.admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
@@ -105822,11 +105831,17 @@ test "ordered artifact inventory replica cannot substitute local vector counters
     try std.testing.expectEqual(@as(u64, 0), entry.intent.source_replay_reprocessed);
 }
 
-test "db query repair gate keeps graph source work pending without ordered authority" {
+test "db query repair gate projects inline graph sources only after ordered activation and enrollment" {
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("graph-follower");
     defer directory.cleanup();
-    var db = try DB.open(alloc, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    var db = try DB.open(alloc, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
     defer db.close();
     try db.addIndex(.{
         .name = "knowledge",
@@ -105834,6 +105849,7 @@ test "db query repair gate keeps graph source work pending without ordered autho
         .coverage_generation = 13,
         .config_json =
         \\{
+        \\  "edge_types":[{"name":"uses"}],
         \\  "source":{"artifact":"relations","path":"$.relations[*]","format":"extraction_relation"},
         \\  "artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}
         \\}
@@ -105856,6 +105872,62 @@ test "db query repair gate keeps graph source work pending without ordered autho
     defer entry.deinit(alloc);
     try std.testing.expectEqual(index_repair_state.SourceReplayState.pending, entry.intent.source_replay_state);
     try std.testing.expectEqual(@as(u64, 0), entry.intent.source_replay_reprocessed);
+
+    const publication = @import("artifact_publication.zig");
+    const inventory = @import("artifact_inventory.zig");
+    const readiness = @import("artifact_producer_readiness.zig");
+    var ordered = try db.artifactInventoryCommand(alloc);
+    defer ordered.catalogs.deinit(alloc);
+    const active: publication.Authority = .{
+        .namespace = ordered.namespace,
+        .epoch = ordered.binding.epoch,
+        .catalog_digest = ordered.binding.digest,
+    };
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try inventory.stageOrdered(alloc, &txn, ordered, 1);
+        try publication.stageAuthority(&txn, .{
+            .mode = .activate,
+            .namespace = active.namespace,
+            .authority_epoch = active.epoch,
+            .catalog_digest = active.catalog_digest,
+            .producer_name = "",
+            .producer_generation = 0,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = @splat(0),
+        });
+        try txn.commit();
+    }
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(@as(?u64, 13), try inventory.activeSourceGraphGeneration(alloc, &read, active, "knowledge"));
+        var stale = active;
+        stale.epoch += 1;
+        try std.testing.expect(try inventory.activeSourceGraphGeneration(alloc, &read, stale, "knowledge") == null);
+        stale = active;
+        stale.catalog_digest[0] ^= 1;
+        try std.testing.expect(try inventory.activeSourceGraphGeneration(alloc, &read, stale, "knowledge") == null);
+    }
+    _ = try db.rebuildArtifactRepairSummaryIfMissing(alloc);
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, entry.intent));
+    {
+        var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        _ = try readiness.advance(alloc, db.core.store, db.root_incarnation, plan.plan());
+    }
+    try std.testing.expect(try db.replicaRepairSourcesComplete(alloc, entry.intent));
+    // New source debt must fence the next quantum even if the catalog
+    // generation and authority have not changed.
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try readiness.mark(alloc, &txn, active, "unsettled");
+        try txn.commit();
+    }
+    try std.testing.expect(!try db.replicaRepairSourcesComplete(alloc, entry.intent));
 }
 
 test "db query repair gate rejects a resident graph awaiting validation" {
