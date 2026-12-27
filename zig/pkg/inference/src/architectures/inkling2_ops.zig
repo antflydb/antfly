@@ -369,6 +369,9 @@ pub const Sequence = struct {
     bank: CT,
     /// The most input rows one step may append (`stepRows`).
     max_rows: u32 = 1,
+    /// The most rows one prompt append takes (`append`), and the rows a
+    /// block of the stack, prelude and bank hold: at least `max_rows`.
+    max_append_rows: u32 = 1,
     /// Sequences of several rows a step: per visit and stencil, two
     /// alternating `[3 + max_rows, channels]` windows of the previous history
     /// and the step's inputs. A partially committed step's histories are
@@ -392,12 +395,19 @@ pub const Sequence = struct {
     /// A sequence whose steps may append up to `max_rows` input rows at once
     /// (`stepRows`), for speculative verification.
     pub fn initRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32, max_rows: u32) !Sequence {
-        if (max_rows == 0 or max_rows > max_step_rows) return error.InvalidInkling2Context;
+        return initAppend(cb, allocator, model, max_tokens, max_rows, max_rows);
+    }
+
+    /// A sequence whose steps take up to `max_rows` rows (`stepRows`) and
+    /// whose prompt appends take up to `max_append_rows` (`append`).
+    pub fn initAppend(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32, max_rows: u32, max_append_rows: u32) !Sequence {
+        if (max_rows == 0 or max_rows > max_step_rows or max_append_rows < max_rows) return error.InvalidInkling2Context;
+        const block_rows: usize = max_append_rows;
         const text = model.text;
         const hidden: usize = text.hidden_size;
         const kv_width: usize = @as(usize, text.num_key_value_heads) * text.head_dim;
         const config: kv.BankConfig = .{
-            .layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = max_rows },
+            .layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = max_append_rows },
             .full_slots = checkpoint.full_slot_count,
             .sliding_slots = checkpoint.sliding_slot_count,
             .kv_heads = text.num_key_value_heads,
@@ -407,6 +417,7 @@ pub const Sequence = struct {
         self.allocator = allocator;
         self.config = config;
         self.max_rows = max_rows;
+        self.max_append_rows = max_append_rows;
         self.pools = try allocator.create([2]storage.KvStorage);
         errdefer allocator.destroy(self.pools);
         for (self.pools, [_]Group{ .full, .sliding }, 0..) |*pool, group, built| {
@@ -443,11 +454,11 @@ pub const Sequence = struct {
             history.* = try zerosBf16(cb, allocator, 3, cols);
             try made.append(allocator, history.*);
         };
-        self.stack = try zerosBf16(cb, allocator, block_slots * @as(usize, max_rows), hidden);
+        self.stack = try zerosBf16(cb, allocator, block_slots * block_rows, hidden);
         try made.append(allocator, self.stack);
-        self.prelude = try zerosBf16(cb, allocator, max_rows, hidden);
+        self.prelude = try zerosBf16(cb, allocator, block_rows, hidden);
         try made.append(allocator, self.prelude);
-        self.bank = try zerosBf16(cb, allocator, 2 * @as(usize, max_rows), hidden);
+        self.bank = try zerosBf16(cb, allocator, 2 * block_rows, hidden);
         try made.append(allocator, self.bank);
         self.windows = @splat(@splat(@splat(null)));
         self.window_side = 0;
@@ -517,6 +528,10 @@ const Step = struct {
     position: u32,
     /// Input rows of this step (one token each).
     rows: u32 = 1,
+    /// A prompt append (`append`): every row commits, so no row-prefix
+    /// windows are kept and attention runs once over all rows.
+    wide: bool = false,
+    row_ids: []u32 = &.{},
     temps: std.ArrayList(CT) = .empty,
     /// The step's next histories, adopted when it commits.
     next: [visit_count][4]?CT = @splat(@splat(null)),
@@ -550,9 +565,21 @@ const Step = struct {
         return self.keep(tensor orelse return error.UnsupportedOperation);
     }
 
+    /// Host storage for `rows` stack row ids, valid until the step ends.
+    fn rowIds(self: *Step) ![]u32 {
+        if (self.row_ids.len != self.rows) {
+            self.allocator.free(self.row_ids);
+            self.row_ids = &.{};
+            self.row_ids = try self.allocator.alloc(u32, self.rows);
+        }
+        return self.row_ids;
+    }
+
     fn deinit(self: *Step) void {
         for (self.temps.items) |t| self.cb.free(t);
         self.temps.deinit(self.allocator);
+        self.allocator.free(self.row_ids);
+        self.row_ids = &.{};
         self.releaseBankMessages();
         for (self.next) |kinds| for (kinds) |maybe| if (maybe) |t| self.cb.free(t);
     }
@@ -743,7 +770,7 @@ const Step = struct {
     /// Steps of several rows keep `[history; input]` so a partial commit can
     /// take its next history from any prefix of the rows.
     fn keepWindow(self: *Step, ordinal: usize, kind: usize, input: CT, cols: u32) !void {
-        if (self.rows == 1) return;
+        if (self.rows == 1 or self.wide) return;
         const window = self.seq.windows[self.seq.window_side][ordinal][kind] orelse return error.InvalidInkling2Context;
         const history_rows = self.seq.histories[ordinal][kind];
         if (!try self.cb.copyElements(&.{ .dst = window, .dst_first = 0, .src = history_rows, .src_first = 0, .count = 3 * @as(usize, cols) }) or
@@ -846,9 +873,12 @@ const Step = struct {
             }
             const gamma = layer.norms[channel].?;
             if (index == 0) {
-                var ids: [max_step_rows]u32 = undefined;
-                for (ids[0..self.rows], 0..) |*id, r| id.* = @intCast(self.depth * self.rows + r);
-                input.* = try self.need(try self.cb.indexedRowRms(&.{ .table = self.seq.stack, .gamma = gamma, .ids = ids[0..self.rows], .table_rows = block_slots * self.seq.max_rows, .width = hidden_width, .epsilon = text.rms_norm_eps }));
+                // Consecutive rows of the stack, which backends norm in
+                // one pass.
+                var few: [max_step_rows]u32 = undefined;
+                const ids = if (self.rows <= max_step_rows) few[0..self.rows] else try self.rowIds();
+                for (ids, 0..) |*id, r| id.* = @intCast(self.depth * self.rows + r);
+                input.* = try self.need(try self.cb.indexedRowRms(&.{ .table = self.seq.stack, .gamma = gamma, .ids = ids, .table_rows = block_slots * self.seq.max_append_rows, .width = hidden_width, .epsilon = text.rms_norm_eps }));
                 continue;
             }
             const query = layer.attn_query[if (layer.local) 0 else channel] orelse return error.InvalidInkling2Layer;
@@ -927,7 +957,7 @@ const Step = struct {
             .key_clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
         };
-        if (self.rows == 1 or !attentionRowByRow()) {
+        if (self.rows == 1 or self.wide or !attentionRowByRow()) {
             const result = (try self.cb.pagedRelativeAttention(&request)) orelse return error.UnsupportedOperation;
             const heads_out = try self.keep(result.output);
             self.adopt(ordinal, 0, result.next_key_history);
@@ -1290,6 +1320,196 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
             else => return failure,
         }
     }
+}
+
+/// What one prompt append feeds the decoder: token ids, or decoder input
+/// rows the caller already holds, BF16 `[count, hidden]` (token embedding
+/// rows with their norm, or projected image rows).
+pub const Input = union(enum) {
+    tokens: []const u32,
+    rows: struct { tensor: CT, count: u32 },
+
+    pub fn len(self: Input) u32 {
+        return switch (self) {
+            .tokens => |ids| @intCast(ids.len),
+            .rows => |r| r.count,
+        };
+    }
+};
+
+/// Decoder input rows of `tokens`: each embedding row with its norm, BF16
+/// `[tokens.len, hidden]`, the rows a token step puts in the stack. A
+/// caller composing a prompt of text and image rows builds its input from
+/// these. The caller frees the tensor.
+pub fn embedTokens(cb: *const ComputeBackend, model: *const Model, tokens: []const u32) !CT {
+    const text = model.text;
+    for (tokens) |id| if (id >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    return (try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps })) orelse error.UnsupportedOperation;
+}
+
+/// One BF16 `[rows, hidden]` tensor of `parts` in order (decoder input rows
+/// of text and images), for an append that spans several. The caller frees
+/// it.
+pub fn joinRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, parts: []const CT, counts: []const u32) !CT {
+    const hidden: usize = model.text.hidden_size;
+    var total: usize = 0;
+    for (counts) |count| total += count;
+    const joined = try zerosBf16(cb, allocator, total, hidden);
+    errdefer cb.free(joined);
+    var first: usize = 0;
+    for (parts, counts) |part, count| {
+        if (!try cb.copyElements(&.{ .dst = joined, .dst_first = first * hidden, .src = part, .src_first = 0, .count = count * hidden }))
+            return error.UnsupportedOperation;
+        first += count;
+    }
+    return joined;
+}
+
+fn validateInput(model: *const Model, seq: *const Sequence, input: Input) !u32 {
+    const rows = input.len();
+    if (rows == 0 or rows > seq.max_append_rows) return error.InvalidInkling2Context;
+    switch (input) {
+        .tokens => |ids| for (ids) |id| if (id >= model.text.unpadded_vocab_size) return error.InvalidInkling2Token,
+        .rows => {},
+    }
+    return rows;
+}
+
+/// Block 0 of the stack from the input: each token's embedding row with
+/// its norm, or the given rows (adopted by role under a plan, so one
+/// recording reads whichever tensor holds them).
+fn stageInput(state: *Step, forward: *const ComputeBackend, input: Input) !void {
+    const model = state.model;
+    const text = model.text;
+    const rows = state.rows;
+    switch (input) {
+        .tokens => |ids| {
+            const embedded = try state.need(try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = ids, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+            try state.copyRows(state.seq.stack, 0, embedded, 0, rows);
+        },
+        .rows => |r| {
+            const source = if (plan_mod.PlanCompute.fromBackend(forward)) |plan| try state.keep(try plan.adoptAs(r.tensor, plan_mod.key("inkling2-input-rows", &.{}))) else r.tensor;
+            try state.copyRows(state.seq.stack, 0, source, 0, rows);
+        },
+    }
+}
+
+/// The visits of one prompt append and its last row's soft-capped F32
+/// logits `[1, unpadded_vocab_size]`, on `forward`.
+fn appendRows(state: *Step, forward: *const ComputeBackend, input: Input, framed: bool) !CT {
+    const model = state.model;
+    const text = model.text;
+    try stageInput(state, forward, input);
+    for (model.schedule, 0..) |visit, ordinal| {
+        // One compute encoder per visit rather than one per kernel.
+        const scoped = framed and try forward.decoderRuntimeBeginPlannedComputeScope();
+        {
+            defer if (scoped) forward.decoderRuntimeEndPlannedComputeScope();
+            try state.advance(visit);
+            try state.visitLayer(visit, ordinal);
+        }
+        if (framed) forward.decoderRuntimeStreamFrame();
+    }
+    if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
+    const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    // Only the last row's logits are read: the token after the append.
+    const last = if (state.rows == 1) normalized else try state.rowsView(normalized, state.rows - 1, 1, text.hidden_size);
+    return (try forward.bf16Linear(&.{
+        .input = last,
+        .weight = model.unembed,
+        .rows = 1,
+        .in_width = text.hidden_size,
+        .out_width = text.unpadded_vocab_size,
+        .f32_output = true,
+        .softcap = text.final_logit_softcapping,
+    })) orelse error.UnsupportedOperation;
+}
+
+fn adoptHistories(cb: *const ComputeBackend, seq: *Sequence, next: *[visit_count][4]?CT) void {
+    for (&seq.histories, next) |*kinds, *kinds_next| for (kinds, kinds_next) |*history, *candidate| if (candidate.*) |tensor| {
+        cb.free(history.*);
+        history.* = tensor;
+        candidate.* = null;
+    };
+}
+
+/// Append a prompt's rows at once (chunk-causal: each row attends to the
+/// cache and the rows before it; up to `seq.max_append_rows`), commit them
+/// all and return the last row's F32 logits `[1, unpadded_vocab_size]`
+/// (soft-capped). Unlike `stepRows`, attention runs once over every row
+/// and no row prefix can be dropped. The caller frees the logits.
+pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input) !CT {
+    const rows = try validateInput(model, seq, input);
+    var kv_append = try seq.pages.prepareAppend(rows);
+    var committed = false;
+    defer if (!committed) kv_append.abort();
+    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(seq.position()), .rows = rows, .wide = true };
+    defer state.deinit();
+    try state.uploadPageIds();
+    const framed = try cb.decoderRuntimeBeginFrame();
+    errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+    const logits = try appendRows(&state, cb, input, framed);
+    errdefer cb.free(logits);
+    if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+    kv_append.commit();
+    committed = true;
+    adoptHistories(cb, seq, &state.next);
+    return logits;
+}
+
+/// `append` through a recorded plan (see `stepPlanned`). The plan key
+/// carries the row count and the input kind, so each append width keeps
+/// its own recording. Retries a declined frame as `stepRowsPlanned` does.
+pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input) !CT {
+    const text = model.text;
+    const rows = try validateInput(model, seq, input);
+    var kv_append = try seq.pages.prepareAppend(rows);
+    var committed = false;
+    defer if (!committed) kv_append.abort();
+    const position: usize = seq.position();
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.beginStepWithExtra(plan_mod.key("inkling2-ops-append", &.{ rows, @intFromBool(input == .rows) }), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
+        var forward = plan.backend();
+        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true };
+        var detached: [visit_count][4]?CT = @splat(@splat(null));
+        const failure: anyerror = blk: {
+            const raw_logits = appendPlannedOnce(&forward, cb, plan, &state, input, &detached) catch |err| break :blk err;
+            plan.end() catch |err| {
+                cb.free(raw_logits);
+                for (&detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
+                break :blk err;
+            };
+            state.deinit();
+            kv_append.commit();
+            committed = true;
+            adoptHistories(cb, seq, &detached);
+            return raw_logits;
+        };
+        state.deinit();
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        switch (failure) {
+            error.PlanDiverged => if (attempt != 0) return failure,
+            else => return failure,
+        }
+    }
+}
+
+fn appendPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, input: Input, detached: *[visit_count][4]?CT) !CT {
+    try state.uploadPageIds();
+    const logits = try appendRows(state, forward, input, false);
+    var logits_in_plan = true;
+    errdefer if (logits_in_plan) forward.free(logits);
+    const raw_logits = try plan.detach(logits);
+    logits_in_plan = false;
+    errdefer cb.free(raw_logits);
+    errdefer for (detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
+    for (&state.next, detached) |*kinds, *out_kinds| for (kinds, out_kinds) |*candidate, *out| if (candidate.*) |tensor| {
+        out.* = try plan.detach(tensor);
+        candidate.* = null;
+    };
+    return raw_logits;
 }
 
 /// The highest logit's token, chosen on the backend where it can (one id
