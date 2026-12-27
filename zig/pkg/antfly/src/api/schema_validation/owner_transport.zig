@@ -19,6 +19,21 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const router = @import("../table_router.zig");
 const preparation = @import("preparation.zig");
+
+// A route or an optional work hint can be temporarily unavailable while
+// the prepared request is still valid. A changed generation, invalid
+// signature or authorization failure must escape to the caller.
+fn routeUnavailable(err: anyerror) bool {
+    return switch (err) {
+        error.CatalogRoutingUnavailable,
+        error.MetadataSnapshotHeadMismatch,
+        error.ConnectionRefused,
+        error.Timeout,
+        => true,
+        else => @import("../sql/catalog/ddl_read.zig").unavailable(err),
+    };
+}
+
 pub const Transport = struct {
     server: *@import("../http_server.zig").ApiHttpServer,
     alloc: std.mem.Allocator,
@@ -75,7 +90,9 @@ pub const Transport = struct {
         // never retry submission or retain a partially resolved cohort.
         while (true) {
             try context.ensureActive();
-            if (try router.resolveTableGroupRoutes(self.alloc, self.server.catalogSource(), hosted, table, self.groups, .prefer_leader)) |routes| {
+            const resolved = router.resolveTableGroupRoutes(self.alloc, self.server.catalogSource(), hosted, table, self.groups, .prefer_leader) catch |err|
+                if (routeUnavailable(err)) null else return err;
+            if (resolved) |routes| {
                 if (self.routes) |previous| router.freeGroupRoutes(self.alloc, previous);
                 self.routes = routes;
                 return;
@@ -106,25 +123,26 @@ pub const Transport = struct {
         // A local quorum reader may not own schema work. Try the applied
         // assignment once, then use the normal route and owner discovery if
         // the hint has gone stale. Only a verified preparation can advance.
-        if (try self.prepareHint(a, index, group, table, request, bounded)) |bytes| return bytes;
+        const hinted = self.prepareHint(a, index, group, table, request, bounded) catch |err|
+            if (routeUnavailable(err)) null else return err;
+        if (hinted) |bytes| return bytes;
         var retry_ns: u64 = 20 * std.time.ns_per_ms;
         while (true) {
             try context.ensureActive();
             if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.CatalogPublicationProofPending;
-            return self.prepareOnce(a, index, group, table, request, bounded) catch |err| switch (@as(anyerror, err)) {
+            return self.prepareOnce(a, index, group, table, request, bounded) catch |err| {
                 // Preparation is read-only. An owner can time out before
                 // the caller does, including an HTTP 408 or 504. Keep the
                 // same identity and cohort deadline across route refreshes.
-                error.GenerationAdmissionPending, error.SchemaValidationRuntimeRecoveryRequired, error.IndexOwnerReceiptChanged, error.StorageReadTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.NotLeader, error.ReadUnavailable, error.ReadIndexTimeout, error.Timeout, error.UnknownGroup => {
-                    try context.ensureActive();
-                    const remaining = deadline -| @import("antfly_platform").time.monotonicNs();
-                    if (remaining == 0) return error.CatalogPublicationProofPending;
-                    io.sleep(.fromNanoseconds(@min(remaining, retry_ns)), .awake) catch return error.Canceled;
-                    retry_ns = @min(retry_ns * 2, 250 * std.time.ns_per_ms);
-                    if (self.server.cfg.deployment_mode == .distributed) try self.refreshRoutes(table, bounded);
-                    continue;
-                },
-                else => return err,
+                if (!routeUnavailable(err) and err != error.GenerationAdmissionPending and
+                    err != error.SchemaValidationRuntimeRecoveryRequired and err != error.IndexOwnerReceiptChanged) return err;
+                try context.ensureActive();
+                const remaining = deadline -| @import("antfly_platform").time.monotonicNs();
+                if (remaining == 0) return error.CatalogPublicationProofPending;
+                io.sleep(.fromNanoseconds(@min(remaining, retry_ns)), .awake) catch return error.Canceled;
+                retry_ns = @min(retry_ns * 2, 250 * std.time.ns_per_ms);
+                if (self.server.cfg.deployment_mode == .distributed) try self.refreshRoutes(table, bounded);
+                continue;
             };
         }
     }
@@ -138,7 +156,7 @@ pub const Transport = struct {
         defer hint.deinit(a);
         if (hint != .remote) return null;
         return self.prepareRemote(a, hint.remote.base_uri, group, table, request, context, hint.remote.node_id) catch |err| switch (err) {
-            error.NotLeader, error.GenerationAdmissionPending, error.SchemaValidationRuntimeRecoveryRequired, error.StorageReadTemporarilyUnavailable, error.ConnectionRefused, error.Timeout => null,
+            error.GenerationAdmissionPending, error.SchemaValidationRuntimeRecoveryRequired => null,
             else => return err,
         };
     }

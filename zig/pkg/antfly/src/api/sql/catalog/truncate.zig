@@ -456,7 +456,7 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
         const notice = private_notices.get(ordinal);
         out.* = .{ .code = notice.code, .message = notice.message, .severity = notice.severity };
     }
-    const plan: stages.Plan = .{ .id = id, .expected_incarnation = context.expectedMetadataIncarnation(), .cohort_digest = digest, .targets = planned, .external_fk_parents = external_parents, .truncate_preparation = if (receipts.len == 0) null else .{
+    const plan: stages.Plan = .{ .id = id, .expected_incarnation = snapshot.status.metadata_incarnation, .cohort_digest = digest, .targets = planned, .external_fk_parents = external_parents, .truncate_preparation = if (receipts.len == 0) null else .{
         .format_version = 1,
         .vm_contract_version = catalog.trigger_runtime.predecision_contract_version,
         .plan_id = id,
@@ -478,7 +478,7 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
     const location = try std.fmt.allocPrint(a, "metadata://empty-generation/{s}", .{std.fmt.bytesToHex(id, .lower)});
     const generation_plan = try std.json.Stringify.valueAlloc(a, plan, .{});
     const job_control = @import("../../../metadata/query_population_job.zig");
-    const start_request: jobs.StartRequest = .{ .scope = .cluster, .source_kind = .empty_generation, .expected_incarnation = context.expectedMetadataIncarnation(), .routine_actor = if (try @import("../triggers/restore.zig").needsActorForPlan(a, plan)) try @import("../triggers/restore.zig").actorForAdmission(server, identity) else null, .backup_id = &std.fmt.bytesToHex(digest, .lower), .location = location, .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = idempotency_namespace, .idempotency_key = &key, .destination_authorization_principal = principal, .generation_plan_json = generation_plan };
+    const start_request: jobs.StartRequest = .{ .scope = .cluster, .source_kind = .empty_generation, .expected_incarnation = plan.expected_incarnation, .routine_actor = if (try @import("../triggers/restore.zig").needsActorForPlan(a, plan)) try @import("../triggers/restore.zig").actorForAdmission(server, identity) else null, .backup_id = &std.fmt.bytesToHex(digest, .lower), .location = location, .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = idempotency_namespace, .idempotency_key = &key, .destination_authorization_principal = principal, .generation_plan_json = generation_plan };
     const reference: job_control.Reference = .{ .job_id = job_id, .namespace = idempotency_namespace, .key = &key, .fingerprint = try jobs.requestFingerprintAlloc(a, start_request), .plan_digest = try plan.digest(a) };
     const completion_owner: operation.SQLCompletionOwner = .{ .id = job_id, .schema_version = primary_schema.version, .kind = .restore };
     try @import("../session/completion.zig").prepareMetadataWithContext(context, completion_owner);

@@ -54,9 +54,17 @@ def managed_cases(*variants, columns=False):
     return {"test_managed_enrollment": tests}
 
 
+# The managed cohort uses the same three data voters under both catalogs.
+# Keep the established Raft node IDs and require a matching QuePaxa result.
 MANAGED_CHECKPOINTS = managed_cases(
-    "document-field-roles-strict-pq-catchup",
-    "relational-aes-strict-pq-compacted-catchup",
+    *(
+        variant + suffix
+        for variant in (
+            "document-field-roles-strict-pq-catchup",
+            "relational-aes-strict-pq-compacted-catchup",
+        )
+        for suffix in ("", "-quepaxa")
+    )
 )
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
 SESSION_FOCUS = "encrypted-session-expiry"
@@ -1278,7 +1286,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
     env = local_environment(tools, required)
     if focus == ISSUER_FOCUS:
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
-    if focus in (
+    if matrix is MANAGED_CHECKPOINTS or focus in (
         REPLICA_FOCUS,
         SESSION_FOCUS,
         CONTINUITY_FOCUS,

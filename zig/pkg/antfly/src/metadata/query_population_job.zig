@@ -103,6 +103,12 @@ pub const Request = union(enum) {
     pub fn isMutation(self: Request) bool {
         return self != .observe;
     }
+    pub fn isNativeRecovery(self: Request) bool {
+        return switch (self) {
+            .recover_native_entry, .cancel_lost_native => true,
+            .admit, .observe, .cancel => false,
+        };
+    }
     pub fn validate(self: Request, a: A) !void {
         switch (self) {
             .admit => |req| {
@@ -337,6 +343,25 @@ test "SQL scope retirement population controls bind exact job custody and keep o
     other = state;
     other.request_fingerprint = &@as([64]u8, @splat('b'));
     try std.testing.expectError(error.IdempotencyConflict, ref.requireState(a, other));
+}
+
+/// Signed-transport and dispatcher tests exercise the same complete request.
+pub fn testLostNative() !Request {
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+    return .{ .cancel_lost_native = .{
+        .scope = .{ .plan_id = @splat(1), .plan_digest = @splat(2) },
+        .table_id = 201,
+        .expected_boot = .{
+            .node_id = 9,
+            .identity = .{ .metadata_incarnation = @splat('a'), .node_id = 9, .store_id = 11, .root_incarnation = 11, .public_key = key.public_key.toBytes() },
+            .reporter_incarnation = 2,
+            .generation = 2,
+            .instance = @splat(2),
+            .claim_digest = @splat(6),
+            .unclean_restart = true,
+            .phase = .recovering,
+        },
+    } };
 }
 
 test "SQL native population cancellation rejoins exact lost image and refuses healthy or superseded owners" {

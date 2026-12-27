@@ -28,7 +28,7 @@ const Live = struct { reference: effects.Reference, group: u64, definition: sequ
 
 fn snapshot(root: *execution.Adapter, a: A, request: sequences.SnapshotRequest) !sequences.Snapshot {
     try root.context.ensureActive();
-    if (!root.server.source.vtable.supports_sql_sequences) return error.SequenceProviderUnavailable;
+    if (!root.server.source.supports(.sql_sequences)) return error.SequenceProviderUnavailable;
     var context = root.context;
     context.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, context, .{ .sql_sequence_snapshot = request });

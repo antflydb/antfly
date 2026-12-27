@@ -270,8 +270,23 @@ pub fn sourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, namespace
     const catalog = (try load(scratch, txn)) orelse return null;
     defer catalog.deinit();
     if (!std.mem.eql(u8, &catalog.value.command.namespace, &namespace)) return error.GraphConstraintRevisionChanged;
-    if (catalog.value.command.catalogs.indexes.len == 0) return null;
-    var entries = try @import("artifact_catalog_view.zig").Iterator.init(catalog.value.command.catalogs.indexes);
+    return declaredGraphGeneration(catalog.value.command.catalogs.indexes, name);
+}
+
+/// A declaration may be installed before the producer activation. A replica
+/// can project edges only from the generation covered by both at this cut.
+pub fn activeSourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8) !?u64 {
+    const catalog = (try load(scratch, txn)) orelse return null;
+    defer catalog.deinit();
+    const command = catalog.value.command;
+    if (!std.meta.eql(command.namespace, active.namespace) or command.binding.epoch != active.epoch or
+        !std.meta.eql(command.binding.digest, active.catalog_digest)) return null;
+    return declaredGraphGeneration(command.catalogs.indexes, name);
+}
+
+fn declaredGraphGeneration(indexes: []const u8, name: []const u8) !?u64 {
+    if (indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(indexes);
     var generation: ?u64 = null;
     while (try entries.next()) |entry| {
         if (!std.mem.eql(u8, entry.name, name)) continue;

@@ -59,6 +59,7 @@ const makeRootBuildOptions = antfly_storage_build.makeRootBuildOptions;
 const selectTestFilters = antfly_tests_build.selectTestFilters;
 
 pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").add(b);
     if (b.option(bool, "grep-only", "Compose only the standalone native grep CLI") orelse false) {
         defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
         @import("pkg/grepaf/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));

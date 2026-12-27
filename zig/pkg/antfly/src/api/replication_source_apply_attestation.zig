@@ -64,7 +64,17 @@ pub const Observation = union(enum) {
 };
 pub const Driver = struct {
     ptr: *anyopaque,
-    observe: *const fn (*anyopaque, A, []const u8, Request, Context) anyerror!?Observation,
+    observe: @FieldType(Methods, "observe"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(Methods);
+    const Methods = struct {
+        observe: *const fn (*anyopaque, A, []const u8, Request, Context) anyerror!?Observation,
+    };
+
+    pub fn observation(self: @This(), a: A, table: []const u8, request: Request, context: Context) !?Observation {
+        return Boundary.call("observe", self.boundary_dispatch, self.observe, .{ self.ptr, a, table, request, context });
+    }
 };
 
 const detached = @import("../metadata/hybrid_proof.zig").detached;

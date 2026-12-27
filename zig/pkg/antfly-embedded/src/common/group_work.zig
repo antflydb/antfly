@@ -22,5 +22,7 @@ pub const Token = extern struct {
     node: u64,
     generation: u64,
     incarnation: [32]u8,
-    engine: enum(u64) { raft = 1, quepaxa = 2, _ },
+    engine: Engine,
+
+    pub const Engine = enum(u64) { raft = 1, quepaxa = 2, _ };
 };

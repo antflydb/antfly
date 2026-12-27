@@ -155,9 +155,12 @@ def post_snapshot_admitted(url, body):
         time.sleep(0.05)
 
 
-def read_pages(cluster, index, *, control, number_lexemes=False, retry_admission=False):
+def read_pages(
+    cluster, index, *, control, number_lexemes=False, retry_admission=False, view="read"
+):
+    assert view in ("read", "peers", "planning")
     urls = getattr(cluster, "metadata_urls", None) or cluster.metadata_admin_urls
-    url = urls[index] + "/internal/v1/snapshots/read"
+    url = urls[index] + f"/internal/v1/snapshots/{view}"
     body = {"control": control}
     chunks = []
     sizes = []

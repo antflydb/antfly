@@ -37,11 +37,50 @@ from helpers import (
     execute_distributed_sql,
     retryable_precommit_read,
     wait_for_ddl_restore,
+    wait_for_schema_validation,
     wait_until,
 )
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = merge_faults.owner_link_fault
+
+
+def test_sql_wait_exposes_last_refusal_without_replaying_unknown(monkeypatch):
+    from unittest.mock import Mock
+
+    import helpers
+
+    cluster = Mock()
+    cluster.debug_logs.return_value = ""
+    session = Mock()
+    response = session.post.return_value
+    response.ok = False
+    response.status_code = 503
+    response.json.return_value = {
+        "code": "53300",
+        "message": "A consistent SQL statement read is temporarily unavailable.",
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    monkeypatch.setattr(helpers, "wait_until", lambda fn, **kwargs: fn() or fn())
+
+    def execute():
+        execute_distributed_sql(
+            cluster,
+            session,
+            "http://example.invalid",
+            "ALTER TABLE t DROP COLUMN c",
+            retry_precommit_read=True,
+        )
+
+    with pytest.raises(AssertionError, match="53300") as failure:
+        execute()
+    assert failure.value.args[0][1]["attempts"] == 2
+    response.status_code = 409
+    response.text = '{"code":"40003","retryable":false}'
+    with pytest.raises(AssertionError, match="40003"):
+        execute()
+    assert session.post.call_count == 3
 
 
 def test_precommit_read_retry_requires_idle_statement_without_receipt():
@@ -629,6 +668,82 @@ def _schema(parent=None):
     return result
 
 
+@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+def test_mcp_initial_fk_retains_publication_identity_after_cold_quorum(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    parent, child = "mcp_parent", "mcp_child"
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_full_roster_table(
+            cluster, session, parent, {"num_shards": 3, "schema": _schema()}
+        )
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], parent
+        )
+        url = cluster.data_api_urls[1].removesuffix("/db/v1") + "/mcp/v1"
+        opened = session.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            timeout=15,
+        )
+        opened.raise_for_status()
+        # Submit CREATE once. A poll or a cold gateway must never resubmit it.
+        created = session.post(
+            url,
+            headers={"Mcp-Session-Id": opened.headers["Mcp-Session-Id"]},
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_table",
+                    "arguments": {
+                        "tableName": child,
+                        "fields": json.dumps(_schema(parent)),
+                        "numShards": 3,
+                    },
+                },
+            },
+            timeout=60,
+        )
+        created.raise_for_status()
+        response = created.json()
+        assert "error" not in response, response
+        result = response["result"]
+        assert not result.get("isError"), result
+        receipt = json.loads(result["content"][0]["text"])
+        assert receipt["code"] == "fk_initial_create_publication", receipt
+        assert receipt["state"] == "pending", receipt
+        assert re.fullmatch("[0-9a-f]{32}", receipt["publication_id"])
+        assert int(receipt["catalog_id"]) > 0
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[2], child
+        )
+        cluster.restart_cold_majority(metadata=True)
+        assert wait_until(
+            lambda: cluster.refresh_table_identity(child, session), timeout_s=60
+        ), cluster.debug_logs()
+        assert cluster.table_ids[child] == int(receipt["table_id"])
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], child
+        )
+        cluster.restart_crashed_node(metadata=True, index=0)
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(child), timeout_s=90
+        ), cluster.debug_logs()
+        backups._assert_constraint_rejected(
+            cluster, session, child, {"z:orphan": {"id": 17}}, "ForeignKeyParentMissing"
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"0:parent": {"id": 17}}
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"z:child": {"id": 17}}
+        )
+
+
 @backups._replication_backends(auth_enabled=True, automatic_split_bytes=32 * 1024)
 @pytest.mark.parametrize(
     "with_references", [False, True], ids=["unique", "foreign-key"]
@@ -1188,6 +1303,15 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
             cluster.debug_logs(),
         )
 
+        receipt = validation.json()["ddl_receipt"]
+        assert int(receipt["table_id"]) == cluster.table_ids[child]
+        wait_for_schema_validation(
+            session,
+            f"{cluster.data_api_urls[0]}/tables/{child}",
+            receipt["schema_validation_token"],
+            cluster.debug_logs,
+        )
+
         def validated():
             response = session.get(
                 f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
@@ -1425,16 +1549,43 @@ def _submit_ddl_when_admitted(session, base, statement):
 
 
 @backups._replication_backends(
-    auth_enabled=True, repair_placements=True, default_shards_per_table=1
+    auth_enabled=True,
+    repair_placements=True,
+    default_shards_per_table=1,
+    # A successor cannot seal the existing group without protected transfer.
+    protect_quepaxa_replica=True,
 )
 @pytest.mark.usefixtures("policy_credentials")
 def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_cluster):
+    _exercise_foreign_key_drain(three_by_three_backup_cluster)
+
+
+@pytest.fixture
+def without_quepaxa_transfer_keys(monkeypatch):
+    monkeypatch.delenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING", raising=False)
+    monkeypatch.delenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", raising=False)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        backups._quepaxa_backend(
+            auth_enabled=True, repair_placements=True, default_shards_per_table=1
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.usefixtures("policy_credentials", "without_quepaxa_transfer_keys")
+def test_drain_rejects_unprotected_foreign_key_transfer(three_by_three_backup_cluster):
+    _exercise_foreign_key_drain(three_by_three_backup_cluster, expect_refusal=True)
+
+
+def _exercise_foreign_key_drain(cluster, *, expect_refusal=False):
     from test_scaling import (
         _metadata_mutation_once,
         _retry_metadata_mutation_until_admitted,
     )
 
-    cluster = three_by_three_backup_cluster
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     base = cluster.data_api_urls[0]
@@ -1534,6 +1685,30 @@ def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_clust
                     json_body={"type": "remove", "reason": "e2e"},
                 )
             )
+            if expect_refusal:
+                message = "QuePaxa voter replacement deferred err=ApplicationDecoderUnavailable"
+                assert wait_until(
+                    lambda: any(
+                        message in path.read_text(errors="replace")
+                        for path in cluster.metadata_log_paths
+                    ),
+                    timeout_s=45,
+                ), cluster.debug_logs()
+                assert voters() == original_nodes
+                progress = requests.get(
+                    cluster.metadata_admin_urls[0] + shutdown,
+                    headers=internal_service_headers(),
+                    timeout=5,
+                )
+                assert progress.ok and not progress.json()["safe_to_terminate"], (
+                    progress.text
+                )
+                visible = query(base, f"SELECT id, parent_id FROM {child} ORDER BY id")
+                assert visible.ok and visible.json()["rows"] == [["1", "7"]], (
+                    visible.text
+                )
+                return
+
             survivors = original_nodes - {draining} | {replacement}
 
             def drained():
@@ -1666,11 +1841,23 @@ def test_initial_fk_is_enforced_through_a_new_partition(
                 response.text if response is not None else None,
                 cluster.debug_logs(),
             )
+            # The declaration has been accepted. Only poll its visibility,
+            # including when a single GET times out during owner startup.
+            deadline = time.monotonic() + 90
             last = None
 
             def visible():
                 nonlocal last
-                observed = session.get(f"{base}/tables/{name}", timeout=5)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    observed = session.get(
+                        f"{base}/tables/{name}", timeout=min(5, remaining)
+                    )
+                except (requests.Timeout, requests.ConnectionError) as err:
+                    last = type(err).__name__
+                    return False
                 last = (observed.status_code, observed.text[:256])
                 return observed.status_code == 200
 
@@ -2391,6 +2578,31 @@ def test_fk_cascade_recovers_claims_references_and_rows(
             assert peer.execute("SELECT 1").fetchone() == (1,)
 
 
+def _generated_column(op, value):
+    return [
+        {
+            "column": "g",
+            "expression": {
+                "op": op,
+                "args": [
+                    {"op": "column", "column": "x"},
+                    {"op": "literal", "type": "integer", "value": value},
+                ],
+            },
+        }
+    ]
+
+
+def _rewrite_source_schema():
+    source = _schema()
+    shape = source["document_schemas"]["row"]["schema"]
+    shape["properties"].update({"x": {"type": "integer"}, "g": {"type": "integer"}})
+    shape["required"].extend(["x", "g"])
+
+    source["generated_columns"] = _generated_column("add", 1)
+    return source
+
+
 @backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
@@ -2416,26 +2628,7 @@ def test_schema_rewrite_recovers_dependency_cohort(
         return None if leader_id is None else leader_id - 1
 
     parent, child = (f"rewrite_{kind}_{time.time_ns()}" for kind in ("p", "c"))
-    source = _schema()
-    shape = source["document_schemas"]["row"]["schema"]
-    shape["properties"].update({"x": {"type": "integer"}, "g": {"type": "integer"}})
-    shape["required"].extend(["x", "g"])
-
-    def generated(op, value):
-        return [
-            {
-                "column": "g",
-                "expression": {
-                    "op": op,
-                    "args": [
-                        {"op": "column", "column": "x"},
-                        {"op": "literal", "type": "integer", "value": value},
-                    ],
-                },
-            }
-        ]
-
-    source["generated_columns"] = generated("add", 1)
+    source = _rewrite_source_schema()
     with requests.Session() as session:
         session.headers.update({"Connection": "close"})
         for table, schema in ((parent, source), (child, _schema(parent))):
@@ -2490,7 +2683,7 @@ def test_schema_rewrite_recovers_dependency_cohort(
                 response = session.patch(
                     f"{cluster.metadata_public_urls[coordinator]}/tables/{parent}/schema",
                     params={"rewrite": "true"},
-                    json={"generated_columns": generated("multiply", 3)},
+                    json={"generated_columns": _generated_column("multiply", 3)},
                     headers={"Idempotency-Key": f"rewrite-{parent}"},
                     timeout=30,
                 )
@@ -2745,3 +2938,226 @@ def test_truncate_child_retires_external_parent_references(
         # result cannot be retried as evidence of referential integrity.
         assert sql(f"SELECT id FROM {parent}")["rows"] == [["7"]]
         assert sql(delete, allowed="23503")["code"] == "23503"
+
+
+def _replace_and_reopen_relation(cluster, stack, groups):
+    drain = backups._QuePaxaDrain(cluster, groups)
+    base, _, _ = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
+    # Reopen the catalog that authorized the replacement, then force
+    # the new voter to participate in every data quorum.
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False, voters=(1,))
+    return base, drain
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        backups._quepaxa_backend(
+            auth_enabled=True,
+            shared_bootstrap_admin=True,
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            enroll_store_roots=True,
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize("operation", ["truncate", "ctas", "refresh"])
+def test_quepaxa_drain_relocates_published_relation(
+    three_by_three_backup_cluster, operation
+):
+    cluster = three_by_three_backup_cluster
+    source = "drained_source"
+    table = source
+    view_id = None
+    base = cluster.data_api_urls[0]
+    with requests.Session() as session, ExitStack() as stack:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement):
+            return execute_distributed_sql(
+                cluster,
+                session,
+                base,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+                timeout_s=60,
+            )
+
+        def publish(statement):
+            receipt = sql(statement)["ddl_receipt"]
+            wait_for_ddl_restore(cluster, session, statement, receipt)
+            return int(receipt["table_id"])
+
+        def observations():
+            return [
+                {
+                    "table_id": cluster.table_ids.get(table),
+                    "statuses": snapshot.get("merged_group_statuses"),
+                    "placements": [
+                        (
+                            intent["record"]["group_id"],
+                            intent["record"]["local_node_id"],
+                            intent["serving_state"],
+                        )
+                        for intent in snapshot["placement_intents"]
+                    ],
+                }
+                for snapshot in cluster.last_metadata_snapshots
+                if snapshot
+            ]
+
+        def topology(previous_id=None):
+            if view_id is not None:
+                # A view keeps its public ID when REFRESH replaces its backing table.
+                snapshot = cluster.metadata_snapshots()[0]
+                if snapshot is None:
+                    return None
+                owners = [
+                    int(record["table_id"])
+                    for record in snapshot["tables"]
+                    if int(record.get("sql_materialized_view_id") or 0) == view_id
+                ]
+                if len(owners) != 1:
+                    return None
+                cluster.table_ids[table] = owners[0]
+            elif not cluster.refresh_table_identity(table, session):
+                return None
+            if cluster.table_ids[table] == previous_id:
+                return None
+            return cluster.fully_replicated_topology(table, shard_count=1)
+
+        sql(f"CREATE TABLE {table} (id BIGINT PRIMARY KEY)")
+        assert backups._wait_for_constraints_enforced(session, base, table), (
+            cluster.debug_logs()
+        )
+        sql(f"INSERT INTO {table} VALUES (1)")
+        before = wait_until(topology, timeout_s=30)
+        assert before, (
+            observations(),
+            cluster.debug_logs(),
+        )
+        if operation == "truncate":
+            statement = f"TRUNCATE TABLE {table}"
+            expected = [["2"]]
+        elif operation == "ctas":
+            table = "drained_copy"
+            statement = f"CREATE TABLE {table} AS SELECT id FROM {source}"
+            expected = [["1"], ["2"]]
+        else:
+            table = "drained_view"
+            create = f"CREATE MATERIALIZED VIEW {table} AS SELECT id FROM {source}"
+            view_id = publish(create)
+            before = wait_until(topology, timeout_s=30)
+            assert before, (observations(), cluster.debug_logs())
+            sql(f"INSERT INTO {source} VALUES (2)")
+            statement = f"REFRESH MATERIALIZED VIEW {table}"
+            expected = [["1"], ["2"]]
+        published_id = publish(statement)
+        if operation == "refresh":
+            assert published_id == view_id
+        else:
+            sql(f"INSERT INTO {table} VALUES (2)")
+        after = wait_until(lambda: topology(before[0]), timeout_s=30)
+        assert after and after[1].isdisjoint(before[1]), (
+            before,
+            after,
+            observations(),
+            cluster.debug_logs(),
+        )
+        base, drain = _replace_and_reopen_relation(cluster, stack, after[1])
+        select = f"SELECT id FROM {table} ORDER BY id"
+        assert sql(select)["rows"] == expected, drain.diagnostics()
+        if operation == "refresh":
+            # Updating the source cannot change the recovered view until REFRESH.
+            sql(f"INSERT INTO {source} VALUES (3)")
+            assert sql(f"SELECT id FROM {source} ORDER BY id")["rows"] == expected + [
+                ["3"]
+            ]
+            assert sql(select)["rows"] == expected, drain.diagnostics()
+        else:
+            sql(f"INSERT INTO {table} VALUES (3)")
+            assert sql(select)["rows"] == expected + [["3"]], drain.diagnostics()
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        backups._quepaxa_backend(
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            enroll_store_roots=True,
+        )
+    ],
+    indirect=True,
+)
+def test_quepaxa_drain_relocates_rewritten_relation(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "drained_rewrite"
+    with requests.Session() as session, ExitStack() as stack:
+        backups._create_cluster_table_when_admitted(
+            cluster,
+            session,
+            table,
+            {"num_shards": 1, "schema": _rewrite_source_schema()},
+        )
+        before = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=30,
+        )
+        assert before, cluster.debug_logs()
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], table
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {"original": {"id": 1, "x": 7}}
+        )
+        key = f"rewrite-{table}"
+        owner = cluster.wait_for_metadata_work_owner(timeout_s=30)
+        response = session.patch(
+            f"{cluster.metadata_public_urls[owner]}/tables/{table}/schema",
+            params={"rewrite": "true"},
+            json={"generated_columns": _generated_column("multiply", 3)},
+            headers={"Idempotency-Key": key},
+            timeout=30,
+        )
+        assert response.status_code == 202, (response.text, cluster.debug_logs())
+        wait_for_ddl_restore(
+            cluster,
+            session,
+            key,
+            {"restore_job_id": response.json()["job_id"], "idempotency_key": key},
+        )
+
+        def published():
+            if (
+                not cluster.refresh_table_identity(table, session)
+                or cluster.table_ids[table] == before[0]
+            ):
+                return None
+            return cluster.fully_replicated_topology(table, shard_count=1)
+
+        after = wait_until(published, timeout_s=30)
+        assert after and after[1].isdisjoint(before[1]), (
+            before,
+            after,
+            cluster.debug_logs(),
+        )
+        base, drain = _replace_and_reopen_relation(cluster, stack, after[1])
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={"later": {"id": 2, "x": 8}},
+            api_url=base,
+            offline_metadata=0,
+            offline_data=(0, 2),
+        )
+        for doc, expected in (("original", 21), ("later", 24)):
+            result = session.get(f"{base}/tables/{table}/documents/{doc}", timeout=10)
+            assert result.ok and result.json()["g"] == expected, (
+                result.text,
+                drain.diagnostics(),
+            )
