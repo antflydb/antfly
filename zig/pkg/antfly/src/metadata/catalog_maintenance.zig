@@ -122,7 +122,7 @@ pub const CanceledNativeRestoreCleanup = struct {
         // Advance the cursor even when a reserved voter is down so pending
         // ranges elsewhere in the repository can finish.
         self.after = work.cursor;
-        const bytes = try @import("service.zig").advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group);
+        const bytes = try @import("catalog_provisioning.zig").advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group);
         defer svc.alloc.free(bytes);
         const Status = struct { pending_store_ids: []const u64 };
         const result = try std.json.parseFromSlice(?Status, svc.alloc, bytes, .{ .ignore_unknown_fields = true });
@@ -384,11 +384,6 @@ pub fn scheduleSessions(api: anytype) void {
         if (!@import("authority.zig").isRetryableError(err) and err != error.Canceled and err != error.Cancelled)
             std.log.warn("catalog session maintenance deferred err={s}", .{@errorName(err)});
     };
-}
-
-pub fn pollAssigned(api: anytype) !void {
-    scheduleSessions(api);
-    try api.pollRestoreJobsOnce();
 }
 
 test "catalog maintenance schedules every applicable workflow under its initial assignment" {

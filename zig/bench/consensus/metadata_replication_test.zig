@@ -3777,7 +3777,7 @@ test "QuePaxa HTTP restore rebuilds a dequeued job after same-generation suspens
     defer api.jobs.deinit();
     try api.jobs.attachReplicated(worker.Store(Catalog).persistence(&mounted));
     var dispatch: worker.Dispatch = .{};
-    try dispatch.prepare(&api, token.generation);
+    try dispatch.prepare(&api, token);
     _ = try api.jobs.start(tmp, .{
         .scope = .cluster,
         .backup_id = "daily",
@@ -3791,18 +3791,18 @@ test "QuePaxa HTTP restore rebuilds a dequeued job after same-generation suspens
     const running = (try api.jobs.begin(tmp, ids[0])).?;
     const original = try std.json.parseFromSliceLeaky(restore.JobState, tmp, running, .{});
     try std.testing.expectEqual(.running, original.phase);
-    try dispatch.prepare(&api, token.generation);
+    try dispatch.prepare(&api, token);
     try std.testing.expectEqual(1, api.preparations);
 
     dispatch.suspendWork();
     try std.testing.expect(!dispatch.available());
     try std.testing.expect(!dispatch.current(token.generation));
     api.fail = true;
-    try std.testing.expectError(error.MetadataSnapshotUnavailable, dispatch.prepare(&api, token.generation));
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, dispatch.prepare(&api, token));
     try std.testing.expect(!dispatch.available());
     try std.testing.expect(!dispatch.current(token.generation));
     api.fail = false;
-    try dispatch.prepare(&api, (try mounted.acquireWork()).generation);
+    try dispatch.prepare(&api, try mounted.acquireWork());
     try std.testing.expect(dispatch.available());
     try std.testing.expectEqual(2, api.preparations);
     const recovered = try std.json.parseFromSliceLeaky(restore.JobState, tmp, (try api.jobs.load(tmp, ids[0])).?, .{});

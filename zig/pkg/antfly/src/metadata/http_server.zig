@@ -2011,19 +2011,19 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataSystemCatalog(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        return self.metadataSystemCatalogImpl(ctx, .json);
+        return catalog_rpc.serve(self, ctx, .json);
     }
 
     fn metadataSchemaValidation(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        return self.metadataSystemCatalogImpl(ctx, .schema);
+        return catalog_rpc.serve(self, ctx, .schema);
     }
 
     fn metadataTableRetirement(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        return self.metadataSystemCatalogImpl(ctx, .retirement);
+        return catalog_rpc.serve(self, ctx, .retirement);
     }
 
     fn metadataScopeRetirement(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        return self.metadataSystemCatalogImpl(ctx, .scope);
+        return catalog_rpc.serve(self, ctx, .scope);
     }
 
     pub fn registerQueryPopulationJob(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -2031,183 +2031,12 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataQueryPopulationJob(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        return self.metadataSystemCatalogImpl(ctx, .population);
+        return catalog_rpc.serve(self, ctx, .population);
     }
 
-    fn metadataSystemCatalogImpl(self: *MetadataHttpServer, ctx: *httpx.Context, transport: enum { json, schema, retirement, scope, population }) !httpx.Response {
-        const raw_population = transport == .population;
-        const raw_scope = transport == .scope;
-        const raw_schema = transport == .schema;
-        const raw_retirement = transport == .retirement;
-        try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
-        const body = (try ctx.body()) orelse return ctx.status(400).text("missing body");
-        const Call = @import("../system_catalog/server_call.zig").Call;
-        const ledger = @import("schema_validation/ledger.zig");
-        const maximum: usize = if (raw_population) @import("query_population_job.zig").max_command_bytes else if (raw_scope) @import("retirement/scope/wire.zig").max_command_bytes else if (raw_retirement) @import("retirement/table/ledger.zig").max_command_bytes else if (raw_schema) (if (ledger.requiresAdmissionAuthority(body)) ledger.max_command_bytes else ledger.max_control_command_bytes) else system_catalog.max_command_bytes;
-        if (body.len > maximum) return ctx.status(413).text("catalog request too large");
-        var parsed: ?std.json.Parsed(Call) = null;
-        defer if (parsed) |*value| value.deinit();
-        var scope: ?std.json.Parsed(@import("retirement/scope/wire.zig").Request) = null;
-        defer if (scope) |*value| value.deinit();
-        var population: ?std.json.Parsed(@import("query_population_job.zig").Request) = null;
-        defer if (population) |*value| value.deinit();
-        const input: Call = if (raw_population) blk: {
-            if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("population admission requires raw transport");
-            population = std.json.parseFromSlice(@import("query_population_job.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid population job control");
-            if (!population.?.value.isMutation()) return ctx.status(415).text("population observations require catalog read transport");
-            break :blk .{ .query_population_job = population.?.value };
-        } else if (raw_scope) blk: {
-            if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("lifecycle submission requires raw transport");
-            scope = std.json.parseFromSlice(@import("retirement/scope/wire.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid scope retirement");
-            break :blk .{ .scope_retirement_submit = scope.?.value };
-        } else if (raw_retirement) blk: {
-            if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("lifecycle submission requires raw transport");
-            break :blk .{ .table_retirement_submit = body };
-        } else if (raw_schema) blk: {
-            if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream"))
-                return ctx.status(415).text("schema validation requires binary transport");
-            break :blk .{ .schema_validation_submit = body };
-        } else blk: {
-            parsed = std.json.parseFromSlice(Call, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid catalog request");
-            if ((parsed.?.value == .query_population_job and parsed.?.value.query_population_job.isMutation()) or parsed.?.value == .schema_validation_submit or parsed.?.value == .table_retirement_submit or parsed.?.value == .scope_retirement_submit)
-                return ctx.status(415).text("schema validation requires binary transport");
-            break :blk parsed.?.value;
-        };
-        // Ticket pages name a physical store. The shared service/read grant
-        // authenticates a node, not that store, so admitting this call would
-        // let one node enumerate another store's retirement work. Keep the
-        // transport closed until store-bound principal verification exists.
-        if (input == .fk_initial_retirement_page)
-            return ctx.status(501).text("store-bound initial FK retirement reads are not active");
-        // This transport authenticates the calling service, not a setting
-        // administrator. Never infer an admin grant from request JSON.
-        const authority = @import("../system_catalog/setting_authority.zig");
-        const admin_grant = input.requiresAdministrativeGrant();
-        if (input.serviceToken().rejection()) |reason| {
-            if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
-                return ctx.status(403).text(reason);
-        }
-        if (admin_grant or input.requiresSettingAuthorityReadGrant()) {
-            if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null) return ctx.status(403).text("setting authority requires an authenticated service");
-            authority.verify(
-                self.setting_authority_secret orelse return ctx.status(403).text("setting authority unavailable"),
-                self.setting_authority_issuer orelse return ctx.status(403).text("setting authority unavailable"),
-                if (admin_grant) .admin else .read,
-                body,
-                @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)),
-                ctx.header(authority.header_name) orelse return ctx.status(403).text("setting authority grant required"),
-            ) catch return ctx.status(403).text("invalid setting authority grant");
-        }
-        const forwarding = (raft_mutation_forwarding.parseValues(
-            ctx.header(routes.Routes.raft_mutation_remaining_ms_header),
-            ctx.header(routes.Routes.raft_mutation_forwards_remaining_header),
-            ctx.header(routes.Routes.raft_mutation_campaign_allowed_header),
-            .{ .max_remaining_ms = raft_mutation_forwarding.max_remaining_ms, .max_forwards = raft_mutation_forwarding.max_forwards },
-        ) catch return ctx.status(400).text("invalid forwarding context")) orelse return ctx.status(400).text("missing forwarding context");
-        var context = systemCatalogRequestContext(ctx, forwarding.remaining_ms);
-        context.setting_admin = admin_grant;
-        input.bindVerifiedAuthority(&context);
-        const callback = self.source.vtable.system_catalog orelse return ctx.status(426).text("catalog upgrade required");
-        // Existing data servers read the catalog identity headers on resolver
-        // mutations. Keep those headers during rolling data-server upgrades.
-        const identity_reader = if (!input.isMutation() or input.policy().mutation_identity)
-            self.source.vtable.catalog_identity orelse return ctx.status(426).text("catalog identity upgrade required")
-        else
-            null;
-        const read_identity = if (identity_reader) |read| read(self.source.ptr) catch |err|
-            return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err)) else null;
-        // Reject unsigned enrollment while the response still proves that
-        // no catalog owner was invoked. Older commands remain replayable.
-        if (input == .store_root_enroll and input.store_root_enroll.mldsa87 == null)
-            return ctx.status(400).text("InvalidStoreRootEnrollment");
-        // An exact catalog receipt is read behind the backend's linearizable
-        // read barrier. A follower can serve it without proposal authority.
-        if (input.policy().consistency == .authoritative)
-            self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
-        var submitted = false;
-        context.sql_completion_submission = &submitted;
-        var compare_rejected = false;
-        if (input == .resolver_authority_mutate) context.catalog_compare_rejected = &compare_rejected;
-        var scope_supersession_ready = false;
-        if (input == .sql_prepared_read) context.sql_scope_supersession_ready = &scope_supersession_ready;
-        var sequence_decoder_ready = false;
-        if (input == .sql_sequence_snapshot) context.sql_sequence_decoder_ready = &sequence_decoder_ready;
-        // Default to unknown before invoking an owner. Any later allocation
-        // failure must not preserve a stale not-proposed response header.
-        try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
-        if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
-        // Native recovery shares the wire format with ordinary SQL jobs.
-        // Only native operations use the separately fenced recovery worker.
-        const response = (if (raw_population and input.query_population_job.isNativeRecovery() and self.native_recovery != null)
-            self.native_recovery.?.execute(self.native_recovery.?.ptr, ctx.allocator, context, input.query_population_job)
-        else
-            callback(self.source.ptr, ctx.allocator, context, input)) catch |err| {
-            if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);
-            if (compare_rejected and (err == error.CatalogGenerationChanged or err == error.ResolverCurationConflict)) {
-                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
-                return ctx.status(409).text(@errorName(err));
-            }
-            if (!submitted) {
-                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
-                // A stale snapshot is a routing failure only while the
-                // owner can prove this request never reached proposal.
-                if (metadata_authority.isRetryableError(err)) return ctx.status(503).text(@errorName(err));
-            } else if (input == .mutate) {
-                std.log.warn("catalog mutation failed after possible submission kind={s} action={s} err={s}", .{ @tagName(input.mutate.mutation.kind), @tagName(input.mutate.mutation.action), @errorName(err) });
-            }
-            return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
-        };
-        defer ctx.allocator.free(response);
-        if (read_identity) |before| {
-            const after = identity_reader.?(self.source.ptr) catch |err|
-                return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
-            if (!std.meta.eql(before, after))
-                return ctx.status(503).text("metadata identity changed during catalog read");
-            const incarnation = after.metadata_incarnation;
-            // Header insertion owns its copy; avoid leaking temporary values
-            // when the HTTP context uses a general-purpose allocator.
-            var group_buf: [20]u8 = undefined;
-            try ctx.setHeader("x-antfly-catalog-metadata-group", try std.fmt.bufPrint(&group_buf, "{d}", .{after.metadata_group_id}));
-            try ctx.setHeader("x-antfly-catalog-metadata-incarnation", &incarnation);
-            // Only acknowledge a completed, identity-stable read. A QuePaxa
-            // owner has checked the complete live membership at this cut.
-            if (input.requiresSqlSnapshotCapability()) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_snapshot_header, if (self.source.quorum_ranked_sql) "2" else "1");
-            if (scope_supersession_ready) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_scope_supersession_header, "1");
-            if (sequence_decoder_ready) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_sequence_decoder_header, "1");
-        }
-        try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_committed);
-        try ctx.setHeader("content-type", input.responseContentType());
-        if (input.isSchemaValidationCall() or input == .transaction_session_read) try ctx.setHeader("cache-control", "no-store");
-        _ = ctx.response.body(response);
-        return ctx.response.build();
-    }
-
-    fn requestContext(ctx: *httpx.Context) operation.RequestContext {
-        return .{
-            .cancellation = if (ctx.cancellation != null or ctx.cancellation_probe != null) .{
-                .ptr = ctx,
-                .is_cancelled_fn = struct {
-                    fn call(raw: *const anyopaque) bool {
-                        const context: *const httpx.Context = @ptrCast(@alignCast(raw));
-                        return context.isCancellationRequested();
-                    }
-                }.call,
-            } else .none,
-            .request_id = ctx.header("x-request-id") orelse "",
-            .deadline_ns = ctx.application_deadline_ns,
-        };
-    }
-
-    fn systemCatalogRequestContext(ctx: *httpx.Context, remaining_ms: u32) operation.RequestContext {
-        var context = requestContext(ctx);
-        context.deadline_io = if (ctx.application_deadline_io) |io| @import("antfly_runtime_abi").io_abi.Borrow.init(&io) else null;
-        const clock = api_table_catalog.RoutingBudget.initIo(null, ctx.io);
-        const forwarded_deadline = clock.nowNs() +| @as(u64, remaining_ms) * std.time.ns_per_ms;
-        const admitted = clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-        context.deadline_ns = @min(forwarded_deadline, admitted orelse forwarded_deadline);
-        context.deadline_io = clock.io;
-        return context;
-    }
+    const catalog_rpc = @import("catalog_rpc.zig");
+    const requestContext = catalog_rpc.requestContext;
+    const systemCatalogRequestContext = catalog_rpc.systemCatalogRequestContext;
 
     fn readOperations(self: *MetadataHttpServer) admin_read_operations.Operations {
         return .{ .source = .{
@@ -2418,23 +2247,7 @@ pub const MetadataHttpServer = struct {
         return handler(self, &ctx);
     }
 
-    fn metadataReadError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
-        if (metadata_authority.isRetryableError(err)) {
-            try ctx.setHeader("Retry-After", "1");
-            try ctx.setHeader(http_common.metadata_not_leader_header, http_common.metadata_not_leader_value);
-            return ctx.status(503).text("metadata authority unavailable");
-        }
-        return switch (err) {
-            error.InvalidArgument => ctx.status(400).text("invalid path parameter"),
-            error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
-            error.Canceled => ctx.status(408).text("request canceled"),
-            error.CatalogPublicationProofPending => ctx.status(503).text(@errorName(err)),
-            error.DeadlineExceeded,
-            error.CatalogRoutingSnapshotTimeout,
-            => ctx.status(504).text("request deadline exceeded"),
-            else => err,
-        };
-    }
+    const metadataReadError = catalog_rpc.metadataReadError;
 
     fn metadataHealth(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         self.readOperations().health(requestContext(ctx)) catch |err| return metadataReadError(ctx, err);
@@ -3187,75 +3000,7 @@ pub const MetadataHttpServer = struct {
         return self.source.syncRestoreProgress(alloc, request, sync);
     }
 
-    fn metadataMutationError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
-        if (err == error.InvalidTableDefinitionReplacement) {
-            try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
-            return ctx.status(400).text("invalid table definition replacement");
-        }
-        if (err == error.IndexReferencedByAlias or err == error.IndexAliasGraphConflict or err == error.PrivacyManagedGraph or err == error.PrivacyUnknownArtifactSource) {
-            try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
-            return ctx.status(409).text(@errorName(err));
-        }
-        if (err == error.ResolverCurationConflict) {
-            try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
-            return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
-        }
-        if (err == error.MetadataMutationNotApplied) {
-            try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
-            try ctx.setHeader("Retry-After", "1");
-            return ctx.status(503).text("metadata mutation was superseded before application; retry on the current leader");
-        }
-        if (err == error.UnsupportedOperation) return ctx.status(405).text("unsupported operation");
-        if (err == error.InvalidRestoreProgressRequest)
-            return ctx.status(400).text("invalid restore progress request");
-        if (err == error.ReallocationProtocolUpgradeRequired)
-            return ctx.status(503).text("metadata voter upgrade required");
-        if (err == error.TableTopologyProtocolUpgradeRequired) {
-            try ctx.setHeader("Retry-After", "1");
-            try ctx.setHeader(
-                routes.Routes.raft_mutation_outcome_header,
-                routes.Routes.raft_mutation_outcome_not_proposed,
-            );
-            return ctx.status(426).text("metadata topology protocol upgrade required");
-        }
-        if (err == error.MetadataTopologyCommandTooLarge) {
-            // Encoding rejected the complete command before Raft
-            // admission. Preserve that replay proof and return an actionable
-            // capacity response instead of a generic server error.
-            try ctx.setHeader(
-                routes.Routes.raft_mutation_outcome_header,
-                routes.Routes.raft_mutation_outcome_not_proposed,
-            );
-            return ctx.status(413).text("table topology exceeds the 3 MiB metadata command limit; reduce the initial shard count or table definition size");
-        }
-        if (metadata_authority.isMutationNotAdmittedError(err)) {
-            // Raft rejected this command before assigning a log index. Only
-            // this narrower proof authorizes an at-most-once client to route
-            // the same mutation to another metadata replica.
-            try ctx.setHeader(
-                http_common.metadata_mutation_not_admitted_header,
-                http_common.metadata_mutation_not_admitted_value,
-            );
-            // The handler changes this header to `unknown` immediately before
-            // execution. Restore the stronger outcome when Raft proves that
-            // it never assigned a log index so the forwarding client may
-            // safely rediscover the leader and retry.
-            try ctx.setHeader(
-                routes.Routes.raft_mutation_outcome_header,
-                routes.Routes.raft_mutation_outcome_not_proposed,
-            );
-        }
-        if (err == error.MetadataMutationOutcomeUnknown or err == error.MetadataProposalApplyTimeout) {
-            // Authority moved after the mutation may have been admitted. Emit
-            // the broad retry hint without the non-admission proof so
-            // at-most-once clients converge through observation instead of a
-            // blind replay.
-            try ctx.setHeader("Retry-After", "1");
-            try ctx.setHeader(http_common.metadata_not_leader_header, http_common.metadata_not_leader_value);
-            return ctx.status(503).text("metadata authority unavailable");
-        }
-        return metadataReadError(ctx, err);
-    }
+    const metadataMutationError = catalog_rpc.metadataMutationError;
 
     fn metadataCatalogPublicationCheck(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";

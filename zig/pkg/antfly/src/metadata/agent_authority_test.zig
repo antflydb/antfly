@@ -643,7 +643,7 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     for ([_]*const @TypeOf(enrollment){ &enrollment, &previous_incarnation }) |queued| {
         const context = try queued.workContext(&stop_enrollment);
         const stale = context.metadata_work.?;
-        try std.testing.expectError(error.NotLeader, service.advanceManagedTableProgress(first, a, context, .{
+        try std.testing.expectError(error.NotLeader, @import("catalog_provisioning.zig").advanceManagedTableProgress(first, a, context, .{
             .enrollment = .{ .target = .{ .table = "paused-enrollment" }, .policy_id = @splat(1) },
         }));
         try std.testing.expectError(error.NotLeader, first.proposeTopologyActivationWithContext(activation, readiness, context));

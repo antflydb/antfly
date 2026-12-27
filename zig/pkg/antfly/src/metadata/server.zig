@@ -16,6 +16,7 @@
 const restore_persistence = @import("restore_job_persistence.zig");
 const std = @import("std");
 const catalog_maintenance = @import("catalog_maintenance.zig");
+const restore_dispatch = @import("restore_dispatch.zig");
 const httpx = @import("httpx");
 const platform_sync = @import("antfly_platform").sync;
 const storage_source_options = @import("storage_source_options");
@@ -660,7 +661,7 @@ pub const MetadataServer = struct {
         const runtime = try self.svc.ensureBackendRuntime();
         const io = runtime.io() orelse return error.AsyncRestoreUnavailable;
         var next_maintenance_ns: u64 = 0;
-        var last_unexpected_error: ?anyerror = null;
+        var poller: restore_dispatch.Poller = .{};
         while (!self.restore_supervisor_stop.load(.acquire)) {
             const observed_progress = self.svc.restore_owner_progress_generation.load(.acquire);
             const now = @import("antfly_platform").time.monotonicNs();
@@ -673,34 +674,12 @@ pub const MetadataServer = struct {
                     };
                 }
             }
-            if (self.owned_public_http_server) |api| catalog_maintenance.scheduleSessions(api);
-            if (self.restore_supervisor_stop.load(.acquire)) return;
             if (self.owned_admin_mux) |mux| {
-                if (mux.ensureRestoreLeadershipIfLocalLeader()) |local_leader| {
-                    if (self.restore_supervisor_stop.load(.acquire)) return;
-                    if (local_leader) {
-                        if (catalog_maintenance.pollAssigned(mux.public_api)) |_| {
-                            last_unexpected_error = null;
-                        } else |err| {
-                            if (self.restore_supervisor_stop.load(.acquire)) return;
-                            if (last_unexpected_error == null or last_unexpected_error.? != err)
-                                std.log.err("metadata restore dispatch retry failed err={s}", .{@errorName(err)});
-                            last_unexpected_error = err;
-                        }
-                    } else {
-                        last_unexpected_error = null;
-                    }
-                } else |err| {
-                    if (self.restore_supervisor_stop.load(.acquire)) return;
-                    if (metadata_authority.isRetryableError(err)) {
-                        last_unexpected_error = null;
-                    } else {
-                        if (last_unexpected_error == null or last_unexpected_error.? != err)
-                            std.log.err("metadata restore supervisor failed err={s}", .{@errorName(err)});
-                        last_unexpected_error = err;
-                    }
-                }
+                poller.tick(mux.public_api, &self.restore_supervisor_stop, MetadataAdminMux.ensureRestoreLeadershipIfLocalLeader, .{mux});
+            } else if (self.owned_public_http_server) |api| {
+                catalog_maintenance.scheduleSessions(api);
             }
+            if (self.restore_supervisor_stop.load(.acquire)) return;
             // Register before checking the generation, so a receipt racing
             // reset cannot be lost. Periodic reconciliation covers restarts
             // and notifications that never reached this metadata replica.
@@ -1021,7 +1000,7 @@ const MetadataAdminMux = struct {
     public_api: *public_api_kernel.ApiHttpServer,
     svc: *service.MetadataHttpService,
     restore_leadership_mutex: std.atomic.Mutex = .unlocked,
-    restore_leadership_term: u64 = 0,
+    dispatch: restore_dispatch.Dispatch = .{},
 
     fn queryPopulationJob(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
         const self: *MetadataAdminMux = @ptrCast(@alignCast(ptr));
@@ -1030,18 +1009,19 @@ const MetadataAdminMux = struct {
     }
 
     fn ensureRestoreLeadershipIfLocalLeader(self: *MetadataAdminMux) !bool {
-        const term = self.svc.localMetadataLeadershipTerm() orelse {
-            platform_sync.lockYielding(&self.restore_leadership_mutex);
-            self.restore_leadership_term = 0;
-            self.restore_leadership_mutex.unlock();
-            return false;
-        };
+        // Serialize both the supervisor wake and request-triggered admission.
+        // A term may be reused by a restored catalog with a new incarnation.
         platform_sync.lockYielding(&self.restore_leadership_mutex);
         defer self.restore_leadership_mutex.unlock();
-        if (self.restore_leadership_term == term) return true;
+        const token = self.svc.acquireCatalogWork(.{}) catch |err| {
+            self.dispatch.suspendWork();
+            return if (err == error.NotLeader) false else err;
+        };
+        if (self.dispatch.readyFor(token)) return true;
+        self.dispatch.suspendWork();
         try self.svc.ensureLinearizableRead();
-        try self.public_api.prepareRestoreLeadership(term);
-        self.restore_leadership_term = term;
+        try @import("catalog_session.zig").validateWorkAuthority(self.svc, .{ .metadata_work = token });
+        try self.dispatch.prepare(self.public_api, token);
         return true;
     }
 };

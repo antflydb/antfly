@@ -229,6 +229,7 @@ test {
     _ = @import("metadata/catalog_admission.zig");
     _ = @import("metadata/catalog_capabilities.zig");
     _ = @import("metadata/catalog_maintenance.zig");
+    _ = @import("metadata/restore_dispatch.zig");
     _ = @import("metadata/catalog_convergence.zig");
     _ = @import("metadata/transition_commit.zig");
     // Explicit discovery for the metadata graph/logical contract gate.

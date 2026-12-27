@@ -19,6 +19,7 @@ const std = @import("std");
 const catalog_http = @import("quepaxa_catalog_http.zig");
 const catalog_runtime = @import("quepaxa_catalog_runtime.zig");
 const restore_jobs = @import("quepaxa_restore_jobs.zig");
+const restore_dispatch = @import("restore_dispatch.zig");
 const WorkToken = @import("job_state.zig").WorkToken;
 const backend = @import("antfly_local_sources").storage_background_runtime;
 const hosted_catalog = @import("hosted_catalog.zig");
@@ -41,7 +42,8 @@ pub fn Runtime(comptime Group: type) type {
         peers: []const Peer,
         app: *hosted_catalog.Application,
         dispatch: restore_jobs.Dispatch = .{},
-        subscription_generation: std.atomic.Value(u64) = .init(0),
+        subscription_owner: restore_dispatch.Assignment = .{},
+        poller: restore_dispatch.Poller = .{},
         attached: bool = false,
         progress: restore_jobs.Progress = .{},
 
@@ -106,7 +108,7 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn close(self: *Self) void {
-            self.subscription_generation.store(0, .release);
+            self.subscription_owner.set(null);
             self.dispatch.suspendWork();
             self.group.query_population_jobs = null;
             self.app.drain();
@@ -172,21 +174,25 @@ pub fn Runtime(comptime Group: type) type {
             try self.app.register(server, .{ .service_auth = .listener, .probes = false, .agent_mcp = true });
         }
 
-        fn update(ptr: *anyopaque, token: ?WorkToken) !void {
+        fn update(ptr: *anyopaque, token: ?WorkToken, stop: *const std.atomic.Value(bool)) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            const generation = if (token) |owner| owner.generation else 0;
-            if (!self.dispatch.current(generation)) self.dispatch.suspendWork();
-            self.subscription_generation.store(generation, .release);
-            const maintenance = @import("catalog_maintenance.zig");
-            maintenance.scheduleSessions(&self.app.server);
-            if (token == null) return;
-            if (!self.dispatch.available()) try catalog_http.ensureRestoreAdmissionReady(self.group);
+            if (token == null) self.dispatch.suspendWork();
+            self.subscription_owner.set(token);
+            self.poller.tick(&self.app.server, stop, prepare, .{ self, token });
+        }
+
+        fn prepare(self: *Self, token: ?WorkToken) !bool {
+            const current = token orelse return false;
+            if (self.dispatch.readyFor(current)) return true;
+            self.dispatch.suspendWork();
+            try catalog_http.ensureRestoreAdmissionReady(self.group);
             if (!self.attached) {
                 try self.app.server.attachReplicatedRestoreJobStore(Jobs.persistence(self.group));
                 self.attached = true;
             }
-            try self.dispatch.prepare(&self.app.server, generation);
-            try maintenance.pollAssigned(&self.app.server);
+            if (!std.meta.eql(current, try self.group.acquireWork())) return error.NotLeader;
+            try self.dispatch.prepare(&self.app.server, current);
+            return true;
         }
 
         fn executeQueryPopulationJob(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
@@ -204,13 +210,12 @@ pub fn Runtime(comptime Group: type) type {
 
         fn captureSubscriptionWork(ptr: *anyopaque) !?WorkToken {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            const generation = self.subscription_generation.load(.acquire);
-            if (generation == 0) return null;
+            const expected = self.subscription_owner.get() orelse return null;
             const owner = self.group.acquireWork() catch |err| switch (err) {
                 error.NotLeader => return null,
                 else => return err,
             };
-            if (owner.generation != generation or self.subscription_generation.load(.acquire) != generation) return null;
+            if (!std.meta.eql(owner, expected) or !self.subscription_owner.matches(owner)) return null;
             return owner;
         }
 
@@ -218,7 +223,7 @@ pub fn Runtime(comptime Group: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (!isCurrent(ptr, generation)) return error.NotLeader;
             const token = try self.group.acquireWork();
-            if (token.generation != generation or !isCurrent(ptr, generation)) return error.NotLeader;
+            if (token.generation != generation or !isCurrent(ptr, generation) or !self.dispatch.owner.matches(token)) return error.NotLeader;
             return token;
         }
 

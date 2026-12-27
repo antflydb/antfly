@@ -69,7 +69,7 @@ pub const RestorePort = struct {
     native_recovery: @import("query_population_job.zig").Port,
     ptr: *anyopaque,
     register: *const fn (*anyopaque, *httpx.Server) anyerror!void,
-    update: *const fn (*anyopaque, ?@import("job_state.zig").WorkToken) anyerror!void,
+    update: *const fn (*anyopaque, ?WorkToken, *const std.atomic.Value(bool)) void,
     available: *const fn (*anyopaque) bool,
     require_current: *const fn (*anyopaque) anyerror!void,
 };
@@ -361,10 +361,9 @@ pub fn Server(comptime voters: usize) type {
 
         pub fn runWorkOwnership(self: *Self, io: std.Io) void {
             const restore = self.service_auth.restore;
-            defer if (restore) |worker| worker.update(worker.ptr, null) catch {};
+            defer if (restore) |worker| worker.update(worker.ptr, null, &self.stopping);
             var assignment: ?WorkToken = null;
             var last_error: ?anyerror = null;
-            var last_restore_error: ?anyerror = null;
             var last_schema_error: ?anyerror = null;
             var last_resolver_error: ?anyerror = null;
             var next_fk_activation_ns: u64 = 0;
@@ -385,16 +384,7 @@ pub fn Server(comptime voters: usize) type {
                     last_error = err;
                     break :owner null;
                 };
-                if (restore) |worker| {
-                    if (worker.update(worker.ptr, owner)) {
-                        last_restore_error = null;
-                    } else |err| {
-                        if (err == error.Canceled) return;
-                        if (last_restore_error == null or last_restore_error.? != err)
-                            std.log.warn("QuePaxa restore worker deferred err={s}", .{@errorName(err)});
-                        last_restore_error = err;
-                    }
-                }
+                if (restore) |worker| worker.update(worker.ptr, owner, &self.stopping);
                 if (owner) |token| {
                     if (assignment == null or !std.meta.eql(assignment.?, token)) {
                         next_fk_activation_ns = 0;

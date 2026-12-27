@@ -162,10 +162,10 @@ pub fn mutateSqlSequence(svc: anytype, alloc: std.mem.Allocator, context: operat
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
+    try commit_receipt.awaitJournal(svc, context, proposal);
     const outcome = store.sqlSequenceOutcome(alloc, svc.metadata_group_id, request) catch return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(alloc, outcome, .{}) catch error.MetadataMutationOutcomeUnknown;
 }
@@ -272,16 +272,10 @@ pub fn mutateSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operati
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try preflightPublicationEnrollment(store, alloc, svc.metadata_group_id, command);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const result = store.sqlCatalogOutcome(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, result, "null")) {
-        alloc.free(result);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return result;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlCatalogOutcome);
 }
 
 pub fn preflightPublicationEnrollment(store: anytype, alloc: std.mem.Allocator, group: u64, command: storage.SystemCatalogCommand) !void {
@@ -325,16 +319,10 @@ pub fn mutateSqlNativeIndex(svc: anytype, alloc: std.mem.Allocator, context: ope
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlNativeIndexOutcome(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlNativeIndexOutcome);
 }
 
 pub fn mutateSqlExtension(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("sql_extensions.zig").Mutation) ![]u8 {
@@ -368,16 +356,10 @@ pub fn mutateSqlExtension(svc: anytype, alloc: std.mem.Allocator, context: opera
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlExtensionOutcome(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlExtensionOutcome);
 }
 
 pub fn mutateSqlRoutine(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("routines.zig").Mutation) ![]u8 {
@@ -411,16 +393,10 @@ pub fn mutateSqlRoutine(svc: anytype, alloc: std.mem.Allocator, context: operati
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlRoutineOutcome(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlRoutineOutcome);
 }
 
 pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("lock_authority.zig").Request) ![]u8 {
@@ -448,16 +424,10 @@ pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation
     try context.ensureActive();
     // Every catalog worker carries its original assignment through admission,
     // including lock expiry and scope retirement.
-    const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_sql_lock_scope = bytes });
+    const proposal = @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_sql_lock_scope = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlLockOutcome(alloc, svc.metadata_group_id, request) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, request, @TypeOf(store.*).sqlLockOutcome);
 }
 
 pub fn callSqlLockAuthority(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
@@ -650,16 +620,10 @@ pub fn mutateSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (request.operation == .admit) try (try request.operation.admit.identity.owner(alloc)).requireFreshVoteAt(@import("antfly_platform").clock.Clock.real().nowRealtimeNs());
     if (request.operation == .replication_admit)
         try (try request.operation.replication_admit.input.identity.owner(alloc)).requireFreshVoteAt(@import("antfly_platform").clock.Clock.real().nowRealtimeNs());
-    const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_sql_prepared_transaction = bytes });
+    const proposal = @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_sql_prepared_transaction = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlPreparedOutcome(alloc, svc.metadata_group_id, request) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, request, @TypeOf(store.*).sqlPreparedOutcome);
 }
 
 pub fn mutateSqlAuthorization(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("authorization.zig").Mutation) ![]u8 {
@@ -692,16 +656,10 @@ pub fn mutateSqlAuthorization(svc: anytype, alloc: std.mem.Allocator, context: o
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlAuthorizationOutcome(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlAuthorizationOutcome);
 }
 
 pub fn mutateSqlType(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("named_types.zig").Mutation) ![]u8 {
@@ -741,16 +699,10 @@ pub fn mutateSqlType(svc: anytype, alloc: std.mem.Allocator, context: operation.
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlTypeOutcome(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlTypeOutcome);
 }
 
 pub fn mutateSqlCast(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("casts.zig").Mutation) ![]u8 {
@@ -783,16 +735,10 @@ pub fn mutateSqlCast(svc: anytype, alloc: std.mem.Allocator, context: operation.
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const outcome = store.sqlCastOutcome(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-    if (std.mem.eql(u8, outcome, "null")) {
-        alloc.free(outcome);
-        return error.MetadataMutationOutcomeUnknown;
-    }
-    return outcome;
+    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlCastOutcome);
 }
 
 pub fn mutateSqlSequenceCounter(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("sequence_catalog.zig").CounterRequest) ![]u8 {
@@ -819,10 +765,10 @@ pub fn mutateSqlSequenceCounter(svc: anytype, alloc: std.mem.Allocator, context:
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_sql_sequence_counter = bytes });
+    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_sql_sequence_counter = bytes });
     svc.unlockCatalogMutation();
     locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
+    try commit_receipt.awaitJournal(svc, context, proposal);
     const outcome = (store.sqlSequenceCounterOutcome(alloc, svc.metadata_group_id, request) catch return error.MetadataMutationOutcomeUnknown) orelse return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(alloc, outcome, .{}) catch error.MetadataMutationOutcomeUnknown;
 }

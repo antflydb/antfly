@@ -17,35 +17,35 @@
 //! adapters dispatch their remaining Call tags here at compile time.
 //! Register a handler once. An unhandled tag fails compilation.
 const std = @import("std");
-const service = @import("service.zig");
+const provisioning = @import("catalog_provisioning.zig");
 const protocol = @import("topology_protocol.zig");
 const Command = @import("storage/mod.zig").TransitionCommand;
 const Request = @import("antfly_local_sources").api_operation.RequestContext;
 const Handlers = struct {
-    pub const advance_managed_table = service.advanceManagedTable;
-    pub const reserve_managed_cohort_files = service.reserveManagedCohortFiles;
-    pub const publish_native_primary_routes = service.publishNativePrimaryRoutes;
-    pub const advance_native_canceled_restore_range = service.advanceNativeCanceledRestoreRange;
-    pub const confirm_native_canceled_restore_drained_voter = service.confirmNativeCanceledRestoreDrainedVoter;
-    pub const confirm_native_restore_range = service.confirmNativeRestoreRange;
-    pub const publish_native_restore_table = service.publishNativeRestoreTable;
-    pub const begin_native_primary_retirement = service.beginNativePrimaryRetirement;
-    pub const release_native_primary_name = service.releaseNativePrimaryName;
-    pub const drop_native_primary_table = service.dropNativePrimaryTable;
-    pub const drain_native_primary_table = service.drainNativePrimaryTable;
-    pub const advance_native_primary_retirement = service.advanceNativePrimaryRetirement;
-    pub const fence_native_primary_range = service.fenceNativePrimaryRange;
-    pub const prepare_native_primary_mounts = service.prepareNativePrimaryMounts;
-    pub const prepare_native_primary_create = service.prepareNativePrimaryCreate;
-    pub const managed_table_file = service.mutateManagedTableFile;
-    pub const reserve_managed_table = service.reserveManagedTable;
-    pub const seal_managed_table = service.sealManagedTable;
-    pub const publish_managed_table = service.publishManagedTable;
-    pub const advance_managed_table_grants = service.advanceManagedTableGrants;
-    pub const assemble_managed_replica_cohort = service.assembleManagedReplicaCohort;
-    pub const admit_managed_replica_cohort = service.admitManagedReplicaCohort;
-    pub const start_managed_checkpoint_policy = service.startManagedCheckpointPolicy;
-    pub const activate_managed_checkpoint_policy = service.activateManagedCheckpointPolicy;
+    pub const advance_managed_table = provisioning.advanceManagedTable;
+    pub const reserve_managed_cohort_files = provisioning.reserveManagedCohortFiles;
+    pub const publish_native_primary_routes = provisioning.publishNativePrimaryRoutes;
+    pub const advance_native_canceled_restore_range = provisioning.advanceNativeCanceledRestoreRange;
+    pub const confirm_native_canceled_restore_drained_voter = provisioning.confirmNativeCanceledRestoreDrainedVoter;
+    pub const confirm_native_restore_range = provisioning.confirmNativeRestoreRange;
+    pub const publish_native_restore_table = provisioning.publishNativeRestoreTable;
+    pub const begin_native_primary_retirement = provisioning.beginNativePrimaryRetirement;
+    pub const release_native_primary_name = provisioning.releaseNativePrimaryName;
+    pub const drop_native_primary_table = provisioning.dropNativePrimaryTable;
+    pub const drain_native_primary_table = provisioning.drainNativePrimaryTable;
+    pub const advance_native_primary_retirement = provisioning.advanceNativePrimaryRetirement;
+    pub const fence_native_primary_range = provisioning.fenceNativePrimaryRange;
+    pub const prepare_native_primary_mounts = provisioning.prepareNativePrimaryMounts;
+    pub const prepare_native_primary_create = provisioning.prepareNativePrimaryCreate;
+    pub const managed_table_file = provisioning.mutateManagedTableFile;
+    pub const reserve_managed_table = provisioning.reserveManagedTable;
+    pub const seal_managed_table = provisioning.sealManagedTable;
+    pub const publish_managed_table = provisioning.publishManagedTable;
+    pub const advance_managed_table_grants = provisioning.advanceManagedTableGrants;
+    pub const assemble_managed_replica_cohort = provisioning.assembleManagedReplicaCohort;
+    pub const admit_managed_replica_cohort = provisioning.admitManagedReplicaCohort;
+    pub const start_managed_checkpoint_policy = provisioning.startManagedCheckpointPolicy;
+    pub const activate_managed_checkpoint_policy = provisioning.activateManagedCheckpointPolicy;
 };
 
 pub fn dispatch(session: anytype, a: std.mem.Allocator, request: Request, comptime tag: std.meta.Tag(@import("../system_catalog/server_call.zig").Call), payload: anytype) anyerror![]u8 {
@@ -187,5 +187,5 @@ pub fn enrollNext(svc: anytype, a: std.mem.Allocator, sweep: *@import("managed_t
     defer parsed.deinit();
     try @import("catalog_session.zig").validateWorkAuthority(svc, context);
     const request = (try sweep.begin(parsed.value)) orelse return;
-    _ = try service.advanceManagedTableProgress(svc, a, context, request);
+    _ = try provisioning.advanceManagedTableProgress(svc, a, context, request);
 }

@@ -44,6 +44,40 @@ pub fn awaitReceipt(backend: anytype, request: operation.RequestContext, receipt
     };
 }
 
+/// Use only with a journal keyed by group incarnation, request identity
+/// and a digest of the exact operation. A successful wait already proves
+/// local application. A lost proposal reply or interrupted wait permits
+/// one new consistent observation within the caller's original deadline.
+/// A matching visible definition alone can never establish this outcome.
+pub fn awaitJournal(backend: anytype, request: operation.RequestContext, proposal: anytype) !void {
+    if (proposal) |receipt| {
+        if (backend.waitForTransitionAppliedWithContext(receipt, request)) |_| return else |_| {}
+    } else |err| {
+        // Preserve all definite rejections, including pre-admission expiry.
+        if (err != error.MetadataMutationOutcomeUnknown) return err;
+    }
+    request.ensureActive() catch return error.MetadataMutationOutcomeUnknown;
+    backend.ensureLinearizableReadWithContext(request) catch return error.MetadataMutationOutcomeUnknown;
+}
+
+/// SQL outcome readers return owned JSON. An absent receipt is encoded
+/// as null, which carries no evidence that the command was rejected.
+pub fn journalResult(
+    backend: anytype,
+    request: operation.RequestContext,
+    proposal: anytype,
+    store: anytype,
+    alloc: std.mem.Allocator,
+    observation: anytype,
+    comptime lookup: anytype,
+) ![]u8 {
+    try awaitJournal(backend, request, proposal);
+    const bytes = lookup(store, alloc, backend.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
+    if (!std.mem.eql(u8, bytes, "null")) return bytes;
+    alloc.free(bytes);
+    return error.MetadataMutationOutcomeUnknown;
+}
+
 pub fn outcomeUnknown(err: anyerror) anyerror {
     std.log.warn("metadata transition outcome became ambiguous after admission err={s}", .{@errorName(err)});
     return error.MetadataMutationOutcomeUnknown;
@@ -62,4 +96,59 @@ test "catalog receipt observation never turns an admitted workflow back into a r
     backend.err = error.MetadataProposalSuperseded;
     try std.testing.expectError(error.MetadataMutationNotApplied, awaitReceipt(&backend, .{}, @as(u64, 1), .command));
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, awaitReceipt(&backend, .{}, @as(u64, 1), .workflow));
+}
+
+test "catalog journal recovers an exact outcome without replaying an uncertain proposal" {
+    const Fixture = struct {
+        metadata_group_id: u64 = 3,
+        lost: bool = false,
+        unavailable: bool = false,
+        waits: usize = 0,
+        barriers: usize = 0,
+        reads: usize = 0,
+
+        pub fn waitForTransitionAppliedWithContext(self: *@This(), index: u64, _: operation.RequestContext) !void {
+            self.waits += 1;
+            try std.testing.expectEqual(17, index);
+            if (self.lost) return error.NotLeader;
+        }
+
+        pub fn ensureLinearizableReadWithContext(self: *@This(), _: operation.RequestContext) !void {
+            self.barriers += 1;
+            if (self.unavailable) return error.MetadataSnapshotUnavailable;
+        }
+
+        fn lookup(self: *@This(), alloc: std.mem.Allocator, group: u64, id: u64) ![]u8 {
+            self.reads += 1;
+            try std.testing.expectEqual(self.metadata_group_id, group);
+            return alloc.dupe(u8, if (id == 42) "123" else "null");
+        }
+
+        fn result(self: *@This(), proposal: anyerror!u64, id: u64) ![]u8 {
+            return journalResult(self, .{}, proposal, self, std.testing.allocator, id, lookup);
+        }
+    };
+    const a = std.testing.allocator;
+    var backend: Fixture = .{};
+    const direct = try backend.result(17, 42);
+    defer a.free(direct);
+    try std.testing.expectEqual(0, backend.barriers);
+    backend.lost = true;
+    const interrupted = try backend.result(17, 42);
+    defer a.free(interrupted);
+    try std.testing.expectEqualStrings(direct, interrupted);
+    const ambiguous = try backend.result(error.MetadataMutationOutcomeUnknown, 42);
+    defer a.free(ambiguous);
+    try std.testing.expectEqualStrings(direct, ambiguous);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, backend.result(17, 43));
+    try std.testing.expectError(error.MetadataMutationNotApplied, backend.result(error.MetadataMutationNotApplied, 42));
+    try std.testing.expectEqual(3, backend.waits);
+    try std.testing.expectEqual(3, backend.barriers);
+    backend.unavailable = true;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, backend.result(17, 42));
+    try std.testing.expectEqual(4, backend.reads);
+    try std.testing.expectEqual(4, backend.barriers);
+    const lost: anyerror!u64 = error.MetadataMutationOutcomeUnknown;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, awaitJournal(&backend, .{ .deadline_ns = 1 }, lost));
+    try std.testing.expectEqual(4, backend.barriers);
 }
