@@ -397,7 +397,9 @@ def test_lost_drop_reply_cannot_retire_a_same_name_successor(
     # Simulate delayed delivery of the first binding at the catalog. A
     # preflight refusal from a non-owner is insufficient evidence.
     def rejected():
-        for origin in cluster.metadata_admin_urls:
+        for voter, origin in enumerate(cluster.metadata_admin_urls):
+            if cluster.metadata_procs[voter].poll() is not None:
+                continue
             result = requests.post(
                 origin + TABLE_MUTATION,
                 json=original.mutation,
@@ -422,11 +424,17 @@ def test_lost_drop_reply_cannot_retire_a_same_name_successor(
         return False
 
     assert wait_until(rejected, timeout_s=30), cluster.debug_logs()
-    cluster.restart_cold_majority(metadata=True)
+    # Recover without the server that returned the lost receipt. Its
+    # in-memory request history cannot protect the successor on this quorum.
+    stopped = cluster.metadata_admin_urls.index(original.upstream)
+    survivors = tuple(i for i in range(len(cluster.metadata_procs)) if i != stopped)
+    cluster.restart_cold_majority(metadata=True, voters=survivors)
+    assert wait_until(rejected, timeout_s=60), cluster.debug_logs()
     assert wait_until(
         lambda: cluster.refresh_table_identity(table, api.s), timeout_s=60
     )
     assert cluster.table_ids[table] == replacement[0]
+    cluster.assert_processes_alive(offline_metadata=stopped)
     assert not original.replayed
 
 
