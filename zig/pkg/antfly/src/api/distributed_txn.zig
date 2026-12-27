@@ -8807,7 +8807,7 @@ fn implementationTests() type {
                 decision_fence: ?StatementFence = null,
                 status_probes: usize = 0,
                 followers: [2]?TxnResolveRequest = @splat(null),
-                follower_waited: usize = 0,
+                follower_waited: [2]usize = .{ 0, 0 },
                 waited: usize = 0,
                 abort_failure: ?anyerror = null,
                 prepare_error: anyerror = error.TopologyChanged,
@@ -8915,7 +8915,12 @@ fn implementationTests() type {
                         expected.sync_level = level;
                         expected.admission_deadline_ns = req.admission_deadline_ns;
                         try std.testing.expectEqualDeep(expected, req);
-                        self.follower_waited += 1;
+                        self.follower_waited[@intCast(group - 7002)] += 1;
+                        // The first follower already has its .write receipt.
+                        // Its derived work may lag even when the coordinator
+                        // and every other participant are fully indexed.
+                        if (group == 7002 and self.barrier_failure != null and self.barrier_failure.? == error.EnrichmentRetryInProgress)
+                            return error.EnrichmentRetryInProgress;
                         return;
                     }
                     try std.testing.expectEqual(7001, group);
@@ -8936,6 +8941,7 @@ fn implementationTests() type {
                     try std.testing.expectEqualDeep(expected, req);
                     self.waited += 1;
                     if (self.barrier_failure) |failure| {
+                        if (failure == error.EnrichmentRetryInProgress) return;
                         if (failure == error.LeaderUnavailable and self.waited > 1) return;
                         return failure;
                     }
@@ -9027,7 +9033,7 @@ fn implementationTests() type {
                 // A status probe proves durability only. The final barrier
                 // receipts must decide visibility identically in both cases.
                 for ([_]bool{ false, true }) |lost| {
-                    for ([_]?anyerror{ null, error.LeaderUnavailable, error.EnrichmentWorkerFailed, error.RaftBatchWriteOutcomeUnknown }) |fault| {
+                    for ([_]?anyerror{ null, error.EnrichmentRetryInProgress, error.LeaderUnavailable, error.EnrichmentWorkerFailed, error.RaftBatchWriteOutcomeUnknown }) |fault| {
                         fixture = .{ .tables = fixture.tables, .barrier = level, .barrier_failure = fault, .lose_decision_reply = lost };
                         const result = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
                             .table_name = "docs",
@@ -9037,14 +9043,14 @@ fn implementationTests() type {
                         try std.testing.expectEqual(@as(usize, @intFromBool(lost)), fixture.status_probes);
                         try std.testing.expect(!result.committed.propagation_pending);
                         const repair = fault != null and fault.? == error.EnrichmentWorkerFailed;
-                        const pending = fault != null and fault.? == error.RaftBatchWriteOutcomeUnknown;
+                        const pending = fault != null and (fault.? == error.RaftBatchWriteOutcomeUnknown or fault.? == error.EnrichmentRetryInProgress);
                         const retry = fault != null and fault.? == error.LeaderUnavailable;
                         try std.testing.expectEqual(repair, result.committed.visibility_repair_required);
                         try std.testing.expectEqual(pending, result.committed.visibility_retry_pending);
                         try std.testing.expectEqual(pending or repair, result.committed.visibility_pending);
                         try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), fixture.waited);
                         try std.testing.expectEqual(2, fixture.deliveries);
-                        try std.testing.expectEqual(2, fixture.follower_waited);
+                        try std.testing.expectEqual([2]usize{ 1, 1 }, fixture.follower_waited);
                         try std.testing.expectEqual(4, fixture.delivered);
                     }
                 }
