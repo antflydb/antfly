@@ -549,3 +549,42 @@ def test_lost_consensus_reply_rechecks_inputs_across_directory_sync(voter, monke
         with pytest.raises(ValueError, match="rotation inputs changed"):
             rotate.run(command)
     assert voter.writes == [first]
+
+
+@pytest.mark.parametrize("phase", ["preflight", "receipt"])
+def test_logged_rotation_rechecks_approval_after_mount_scan(voter, monkeypatch, phase):
+    from recovery import stopped_rotation
+
+    approval = voter.root.parent / "plan.json"
+    approved = approval.read_bytes()
+    command = [*voter.approved, "--advance"]
+    mount = rotate.consensus_mount_digest
+    inspect = stopped_rotation.inspect_rotation
+    checked = False
+
+    def observe(*args, **kwargs):
+        nonlocal checked
+        result = inspect(*args, **kwargs)
+        checked = kwargs["after_write"] == (phase == "receipt")
+        return result
+
+    def withdraw(*args):
+        result = mount(*args)
+        if checked:
+            approval.write_bytes(approved + b" ")
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(stopped_rotation, "inspect_rotation", observe)
+        fault.setattr(rotate, "consensus_mount_digest", withdraw)
+        with pytest.raises(ValueError, match="rotation inputs changed"):
+            rotate.run(command)
+    assert len(voter.writes) == (0 if phase == "preflight" else 1)
+    with pytest.raises(ValueError, match="unapproved"):
+        rotate.run(command)
+
+    approval.write_bytes(approved)
+    completed = set(voter.writes)
+    assert set(rotate.run(voter.approved)["pending"]) == voter.active.keys() - completed
+    rotate.run(command)
+    assert len(set(voter.writes)) == len(voter.writes) == len(completed) + 1

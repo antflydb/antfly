@@ -30,13 +30,18 @@ from recovery.envelope_rotation import (
     authenticate_controls,
 )
 from recovery.evidence import canonical_json_sha256
-from recovery.generations import current_generations
 from recovery.key_dependency import transfer_descriptors
 from recovery.native import native_report
 from recovery.raft_rotation import commitment
 from recovery.retained_bindings import match_raft_snapshot
 from recovery.retained_inventory import directory_envelope_members
-from recovery.stopped_rotation import approved_plan, main, run_locked, runtime_locks
+from recovery.stopped_rotation import (
+    approved_plan,
+    check_rotation_inputs,
+    main,
+    run_locked,
+    runtime_locks,
+)
 
 
 def reconcile(args, root, fd):
@@ -66,15 +71,13 @@ def reconcile(args, root, fd):
     )
 
     def scan():
-        require(
-            os.path.samestat(os.fstat(fd), root.lstat())
-            and current_generations(pins.items()),
-            "rotation inputs changed",
-        )
+        check_rotation_inputs(root, fd, pins)
         # The native rewrap command acquires this same lock during each
         # replacement. Release it between scans so the writer can enter.
         with runtime_locks([root / "quepaxa-replica.lock"], "Raft snapshot"):
-            return directory_envelope_members(root, track_payloads=True)[2]
+            observed = directory_envelope_members(root, track_payloads=True)[2]
+        check_rotation_inputs(root, fd, pins)
+        return observed
 
     digest_cache = {}
 
@@ -200,6 +203,7 @@ def reconcile(args, root, fd):
     batch = pending[: args.batch_size] if args.advance else []
     for ref in batch:
         row = snapshots[ref]
+        check_rotation_inputs(root, fd, pins)
         receipt = inspect(row, False, advance=True)
         require(
             commitment(receipt) == commitment(before[ref]),

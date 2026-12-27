@@ -525,3 +525,49 @@ def test_snapshot_rotation_excludes_native_runtime(stopped):
                 rotation.run(command)
     assert not writes
     assert rotation.run(args)["pending"]
+
+
+@pytest.mark.parametrize("committed", [0, 1, 2])
+def test_snapshot_approval_withdrawn_during_scan(
+    stopped, tmp_path, monkeypatch, committed
+):
+    root, args, writes = stopped
+    plan = tmp_path / "plan"
+    approved = plan.read_bytes()
+    advance = [*args, "--advance", "--batch-size", "2"]
+    scan = rotation.directory_envelope_members
+    native = rotation.native_report
+    sync = rotation.os.fsync
+    inspected = synced = False
+
+    def observe(*args):
+        nonlocal inspected
+        result = native(*args)
+        inspected = True
+        return result
+
+    def after_sync(fd):
+        nonlocal synced
+        sync(fd)
+        synced = True
+
+    def withdraw(*args, **kwargs):
+        members = scan(*args, **kwargs)
+        # After preflight, between two writes, or after the publication sync.
+        if inspected and len(writes) == committed and (committed < 2 or synced):
+            plan.write_bytes(approved + b" ")
+        return members
+
+    with monkeypatch.context() as fault:
+        fault.setattr(rotation, "native_report", observe)
+        fault.setattr(rotation.os, "fsync", after_sync)
+        fault.setattr(rotation, "directory_envelope_members", withdraw)
+        with pytest.raises(ValueError, match="rotation inputs changed"):
+            rotation.run(advance)
+    assert len(writes) == committed
+    with pytest.raises(ValueError, match="unapproved"):
+        rotation.run(advance)
+    plan.write_bytes(approved)
+    assert len(rotation.run(args)["pending"]) == 2 - committed
+    assert rotation.run(advance)["pending"] == []
+    assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))

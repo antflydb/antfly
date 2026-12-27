@@ -40,10 +40,19 @@ from .retained_inventory import directory_envelope_members
 from .quepaxa_journals import check_result_journals, require_transfer_coverage
 
 
-def approved_plan(args, pins, family):
+def check_rotation_inputs(root, fd, pins):
+    """An inventory walk can outlast the mounted approval or keyrings."""
+    require(
+        os.path.samestat(os.fstat(fd), root.lstat())
+        and current_generations(pins.items()),
+        "rotation inputs changed",
+    )
+
+
+def approved_plan(args, pins, family, *, limit=16 * 1024 * 1024):
     plan_pins = pin_file(args.plan)
     pins.update(plan_pins)
-    raw = read_bytes(plan_pins, limit=16 * 1024 * 1024)
+    raw = read_bytes(plan_pins, limit=limit)
     require(
         hashlib.sha256(raw).hexdigest() == args.expect_plan_sha256,
         f"unapproved {family} plan",
@@ -107,11 +116,7 @@ def reconcile_logged(
     )
 
     def snapshot():
-        require(
-            os.path.samestat(os.fstat(fd), root.lstat())
-            and current_generations(pins.items()),
-            "rotation inputs changed",
-        )
+        check_rotation_inputs(root, fd, pins)
         generations = {}
         envelopes = set()
         for directory in roots:
@@ -129,8 +134,9 @@ def reconcile_logged(
         require_transfer_coverage(generations, packages)
         if family == "consensus":
             check_result_journals(root, generations, targets.values())
-        check_locks()
         mount = inspect_mount(root, generations, envelopes)
+        check_locks()
+        check_rotation_inputs(root, fd, pins)
         if "mount_sha256" in spec:
             require(mount == spec["mount_sha256"], "rotation mount changed")
         else:
@@ -217,6 +223,7 @@ def reconcile_logged(
         target = targets[name]
         envelope = paths[name]
         check_locks()
+        check_rotation_inputs(root, fd, pins)
         rewrap(binary, envelope.parent, target.owner, *getattr(args, target.role))
         fresh = snapshot()
         # Atomic envelope replacement changes its parent directory timestamps.

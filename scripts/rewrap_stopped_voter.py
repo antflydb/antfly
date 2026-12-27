@@ -16,9 +16,7 @@
 """Plan or resume offline table, journal and session rewrap on one data voter."""
 
 import argparse
-import hashlib
 import json
-import os
 import re
 import stat
 import subprocess
@@ -27,7 +25,11 @@ from pathlib import Path
 
 from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
-from recovery.stopped_rotation import with_voter_root
+from recovery.stopped_rotation import (
+    approved_plan,
+    check_rotation_inputs,
+    with_voter_root,
+)
 from recovery.envelope_rotation import (
     InvalidRotation,
     authenticate_controls,
@@ -45,7 +47,6 @@ from recovery.evidence import (
     VerificationError,
     file_generation,
     pin_inventory_file,
-    unique_fields,
     validate_data_root,
 )
 from recovery.generations import current_generations, recovery_generation
@@ -277,9 +278,9 @@ def primary_inventory(args, root, selected, entries, snapshots, controls, retain
 def reconcile(args, root, fd):
     cli = pin_executable(args.antfly)
     args.antfly = cli[-1][0]
-    pins = {}
-    old, prior = read_ring(args.current, pins)
-    new, successor = read_ring(args.successor, pins)
+    authority = {}
+    old, prior = read_ring(args.current, authority)
+    new, successor = read_ring(args.successor, authority)
     require(
         old["id"] != new["id"] and prior[old["id"]] != successor[new["id"]],
         "expected distinct wrapping keys",
@@ -288,7 +289,7 @@ def reconcile(args, root, fd):
     history_pins = {}
     if history is not None:
         retained_ring, materials = read_ring(
-            args.retained_keyring, pins, historical=True
+            args.retained_keyring, authority, historical=True
         )
         # An identifier must mean the same key in every profile. Also reject
         # the inverse alias, which would make a retirement check ambiguous.
@@ -308,7 +309,7 @@ def reconcile(args, root, fd):
     # Pin the authority before targets validates it. A long index walk
     # must not silently adopt a different checkpoint after validation.
     checkpoint = root / "root_identity.checkpoint"
-    pins[checkpoint] = recovery_generation(checkpoint)[1]
+    pins = {checkpoint: recovery_generation(checkpoint)[1]}
     roster = {}
     selected = targets(
         root,
@@ -382,13 +383,9 @@ def reconcile(args, root, fd):
             },
         )
     before = {}
-    plan_digest = None
     if args.plan is not None:
-        pins[args.plan] = recovery_generation(args.plan)[1]
-        raw = args.plan.read_bytes()
-        plan_digest = hashlib.sha256(raw).hexdigest()
-        require(plan_digest == args.expect_plan_sha256, "unapproved voter plan")
-        plan = json.loads(raw, object_pairs_hook=unique_fields)
+        # A voter plan includes retained history and has no fixed size cap.
+        plan = approved_plan(args, authority, "voter", limit=None)
         before = plan.pop("stores")
         require(
             plan == spec
@@ -399,7 +396,6 @@ def reconcile(args, root, fd):
         )
 
     def check():
-        require(current_generations(cli), "rotation executable changed")
         # Native writers can create a generation lock on first use. Recheck
         # the roster on directory changes without walking every index file
         # for each envelope. Include groups with no enrolled table yet.
@@ -419,11 +415,11 @@ def reconcile(args, root, fd):
                 "voter roster changed",
             )
         require(
-            os.path.samestat(os.fstat(fd), root.lstat())
-            and current_generations(pins.items())
-            and roster_current(history_pins),
+            current_generations(pins.items()) and roster_current(history_pins),
             "voter or rotation inputs changed",
         )
+        require(current_generations(cli), "rotation executable changed")
+        check_rotation_inputs(root, fd, authority)
 
     entries = {}
     pending = []
@@ -511,7 +507,7 @@ def reconcile(args, root, fd):
         return manifest
     return dict(
         version=1,
-        plan_sha256=plan_digest,
+        plan_sha256=args.expect_plan_sha256,
         stores=entries,
         pending=remaining,
         phase="rewrapping" if remaining else "rewrapped",

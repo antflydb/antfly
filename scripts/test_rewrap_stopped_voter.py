@@ -1890,3 +1890,29 @@ def test_resume_syncs_uncertain_successor_before_progress(voter, monkeypatch, la
     assert voter.writes == written
     assert rotate.run(command)["phase"] == "rewrapped"
     assert voter.writes == voter.paths
+
+
+def test_voter_rechecks_approval_after_retained_scan(frozen_voter, monkeypatch):
+    voter = frozen_voter
+    approve_history(voter)
+    approved = voter.plan.read_bytes()
+    current = rotate.roster_current
+    command = [*voter.command, "--max-envelopes", "5"]
+    retained = voter.history[0] / "directory.key"
+
+    def withdraw(pins):
+        result = current(pins)
+        if len(voter.writes) == 1 and retained in pins:
+            voter.plan.write_bytes(approved + b" ")
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(rotate, "roster_current", withdraw)
+        with pytest.raises(ValueError, match="rotation inputs changed"):
+            rotate.run(command)
+    assert voter.writes == voter.paths[:1]
+    with pytest.raises(ValueError, match="unapproved"):
+        rotate.run(command)
+    voter.plan.write_bytes(approved)
+    assert rotate.run(command)["phase"] == "rewrapped"
+    assert voter.writes == voter.paths
