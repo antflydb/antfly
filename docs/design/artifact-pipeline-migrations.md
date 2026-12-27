@@ -51,7 +51,9 @@ another provider is an explicit recipe and data access decision.
 The execution policy stores the active binding. The model embedded in the
 original producer continues to identify the recipe. A budget-only PUT that
 omits the producer retains the binding. A full producer PUT is a recipe
-replacement. New invocations use the active binding. Published results keep
+replacement. On ordered shards, installing a different recipe starts a
+new catalog epoch and can regenerate existing documents independently
+of a model replay. New invocations use the active binding. Published results keep
 the original model attribution. Running calls can finish on the previous
 binding. To enforce a uniform model across a release, use the separate
 generation and alias procedure below. Embedding spaces still require their
