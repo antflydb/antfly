@@ -5,6 +5,32 @@ table rotation. The operation covers local generations on stopped stores.
 Key retirement still requires a separate inventory of all live and retained
 copies, including backup objects, checkpoints and snapshots.
 
+## Keep the offline fleet together
+
+Migration, rotation, rewrap, recovery and retirement use the same
+`scripts/managed_fleet.py` coordinator. The first durable member intent
+records `fleet_sha256`. It identifies the control directory by device and
+inode and covers the ordered store identities and plan inputs. Keep the
+original directory and mounts available across restarts. Copying receipts
+to a fresh state directory creates a different lock and cannot resume
+the operation.
+
+After losing a reply, run the original fleet command with `--dry-run`
+and the same action flags. Review the cursor and each member's progress.
+Use `--expect-progress FILE` with that preview to advance one step. An
+unfinished member may be ahead of the coordinator. The fleet checks the
+other receipts before resuming it. Do not use the single-store command
+to finish or cancel that member. Terminal receipts remain independently
+verifiable.
+
+These operations require an external maintenance fence. Reopen the
+roster with `--verify-phase complete` after migration, rotation, rewrap
+or recovery. For retirement, use `--verify-phase verified` before the
+first reclaim decision. Include [standby metadata and credentials](standby-key-retirement.md)
+in the inventory for any wrapping key they use. Reconcile [retained archive
+downloads](s3-storage.md#verify-a-retained-archive-download) before retiring
+keys used by GCS or S3 backups.
+
 ## Choose a safe point
 
 | Current phase | Available action |
@@ -14,13 +40,6 @@ copies, including backup objects, checkpoints and snapshots.
 | `cancelling` | Resume cancellation against the same fleet and checkpoints. |
 | `cancelled` | Cold-check retained files. The decision is terminal. |
 | `reclaiming`, `confirming`, `complete` | Cancellation is unavailable. Check the current receipts and reconcile any removal already in progress. |
-
-Keep one controller in charge of the offline roster. Use the original
-plan, external state directory and private operator secret file. Keep
-individual member checkpoints with the coordinator. The first member
-intent records the fleet plan digest. After losing a reply, resume the
-same fleet. A standalone receipt or a receipt from another roster cannot
-advance a member, even if the table and file IDs match.
 
 Maintain the external maintenance fence through the final decision.
 Verification checks owner locks at inventory time and again when it

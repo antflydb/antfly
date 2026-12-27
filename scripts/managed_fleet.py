@@ -202,7 +202,7 @@ def _member_progress(receipt):
     # rewrap version and presence. The enclosing preview binds identity.
     if receipt is None:
         return None
-    identity = {"version", "operation", "store", "plan_sha256"}
+    identity = {"version", "operation", "store", "plan_sha256", "fleet_sha256"}
     return {key: value for key, value in receipt.items() if key not in identity}
 
 
@@ -226,9 +226,9 @@ def _admit_members(members, progress, *, cancel):
     retiring = members[0].plan["operation"] == "retire"
     # Pin all receipts before reading the first one. Opening the earlier
     # stores for cold verification can take minutes.
-    fleet = progress["plan_sha256"] if retiring else None
+    fleet = progress["plan_sha256"]
     pins = [
-        lifecycle.CheckpointPin(member.checkpoint, retirement_fleet_sha256=fleet)
+        lifecycle.CheckpointPin(member.checkpoint, fleet_sha256=fleet)
         for member in members
     ]
     receipts = [None] * len(members)
@@ -290,11 +290,11 @@ def _admit_members(members, progress, *, cancel):
         raise ValueError("published fleet member receipts changed")
     # A lost reply can leave the current member ahead of the confirmed
     # digest. Check its coordinator before opening even the preceding voter.
-    if retiring and any(
-        receipt is not None and receipt.get("retirement_fleet_sha256") != fleet
+    if any(
+        receipt is not None and receipt.get("fleet_sha256") != fleet
         for receipt in receipts
     ):
-        raise ValueError("retirement receipts require their original fleet")
+        raise ValueError("lifecycle receipts require their original fleet")
     return pins, receipts
 
 
@@ -346,8 +346,8 @@ def run(argv=None):
     operator_pins = pin_file(args.operator_secret_file)
     observed = [operator_pins[0]]
     secret = read_secret(args.operator_secret_file)
-    # Preserve the existing plan-relative base and durable digest. Also
-    # monitor the path the operator supplied if it points through a mount.
+    # Resolve members relative to the plan and monitor the path the
+    # operator supplied if it points through a mount.
     plan_pins = pin_file(args.plan)
     targets = [*operator_pins[1:], *plan_pins]
     members = roster(plan_pins[-1][0], state, observed, targets)
@@ -377,12 +377,6 @@ def run(argv=None):
             with open_pinned(pins) as (source, _):
                 inputs[name] = hashlib.file_digest(source, "sha256").hexdigest()
     observed = list(dict.fromkeys([*observed, *targets]))
-    binding = canonical_json_sha256(
-        {"stores": [member.store.identity for member in members], "inputs": inputs}
-    )
-
-    if args.expect_plan_sha256 is not None and binding != args.expect_plan_sha256:
-        raise ValueError("fleet inputs differ from approved plan")
 
     # Approval is per invocation. A new page needs a new preview, while
     # the plan digest in the durable coordinator record remains unchanged.
@@ -411,6 +405,17 @@ def run(argv=None):
             raise ValueError("expected private fleet state directory")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check()
+        # Copies of the same plan and valid receipts in another directory
+        # have an independent lock. They must not resume this coordinator.
+        binding = canonical_json_sha256(
+            {
+                "coordinator": [state_info.st_dev, state_info.st_ino],
+                "stores": [member.store.identity for member in members],
+                "inputs": inputs,
+            }
+        )
+        if args.expect_plan_sha256 is not None and binding != args.expect_plan_sha256:
+            raise ValueError("fleet inputs differ from approved plan")
         initial = dict(
             version=1, operation="fleet", plan_sha256=binding, phase="planned", cursor=0
         )
@@ -640,6 +645,21 @@ def run(argv=None):
                 result["step"] = None
             return result
 
+        if active is not None:
+            # Freeze the approved member and action before opening any peer.
+            # Publishing a page may move the live generation for close checks,
+            # but never grants approval for a second page or another action.
+            member = members[cursor]
+            active.admit(
+                lifecycle._initial(member.plan, kind, member.store.identity),
+                read_secret(member.operator),
+                None,
+                args.cancel,
+                args.reclaim,
+                args.copy_file_id,
+            )
+            check_roster()
+
         def publish(phase, cursor, step=None):
             check_roster()
             if step is not None:
@@ -651,6 +671,8 @@ def run(argv=None):
                 check_roster()
                 if canonical_json_sha256(receipt) != canonical_json_sha256(step):
                     raise ValueError("fleet member publication differs from receipt")
+                if receipt.get("fleet_sha256") != progress["plan_sha256"]:
+                    raise ValueError("lifecycle receipts require their original fleet")
                 if progress.get("pending"):
                     _check_pending(progress, members[index], receipt)
                 if progress["phase"] in {"verified", "reclaiming", "cancelling"}:

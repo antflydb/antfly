@@ -170,6 +170,64 @@ def test_rewrap_cancel_retry_binds_exact_native_copy(tmp_path, rewrap_table, pre
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
 )
+@pytest.mark.parametrize("relational", [False, True], ids=("document", "column"))
+def test_offline_rewrap_pins_a_cold_file_through_close(
+    tmp_path, monkeypatch, relational
+):
+    from recovery import lifecycle
+    from recovery.evidence import file_generation
+
+    monkeypatch.syspath_prepend(
+        Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
+    )
+    from test_protected_tables import _column_schemas
+
+    root = tmp_path / "db"
+    secret = secrets.token_bytes(32)
+    options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    for scope in ("file_keyring", "field_keyring"):
+        path = tmp_path / scope
+        path.touch(mode=0o600)
+        keys = [dict(id=k, key=secrets.token_hex(32)) for k in ("old", "new")]
+        path.write_text(json.dumps(dict(active="old", keys=keys)))
+        options[scope] = str(path)
+    schema = (
+        _column_schemas()[2]
+        if relational
+        else dict(
+            storage_mode="protected_document",
+            managed_encryption=dict(
+                field="notes",
+                read_role="reader",
+                write_role="writer",
+                decrypt_role="decryptor",
+            ),
+        )
+    )
+    with lifecycle.open_offline(root, {}, options, secret, lambda: None) as db:
+        db.create_table("docs", schema)
+        table = db.protected_table("docs")
+        original = rewrap_plan(table, secret, "field", "new")
+        # An offline read must release the first writer and still allow a
+        # later, authorized native mutation to acquire a new writer.
+        assert table.rewrap_key("field", "new", operator_secret=secret)
+        after = rewrap_plan(table, secret, "field", "new")
+        assert original["file_envelope_sha256"] == after["file_envelope_sha256"]
+        assert original["field_envelope_sha256"] != after["field_envelope_sha256"]
+        (file,) = (root / "embedded/tables").glob("*.aflite")
+        cut = file_generation(file.stat())
+        assert rewrap_plan(table, secret, "field", "new") == after
+        assert file_generation(file.stat()) == cut
+    assert file_generation(file.stat()) == cut
+    assert "offline_key_inventory" not in options
+    with lifecycle.open_offline(root, {}, options, secret, lambda: None) as db:
+        assert rewrap_plan(db.protected_table("docs"), secret, "field", "new") == after
+    assert file_generation(file.stat()) == cut
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
 @pytest.mark.parametrize("renamed", [False, True])
 def test_native_rewrap_cancellation_across_rename(tmp_path, monkeypatch, renamed):
     from contextlib import contextmanager
@@ -2877,6 +2935,10 @@ def fleet_receipt(root, store, path, **progress):
 
     identity = managed.store_identity(root / store, None)
     state = lifecycle._initial(rotation(), "rotate", identity)
+    if "fleet_sha256" not in progress:
+        state["fleet_sha256"] = json.loads((root / "state/fleet.json").read_bytes())[
+            "plan_sha256"
+        ]
     state.update(progress)
     if state["phase"] in ("copying", "cancelling") and "rows" in state:
         state.setdefault("file_id", "dd" * 16)
@@ -2893,7 +2955,8 @@ def publish_member_receipt(member, pin, **progress):
     initial = lifecycle._initial(
         member.plan, member.plan["operation"], member.store.identity
     )
-    receipt = dict(initial, **progress)
+    receipt = dict(initial, fleet_sha256=pin.fleet_sha256)
+    receipt.update(progress)
     secret = member.operator.read_bytes()
     pin.path.write_bytes(lifecycle._checkpoint_bytes(receipt, secret))
     pin.path.chmod(0o600)
@@ -3176,7 +3239,7 @@ def test_fleet_stop_between_migrations(tmp_path, monkeypatch, race):
         # Its planned receipt can already have an unacknowledged native copy.
         def concurrent_writer(member, **kwargs):
             result = step(member, **kwargs)
-            pin = lifecycle.CheckpointPin(second)
+            pin = lifecycle.CheckpointPin(second, fleet_sha256=preview["plan_sha256"])
             instance = managed_fleet.Member(
                 managed.StorePin(tmp_path / "right", None, migration=True),
                 member.plan,
@@ -3422,8 +3485,28 @@ def test_managed_inspection_rechecks_embedded_mount(tmp_path, monkeypatch, bound
     assert db.list_tables.call_count == int(boundary == "coverage")
 
 
+@pytest.mark.parametrize("boundary", ["repin", "close"])
+def test_cold_active_pin_rejects_in_place_changes(tmp_path, boundary):
+    from recovery import managed
+
+    tables = tmp_path / "embedded/tables"
+    tables.mkdir(parents=True)
+    active = tables / "1.aflite"
+    active.write_bytes(b"verified")
+    pin = managed.StorePin(tmp_path, None)
+    pin.pin_cold_active(1, None)
+    pin.pin_cold_active(1, None)
+    pin.confirm_active_close()
+    active.write_bytes(b"changed after native authentication")
+    with pytest.raises(ValueError, match="managed active generation changed"):
+        if boundary == "repin":
+            pin.pin_cold_active(1, None)
+        else:
+            pin.confirm_active_close()
+
+
 @pytest.mark.parametrize(
-    "boundary", ["next_table", "close", "coverage", "retained_write"]
+    "boundary", ["next_table", "close", "coverage", "retained_write", "active_write"]
 )
 @pytest.mark.parametrize("member", ["1.aflite", "1-" + "ab" * 16 + ".aflite"])
 def test_managed_inspection_requires_same_files_through_receipt(
@@ -3461,9 +3544,10 @@ def test_managed_inspection_requires_same_files_through_receipt(
     def coverage(*_):
         if boundary == "coverage":
             replace()
-        if boundary == "retained_write":
+        if boundary in ("retained_write", "active_write"):
             published.write_bytes(b"changed in place")
-            return [(None, {"member": member, "state": "retired"}, None)]
+            role = "retired" if boundary == "retained_write" else "active"
+            return [(None, {"member": member, "state": role}, None)]
         return [(None, {"member": "1.aflite", "state": "active"}, None)]
 
     af.open.return_value.__exit__ = Mock(side_effect=close)
@@ -3474,7 +3558,9 @@ def test_managed_inspection_requires_same_files_through_receipt(
     ):
         managed.inspect(tmp_path, {}, secrets.token_bytes(32))
     assert published.read_bytes() == (
-        b"changed in place" if boundary == "retained_write" else b"new"
+        b"changed in place"
+        if boundary in ("retained_write", "active_write")
+        else b"new"
     )
 
 
@@ -4470,9 +4556,9 @@ def test_fleet_retirement_only_recovers_its_own_member_reply(
     # standalone approval nor another fleet's member belongs to this cursor.
     swapped = json.loads(original)
     del swapped["tag"]
-    swapped.pop("retirement_fleet_sha256", None)
+    swapped.pop("fleet_sha256", None)
     if origin == "other_fleet":
-        swapped["retirement_fleet_sha256"] = "cc" * 32
+        swapped["fleet_sha256"] = "cc" * 32
     second.write_bytes(lifecycle._checkpoint_bytes(swapped, secret))
     af = sys.modules["antfly_embedded"]
     af.open.reset_mock()
@@ -4637,12 +4723,12 @@ def test_fleet_reclaim_preserves_verified_dependencies(tmp_path, monkeypatch):
     def step(member, *, checkpoint_pin, reclaim=False, **kwargs):
         # Simulate a receipt issued by this fleet with only the dependency
         # digest changing at reclaim. Foreign receipts fail during admission.
-        assert checkpoint_pin.retirement_fleet_sha256
+        assert checkpoint_pin.fleet_sha256
         return publish_member_receipt(
             member,
             checkpoint_pin,
             phase="complete" if reclaim else "verified",
-            retirement_fleet_sha256=checkpoint_pin.retirement_fleet_sha256,
+            fleet_sha256=checkpoint_pin.fleet_sha256,
             active_dependencies_sha256=("cd" if reclaim else "ab") * 32,
         )
 
@@ -4685,6 +4771,7 @@ def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
             tmp_path,
             store,
             state / f"members/{i}.json",
+            fleet_sha256=control["plan_sha256"],
             phase="complete",
             rows=4,
             file_id="cd" * 16,
@@ -6301,6 +6388,7 @@ def test_fleet_verification_requires_the_approved_terminal_cut(tmp_path, monkeyp
             tmp_path,
             store,
             state / f"members/{i}.json",
+            fleet_sha256=pending["plan_sha256"],
             phase="complete",
             rows=3,
             file_id="cd" * 16,
@@ -6351,6 +6439,7 @@ def test_fleet_verification_distinguishes_cancelled_and_untouched(
         tmp_path,
         "left",
         state / "members/0.json",
+        fleet_sha256=control["plan_sha256"],
         phase="complete",
         rows=3,
         file_id="cd" * 16,
@@ -6765,3 +6854,142 @@ def _crash_worker():
         db.configure_protected_tables(options, signing_secret=secret)
         result = lifecycle.advance(db, plan, path, operator_secret=secret, **action)
     print(json.dumps(result))
+
+
+@pytest.mark.parametrize("kind", ["migrate", "rotate", "rewrap", "recover"])
+def test_fleet_intent_requires_its_coordinator_before_open(
+    tmp_path, monkeypatch, rewrap_table, kind
+):
+    from recovery import lifecycle, managed
+
+    if kind == "migrate":
+        run, state, _ = mock_migration_fleet(tmp_path)
+    else:
+        run, _, state = mock_fleet(tmp_path)
+    secret = (tmp_path / "secret").read_bytes()
+    if kind == "recover":
+        plan = dict(
+            operation=kind,
+            table="docs",
+            expected_file_id="ab" * 16,
+            version=None,
+            envelope_sha256="cd" * 32,
+        )
+        (tmp_path / "rotate").write_text(json.dumps(plan))
+    if kind == "rewrap":
+        plan = rewrap_plan(rewrap_table, secret, "file", "next")
+        (tmp_path / "rotate").write_text(json.dumps(plan))
+    plan = json.loads((tmp_path / "rotate").read_bytes())
+    db = Mock()
+    db.protected_table.return_value = rewrap_table
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    member = state / "members/0.json"
+    save = lifecycle._save
+
+    def interrupt(path, directory, progress, *args):
+        saved = save(path, directory, progress, *args)
+        if path == member:
+            raise OSError("lost first intent")
+        return saved
+
+    with monkeypatch.context() as lost:
+        lost.setattr(lifecycle, "_save", interrupt)
+        with pytest.raises(OSError, match="lost first intent"):
+            run()
+    coordinator = (state / "fleet.json").read_bytes()
+    original = member.read_bytes()
+    preview = run("--dry-run")
+    assert json.loads(original)["fleet_sha256"] == preview["plan_sha256"]
+    assert preview["targets"][0]["progress"] == {"phase": "planned"}
+
+    # The signed first intent may already cover committed native work. Neither
+    # a direct continuation nor an independent cancellation may bypass peers.
+    af.open.reset_mock()
+    left = tmp_path / "left"
+    store = managed.store_identity(left, None, migration=kind == "migrate")
+    for cancel in (False, True) if lifecycle.can_cancel(plan) else (False,):
+        with pytest.raises(ValueError, match="original fleet"):
+            lifecycle.advance_offline(
+                left,
+                {},
+                {},
+                plan,
+                member,
+                operator_secret=secret,
+                store=store,
+                check_current=lambda: None,
+                cancel=cancel,
+                copy_file_id="12" * 16 if cancel and kind == "migrate" else None,
+            )
+        assert member.read_bytes() == original
+
+    # A lost member reply is admissible only from this fleet, even with
+    # the same plan, store identity and operator key.
+    unsigned = json.loads(original)
+    del unsigned["tag"]
+    del unsigned["fleet_sha256"]
+    for candidate in (unsigned, dict(unsigned, fleet_sha256="ff" * 32)):
+        member.write_bytes(lifecycle._checkpoint_bytes(candidate, secret))
+        for flags in ((), ("--dry-run",)):
+            with pytest.raises(ValueError, match="original fleet"):
+                run(*flags)
+            assert (state / "fleet.json").read_bytes() == coordinator
+    af.open.assert_not_called()
+    member.write_bytes(original)
+    assert run("--dry-run") == preview
+
+
+def test_fleet_checkpoint_copy_cannot_resume_under_another_lock(tmp_path, monkeypatch):
+    import shutil
+    import managed_fleet
+
+    run, _, state = mock_fleet(tmp_path)
+    step = Mock(side_effect=OSError("interrupted"))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    approved = run("--dry-run")["plan_sha256"]
+    with pytest.raises(OSError, match="interrupted"):
+        run("--expect-plan-sha256", approved)
+    step.reset_mock()
+    original = tmp_path / "original"
+    state.rename(original)
+    shutil.copytree(original, state)
+    with pytest.raises(ValueError, match="differ from approved plan"):
+        run("--expect-plan-sha256", approved)
+    with pytest.raises(ValueError, match="lifecycle plan changed"):
+        run()
+    step.assert_not_called()
+    state.rename(tmp_path / "copy")
+    original.rename(state)
+    assert run("--dry-run")["plan_sha256"] == approved
+
+
+@pytest.mark.parametrize("change", ["cancel", "secret", "plan", "store", "coordinator"])
+def test_fleet_member_admission_binds_approved_page(tmp_path, monkeypatch, change):
+    import managed_fleet
+
+    run, _, state = mock_fleet(tmp_path)
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    original = managed_fleet.Member.step
+
+    def changed(member, **kwargs):
+        if change == "cancel":
+            kwargs["cancel"] = True
+        elif change == "secret":
+            monkeypatch.setattr(managed_fleet, "read_secret", lambda _: b"x" * 32)
+        elif change == "plan":
+            member.plan["max_rows"] += 1
+        elif change == "store":
+            member.store.identity["directory"] = "other"
+        else:
+            kwargs["checkpoint_pin"].fleet_sha256 = "ab" * 32
+        return original(member, **kwargs)
+
+    monkeypatch.setattr(managed_fleet.Member, "step", changed)
+    with pytest.raises(ValueError, match="admission changed|store changed"):
+        run()
+    af.open.assert_not_called()
+    assert not (state / "members/0.json").exists()
+    assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"

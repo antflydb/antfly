@@ -168,16 +168,14 @@ def _validate_member(state, initial):
     kind = initial["operation"]
     phase = state.get("phase")
     extras = set(state) - set(initial)
-    if kind == "retire":
-        if "retirement_fleet_sha256" in initial:
-            _require(
-                state.get("retirement_fleet_sha256")
-                == initial["retirement_fleet_sha256"],
-                "retirement requires its original fleet",
-            )
-        if "retirement_fleet_sha256" in state:
-            _hex(state["retirement_fleet_sha256"], 64)
-            extras.discard("retirement_fleet_sha256")
+    if "fleet_sha256" in initial:
+        _require(
+            state.get("fleet_sha256") == initial["fleet_sha256"],
+            "lifecycle member requires its original fleet",
+        )
+    if "fleet_sha256" in state:
+        _hex(state["fleet_sha256"], 64)
+        extras.discard("fleet_sha256")
     if phase in ("verified", "reclaiming", "complete") or (
         phase == "cancelled" and kind != "migrate"
     ):
@@ -394,12 +392,10 @@ def _validate_transition(previous, progress):
             == previous["active_dependencies_sha256"],
             "active dependencies changed during transition",
         )
-    if previous["operation"] == "retire":
-        _require(
-            progress.get("retirement_fleet_sha256")
-            == previous.get("retirement_fleet_sha256"),
-            "retirement fleet changed during transition",
-        )
+    _require(
+        progress.get("fleet_sha256") == previous.get("fleet_sha256"),
+        "lifecycle fleet changed during transition",
+    )
     if phase == "staged":
         _require(
             progress["file_id"] == previous["file_id"]
@@ -504,9 +500,9 @@ def _save(path, directory, state, secret, prior, before_publish=None):
 class CheckpointPin:
     """Track the cursor and its lock directory across offline store opens."""
 
-    def __init__(self, path, *, retirement_fleet_sha256=None):
+    def __init__(self, path, *, fleet_sha256=None):
         self.path = path
-        self.retirement_fleet_sha256 = retirement_fleet_sha256
+        self.fleet_sha256 = fleet_sha256
         self.directory = self._parent_identity()
         self.generation = self._observe()
         self._admission = None
@@ -518,6 +514,7 @@ class CheckpointPin:
             dict(
                 initial,
                 generation=self.generation,
+                fleet_sha256=self.fleet_sha256,
                 verify_phase=phase,
                 cancel=cancel,
                 copy_file_id=copy_file_id,
@@ -526,17 +523,28 @@ class CheckpointPin:
             secret,
         )
 
+    def admit(self, initial, secret, phase, cancel, reclaim, copy_file_id):
+        """Bind one approved action to this exact member and checkpoint cut."""
+        _require(self._admission is None, "lifecycle step already admitted")
+        self.check(before_resume=True)
+        self._admission = self._step(
+            initial, secret, phase, cancel, reclaim, copy_file_id
+        )
+
     def check_admission(self, initial, secret, phase, cancel, reclaim, copy_file_id):
-        # Fleet pins are admitted as a set by the coordinator. Individual
-        # admissions stay fixed even when save() advances the live close pin.
-        if self._admission is not None:
-            _require(
-                hmac.compare_digest(
-                    self._admission,
-                    self._step(initial, secret, phase, cancel, reclaim, copy_file_id),
-                ),
-                "lifecycle admission changed",
-            )
+        # The single-store preview may use an observation-only pin. A fleet
+        # mutation must always have its coordinator's admission, even before
+        # the member has published its first intent.
+        if self._admission is None:
+            _require(self.fleet_sha256 is None, "fleet member was not admitted")
+            return
+        _require(
+            hmac.compare_digest(
+                self._admission,
+                self._step(initial, secret, phase, cancel, reclaim, copy_file_id),
+            ),
+            "lifecycle admission changed",
+        )
 
     def _parent_identity(self, fd=None):
         # A first intent has no file to pin. Its parent is also the lock
@@ -793,9 +801,8 @@ def _active(table, expected, secret, *, allow_pending=False, pin_active=None):
         pin_active(inventory["table_id"], active[0]["version"])
     confirm_inventory(table, secret, keys, inventory, policy)
     if pin_active is not None:
-        # Reopening the final Lite writer to authenticate a rewrap may
-        # checkpoint in place. Require the same inode across both reads
-        # and hold its final generation through receipt publication.
+        # The offline rewrap and recovery paths use a cold file and require
+        # the exact same generation across both reads and publication.
         pin_active(inventory["table_id"], active[0]["version"])
     return keys, files, policy
 
@@ -1573,10 +1580,7 @@ def pin_for_open(
             )
         else:
             _require_resume_action(cursor.state, cancel, reclaim, pin)
-        pin.check()
-        pin._admission = pin._step(
-            initial, operator_secret, phase, cancel, reclaim, copy_file_id
-        )
+        pin.admit(initial, operator_secret, phase, cancel, reclaim, copy_file_id)
         return pin
     finally:
         os.close(directory)
@@ -1633,20 +1637,18 @@ def _require_resume_action(state, cancel, reclaim, checkpoint_pin=None):
             "retirement cancellation requires verification before any reclaim intent",
         )
         _require(not (reclaim and phase == "cancelled"), "retirement was cancelled")
-        if phase == "planned" or (
-            (cancel or reclaim) and phase in {"verified", "reclaiming"}
-        ):
-            # A fleet can stop after writing its first member intent or while
-            # cancelling its verified suffix. Keep both decisions with it.
-            fleet = state.get("retirement_fleet_sha256")
-            _require(
-                fleet is None
-                or (
-                    checkpoint_pin is not None
-                    and checkpoint_pin.retirement_fleet_sha256 == fleet
-                ),
-                "retirement requires its original fleet",
-            )
+    # A fleet member may be ahead of the coordinator after any lost reply.
+    # Independent terminal verification is safe. Continuing or cancelling
+    # a reservation must preserve the checks on the rest of its roster.
+    if phase not in {"complete", "cancelled"} and (
+        phase != "verified" or cancel or reclaim
+    ):
+        fleet = state.get("fleet_sha256")
+        _require(
+            fleet is None
+            or (checkpoint_pin is not None and checkpoint_pin.fleet_sha256 == fleet),
+            "lifecycle member requires its original fleet",
+        )
     _require(not (cancel and phase == "complete"), "cannot cancel published member")
     if phase in {"complete", "cancelled"}:
         return
@@ -1668,7 +1670,11 @@ def open_offline(
     check_current()
     with af.open(directory, storage=af.Storage.DIRECTORY, **mount) as db:
         check_current()
-        db.configure_protected_tables(options, signing_secret=operator_secret)
+        # Keep the directory handle and member locks, but finish Lite writer
+        # maintenance before authenticating a generation for a receipt.
+        db.configure_protected_tables(
+            dict(options, offline_key_inventory=True), signing_secret=operator_secret
+        )
         check_current()
         yield db
         if store_pin is not None:
@@ -1748,7 +1754,13 @@ def advance_offline(
             pin_predecessor=store_pin.pin_predecessor
             if store_pin is not None
             else None,
-            pin_active=store_pin.pin_active if store_pin is not None else None,
+            pin_active=(
+                store_pin.pin_cold_active
+                if plan["operation"] in ("rewrap", "recover")
+                else store_pin.pin_active
+            )
+            if store_pin is not None
+            else None,
         )
 
 
@@ -1781,13 +1793,9 @@ def advance(
         _require(not (dry_run or reclaim or cancel), "invalid verification phase")
         _require_verifiable_phase(kind, verify_phase)
     initial = _initial(plan, kind, store)
-    if (
-        kind == "retire"
-        and checkpoint_pin is not None
-        and checkpoint_pin.retirement_fleet_sha256 is not None
-    ):
+    if checkpoint_pin is not None and checkpoint_pin.fleet_sha256 is not None:
         # Even the first durable intent can outlive its reply to the fleet.
-        initial["retirement_fleet_sha256"] = checkpoint_pin.retirement_fleet_sha256
+        initial["fleet_sha256"] = checkpoint_pin.fleet_sha256
     if dry_run and operator_secret is None:
         # A plan-only preview is valid only before the first checkpoint.
         pin = CheckpointPin(Path(checkpoint))

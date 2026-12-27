@@ -28,6 +28,9 @@ pub const Options = struct {
     file_keyring: []const u8,
     file_cipher: ?values.definition.FileCipherOption = null,
     field_keyring: ?[]const u8 = null,
+    /// Dedicated offline handles verify a rewrap from disk while holding
+    /// the root lock. Normal serving keeps its cached writer.
+    offline_key_inventory: bool = false,
     auth_revision: u64,
     catalog_epoch: u64,
 };
@@ -223,6 +226,51 @@ fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.P
 }
 
 const native = @import("../storage/lite/native.zig");
+
+/// Called only while the exclusive root handle and the fleet's maintenance
+/// fence are held. An idle Lite writer may checkpoint or reclaim pages even
+/// after sync. Finish its work before authenticating the file for publication.
+pub fn offlineKeyDependencies(a: A, handle: *h.Handle, name: []const u8, secret: []const u8) ![]u8 {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    try values.requireOperator(authority.secret, secret);
+    if (!authority.options.offline_key_inventory or handle.open_mode == .status_only) return error.Forbidden;
+    if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
+    const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    const record = handle.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
+    const cfg = try authority.config(record.value);
+    const io = authority.io.io();
+    const path = try pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, .{ .id = id, .name = name, .protection = record.value });
+    defer handle.alloc.free(path);
+    const previous: ?std.Io.File.Stat = if (handle.protected_owners.get(id)) |owner| prior: {
+        const stat = switch (owner) {
+            inline else => |table| try table.inventoryFileStat(secret),
+        };
+        // Retain the cached writer on a failed sync. A subsequent mutation
+        // lazily reopens it after a successful close.
+        _ = handle.protected_owners.remove(id);
+        owner.close();
+        break :prior stat;
+    } else null;
+    const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (initial.kind != .file or (previous != null and previous.?.inode != initial.inode)) return error.SourceFileChanged;
+    const bytes = read: {
+        const owner = try openRecordedFile(handle.alloc, io, path, cfg, record.value.relational_schema);
+        defer owner.close();
+        switch (owner) {
+            inline else => |table| {
+                if (!native.sameRetiredFile(initial, try table.inventoryFileStat(secret))) return error.SourceFileChanged;
+                const result = try table.keyDependenciesJson(a, secret);
+                errdefer a.free(result);
+                if (!native.sameRetiredFile(initial, try table.inventoryFileStat(secret))) return error.SourceFileChanged;
+                break :read result;
+            },
+        }
+    };
+    errdefer a.free(bytes);
+    const final = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (!native.sameRetiredFile(initial, final)) return error.SourceFileChanged;
+    return bytes;
+}
 
 fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, file: catalog.RetiredGeneration, secret: []const u8, report: ?*values.DependencyReport) !std.Io.File.Stat {
     const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });

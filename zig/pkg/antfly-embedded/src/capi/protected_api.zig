@@ -239,7 +239,9 @@ fn keyDependencies(root: *h.Handle, name: []const u8, secret: []const u8, out: *
         out.* = .{ .ptr = dependencies.ptr, .len = dependencies.len };
         return;
     }
-    const bytes = switch (try catalog.getProtected(root, name)) {
+    const bytes = if (authority.options.offline_key_inventory)
+        try protected.offlineKeyDependencies(std.heap.c_allocator, root, name, secret)
+    else switch (try catalog.getProtected(root, name)) {
         inline else => |t| try t.keyDependenciesJson(std.heap.c_allocator, secret),
     };
     out.* = .{ .ptr = bytes.ptr, .len = bytes.len };

@@ -2092,6 +2092,18 @@ pub const Table = opaque {
         _ = try self.confirmEnrollmentWithWrapping(operator_secret, .{ .require_digest = digest });
     }
 
+    /// The offline coordinator holds the exclusive embedded handle. Surface
+    /// any outstanding writer error before closing it and bind the next
+    /// read-only observation to the file we actually opened.
+    pub fn inventoryFileStat(self: *Table, operator_secret: []const u8) !std.Io.File.Stat {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (db.openModeCanWrite(s.connection.open_mode)) try s.connection.db.sync(true);
+        return s.connection.backend.native_docstore.?.file.file.stat(s.io);
+    }
+
     /// Reauthenticate the two active wrappers even if their unwrapped data
     /// keys are cached. This evidence describes only the selected generation.
     pub fn keyDependenciesJson(self: *Table, a: A, operator_secret: []const u8) ![]u8 {
@@ -2582,6 +2594,10 @@ pub const ColumnTable = opaque {
 
     pub fn finishReplicaImport(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
         return self.table().finishReplicaImport(destination.table(), source_secret, target_secret, image_digest, expected);
+    }
+
+    pub fn inventoryFileStat(self: *ColumnTable, operator_secret: []const u8) !std.Io.File.Stat {
+        return self.table().inventoryFileStat(operator_secret);
     }
 
     pub fn keyDependenciesJson(self: *ColumnTable, a: A, operator_secret: []const u8) ![]u8 {

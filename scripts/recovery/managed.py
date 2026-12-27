@@ -174,6 +174,7 @@ class StorePin:
         self.identity, self.tables = self._observe(occupied, preview)
         self.predecessor = None
         self.active = None
+        self.active_read_only = False
 
     @staticmethod
     def _generation(path):
@@ -194,10 +195,19 @@ class StorePin:
         # survive and its authenticated dependencies must still match.
         if generation is None or (
             self.active is not None
-            and (self.active[0] != path or self.active[1][:2] != generation[:2])
+            and (
+                self.active[0] != path
+                or self.active[1][:2] != generation[:2]
+                or (self.active_read_only and self.active[1] != generation)
+            )
         ):
             raise ValueError("managed active generation changed during verification")
         self.active = path, generation
+
+    def pin_cold_active(self, table_id, version):
+        """Cold dependency reads never own a writer, including on SDK close."""
+        self.active_read_only = True
+        self.pin_active(table_id, version)
 
     def confirm_active_close(self):
         # Lite can also checkpoint in place on close. Freeze the final
@@ -205,7 +215,11 @@ class StorePin:
         if self.active is not None:
             path, before = self.active
             after = self._generation(path)
-            if after is None or after[:2] != before[:2]:
+            if (
+                after is None
+                or after[:2] != before[:2]
+                or (self.active_read_only and after != before)
+            ):
                 raise ValueError("managed active generation changed during close")
             self.active = path, after
 
@@ -421,13 +435,8 @@ def inspect(
         if path.endswith(b".aflite") and os.path.dirname(path) == table_dir:
             before = generations.pop(path, None)
             after = file_generation(info)
-            # The SDK opens active files in writer mode and can checkpoint
-            # them in place. Retained generations are strictly read-only.
-            if (
-                before is None
-                or before[:2] != after[:2]
-                or (before != after and os.path.basename(path) not in active_files)
-            ):
+            # An offline inventory opens active and retained children read-only.
+            if before != after:
                 raise ValueError("managed generation changed during inspection")
 
     _generation(directory, observe)
@@ -464,11 +473,9 @@ def inspect(
         tables=tables,
         ordinary_tables=ordinary,
     )
-    active_files = {
-        os.fsencode(resource["member"])
-        for _, resource, _ in _components(directory, receipt)
-        if resource["state"] == "active"
-    }
+    # Exhaust the descriptor walk, including its final coverage check.
+    for _ in _components(directory, receipt):
+        pass
     receipt["generation"] = _generation(directory, confirm).digest.hex()
     if generations:
         raise ValueError("managed generation changed during inspection")
