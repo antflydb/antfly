@@ -13971,6 +13971,17 @@ pub const AntflyApiHandler = struct {
     }
 
     pub fn batchWrite(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
+        // The route can expire while resolving the table, offloading the
+        // request or preparing a write. A deadline alone never grants replay.
+        // The writer classifies possible submission and committed visibility
+        // waits separately, before they reach this HTTP boundary.
+        return self.batchWriteWithContext(ctx, table_name) catch |err| switch (err) {
+            error.DeadlineExceeded => textResponse(ctx, 504, "request deadline exceeded"),
+            else => err,
+        };
+    }
+
+    fn batchWriteWithContext(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;

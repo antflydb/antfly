@@ -51665,6 +51665,19 @@ test "api http server routes table batches through the batch commit hook" {
 
     // The same failed barrier has a different contract before dispatch.
     try std.testing.expectEqual(error.PreDecisionReadUnavailable, ApiHttpServer.precommitIntegrityPreparationError(error.ReadUnavailable));
+    writes.commit_error = error.PreDecisionDeadlineExceeded;
+    {
+        var expired = try executeHttpxTestRequest(&server, .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .body = batch_body,
+        });
+        defer expired.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u16, 504), expired.status);
+        try std.testing.expectEqualStrings("request deadline exceeded", expired.body);
+        try std.testing.expect(expired.header("Retry-After") == null);
+    }
     const unknown_causes = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;

@@ -832,16 +832,6 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
         _batch_cluster_docs_when_writable(
             cluster, client, table, inserts={"warm": {"body": "warm"}}
         )
-        assert wait_until(lambda: echo_generator.calls_for("warm"), timeout_s=60)
-
-        release = threading.Event()
-        original_reply = echo_generator.reply
-
-        def blocked_reply(body):
-            assert release.wait(timeout=20), "test did not release the generator"
-            return original_reply(body)
-
-        monkeypatch.setattr(echo_generator, "reply", blocked_reply)
         if cluster.backend == "quepaxa":
             snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
             proposing_nodes = {
@@ -859,6 +849,35 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
             if node not in proposing_nodes
         )
         forwarder_url = cluster.data_api_urls[forwarder]
+
+        def visible(key, statement):
+            observed = client.get(
+                f"{forwarder_url}/tables/{table}/documents/{key}",
+                params={"fields": "_artifacts.brief", "consistency": "read_index"},
+                timeout=10,
+            )
+            if observed.status_code in (503, 504):
+                return False
+            observed.raise_for_status()
+            value = observed.json().get("_artifacts", {}).get("brief", {}).get("value")
+            if isinstance(value, str):
+                value = json.loads(value)
+            return isinstance(value, dict) and value.get("statement") == statement
+
+        # A generator call precedes publication. Finish the warm-up through
+        # this forwarder before blocking the next call and starting its clock.
+        assert wait_until(lambda: visible("warm", "warm"), timeout_s=60), (
+            cluster.debug_logs()
+        )
+        assert echo_generator.calls_for("warm")
+        release = threading.Event()
+        original_reply = echo_generator.reply
+
+        def blocked_reply(body):
+            assert release.wait(timeout=20), "test did not release the generator"
+            return original_reply(body)
+
+        monkeypatch.setattr(echo_generator, "reply", blocked_reply)
         try:
             response = client.post(
                 f"{forwarder_url}/tables/{table}/batch",
@@ -884,21 +903,9 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
         assert row.json()["body"] == "blocked"
 
         # Visibility must converge without a second submission.
-        def visible():
-            observed = client.get(
-                f"{forwarder_url}/tables/{table}/documents/pending",
-                params={"fields": "_artifacts.brief", "consistency": "read_index"},
-                timeout=10,
-            )
-            if observed.status_code in (503, 504):
-                return False
-            observed.raise_for_status()
-            value = observed.json().get("_artifacts", {}).get("brief", {}).get("value")
-            if isinstance(value, str):
-                value = json.loads(value)
-            return isinstance(value, dict) and value.get("statement") == "blocked"
-
-        assert wait_until(visible, timeout_s=60), cluster.debug_logs()
+        assert wait_until(lambda: visible("pending", "blocked"), timeout_s=60), (
+            cluster.debug_logs()
+        )
         assert not echo_generator.errors, echo_generator.errors
 
 
