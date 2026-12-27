@@ -213,48 +213,6 @@ pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, cont
     return coordinator.run(a, context, request);
 }
 
-pub fn startManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_checkpoint_rollout.zig").Start) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try request.validate();
-    try context.ensureActive();
-    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
-    const store = try CatalogSession.readConsistent(service, context);
-    const response = store.storeRootControlJson(a, service.metadata_group_id, .{ .plan_checkpoint_policy = request }) catch |err| switch (err) {
-        error.ReadUnavailable => return error.CheckpointLeaderUnavailable,
-        else => return err,
-    };
-    defer a.free(response);
-    const rollout = @import("managed_checkpoint_rollout.zig");
-    const parsed = try std.json.parseFromSlice(rollout.StartPlan, a, response, .{});
-    defer parsed.deinit();
-    const plan = parsed.value;
-    if (plan.needs_proposal) {
-        const committed = try activateManagedCheckpointPolicy(service, a, context, .{ .begin = plan.result.collecting });
-        a.free(committed);
-    }
-    return std.json.Stringify.valueAlloc(a, plan.result, .{});
-}
-
-pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_checkpoint_rollout.zig").Command) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
-    const store = try CatalogSession.readConsistent(service, context);
-    const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
-    defer a.free(bytes);
-    if (bytes.len > @import("managed_checkpoint_rollout.zig").max_command_bytes) return error.CatalogCommandTooLarge;
-    service.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) service.unlockCatalogMutation();
-    const checked = try store.storeRootControlJson(a, service.metadata_group_id, .{ .preflight_checkpoint_policy = command });
-    a.free(checked);
-    const receipt = try CatalogSession.commitConditional(service, context, .{ .apply_managed_checkpoint_policy = bytes });
-    service.unlockCatalogMutation();
-    locked = false;
-    try CatalogSession.awaitApplied(service, context, receipt);
-    return store.storeRootControlJson(a, service.metadata_group_id, .{ .checkpoint_policy_status = command }) catch return error.MetadataMutationOutcomeUnknown;
-}
-
 pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, cohort: @import("managed_replica_cohort.zig").Cohort) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();

@@ -234,6 +234,8 @@ test {
     _ = @import("metadata/restore_dispatch.zig");
     _ = @import("metadata/catalog_convergence.zig");
     _ = @import("metadata/transition_commit.zig");
+    _ = @import("metadata/catalog_store_root.zig");
+    _ = @import("system_catalog/journaled_mutation.zig");
     // Explicit discovery for the metadata graph/logical contract gate.
     _ = @import("system_catalog/graph_preparation.zig");
     _ = @import("antfly_local_sources").sql_catalog.trigger_preparation;

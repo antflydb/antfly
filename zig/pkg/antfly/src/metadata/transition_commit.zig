@@ -50,8 +50,24 @@ pub fn awaitReceipt(backend: anytype, request: operation.RequestContext, receipt
 /// one new consistent observation within the caller's original deadline.
 /// A matching visible definition alone can never establish this outcome.
 pub fn awaitJournal(backend: anytype, request: operation.RequestContext, proposal: anytype) !void {
+    return awaitEffect(backend, request, proposal, .applied_receipt);
+}
+
+/// Finish a conditional command whose caller can prove the complete, immutable
+/// effect by querying its original identity. This applies to idempotent root
+/// enrollment and acknowledgment as well as request journals. Never infer
+/// success from the presence of a row, or re-enter admission on a lost reply.
+/// Checkpoint approvals additionally require the current roster after apply.
+pub fn awaitEffect(
+    backend: anytype,
+    request: operation.RequestContext,
+    proposal: anytype,
+    comptime proof: enum { applied_receipt, current_authority },
+) !void {
     if (proposal) |receipt| {
-        if (backend.waitForTransitionAppliedWithContext(receipt, request)) |_| return else |_| {}
+        if (backend.waitForTransitionAppliedWithContext(receipt, request)) |_| {
+            if (proof == .applied_receipt) return;
+        } else |_| {}
     } else |err| {
         // Preserve all definite rejections, including pre-admission expiry.
         if (err != error.MetadataMutationOutcomeUnknown) return err;
@@ -72,7 +88,12 @@ pub fn journalResult(
     comptime lookup: anytype,
 ) ![]u8 {
     try awaitJournal(backend, request, proposal);
-    const bytes = lookup(store, alloc, backend.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
+    return requiredResult(store, alloc, backend.metadata_group_id, observation, lookup);
+}
+
+/// Call only after a local apply or a certified observation of the journal.
+pub fn requiredResult(store: anytype, alloc: std.mem.Allocator, group: u64, observation: anytype, comptime lookup: anytype) ![]u8 {
+    const bytes = lookup(store, alloc, group, observation) catch return error.MetadataMutationOutcomeUnknown;
     if (!std.mem.eql(u8, bytes, "null")) return bytes;
     alloc.free(bytes);
     return error.MetadataMutationOutcomeUnknown;

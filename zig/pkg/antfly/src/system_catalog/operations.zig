@@ -21,6 +21,8 @@ const commit_receipt = @import("../metadata/transition_commit.zig");
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const storage = @import("../metadata/storage/apply_store.zig");
 const protocol = @import("../metadata/topology_protocol.zig");
+const ddl_journal = @import("journaled_mutation.zig");
+const roots = @import("../metadata/catalog_store_root.zig");
 const ProofPolicy = @import("../metadata/hybrid_proof.zig").Policy;
 const operation = @import("antfly_local_sources").api_operation;
 const tables_api = @import("../api/tables.zig");
@@ -257,35 +259,16 @@ pub fn mutateSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operati
     }
     if (command.sql_publication_ddl != null) try @import("../metadata/service.zig").ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (command.sql_publication_ddl != null) protocol.sql_publication_capture_version else if (command.sql_subscription_ddl != null) catalog.subscriptionDecoderVersion(command) else if (command.sql_collation_ddl != null) protocol.sql_collation_catalog_version else label_version orelse protocol.sql_catalog_journal_version);
-    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const observation = try catalog.observation(alloc, command);
-    const previous = try store.sqlCatalogOutcome(alloc, svc.metadata_group_id, observation);
-    defer alloc.free(previous);
-    if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-    defer alloc.free(bytes);
-    if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    try preflightPublicationEnrollment(store, alloc, svc.metadata_group_id, command);
-    try context.ensureActive();
-    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-    svc.unlockCatalogMutation();
-    locked = false;
-    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlCatalogOutcome);
-}
-
-pub fn preflightPublicationEnrollment(store: anytype, alloc: std.mem.Allocator, group: u64, command: storage.SystemCatalogCommand) !void {
-    if (command.sql_publication_ddl == null) return;
-    const preview = store.prepareSystemCatalogResult(alloc, group, command) catch |err| switch (err) {
-        // The reducer retains the nonce outcome for a stale catalog cut.
-        error.CatalogGenerationChanged => return,
-        else => return err,
-    };
-    alloc.free(preview);
+    return ddl_journal.submit(
+        svc,
+        alloc,
+        context,
+        readiness,
+        .catalog,
+        command,
+        try catalog.observation(alloc, command),
+        @TypeOf(svc.projectedStore().?.*).sqlCatalogOutcome,
+    );
 }
 
 pub fn mutateSqlNativeIndex(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("native_indexes.zig").Mutation) ![]u8 {
@@ -296,33 +279,16 @@ pub fn mutateSqlNativeIndex(svc: anytype, alloc: std.mem.Allocator, context: ope
     const required = protocol.sql_gin_index_version;
     try @import("../metadata/service.zig").ensureSqlNativeIndexNamespaceCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
-    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const command = routines.command(request);
-    if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
-        alloc.free(preview);
-    } else |err| {
-        // Accepted semantic failures need the same retained nonce outcome as
-        // success. Only invalid envelopes/capability/IO failures stop admission.
-        if (routines.Outcome.fromError(err) == null) return err;
-    }
-    const observation = try routines.observation(alloc, request);
-    const previous = try store.sqlNativeIndexOutcome(alloc, svc.metadata_group_id, observation);
-    defer alloc.free(previous);
-    if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-    defer alloc.free(bytes);
-    if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-    try context.ensureActive();
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    try context.ensureActive();
-    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-    svc.unlockCatalogMutation();
-    locked = false;
-    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlNativeIndexOutcome);
+    return ddl_journal.submit(
+        svc,
+        alloc,
+        context,
+        readiness,
+        .semantic,
+        routines.command(request),
+        try routines.observation(alloc, request),
+        @TypeOf(svc.projectedStore().?.*).sqlNativeIndexOutcome,
+    );
 }
 
 pub fn mutateSqlExtension(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("sql_extensions.zig").Mutation) ![]u8 {
@@ -333,33 +299,16 @@ pub fn mutateSqlExtension(svc: anytype, alloc: std.mem.Allocator, context: opera
     try @import("../metadata/service.zig").ensureSqlExtensionCapabilityWithContext(svc, context);
     const required = protocol.sql_extension_version;
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
-    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const command = routines.command(request);
-    if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
-        alloc.free(preview);
-    } else |err| {
-        // Accepted semantic failures need the same retained nonce outcome as
-        // success. Only invalid envelopes/capability/IO failures stop admission.
-        if (routines.Outcome.fromError(err) == null) return err;
-    }
-    const observation = try routines.observation(alloc, request);
-    const previous = try store.sqlExtensionOutcome(alloc, svc.metadata_group_id, observation);
-    defer alloc.free(previous);
-    if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-    defer alloc.free(bytes);
-    if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-    try context.ensureActive();
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    try context.ensureActive();
-    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-    svc.unlockCatalogMutation();
-    locked = false;
-    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlExtensionOutcome);
+    return ddl_journal.submit(
+        svc,
+        alloc,
+        context,
+        readiness,
+        .semantic,
+        routines.command(request),
+        try routines.observation(alloc, request),
+        @TypeOf(svc.projectedStore().?.*).sqlExtensionOutcome,
+    );
 }
 
 pub fn mutateSqlRoutine(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("routines.zig").Mutation) ![]u8 {
@@ -370,33 +319,16 @@ pub fn mutateSqlRoutine(svc: anytype, alloc: std.mem.Allocator, context: operati
     const required = routines.decoderVersion(request);
     if (required == protocol.sql_trigger_function_version) try @import("../metadata/service.zig").ensureSqlTriggerFunctionCapabilityWithContext(svc, context) else try @import("../metadata/service.zig").ensureSqlRoutineCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
-    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const command = routines.command(request);
-    if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
-        alloc.free(preview);
-    } else |err| {
-        // Accepted semantic failures need the same retained nonce outcome as
-        // success. Only invalid envelopes/capability/IO failures stop admission.
-        if (routines.Outcome.fromError(err) == null) return err;
-    }
-    const observation = try routines.observation(alloc, request);
-    const previous = try store.sqlRoutineOutcome(alloc, svc.metadata_group_id, observation);
-    defer alloc.free(previous);
-    if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-    defer alloc.free(bytes);
-    if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-    try context.ensureActive();
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    try context.ensureActive();
-    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-    svc.unlockCatalogMutation();
-    locked = false;
-    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlRoutineOutcome);
+    return ddl_journal.submit(
+        svc,
+        alloc,
+        context,
+        readiness,
+        .semantic,
+        routines.command(request),
+        try routines.observation(alloc, request),
+        @TypeOf(svc.projectedStore().?.*).sqlRoutineOutcome,
+    );
 }
 
 pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("lock_authority.zig").Request) ![]u8 {
@@ -633,33 +565,16 @@ pub fn mutateSqlAuthorization(svc: anytype, alloc: std.mem.Allocator, context: o
     try request.validate();
     try @import("../metadata/service.zig").ensureSqlAuthorizationCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_authorization_version);
-    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const command = types.command(request);
-    if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
-        alloc.free(preview);
-    } else |err| {
-        // Accepted semantic failures need the same retained nonce outcome as
-        // success. Only invalid envelopes/capability/IO failures stop admission.
-        if (types.outcomes.Outcome.fromError(err) == null) return err;
-    }
-    const observation = try types.observation(alloc, request);
-    const previous = try store.sqlAuthorizationOutcome(alloc, svc.metadata_group_id, observation);
-    defer alloc.free(previous);
-    if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-    defer alloc.free(bytes);
-    if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-    try context.ensureActive();
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    try context.ensureActive();
-    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-    svc.unlockCatalogMutation();
-    locked = false;
-    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlAuthorizationOutcome);
+    return ddl_journal.submit(
+        svc,
+        alloc,
+        context,
+        readiness,
+        .semantic,
+        types.command(request),
+        try types.observation(alloc, request),
+        @TypeOf(svc.projectedStore().?.*).sqlAuthorizationOutcome,
+    );
 }
 
 pub fn mutateSqlType(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("named_types.zig").Mutation) ![]u8 {
@@ -676,33 +591,16 @@ pub fn mutateSqlType(svc: anytype, alloc: std.mem.Allocator, context: operation.
     else
         try @import("../metadata/service.zig").ensureSqlTypeCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (request.operation == .set_domain_not_null) protocol.sql_domain_epoch_version else if (request.operation == .create_domain) protocol.sql_domain_version else if (request.operation == .comment) protocol.sql_type_comment_version else protocol.sql_type_version);
-    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const command = types.command(request);
-    if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
-        alloc.free(preview);
-    } else |err| {
-        // Accepted semantic failures need the same retained nonce outcome as
-        // success. Only invalid envelopes/capability/IO failures stop admission.
-        if (types.Outcome.fromError(err) == null) return err;
-    }
-    const observation = try types.observation(alloc, request);
-    const previous = try store.sqlTypeOutcome(alloc, svc.metadata_group_id, observation);
-    defer alloc.free(previous);
-    if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-    defer alloc.free(bytes);
-    if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-    try context.ensureActive();
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    try context.ensureActive();
-    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-    svc.unlockCatalogMutation();
-    locked = false;
-    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlTypeOutcome);
+    return ddl_journal.submit(
+        svc,
+        alloc,
+        context,
+        readiness,
+        .semantic,
+        types.command(request),
+        try types.observation(alloc, request),
+        @TypeOf(svc.projectedStore().?.*).sqlTypeOutcome,
+    );
 }
 
 pub fn mutateSqlCast(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("casts.zig").Mutation) ![]u8 {
@@ -712,33 +610,16 @@ pub fn mutateSqlCast(svc: anytype, alloc: std.mem.Allocator, context: operation.
     try request.validate();
     try @import("../metadata/service.zig").ensureSqlCastCapabilityWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_cast_version);
-    try @import("../metadata/service.zig").ensureCatalogMutationRead(svc, context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const command = try casts.command(alloc, request);
-    if (store.prepareSystemCatalogResult(alloc, svc.metadata_group_id, command)) |preview| {
-        alloc.free(preview);
-    } else |err| {
-        // Accepted semantic failures need the same retained nonce outcome as
-        // success. Only invalid envelopes/capability/IO failures stop admission.
-        if (casts.Outcome.fromError(err) == null) return err;
-    }
-    const observation = try casts.observation(alloc, request);
-    const previous = try store.sqlCastOutcome(alloc, svc.metadata_group_id, observation);
-    defer alloc.free(previous);
-    if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-    defer alloc.free(bytes);
-    if (bytes.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-    try context.ensureActive();
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    try context.ensureActive();
-    const proposal = @import("../metadata/service.zig").proposeJournaledCatalogWithContext(svc, context, .{ .apply_system_catalog = bytes });
-    svc.unlockCatalogMutation();
-    locked = false;
-    return commit_receipt.journalResult(svc, context, proposal, store, alloc, observation, @TypeOf(store.*).sqlCastOutcome);
+    return ddl_journal.submit(
+        svc,
+        alloc,
+        context,
+        readiness,
+        .semantic,
+        try casts.command(alloc, request),
+        try casts.observation(alloc, request),
+        @TypeOf(svc.projectedStore().?.*).sqlCastOutcome,
+    );
 }
 
 pub fn mutateSqlSequenceCounter(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("sequence_catalog.zig").CounterRequest) ![]u8 {
@@ -1063,110 +944,6 @@ pub fn mutateSqlView(svc: anytype, alloc: std.mem.Allocator, context: operation.
     return result;
 }
 
-// Re-enrollment also advances the proof policy for roots staged during a
-// rolling upgrade. Only a decoder incompatibility permits an older policy.
-fn activateStoreRootProofDecoders(svc: anytype, context: operation.RequestContext) !void {
-    const service = @import("../metadata/service.zig");
-    for (ProofPolicy.enrollment_versions) |version| {
-        service.ensureDurableDecoderActivation(svc, context, version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => continue,
-            else => return err,
-        };
-        return;
-    }
-    // Older membership can still stage a root at pq_store_root_version.
-    // storeRootMutation independently requires that decoder before enrollment.
-}
-
-test "store root enrollment activates the newest supported proof policy" {
-    const Probe = struct {
-        ceiling: u16,
-        unavailable_at: ?u16 = null,
-        attempts: [ProofPolicy.enrollment_versions.len]u16 = @splat(0),
-        count: usize = 0,
-
-        pub fn ensureCatalogDecoderActivation(self: *@This(), _: operation.RequestContext, required: u16) !void {
-            self.attempts[self.count] = required;
-            self.count += 1;
-            if (self.unavailable_at == required) return error.ReadUnavailable;
-            if (required > self.ceiling) return error.TableTopologyProtocolUpgradeRequired;
-        }
-    };
-    const versions = [_]u16{
-        protocol.native_reporter_pq_version,
-        protocol.schema_validation_pq_version,
-        protocol.logical_capture_pq_version,
-        protocol.logical_collection_pq_version,
-        protocol.native_initial_child_version,
-        protocol.fk_generation_pq_version,
-        protocol.index_ack_pq_version,
-        protocol.sql_binding_pq_version,
-        protocol.initial_fk_retirement_pq_version,
-        protocol.managed_file_installation_pq_version,
-        protocol.native_restore_mldsa87_version,
-    };
-    try std.testing.expectEqualSlices(u16, &versions, &ProofPolicy.enrollment_versions);
-    const context: operation.RequestContext = .{ .deadline_ns = 1 };
-    for (versions, 1..) |ceiling, expected| {
-        var probe: Probe = .{ .ceiling = ceiling };
-        try activateStoreRootProofDecoders(&probe, context);
-        try std.testing.expectEqualSlices(u16, versions[0..expected], probe.attempts[0..probe.count]);
-        var unavailable: Probe = .{ .ceiling = ceiling, .unavailable_at = ceiling };
-        try std.testing.expectError(error.ReadUnavailable, activateStoreRootProofDecoders(&unavailable, context));
-        try std.testing.expectEqualSlices(u16, versions[0..expected], unavailable.attempts[0..unavailable.count]);
-    }
-    var staging: Probe = .{ .ceiling = protocol.pq_store_root_version };
-    try activateStoreRootProofDecoders(&staging, context);
-    try std.testing.expectEqualSlices(u16, &versions, staging.attempts[0..staging.count]);
-}
-
-pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
-    const enroll = input == .store_root_enroll;
-    if (enroll and !context.setting_admin) return error.Forbidden;
-    if (!enroll and input != .fk_initial_retirement_ack) return error.InvalidArgument;
-    try context.ensureActive();
-    const replacement = enroll and input.store_root_enroll.replaces_root != null;
-    if (enroll and input.store_root_enroll.mldsa87 == null) return error.InvalidStoreRootEnrollment;
-    const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
-    if (enroll) try activateStoreRootProofDecoders(svc, context);
-    const required = if (hybrid_ack) ProofPolicy.initial_fk_retirement.version() else if (enroll) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(required, if (replacement) protocol.store_root_replacement_version else protocol.store_root_enrollment_version));
-    try svc.ensureLinearizableReadWithContext(context);
-    svc.lockCatalogMutation();
-    var gate_held = true;
-    defer if (gate_held) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const wire = @import("../metadata/fk_initial_retirement_wire.zig");
-    const preflight: wire.Control = if (enroll) .{ .preflight_enrollment = input.store_root_enroll } else .{ .preflight_ack = input.fk_initial_retirement_ack };
-    const checked = try store.storeRootControlJson(alloc, svc.metadata_group_id, preflight);
-    alloc.free(checked);
-    const bytes = if (enroll) try std.json.Stringify.valueAlloc(alloc, input.store_root_enroll, .{}) else try std.json.Stringify.valueAlloc(alloc, input.fk_initial_retirement_ack, .{});
-    defer alloc.free(bytes);
-    const max_bytes: usize = if (enroll) @import("../metadata/store_root_enrollment.zig").max_command_bytes else 8192;
-    if (bytes.len > max_bytes) return error.CatalogCommandTooLarge;
-    const command: storage.TransitionCommand = if (enroll) .{ .apply_store_root_enrollment = bytes } else .{ .ack_initial_fk_retirement = bytes };
-    const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, command);
-    svc.unlockCatalogMutation();
-    gate_held = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const observed: wire.Control = if (replacement)
-        .{ .replacement_status = input.store_root_enroll }
-    else if (enroll)
-        .{ .enrollment_status = input.store_root_enroll.identity }
-    else
-        .{ .ack_status = input.fk_initial_retirement_ack };
-    return store.storeRootControlJson(alloc, svc.metadata_group_id, observed) catch return error.MetadataMutationOutcomeUnknown;
-}
-
-pub fn storeRootPage(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/fk_initial_retirement_wire.zig").SignedPageRequest) ![]u8 {
-    try request.verify();
-    try context.ensureActive();
-    try svc.ensureLinearizableReadWithContext(context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .authorized_page = request });
-}
-
 pub fn readSqlRelationBoot(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_relation_persistence_version);
@@ -1177,24 +954,6 @@ pub fn readSqlRelationBoot(svc: anytype, alloc: std.mem.Allocator, context: oper
         .sql_relation_lifetime_page => |query| store.sqlRelationLifetimesJson(alloc, svc.metadata_group_id, query.selection, query.after, query.limit, query.include_hidden),
         else => error.InvalidArgument,
     };
-}
-
-pub fn storeRootEnrollmentStatus(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, identity: @import("../metadata/store_root_enrollment.zig").Identity) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    try identity.validate();
-    try context.ensureActive();
-    try svc.ensureLinearizableReadWithContext(context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .enrollment_status = identity });
-}
-
-fn storeRootPqPins(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, identities: [2]@import("../metadata/store_root_enrollment.zig").Identity) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
-    for (identities) |identity| try identity.validate();
-    try context.ensureActive();
-    try svc.ensureLinearizableReadWithContext(context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .pq_pins = identities });
 }
 
 pub fn commitNativeRaftReturn(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/native_return_cutover.zig").Command, catalog_floor: u16) ![]u8 {
@@ -3844,11 +3603,11 @@ fn dispatchAtCut(svc: anytype, alloc: std.mem.Allocator, context: operation.Requ
         // a future store-bound transport, but never serve it through this
         // generic operation.
         .fk_initial_retirement_page => error.InitialFkRetirementNotActivated,
-        .store_root_enroll, .fk_initial_retirement_ack => storeRootMutation(svc, alloc, context, input),
-        .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
-        .store_root_pq_pins => |identities| storeRootPqPins(svc, alloc, context, identities),
+        .store_root_enroll, .fk_initial_retirement_ack => roots.storeRootMutation(svc, alloc, context, input),
+        .store_root_enrollment_status => |identity| roots.storeRootEnrollmentStatus(svc, alloc, context, identity),
+        .store_root_pq_pins => |identities| roots.storeRootPqPins(svc, alloc, context, identities),
         .native_raft_return_cutover => |command| commitNativeRaftReturn(svc, alloc, context, command, if (@hasDecl(T, "nativeReturnDecoder")) svc.nativeReturnDecoder() else protocol.native_return_cutover_version),
-        .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
+        .fk_initial_retirement_signed_page => |request| roots.storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
         .sql_catalog_outcome,
         .sql_population_lineage,

@@ -21,6 +21,8 @@ const provisioning = @import("catalog_provisioning.zig");
 const protocol = @import("topology_protocol.zig");
 const Command = @import("storage/mod.zig").TransitionCommand;
 const Request = @import("antfly_local_sources").api_operation.RequestContext;
+const roots = @import("catalog_store_root.zig");
+
 const Handlers = struct {
     pub const advance_managed_table = provisioning.advanceManagedTable;
     pub const reserve_managed_cohort_files = provisioning.reserveManagedCohortFiles;
@@ -44,8 +46,8 @@ const Handlers = struct {
     pub const advance_managed_table_grants = provisioning.advanceManagedTableGrants;
     pub const assemble_managed_replica_cohort = provisioning.assembleManagedReplicaCohort;
     pub const admit_managed_replica_cohort = provisioning.admitManagedReplicaCohort;
-    pub const start_managed_checkpoint_policy = provisioning.startManagedCheckpointPolicy;
-    pub const activate_managed_checkpoint_policy = provisioning.activateManagedCheckpointPolicy;
+    pub const start_managed_checkpoint_policy = roots.startManagedCheckpointPolicy;
+    pub const activate_managed_checkpoint_policy = roots.activateManagedCheckpointPolicy;
 };
 
 pub fn dispatch(session: anytype, a: std.mem.Allocator, request: Request, comptime tag: std.meta.Tag(@import("../system_catalog/server_call.zig").Call), payload: anytype) anyerror![]u8 {

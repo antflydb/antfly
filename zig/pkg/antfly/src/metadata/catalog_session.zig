@@ -23,6 +23,7 @@ const Request = @import("antfly_local_sources").api_operation.RequestContext;
 
 pub const ensureDecoderActivation = service.ensureDurableDecoderActivation;
 pub const commitConditional = service.proposeCatalogWithContext;
+pub const awaitEffect = @import("transition_commit.zig").awaitEffect;
 
 /// Capture the position which commitConditional must validate. Refreshing
 /// between preflight and proposal would detach the check from the mutation.

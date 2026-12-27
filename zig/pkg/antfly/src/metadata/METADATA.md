@@ -72,9 +72,12 @@ Both distributed engines apply ordered commands to the same durable
 4. Exercise the shared behavior on the two hosted profiles. From `zig/` run
    `zig build antfly-catalog-contract-test -Dstrip=true`. The gate runs the
    catalog and data gateway test roots separately. Each must select the
-   declared tests and run without skips. The
-   [paired process tests](../../../../e2e/antfly/test_replication_recovery.py)
-   also check public metadata and gateway requests across quorum restarts.
+   declared tests and run without skips. The storage owner's routed history
+   barrier is covered by `zig build history-resolution-routed-test -Dstrip=true`.
+   For root and receipt changes run
+   `zig build antfly-metadata-proof-policy-test -Dstrip=true` and
+   `zig build antfly-sql-catalog-command-test -Dstrip=true` for the
+   enrollment and cold replay checks.
 
 The ordinary request path needs no new switch in either engine, the gateway
 or startup code. An exhaustive policy and handler are required for every
@@ -82,6 +85,14 @@ call. The [capability binder](catalog_capabilities.zig) checks production
 callbacks at compile time. A gateway enables negotiated features only when
 every configured metadata endpoint supports them. Older peers contribute
 only the released feature mask.
+
+The [paired process tests](../../../../e2e/antfly/test_replication_recovery.py)
+drive public requests through the metadata and data listeners. Each voter
+must answer its own capability request without forwarding. The
+[paired report](../../../../e2e/antfly/replication_matrix.py) records the
+feature mask and routing version range only after a successful teardown.
+It compares the complete advertisements for the same executable and host
+configuration, including any bit added after the original feature set.
 
 [Gateway delivery](../data/remote_catalog_delivery.zig) pins the endpoint
 order and spends one request budget across discovery and delivery.
@@ -206,7 +217,12 @@ three-second admission window. A delayed quorum can use up to three more
 seconds to report the original term and index. Both deadlines honor the
 caller's tighter limit and cancellation. A timeout after possible delivery
 leaves the outcome unknown. Only proof that a voter did not propose the
-write permits a different voter to be tried.
+write permits a different voter to be tried. A managed document batch with
+an uncertain result returns HTTP 409, code `managed_batch_outcome_unknown`
+and `retryable: false`. It also carries the shared `unknown-v1` outcome header.
+The cold recovery test uses unique keys and checks both public and decrypted
+values of every uncertain row after restart. This proof is specific to the
+fixture, which has no concurrent writer for those keys.
 
 The [range progress relay](../data/managed_range_progress.zig) wakes the
 same driver as ordinary data groups on proposal, inbound peer traffic
@@ -245,11 +261,27 @@ Table receipts identify the exact transition and effect, including the
 owner evidence digest. A scope journal also binds the nonce and command
 digest and can carry a durable rejection.
 
+[Store-root control](catalog_store_root.zig) selects the preflight, command
+and confirmation together. After a lost proposal or application reply, it
+can take one fresh read within the original deadline. Enrollment verifies
+the precise root and verifier pins. Replacement also checks the predecessor's
+successor. A signed retirement acknowledgment must already be durable.
+Checkpoint activation rechecks the voter roster even after a successful
+apply. Failure to confirm leaves the outcome unknown.
+
 The [proof decoder](catalog_proof_decoder.zig) identifies generation
 receipts in initial creation, publication, retirement and SQL catalog
 commands. QuePaxa checks the activation against the incarnation and voter
 fingerprint at submission. A parent receipt accepted during retirement
 cannot activate the native child decoder required for initial creation.
+
+[Journaled SQL mutations](../system_catalog/journaled_mutation.zig) check
+the nonce, command digest and incarnation before preparing against the
+current catalog. Catalog DDL, indexes, extensions, routines, grants, types
+and casts share that sequence. A retained rejection survives schema changes
+just like success. The same nonce cannot authorize different input.
+Standalone checks the same receipts under its catalog lock. Only a new
+command triggers local application and a projection refresh.
 
 After an ambiguous submission, recover the exact outcome from the durable
 journal or report it as unknown. [Restore control](../api/restore_job_control.zig)
