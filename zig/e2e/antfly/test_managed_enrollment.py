@@ -544,6 +544,67 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
     ]
 
 
+def _resolve_seed_write(propose, observe, *, rows=1):
+    """Return the original durable decision even if a later proposal replied."""
+    proposal = None
+    ambiguous = False
+
+    def step():
+        nonlocal proposal, ambiguous
+        if proposal is None:
+            proposal = propose()
+            if proposal is None:
+                return None
+        url, reply = proposal
+        decision = observe()
+        if decision is None:
+            return None
+        (state, term, index, outcome), cut = decision
+        if state == 1:
+            assert (term, index, outcome) == (0, 0, 0)
+            # An acknowledged command only needs more reads. For a lost
+            # reply reuse the same operation after one successful read.
+            if reply is None:
+                ambiguous = True
+                proposal = None
+            return None
+        assert state == 4 and term > 0 and 0 < index <= cut
+        assert outcome == (1 if rows else 6)
+        if reply is not None:
+            assert reply["rows_affected"] == rows
+            if ambiguous and reply["index"] > index:
+                assert reply["term"] >= term
+            else:
+                assert (reply["term"], reply["index"]) == (term, index)
+        return url, {"term": term, "index": index, "rows_affected": rows}
+
+    committed = wait_until(step, timeout_s=30, interval_s=0.25)
+    assert committed is not None, "missing committed managed seed receipt"
+    return committed
+
+
+def test_seed_write_recovers_only_an_observed_commit():
+    lost = ("leader", None)
+    original = ("leader", {"term": 3, "index": 9, "rows_affected": 1})
+    replay = ("next", {"term": 4, "index": 10, "rows_affected": 1})
+    unknown = ((1, 0, 0, 0), 8)
+    committed = ((4, 3, 9, 1), 10)
+    for replies, observations in (
+        ([lost], [None, committed]),
+        ([original], [unknown, committed]),
+        ([lost, replay], [unknown, committed]),
+    ):
+        propose = Mock(side_effect=replies)
+        observe = Mock(side_effect=observations)
+        assert _resolve_seed_write(propose, observe) == (replies[-1][0], original[1])
+        assert propose.call_count == len(replies)
+    for rejected in ((2, 0, 0, 0), (3, 0, 0, 0), (4, 3, 9, 6), (4, 3, 11, 1)):
+        with pytest.raises(AssertionError):
+            _resolve_seed_write(lambda: lost, lambda: (rejected, 10))
+    with pytest.raises(AssertionError):
+        _resolve_seed_write(lambda: replay, lambda: committed)
+
+
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     auth_enabled = True
     previous_metadata_index = 2
@@ -762,19 +823,97 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         group = int(route["range"]["group_id"])
         metadata_leader = self.current_metadata_leader()
         snapshot = self.metadata_snapshot(metadata_leader - 1)
-        self.checkpoint_data_leader(group)
+        leader = self.checkpoint_data_leader(group)
         request = {
             "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
             "data_group": str(group),
             "nonce": secrets.token_hex(32),
         }
-        # Managed publication already requires enrolled voters. Activation
-        # now verifies those same roots at the current cohort revision.
-        active = self.wait_for_checkpoint_policy(request)
+        active = self.elect_during_checkpoint_rollout(request, leader)
         assert active["status"] == "active"
         assert active["data_group"] == str(group)
         assert int(active["policy_revision"]) > 0
         return request, active
+
+    def elect_during_checkpoint_rollout(self, request: dict, leader: int) -> dict:
+        import signal
+
+        @contextmanager
+        def pause(voter):
+            # Keep the reporter incarnation, membership and client nonce fixed.
+            # Wait for actual suspension before letting the next phase run.
+            process = self.data_procs[voter - 4]
+            process.send_signal(signal.SIGSTOP)
+            try:
+                status = wait_until(
+                    lambda: os.waitpid(process.pid, os.WUNTRACED | os.WNOHANG)[1],
+                    timeout_s=5,
+                    interval_s=0.05,
+                )
+                assert status and os.WIFSTOPPED(status), (voter, status)
+                yield
+            finally:
+                process.send_signal(signal.SIGCONT)
+
+        def collecting(expected_leader):
+            def observe():
+                # Only this exact request can observe or resume its pending cut.
+                # An uncertain POST must not start a replacement rollout.
+                try:
+                    response = self.request_checkpoint_rollout(request)
+                except (requests.Timeout, requests.ConnectionError):
+                    return None
+                if response is None or response.status_code == 503:
+                    return None
+                assert response.status_code == 202, (
+                    response.status_code,
+                    response.text,
+                )
+                cut = response.json()
+                assert cut["status"] == "collecting", cut
+                assert cut["data_group"] == request["data_group"], cut
+                assert int(cut["leader"]) == expected_leader, cut
+                return int(cut["leader_term"])
+
+            term = wait_until(observe, timeout_s=30, interval_s=0.25)
+            assert term and term > 0, self.debug_logs()
+            return term
+
+        def approved(offset, voter):
+            with self.cohort_tls_log.open("rb") as stream:
+                stream.seek(offset)
+                return any(
+                    f" peer{voter - 4}~ ".encode() in line
+                    and b'"POST /raft/v2/managed-cohort/checkpoint-activation ' in line
+                    and line.split()[5] == b"200"
+                    for line in stream
+                )
+
+        # Approval collection walks ascending node IDs and requires every
+        # voter. Gate the last remote voter until another one has signed,
+        # then suspend the leader before returning the held voter to service.
+        group = int(request["data_group"])
+        first, last = sorted(set(self.data_node_ids) - {leader})
+        with ExitStack() as election:
+            with pause(last):
+                offset = self.cohort_tls_log.stat().st_size
+                term = collecting(leader)
+                assert wait_until(
+                    lambda: approved(offset, first), timeout_s=30, interval_s=0.25
+                ), self.debug_logs()
+                election.enter_context(pause(leader))
+            successor = self.checkpoint_data_leader(
+                group, offline=leader, after_term=term
+            )
+            offset = self.cohort_tls_log.stat().st_size
+            assert collecting(successor) > term, self.debug_logs()
+
+        active = self.wait_for_checkpoint_policy(request)
+        # The previous leader must now return its own remote approval.
+        assert wait_until(
+            lambda: approved(offset, leader), timeout_s=15, interval_s=0.25
+        ), self.debug_logs()
+        return active
 
     def request_checkpoint_rollout(self, request: dict) -> requests.Response | None:
         leader = self.metadata_leader_id_once(request_timeout_s=1)
@@ -986,6 +1125,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             operation=None,
             operation_lookup=tracked_lookup,
             zero_rows=False,
+            replay=False,
         ):
             request = {
                 "lookup": lookup,
@@ -1020,6 +1160,18 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     assert outcome == "not-proposed-v1"
                     assert response.text == "InvalidCatalogMutation"
                     return url
+                if (
+                    response.status_code == 504
+                    and outcome == "unknown-v1"
+                    and response.text == "ManagedWriteOutcomeUnknown"
+                ):
+                    # Negative probes have immutable failing preconditions.
+                    # Explicit replays already have a verified receipt. Both
+                    # still need a committed reply, never an assumed result.
+                    if expected_conflict or replay:
+                        continue
+                    assert operation is not None
+                    return url, None
                 if expected_conflict:
                     assert response.status_code == 409, response.text
                     assert outcome == "committed-v1"
@@ -1059,10 +1211,26 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 return (state, term, index, outcome), cut
             return None
 
-        committed = wait_until(write, timeout_s=20, interval_s=0.25)
-        assert committed is not None, self.debug_logs()
-        url, receipt = committed
-        assert receipt["term"] > 0 and receipt["index"] > 0
+        def submit(op, target, *, zero_rows=False):
+            return _resolve_seed_write(
+                lambda: write(
+                    operation=op, operation_lookup=target, zero_rows=zero_rows
+                ),
+                lambda: observe(op, target),
+                rows=0 if zero_rows else 1,
+            )
+
+        seed = {
+            "observed_index": 0,
+            "principal": list(secrets.token_bytes(16)),
+            "id": list(secrets.token_bytes(16)),
+            "intent_digest": list(hashlib.sha256(b"enrollment seed insert").digest()),
+        }
+        before = wait_until(lambda: observe(seed, lookup), timeout_s=20)
+        assert before is not None and before[0] == (1, 0, 0, 0), self.debug_logs()
+        seed["observed_index"] = before[1]
+        url, receipt = submit(seed, lookup)
+        assert receipt["index"] > before[1]
         assert wait_until(
             lambda: write(expected_conflict="UniqueConstraintViolation"), timeout_s=20
         ), self.debug_logs()
@@ -1091,10 +1259,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         operation["observed_index"] = observed[1]
         initialized = wait_until(lambda: observe(operation), timeout_s=20)
         assert initialized is not None and initialized[0] == (1, 0, 0, 0)
-        tracked = wait_until(lambda: write(operation=operation), timeout_s=20)
-        assert tracked is not None, self.debug_logs()
+        tracked = submit(operation, tracked_lookup)
         # The retry uses the original absence predicate after that row exists.
-        repeated = wait_until(lambda: write(operation=operation), timeout_s=20)
+        repeated = wait_until(
+            lambda: write(operation=operation, replay=True), timeout_s=20
+        )
         assert repeated is not None, self.debug_logs()
         assert repeated[1]["index"] > tracked[1]["index"] > receipt["index"]
         different = {
@@ -1116,22 +1285,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "id": list(secrets.token_bytes(16)),
             "intent_digest": list(hashlib.sha256(b"enrollment absent delete").digest()),
         }
-        zero = wait_until(
-            lambda: write(
-                operation=missing, operation_lookup=absent_lookup, zero_rows=True
-            ),
-            timeout_s=20,
-        )
-        assert zero is not None and zero[1]["rows_affected"] == 0, self.debug_logs()
+        zero = submit(missing, absent_lookup, zero_rows=True)
         arrival = {**operation, "id": list(secrets.token_bytes(16))}
-        appeared = wait_until(
-            lambda: write(operation=arrival, operation_lookup=absent_lookup),
-            timeout_s=20,
-        )
-        assert appeared is not None and appeared[1]["rows_affected"] == 1
+        submit(arrival, absent_lookup)
         replay = wait_until(
             lambda: write(
-                operation=missing, operation_lookup=absent_lookup, zero_rows=True
+                operation=missing,
+                operation_lookup=absent_lookup,
+                zero_rows=True,
+                replay=True,
             ),
             timeout_s=20,
         )
@@ -1163,6 +1325,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 == route["grant_authority"]["write_role"]
             )
             route = fresh
+            seeded = wait_until(lambda: observe(seed, lookup), timeout_s=20)
+            assert seeded is not None and seeded[0] == (
+                4,
+                receipt["term"],
+                receipt["index"],
+                1,
+            ), self.debug_logs()
             committed = wait_until(lambda: observe(operation), timeout_s=20)
             assert committed is not None and committed[0] == (
                 4,
@@ -1779,7 +1948,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         result = session.get(document, timeout=5)
                     except (requests.Timeout, requests.ConnectionError):
                         return None
-                    if result.status_code == 503:
+                    if result.status_code in (503, 504):
                         return None
                     result.raise_for_status()
                     assert result.status_code == 200
@@ -4221,8 +4390,19 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                     return None
                 if response.status_code in (503, 504):
                     return None
-                if action == "execute" and response.status_code == 409:
-                    if response.json().get("code") == "40003":
+                if (
+                    action == "execute"
+                    and ticket is not None
+                    and expected == 200
+                    and response.status_code in (400, 409)
+                ):
+                    # The coordinator may hit its pre-proposal deadline or
+                    # lose the outcome after submission. Only retry the
+                    # unchanged ticket. Never infer success from a timeout.
+                    if (response.status_code, response.json().get("code")) in (
+                        (400, "57014"),
+                        (409, "40003"),
+                    ):
                         return None
                 return response
 
@@ -4671,41 +4851,36 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 verify_http_prepared_retry()
                 verify_pgwire_retry()
 
-            assert (
-                writer_conn.execute(
-                    pg_update, (12, "pgwire-visit"), prepare=True
-                ).statusmessage
-                == "UPDATE 1"
-            )
             pg_readback = (
                 "SELECT visits, notes FROM enrolled_records WHERE _id = 'pgwire-visit'"
             )
+            if checkpoint_compaction:
+                # Prove the original insert survived recovery before overwriting it.
+                assert select(reader_conn, pg_readback).fetchall() == [(9, notes)]
+
+            def mutate(statement, params, tag):
+                if checkpoint_compaction:
+                    # Bind the operation before proposing it. A bare UPDATE or
+                    # DELETE returning 40003 cannot safely be replayed.
+                    _verified_managed_write(writer_conn, statement, params, tag=tag)
+                else:
+                    cursor = writer_conn.execute(statement, params, prepare=True)
+                    assert cursor.statusmessage == tag
+
+            mutate(pg_update, (12, "pgwire-visit"), "UPDATE 1")
             assert select(reader_conn, pg_readback).fetchall() == [(12, notes)]
             replacement = notes + b"\xfe"
-            assert (
-                writer_conn.execute(
-                    "UPDATE enrolled_records SET notes = %s WHERE _id = %s",
-                    (replacement, "pgwire-visit"),
-                    prepare=True,
-                ).statusmessage
-                == "UPDATE 1"
+            mutate(
+                "UPDATE enrolled_records SET notes = %s WHERE _id = %s",
+                (replacement, "pgwire-visit"),
+                "UPDATE 1",
             )
             assert select(reader_conn, pg_readback).fetchall() == [(12, replacement)]
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(writer_conn, pg_readback)
             pg_delete = "DELETE FROM enrolled_records WHERE _id = %s"
-            assert (
-                writer_conn.execute(
-                    pg_delete, ("pgwire-visit",), prepare=True
-                ).statusmessage
-                == "DELETE 1"
-            )
-            assert (
-                writer_conn.execute(
-                    pg_delete, ("pgwire-visit",), prepare=True
-                ).statusmessage
-                == "DELETE 0"
-            )
+            mutate(pg_delete, ("pgwire-visit",), "DELETE 1")
+            mutate(pg_delete, ("pgwire-visit",), "DELETE 0")
             assert select(reader_conn, pg_readback).fetchall() == []
             wildcard = select(
                 reader_conn, "SELECT * FROM enrolled_records WHERE _id = 'visit-1'"
@@ -4713,11 +4888,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             fields = [column.name for column in wildcard.description]
             assert "notes" not in fields
             assert wildcard.fetchone()[fields.index("visits")] == 7
-            with pytest.raises(psycopg.errors.UndefinedColumn):
-                select(
-                    reader_conn,
-                    "SELECT encode(notes, 'hex') FROM enrolled_records WHERE _id = 'visit-1'",
-                )
+            encoded_query = "SELECT encode(notes, 'hex') FROM enrolled_records WHERE _id = 'visit-1'"
+            assert select(reader_conn, encoded_query, prepare=True).fetchall() == [
+                (notes.hex(),)
+            ]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(writer_conn, encoded_query, prepare=True)
             point_select = "SELECT visits FROM enrolled_records WHERE _id = 'visit-1'"
             assert select(reader_conn, point_select + " AND visits > 6").fetchall() == [
                 (7,)
@@ -4753,6 +4929,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             with connect(origin, writer, password) as successor_writer:
                 _verified_managed_write(successor_writer, pg_update, (8, "visit-1"))
             assert select(reader_conn, public_query).fetchall() == [(8,)]
+            assert select(reader_conn, encoded_query, prepare=True).fetchall() == [
+                (notes.hex(),)
+            ]
             assert select(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
@@ -4784,6 +4963,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, private_query, prepare=True)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, encoded_query, prepare=True)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, prepared_query, ("visit-1",), prepare=True)
     else:
         document_notes = "protected-note-" + secrets.token_hex(12)
@@ -4799,7 +4980,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         )
         notes = document_notes.encode()
 
-    secrets_to_scan = [notes, base64.b64encode(notes)]
+    secrets_to_scan = [notes, base64.b64encode(notes), notes.hex().encode()]
     if multiple_fields:
         diagnosis_bytes = diagnosis.encode()
         secrets_to_scan.extend([diagnosis_bytes, base64.b64encode(diagnosis_bytes)])
@@ -6555,6 +6736,9 @@ def test_clustered_relational_column_replacement(
             try:
                 return reads.execute(readback, (row_key,), prepare=True).fetchall()
             except (
+                # The first SELECT can exhaust its own read deadline while
+                # the voters elect a leader. Mutations are never retried here.
+                psycopg.errors.QueryCanceled,
                 psycopg.errors.TooManyConnections,
                 psycopg.errors.StatementCompletionUnknown,
             ):
@@ -6610,8 +6794,14 @@ def test_clustered_relational_column_replacement(
 
 
 def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
-    """Require a durable one-row receipt even if pgwire loses the completion tag."""
+    """Require the expected durable outcome even if pgwire loses the completion tag."""
     psycopg = pytest.importorskip("psycopg")
+    expected_outcome = {
+        "INSERT 0 1": "applied",
+        "UPDATE 1": "applied",
+        "DELETE 1": "applied",
+        "DELETE 0": "no_match",
+    }[tag]
 
     attempts = {"PREPARE": 0, "EXECUTE": 0, "OBSERVE": 0}
     retryable = ambiguous = unknown = 0
@@ -6654,7 +6844,10 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
         if not observe_first:
             try:
                 assert command(f"EXECUTE '{ticket}'").statusmessage == tag
-            except psycopg.errors.StatementCompletionUnknown:
+            except (
+                psycopg.errors.StatementCompletionUnknown,
+                psycopg.errors.QueryCanceled,
+            ):
                 # Observe before resubmitting. Never mint a fresh ticket or
                 # replay the bare statement after an ambiguous completion.
                 ambiguous += 1
@@ -6666,7 +6859,8 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
             unknown += 1
             observe_first = acknowledged
             return None
-        assert result["state"] == "committed" and result["outcome"] == "applied", result
+        assert result["state"] == "committed", result
+        assert result["outcome"] == expected_outcome, result
         assert int(result["term"]) > 0 and int(result["index"]) > 0
         return int(result["index"])
 
@@ -6679,21 +6873,35 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
 
 
 @pytest.mark.parametrize(
-    "statement,params,tag",
+    "statement,params,tag,outcome",
     [
         (
             "UPDATE range_records SET visits = %s WHERE _id = %s",
             (5, "z-upper"),
             "UPDATE 1",
+            "applied",
+        ),
+        (
+            "DELETE FROM enrolled_records WHERE _id = %s",
+            ("pgwire-visit",),
+            "DELETE 1",
+            "applied",
+        ),
+        (
+            "DELETE FROM enrolled_records WHERE _id = %s",
+            ("pgwire-visit",),
+            "DELETE 0",
+            "no_match",
         ),
         (
             "INSERT INTO enrolled_records (_id, visits, notes) VALUES (%s, %s, %s)",
             ("checkpoint-after-restore", 31, b"notes"),
             "INSERT 0 1",
+            "applied",
         ),
     ],
 )
-def test_managed_update_ticket_recovery(statement, params, tag):
+def test_managed_update_ticket_recovery(statement, params, tag, outcome):
     """Script lost replies and terminal outcomes independently of election timing."""
     psycopg = pytest.importorskip("psycopg")
 
@@ -6722,14 +6930,18 @@ def test_managed_update_ticket_recovery(statement, params, tag):
     acknowledged = ("EXECUTE 'original'", Mock(statusmessage=tag))
     observe = "OBSERVE 'original'"
     unknown = (observe, receipt("unknown"))
-    applied = (observe, receipt("committed", outcome="applied", term="3", index="7"))
-    run([prepare, lost, applied])
-    run([prepare, lost, unknown, acknowledged, applied])
-    run([prepare, acknowledged, unknown, applied])
+    committed = (observe, receipt("committed", outcome=outcome, term="3", index="7"))
+    run([prepare, lost, committed])
+    run([prepare, lost, unknown, acknowledged, committed])
+    deadline = ("EXECUTE 'original'", psycopg.errors.QueryCanceled())
+    run([prepare, deadline, committed])
+    run([prepare, deadline, unknown, acknowledged, committed])
+    run([prepare, acknowledged, unknown, committed])
+    mismatch = "applied" if outcome == "no_match" else "no_match"
     for rejected in (
         receipt("expired"),
         receipt("intent_conflict"),
-        receipt("committed", outcome="no_match", term="3", index="7"),
+        receipt("committed", outcome=mismatch, term="3", index="7"),
     ):
         run([prepare, lost, (observe, rejected)], AssertionError)
     run(
@@ -7476,16 +7688,34 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchone()
 
+        # Two unmatched labels contribute SQL NULL scores. The remaining
+        # scores interpolate to 10, tie for mode, and sort as 9 and -11
+        # under the private branch. No label satisfies the final filter.
+        ordered_projection = (
+            "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY "
+            "CASE WHEN l.notes = %s THEN n.score ELSE -n.score END DESC), "
+            "percentile_cont(0.5) WITHIN GROUP (ORDER BY n.score), "
+            "mode() WITHIN GROUP (ORDER BY n.score) "
+            "FILTER (WHERE l.notes IS NOT NULL), "
+            "percentile_disc(0.5) WITHIN GROUP (ORDER BY n.score) "
+            "FILTER (WHERE l.notes IS NOT NULL), "
+            "percentile_cont(0.5) WITHIN GROUP (ORDER BY n.score) "
+            "FILTER (WHERE l.notes IS NULL) "
+        )
+        expected_percentiles = ((9, 10.0, 9, 9, None), (20, 701, 20, 20, 701))
+
+        def ordered_result(cursor):
+            return cursor.fetchone(), tuple(col.type_code for col in cursor.description)
+
         def mixed_percentiles():
-            return reads.execute(
-                "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY "
-                "CASE WHEN l.notes = %s THEN n.score ELSE 1 END DESC), "
-                "mode() WITHIN GROUP (ORDER BY n.score) "
-                "FILTER (WHERE l.notes IS NOT NULL) FROM range_native n "
-                "JOIN range_labels l ON n.id = l._id",
-                (label_marker,),
-                prepare=True,
-            ).fetchone()
+            return ordered_result(
+                reads.execute(
+                    ordered_projection + "FROM range_labels l LEFT JOIN range_native n "
+                    "ON n.id = l._id WHERE l.visits > 0",
+                    (label_marker,),
+                    prepare=True,
+                )
+            )
 
         def protected_ordered_text():
             # Both output IDs are public. One private column determines
@@ -8149,6 +8379,19 @@ def test_clustered_managed_relational_range_reads(
                 ).fetchone() == (True,)
             if oracle:
                 with oracle() as reference:
+                    # Use surrogate label values so no managed plaintext
+                    # is copied to the PostgreSQL aggregate fixture.
+                    reference_result = ordered_result(
+                        reference.execute(
+                            ordered_projection
+                            + "FROM (VALUES ('0-lower', 'a'::bytea), ('z-upper', 'b'), "
+                            "('label-only', 'c'), ('y-duplicate', 'a')) AS l(_id, notes) "
+                            "LEFT JOIN (VALUES ('0-lower', 9::bigint), ('z-upper', 11)) "
+                            "AS n(id, score) ON n.id = l._id",
+                            (b"a",),
+                        )
+                    )
+                    assert reference_result == expected_percentiles
                     reference.execute("CREATE EXTENSION pgcrypto")
                     assert reference.execute(
                         "SELECT pgp_pub_decrypt_bytea(%s,%s)",
@@ -8183,7 +8426,7 @@ def test_clustered_managed_relational_range_reads(
             assert protected_ordered_text() == ("z-upper/0-lower",)
             assert protected_percentile() == (3.0,)
             assert read_mixed(mixed_ordered_scores) == ([11, 9],)
-            assert read_mixed(mixed_percentiles) == (9, 9)
+            assert read_mixed(mixed_percentiles) == expected_percentiles
             assert protected_text_part() == [
                 ("second",),
                 ("first-second",),
@@ -9448,7 +9691,7 @@ def test_clustered_managed_relational_range_reads(
                 query()
         assert read_after_election(mixed_predicate_order) == [(11,), (9,)]
         assert read_after_election(mixed_ordered_scores) == ([11, 9],)
-        assert read_after_election(mixed_percentiles) == (9, 9)
+        assert read_after_election(mixed_percentiles) == expected_percentiles
         assert shadowed_order() == [(9,), (15,), (13,), (42,)]
         assert read_after_election(mixed_boolean_filter) == [(9,)]
         assert branch_residual() == [("0-lower",), ("z-upper",)]
