@@ -2265,3 +2265,27 @@ and reopened before and after cleanup, then counted zero receipts for
 the target and three each for two neighboring groups. This covers the
 transaction and persistence boundaries. Live quorum changes still need
 cluster qualification.
+
+### Rewrap, retained LEANN graphs and checkpoint protocol versions
+
+- At `5e89e6a53f`, both managed lifecycle CLIs accept an operation of
+  `rewrap`. Supply the table, scope (`file` or `field`), replacement
+  `key_id`, `expected_file_id`, active `version` (null for the original
+  unsuffixed file), `file_envelope_sha256` and `field_envelope_sha256`
+  from the inspected source. Every member must use the same scope.
+  File rewrap can be cancelled before publication. Its predecessor remains
+  a separate dependency until recovery and retirement checks succeed.
+  Using embedded library `09083e75f644`, 304 lifecycle tests and four
+  additional publication cases passed, plus three retained inventory cases.
+  Local two-store tests covered a lost reply and process death.
+- At `7159ebc118` native LEANN capture checks the opened or published
+  graph's file identity, length and modification time. Backup hard links
+  are allowed. The macOS arm64 stripped baseline Debug LEANN suite passed
+  all 42 tests. Clustered graph replacement remains open.
+- At `d9666b850e` the offline verifier checks the private topology record
+  against the highest required managed checkpoint or group proof version.
+  The prior fixture accepted a managed floor with no activation. The new
+  stripped baseline Debug fixture on macOS arm64 passed all 12 offline
+  cases, including the two released directory upgrades. The managed Raft
+  proof target passed 52 tests. These tests cover offline admission and
+  preserve enrollment-only recovery. They do not measure live failover.
