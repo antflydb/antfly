@@ -20,6 +20,7 @@
 const std = @import("std");
 const record = @import("secret_record.zig");
 const contract = @import("secret_contract.zig");
+const wal = @import("../storage/lsm_backend/wal_cipher.zig");
 
 pub const basename = "directory.key";
 const scope = "antfly/directory-primary-key/v1";
@@ -128,32 +129,66 @@ pub fn unlock(managed: Managed, encoded: []const u8, dependency: *record.KeyDepe
     return .{ .index_format = format, .required_wal_cipher = required, .store_id = payload[0..16].*, .key = payload[16..][0..32].* };
 }
 
+/// An owned public receipt for one authenticated envelope. Its identity
+/// survives closure and rewrap of the writer. It carries no key material.
+pub const Inventory = struct {
+    dependency: record.KeyDependency,
+    size_bytes: usize,
+    digest: [32]u8,
+    marker_digest: [32]u8,
+    store_id: [16]u8,
+    index_format: IndexFormat,
+    required_wal_cipher: ?WalCipher,
+
+    pub fn capture(a: std.mem.Allocator, dependency: record.KeyDependency, encoded: []const u8, parent: *const wal.Protection) !Inventory {
+        if (!parent.managed or parent.runs == null) return error.LsmDirectoryKeyRequired;
+        // This is an expected value, not evidence of a child's presence.
+        // Recovery must compare the marker in the same physical tree.
+        var journal = try wal.IndexLsmScope.change_journal.deriveEnrolled(parent, wal.IndexLsmScope.journal_name);
+        defer journal.deinit();
+        var result = Inventory{
+            .size_bytes = encoded.len,
+            .digest = undefined,
+            .marker_digest = undefined,
+            .store_id = parent.scope_id,
+            .index_format = parent.index_format,
+            .required_wal_cipher = parent.required_write_suite,
+            .dependency = try dependency.dupe(a),
+        };
+        std.crypto.hash.sha2.Sha256.hash(encoded, &result.digest, .{});
+        std.crypto.hash.sha2.Sha256.hash(&journal.runMarker(), &result.marker_digest, .{});
+        return result;
+    }
+
+    pub fn deinit(self: *Inventory, a: std.mem.Allocator) void {
+        self.dependency.free(a);
+        self.* = undefined;
+    }
+
+    pub fn jsonStringify(self: Inventory, stream: anytype) @TypeOf(stream.*).Error!void {
+        return self.dependency.writeReport(stream, .directory, .{
+            .expected_inherited_journal_marker_sha256 = std.fmt.bytesToHex(self.marker_digest, .lower)[0..],
+            .format = "directory_key",
+            .size_bytes = self.size_bytes,
+            .sha256 = std.fmt.bytesToHex(self.digest, .lower)[0..],
+            .store_id = std.fmt.bytesToHex(self.store_id, .lower)[0..],
+            .index_format = @tagName(self.index_format),
+            .required_wal_cipher = if (self.required_wal_cipher) |suite| suite.name() else null,
+        }, .{});
+    }
+};
+
 /// Describe the exact retained envelope after authenticating its material
 /// against the owner from the independent retention catalog.
 pub fn verifyRetainedEnvelopeJson(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) ![]u8 {
     var view: record.KeyDependency = undefined;
     var material = try unlock(managed, encoded, &view);
     defer material.deinit();
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
-    // This is an expected value, not evidence of the child's presence.
-    // Recovery must compare the actual marker in the same physical tree.
-    const wal = @import("../storage/lsm_backend/wal_cipher.zig");
     var parent = wal.Protection.initForManaged(managed.io, &material);
     defer parent.deinit();
-    var journal = try wal.IndexLsmScope.change_journal.deriveEnrolled(&parent, wal.IndexLsmScope.journal_name);
-    defer journal.deinit();
-    var marker_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(&journal.runMarker(), &marker_digest, .{});
-    return view.reportJson(alloc, .directory, .{
-        .expected_inherited_journal_marker_sha256 = std.fmt.bytesToHex(marker_digest, .lower)[0..],
-        .format = "directory_key",
-        .size_bytes = encoded.len,
-        .sha256 = std.fmt.bytesToHex(digest, .lower)[0..],
-        .store_id = std.fmt.bytesToHex(material.store_id, .lower)[0..],
-        .index_format = @tagName(material.index_format),
-        .required_wal_cipher = if (material.required_wal_cipher) |suite| suite.name() else null,
-    }, .{});
+    var inventory = try Inventory.capture(alloc, view, encoded, &parent);
+    defer inventory.deinit(alloc);
+    return std.json.Stringify.valueAlloc(alloc, inventory, .{});
 }
 
 test "managed directory key binds the owner and preserves store identity across key retirement" {

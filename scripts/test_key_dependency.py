@@ -574,7 +574,13 @@ def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
     for path in writers:
         text = path.read_text()
         formats.update(re.findall(r'"(directory_[a-z_]+)"', text))
-        assert ".reportJson(" in text
+        if path == embedded / "common/directory_key.zig":
+            # The stopped verifier and the mounted journal use the same
+            # typed receipt. Both must use the directory role.
+            assert "Inventory.capture(alloc, view, encoded, &parent)" in text
+            assert "self.dependency.writeReport(stream, .directory," in text
+        else:
+            assert ".reportJson(" in text
         assert ".wrapping_key_id =" not in text
     preflight = (embedded / "storage/lite/backup_preflight.zig").read_text()
     projections = re.findall(

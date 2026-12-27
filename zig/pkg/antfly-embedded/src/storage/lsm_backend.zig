@@ -2298,6 +2298,18 @@ pub const Backend = struct {
         return self.current_directory_key;
     }
 
+    /// Mount and rewrap authenticate the exact envelope before publishing
+    /// this pointer. Capture it under the same lock as checkpoint readers
+    /// so a rewrap cannot mix identities or invalidate a returned receipt.
+    pub fn directoryKeyInventory(self: *Backend, a: Allocator) !directory_key.Inventory {
+        const locked = runtime_mod.lockBackend(Backend, self);
+        defer runtime_mod.unlockBackend(Backend, self, locked);
+        const encoded = self.directory_key_envelope orelse return error.LsmDirectoryKeyRequired;
+        const protection = self.owned_directory_protection orelse return error.LsmDirectoryKeyRequired;
+        const view = try @import("../common/secret_record.zig").decode(encoded);
+        return directory_key.Inventory.capture(a, .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher }, encoded, protection);
+    }
+
     pub fn releaseDirectoryKey(self: *Backend) void {
         if (self.directory_key_envelope) |bytes| self.allocator.free(bytes);
         if (self.owned_directory_protection) |scope| {
@@ -13012,7 +13024,22 @@ fn implementationTests() type {
                 defer a.free(raw);
                 try std.testing.expect(std.mem.indexOf(u8, raw, "row in an encrypted run") == null);
                 try std.testing.expectError(error.LsmRootWriterAlreadyOpen, Backend.rewrapClosedDirectoryKey(a, root, opts.directory_key.?, new.provider()));
+                var previous = try db.directoryKeyInventory(a);
+                defer previous.deinit(a);
                 try db.rewrapDirectoryKey(new.provider());
+                var updated = try db.directoryKeyInventory(a);
+                defer updated.deinit(a);
+                try std.testing.expectEqualStrings("a", previous.dependency.key_id);
+                try std.testing.expectEqualStrings("b", updated.dependency.key_id);
+                try std.testing.expectEqualStrings("table-784", updated.dependency.identity.key);
+                try std.testing.expectEqual(previous.store_id, updated.store_id);
+                try std.testing.expectEqual(previous.marker_digest, updated.marker_digest);
+                try std.testing.expect(!std.mem.eql(u8, &previous.digest, &updated.digest));
+                const source = try directory_key.verifyRetainedEnvelopeJson(a, opts.directory_key.?, before);
+                defer a.free(source);
+                const captured = try std.json.Stringify.valueAlloc(a, previous, .{});
+                defer a.free(captured);
+                try std.testing.expectEqualStrings(source, captured);
                 try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
                 try std.testing.expect(!std.mem.eql(u8, before, db.directory_key_envelope.?));
                 const after = try db.storage.?.readFileAlloc(a, run, 1024 * 1024);
