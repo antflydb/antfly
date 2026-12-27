@@ -1560,6 +1560,10 @@ def match_local_artifact(item, row):
             raise ValueError("invalid retained selection phase")
     elif fmt == "auth_seed":
         fields = ("generation",)
+        if ("topology_sha256" in item) != ("topology_sha256" in row):
+            raise ValueError("missing or unexpected standby topology binding")
+        if "topology_sha256" in item:
+            fields += ("size_bytes", "topology_sha256")
     elif fmt == LAKE_CACHE_FORMAT:
         fields = ("owner",)
     elif fmt in ARTIFACT_ROOTS:

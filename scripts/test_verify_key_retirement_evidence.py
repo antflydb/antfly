@@ -12344,11 +12344,12 @@ def test_mounted_inventory_requires_a_verifier_for_every_retained_format(tmp_pat
 
     for fmt in RETAINED_FORMATS:
         pins = evidence.SnapshotPaths()
-        pins.register(
-            tmp_path,
-            dict(format=fmt, path="copy", envelope="key", sha256="ab" * 32),
-            dict(wrappers=[]),
-        )
+        item = dict(format=fmt, path="copy", envelope="key", sha256="ab" * 32)
+        if fmt == "auth_seed":
+            item["generation"] = "ha-1"
+        pins.register(tmp_path, item, dict(wrappers=[]))
+        if fmt == "auth_seed":
+            assert pins.auth_seeds == {tmp_path / "copy": "ha-1"}
         assert fmt == "directory_key" or any(
             (pins.checkpoints, pins.payloads, pins.trees)
         ), fmt
@@ -18819,7 +18820,16 @@ def test_tenant_reads_exact_preflight_generation(
 
 
 @pytest.mark.parametrize(
-    "fault", [None, "generation", "descriptor", "missing_inventory"]
+    "fault",
+    [
+        None,
+        "generation",
+        "descriptor",
+        "missing_inventory",
+        "topology",
+        "omitted_topology",
+        "size",
+    ],
 )
 def test_standby_auth_retirement_requires_pinned_generation(
     backup_plan, tmp_path, fault
@@ -18830,14 +18840,17 @@ def test_standby_auth_retirement_requires_pinned_generation(
         id="standby", report="standby.json", inventory="standby.inventory.json"
     )
     entry["scope"] = {"directory_envelope_roots": [], "repository_roots": []}
-    item = dict(ref="seed", format="auth_seed", generation="ha-1")
+    item = dict(
+        ref="seed", format="auth_seed", generation="ha-1", topology_sha256="8f" * 32
+    )
+    seed = tmp_path.resolve() / "generations/ha-1/content/auth/auth-seed.afe"
     inventory = tmp_path / entry["inventory"]
     digest = "71" * 32
     inventory.write_text(
         json.dumps(
             {
                 "version": 1,
-                "copies": [dict(**item, path="auth-seed.afe", sha256=digest)],
+                "copies": [dict(**item, path=str(seed), sha256=digest, size_bytes=256)],
             }
         )
     )
@@ -18854,6 +18867,12 @@ def test_standby_auth_retirement_requires_pinned_generation(
     )
     if fault == "generation":
         row["generation"] = "ha-2"
+    elif fault == "topology":
+        row["topology_sha256"] = "ab" * 32
+    elif fault == "omitted_topology":
+        del row["topology_sha256"]
+    elif fault == "size":
+        row["size_bytes"] += 1
     if fault != "descriptor":
         row["key_dependency"] = dict(
             version=1,

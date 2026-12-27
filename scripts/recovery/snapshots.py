@@ -24,6 +24,7 @@ from collections import Counter, OrderedDict
 from itertools import chain
 from pathlib import Path
 
+from recovery.standby_inventory import credential_member
 from recovery.archives import repository_member_digest
 from recovery.index_controls import (
     WAL_CONTROLS,
@@ -464,6 +465,7 @@ class SnapshotPaths:
         self.envelopes = {}
         self.payloads = {}
         self.namespaces = {}
+        self.auth_seeds = {}
         self.voter_wals = {}
         self.raft_snapshots = {}
         self.vectors = VectorInventory()
@@ -498,6 +500,7 @@ class SnapshotPaths:
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
             (self.trees, inventory.trees),
+            (self.auth_seeds, inventory.auth_seeds),
             (self.voter_wals, inventory.voter_wals),
             (self.raft_snapshots, inventory.raft_snapshots),
             (self.namespaces, inventory.namespaces),
@@ -703,6 +706,18 @@ class SnapshotPaths:
                 (wrapper["content_sha256"] for wrapper in audit["wrappers"]),
             )
         elif item["format"] in PAYLOAD_FILES or item["format"] == "lake_cache_key":
+            if item["format"] == "auth_seed":
+                if (
+                    self.auth_seeds.setdefault(path, item["generation"])
+                    != item["generation"]
+                ):
+                    raise ValueError("conflicting mounted standby generations")
+                if "topology_sha256" in item:
+                    topology = path.parent.parent / "TOPOLOGY.json"
+                    digest = item["topology_sha256"]
+                    if self.payloads.setdefault(topology, digest) != digest:
+                        raise ValueError("conflicting mounted standby topology")
+                    self.paths.add(topology)
             if item["format"] == "lake_cache_key":
                 path = path / "encrypted-v1" / "lake-range.key"
             digest = item["sha256"]
@@ -922,6 +937,10 @@ def verify_mounted_files(
             and observed[parent][0] != generation[0]
         ):
             raise ValueError("restored snapshot crosses filesystem boundary")
+        if credential_member(path) and (
+            path.name == "auth-seed.json" or path not in inventory.auth_seeds
+        ):
+            raise ValueError("unlisted mounted standby credentials")
         if parent in inventory.namespaces:
             digest = repository_member_digest(path, info)
             if digest and digest not in inventory.namespaces[parent]:

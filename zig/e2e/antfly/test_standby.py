@@ -2454,25 +2454,19 @@ def _audit_auth_seed(binary, root, seed, generation):
     assert not seed.with_suffix(".json").exists()
     digest = hashlib.sha256(wire).hexdigest()
     inventory = root / "seed-inventory.json"
-    inventory.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "copies": [
-                    {
-                        "path": str(seed),
-                        "format": "auth_seed",
-                        "ref": "ha",
-                        "generation": generation,
-                        "sha256": digest,
-                    }
-                ],
-            }
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    verifier = scripts / "verify_retained_backup_keys.py"
+    assert seed.parents[3].name == "generations"
+    inventory.write_bytes(
+        subprocess.check_output(
+            [sys.executable, "-m", "recovery.standby_inventory", seed.parents[4]],
+            cwd=scripts,
+            timeout=30,
         )
     )
-    verifier = (
-        Path(__file__).resolve().parents[3] / "scripts/verify_retained_backup_keys.py"
-    )
+    (item,) = json.loads(inventory.read_bytes())["copies"]
+    assert item["path"] == str(seed)
+    assert item["sha256"] == digest
     command = [
         sys.executable,
         verifier,
@@ -2489,6 +2483,7 @@ def _audit_auth_seed(binary, root, seed, generation):
     assert result.returncode == 1, (result.stdout, result.stderr)
     (row,) = json.loads(result.stdout)["copies"]
     assert row["status"] == "requires_key"
+    assert row["topology_sha256"] == item["topology_sha256"]
     assert row["generation"] == generation
     assert (
         row["key_dependency"]["member"]
@@ -2502,10 +2497,26 @@ def test_standby_auth_seed_offline_retirement(tmp_path):
     if not binary:
         pytest.skip("requires antfly-storage-contract-bin")
     ring = _auth_ring(tmp_path, "seed")
-    seed = tmp_path / "fixture.afe"
+    content = tmp_path.resolve() / "capture/generations/auth-seed-1/content"
+    seed = content / "auth/auth-seed.afe"
+    seed.parent.mkdir(parents=True)
     seed.write_bytes(
         subprocess.check_output(
             [binary, "storage", "fixture-auth-seed", ring], timeout=30
+        )
+    )
+    (content / "TOPOLOGY.json").write_text(
+        json.dumps(
+            dict(
+                format_version=4,
+                generation="auth-seed-1",
+                auth_enabled=True,
+                auth_artifact=dict(
+                    path="auth/auth-seed.afe",
+                    size_bytes=seed.stat().st_size,
+                    sha256=hashlib.sha256(seed.read_bytes()).hexdigest(),
+                ),
+            )
         )
     )
     _audit_auth_seed(binary, tmp_path, seed, "auth-seed-1")

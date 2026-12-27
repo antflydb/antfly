@@ -31,6 +31,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from recovery.standby_inventory import credential_member
 from recovery.artifact_roots import RootVerificationError, authenticate_artifact_root
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
@@ -1500,6 +1501,12 @@ def verify(copy, args, verified_sources, blob_reports=None):
                     or report["size_bytes"] != initial.st_size
                 ):
                     raise ValueError("standby auth seed differs from inventory")
+                if "topology_sha256" in copy:
+                    if copy["size_bytes"] != initial.st_size:
+                        raise ValueError(
+                            "standby seed size differs from pinned capture"
+                        )
+                    compaction["topology_sha256"] = copy["topology_sha256"]
                 compaction.update(
                     generation=copy["generation"], payload_bytes=report["payload_bytes"]
                 )
@@ -1786,6 +1793,17 @@ def reconcile_directory_envelopes(
             continue
         envelopes, required, generations, snapshot_files = snapshot
         members = scopes[root]
+        seed_paths = {
+            Path(os.path.abspath(inventory_dir / item["path"]))
+            for item in members
+            if item["format"] == "auth_seed"
+        }
+        if any(
+            credential_member(p) and (p.name == "auth-seed.json" or p not in seed_paths)
+            for p in generations
+        ):
+            report.update(status="unverified", reason="unlisted_standby_credentials")
+            continue
         receipts = [by_ref[item["ref"]] for item in members]
         try:
             spool_inventory = (

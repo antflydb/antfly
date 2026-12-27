@@ -22,6 +22,7 @@ import stat
 from pathlib import Path
 
 from recovery.authority import open_pinned, read_bytes
+from recovery.standby_inventory import credential_member, validate_captures
 from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import (
     WORKFLOW_ROLES,
@@ -771,6 +772,7 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
         raise ValueError(
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
+    validate_captures(copies, mount_pins)
     validate_auth_mounts(copies, key_descriptors, mount_pins)
     rosters = manifest.get("standalone_workflows", [])
     validate_workflow_inventory(rosters, copies)
@@ -1219,6 +1221,7 @@ def directory_envelope_members(
                     # Auth migrations can publish to an operator-selected name.
                     # Pin WAL markers even outside canonical replica paths.
                     or item.name == "wal.protection"
+                    or credential_member(member)
                     or primary_spool_member(member)
                     or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")

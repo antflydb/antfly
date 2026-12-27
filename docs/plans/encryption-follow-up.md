@@ -2065,3 +2065,32 @@ locally and in a fleet plan, and rejected a modified identity, staged
 sibling and omitted current WAL control. The workflow upgrade passed the
 same checks using the shared collector. Retained standby seeds are
 separate inventory entries.
+
+### Standby capture inventory
+
+Run the following from the repository root against a quiescent native
+capture tree. Keep the inventory and report outside the scanned root.
+The keyring path is for an authorized recovery provider.
+
+```sh
+(cd scripts && python3 -m recovery.standby_inventory "$CAPTURE_ROOT") > seeds.json
+python3 scripts/verify_retained_backup_keys.py seeds.json \
+  --antfly "$ANTFLY_BIN" --auth-seed-keyring "$SEED_KEYRING" \
+  --require-key-descriptors --retiring-key "$PREVIOUS_KEY_ID" > seed-audit.json
+```
+
+Use an absolute capture root containing `generations/<generation>/content`.
+Discovery reads each bounded topology and records the encrypted stream's
+path, length, digest and generation alongside the topology digest.
+Review and pin the inventory separately. Discovery alone does not
+authenticate any stream. The verifier repeats discovery, pins the directories
+and files through the audit, and verifies each stream through EOF. A retained
+sibling missing from the inventory, an in-progress capture or an unexpected
+plaintext credential file prevents clearance. Generations explicitly
+without auth contribute no key when their auth directory is absent.
+
+Include the inventory digest in the fleet plan. Mounted recovery checks
+cover both the topology and encrypted credential file. A detached encrypted
+copy outside the capture layout can be audited individually by generation
+and digest. Such a copy cannot establish completeness for a capture root.
+Operators still need to identify every retained volume and external copy.
