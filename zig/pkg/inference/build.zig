@@ -1813,6 +1813,7 @@ pub fn build(b: *std.Build) void {
         .{ "glide-cuda", "GLiDE CUDA", 8, "Run focused GLiDE CUDA qualification and operator regressions" },
         .{ "decider-cuda", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
         .{ "decider-metal", "Decider Metal", 12, "Check Perplexity Decider on Metal against an upstream text fixture" },
+        .{ "lightonocr3", "LightOnOCR3", 12, "Check the LightOnOCR-3 tower, reader and plan paths (build with install-test-lightonocr3, run under the GPU lock)" },
     }) |suite| {
         const cuda_tests = b.addTest(.{
             .name = suite[0] ++ "-tests",
@@ -1821,6 +1822,8 @@ pub fn build(b: *std.Build) void {
                 &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" }
             else if (std.mem.eql(u8, suite[0], "decider-metal"))
                 &.{ suite[1], "Metal packed depthwise gated delta" }
+            else if (std.mem.eql(u8, suite[0], "lightonocr3"))
+                &.{ suite[1], "Qwen3-VL", "media residency Qwen3 VL", "plan compute", "a plan segment", "PlannedBatch", "Qwen 3.5 decode RoPE" }
             else
                 &.{suite[1]},
             .root_module = b.createModule(.{
