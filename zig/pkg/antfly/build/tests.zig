@@ -282,6 +282,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "cold mapped vector blocks validate every shard before admission",
             "enrolled vector WAL protects sealed and active vectors",
             "vector block rebuild fence survives encrypted",
+            "vector block startup recognizes only its own unpublished files",
+            "vector generation startup alone discards a crashed builder spool",
+            "storage.posting startup preserves live controls and removes only unpublished siblings",
+            "source vector payloads writable startup reclaims abandoned temporary outputs",
             "enrolled source vector payloads reopen encrypted",
             "db context sources evaluate antfly filter trees with storage row filters",
         }),
@@ -2196,6 +2200,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable archive accepts long history with a bounded decoded working set",
             "portable archive schema scratch authenticates ciphertext and record positions",
             "portable export inventory seals physical blocks and bounds tag overhead",
+            "encrypted portable AFB2 chunks share one logical object allocation",
             "encrypted positional portable restore reads released AFB1 and AFB2 generations",
             "portable complete image validation reports legacy canonical map gaps",
             "identity validation accepts missing canonical rows but rejects conflicts",
@@ -3814,6 +3819,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-inference-gateway-test", "Run named inference gateway contract tests").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, gateway_tests, gateway_filters).step);
     const artifact_http_filters = &.{
         "api managed workflow storage",
+        "api agent jobs delegate only rebuildable credentials and stop when they are revoked",
         "external lake native released filesystem objects migrate",
         "api http server join partition worker tracks matched right ids",
         "query builder runtime preflight injects mandatory row filter",

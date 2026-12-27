@@ -1168,6 +1168,8 @@ class HybridProofPolicy(unittest.TestCase):
             server + "data/managed_learner.zig": [
                 ("exerciseReplacement", ")", 2, 2),
                 ("exercise", ")", 2, 3),
+                # Reopen under a new reporter before rotating the file.
+                ("exercise", "request", 2, 1),
                 ("seed", "proof", 3, 1),
             ],
             server + "data/storage/managed_decoder_lineage.zig": [
@@ -1307,6 +1309,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("exerciseManagedCheckpointArchive", "ticket", 2, 1),
                 ("exerciseManagedCheckpointArchive", "evidence", 3, 1),
                 ("exerciseManagedCheckpointArchive", "bootstrap", 2, 1),
+                ("exerciseManagedCheckpointArchive", "root", 2, 1),
                 ("runManagedHiddenTableRecovery", "principal_authority", 6, 11),
                 ("seedCheckpointCohortForTest", "proof", 3, 1),
                 ("testInitialFkHiddenPlacement", "SignedPageRequest", 6, 2),
@@ -2135,6 +2138,39 @@ class HybridProofPolicy(unittest.TestCase):
                 offset = flow.index(step, offset) + len(step)
         self.assertNotIn(".systemCatalog(", endpoint)
         self.assertNotIn(".change_managed_checkpoint", endpoint)
+
+    def test_checkpoint_voter_recovery_requires_the_original_signed_slot(self):
+        src = ROOT / "antfly/src"
+        client = (src / "metadata/managed_checkpoint_client.zig").read_text()
+        resolve = function_flow(client, "observeOwnerWrite")
+        self.assertIn("submit(source,a,context,&.{.inspect=", resolve)
+        self.assertIn("std.meta.eql(read.live.?,live)", resolve)
+        self.assertIn("std.meta.eql(receipt.recipient,expected)", resolve)
+        self.assertIn("std.meta.eql(receipt.evidence_sha256,digest)", resolve)
+        self.assertIn("tryrequireObserved(result,ref,command,digest)", resolve)
+        self.assertNotIn(".systemCatalog(", resolve)
+        runtime = (src / "data/runtime.zig").read_text()
+        write = function_flow(runtime, "recordManagedSuccessor")
+        self.assertIn("error.MetadataMutationOutcomeUnknown=>", write)
+        self.assertIn(".observeOwnerWrite(", write)
+        self.assertEqual(write.count(".changeManagedCheckpoint("), 1)
+
+    def test_renewed_installations_keep_historical_proof_and_rotation_checks(self):
+        src = ROOT / "antfly/src"
+        files = (src / "metadata/managed_table_file.zig").read_text()
+        check = function_flow(files, "requireRetainedInstallation")
+        self.assertIn("tryold.verifyEnrollment(public)", check)
+        self.assertIn("trycurrent.verifyEnrollment(public)", check)
+        self.assertIn("tryself.requireSnapshotRetainsRotation(prior.*)", check)
+        for path, name in (
+            ("metadata/managed_successor_archive.zig", "requireOriginal"),
+            ("metadata/managed_successor_archive.zig", "requireArchivedFile"),
+            ("metadata/managed_checkpoint_handoff.zig", "open"),
+            ("data/managed_replica.zig", "requirePublished"),
+        ):
+            with self.subTest(path=path, name=name):
+                flow = function_flow((src / path).read_text(), name)
+                self.assertIn(".requireRetainedInstallation(", flow)
 
     def test_checkpoint_owner_only_accepts_scoped_authenticated_local_actions(self):
         src = ROOT / "antfly/src"
@@ -4480,6 +4516,40 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(
             "if(retrieval_agent.isReadPolicyError(err))returnerr;", researchers
         )
+
+    def test_agent_events_responses_and_checkpoints_keep_admitted_authority(self):
+        api = ROOT / "antfly/src/api"
+        retrieval = (api / "retrieval_agent.zig").read_text()
+        research = (api / "research_agent.zig").read_text()
+        jobs = (api / "research_jobs.zig").read_text()
+        event = function_flow(retrieval, "emitValue")
+        before, after = event.split("self.emit_json_fn(")
+        self.assertIn("tryauthorization.check();", before)
+        self.assertIn("tryauthorization.check();", after)
+        self.assertIn(
+            ".authorization=runner.authorization,",
+            function_flow(retrieval, "executeLowered"),
+        )
+        self.assertIn(
+            "encodeAgentResult(alloc,live.authorization,format,result)",
+            function_flow(retrieval, "finishAgentResult"),
+        )
+        self.assertIn(
+            ".authorization=authorization,", function_flow(retrieval, "encodeSse")
+        )
+        release = function_flow(retrieval, "releaseResponse")
+        self.assertIn("errdeferalloc.free(response.body);", release)
+        self.assertIn("tryself.authorization.check();", release)
+        dispatch = function_flow(retrieval, "executeInternal")
+        self.assertIn("returnrunner.releaseResponse(alloc,response);", dispatch)
+        stream = function_flow(research, "execute")
+        self.assertIn("if(retrieval_agent.isReadPolicyError(err))returnerr;", stream)
+        self.assertEqual(stream.count("query_runner.releaseResponse("), 2)
+        for name in ("advanceClaimed", "advanceRetrievalClaimed"):
+            with self.subTest(name=name):
+                flow = function_flow(jobs, name)
+                self.assertIn(".forRelease(query_runner)", flow)
+        self.assertIn("runner.authorization.check()", function_flow(jobs, "forRelease"))
 
     def test_agent_tool_dispatch_rechecks_live_authorization(self):
         api = ROOT / "antfly/src/api"
