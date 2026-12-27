@@ -1817,6 +1817,7 @@ class PdfOcrE2EServer:
         self.generator_text = "FOOTER"
         self.generator_finish_reason = "stop"
         self.whole_page_text: str | None = None
+        self.reported_reader_model: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
@@ -2121,7 +2122,8 @@ class PdfOcrE2EServer:
                         "object": "list",
                         "data": data,
                         **document,
-                        "model": payload.get("model", "e2e-reader"),
+                        "model": outer.reported_reader_model
+                        or payload.get("model", "e2e-reader"),
                         "usage": {
                             "prompt_tokens": 1,
                             "completion_tokens": max(1, len(data)),

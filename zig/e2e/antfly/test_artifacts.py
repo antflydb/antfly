@@ -496,8 +496,17 @@ def _region_window_pdf(
         if hidden_layer:
             # The PDF carries an invisible searchable layer over a scan.
             # Native extraction succeeds without verifying its transcription.
+            # Use a native-renderable scan. A compatibility renderer warning
+            # would prevent even a valid independent reading from qualifying.
+            image_ref = 4 + 2 * pages + len(images)
+            resources += f" /XObject << /Scan {image_ref} 0 R >>"
+            images.append(
+                b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 "
+                b"/ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\n"
+                b"stream\n\xff\xcc\xee\xff\nendstream"
+            )
             grid = (
-                "q 201 0 0 180 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 /F /AHx ID ffcceeff> EI Q "
+                "q 201 0 0 180 0 0 cm /Scan Do Q "
                 "BT /F1 7 Tf 3 Tr 10 164 Td "
                 "(Message about the annual business meeting) Tj 0 -12 Td "
                 "(Please confirm the conference room reservation) Tj 0 -12 Td "
@@ -1491,7 +1500,7 @@ def test_pdf_failed_grounding_keeps_plain_alternate_private(
     assert [c["text"] for c in frame["candidates"]] == [server.whole_page_text]
 
 
-def _rotation_reader_config(server):
+def _rotation_reader_config(server, *, grounding=False):
     artifact = _document_units_asset_enrichment()
     model = "antflydb/Florence-2-base"
     server.whole_page_text = "Open weekdays from nine until five\nAB12345678"
@@ -1504,8 +1513,79 @@ def _rotation_reader_config(server):
             "api_url": server.reader_api_url,
         },
     }
+    if grounding:
+        artifact["producer_json"]["config"]["ocr"].update(
+            content_aware=True, prompt="grounding"
+        )
     artifact["producer_json"] = json.dumps(artifact["producer_json"])
     return artifact, model
+
+
+@pytest.mark.parametrize("wrong_model", [False, True])
+def test_pdf_corroboration_requires_the_requested_reader(
+    stateful_api, pdf_ocr_e2e_server, wrong_model
+):
+    api, server = stateful_api, pdf_ocr_e2e_server
+    artifact, model = _rotation_reader_config(server, grounding=True)
+    table = f"pdf_corroboration_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    api.put(
+        _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/enrichment", artifact
+    )
+    lines = [
+        "Message about the annual business meeting",
+        "Please confirm the conference room reservation",
+        "before sending invitations to the team.",
+        "AB12345678",
+    ]
+    server.whole_page_text = "\n".join(
+        f"![text](0,{i * 180},990,{i * 180 + 160}) {line}"
+        for i, line in enumerate(lines)
+    )
+    if wrong_model:
+        server.reported_reader_model = model + "@" + "b" * 40
+    pdf = _region_window_pdf(1, footer=lines[-1], hidden_layer=True)
+    api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "scan.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    assert wait_until(lambda: _manifest_ready(api, table, "pdf"), timeout_s=60)
+    response = api.post(
+        f"/tables/{table}/query",
+        {
+            "order_by": [{"field": "_hierarchy.position", "desc": False}],
+            "fields": ["text", "provenance"],
+            "hierarchy": {
+                "children": {
+                    "level": "unit",
+                    "artifact": DOCUMENT_UNITS_ARTIFACT,
+                    "parent": {"level": "source", "id": "pdf"},
+                }
+            },
+            "limit": 1,
+        },
+    )
+    page = response["responses"][0]["hits"]["hits"][0]["_source"]
+    p = page["provenance"]
+    assert page["text"].splitlines() == lines and not p["ocr_used"]
+    assert server.stats()["png_requests"] == 1
+    proof = json.loads(p["ocr_output_quality"]).get("embedded_text_proof")
+    if wrong_model:
+        assert proof is None
+        assert "unverified_text_layer" in p["quality"]["reasons"]
+        assert p["tasks"]["ocr"] == "partial"
+    else:
+        assert proof["reader"] == model + "@" + "a" * 40
+        assert p["quality"]["status"] == "accepted"
+        assert p["tasks"]["ocr"] == "completed"
 
 
 def _rotation_reader(stateful_api, pdf_ocr_e2e_server):

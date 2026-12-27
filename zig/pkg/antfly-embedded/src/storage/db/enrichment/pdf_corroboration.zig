@@ -16,6 +16,7 @@
 const std = @import("std");
 const doc = @import("document_extraction.zig");
 const registry = @import("asset_producer.zig");
+const readers = @import("antfly_readers");
 
 pub const trigger = "unverified_text_layer";
 
@@ -65,6 +66,8 @@ const LeafRegions = struct {
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const Region = struct {
             status: Complete = .{},
+            origin: []const u8 = "transcription",
+            findings: [0][]const u8 = .{},
             completion: Complete = .{},
             confidence: ?CheckedConfidence = null,
             validated: bool = false,
@@ -78,7 +81,7 @@ const LeafRegions = struct {
         if (try source.next() != .array_begin) return error.UnexpectedToken;
         while (try source.peekNextTokenType() != .array_end) {
             const item = try std.json.innerParse(Region, a, source, options);
-            if (item.validated or item.warning != null or item.extraction_warning != null or
+            if (!std.mem.eql(u8, item.origin, "transcription") or item.validated or item.warning != null or item.extraction_warning != null or
                 item.base_reader_attribution != null or item.reader_attribution != null) return error.UnexpectedToken;
         }
         _ = try source.next();
@@ -102,7 +105,8 @@ fn credibleLeaf(value: std.json.ObjectMap) bool {
     for ([_][]const u8{ "warning", "extraction_warning", "reader_attribution", "base_reader_attribution" }) |name| {
         if (value.get(name)) |v| if (v != .null) return false;
     }
-    for ([_][]const u8{ "reader_evidence", "children" }) |name| {
+    if (value.get("origin")) |v| if (v != .string or !std.mem.eql(u8, v.string, "transcription")) return false;
+    for ([_][]const u8{ "reader_evidence", "children", "findings" }) |name| {
         if (value.get(name)) |v| if (v != .array or v.array.items.len != 0) return false;
     }
     if (value.get("validated")) |v| if (v != .bool or v.bool) return false;
@@ -114,6 +118,7 @@ fn credibleLeaf(value: std.json.ObjectMap) bool {
 // agree and must not attribute any range to a different or unknown reader.
 pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference: []const u8, text: []const u8) !bool {
     if (!result.contains("completion") or !credibleLeaf(result)) return false;
+    if (result.get("model")) |v| if (v != .null and (v != .string or !readers.imageModelMatches(reference, v.string))) return false;
     if (result.get("regions")) |regions| {
         if (regions != .array) return false;
         for (regions.array.items) |region| if (region != .object or !credibleLeaf(region.object)) return false;
@@ -124,8 +129,14 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     const Reader = struct { model: []const u8, revision: []const u8, revision_source: []const u8 };
     const Frame = struct {
         text: []const u8,
-        status: Complete,
+        // Legacy image results omit status. The enclosing result must
+        // explicitly be complete and any reported status must agree.
+        status: Complete = .{},
         completion: Complete = .{},
+        origin: []const u8 = "transcription",
+        findings: [0][]const u8 = .{},
+        response_model_mismatch: bool = false,
+        model: ?[]const u8 = null,
         validated: bool = false,
         children: [0]struct {} = .{},
         confidence: ?CheckedConfidence = null,
@@ -143,6 +154,8 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     defer parsed.deinit();
     const frame = parsed.value;
     if (frame.warning != null or frame.extraction_warning != null or frame.validated or !std.mem.eql(u8, frame.text, text) or frame.base_reader_attribution != null) return false;
+    if (frame.response_model_mismatch or !std.mem.eql(u8, frame.origin, "transcription")) return false;
+    if (frame.model) |alias| if (!readers.imageModelMatches(reference, alias)) return false;
     const reader = frame.reader_attribution orelse return true;
     const name = if (std.mem.startsWith(u8, reference, "hf:")) reference[3..] else reference;
     const split = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
@@ -298,6 +311,11 @@ test "content aware OCR rejects ambiguous and conflicting reader identity" {
         prefix ++ "\"warning\":\"partial\"}",
         prefix ++ "\"validated\":true}",
         prefix ++ "\"children\":[{}]}",
+        prefix ++ "\"response_model_mismatch\":true}",
+        prefix ++ "\"origin\":\"interpretation\"}",
+        prefix ++ "\"regions\":[{\"origin\":\"estimated\"}]}",
+        prefix ++ "\"findings\":[\"partial_content\"]}",
+        prefix ++ "\"model\":\"org/other\"}",
         prefix ++ "\"completion\":\"length\"}",
         prefix ++ "\"regions\":[{\"status\":\"truncated\"}]}",
         "{}",
@@ -318,6 +336,8 @@ test "content aware OCR refuses weak and composite standalone regions with or wi
     const model = "org/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const cases = [_][]const u8{
         "{\"confidence\":0.70,\"children\":[]}",
+        "{\"origin\":\"derived\"}",
+        "{\"findings\":[\"not_a_transcription\"]}",
         "{\"confidence\":0.699}",
         "{\"confidence\":1.2}",
         "{\"confidence\":\"0.98\"}",
@@ -362,6 +382,8 @@ test "content aware OCR checks confidence inside the serialized reader document 
         try envelope.put(a, "document_json", .{ .string = raw });
         try std.testing.expectEqual(case.ok, try completeRead(a, envelope, model, "literal"));
     }
+    try envelope.put(a, "document_json", .{ .string = "{\"text\":\"literal\",\"model\":\"hf:org/reader\",\"origin\":\"transcription\",\"confidence\":0.93}" });
+    try std.testing.expect(try completeRead(a, envelope, model, "literal"));
     try envelope.put(a, "document_json", .null);
     try envelope.put(a, "confidence", .{ .integer = 0 });
     try std.testing.expect(!try completeRead(a, envelope, model, "literal"));
