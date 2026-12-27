@@ -7840,7 +7840,15 @@ pub const NativeGenerationPipeline = struct {
         plain.drain(&self.cb);
         try plain.plan.setPipelined(false);
 
-        const verified = try planned_speculation.round(plain.plan, &self.cb, allocator, &self.gpt_config, &planned.assistant, &plain.cache, token_ids[start], start, count, planned.activation, self.gpt_config.suppressTokenIds());
+        // The verify writes rows start..start+count: account them first, as
+        // the paged views read through the sequence's token count, and give
+        // back the rejected ones after.
+        const preappend = count > 0 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_SPECULATION_PREAPPEND", true);
+        if (preappend) try decode_state.appendGeneratedTokens(count);
+        const verified = planned_speculation.round(plain.plan, &self.cb, allocator, &self.gpt_config, &planned.assistant, &plain.cache, token_ids[start], start, count, planned.activation, self.gpt_config.suppressTokenIds()) catch |err| {
+            if (preappend) decode_state.truncateTokens(count) catch platform.inference_process_supervisor.restartWorker();
+            return err;
+        };
         self.cb.free(planned.activation);
         planned.activation = verified.activation;
         for (0..count) |i| token_ids[seq_len.* + i] = verified.drafts[i];
@@ -7849,7 +7857,13 @@ pub const NativeGenerationPipeline = struct {
         const result = try self.acceptVerifiedDraftTokenChoicesGreedy(token_ids, seq_len.*, verified.drafts[0..count], verified.choices[0 .. count + 1], &round_penalties, true, config);
         if (!result.hit_eos and result.matched_drafts != verified.matched) return error.InvalidSpeculativeState;
 
-        if (result.accepted > 0) try decode_state.appendGeneratedTokens(result.accepted);
+        const accounted: usize = if (preappend) count else 0;
+        if (result.accepted > accounted) {
+            try decode_state.appendGeneratedTokens(result.accepted - accounted);
+        } else if (result.accepted < accounted) {
+            try decode_state.truncateTokens(accounted - result.accepted);
+        }
+        if (decode_state.total_tokens != seq_len.* + result.accepted) return error.InvalidSpeculativeState;
         plain.cache.positions = seq_len.* + result.accepted - 1;
         const round_start = seq_len.*;
         seq_len.* += result.accepted;
