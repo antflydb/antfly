@@ -52,7 +52,7 @@ const Copy = struct {
     root: []const u8,
     transfer: union(enum) {
         objects: struct { origin: Objects.Origin, destination: *const Objects },
-        spool: struct { source: *const Fs, destination: *const Fs, identity: [68]u8 },
+        spool: struct { source: *const Fs, destination: *const Fs, identity: ?[68]u8 },
     },
     scratch: []u8,
 
@@ -83,7 +83,8 @@ const Copy = struct {
                 },
                 .spool => |spool| blk: {
                     if (std.mem.eql(u8, path, ".upload-inventory/.spool-identity-v1")) {
-                        try out.writePositionalAll(io, &spool.identity, 0);
+                        const identity = spool.identity orelse return error.InvalidArtifactInventory;
+                        try out.writePositionalAll(io, &identity, 0);
                         break :blk true;
                     }
                     var encoded: [175]u8 = undefined;
@@ -140,7 +141,15 @@ fn scan(a: A, io: Io, root: []const u8, limit: u64, copy: ?Copy) !Digest {
     return digest;
 }
 
-pub fn run(a: A, io: Io, source: []const u8, origin: Source, spool_pin: ?Digest, output: []const u8, keyring: []const u8, limit: u64) ![]u8 {
+pub const Target = union(enum) { objects, spool: Digest, documents: [64]u8 };
+
+pub fn run(a: A, io: Io, source: []const u8, origin: Source, target: Target, output: []const u8, keyring: []const u8, limit: u64) ![]u8 {
+    const layout: audit.Layout = switch (target) {
+        .objects => .objects,
+        .spool => .spool,
+        .documents => |owner| .{ .documents = owner },
+    };
+    const spool_pin = if (target == .spool) target.spool else null;
     for ([_][]const u8{ source, output, keyring }) |path| if (!std.fs.path.isAbsolute(path)) return error.InvalidArguments;
     const parent = std.fs.path.dirname(output) orelse return error.InvalidArguments;
     const base = std.fs.path.basename(output);
@@ -159,7 +168,7 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, spool_pin: ?Digest,
     defer if (lock) |file| file.unlock(io);
     var old = switch (origin) {
         .plaintext => try Fs.initExisting(a, source),
-        .protected => |prior| if (spool_pin != null) try Fs.openReplicationSpool(a, source, prior.keyring) else try Fs.openArtifacts(a, source, prior.keyring, prior.namespace),
+        .protected => |prior| try layout.open(a, io, source, prior.keyring, prior.namespace),
     };
     defer old.deinit();
     const logical = if (spool_pin) |pin| try old.verifySpoolIdentity(io, pin) else null;
@@ -179,11 +188,12 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, spool_pin: ?Digest,
             std.crypto.secureZero(u8, scratch);
             a.free(scratch);
         }
-        if (logical) |id| {
-            var fresh = try Fs.createProtectedSpool(a, io, root, keyring);
+        if (target != .objects) {
+            var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = keyring };
+            var fresh = if (target == .spool) try Fs.createProtectedSpool(a, io, root, keyring) else try Fs.createProtected(a, root, .{ .owner = &target.documents, .provider = ring.provider() });
             defer fresh.deinit();
-            const identity = try fresh.successorIdentity(id);
-            namespace = identity[36..68].*;
+            const identity = if (logical) |id| try fresh.successorIdentity(id) else null;
+            namespace = if (identity) |record| record[36..68].* else fresh.objectNamespace();
             break :blk try scan(a, io, source, limit, .{
                 .root = root,
                 .transfer = .{ .spool = .{ .source = &old, .destination = &fresh, .identity = identity } },
@@ -205,7 +215,7 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, spool_pin: ?Digest,
     };
     // Output includes authentication tags and a new envelope. Only source
     // bytes count against the operator's input limit.
-    const report = try audit.run(a, io, root, namespace, keyring, spool_pin != null, std.math.maxInt(u64));
+    const report = try audit.run(a, io, root, namespace, keyring, layout, std.math.maxInt(u64));
     errdefer a.free(report);
     if (spool_pin) |pin| {
         if (!std.meta.eql(logical.?, try old.verifySpoolIdentity(io, pin))) return error.SourceFileChanged;

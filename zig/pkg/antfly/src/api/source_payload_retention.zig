@@ -232,7 +232,7 @@ fn exerciseSharedSpool(encrypted: bool) !void {
     if (!encrypted) try std.testing.expectEqualSlices(u8, &bytes, physical);
     if (encrypted) {
         const audit = @import("../serverless/artifacts/root_audit.zig");
-        const report = try audit.run(a, io, path, namespace, current, true, std.math.maxInt(u64));
+        const report = try audit.run(a, io, path, namespace, current, .spool, std.math.maxInt(u64));
         defer a.free(report);
         const parsed = try std.json.parseFromSlice(struct {
             logical_bytes: u64,

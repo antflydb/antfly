@@ -39,14 +39,20 @@ pub fn encrypt(a: std.mem.Allocator, io: std.Io, replica: []const u8, keyring: [
     const binding = owner(identity.incarnation);
     const path = try std.fs.path.join(a, &.{ root, directory });
     defer a.free(path);
+    return enrollStopped(a, io, path, &binding, keyring, &.{ null, trusted_namespace });
+}
+
+/// Shared enrollment and recovery check for stopped API-owned LSM roots.
+/// Callers bind their own authenticated owner and logical namespaces.
+pub fn enrollStopped(a: std.mem.Allocator, io: std.Io, path: []const u8, binding: []const u8, keyring: []const u8, namespaces: []const ?[]const u8) ![]u8 {
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring };
     a.free(try ring.activeIdAlloc(a));
-    const key: lsm.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = &binding };
+    const key: lsm.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = binding };
     var transition = try lifecycle.beginProcessExclusiveWithIo(path, io);
     defer transition.deinit();
     try transition.reconcilePublished();
     if (!try enrollment.hasEnvelope(io, path)) {
-        try enrollment.enroll(a, io, path, &transition, key, &.{ null, trusted_namespace });
+        try enrollment.enroll(a, io, path, &transition, key, namespaces);
     }
     var current = try lsm.Backend.open(a, path, .{
         .backend = .{ .read_only = true, .create_if_missing = false },
@@ -55,5 +61,5 @@ pub fn encrypt(a: std.mem.Allocator, io: std.Io, replica: []const u8, keyring: [
     defer current.close();
     const envelope = try std.fs.path.join(a, &.{ path, "directory.key" });
     defer a.free(envelope);
-    return local.common_backup_files.verifyDirectoryKey(a, io, envelope, &binding, keyring);
+    return local.common_backup_files.verifyDirectoryKey(a, io, envelope, binding, keyring);
 }

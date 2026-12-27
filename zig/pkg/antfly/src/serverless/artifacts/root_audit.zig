@@ -138,7 +138,39 @@ fn objectPayload(verifier: *const Verifier, io: std.Io, file: std.Io.File, path:
     try counts.record(result.length, result.aes256_gcm);
 }
 
-pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, keyring: []const u8, spool: bool, limit: u64) ![]u8 {
+/// Document jobs share content-addressed storage with the pgwire spool.
+/// They have a distinct envelope owner and no replication incarnation.
+pub const Layout = union(enum) {
+    objects,
+    spool,
+    documents: [64]u8,
+
+    pub fn open(self: Layout, a: Allocator, io: std.Io, directory: []const u8, keyring: []const u8, expected: ?Digest) !Fs {
+        switch (self) {
+            .objects => return Fs.openArtifacts(a, directory, keyring, expected orelse return error.InvalidArguments),
+            .spool => return Fs.openReplicationSpool(a, directory, keyring),
+            .documents => |owner| {
+                var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = keyring };
+                var fs = try Fs.openProtected(a, directory, .{ .owner = &owner, .provider = ring.provider() });
+                errdefer fs.deinit();
+                if (expected) |pin| if (!std.meta.eql(fs.objectNamespace(), pin)) return error.InvalidArtifactKey;
+                return fs;
+            },
+        }
+    }
+};
+
+pub fn rewrapDocuments(a: Allocator, io: std.Io, directory: []const u8, owner: [64]u8, namespace: Digest, current: []const u8, replacement: []const u8) !void {
+    const layout = Layout{ .documents = owner };
+    var fs = try layout.open(a, io, directory, current, namespace);
+    defer fs.deinit();
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = replacement };
+    try fs.rewrap(.{ .owner = &owner, .provider = ring.provider() });
+    var check = try layout.open(a, io, directory, replacement, namespace);
+    defer check.deinit();
+}
+
+pub fn run(a: Allocator, io: std.Io, directory: []const u8, expected: ?Digest, keyring: []const u8, layout: Layout, limit: u64) ![]u8 {
     const dir = try std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     const lock = try dir.openFile(io, "artifact.key.lock", .{ .follow_symlinks = false });
@@ -147,10 +179,11 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
     defer lock.unlock(io);
     const marker = try dir.statFile(io, "artifact.key", .{ .follow_symlinks = false });
     if (marker.kind != .file or marker.size > limit) return error.InvalidArtifactKey;
-    var fs = if (spool) try Fs.openReplicationSpool(a, directory, keyring) else try Fs.openArtifacts(a, directory, keyring, namespace);
+    var fs = try layout.open(a, io, directory, keyring, expected);
     defer fs.deinit();
-    if (spool) _ = try fs.verifySpoolIdentity(io, namespace);
-    var verifier: ?Verifier = if (spool) null else try Verifier.init(a, pages, &fs.mount.?.key);
+    const namespace = expected orelse if (layout == .documents) fs.objectNamespace() else return error.InvalidArguments;
+    if (layout == .spool) _ = try fs.verifySpoolIdentity(io, namespace);
+    var verifier: ?Verifier = if (layout != .objects) null else try Verifier.init(a, pages, &fs.mount.?.key);
     defer if (verifier) |*v| v.deinit();
     const dependency = fs.keyDependency().?;
     var envelope: Digest = undefined;
@@ -182,7 +215,7 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
         } else if (std.mem.eql(u8, entry.path, "artifact.key.lock")) {
             if (before.size != 0 or before.inode != (try lock.stat(io)).inode) return error.SourceFileChanged;
             found_lock = true;
-        } else if (spool) try spoolPayload(&fs, io, file, entry.path, &counts, scratch) else try objectPayload(&verifier.?, io, file, entry.path, &counts, scratch);
+        } else if (layout != .objects) try spoolPayload(&fs, io, file, entry.path, &counts, scratch) else try objectPayload(&verifier.?, io, file, entry.path, &counts, scratch);
         const after = try dir.statFile(io, entry.path, .{ .follow_symlinks = false });
         if (after.kind != .file or before.inode != after.inode or before.size != after.size or before.ctime.toNanoseconds() != after.ctime.toNanoseconds()) return error.SourceFileChanged;
         var leaf = Sha.init(.{});
@@ -202,7 +235,11 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
     const data_key_label = "artifact-data:v1:" ++ std.fmt.bytesToHex(&data_key_id, .lower);
     return dependency.reportJson(a, .root_envelope, .{
         .data_key_id = &data_key_label,
-        .format = if (spool) @as([]const u8, "pgwire_spool") else "artifact_root",
+        .format = @as([]const u8, switch (layout) {
+            .spool => "pgwire_spool",
+            .documents => "workflow_artifacts",
+            .objects => "artifact_root",
+        }),
         .namespace = &std.fmt.bytesToHex(&namespace, .lower),
         .sha256 = &std.fmt.bytesToHex(tree.finalResult(), .lower),
         .envelope_sha256 = &std.fmt.bytesToHex(&envelope, .lower),

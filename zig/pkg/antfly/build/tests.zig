@@ -3725,6 +3725,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-inference-gateway-test", "Run named inference gateway contract tests").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, gateway_tests, gateway_filters).step);
     const artifact_http_filters = &.{
         "api managed workflow storage",
+        "external lake native released filesystem objects migrate",
         "api http server join partition worker tracks matched right ids",
         "query builder runtime preflight injects mandatory row filter",
         "artifact graph expansion",
@@ -4019,6 +4020,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     }) });
     cmd_test_step.dependOn(&b.addRunArtifact(invocation_tests).step);
+    const storage_contract_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/storage_contract_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = true,
+    });
+    test_imports.configure(b, storage_contract_mod, true);
+    storage_contract_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    // This offline fixture uses the file codecs directly. Calls that require
+    // the shared database or inference runtime must fail at link time.
+    @import("../../../build_support/embedded/source_owner.zig").registerStorageIndependent(storage_contract_mod);
+    const storage_contract = b.addExecutable(.{ .name = "antfly-storage-contract", .root_module = storage_contract_mod });
+    b.step("antfly-storage-contract-bin", "Build the offline storage command process fixture").dependOn(&b.addInstallArtifact(storage_contract, .{}).step);
+
     const cli_contract_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/cli_contract_main.zig"),
         .target = target,

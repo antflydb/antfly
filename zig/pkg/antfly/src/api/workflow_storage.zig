@@ -21,26 +21,7 @@ const Managed = local.common_directory_key.Managed;
 const DocStore = local.storage_docstore.DocStore;
 const FsStore = @import("../serverless/artifacts/fs_store.zig").FsStore;
 
-pub const Role = enum {
-    join,
-    artifact_reprocess,
-    document,
-    research,
-    retrieval,
-    repair,
-    restore,
-
-    /// Stable across relocation. Each role gets its own envelope and data
-    /// key even when two stores share the same provider and session root.
-    pub fn owner(role: Role, session_owner: []const u8) [64]u8 {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/api-workflow/v1/");
-        hash.update(@tagName(role));
-        hash.update("/");
-        hash.update(session_owner);
-        return std.fmt.bytesToHex(hash.finalResult(), .lower);
-    }
-};
+pub const Role = @import("../storage/workflow_directory.zig").Role;
 
 pub const Context = struct {
     session: ?Managed,
@@ -105,3 +86,84 @@ pub const OpenedStore = struct {
         self.* = undefined;
     }
 };
+
+test "api managed workflow storage migrates plaintext jobs and artifacts and rotates independent keys" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const workflow = @import("../storage/workflow_directory.zig");
+    const copy = @import("../serverless/artifacts/root_copy.zig");
+    const audit = @import("../serverless/artifacts/root_audit.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const paths = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", paths);
+    const job = try std.fs.path.join(paths, &.{ root, "jobs" });
+    const source = try std.fs.path.join(paths, &.{ root, "plain" });
+    const target = try std.fs.path.join(paths, &.{ root, "encrypted" });
+    const fresh = try std.fs.path.join(paths, &.{ root, "rekeyed" });
+    const old = try std.fs.path.join(paths, &.{ root, "old" });
+    const new = try std.fs.path.join(paths, &.{ root, "new" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "new", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const session = "sessions/17";
+    var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = old };
+    var context = Context{ .session = .{ .io = io, .owner = session, .provider = ring.provider() } };
+    const payload = "released workflow";
+    {
+        var plain = try OpenedStore.open(a, job);
+        defer plain.deinit();
+        try plain.docstore.put("job", payload);
+    }
+    for (0..2) |_| {
+        const report = try workflow.encrypt(a, io, job, session, .research, old);
+        defer a.free(report);
+        var reopened = try context.open(a, .research, job);
+        defer reopened.deinit();
+        const result = try reopened.docstore.get(a, "job");
+        defer a.free(result);
+        try std.testing.expectEqualStrings(payload, result);
+    }
+
+    const bytes = try a.alloc(u8, 1024 * 1024 + 19);
+    defer a.free(bytes);
+    io.random(bytes);
+    var meta = blk: {
+        var plain = try FsStore.init(a, source);
+        defer plain.deinit();
+        break :blk try plain.put(a, bytes);
+    };
+    defer meta.deinit(a);
+    const owner = Role.document.owner(session);
+    const layout = audit.Layout{ .documents = owner };
+    try std.testing.expectError(error.BackupInputLimitExceeded, copy.run(a, io, source, .plaintext, .{ .documents = owner }, target, old, 8));
+    const report = try copy.run(a, io, source, .plaintext, .{ .documents = owner }, target, old, 1 << 24);
+    defer a.free(report);
+    const verified = try audit.run(a, io, target, null, old, layout, 1 << 24);
+    defer a.free(verified);
+    try std.testing.expectEqualStrings(report, verified);
+    const namespace = blk: {
+        var files = try context.documents(a, target);
+        defer files.deinit();
+        break :blk files.objectNamespace();
+    };
+    try std.testing.expectError(error.InvalidArtifactKey, audit.rewrapDocuments(a, io, target, owner, @splat(0), old, new));
+    try audit.rewrapDocuments(a, io, target, owner, namespace, old, new);
+    ring.path = new;
+    const changed = try copy.run(a, io, target, .{ .protected = .{ .namespace = namespace, .keyring = new } }, .{ .documents = owner }, fresh, new, 1 << 24);
+    defer a.free(changed);
+    for ([_][]const u8{ target, fresh }, 0..) |path, i| {
+        var files = try context.documents(a, path);
+        defer files.deinit();
+        try std.testing.expectEqual(i == 0, std.meta.eql(namespace, files.objectNamespace()));
+        try std.testing.expectEqualStrings("b", files.keyDependency().?.key_id);
+        const restored = try files.getAlloc(a, meta.artifact_id);
+        defer a.free(restored);
+        try std.testing.expectEqualSlices(u8, bytes, restored);
+    }
+}

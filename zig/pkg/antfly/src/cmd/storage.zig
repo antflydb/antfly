@@ -349,7 +349,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     const verify_source_control = std.mem.eql(u8, kind, "verify-directory-source-control");
     const verify_manifest = std.mem.eql(u8, kind, "verify-directory-manifest");
     const verify_index = std.mem.eql(u8, kind, "verify-directory-index-artifact");
-    if (verify_checkpoint or verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index or std.mem.eql(u8, kind, "verify-directory-key")) {
+    if (verify_checkpoint or verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const envelope_path = if (verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_source_artifact or verify_manifest or verify_index) iterator.next() orelse return error.InvalidArguments else null;
         const owner = iterator.next() orelse return error.InvalidArguments;
@@ -372,7 +372,8 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             }
             const limit = try parseInputLimit(iterator);
             break :checkpoint try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(init.gpa, init.io, path, managed, limit);
-        } else if (envelope_path) |envelope| artifact: {
+        } else artifact: {
+            const envelope = envelope_path orelse return error.InvalidArguments;
             const variant = iterator.next() orelse return error.InvalidArguments;
             if (verify_source_artifact) {
                 if (envelope.len == 0 or variant.len != 64) return error.InvalidArguments;
@@ -492,10 +493,6 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 .lsm_scope = options.lsm_scope,
                 .index_name = options.index_name,
             }, options.limit);
-        } else envelope: {
-            var derived: [64]u8 = undefined;
-            const identity = try readDirectoryOwner(iterator, owner, &derived);
-            break :envelope try local.common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, identity, keyring);
         };
         defer init.gpa.free(json);
         return printVerification(init.io, json);
@@ -543,39 +540,6 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         try db.restoreEncryptedDatabasePathToDirectory(init.gpa, init.io, options);
         return printVerification(init.io, report);
     }
-    if (std.mem.eql(u8, kind, "rewrap-directory-primary")) {
-        const path = iterator.next() orelse return error.InvalidArguments;
-        const owner = iterator.next() orelse return error.InvalidArguments;
-        const current_path = iterator.next() orelse return error.InvalidArguments;
-        const replacement_path = iterator.next() orelse return error.InvalidArguments;
-        if (path.len == 0 or owner.len == 0 or current_path.len == 0 or replacement_path.len == 0)
-            return error.InvalidArguments;
-        var derived: [64]u8 = undefined;
-        const identity = try readDirectoryOwner(iterator, owner, &derived);
-        const local = @import("antfly_local_sources");
-        const Keyring = local.common_secret_keyring.Keyring;
-        var current: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = current_path };
-        var replacement: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = replacement_path };
-        const absolute = try std.Io.Dir.cwd().realPathFileAlloc(init.io, path, init.gpa);
-        defer init.gpa.free(absolute);
-        const recipient_id = try replacement.activeIdAlloc(init.gpa);
-        defer init.gpa.free(recipient_id);
-        try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKeyTo(init.gpa, absolute, .{
-            .io = init.io,
-            .provider = current.provider(),
-            .owner = identity,
-        }, replacement.provider(), recipient_id);
-        std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
-        return;
-    }
-    if (std.mem.eql(u8, kind, "encrypt-session-store")) {
-        const replica = iterator.next() orelse return error.InvalidArguments;
-        const keyring = iterator.next() orelse return error.InvalidArguments;
-        if (iterator.next() != null) return error.InvalidArguments;
-        const json = try @import("../storage/session_directory.zig").encrypt(init.gpa, init.io, replica, keyring);
-        defer init.gpa.free(json);
-        return printVerification(init.io, json);
-    }
     if (std.mem.eql(u8, kind, "migrate-quepaxa-metadata")) {
         const metadata_migration = @import("../storage/quepaxa_metadata_migration.zig");
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -620,71 +584,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("Recovered {d} authenticated source vectors. Output: {s}\n", .{ repaired, output });
         return;
     }
-    const spool_copy = std.mem.eql(u8, kind, "encrypt-pgwire-spool") or std.mem.eql(u8, kind, "rekey-pgwire-spool");
-    if (spool_copy or std.mem.eql(u8, kind, "encrypt-artifacts") or std.mem.eql(u8, kind, "rekey-artifacts")) {
-        const copy = @import("../serverless/artifacts/root_copy.zig");
-        const source = iterator.next() orelse return error.InvalidArguments;
-        const pin = if (spool_copy) try readHexIdentity(32, iterator) else null;
-        const origin: copy.Source = if (std.mem.startsWith(u8, kind, "encrypt-")) .plaintext else protected: {
-            const namespace = pin orelse try readHexIdentity(32, iterator);
-            const current = iterator.next() orelse return error.InvalidArguments;
-            if (!std.fs.path.isAbsolute(current)) return error.InvalidArguments;
-            break :protected .{ .protected = .{ .namespace = namespace, .keyring = current } };
-        };
-        const output = iterator.next() orelse return error.InvalidArguments;
-        const keyring = iterator.next() orelse return error.InvalidArguments;
-        const report = try copy.run(init.gpa, init.io, source, origin, pin, output, keyring, try parseInputLimit(iterator));
-        defer init.gpa.free(report);
-        return printVerification(init.io, report);
-    }
-    const rewrap_cache = std.mem.eql(u8, kind, "rewrap-lake-cache-key");
-    if (rewrap_cache or std.mem.eql(u8, kind, "verify-lake-cache-key")) {
-        const root = iterator.next() orelse return error.InvalidArguments;
-        const current = iterator.next() orelse return error.InvalidArguments;
-        const replacement: ?[]const u8 = if (rewrap_cache) iterator.next() orelse return error.InvalidArguments else null;
-        if (!std.fs.path.isAbsolute(root) or !std.fs.path.isAbsolute(current) or iterator.next() != null) return error.InvalidArguments;
-        if (replacement) |path| if (!std.fs.path.isAbsolute(path)) return error.InvalidArguments;
-        const report = try @import("antfly_local_sources").common_lake_cache_key.audit(init.gpa, init.io, root, current, replacement);
-        defer init.gpa.free(report);
-        return printVerification(init.io, report);
-    }
-    if (std.mem.eql(u8, kind, "verify-artifacts") or std.mem.eql(u8, kind, "verify-pgwire-spool")) {
-        const directory = iterator.next() orelse return error.InvalidArguments;
-        const namespace = try readHexIdentity(32, iterator);
-        const keyring = iterator.next() orelse return error.InvalidArguments;
-        const limit = try parseInputLimit(iterator);
-        const report = try @import("../serverless/artifacts/root_audit.zig").run(init.gpa, init.io, directory, namespace, keyring, std.mem.eql(u8, kind, "verify-pgwire-spool"), limit);
-        defer init.gpa.free(report);
-        return printVerification(init.io, report);
-    }
-    const ArtifactFiles = @import("../serverless/artifacts/fs_store.zig").FsStore;
-    if (std.mem.eql(u8, kind, "rewrap-pgwire-spool") or std.mem.eql(u8, kind, "rewrap-artifacts")) {
-        const directory = iterator.next() orelse return error.InvalidArguments;
-        const namespace = try readHexIdentity(32, iterator);
-        const current = iterator.next() orelse return error.InvalidArguments;
-        const replacement = iterator.next() orelse return error.InvalidArguments;
-        if (!std.fs.path.isAbsolute(directory) or !std.fs.path.isAbsolute(current) or !std.fs.path.isAbsolute(replacement) or iterator.next() != null)
-            return error.InvalidArguments;
-        if (std.mem.eql(u8, kind, "rewrap-artifacts")) return ArtifactFiles.rewrapArtifacts(init.gpa, directory, namespace, current, replacement);
-        return ArtifactFiles.rewrapReplicationSpool(init.gpa, directory, namespace, current, replacement);
-    }
-    if (std.mem.eql(u8, kind, "provision-pgwire-spool") or std.mem.eql(u8, kind, "provision-artifacts")) {
-        const directory = iterator.next() orelse return error.InvalidArguments;
-        if (!std.fs.path.isAbsolute(directory)) return error.InvalidArguments;
-        const keyring: ?[]const u8 = if (iterator.next()) |flag| key: {
-            if (!std.mem.eql(u8, flag, "--keyring")) return error.InvalidArguments;
-            const path = iterator.next() orelse return error.InvalidArguments;
-            if (!std.fs.path.isAbsolute(path) or iterator.next() != null) return error.InvalidArguments;
-            break :key path;
-        } else null;
-        const namespace = if (std.mem.eql(u8, kind, "provision-artifacts")) try ArtifactFiles.provisionArtifacts(init.gpa, directory, keyring orelse return error.InvalidArguments) else try ArtifactFiles.provisionReplicationSpool(init.gpa, directory, keyring);
-        var buffer: [128]u8 = undefined;
-        var stdout = std.Io.File.stdout().writer(init.io, &buffer);
-        try stdout.interface.print("{s}\n", .{std.fmt.bytesToHex(&namespace, .lower)});
-        try stdout.interface.flush();
-        return;
-    }
-    if (!std.mem.eql(u8, kind, "migrate")) return error.InvalidArguments;
+    if (!std.mem.eql(u8, kind, "migrate")) return runLocalStorage(init, kind, iterator);
     const alloc = init.arena.allocator();
     var arguments: std.ArrayListUnmanaged([]const u8) = .empty;
     while (iterator.next()) |arg| try arguments.append(alloc, arg);
@@ -824,6 +724,145 @@ fn readCohortCut(iterator: *std.process.Args.Iterator) !@import("../data/storage
     return .{ .group = group, .term = term, .index = index, .donor = donor, .cohort = try readHexIdentity(32, iterator) };
 }
 
+/// Local directory and artifact operations do not require the server runtime.
+pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.process.Args.Iterator) !void {
+    if (std.mem.eql(u8, kind, "verify-directory-key")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
+        var derived: [64]u8 = undefined;
+        const identity = try readDirectoryOwner(iterator, owner, &derived);
+        const report = try @import("antfly_local_sources").common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, identity, keyring);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "rewrap-directory-primary")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const current_path = iterator.next() orelse return error.InvalidArguments;
+        const replacement_path = iterator.next() orelse return error.InvalidArguments;
+        if (path.len == 0 or owner.len == 0 or current_path.len == 0 or replacement_path.len == 0)
+            return error.InvalidArguments;
+        var derived: [64]u8 = undefined;
+        const identity = try readDirectoryOwner(iterator, owner, &derived);
+        const local = @import("antfly_local_sources");
+        const Keyring = local.common_secret_keyring.Keyring;
+        var current: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = current_path };
+        var replacement: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = replacement_path };
+        const absolute = try std.Io.Dir.cwd().realPathFileAlloc(init.io, path, init.gpa);
+        defer init.gpa.free(absolute);
+        const recipient_id = try replacement.activeIdAlloc(init.gpa);
+        defer init.gpa.free(recipient_id);
+        try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKeyTo(init.gpa, absolute, .{
+            .io = init.io,
+            .provider = current.provider(),
+            .owner = identity,
+        }, replacement.provider(), recipient_id);
+        std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
+        return;
+    }
+    if (std.mem.eql(u8, kind, "encrypt-workflow-store")) {
+        const workflow = @import("../storage/workflow_directory.zig");
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const session = iterator.next() orelse return error.InvalidArguments;
+        const role = std.meta.stringToEnum(workflow.Role, iterator.next() orelse return error.InvalidArguments) orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        const report = try workflow.encrypt(init.gpa, init.io, path, session, role, keyring);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "encrypt-session-store")) {
+        const replica = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        const json = try @import("../storage/session_directory.zig").encrypt(init.gpa, init.io, replica, keyring);
+        defer init.gpa.free(json);
+        return printVerification(init.io, json);
+    }
+    const spool_copy = std.mem.eql(u8, kind, "encrypt-pgwire-spool") or std.mem.eql(u8, kind, "rekey-pgwire-spool");
+    const document_copy = std.mem.eql(u8, kind, "encrypt-workflow-artifacts") or std.mem.eql(u8, kind, "rekey-workflow-artifacts");
+    if (document_copy or spool_copy or std.mem.eql(u8, kind, "encrypt-artifacts") or std.mem.eql(u8, kind, "rekey-artifacts")) {
+        const copy = @import("../serverless/artifacts/root_copy.zig");
+        const source = iterator.next() orelse return error.InvalidArguments;
+        const owner = if (document_copy) try readDocumentOwner(iterator) else null;
+        const pin = if (spool_copy) try readHexIdentity(32, iterator) else null;
+        const origin: copy.Source = if (std.mem.startsWith(u8, kind, "encrypt-")) .plaintext else protected: {
+            const namespace = pin orelse try readHexIdentity(32, iterator);
+            const current = iterator.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(current)) return error.InvalidArguments;
+            break :protected .{ .protected = .{ .namespace = namespace, .keyring = current } };
+        };
+        const output = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const target: copy.Target = if (owner) |id| .{ .documents = id } else if (pin) |id| .{ .spool = id } else .objects;
+        const report = try copy.run(init.gpa, init.io, source, origin, target, output, keyring, try parseInputLimit(iterator));
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    const rewrap_cache = std.mem.eql(u8, kind, "rewrap-lake-cache-key");
+    if (rewrap_cache or std.mem.eql(u8, kind, "verify-lake-cache-key")) {
+        const root = iterator.next() orelse return error.InvalidArguments;
+        const current = iterator.next() orelse return error.InvalidArguments;
+        const replacement: ?[]const u8 = if (rewrap_cache) iterator.next() orelse return error.InvalidArguments else null;
+        if (!std.fs.path.isAbsolute(root) or !std.fs.path.isAbsolute(current) or iterator.next() != null) return error.InvalidArguments;
+        if (replacement) |path| if (!std.fs.path.isAbsolute(path)) return error.InvalidArguments;
+        const report = try @import("antfly_local_sources").common_lake_cache_key.audit(init.gpa, init.io, root, current, replacement);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    const audit = @import("../serverless/artifacts/root_audit.zig");
+    if (std.mem.eql(u8, kind, "verify-workflow-artifacts")) {
+        const directory = iterator.next() orelse return error.InvalidArguments;
+        const owner = try readDocumentOwner(iterator);
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const report = try audit.run(init.gpa, init.io, directory, null, keyring, .{ .documents = owner }, try parseInputLimit(iterator));
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-artifacts") or std.mem.eql(u8, kind, "verify-pgwire-spool")) {
+        const directory = iterator.next() orelse return error.InvalidArguments;
+        const namespace = try readHexIdentity(32, iterator);
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const limit = try parseInputLimit(iterator);
+        const report = try audit.run(init.gpa, init.io, directory, namespace, keyring, if (std.mem.eql(u8, kind, "verify-pgwire-spool")) .spool else .objects, limit);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    const ArtifactFiles = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    const document_rewrap = std.mem.eql(u8, kind, "rewrap-workflow-artifacts");
+    if (document_rewrap or std.mem.eql(u8, kind, "rewrap-pgwire-spool") or std.mem.eql(u8, kind, "rewrap-artifacts")) {
+        const directory = iterator.next() orelse return error.InvalidArguments;
+        const owner = if (document_rewrap) try readDocumentOwner(iterator) else null;
+        const namespace = try readHexIdentity(32, iterator);
+        const current = iterator.next() orelse return error.InvalidArguments;
+        const replacement = iterator.next() orelse return error.InvalidArguments;
+        if (!std.fs.path.isAbsolute(directory) or !std.fs.path.isAbsolute(current) or !std.fs.path.isAbsolute(replacement) or iterator.next() != null)
+            return error.InvalidArguments;
+        if (owner) |id| return audit.rewrapDocuments(init.gpa, init.io, directory, id, namespace, current, replacement);
+        if (std.mem.eql(u8, kind, "rewrap-artifacts")) return ArtifactFiles.rewrapArtifacts(init.gpa, directory, namespace, current, replacement);
+        return ArtifactFiles.rewrapReplicationSpool(init.gpa, directory, namespace, current, replacement);
+    }
+    if (std.mem.eql(u8, kind, "provision-pgwire-spool") or std.mem.eql(u8, kind, "provision-artifacts")) {
+        const directory = iterator.next() orelse return error.InvalidArguments;
+        if (!std.fs.path.isAbsolute(directory)) return error.InvalidArguments;
+        const keyring: ?[]const u8 = if (iterator.next()) |flag| key: {
+            if (!std.mem.eql(u8, flag, "--keyring")) return error.InvalidArguments;
+            const path = iterator.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(path) or iterator.next() != null) return error.InvalidArguments;
+            break :key path;
+        } else null;
+        const namespace = if (std.mem.eql(u8, kind, "provision-artifacts")) try ArtifactFiles.provisionArtifacts(init.gpa, directory, keyring orelse return error.InvalidArguments) else try ArtifactFiles.provisionReplicationSpool(init.gpa, directory, keyring);
+        var buffer: [128]u8 = undefined;
+        var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+        try stdout.interface.print("{s}\n", .{std.fmt.bytesToHex(&namespace, .lower)});
+        try stdout.interface.flush();
+        return;
+    }
+    return error.InvalidArguments;
+}
+
 fn readHexIdentity(comptime len: usize, iterator: *std.process.Args.Iterator) ![len]u8 {
     const encoded = iterator.next() orelse return error.InvalidArguments;
     if (encoded.len != len * 2) return error.InvalidArguments;
@@ -838,8 +877,22 @@ fn readPositiveId(iterator: *std.process.Args.Iterator) !u64 {
     return id;
 }
 
+fn readDocumentOwner(iterator: *std.process.Args.Iterator) ![64]u8 {
+    const session = iterator.next() orelse return error.InvalidArguments;
+    try @import("antfly_local_sources").common_secret_contract.validateName(session);
+    return @import("../storage/workflow_directory.zig").Role.document.owner(session);
+}
+
 fn readDirectoryOwner(iterator: *std.process.Args.Iterator, owner: []const u8, derived: *[64]u8) ![]const u8 {
     const flag = iterator.next() orelse return owner;
+    if (std.mem.eql(u8, flag, "--workflow")) {
+        const workflow = @import("../storage/workflow_directory.zig");
+        const role = std.meta.stringToEnum(workflow.Role, iterator.next() orelse return error.InvalidArguments) orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        try @import("antfly_local_sources").common_secret_contract.validateName(owner);
+        derived.* = role.owner(owner);
+        return derived;
+    }
     if (!std.mem.eql(u8, flag, "--table-id")) return error.InvalidArguments;
     const id = try readPositiveId(iterator);
     if (iterator.next() != null) return error.InvalidArguments;
@@ -962,7 +1015,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-checkpoint-verifiers <checkpoint> <archive> <trusted-checkpoint-sha256>\n", .{});
     std.debug.print("Usage: antfly storage restore-checkpoint-verifiers <incomplete-checkpoint> <archive> <checkpoint-out> <trusted-checkpoint-sha256>\n", .{});
     std.debug.print("Usage: antfly storage verify-restore-spool-key <source.spool.key> <primary-owner> <scope-hex> <keyring>\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring> [--table-id N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring> [--table-id N | --workflow ROLE]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N [--max-input-bytes N]\n", .{});
     std.debug.print("For an inherited change journal use --lsm-scope change_journal and the fixed name change_journal with the primary envelope.\n", .{});
@@ -975,7 +1028,12 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> [index-name-or-shard] [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--source-sha256 HEX] [--protected-authority <config.json> < signing-secret]\n", .{});
-    std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring> [--table-id N | --workflow ROLE]\n", .{});
+    std.debug.print("Usage: antfly storage encrypt-workflow-store <stopped-directory> <session-owner> <join|artifact_reprocess|document|research|retrieval|repair|restore> <keyring>\n", .{});
+    std.debug.print("Usage: antfly storage encrypt-workflow-artifacts <plaintext-root> <session-owner> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-workflow-artifacts <directory> <session-owner> <keyring> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage rekey-workflow-artifacts <directory> <session-owner> <namespace> <current-keyring> <new-root> <new-keyring> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-workflow-artifacts <directory> <session-owner> <namespace> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage encrypt-session-store <stopped-data-replica-root> <primary-keyring>\n", .{});
     std.debug.print("Usage: antfly storage migrate-quepaxa-metadata <voter-directory> <catalog|agent> <node-id> <group-id> <incarnation> <comma-separated-voters> <wal-keyring> <metadata-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});

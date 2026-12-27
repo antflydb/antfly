@@ -231,7 +231,7 @@ pub const FsStore = struct {
     const KmsMount = @import("antfly_local_sources").common_secret_keyring.KmsMount;
     const artifact_owner = "antfly/filesystem-objects/root/v1";
 
-    fn objectNamespace(self: *const FsStore) [32]u8 {
+    pub fn objectNamespace(self: *const FsStore) [32]u8 {
         var id: [32]u8 = undefined;
         std.crypto.auth.hmac.sha2.HmacSha256.create(&id, "antfly/filesystem-objects/namespace/v1", &self.mount.?.key);
         return id;
