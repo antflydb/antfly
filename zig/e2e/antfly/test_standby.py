@@ -3250,66 +3250,95 @@ class _PendingAnswers:
     path = "/auth/v1/users/both_tables/api-keys"
     answer = "withheld generation after seed"
 
-    def __init__(self, request, api, *, buffered, streaming):
+    def __init__(self, request, api, *, buffered, streaming, research=False):
         from test_context_sources import EchoGenerator
 
         self.generator = EchoGenerator()
         request.addfinalizer(self.generator.stop)
         self.api = api
-        self.queries = {False: buffered, True: streaming}
+        self.bodies = {
+            ("retrieval", stream): _answer_request(self.generator, query, stream)
+            for stream, query in ((False, buffered), (True, streaming))
+        }
+        if research:
+            for stream in (False, True):
+                body = _answer_request(self.generator, {}, stream)
+                del body["steps"]
+                body["interactive"] = True
+                self.bodies["research", stream] = body
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
         self.tokens = {
-            stream: api.post(self.path, {"name": f"pending-answer-{stream}"})
-            for stream in self.queries
+            call: api.post(self.path, {"name": f"pending-{call[0]}-{call[1]}"})
+            for call in self.bodies
         }
 
-    def submit(self, client, stream):
+    def submit(self, client, call):
         # Keep the admin session available for the generator callback.
         return requests.post(
-            client.url + "/agents/retrieval",
-            headers={"Authorization": f"Bearer {self.tokens[stream]['encoded']}"},
-            json=_answer_request(self.generator, self.queries[stream], stream),
+            client.url + "/agents/" + call[0],
+            headers={"Authorization": f"Bearer {self.tokens[call]['encoded']}"},
+            json=self.bodies[call],
             timeout=60,
         )
 
     def withdraw(self, cluster, ids):
         _as(self.api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-        for stream in self.queries:
+        for call in self.bodies:
             before = _primary_lsn(cluster)
-            self.withdraw_one(stream, ids)
+            self.withdraw_one(call, ids)
             after = _primary_lsn(cluster)
             assert after > before
             _wait_for_standby_applied(cluster, after)
         self.check_revoked(self.api, ids)
 
-    def withdraw_one(self, stream, ids):
+    def withdraw_one(self, call, ids):
         changed = Future()
+        agent, stream = call
+        answer = self.answer
+        if agent == "research":
+            # The planner can return a signed, resumable state before any
+            # hits are emitted. Confirm this exact request reaches that path.
+            answer = json.dumps({"clarification": {"question": self.answer}})
+            self.generator.reply = lambda _payload: _answer_response(answer)
+            accepted = self.submit(self.api, call)
+            assert accepted.status_code == 200, accepted.text
+            assert self.answer in accepted.text and '"research_state"' in accepted.text
+            if stream:
+                assert "event: done" in accepted.text
+            else:
+                assert accepted.json()["status"] == "clarification_required"
 
         def reply(payload):
             try:
                 response = self.api.request_raw(
-                    "DELETE", f"{self.path}/{self.tokens[stream]['key_id']}", timeout=60
+                    "DELETE", f"{self.path}/{self.tokens[call]['key_id']}", timeout=60
                 )
                 assert response.status_code == 204, response.text
             except Exception as exc:
                 changed.set_exception(exc)
             else:
                 changed.set_result(json.dumps(payload))
-            return _answer_response(self.answer)
+            return _answer_response(answer)
 
         self.generator.reply = reply
-        blocked = self.submit(self.api, stream)
+        blocked = self.submit(self.api, call)
         assert changed.done(), (blocked.text, self.generator.errors)
         prompt = changed.result()
         assert not self.generator.errors, self.generator.errors
-        for identity in ids:
-            assert "id=" + identity in prompt
         assert self.answer not in blocked.text
-        if stream:
+        if agent == "research":
+            assert "summarize the results" in prompt
+            assert '"research_state"' not in blocked.text
+            assert "event: done" not in blocked.text
+        else:
+            for identity in ids:
+                assert "id=" + identity in prompt
+        if stream and (agent == "retrieval" or blocked.status_code == 200):
             # The hit was authorized before the model call. Only the
             # terminal error may follow it once the key is withdrawn.
             assert blocked.status_code == 200, blocked.text
-            assert "event: hit" in blocked.text
+            if agent == "retrieval":
+                assert "event: hit" in blocked.text
             assert "event: error" in blocked.text and '"Forbidden"' in blocked.text
             assert "event: generation" not in blocked.text
             assert "event: done" not in blocked.text
@@ -3322,10 +3351,16 @@ class _PendingAnswers:
             raise AssertionError("a withdrawn key reached the generator")
 
         self.generator.reply = unexpected
-        for stream in self.queries:
-            response = self.submit(client, stream)
+        for call in self.bodies:
+            response = self.submit(client, call)
             assert response.status_code == 401, response.text
-            for marker in (*ids, self.answer, "event: hit", "event: generation"):
+            for marker in (
+                *ids,
+                self.answer,
+                '"research_state"',
+                "event: hit",
+                "event: generation",
+            ):
                 assert marker not in response.text
         assert not self.generator.errors, self.generator.errors
 
@@ -3854,7 +3889,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         "limit": 10,
     }
     pending = _PendingAnswers(
-        request, api, buffered=answer_query, streaming=answer_query
+        request, api, buffered=answer_query, streaming=answer_query, research=True
     )
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
