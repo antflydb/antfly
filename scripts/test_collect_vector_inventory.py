@@ -1905,6 +1905,8 @@ def test_active_index_root_requires_its_audited_generation(tmp_path, fault):
         "no_pin",
         "different",
         "other_generation",
+        "construction_pointer",
+        "construction_manifest",
         "wrong_format",
         "invalid_pin",
         "unknown_status",
@@ -1931,7 +1933,14 @@ def test_native_index_pointer_requires_same_generation_posting_authority(
                 kind=kind,
                 index_name="dense",
             ),
-            dict(status="requires_key", target_sha256=target, native_v2=True),
+            dict(
+                status="requires_key",
+                target_sha256=target,
+                native_v2=not (
+                    (kind == "active_index_root" and fault == "construction_pointer")
+                    or (kind == "index_generation" and fault == "construction_manifest")
+                ),
+            ),
         )
     current = tmp_path / shadow / "posting-segments/CURRENT"
     if fault == "other_generation":

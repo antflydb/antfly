@@ -832,8 +832,11 @@ class PublishedRoots:
             key = (root, name, shadow)
             lanes = self.targets.get(key, set())
             if native or is_native:
+                # A fresh build certifies the posting store before it replaces
+                # its v1 construction pointer. A stopped build in that window
+                # has no committed v2 locator, even with a valid AUTHORITY.
                 if (
-                    not is_native
+                    native != is_native
                     or key not in self.native
                     or lanes - {"posting", "hbc_compatibility"}
                 ):

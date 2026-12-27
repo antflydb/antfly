@@ -244,19 +244,42 @@ pub fn validateReadyWithStorage(
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !u64 {
-    return switch (try certifyReadyWithStorage(
+    var manifest = try loadReadyWithStorage(
         context,
         alloc,
         index_path,
         expected_generation_id,
         expected_index_name,
         expected_config_hash,
-    )) {
-        .ready => |sequence| sequence,
-        .missing => error.FileNotFound,
-        .invalid => error.InvalidIndexGenerationManifest,
-        .identity_mismatch => error.IndexGenerationManifestMismatch,
+    );
+    defer manifest.deinit(alloc);
+    return manifest.ready_applied_sequence;
+}
+
+/// Return the authenticated format and source cut from the same read that
+/// certified the identity. The caller owns the returned manifest.
+pub fn loadReadyWithStorage(
+    context: Context,
+    alloc: Allocator,
+    index_path: []const u8,
+    expected_generation_id: ?u128,
+    expected_index_name: []const u8,
+    expected_config_hash: u64,
+) !Manifest {
+    var manifest = loadWithStorage(context, alloc, index_path) catch |err| switch (err) {
+        error.FileTooBig, error.StreamTooLong => return error.InvalidIndexGenerationManifest,
+        else => return err,
     };
+    errdefer manifest.deinit(alloc);
+    if (expected_generation_id) |generation_id| {
+        if (manifest.generation_id != generation_id) return error.IndexGenerationManifestMismatch;
+    }
+    if (!std.mem.eql(u8, manifest.index_name, expected_index_name) or
+        manifest.config_hash != expected_config_hash)
+    {
+        return error.IndexGenerationManifestMismatch;
+    }
+    return manifest;
 }
 
 pub fn certifyReady(
@@ -277,24 +300,20 @@ pub fn certifyReadyWithStorage(
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !ReadyCertification {
-    var manifest = loadWithStorage(context, alloc, index_path) catch |err| switch (err) {
+    const sequence = validateReadyWithStorage(
+        context,
+        alloc,
+        index_path,
+        expected_generation_id,
+        expected_index_name,
+        expected_config_hash,
+    ) catch |err| switch (err) {
         error.FileNotFound => return .missing,
-        error.InvalidIndexGenerationManifest,
-        error.FileTooBig,
-        error.StreamTooLong,
-        => return .invalid,
+        error.InvalidIndexGenerationManifest => return .invalid,
+        error.IndexGenerationManifestMismatch => return .identity_mismatch,
         else => return err,
     };
-    defer manifest.deinit(alloc);
-    if (expected_generation_id) |generation_id| {
-        if (manifest.generation_id != generation_id) return .identity_mismatch;
-    }
-    if (!std.mem.eql(u8, manifest.index_name, expected_index_name) or
-        manifest.config_hash != expected_config_hash)
-    {
-        return .identity_mismatch;
-    }
-    return .{ .ready = manifest.ready_applied_sequence };
+    return .{ .ready = sequence };
 }
 
 fn manifestPathAlloc(alloc: Allocator, index_path: []const u8) ![]u8 {
