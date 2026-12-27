@@ -466,3 +466,284 @@ pub const Draft = struct {
         return ids;
     }
 };
+
+// The block decoder ops against host references on small shapes. BF16
+// results are read back through an identity projection (exact in F32).
+const testing = std.testing;
+
+fn testBf16(value: f32) u16 {
+    const bits: u32 = @bitCast(value);
+    return @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+}
+
+fn testRound(value: f32) f32 {
+    return @bitCast(@as(u32, testBf16(value)) << 16);
+}
+
+fn testUpload(cb: *const ComputeBackend, values: []const f32, rows: usize, cols: usize) !CT {
+    const bytes = try testing.allocator.alloc(u8, values.len * 2);
+    defer testing.allocator.free(bytes);
+    for (values, 0..) |v, i| std.mem.writeInt(u16, bytes[i * 2 ..][0..2], testBf16(v), .little);
+    return uploadBf16(cb, bytes, rows, cols);
+}
+
+fn testRead(cb: *const ComputeBackend, tensor: CT, rows: usize, cols: usize) ![]f32 {
+    const identity = try testing.allocator.alloc(f32, cols * cols);
+    defer testing.allocator.free(identity);
+    @memset(identity, 0);
+    for (0..cols) |i| identity[i * cols + i] = 1;
+    const eye = try testUpload(cb, identity, cols, cols);
+    defer cb.free(eye);
+    const widened = (try cb.bf16Linear(&.{ .input = tensor, .weight = eye, .rows = @intCast(rows), .in_width = @intCast(cols), .out_width = @intCast(cols), .f32_output = true })) orelse return error.UnsupportedOperation;
+    defer cb.free(widened);
+    return cb.toFloat32(widened, testing.allocator);
+}
+
+fn testFill(values: []f32, seed: u32, scale: f32) void {
+    var state: u32 = seed;
+    for (values) |*v| {
+        state = state *% 1664525 +% 1013904223;
+        v.* = testRound((@as(f32, @floatFromInt(state >> 8)) / 16777216.0 - 0.5) * scale);
+    }
+}
+
+fn testClose(expected: []const f32, got: []const f32, tolerance: f32) !void {
+    try testing.expectEqual(expected.len, got.len);
+    for (expected, got) |e, g| {
+        if (@abs(e - g) > tolerance * @max(1, @abs(e))) {
+            std.debug.print("expected {d} got {d}\n", .{ e, g });
+            return error.TestExpectedApproxEqRel;
+        }
+    }
+}
+
+fn checkBlockDecoderOps(backend: ComputeBackend, _: ComputeBackend) !void {
+    const cb = &backend;
+    const a = testing.allocator;
+    const w = 256;
+    const rows = 2;
+    var planes_host: [4][rows * w]f32 = undefined;
+    for (&planes_host, 0..) |*p, i| testFill(p, @intCast(11 + i), 4);
+    var gamma_host: [w]f32 = undefined;
+    testFill(&gamma_host, 5, 2);
+    var planes: [4]CT = undefined;
+    for (&planes, &planes_host) |*t, *p| t.* = try testUpload(cb, p, rows, w);
+    defer for (planes) |t| cb.free(t);
+    const gamma = try testUpload(cb, &gamma_host, 1, w);
+    defer cb.free(gamma);
+    const weights = [4]f32{ 0.1, 0.2, 0.3, 0.4 };
+
+    // Weighted rows RMS.
+    {
+        const out = (try cb.weightedRowsRms(&.{ .planes = planes, .weights = weights, .gamma = gamma, .rows = rows, .width = w, .epsilon = 1e-6 })) orelse return error.SkipZigTest;
+        defer cb.free(out);
+        const got = try testRead(cb, out, rows, w);
+        defer a.free(got);
+        var expected: [rows * w]f32 = undefined;
+        for (0..rows) |r| {
+            var mixed: [w]f32 = undefined;
+            var squares: f32 = 0;
+            for (&mixed, 0..) |*x, i| {
+                x.* = 0;
+                for (0..4) |t| x.* += weights[t] * planes_host[t][r * w + i];
+                squares += x.* * x.*;
+            }
+            const scale = 1 / @sqrt(squares / w + 1e-6);
+            for (mixed, 0..) |x, i| expected[r * w + i] = testRound(x * scale * gamma_host[i]);
+        }
+        try testClose(&expected, got, 1e-2);
+    }
+    // Residual add with RMS.
+    {
+        const result = (try cb.residualAddRms(&.{ .residual = planes[0], .update = planes[1], .gamma = gamma, .rows = rows, .width = w, .epsilon = 1e-6 })) orelse return error.SkipZigTest;
+        defer cb.free(result.sum);
+        defer cb.free(result.normed);
+        const sum = try testRead(cb, result.sum, rows, w);
+        defer a.free(sum);
+        const normed = try testRead(cb, result.normed, rows, w);
+        defer a.free(normed);
+        var expected_sum: [rows * w]f32 = undefined;
+        var expected_norm: [rows * w]f32 = undefined;
+        for (0..rows) |r| {
+            var squares: f32 = 0;
+            for (0..w) |i| {
+                const x = planes_host[0][r * w + i] + planes_host[1][r * w + i];
+                expected_sum[r * w + i] = testRound(x);
+                squares += x * x;
+            }
+            const scale = 1 / @sqrt(squares / w + 1e-6);
+            for (0..w) |i| expected_norm[r * w + i] = testRound((planes_host[0][r * w + i] + planes_host[1][r * w + i]) * scale * gamma_host[i]);
+        }
+        try testClose(&expected_sum, sum, 1e-2);
+        try testClose(&expected_norm, normed, 1e-2);
+    }
+    // Head RMS with NeoX rotary: two rows of two heads, positions 5 and 6.
+    {
+        const out = (try cb.headRmsRope(&.{ .input = planes[2], .gamma = gamma, .rows = rows, .heads = 2, .start = 5, .theta = 10000, .epsilon = 1e-6 })) orelse return error.SkipZigTest;
+        defer cb.free(out);
+        const got = try testRead(cb, out, rows, w);
+        defer a.free(got);
+        var expected: [rows * w]f32 = undefined;
+        for (0..rows) |r| for (0..2) |h| {
+            const base = r * w + h * 128;
+            var squares: f32 = 0;
+            for (0..128) |i| squares += planes_host[2][base + i] * planes_host[2][base + i];
+            const scale = 1 / @sqrt(squares / 128 + 1e-6);
+            for (0..64) |i| {
+                const x = testRound(planes_host[2][base + i] * scale * gamma_host[i]);
+                const y = testRound(planes_host[2][base + i + 64] * scale * gamma_host[i + 64]);
+                const angle: f64 = @as(f64, @floatFromInt(5 + r)) * std.math.pow(f64, 10000, -@as(f64, @floatFromInt(i)) / 64.0);
+                const c: f32 = @floatCast(@cos(angle));
+                const s: f32 = @floatCast(@sin(angle));
+                expected[base + i] = testRound(x * c - y * s);
+                expected[base + i + 64] = testRound(y * c + x * s);
+            }
+        };
+        try testClose(&expected, got, 2e-2);
+    }
+    // SwiGLU.
+    {
+        const out = (try cb.swigluBf16(&.{ .gate = planes[0], .up = planes[1], .values = rows * w })) orelse return error.SkipZigTest;
+        defer cb.free(out);
+        const got = try testRead(cb, out, rows, w);
+        defer a.free(got);
+        var expected: [rows * w]f32 = undefined;
+        for (&expected, planes_host[0], planes_host[1]) |*e, g, u| e.* = testRound(g / (1 + @exp(-g)) * u);
+        try testClose(&expected, got, 1e-2);
+    }
+    // Unmasked grouped attention: two rows of four query heads over 37 keys
+    // of two KV heads.
+    {
+        const keys_count = 37;
+        var q_host: [rows * 4 * 128]f32 = undefined;
+        testFill(&q_host, 21, 1);
+        var k_host: [keys_count * 2 * 128]f32 = undefined;
+        testFill(&k_host, 22, 1);
+        var v_host: [keys_count * 2 * 128]f32 = undefined;
+        testFill(&v_host, 23, 2);
+        const q = try testUpload(cb, &q_host, rows, 4 * 128);
+        defer cb.free(q);
+        const k = try testUpload(cb, &k_host, keys_count, 2 * 128);
+        defer cb.free(k);
+        const v = try testUpload(cb, &v_host, keys_count, 2 * 128);
+        defer cb.free(v);
+        const out = (try cb.blockGqaAttention(&.{ .query = q, .keys = k, .values = v, .rows = rows, .q_heads = 4, .kv_heads = 2, .key_count = keys_count })) orelse return error.SkipZigTest;
+        defer cb.free(out);
+        const got = try testRead(cb, out, rows, 4 * 128);
+        defer a.free(got);
+        var expected: [rows * 4 * 128]f32 = undefined;
+        for (0..rows) |r| for (0..4) |h| {
+            const kv = h / 2;
+            var scores: [keys_count]f64 = undefined;
+            var maximum: f64 = -std.math.inf(f64);
+            for (&scores, 0..) |*s, j| {
+                var dot: f64 = 0;
+                for (0..128) |d| dot += q_host[(r * 4 + h) * 128 + d] * k_host[(j * 2 + kv) * 128 + d];
+                s.* = dot / @sqrt(128.0);
+                maximum = @max(maximum, s.*);
+            }
+            var total: f64 = 0;
+            for (&scores) |*s| {
+                s.* = @exp(s.* - maximum);
+                total += s.*;
+            }
+            for (0..128) |d| {
+                var acc: f64 = 0;
+                for (scores, 0..) |s, j| acc += s * v_host[(j * 2 + kv) * 128 + d];
+                expected[(r * 4 + h) * 128 + d] = testRound(@floatCast(acc / total));
+            }
+        };
+        try testClose(&expected, got, 2e-2);
+    }
+    // Low-rank recurrence from F32 pre-activations.
+    {
+        const r = 64;
+        var raw_host: [3 * r]f32 = undefined;
+        testFill(&raw_host, 31, 6);
+        var state_host: [r]f32 = undefined;
+        testFill(&state_host, 32, 2);
+        const raw = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&raw_host, &.{ 1, 3 * r }));
+        defer cb.free(raw);
+        const state = try testUpload(cb, &state_host, 1, r);
+        defer cb.free(state);
+        const result = (try cb.lowRankRecurrentGate(&.{ .state = state, .raw = raw, .rank = r })) orelse return error.SkipZigTest;
+        defer cb.free(result.state);
+        defer cb.free(result.latent);
+        const next = try testRead(cb, result.state, 1, r);
+        defer a.free(next);
+        const latent = try testRead(cb, result.latent, 1, r);
+        defer a.free(latent);
+        var expected_state: [r]f32 = undefined;
+        var expected_latent: [r]f32 = undefined;
+        for (0..r) |i| {
+            const gain = testRound(1 / (1 + @exp(-testRound(raw_host[i]))));
+            const candidate = testRound(std.math.tanh(testRound(raw_host[r + i])));
+            expected_state[i] = testRound(testRound(gain * state_host[i]) + testRound(testRound(1 - gain) * candidate));
+            expected_latent[i] = testRound(std.math.tanh(testRound(raw_host[2 * r + i])));
+        }
+        try testClose(&expected_state, next, 2e-2);
+        try testClose(&expected_latent, latent, 2e-2);
+    }
+    // Argmax of a softcapped sum into an index slot, then a gather by it.
+    {
+        const count = 5000;
+        const base_host = try a.alloc(f32, count);
+        defer a.free(base_host);
+        testFill(base_host, 41, 10);
+        const bias_host = try a.alloc(f32, count);
+        defer a.free(bias_host);
+        testFill(bias_host, 42, 10);
+        base_host[4321] = 40;
+        const base = try testUpload(cb, base_host, 1, count);
+        defer cb.free(base);
+        const bias = try testUpload(cb, bias_host, 1, count);
+        defer cb.free(bias);
+        const zeros: [4]f32 = @splat(0);
+        const index = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&zeros, &.{4}));
+        defer cb.free(index);
+        if (!try cb.softcappedSumArgmax(&.{ .base = base, .bias = bias, .count = count, .cap = 30, .destination = index, .destination_index = 2 })) return error.SkipZigTest;
+        const words = try cb.toFloat32(index, a);
+        defer a.free(words);
+        try testing.expectEqual(@as(u32, 4321), @as(u32, @bitCast(words[2])));
+        var table_host: [4400 * 8]f32 = undefined;
+        testFill(&table_host, 43, 3);
+        const table = try testUpload(cb, &table_host, 4400, 8);
+        defer cb.free(table);
+        const row = (try cb.indexedRowGather(&.{ .table = table, .index = index, .index_element = 2, .row_count = 4400, .width = 8 })) orelse return error.SkipZigTest;
+        defer cb.free(row);
+        const got = try testRead(cb, row, 1, 8);
+        defer a.free(got);
+        try testing.expectEqualSlices(f32, table_host[4321 * 8 ..][0..8], got);
+    }
+    // bf16Linear with a bias, F32 and BF16 outputs.
+    {
+        var bias_host: [w]f32 = undefined;
+        testFill(&bias_host, 51, 3);
+        const bias = try testUpload(cb, &bias_host, 1, w);
+        defer cb.free(bias);
+        for ([_]bool{ true, false }) |f32_output| {
+            const out = (try cb.bf16Linear(&.{ .input = planes[0], .weight = planes[3], .bias = bias, .rows = rows, .in_width = w, .out_width = rows, .f32_output = f32_output })) orelse return error.SkipZigTest;
+            cb.free(out);
+        }
+        // Values: F32 outputs against their host dots.
+        const bias_rows = try testUpload(cb, bias_host[0..rows], 1, rows);
+        defer cb.free(bias_rows);
+        const out = (try cb.bf16Linear(&.{ .input = planes[0], .weight = planes[3], .bias = bias_rows, .rows = rows, .in_width = w, .out_width = rows, .f32_output = true })) orelse return error.SkipZigTest;
+        defer cb.free(out);
+        const got = try cb.toFloat32(out, a);
+        defer a.free(got);
+        for (0..rows) |r| for (0..rows) |c| {
+            var dot: f32 = 0;
+            for (0..w) |i| dot += planes_host[0][r * w + i] * planes_host[3][c * w + i];
+            try testing.expectApproxEqAbs(dot + bias_host[c], got[r * rows + c], 1e-2 * @max(1, @abs(dot)));
+        };
+    }
+}
+
+test "block decoder ops match host references on Metal" {
+    try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkBlockDecoderOps);
+}
+
+test "block decoder ops match host references on CUDA" {
+    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkBlockDecoderOps);
+}

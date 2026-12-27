@@ -402,6 +402,7 @@ test {
     _ = @import("architectures/qwen4_vision.zig");
     _ = native_inkling2_ops;
     _ = @import("architectures/inkling2_ops.zig");
+    _ = @import("architectures/inkling2_dspark_ops.zig");
     _ = native_diffusiongemma_ops;
     _ = @import("architectures/diffusion_gemma_ops.zig");
     _ = native_parakeet;
