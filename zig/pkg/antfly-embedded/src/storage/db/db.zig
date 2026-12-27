@@ -80055,6 +80055,9 @@ test "statement repair retires deferred progress before an index name can be reu
     try ctx.applied_sequence_coalescer.note(ctx.alloc, "text", 19);
     try std.testing.expect(try db.deleteIndex(cfg.name));
     try std.testing.expect(!ctx.applied_sequence_coalescer.pending.contains(cfg.name));
+    // Progress retires before delete returns. Artifacts are reclaimed
+    // separately and their tombstone still protects the old name.
+    db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
     try db.addIndex(cfg);
     const baseline = try db.core.loadAppliedSequence(a, cfg.name);
     try db.flushAppliedSequences(true);
@@ -173824,7 +173827,18 @@ test "db split prepare and finalize produce destination shard and trim parent ra
     try std.testing.expectEqual(@as(usize, 1), split_incoming.len);
     try std.testing.expectEqualStrings("doc:z", split_incoming[0].source);
 
+    const before_finalize = db.core.nextDerivedSequence();
+    try std.testing.expect(before_finalize != 0);
     try db.finalizeSplit(.{ .start = "", .end = "doc:m" });
+    {
+        // A live cache is insufficient. Statement readers use the floor
+        // in the same physical transaction as the retained documents.
+        var rows = try db.core.store.beginReadTxn();
+        defer rows.abort();
+        const persisted = try db.core.store.lastReplaySequenceFromTxn(&rows, 0);
+        try std.testing.expect(persisted >= before_finalize);
+        try std.testing.expectEqual(db.core.nextDerivedSequence(), persisted);
+    }
     try std.testing.expectEqualStrings("doc:m", db.getRange().end);
     try std.testing.expectEqual(@as(?u64, 1), try range_cardinality.load(alloc, db.core.store));
     try std.testing.expect((try db.get(alloc, "doc:z")) == null);
@@ -174176,7 +174190,8 @@ test "db split prepare and finalize work with durable lsm primary backend" {
     var db = try DB.open(alloc, std.mem.span(path), .{
         .primary_backend = primary_backend,
     });
-    defer db.close();
+    var open = true;
+    defer if (open) db.close();
 
     const schema_v1 = "{\"version\":1,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"additionalProperties\":true}}}}";
     const schema_v2 = "{\"version\":2,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"additionalProperties\":true}}}}";
@@ -174235,7 +174250,18 @@ test "db split prepare and finalize work with durable lsm primary backend" {
     defer split_result.deinit();
     try std.testing.expectEqual(@as(u32, 1), split_result.total_hits);
 
+    const before_finalize = db.core.nextDerivedSequence();
+    try std.testing.expect(before_finalize != 0);
     try db.finalizeSplit(.{ .start = "", .end = "doc:m" });
+    {
+        // A live cache is insufficient. Statement readers use the floor
+        // in the same physical transaction as the retained documents.
+        var rows = try db.core.store.beginReadTxn();
+        defer rows.abort();
+        const persisted = try db.core.store.lastReplaySequenceFromTxn(&rows, 0);
+        try std.testing.expect(persisted >= before_finalize);
+        try std.testing.expectEqual(db.core.nextDerivedSequence(), persisted);
+    }
     try std.testing.expectEqualStrings("doc:m", db.getRange().end);
     try std.testing.expect((try db.get(alloc, "doc:z")) == null);
     {
@@ -174247,12 +174273,33 @@ test "db split prepare and finalize work with durable lsm primary backend" {
         try std.testing.expectEqual(@as(u64, 0), parent_stats.doc_identity.primary_docs_missing_ordinals);
     }
 
-    var removed = try db.search(alloc, .{
-        .index_name = "ft_v1",
-        .full_text = .{ .match = .{ .field = "title", .text = "zeta" } },
+    {
+        var removed = try db.search(alloc, .{
+            .index_name = "ft_v1",
+            .full_text = .{ .match = .{ .field = "title", .text = "zeta" } },
+        });
+        defer removed.deinit();
+        try std.testing.expectEqual(@as(u32, 0), removed.total_hits);
+    }
+    const tip = db.core.nextDerivedSequence();
+    db.close();
+    open = false;
+
+    var reopened = try DB.open(alloc, std.mem.span(path), .{ .primary_backend = primary_backend });
+    defer reopened.close();
+    try std.testing.expectEqual(tip, reopened.core.nextDerivedSequence());
+    try reopened.batch(.{
+        .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }},
+        .sync_level = .full_index,
     });
-    defer removed.deinit();
-    try std.testing.expectEqual(@as(u32, 0), removed.total_hits);
+    try std.testing.expect(reopened.core.nextDerivedSequence() > tip);
+    var result = try reopened.search(alloc, .{
+        .index_name = "ft_v1",
+        .full_text = .{ .match = .{ .field = "title", .text = "beta" } },
+    });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+    try std.testing.expectEqualStrings("doc:b", result.hits[0].id);
 }
 
 test "db reopens persisted index status with the borrowed clock" {

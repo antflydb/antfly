@@ -4142,8 +4142,22 @@ pub const DocStore = struct {
     }
 
     pub fn ensureReplayNextSequenceAtLeast(self: *DocStore, next_sequence: u64) !void {
-        const desired_next = @max(next_sequence, @as(u64, 1));
-        if (self.ensureCommittedReplayNextCached(1) >= desired_next) return;
+        if (next_sequence <= 1) return;
+        // Range rewrites replace physical runs underneath the live handle.
+        // A cached commit can outlive the journal keys that described it.
+        // Confirm the floor on a native read, including on read-only opens.
+        // A process-local reservation is never evidence of a durable cut.
+        self.revalidateAdoptedState();
+        const desired_next = next_sequence;
+        {
+            var read = try self.beginReadTxn();
+            defer read.abort();
+            const persisted = try replayCreditNextSequence(&read);
+            if (persisted >= desired_next) {
+                self.observeCommittedReplaySequence(persisted - 1);
+                return;
+            }
+        }
 
         var next_raw: [8]u8 = undefined;
         std.mem.writeInt(u64, &next_raw, desired_next, .little);
