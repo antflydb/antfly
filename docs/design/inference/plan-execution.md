@@ -12072,6 +12072,159 @@ still prepares; with half cross K/V slots it did not) and "Metal Whisper
 prepared initial rows and decode match ordinary execution". `zig build
 check` (Metal and `-Dcuda=true`) passed on the laptop.
 
+## Gemma 4 resident memory and the A4B image tower on the GB10, 2026-12-26
+
+The reference sweep above had A4B's resident memory at 14.5 GB against
+llama.cpp's 2.0, E4B and E2B at 1.8 and 1.3 times llama.cpp's, and A4B's
+image first token at 3.56 times. Measured on glowworm with ReleaseFast
+`-Dstrip=true` CUDA builds under the GPU lock (5d7a12d0be from the sweep,
+then r1 = e816a3fd29 and r2 = 14c8f9e899 of this branch), against
+llama.cpp v1.2.0 (`-ngl 99 -c 8192 --jinja --mmproj`) in the same session.
+Resident memory is the worker's `/proc` `VmHWM` (the peak the kernel
+records, which the sweep's 0.25 s sampler approximated), with `smaps` by
+mapping sampled through the load; device memory is nvidia-smi's
+per-process peak. The probe and timing scripts are not committed
+(`memprobe.py`, `tbench.py`: one server per arm, requests alternated).
+
+**Which path ran.** Every A4B request here ran on the non-plan path:
+with `ANTFLY_INFERENCE_PLAN_STATS=1` no request logged a plan (`plan: N
+forwards ...`), and decode logged `plain kv: decode unplanned`. Text
+prefill and decode run on the resident A4B runtime (its routed expert
+store and the live executor); the image tower runs as eager
+`ComputeBackend` ops on the CUDA backend. So: the dense-weight and
+per-layer-table load changes below are in the shared CUDA weight loader
+that every CUDA model load goes through, plan or not; the expert staging
+and prepared-pack changes are in the resident A4B runtime's expert load
+(non-plan today; a planned A4B would need the same expert store, which is
+inferred, not shown); projector residency is a backend model-constant
+cache that planned and eager forwards reach alike.
+
+### What failed and why
+
+1. **The 14.5 GB was a load-time peak, not the serving footprint.** After
+   load the worker holds 0.5 GB (0.74 GB after an image request) against
+   llama.cpp's 1.2 to 2.4 GB. At the peak it held 13.9 GB of file pages:
+   the four prepared-pack expert shards whole (12.2 GB) and 1.5 GB of the
+   GGUF's dense tensors. The pack's integrity check hashes every shard
+   through its mapping (and the session preflight loads and hashes it a
+   second time), the staging workers then read every byte again, and the
+   dense uploads prefault their ranges; nothing dropped those mappings'
+   pages until the store and pack closed at the end of the load. On this
+   unified-memory device that is the same memory the device copy uses.
+   E4B and E2B had the same pattern: 3.9 and 2.5 GB of GGUF pages, plus
+   their per-layer embedding table's pinned copy (2.2 and 1.9 GB, which
+   llama.cpp also keeps on the host, 2.8 and 2.2 GB) made while the
+   table's own file pages were still mapped.
+2. **Every image request uploaded the projector.** nsys over three warm
+   A4B image requests (5d7a12d0be): 1.1 GB of host-to-device copies a
+   request and 1.0 s of host time in `cuMemcpyHtoDAsync`, plus 292
+   `cuMemAlloc` (72 ms): the tower's weights were loaded from the mmproj
+   and uploaded per request, because projector residency applied only to
+   models with a native plan (E2B and E4B have one; A4B does not).
+
+### Fixes (each with a switch, on by default)
+
+- Weight uploads drop the page-table entries of the file-mapped bytes
+  they have copied (`MADV_DONTNEED` on the read-only shared mapping: the
+  pages stay in the page cache and a later reader faults them back): each
+  dense resident upload in the shared CUDA loader, each 32 MiB staging
+  chunk of the A4B expert load, the A4B prepared pack's integrity hash
+  (now window by window), and the Gemma 4 per-layer table's copy into
+  pinned memory (64 MiB windows).
+  `ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES=0` keeps them mapped.
+- Projector weights are kept as backend model constants for every Gemma 4
+  model (one device copy, keyed by projector and layout);
+  `ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY=0` turns it off for models
+  without a native plan.
+
+### Memory, MiB
+
+Resident = worker `VmHWM` (peak) and RSS after the image requests;
+device = nvidia-smi peak and after the image requests.
+
+| Model | Build | Resident peak | Resident after | Device peak | Device after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A4B | 5d7a12d0be | 14,520 | 738 | 16,686 | 16,042 |
+| A4B | r1 (dense pages and residency only) | 13,074 | 739 | 17,003 | 16,765 |
+| A4B | r2 | **1,072** | 739 | 17,003 | 16,765 |
+| A4B | r2, both switches off | 14,519 | 739 | 16,812 | 16,037 |
+| A4B | llama.cpp | 2,410 | 2,410 | 16,108 | 16,108 |
+| E4B | 5d7a12d0be | 7,603 | 3,254 | 4,461 | 4,461 |
+| E4B | r1 | 4,907 | 3,255 | 4,461 | 4,461 |
+| E4B | r2 | **3,251** | 3,254 | 4,461 | 4,461 |
+| E4B | llama.cpp | 3,788 | 3,788 | 4,509 | 4,509 |
+| E2B | 5d7a12d0be | 5,514 | 2,845 | 2,588 | 2,588 |
+| E2B | r1 | 4,173 | 2,846 | 2,588 | 2,588 |
+| E2B | r2 | **2,846** | 2,845 | 2,588 | 2,588 |
+| E2B | llama.cpp | 3,100 | 3,100 | 2,984 | 2,984 |
+
+r1's A4B peak (13,074) is the prepared pack's hash (the four shards, 12.2 GB);
+r2 releases those too. Projector residency costs A4B 723 MiB of steady
+device memory (16,042 → 16,765) but only 317 MiB of peak (16,686 →
+17,003): the per-request copy was live during every image request
+anyway. At 128,356 prompt tokens (r1, one request after an image; the load
+changes do not touch request memory):
+device peak 20,237 and 16,926 after, resident 764, against llama.cpp at
+`-c 262144` with device 21,312 and resident 2,447.
+
+### Time, ms (medians of 5, after two warm-ups, alternated with llama.cpp)
+
+r2 with both switches off ("before"), then r2 with its defaults
+("after"), each beside its own llama.cpp server, in one session:
+
+| A4B case | Before | llama.cpp | After | llama.cpp | After / llama.cpp | Path |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 31-token prompt, first token | 81.4 | 92.8 | 81.7 | 94.1 | 0.87 | non-plan |
+| 3,481-token prompt, first token | 860 | 1,214 | 870 | 1,213 | 0.72 | non-plan |
+| image (294 tokens), first token | 1,267 | 388 | **571** | 388 | 1.47 | non-plan |
+| image, 64 tokens | 2,287 | 1,213 | **1,469** | 1,235 | 1.19 | non-plan |
+| 31-token prompt, 129 tokens | 1,632 | 1,756 | 1,625 | 1,782 | 0.91 | non-plan |
+
+Outputs: every request of every case gave the same text with the
+switches off and on (25 of 25); the load changes move no arithmetic and
+the resident projector holds the bytes the per-request upload made.
+Load time (one load each, r2): the expert stage took 2,531 ms with the
+page release against 2,293 without (the staging workers' copy time grew
+from 1,064 to 1,769 ms: dropping the pages has a cost), while the first
+request, which includes the whole load, took 5,492 against 5,607 ms.
+
+What remains of the image first token is kernels: with residency on,
+host-to-device traffic is 44 MB a request and the request is GPU-bound
+(585 ms wall against about 560 ms of kernels). The vision tower's F32
+attention is about 310 ms of it (`antfly_embedding_gemma2_training_softmax_f32`
+132 ms, cutlass SIMT `sgemm` 104, `magma_sgemmEx` 75; 72-wide heads, which
+the F16 tensor-core encoder attention does not take), against
+llama.cpp's F16 flash attention. That is attention-kernel work, not done
+here.
+
+### Tests
+
+Debug CUDA, filtered, on the GB10 (`zig build test -Dstrip=true -Dcuda=true
+-Dmetal=false -- --test-filter "CUDA A4B staging" --test-filter "CUDA A4B
+pipeline" --test-filter "CUDA mapped A4B experts" --test-filter "CUDA
+mapped expert population" --test-filter "CUDA compact projector
+constants" --test-filter "Gemma4 CUDA projector" --test-filter "cuda A4B
+packed projection layout" --test-filter "prepared pack" --test-filter
+"CUDA memory breakdown"`): on r1's tree 918 of 965 passed, 47 skipped,
+none failed (the finetune-tests binary exits 1 on filters it does not
+match), including the new `CUDA A4B staging releases only file-mapped
+chunk pages and keeps their bytes` (`/proc/self/pagemap`: the staged
+range's pages drop, the bytes read back, heap sources are untouched).
+On r2's tree (14c8f9e899) the same filters: 904 of 951 passed, 47
+skipped, none failed, including `prepared pack mapped digest matches the
+whole-buffer digest across windows` and the existing `prepared pack hot
+load rejects corruption outside sampled identity windows`.
+
+### Not done (this section)
+
+- A4B's image first token is 1.5 times llama.cpp's: the tower's F32
+  72-wide attention (above).
+- The prepared pack is still hashed twice a load (session preflight and
+  the load itself, about 1.5 s of `plan_ms`); now without keeping it
+  resident.
+- A4B still runs on the non-plan resident runtime on CUDA; the plan path
+  was not measured here.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
@@ -12094,8 +12247,10 @@ check` (Metal and `-Dcuda=true`) passed on the laptop.
   attention fixes; host gaps between steps), Parakeet with 4 or 8 requests
   at once (2.7 and 3.7 times; served in turn),
   LightOnOCR-3 0.8B (1.09 and 1.27 times vLLM) and Gemma 4 A4B's image
-  request (3.56 to the first token, 1.91 whole), E2B's image and audio
-  first tokens (1.11, 1.29).
+  request (now 1.47 to the first token, 1.19 whole, after the projector
+  stopped being uploaded per request; see Gemma 4 resident memory and the
+  A4B image tower on the GB10), E2B's image and audio first tokens (1.11,
+  1.29). A4B's 14.5 GB resident figure was a load-time peak, now 1.1 GB.
 - **Parakeet and the Nemotron 3 diarizer on Metal** (see Parakeet and
   the Nemotron 3 diarizer at depth on Metal):
   - Eight concurrent 30 s Parakeet requests: 644 ms against PyTorch's
