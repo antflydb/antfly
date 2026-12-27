@@ -409,6 +409,9 @@ pub fn lightOnBf16VisionBlock(cb: *const ops.ComputeBackend, input_ct: CT, weigh
     if (!lightOnBf16VisionEnabled(cb)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const compact = @import("../../../encoder_block_bf16.zig");
+    // A page past the vendor attention's sequence bound (a full-size page)
+    // takes the F32 tower, whose attention streams over keys.
+    if (batch != 0 and rows % batch == 0 and rows / batch > cudnn_sdpa_mod.max_ocr_vision_sequence) return null;
     const layout = try compact.Layout.init(rows, hidden, intermediate, 0);
     if (!compact.validRowGeometry(rows, batch) or positions.len != try checkedMul(rows, 2)) return error.InvalidShape;
     if (!std.math.isFinite(eps) or eps <= 0 or !std.math.isFinite(theta) or theta <= 0) return error.InvalidShape;

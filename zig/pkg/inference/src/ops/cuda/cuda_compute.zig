@@ -3157,7 +3157,8 @@ pub const CudaCompute = struct {
             self.ctx.info.compute_major < 8 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
             !platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_VISION_CUDNN") or dim != 64 or
             (heads != 12 and heads != 16) or batch == 0 or batch > (if (self.lighton.wide_microbatches) @as(usize, 16) else 8)) return null;
-        if (rows == 0 or rows % batch != 0 or rows / batch > cudnn_sdpa_mod.max_ocr_vision_sequence or positions.len != try checkedMul(rows, 2) or
+        if (rows % batch == 0 and rows / batch > cudnn_sdpa_mod.max_ocr_vision_sequence) return null;
+        if (rows == 0 or rows % batch != 0 or positions.len != try checkedMul(rows, 2) or
             !std.math.isFinite(theta) or theta <= 0) return error.InvalidShape;
         const input = tensorFromCt(packed_ct);
         if (input.strict_resident_training) return null;

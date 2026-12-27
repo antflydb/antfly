@@ -194,17 +194,18 @@ fn profileLap(enabled: bool, started_at: *u64) u64 {
 /// One source of truth for multimodal scheduler and process-wide admission.
 /// Qwen3-VL probes encoded image headers and applies the exact smart-resize
 /// geometry used by its projector; no image is decoded or projected here.
-/// Merged vision tokens one page may encode. Metal runs the checkpoint's own
-/// maximum (16,384 merged tokens, 65,536 patches) through the streaming
-/// packed attention and the row-chunked MLP; other backends keep the 4,096
-/// cap their vision attention is qualified for.
+/// Merged vision tokens one page may encode. Metal and CUDA run the
+/// checkpoint's own maximum (16,384 merged tokens, 65,536 patches): Metal's
+/// packed attention and CUDA's tensor-core attention both stream over keys,
+/// and the projections and MLP run in row chunks above 16,384 patches. The
+/// generic backend keeps the 4,096 cap its attention is qualified for.
 pub const max_page_merged_tokens: usize = 16_384;
 pub const backend_page_merged_tokens_default: usize = 4096;
 
 pub fn pageMergedTokenCap(backend: AdmissionBackend) usize {
     return switch (backend) {
-        .metal => max_page_merged_tokens,
-        .cuda, .generic => backend_page_merged_tokens_default,
+        .metal, .cuda => max_page_merged_tokens,
+        .generic => backend_page_merged_tokens_default,
     };
 }
 
@@ -4654,7 +4655,7 @@ test "LightOnOCR3 resident vision budget preserves host banks and complete group
     }
 }
 
-test "LightOnOCR3 Metal pages encode up to the checkpoint's 16,384 merged tokens with a row-chunked MLP budget" {
+test "LightOnOCR3 Metal and CUDA pages encode up to the checkpoint's 16,384 merged tokens with a row-chunked MLP budget" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4664,12 +4665,12 @@ test "LightOnOCR3 Metal pages encode up to the checkpoint's 16,384 merged tokens
     defer a.free(path);
     var cfg = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     // The checkpoint's longest_edge (16,777,216 pixels) is 16,384 merged
-    // tokens. Metal encodes all of them; other backends keep 4,096.
+    // tokens. Metal and CUDA encode all of them; the generic backend keeps 4,096.
     const metal = try loadPreprocessorLimits(a, path, cfg, .metal);
     try std.testing.expectEqual(@as(usize, 16_384), metal.max_merged_tokens);
     try std.testing.expectEqual(@as(usize, 16_384), metal.hard_max_merged_tokens);
     try metal.validate();
-    try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, cfg, .cuda)).max_merged_tokens);
+    try std.testing.expectEqual(@as(usize, 16_384), (try loadPreprocessorLimits(a, path, cfg, .cuda)).max_merged_tokens);
     try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, cfg, .generic)).max_merged_tokens);
     // A page larger than its budget admits falls back to the earlier cap.
     var capped_cfg = cfg;
