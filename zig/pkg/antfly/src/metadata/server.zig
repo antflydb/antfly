@@ -187,7 +187,7 @@ pub const MetadataServer = struct {
         service_cfg.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
         service_cfg.destination_authorizer = cfg.api_server_cfg.destinationAuthorizer();
         var http_config = cfg.http;
-        http_config.http.executor = hosted_catalog.dataTransport(http_config.http.executor, online_capabilities != null);
+        http_config.http.executor = try hosted_catalog.dataTransport(http_config.http.executor, online_capabilities != null);
         var application: ?*hosted_catalog.Application = null;
         errdefer if (application) |app| app.destroy();
         svc.* = try service.MetadataHttpService.init(alloc, http_config, deps.http, service_cfg);

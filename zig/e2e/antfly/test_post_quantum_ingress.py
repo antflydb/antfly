@@ -1032,6 +1032,49 @@ def _remount_peer_cluster(
     )
 
 
+def _routed_api_proxy(cluster, haproxy, directory, pem, group, *, reserved):
+    """The advertised data endpoints use the same trust policy as replica RPCs."""
+    if reserved:
+        cluster.routed_api_ports = cluster.port_reservations.reserve_many(
+            len(cluster.data_ports)
+        )
+    ports = cluster.routed_api_ports
+
+    def start_process(start):
+        if reserved:
+            return cluster.port_reservations.handoff_to(ports, start)
+        return start()
+
+    return _raft_tls_proxy(
+        haproxy,
+        directory,
+        pem,
+        group,
+        list(zip(ports, cluster.data_ports, strict=True)),
+        start_process,
+        peer_log=True,
+    )
+
+
+def _assert_sql_forwarding(cluster, session, log):
+    """Only a fresh request to the issuing gateway proves the admitted SQL hop."""
+    owner, gateway = cluster.data_api_urls[:2]
+    opened = session.post(owner + "/sql/connections", json={}, timeout=15)
+    assert opened.status_code == 200, opened.text
+    connection = opened.json()["connection_id"]
+    offset = log.stat().st_size
+    result = session.post(
+        gateway + "/sql",
+        json={"statement": "SELECT 4242", "connection_id": connection},
+        timeout=25,
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["rows"] == [["4242"]], result.text
+    _require_peer_listeners(log, '"POST /db/v1/sql ', {"peer0~"}, offset=offset)
+    closed = session.delete(owner + "/sql/connections/" + connection, timeout=15)
+    assert closed.status_code == 200, closed.text
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     "strict_metadata", [False, True], ids=["data-only", "full-cluster"]
@@ -1098,6 +1141,16 @@ def test_data_raft_requires_post_quantum_tls(
                         peer_log=True,
                     )
                 )
+                self.routed_api_log = resources.enter_context(
+                    _routed_api_proxy(
+                        self,
+                        haproxy,
+                        tmp_path / "routed-api",
+                        pem,
+                        group,
+                        reserved=True,
+                    )
+                )
                 self.first_data_log = data_proxy.enter_context(
                     self.data_proxy("data-first", group, reserved=True)
                 )
@@ -1121,6 +1174,8 @@ def test_data_raft_requires_post_quantum_tls(
                     *command,
                     "--raft-advertise-url",
                     f"https://localhost:{self.peer_ports[index]}",
+                    "--api-advertise-url",
+                    f"https://localhost:{self.routed_api_ports[index]}",
                 ]
 
             def data_proxy(self, name, tls_group, *, reserved=False):
@@ -1177,6 +1232,7 @@ def test_data_raft_requires_post_quantum_tls(
             rows[key] = {"phase": "before"}
             _seed_cluster_docs_when_writable(cluster, api, table, rows)
             _assert_group_local_rows(cluster, topology, rows)
+            _assert_sql_forwarding(cluster, api, cluster.routed_api_log)
             assert wait_until(
                 lambda: reuses_raft_connection(cluster.first_data_log),
                 timeout_s=10,
@@ -1312,6 +1368,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
         ExitStack() as control_proxy,
         ExitStack() as metadata_proxy,
         ExitStack() as data_proxy,
+        ExitStack() as routed_api,
         requests.Session() as api,
     ):
 
@@ -1338,6 +1395,16 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                 }
                 self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
+                self.routed_api_log = routed_api.enter_context(
+                    _routed_api_proxy(
+                        self,
+                        haproxy,
+                        tmp_path / "routed-api",
+                        pem,
+                        group,
+                        reserved=True,
+                    )
+                )
                 if rolling:
                     self.listeners = {}
                     for role, stack, ports, backends in (
@@ -1396,6 +1463,8 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
                     *command,
                     "--raft-advertise-url",
                     f"https://localhost:{self.data_peer_ports[index]}",
+                    "--api-advertise-url",
+                    f"https://localhost:{self.routed_api_ports[index]}",
                 ]
 
             def proxy(
@@ -1491,22 +1560,36 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
             _seed_cluster_docs_when_writable(
                 cluster, api, table, {"before": {"phase": "before"}}
             )
-            # The active owner handles catalog updates. Every control
-            # endpoint independently serves runtime topology discovery.
-            discovery = '"GET /metadata/v1/runtime-topology '
-            # Recovered nodes already have a topology. Use their continuing
-            # catalog reads to witness every replacement control listener.
+            _assert_sql_forwarding(cluster, api, cluster.routed_api_log)
+            # Gateways negotiate capabilities with every voter. Topology
+            # discovery stops at the first suitable coordinator, so its
+            # traffic alone cannot witness all three control listeners.
+            capabilities = '"GET /metadata/v1/capabilities '
             catalog_read = '"GET /metadata/v1/head '
             peer_rpc = '"POST /quepaxa/v1/peer '
             if rolling:
+                controls = []
                 for (role, _), (_, _, _, log) in cluster.listeners.items():
-                    require_peer_traffic(
-                        log, discovery if role == "control" else peer_rpc, single=True
-                    )
+                    if role == "control":
+                        controls.append(log)
+                    else:
+                        require_peer_traffic(log, peer_rpc, single=True)
+                assert len(controls) == 3
             else:
-                require_peer_traffic(cluster.control_log, discovery)
+                controls = [cluster.control_log]
                 require_peer_traffic(cluster.metadata_log)
                 require_peer_traffic(cluster.data_log)
+            for log in controls:
+                require_peer_traffic(log, capabilities, single=rolling)
+                require_peer_traffic(log, catalog_read, single=rolling)
+            assert any(
+                any(
+                    _strict_peer_requests(
+                        log.read_text(), '"GET /metadata/v1/runtime-topology '
+                    )
+                )
+                for log in controls
+            ), "no authenticated topology discovery"
 
             def exercise_peers(name, offered_group, reason, phase, *, identity=pem):
                 metadata_proxy.close()
@@ -1631,6 +1714,20 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
 
             if rolling:
                 roll_trust(overlap, "expand")
+            # Both roots are now trusted. Replace the advertised API certificates
+            # before any server drops the original root.
+            routed_api.close()
+            current_api = routed_api.enter_context(
+                _routed_api_proxy(
+                    cluster,
+                    haproxy,
+                    tmp_path / "routed-api-current",
+                    new_pem,
+                    group,
+                    reserved=False,
+                )
+            )
+            if rolling:
                 # Rotate just one listener at a time. Leave both other
                 # routes in that tier serving their current certificate.
                 for (role, index), (
@@ -1764,6 +1861,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, re
             active_data = exercise_peers(
                 "retired", group, "SSL handshake failure", "rotated"
             )
+            _assert_sql_forwarding(cluster, api, current_api)
             if offline:
                 _remount_peer_cluster(
                     cluster, offline, api, table, witnessed, 1, request, active_data

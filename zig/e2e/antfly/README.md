@@ -796,7 +796,12 @@ with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set
 The tests check negotiated TLS 1.3, SecP384r1MLKEM1024 and
 TLS_AES_256_GCM_SHA384 on successful requests through local listeners.
 They cover Raft metadata checkpoint upload, hosted agents, data failover
-and QuePaxa cold and rolling issuer changes. HAProxy terminates TLS and
+and QuePaxa cold and rolling issuer changes. Both data profiles open a
+SQL connection on one gateway and send a statement through another.
+The issuing gateway must receive the forwarded request over its advertised
+HTTPS endpoint. Every catalog listener must serve authenticated capability
+and head reads. Discovery can stop at the first suitable coordinator.
+HAProxy terminates TLS and
 forwards HTTP to loopback peers. Deployment checks must cover each actual
 proxy leg and client identity separately.
 
@@ -815,9 +820,9 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 ```
 
 Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The 59 server cases cover 18 OAuth issuer checks,
+libcrypto matching `ANTFLY_PQ_OPENSSL`. The 61 server cases cover 18 OAuth issuer checks,
 10 enrollment and historical verifier checks, 10 ingress and peer checks,
-two managed checkpoint transfers, two standby connections, one S3 restore
+four managed checkpoint transfers, two standby connections, one S3 restore
 and 16 lake cases. The runner also launches the embedded archive test
 separately. Adding `--openssl-library` selects two signed native recovery
 cases. Each signed case runs a cold restore and reconciles the published
@@ -825,8 +830,8 @@ generation with simulated GCS and ZIP copies.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The JSON lists 62 passed cases with signed recovery
-or 60 without, UTC timestamps, issuer and relay measurements and tool digests.
+exits successfully. The JSON lists 64 passed cases with signed recovery
+or 62 without, UTC timestamps, issuer and relay measurements and tool digests.
 With `--openssl-library`, the JSON includes `signed_recovery`. The
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.

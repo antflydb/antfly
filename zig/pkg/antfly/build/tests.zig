@@ -5207,6 +5207,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog recovery binds",
             "hosted catalog rejects scheduling hints",
             "hosted catalog sizes routed and colocated",
+            "hosted catalog propagates peer TLS requirements",
             "hosted catalog derives SQL peer deadlines",
             "hosted catalog routes retained credentials",
             "metadata SQL session routing",

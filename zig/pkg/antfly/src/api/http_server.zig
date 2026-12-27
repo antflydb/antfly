@@ -2132,13 +2132,21 @@ pub const ApiHttpServerConfig = struct {
         return .{ .secret = secret, .issuer = issuer };
     }
 
-    pub fn configureDefaultSqlPeerTransport(self: *ApiHttpServerConfig, transport: @import("../common/http/std_http_executor.zig").StdHttpExecutorConfig) void {
-        self.sql_peer_transport_config = .{
-            .max_response_bytes = if (transport.resolve_before_connect) transport.max_response_bytes else ApiHttpServer.max_sql_response_bytes,
-            .connect_timeout_ms = transport.connect_timeout_ms,
-            .cache_resolved_addresses = transport.cache_resolved_addresses,
-            .keep_alive = true,
-        };
+    /// Session RPCs and admitted SQL requests use separate network lanes.
+    /// Install the pair together on data and metadata gateways. A supplied
+    /// executor or per-lane override stays under the caller's ownership.
+    pub fn installSessionTransport(
+        self: *ApiHttpServerConfig,
+        executor: http_common.RequestExecutor,
+        transport: ?@import("../common/http/std_http_executor.zig").StdHttpExecutorConfig,
+    ) void {
+        if (self.session_executor != null) return;
+        self.session_executor = executor;
+        if (self.admitted_sql_peer_executor != null or self.sql_peer_transport_config != null) return;
+        const peer = transport orelse return;
+        var config = @import("../replication/transport/mod.zig").forwardingConfig(peer);
+        config.max_response_bytes = if (peer.resolve_before_connect) peer.max_response_bytes else ApiHttpServer.max_sql_response_bytes;
+        self.sql_peer_transport_config = config;
     }
 
     pub fn configureRemoteCatalogPublicationAuthority(self: *ApiHttpServerConfig) void {

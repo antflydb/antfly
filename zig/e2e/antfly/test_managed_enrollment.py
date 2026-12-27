@@ -4329,6 +4329,11 @@ def _enrollment_variants(
         ),
         *_enrollment_variants("relational", storage_mode="protected_relational"),
         *_enrollment_variants(
+            "relational-strict-pq",
+            storage_mode="protected_relational",
+            strict_pq=True,
+        ),
+        *_enrollment_variants(
             "relational-strict-pq-compacted-catchup",
             storage_mode="protected_relational",
             strict_pq=True,
@@ -4699,6 +4704,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 admin_conn.execute(f"GRANT {role_names[0]} TO {writer}").statusmessage
                 == "GRANT ROLE"
             )
+            # The granting connection has no retained state under test. A
+            # strict TLS and failover run can exceed pgwire's idle timeout
+            # before revocation. Keep only the subjects' sessions live.
+            admin_conn.close()
             http_key = "http-sql-visit"
             http_delete = "DELETE FROM enrolled_records WHERE _id = $1"
             deletion = managed_sql("prepare", http_delete, [http_key])["managed_write"]
@@ -4889,7 +4898,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 == "INSERT 0 1"
             )
 
+            def verify_writer_receipt(connection):
+                observed = select(
+                    connection, pg_observe, (pg_managed_key,), prepare=True
+                )
+                assert json.loads(observed.fetchone()[0]) == pg_receipt
+
             def verify_pgwire_retry():
+                # Keep the original prepared observer active on both sides
+                # of failover and verify its grant before we revoke it.
+                verify_writer_receipt(writer_conn)
                 with connect(origin, writer, password) as reconnected:
                     assert (
                         select(
@@ -4897,14 +4915,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                         ).statusmessage
                         == "DELETE 0"
                     )
-                    assert (
-                        json.loads(
-                            select(
-                                reconnected, pg_observe, (pg_managed_key,), prepare=True
-                            ).fetchone()[0]
-                        )
-                        == pg_receipt
-                    )
+                    verify_writer_receipt(reconnected)
                 assert select(
                     reader_conn,
                     "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
@@ -4912,10 +4923,13 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 ).fetchall() == [(27, notes)]
 
             verify_pgwire_retry()
-            if checkpoint_compaction:
+            # Exercise the metadata listener's routed SQL client on strict
+            # TLS independently of the much longer checkpoint transfer.
+            if strict_pq or checkpoint_compaction:
                 activation, policy = cluster.start_checkpoint_rollout(
                     int(published["table_id"]), key="visit-1"
                 )
+            if checkpoint_compaction:
                 group = int(activation["data_group"])
 
                 lookup = {
@@ -5064,7 +5078,6 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 writer_conn = sql_connections.enter_context(
                     connect(origin, writer, password)
                 )
-                admin_conn = sql_connections.enter_context(connect(origin))
                 for key in keys:
                     assert select(
                         reader_conn,
@@ -5141,6 +5154,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert select(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
+            verify_writer_receipt(writer_conn)
             committed_writer = cluster.data_procs[data_writer]
             committed_writer.kill()
             committed_writer.wait(timeout=10)
@@ -5167,6 +5181,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             verify_http_retry()
             verify_http_prepared_retry()
             verify_pgwire_retry()
+            admin_conn = sql_connections.enter_context(connect(origin))
             assert (
                 admin_conn.execute(
                     f"REVOKE {role_names[1]} FROM {writer}"

@@ -66,7 +66,7 @@ pub fn Runtime(comptime Group: type) type {
                 .app = undefined,
             };
             errdefer self.backend_runtime.deinit();
-            try self.executor.initInPlaceFallible(alloc, hosted_catalog.dataTransport(.{}, false));
+            try self.executor.initInPlaceFallible(alloc, try hosted_catalog.dataTransport(.{}, false));
             errdefer self.executor.deinit();
 
             const runtime = self.backend_runtime.runtime;

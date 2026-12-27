@@ -30,6 +30,9 @@ pub const IoHttpExecutorConfig = struct {
     read_timeout_ms: u64 = 30_000,
     write_timeout_ms: u64 = 30_000,
     keep_alive: bool = false,
+    tls_key_exchange: @FieldType(httpx.ClientConfig, "tls_key_exchange") = .hybrid_on_tls,
+    /// Borrowed for the lifetime of the transport, like StdHttpExecutorConfig.
+    tls_ca_file: ?[]const u8 = null,
     cache_resolved_addresses: bool = true,
     pool_max_connections: u32 = 20,
     pool_max_per_host: u32 = 5,
@@ -58,6 +61,8 @@ pub const IoHttpExecutor = struct {
             // buffered path applies its ceiling per request below.
             .max_response_size = std.math.maxInt(usize),
             .keep_alive = cfg.keep_alive,
+            .tls_key_exchange = cfg.tls_key_exchange,
+            .tls_ca_file = cfg.tls_ca_file,
             .pool_max_connections = cfg.pool_max_connections,
             .pool_max_per_host = cfg.pool_max_per_host,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,

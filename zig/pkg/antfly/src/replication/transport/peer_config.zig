@@ -18,6 +18,20 @@
 const std = @import("std");
 const transport = @import("../../common/http/std_http_executor.zig");
 
+/// Translate a resolved peer policy to the lane-bound client used by
+/// distributed reads, routed maintenance and admitted SQL forwarding.
+/// Request limits belong to the caller. Never copy retries or timeouts
+/// from a consensus round into an already admitted application operation.
+pub fn forwardingConfig(peer: transport.StdHttpExecutorConfig) @import("../../common/http/io_http_executor.zig").IoHttpExecutorConfig {
+    return .{
+        .connect_timeout_ms = peer.connect_timeout_ms,
+        .tls_key_exchange = peer.tls_key_exchange,
+        .tls_ca_file = peer.tls_ca_file,
+        .cache_resolved_addresses = peer.cache_resolved_addresses,
+        .keep_alive = true,
+    };
+}
+
 pub fn peerHttpExecutorConfig(configured: transport.StdHttpExecutorConfig) !transport.StdHttpExecutorConfig {
     const env = @import("antfly_platform").env;
     return configurePeerTls(configured, env.getenvSlice("ANTFLY_RAFT_TLS_KEY_EXCHANGE"), env.getenvSlice("ANTFLY_RAFT_TLS_CA_FILE"));

@@ -119,7 +119,9 @@ and capability negotiation all use the same restricted source.
 A dedicated PostgreSQL replication spool belongs to the host. The public
 handler and replication source worker borrow the same opened store. Both
 hosts size their HTTP executors for routed index replies and use the host
-transport for SQL peers unless the operator supplies an override.
+transport for SQL peers unless the operator supplies an override. Routed
+data clients and SQL forwarding inherit the peer TLS minimum and CA file.
+This also applies when the catalog opens a separate client for data RPCs.
 
 A batch can encounter an unavailable catalog while resolving its first
 table binding. That lookup and the native route probe run before any

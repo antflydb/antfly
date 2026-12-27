@@ -6717,7 +6717,7 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
-        const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
+        const executor_config = try @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
         var incarnation: u128 = 0;
         try io.randomSecure(std.mem.asBytes(&incarnation));
         if (incarnation == 0) return error.InvalidControlReceiptPosition;
@@ -15840,16 +15840,15 @@ pub const DataServer = struct {
         api_server_cfg.row_policy_install = .{ .ptr = self, .execute_fn = installRowPolicyControl };
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
-        // Reuse the Raft host's transport unless the caller supplied one.
+        // Install both network lanes from the mounted peer policy.
         if (api_server_cfg.dag_preparation == null) api_server_cfg.dag_preparation = .{ .ptr = self, .discover = .{ .ptr = self, .discover = discoverExternalDagOwners }, .seal = sealExternalDagSource, .plan = planExternalDagVotes };
         if (api_server_cfg.dag_source_resolver == null) api_server_cfg.dag_source_resolver = self.dagSourceResolver();
         if (api_server_cfg.session_router == null) api_server_cfg.session_router = self.dataReadGroupRouter();
         if (api_server_cfg.session_executor == null) {
             if (self.data_raft) |raft| {
-                api_server_cfg.session_executor = raft.host.http_host.request_executor;
-                if (raft.host.http_host.executor) |executor| api_server_cfg.configureDefaultSqlPeerTransport(executor.cfg);
+                api_server_cfg.installSessionTransport(raft.host.http_host.request_executor, if (raft.host.http_host.executor) |executor| executor.cfg else null);
             } else if (self.owned_remote_transaction_sessions != null) {
-                api_server_cfg.session_executor = try self.distributedReadExecutor();
+                api_server_cfg.installSessionTransport(try self.distributedReadExecutor(), try self.forwardingPeerConfig());
             }
         }
         api_server_cfg.resource_manager = &self.provisioned_storage.resource_manager;
@@ -29200,6 +29199,13 @@ pub const DataServer = struct {
         }
     }
 
+    fn forwardingPeerConfig(self: *DataServer) !antfly.common.http.StdHttpExecutorConfig {
+        if (self.data_raft) |raft| {
+            if (raft.host.http_host.executor) |executor| return executor.cfg;
+        }
+        return @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{});
+    }
+
     fn distributedReadExecutor(self: *DataServer) !antfly.common.http.RequestExecutor {
         if (self.distributed_read_http_executor == null) {
             const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
@@ -29208,13 +29214,14 @@ pub const DataServer = struct {
                 else => return err,
             };
             defer lane.release();
+            const config = @import("../replication/transport/mod.zig").forwardingConfig(try self.forwardingPeerConfig());
             const executor = try self.alloc.create(antfly.common.http.IoHttpExecutor);
             // Query/API workers synchronously await these requests. The HTTP
             // client needs nested request/connect/socket watchdog tasks, so it
             // must not compete with callers on the API lane. Reuse the bounded
             // forwarding lane and one keep-alive client; reserve the complete
             // task graph for each request below, before any bytes are sent.
-            executor.* = antfly.common.http.IoHttpExecutor.init(self.alloc, lane.io(), .{ .keep_alive = true });
+            executor.* = antfly.common.http.IoHttpExecutor.init(self.alloc, lane.io(), config);
             self.distributed_read_http_executor = executor;
         }
         return .{
@@ -48215,7 +48222,7 @@ const RemoteMetadataSource = struct {
         io_impl: *std.Io.Threaded,
     ) !RemoteMetadataSource {
         if (base_uris.len == 0) return error.MissingMetadataApi;
-        var executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{
+        var executor_config = try @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{
             .keep_alive = true,
             // An immutable private restore plan may fill its canonical
             // limit; the outer JSON string can escape every source byte.

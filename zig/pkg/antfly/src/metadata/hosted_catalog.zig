@@ -98,8 +98,11 @@ const Transport = @import("../common/http/std_http_executor.zig").StdHttpExecuto
 /// The executor caps even requests with an explicit upper bound. Size it
 /// for the largest response this application can legitimately request.
 /// The merge driver may borrow this executor on a colocated mount.
-pub fn dataTransport(base: Transport, serves_merge: bool) Transport {
-    var result = base;
+/// Routed catalogs open a separate data client. Resolve the deployment
+/// TLS policy here as well as at consensus peer startup so every internal
+/// data call uses the same minimum policy and trust roots.
+pub fn dataTransport(base: Transport, serves_merge: bool) !Transport {
+    var result = try @import("../replication/transport/mod.zig").peerHttpExecutorConfig(base);
     result.max_response_bytes = @max(result.max_response_bytes, @import("../api/relational_index/owner_execution.zig").SourceResponse.max_wire_bytes);
     if (serves_merge) {
         result.max_response_bytes = @max(result.max_response_bytes, local.storage_db_online_merge_io_contract.max_response_bytes);
@@ -114,11 +117,9 @@ pub const Services = struct {
     transport: ?Transport,
     payloads: *const @import("cdc_payload_store.zig").Binding,
 
-    fn install(self: Services, cfg: *api.ApiHttpServerConfig) void {
+    fn install(self: Services, cfg: *api.ApiHttpServerConfig, executor: local.common_http_http_common.RequestExecutor) void {
         if (self.payloads.files != null) cfg.pgwire_spool_store = self.payloads.store;
-        if (cfg.session_executor == null and cfg.sql_peer_transport_config == null) {
-            if (self.transport) |transport| cfg.configureDefaultSqlPeerTransport(transport);
-        }
+        cfg.installSessionTransport(executor, self.transport);
     }
 };
 
@@ -213,7 +214,7 @@ pub const Application = struct {
         }
 
         var cfg = base;
-        options.services.install(&cfg);
+        options.services.install(&cfg, options.executor);
         cfg.backend_runtime = options.runtime;
         cfg.privacy_scan_coordinator = true;
         cfg.session_maintenance_local_only = true;
@@ -222,7 +223,6 @@ pub const Application = struct {
         cfg.prepared_transaction_group_id = options.group;
         cfg.configureRemoteCatalogPublicationAuthority();
         if (cfg.session_router == null) cfg.session_router = options.session_router;
-        if (cfg.session_executor == null) cfg.session_executor = options.executor;
         if (options.session_host) |host| {
             if (useCatalogSessions(&cfg)) {
                 self.session_store = try sessions.Owned.create(a, options.group, host);
@@ -348,14 +348,39 @@ test "hosted catalog rejects scheduling hints without publication fences and bin
 
 test "hosted catalog sizes routed and colocated data transports for actual source replies" {
     const size = @import("../api/relational_index/owner_execution.zig").SourceResponse.max_wire_bytes;
-    const routed = dataTransport(.{ .max_response_bytes = 1024, .connect_timeout_ms = 123 }, false);
+    const routed = try dataTransport(.{ .max_response_bytes = 1024, .connect_timeout_ms = 123 }, false);
     try std.testing.expectEqual(size, routed.max_response_bytes);
     try std.testing.expectEqual(123, routed.connect_timeout_ms);
-    const merged = dataTransport(routed, true);
+    const merged = try dataTransport(routed, true);
     try std.testing.expect(merged.max_response_bytes >= local.storage_db_online_merge_io_contract.max_response_bytes);
     try std.testing.expect(merged.max_response_bytes >= routed.max_response_bytes);
     const configured = merged.max_response_bytes + 1;
-    try std.testing.expectEqual(configured, dataTransport(.{ .max_response_bytes = configured }, true).max_response_bytes);
+    try std.testing.expectEqual(configured, (try dataTransport(.{ .max_response_bytes = configured }, true)).max_response_bytes);
+}
+
+test "hosted catalog propagates peer TLS requirements to routed data and SQL forwarding" {
+    const io_http = @import("../common/http/io_http_executor.zig");
+    const path = "/var/lib/antfly/test-ca.pem";
+    for ([_]bool{ false, true }) |serves_merge| {
+        const transport = try dataTransport(.{
+            .tls_key_exchange = .require_mlkem1024_mldsa87,
+            .tls_ca_file = path,
+        }, serves_merge);
+        try std.testing.expectEqual(.require_mlkem1024_mldsa87, transport.tls_key_exchange);
+        try std.testing.expectEqualStrings(path, transport.tls_ca_file.?);
+        const services: Services = .{ .transport = transport, .payloads = &.{} };
+        var cfg: api.ApiHttpServerConfig = .{};
+        var session_client = io_http.IoHttpExecutor.init(std.testing.allocator, std.testing.io, @import("../replication/transport/mod.zig").forwardingConfig(transport));
+        defer session_client.deinit();
+        services.install(&cfg, session_client.executor());
+        try std.testing.expectEqual(session_client.executor().ptr, cfg.session_executor.?.ptr);
+        try std.testing.expectEqual(transport.tls_key_exchange, session_client.client.config.tls_key_exchange);
+        try std.testing.expectEqualStrings(path, session_client.client.config.tls_ca_file.?);
+        var client = io_http.IoHttpExecutor.init(std.testing.allocator, std.testing.io, cfg.sql_peer_transport_config.?);
+        defer client.deinit();
+        try std.testing.expectEqual(transport.tls_key_exchange, client.client.config.tls_key_exchange);
+        try std.testing.expectEqualStrings(path, client.client.config.tls_ca_file.?);
+    }
 }
 
 test "hosted catalog derives SQL peer deadlines from transport and honors explicit overrides" {
@@ -364,13 +389,29 @@ test "hosted catalog derives SQL peer deadlines from transport and honors explic
         .payloads = &.{},
     };
     var cfg: api.ApiHttpServerConfig = .{};
-    inputs.install(&cfg);
+    const io_http = @import("../common/http/io_http_executor.zig");
+    var first = io_http.IoHttpExecutor.init(std.testing.allocator, std.testing.io, .{});
+    defer first.deinit();
+    var second = io_http.IoHttpExecutor.init(std.testing.allocator, std.testing.io, .{});
+    defer second.deinit();
+    inputs.install(&cfg, first.executor());
     try std.testing.expectEqual(3210, cfg.sql_peer_transport_config.?.connect_timeout_ms);
     try std.testing.expect(!cfg.sql_peer_transport_config.?.cache_resolved_addresses);
     try std.testing.expect(cfg.sql_peer_transport_config.?.keep_alive);
-    cfg.sql_peer_transport_config.?.connect_timeout_ms = 670;
-    inputs.install(&cfg);
+    cfg = .{ .sql_peer_transport_config = .{ .connect_timeout_ms = 670 } };
+    inputs.install(&cfg, first.executor());
     try std.testing.expectEqual(670, cfg.sql_peer_transport_config.?.connect_timeout_ms);
+    inputs.install(&cfg, second.executor());
+    try std.testing.expectEqual(first.executor().ptr, cfg.session_executor.?.ptr);
+    cfg = .{ .admitted_sql_peer_executor = first.executor() };
+    inputs.install(&cfg, second.executor());
+    try std.testing.expectEqual(first.executor().ptr, cfg.admitted_sql_peer_executor.?.ptr);
+    try std.testing.expectEqual(second.executor().ptr, cfg.session_executor.?.ptr);
+    try std.testing.expect(cfg.sql_peer_transport_config == null);
+    cfg = .{ .session_executor = first.executor() };
+    inputs.install(&cfg, second.executor());
+    try std.testing.expectEqual(first.executor().ptr, cfg.session_executor.?.ptr);
+    try std.testing.expect(cfg.sql_peer_transport_config == null);
 }
 
 test "hosted catalog routes retained credentials to their data gateway without aliasing metadata issuers" {
