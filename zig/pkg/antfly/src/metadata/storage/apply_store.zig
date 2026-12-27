@@ -7118,7 +7118,31 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         _ = try client.submit(&owner, a, context, &collect);
         const publish: checkpoint_change.Command = .{ .publish = .{ .ref = reservation, .decision = decision } };
         for (voters, approvals, 1..) |voter, *proof, slot| {
-            const sent = try client.submit(&owner, a, context, &.{ .approve = .{ .ref = reservation, .cut = decision.cut, .node = voter.node, .proof = proof.* } });
+            const vote: checkpoint_change.Command = .{ .approve = .{ .ref = reservation, .cut = decision.cut, .node = voter.node, .proof = proof.* } };
+            if (slot == 1) {
+                // The incoming store still reports the file, but its Raft
+                // observation disappears between preflight and ordered apply.
+                var runtime_only = reports[2];
+                runtime_only.group_statuses = &.{};
+                owner.before_proposal = runtime_only;
+                const before_vote = owner.index;
+                try t.expectError(error.MetadataMutationOutcomeUnknown, client.submit(&owner, a, context, &vote));
+                try t.expectEqual(before_vote + 2, owner.index);
+                {
+                    var read = try store.store.beginReadTxn();
+                    defer read.abort();
+                    const active = try ApplyStore.ReportAddress.active(a, &read, group, runtime_only.store_id);
+                    const observed = (try ApplyStore.readStoreGroupReportTxn(a, &read, group, active, data, true)) orelse return error.TestUnexpectedResult;
+                    try t.expectEqual(1, observed.runtime_statuses.len);
+                    try t.expectEqual(0, observed.group_statuses.len);
+                    const address: checkpoint_change.Address = .{ .data = data, .part = .approval, .slot = slot };
+                    try t.expect(try address.read(&read, group) == null);
+                }
+                try t.expectError(error.ReadUnavailable, client.submit(&owner, a, context, &vote));
+                try t.expectEqual(before_vote + 2, owner.index);
+                try owner.append(.{ .upsert_store = reports[2] });
+            }
+            const sent = try client.submit(&owner, a, context, &vote);
             const seen = try client.submit(&owner, a, context, &.{ .inspect = .{ .ref = reservation, .slot = .{ .part = .approval, .index = @intCast(slot) } } });
             try t.expectEqual(sent.command_sha256.?, seen.receipt.?.evidence_sha256);
         }
@@ -34136,6 +34160,9 @@ pub const ApplyStore = struct {
             const id = member.identity;
             const address = try ReportAddress.active(a, txn, group, id.store_id);
             const report = (try readStoreGroupReportTxn(a, txn, group, address, cut.data_group, false)) orelse return error.ReadUnavailable;
+            // A valid listing can contain only the runtime component.
+            // Without a Raft observation the liveness fence is unavailable.
+            if (report.group_statuses.len == 0) return error.ReadUnavailable;
             if (report.group_statuses.len != 1) return error.InvalidCatalogRecord;
             const status = report.group_statuses[0];
             if (!status.local_voter or !status.voter_set_known or status.voter_count != nodes.len or
