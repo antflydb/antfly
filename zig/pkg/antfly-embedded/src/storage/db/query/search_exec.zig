@@ -395,6 +395,7 @@ pub const GraphIndexEstimate = runtime_preflight.GraphIndexEstimate;
 pub const RuntimePreflightSummary = runtime_preflight.RuntimePreflightSummary;
 
 pub const DenseSearchExecutor = struct {
+    owned_range: types.ByteRange = .{ .start = "", .end = "" },
     load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     /// The provider maps public document IDs exactly into its native identity space.
     exact_doc_id_filters: bool = false,
@@ -19490,6 +19491,59 @@ fn countAnalyzedTokensInJsonValue(alloc: Allocator, value: std.json.Value) !u64 
     };
 }
 
+/// Ownership is independent of user filters and ordinal selections. HBC and
+/// the exact route both run this predicate before admitting a candidate.
+/// Keep adjacent owned keys batched, without sending retained neighbours to
+/// a policy callback or asking it to resolve identities outside this shard.
+pub const DenseCandidateScope = struct {
+    bounds: types.ByteRange,
+    residual: ?types.NativeKeyPredicate = null,
+
+    pub fn predicate(self: *@This()) @FieldType(vectorindex_mod.SearchRequest, "key_predicate") {
+        if (self.bounds.start.len == 0 and self.bounds.end.len == 0) {
+            const p = self.residual orelse return null;
+            return .{ .ptr = p.ptr, .allows = p.allows, .allows_many = p.allows_many };
+        }
+        return .{ .ptr = self, .allows = allows, .allows_many = allowsMany };
+    }
+
+    fn owns(self: *const @This(), key: []const u8) bool {
+        return key.len != 0 and self.bounds.contains(key);
+    }
+
+    fn allows(raw: *anyopaque, key: []const u8) !bool {
+        const self: *const @This() = @ptrCast(@alignCast(raw));
+        if (!self.owns(key)) return false;
+        const p = self.residual orelse return true;
+        return p.allows(p.ptr, key);
+    }
+
+    fn allowsMany(raw: *anyopaque, keys: []const []const u8, output: []bool) !void {
+        if (keys.len != output.len) return error.InvalidSearchFilter;
+        const self: *const @This() = @ptrCast(@alignCast(raw));
+        const p = self.residual orelse {
+            for (keys, output) |key, *keep| keep.* = self.owns(key);
+            return;
+        };
+        var cursor: usize = 0;
+        while (cursor < keys.len) {
+            if (!self.owns(keys[cursor])) {
+                output[cursor] = false;
+                cursor += 1;
+                continue;
+            }
+            const start = cursor;
+            cursor += 1;
+            while (cursor < keys.len and self.owns(keys[cursor])) cursor += 1;
+            if (p.allows_many) |many| {
+                try many(p.ptr, keys[start..cursor], output[start..cursor]);
+            } else {
+                for (keys[start..cursor], output[start..cursor]) |key, *keep| keep.* = try p.allows(p.ptr, key);
+            }
+        }
+    }
+};
+
 pub fn searchDense(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -19730,6 +19784,11 @@ fn searchDenseInternalScoped(
     else
         score_order_k;
 
+    const bounds = executor.owned_range;
+    const members = (bounds.start.len != 0 or bounds.end.len != 0) and (chunk_backed or multi_source_members);
+    var owned_keys = if (members) try vectorMemberRange(filter_alloc, bounds) else bounds;
+    defer if (members) owned_keys.deinit(filter_alloc);
+    var candidate_scope: DenseCandidateScope = .{ .bounds = owned_keys, .residual = if (dense_residual) req.native_key_predicate else null };
     while (true) {
         var score_exactness = SortPlanExactness.approximate;
         var projected_source_profile = ProjectedSourceLoadProfile{};
@@ -19762,7 +19821,7 @@ fn searchDenseInternalScoped(
             .epsilon = resolved_epsilon,
             .rerank_factor = resolveRerankFactor(effort),
             .filter_prefix = req.filter_prefix,
-            .key_predicate = if (dense_residual) if (req.native_key_predicate) |predicate| .{ .ptr = predicate.ptr, .allows = predicate.allows, .allows_many = predicate.allows_many } else null else null,
+            .key_predicate = candidate_scope.predicate(),
             .distance_over = dense.min_distance orelse req.distance_over,
             .distance_under = dense.max_distance orelse req.distance_under,
             .filter_ids = effective_filter_ids,
@@ -20126,6 +20185,7 @@ fn searchDenseInternalScoped(
             };
             var doc_key_owned = true;
             errdefer if (doc_key_owned) alloc.free(doc_key);
+            if ((bounds.start.len != 0 or bounds.end.len != 0) and !candidate_scope.owns(doc_key)) return error.IndexRebuilding;
             var source_artifact_ref = if (entry.embedding_names.len > 0 or chunk_backed)
                 try artifact_ids.decodeArtifactRefAlloc(alloc, doc_key)
             else
@@ -22099,14 +22159,7 @@ fn sparseHitOrdinal(
     return try lookup(executor.ctx, alloc, hit_doc_id, generation);
 }
 
-// Member and multi-source posting identities sort by their encoded parent
-// document. Map the two bounds once, retaining all descendants at the lower
-// endpoint and none at the upper endpoint, including escaped component bytes.
-fn sparseMemberRange(alloc: Allocator, range: types.ByteRange) !types.ByteRange {
-    const lower = try internal_keys.documentRangeLowerAlloc(alloc, range.start);
-    errdefer alloc.free(lower);
-    return .{ .start = lower, .end = (try internal_keys.documentRangeEndAlloc(alloc, range.end)) orelse "" };
-}
+const vectorMemberRange = @import("../range_state.zig").vectorMemberRange;
 
 pub fn searchSparse(
     alloc: Allocator,
@@ -22252,7 +22305,7 @@ pub fn searchSparse(
     const bounds = executor.owned_range;
     const bounded = bounds.start.len != 0 or bounds.end.len != 0;
     const members = bounded and (chunk_backed or multi_source_members);
-    var owned_keys = if (members) try sparseMemberRange(alloc, bounds) else bounds;
+    var owned_keys = if (members) try vectorMemberRange(alloc, bounds) else bounds;
     defer if (members) owned_keys.deinit(alloc);
     while (true) {
         const effective_k = candidate_window;
@@ -29382,10 +29435,43 @@ test "dense projected source load rejects expired deadline before load" {
     try std.testing.expectEqual(@as(usize, 0), profile.batch_count);
 }
 
+test "db range cardinality dense candidate scope gates batches before residual authorization" {
+    const t = std.testing;
+    const Harness = struct {
+        calls: usize = 0,
+
+        fn one(_: *anyopaque, key: []const u8) !bool {
+            if (key.len != 1 or key[0] < 'b' or key[0] >= 'e') return error.ForeignSource;
+            return !std.mem.eql(u8, key, "c");
+        }
+
+        fn many(raw: *anyopaque, keys: []const []const u8, output: []bool) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            for (keys, output) |key, *keep| keep.* = try one(raw, key);
+        }
+    };
+    var harness: Harness = .{};
+    var scope: DenseCandidateScope = .{
+        .bounds = .{ .start = "b", .end = "e" },
+        .residual = .{ .ptr = &harness, .allows = Harness.one, .allows_many = Harness.many },
+    };
+    const p = scope.predicate().?;
+    const keys = [_][]const u8{ "", "a", "b", "c", "e", "d", "z" };
+    var output: [keys.len]bool = undefined;
+    try p.allowsMany(&keys, &output);
+    try t.expectEqualSlices(bool, &.{ false, false, true, false, false, true, false }, &output);
+    try t.expectEqual(2, harness.calls);
+    for (keys, output) |key, expected| try t.expectEqual(expected, try p.allows(p.ptr, key));
+    scope.residual = null;
+    try t.expect(try p.allows(p.ptr, "c"));
+    try t.expect(!try p.allows(p.ptr, "e"));
+}
+
 test "sparse owner range includes member and embedding aliases only with their parent" {
     const alloc = std.testing.allocator;
     const range: types.ByteRange = .{ .start = "m\x00", .end = "m\x00z" };
-    var physical = try sparseMemberRange(alloc, range);
+    var physical = try vectorMemberRange(alloc, range);
     defer physical.deinit(alloc);
     for ([_][]const u8{ "m", "m\x00", "m\x00a", "m\x00z", "n" }) |doc| {
         const chunk = try internal_keys.chunkArtifactKeyAlloc(alloc, doc, "chunks", 7);

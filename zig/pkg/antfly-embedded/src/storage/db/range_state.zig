@@ -186,6 +186,17 @@ pub fn decodeRangeAlloc(alloc: Allocator, raw: []const u8) !docstore_mod.ByteRan
     return .{ .start = start, .end = end };
 }
 
+/// All posting aliases of a document sort within its encoded component.
+/// Translate the cut once per batch, retaining escaped NULs and excluding
+/// every descendant of the upper endpoint.
+pub fn vectorMemberRange(alloc: Allocator, range: docstore_mod.ByteRange) !docstore_mod.ByteRange {
+    const keys = @import("../internal_keys.zig");
+    if (range.start.len == 0 and range.end.len == 0) return .{ .start = "", .end = "" };
+    const lower = try keys.documentRangeLowerAlloc(alloc, range.start);
+    errdefer alloc.free(lower);
+    return .{ .start = lower, .end = (try keys.documentRangeEndAlloc(alloc, range.end)) orelse "" };
+}
+
 pub fn freeRange(alloc: Allocator, byte_range: docstore_mod.ByteRange) void {
     if (byte_range.start.len > 0) alloc.free(@constCast(byte_range.start));
     if (byte_range.end.len > 0) alloc.free(@constCast(byte_range.end));

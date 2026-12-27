@@ -29566,6 +29566,9 @@ pub const DataServer = struct {
         // artifact admission is a catalog-only command with no row timestamp.
         // A wall-clock override would change either command's replay contract.
         if (proposal_req.logical_publication_control != null or proposal_req.logical_publication_gc != null) return proposal_req;
+        // The receiver adopts a proof for an existing source cut. The
+        // isolated control rejects any authored or injected row timestamp.
+        if (proposal_req.merge_proof_adoption != null) return proposal_req;
         if (proposal_req.dag_source_fence != null or proposal_req.merge_page != null or proposal_req.online_source != null or proposal_req.artifact_catalog != null or proposal_req.artifact_publication != null or proposal_req.artifact_publication_transport != null or proposal_req.row_policy_publication != null or proposal_req.group_source != null or proposal_req.sql_lock != null or proposal_req.resolver_review != null or proposal_req.leann_record != null or proposal_req.context_dependency != null) return proposal_req;
         // DB.batch treats zero as "read realtime now". Materialize that value
         // once before any forwarding or Raft encoding so every replica applies

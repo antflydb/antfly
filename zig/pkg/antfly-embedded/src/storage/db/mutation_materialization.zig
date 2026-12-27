@@ -487,19 +487,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var final_artifact_mutations = std.StringHashMapUnmanaged(FinalDenseArtifactMutation).empty;
             defer final_artifact_mutations.deinit(alloc);
 
+            // Retained rows are still available to handoff. They cannot
+            // change this owner's materialized counters or bootstrap delta.
+            var owned_members = try @import("range_state.zig").vectorMemberRange(alloc, index_manager.byte_range);
+            defer owned_members.deinit(alloc);
             for (delete_keys) |key| {
-                if (!isEmbedding(key)) continue;
+                if (!isEmbedding(key) or !owned_members.contains(key)) continue;
                 const gop = try final_artifact_mutations.getOrPut(alloc, key);
                 if (!gop.found_existing) gop.value_ptr.* = .deleted;
             }
             for (store_writes.items, 0..) |write, write_idx| {
-                if (!isEmbedding(write.key)) continue;
+                if (!isEmbedding(write.key) or !owned_members.contains(write.key)) continue;
                 try final_artifact_mutations.put(alloc, write.key, .{ .write = write_idx });
             }
             for (promotions, 0..) |promotion, promotion_idx| {
-                if (!isEmbedding(promotion.final_key)) continue;
+                if (!isEmbedding(promotion.final_key) or !owned_members.contains(promotion.final_key)) continue;
                 try final_artifact_mutations.put(alloc, promotion.final_key, .{ .promotion = promotion_idx });
             }
+
+            if (final_artifact_mutations.count() == 0) return;
 
             // Resolve the committed side of every overwrite through one sorted
             // probe. Point-reading here made the globally serialized commit section

@@ -2064,7 +2064,14 @@ pub const Store = struct {
             .coverages = coverages,
             .scope_names = &scope_names,
         };
-        try doc_store.scanReadTxnWithContext(txn, "", "", .{ .physical_payloads = options.encoding == .artifact_reference }, &scan_context, ScanContext.scan);
+        // A split changes ownership without deleting predecessor payloads
+        // or advancing replay. Certify only members of this snapshot's range.
+        const ranges = @import("db/range_state.zig");
+        const owner = try ranges.loadRangeTxn(self.alloc, txn);
+        defer ranges.freeRange(self.alloc, owner);
+        var members = try ranges.vectorMemberRange(self.alloc, owner);
+        defer members.deinit(self.alloc);
+        try doc_store.scanReadTxnWithContext(txn, members.start, members.end, .{ .physical_payloads = options.encoding == .artifact_reference }, &scan_context, ScanContext.scan);
         for (0..options.shard_count) |shard| {
             try scan_context.flush(shard);
             try build_spools.sync(shard);
@@ -9229,6 +9236,45 @@ test "vector block store empty authority checkpoints directly in logical shards"
         var decoded: [2]f32 = undefined;
         const value = (try recovered.get("logical-b", 2, 1)).vector;
         try std.testing.expectEqualSlices(f32, &.{ 3.1415927, 2.7182817 }, try value.decodeExactInto(&decoded));
+    }
+}
+
+test "db range cardinality vector block rebuild excludes retained aliases at the snapshot cut" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ranges = @import("db/range_state.zig");
+    const scope: ArtifactScope = .{ .name_hash = internal_keys.embeddingArtifactScopeHashForName("generated"), .dimensions = 3 };
+    const payload = try artifact_codec.encodeDenseEmbeddingAlloc(a, null, &.{ 1, 2, 3 });
+    defer a.free(payload);
+    for ([_]Encoding{ .float16, .float32, .artifact_reference }) |encoding| {
+        var backend = @import("mem_backend.zig").Backend.init(a, .{});
+        defer backend.close();
+        var primary = try @import("docstore.zig").DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+        defer primary.close();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var keys: [3][]const u8 = undefined;
+        for ([_][]const u8{ "a", "m\x00", "m\x00z" }, &keys) |document, *key| {
+            key.* = try internal_keys.embeddingArtifactKeyForDocumentAlloc(arena.allocator(), document, "generated");
+            if (encoding == .artifact_reference) {
+                const reference = try @import("artifact_payload.zig").Reference.forArtifact(key.*, payload);
+                try primary.put(key.*, &reference.encode());
+            } else try primary.put(key.*, payload);
+        }
+        const encoded = try ranges.encodeRangeAlloc(a, .{ .start = "m\x00", .end = "m\x00z" });
+        defer a.free(encoded);
+        try primary.put(ranges.range_key, encoded);
+        var memory = lsm_backend.MemoryStorage.init(a);
+        defer memory.deinit();
+        var writer = try Store.open(a, memory.storage(), "/split-vector-base");
+        defer writer.deinit();
+        const stats = try writer.buildBaseFromArtifacts(&primary, 1, 1, .{ .shard_count = 2, .encoding = encoding, .artifact_scopes = &.{scope} });
+        try t.expectEqual(1, stats.vectors);
+        var opened = try Store.openWithBlocks(a, memory.storage(), "/split-vector-base");
+        defer opened.deinit();
+        try t.expectEqual(1, opened.baseOnlyCoverage(scope.coverageHash()).?.vector_count);
+        try t.expect((try opened.get(keys[0], 1, null)) == .missing);
+        try t.expect((try opened.get(keys[2], 1, null)) == .missing);
     }
 }
 

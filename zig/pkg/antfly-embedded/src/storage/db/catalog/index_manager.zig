@@ -5782,6 +5782,7 @@ pub const IndexManager = struct {
         var source_txn = try primary.beginReadTxnWithBlockCacheAdmission(.transient);
         defer source_txn.abort();
         const snapshot_sequence = try primary.lastReplaySequenceFromTxn(&source_txn, 0);
+        const range_epoch = try @import("../artifact_source_gap.zig").load(&source_txn);
         if (snapshot_sequence != applied_sequence) {
             std.log.info("shared vector-block build deferred at snapshot boundary applied_sequence={} snapshot_sequence={}", .{ applied_sequence, snapshot_sequence });
             return;
@@ -6011,8 +6012,15 @@ pub const IndexManager = struct {
         // publication; no allocation or reader admission follows CURRENT.
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         build_mu_locked = true;
+        // A range change has no replay record. If the split committed while
+        // this base was being encoded, its WAL suffix cannot repair the cut.
+        const current_epoch = blk: {
+            var probe = try primary.beginProbeTxn();
+            defer probe.abort();
+            break :blk try @import("../artifact_source_gap.zig").load(&probe);
+        };
         const tip = self.acquireVectorBlockGeneration();
-        const unchanged = tip == previous and was_dirty == self.vector_block_projection_dirty.load(.acquire) and
+        const unchanged = range_epoch == current_epoch and tip == previous and was_dirty == self.vector_block_projection_dirty.load(.acquire) and
             (!requires_stable_source or primary.lastReplaySequence(0) == applied_sequence);
         if (tip) |lease| lease.release();
         if (!unchanged) {
@@ -21485,6 +21493,7 @@ pub const IndexManager = struct {
     /// helper tasks only borrow immutable read requests and never this scope.
     pub const DenseReadSnapshot = struct {
         entry: *DenseIndex,
+        owned_range: types.ByteRange,
         pin_slot: usize,
         append_lag: u64,
         ann: hbc_mod.HBCIndex.QuerySnapshot,
@@ -21513,6 +21522,7 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             std.debug.assert(!self.active);
             self.entry.snapshot_pins.release(self.pin_slot);
+            self.owned_range.deinit(self.source.context.manager.alloc);
             self.source.deinit();
             self.ann.deinit();
             self.* = undefined;
@@ -21679,6 +21689,13 @@ pub const IndexManager = struct {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
             return null;
         }
+        // Narrowing a parent does not advance the replay sequence. Capture
+        // the actual owner cut with the generation, never a borrowed slice
+        // which can be replaced as soon as the query drops apply admission.
+        var owned_range = try @import("../range_state.zig").loadRangeTxn(self.alloc, &txn);
+        defer if (txn_owned) owned_range.deinit(self.alloc);
+        if (!std.mem.eql(u8, owned_range.start, self.byte_range.start) or !std.mem.eql(u8, owned_range.end, self.byte_range.end))
+            return declineSnapshotCapture("owner_range", sequence);
         const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return declineSnapshotCapture("pin_budget", sequence);
         if (!retain_primary) txn.abort();
         txn_owned = false;
@@ -21686,6 +21703,7 @@ pub const IndexManager = struct {
         generation_owned = false;
         return .{
             .entry = entry,
+            .owned_range = owned_range,
             .pin_slot = pin_slot,
             .append_lag = sequence - ann.sourceSequence(),
             .ann = ann,
@@ -24449,7 +24467,7 @@ pub const IndexManager = struct {
 
         const keep_write = try self.alloc.alloc(bool, writes.len);
         defer self.alloc.free(keep_write);
-        try computeDenseReplayKeepMask(self.alloc, writes, keep_write, entry.embedding_names.len > 0);
+        try self.computeOwnedDenseReplayKeepMask(entry, writes, keep_write);
 
         const out_vectors = try self.alloc.alloc(?[]const f32, writes.len);
         defer self.alloc.free(out_vectors);
@@ -33887,7 +33905,7 @@ pub const IndexManager = struct {
         try validateDenseEmbeddingWriteSources(entry, writes);
         const keep_write = try self.alloc.alloc(bool, writes.len);
         defer self.alloc.free(keep_write);
-        try computeDenseReplayKeepMask(self.alloc, writes, keep_write, entry.embedding_names.len > 0);
+        try self.computeOwnedDenseReplayKeepMask(entry, writes, keep_write);
 
         var dense_apply_working_bytes: u64 = 0;
         defer self.observeDenseApplyWorkingBytes(&dense_apply_working_bytes, 0);
@@ -34662,6 +34680,30 @@ pub const IndexManager = struct {
                 std.mem.eql(u8, a.doc_key, b.doc_key);
         }
     };
+
+    /// Recheck ownership at the physical writer. A prepared batch can
+    /// predate a split, and not every path goes through journal collection.
+    /// Reject inconsistent aliases before reading payloads or recovering
+    /// elided vectors. An entirely foreign write is simply not our work.
+    fn computeOwnedDenseReplayKeepMask(self: *IndexManager, entry: *const DenseIndex, writes: []const mapper.DenseEmbeddingWrite, keep: []bool) !void {
+        try computeDenseReplayKeepMask(self.alloc, writes, keep, entry.embedding_names.len > 0);
+        const range = self.byte_range;
+        if (range.start.len == 0 and range.end.len == 0) return;
+        var encoded = try @import("../range_state.zig").vectorMemberRange(self.alloc, range);
+        defer encoded.deinit(self.alloc);
+        for (writes, keep) |write, *selected| {
+            if (!selected.* or !std.mem.eql(u8, write.index_name, entry.config.name)) continue;
+            const member = if (internal_keys.isInternalUserKey(write.doc_key)) encoded else range;
+            selected.* = member.contains(write.doc_key);
+            if (write.parent_doc_key) |parent| {
+                if (range.contains(parent) != selected.*) return error.InvalidEmbeddingArtifactSource;
+            }
+            if (write.artifact_key) |artifact| {
+                if (!internal_keys.isInternalUserKey(artifact) or encoded.contains(artifact) != selected.*)
+                    return error.InvalidEmbeddingArtifactSource;
+            }
+        }
+    }
 
     fn computeDenseReplayKeepMask(alloc: Allocator, writes: []const mapper.DenseEmbeddingWrite, keep_write: []bool, use_artifact_identity: bool) !void {
         @memset(keep_write, true);

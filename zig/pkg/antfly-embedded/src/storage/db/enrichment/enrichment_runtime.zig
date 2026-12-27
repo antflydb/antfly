@@ -47113,6 +47113,7 @@ fn applyDenseArtifactCounterDimsDeltaRuntime(
     var identity = (try artifact_ids.decodeEmbeddingArtifactIdentityAlloc(runtime.alloc, artifact_key)) orelse return;
     defer identity.deinit(runtime.alloc);
     if (dims == 0) return;
+    if (!runtime.index_manager.byte_range.contains(identity.parent_doc_key orelse identity.doc_key)) return;
 
     var targets = std.ArrayListUnmanaged(usize).empty;
     defer targets.deinit(runtime.alloc);

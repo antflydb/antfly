@@ -2699,6 +2699,84 @@ test "QuePaxa data voter resumes selected snapshot after interrupted native inst
     try scenario.await(io);
 }
 
+test "QuePaxa online merge proof adoption stays isolated through proposal and replay" {
+    const a = std.testing.allocator;
+    const sources = @import("antfly_local_sources");
+    const Request = sources.storage_db_selected_root.db.types.BatchRequest;
+    const writes = @import("replication/online_merge_write.zig");
+    const Server = runtime.DataServer;
+    const scope: sources.storage_db_online_source_contract.Scope = .{
+        .fence = .{
+            .transition_id = 97,
+            .role = .merge_source,
+            .owner_group_id = 76,
+            .peer_group_id = 77,
+            .namespace = .{ .table_id = 1, .shard_id = 76, .range_id = 76 },
+            .attempt = 1,
+            .admission_epoch = 1,
+            .catalog_digest = @splat(23),
+        },
+        .receiver_namespace = .{ .table_id = 1, .shard_id = 77, .range_id = 77 },
+        .consumer_epoch = 1,
+        .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+    };
+    const catalog: sources.storage_db_artifact_inventory.Binding = .{ .epoch = 1, .digest = @splat(7), .semantic_digest = @splat(8), .effect_protocol = 17 };
+    // A zero-length final tail still has imported artifact proofs to adopt.
+    const state: @import("metadata/online_merge.zig").State = .{
+        .version = 2,
+        .revision = 6,
+        .phase = .final_tail,
+        .scope = scope,
+        .artifact_catalog = catalog,
+        .receiver_artifact_catalog = catalog,
+        .certificate = .{
+            .cut = .{ .namespace = scope.fence.namespace, .applied_index = 31, .retained_start = 0 },
+            .objects = 20,
+            .content_bytes = 100,
+            .schema_manifest_digest = @splat(2),
+            .ordered_content_digest = @splat(3),
+            .provenance_required = true,
+        },
+        .final_sequence = 0,
+        .final_applied_index = 34,
+        .final_cut_digest = sources.storage_db_online_source_contract.finalCutDigest(scope, 0, 34),
+    };
+    const request: Request = .{ .merge_proof_adoption = .{
+        .transition_id = scope.fence.transition_id,
+        .attempt = scope.copy_attempt,
+        .source_pin = (try state.sourceIdentity()).pin_digest,
+        .proof_digest = @splat(11),
+        .record_digest = @splat(12),
+    } };
+    const body = try sources.api_internal_batch.encodeBatchRequest(a, request);
+    defer a.free(body);
+    var parsed = try sources.api_internal_batch.parseInternalBatchRequest(a, body);
+    defer parsed.deinit(a);
+    try writes.validate(parsed.req, state, scope.fence.peer_group_id);
+    const floor = try Server.requiredRaftBatchProtocolVersion(a, parsed.req);
+    for ([_]u16{ floor, raft_batch.protocol_version }) |active| {
+        var admitted = try Server.raftBatchRequestForActiveProtocol(parsed.req, active, 999);
+        try std.testing.expectEqual(@as(u64, 0), admitted.timestamp_ns);
+        // The QuePaxa owner negotiates document revisions after admission.
+        admitted.document_version_scheme = parsed.req.admittedDocumentVersionScheme(true);
+        const payload = try Server.encodeAdmittedTableBatch(a, "docs", admitted, active, 999, null);
+        defer a.free(payload);
+        var replay = try raft_batch.decode(a, payload);
+        defer replay.deinit(a);
+        try writes.validate(replay.batch.req, state, scope.fence.peer_group_id);
+        try std.testing.expectEqualDeep(request.merge_proof_adoption, replay.batch.req.merge_proof_adoption);
+    }
+
+    // Never erase an authored timestamp to turn an invalid control into a
+    // valid one. Row writes still receive the proposal timestamp.
+    var invalid = parsed.req;
+    invalid.timestamp_ns = 7;
+    const rejected = try Server.raftBatchRequestForActiveProtocol(invalid, raft_batch.protocol_version, 999);
+    try std.testing.expectError(error.InvalidBatchRequest, Server.encodeAdmittedTableBatch(a, "docs", rejected, raft_batch.protocol_version, 999, null));
+    const row = try Server.raftBatchRequestForActiveProtocol(.{ .writes = &.{.{ .key = "a", .value = "{}" }} }, raft_batch.protocol_version, 999);
+    try std.testing.expectEqual(@as(u64, 999), row.timestamp_ns);
+}
+
 test "QuePaxa online merge rejects a receiver mutation from a previous worker" {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
