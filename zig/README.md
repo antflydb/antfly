@@ -11,14 +11,19 @@ On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
 and other one-shot Antfly builds through `tools/run_bounded_zig_build.py`
 enable [compiler output records](build_support/antfly/cache_records.zig).
 The first successful build establishes a baseline for each target in
-`.zig-cache/antfly-outputs-v3.json`.
+`.zig-cache/antfly-outputs-v4.json`. Older indexes and journals are ignored.
 A cache hit can bring an existing output under management when its manifest
 is unique. Other untracked files stay in place.
 
 Zig identifies compiler steps by their artifact, target, module sources,
-build settings, filters and linked dependencies. Generated options and inline
-Zig sources distinguish variants such as normal and profiled builds.
-Changing `-j`, `--maxrss` or summary verbosity keeps the same identity.
+build settings, filters and the profiles of linked compiler steps. A library
+and its consumers keep separate outputs for normal and profiled builds.
+For generated modules, the recorder uses the generator, its output path and
+the root build's sorted `-D` options. This lets Zig rebuild when generated
+source or a parser digest changes and retire the previous revision.
+Different `-D` choices can retain separate profiles even when an option is
+unrelated to that module. Changing `-j`, `--maxrss`, `-Dmemory-overrides`,
+the recorder switch or summary verbosity keeps the same identity.
 The graph skips ambiguous profiles and steps that don't emit binaries.
 Each tracked step records its output directory and compiler inputs, including
 on cache hits. If a library compiles before a later step fails, its record

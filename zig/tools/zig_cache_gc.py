@@ -35,7 +35,10 @@ DIGEST = re.compile(r"[0-9a-f]{32}")
 OUTPUT = re.compile(rb'^    \.discovered_hash = "([0-9a-f]{32})",$', re.MULTILINE)
 INPUT = re.compile(rb'^    \.input_hash = "([0-9a-f]{32})",$', re.MULTILINE)
 ACTIVITY = Path(__file__).resolve().parents[2] / "scripts/cache_gc_activity.sh"
-INDEX = "antfly-outputs-v3.json"
+# Incompatible profile identities must not keep outputs rooted in a new index.
+PROFILE_VERSION = "v4"
+INDEX = f"antfly-outputs-{PROFILE_VERSION}.json"
+OBSERVED = f"antfly-observed-{PROFILE_VERSION}-"
 REF = re.compile(rb"o[/\\]([0-9a-f]{32})")
 JOURNAL = "ANTFLY_ZIG_BUILD_JOURNAL"
 # Target -> output directory digest -> direct compiler input digests.
@@ -170,8 +173,8 @@ def read_index(index: Path) -> tuple[dict[str, Entry], Targets, set[str]]:
 def observations(cache: Path) -> set[Path]:
     return {
         p
-        for p in cache.glob("antfly-observed-*.json")
-        if re.fullmatch(r"antfly-observed-[0-9a-f]{32}\.json", p.name)
+        for p in cache.glob(f"{OBSERVED}*.json")
+        if DIGEST.fullmatch(p.stem.removeprefix(OBSERVED))
     }
 
 
@@ -359,7 +362,7 @@ def run(zig: str, build: Callable[[], int], *, cache: Path) -> int:
                     # An overlapping builder may be the one to collect.
                     staged = Path(tmp) / "observed.json"
                     staged.write_text(json.dumps(current))
-                    published = cache / f"antfly-observed-{uuid.uuid4().hex}.json"
+                    published = cache / f"{OBSERVED}{uuid.uuid4().hex}.json"
                     staged.rename(published)
                     expected.add(published)
                 if result == 0:

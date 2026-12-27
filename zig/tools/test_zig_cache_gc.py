@@ -75,6 +75,18 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(self.new.exists())
         self.assertTrue(self.manifest.exists())
 
+    def test_previous_profiles_do_not_pin_new_outputs(self):
+        old_index = self.cache / "antfly-outputs-v3.json"
+        old_journal = self.cache / f"antfly-observed-{OTHER}.json"
+        old_index.write_text("legacy index")
+        old_journal.write_text("legacy journal")
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, self.current)
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.new.exists())
+        self.assertEqual(old_index.read_text(), "legacy index")
+        self.assertEqual(old_journal.read_text(), "legacy journal")
+
     def test_warm_hit_adopts_unchanged_manifest_and_releases_inputs(self):
         # An unrelated gate first indexes a previously unwrapped executable.
         exe = self.cache / "o" / ("1" * 32)
@@ -511,6 +523,95 @@ pub fn build(b: *std.Build) void {
                 self.assertEqual(len(files), count)
                 self.assertLessEqual(cached.items(), files.items())
                 cached = files
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
+    def test_linked_profiles_reuse_binaries_across_source_digest_changes(self):
+        import hashlib
+
+        zig = os.environ.get("ZIG", "zig")
+        if subprocess.check_output([zig, "version"], text=True).strip() != "0.17.0":
+            self.skipTest("requires Zig 0.17.0")
+        parent = ROOT / ".zig-cache"
+        parent.mkdir(exist_ok=True)
+        with (
+            tempfile.TemporaryDirectory(dir=parent) as tmp,
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.dict(os.environ, {"ANTFLY_ZIG_CACHE_GC": "1"}),
+        ):
+            root = Path(tmp)
+            self.install_recorder(root)
+            cache = root / ".zig-cache"
+            os.environ["ZIG_LOCAL_CACHE_DIR"] = str(cache)
+            # Only the library has generated inputs. The executable must
+            # inherit the profile via its link, without inheriting the digest.
+            (root / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").add(b);
+    const lib = b.addLibrary(.{.name = "demo", .root_module = b.createModule(.{
+        .root_source_file = b.path("lib.zig"), .target = b.graph.host,
+    })});
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(@embedFile("input.zig"), &digest, .{});
+    const options = b.addOptions();
+    options.addOption([32]u8, "parser_digest", digest);
+    options.addOption(bool, "profile", b.option(bool, "profile", "profile library") orelse false);
+    lib.root_module.addOptions("settings", options);
+    const exe = b.addExecutable(.{.name = "probe", .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"), .target = b.graph.host,
+    })});
+    exe.root_module.linkLibrary(lib);
+    b.installArtifact(exe);
+}
+""")
+            (root / "lib.zig").write_text(
+                'const opts = @import("settings"); export fn probe() u32 { '
+                "return @as(u32, opts.parser_digest[0]) + @as(u32, if (opts.profile) 256 else 0); }"
+            )
+            (root / "main.zig").write_text(
+                'extern fn probe() u32; pub fn main() void { @import("std").debug.print("{d}", .{probe()}); }'
+            )
+
+            def build():
+                return subprocess.call(
+                    [zig, "build", "-Drecord-compiler-outputs", *flags], cwd=root
+                )
+
+            def artifacts():
+                return {
+                    p: p.stat().st_mtime_ns
+                    for name in ("probe", "libdemo.a")
+                    for p in cache.glob("o/*/" + name)
+                }
+
+            previous = {}
+            for revision, flags in [
+                (1, []),
+                (1, ["-Dprofile"]),
+                (1, ["-j2"]),
+                (2, []),
+                (3, []),
+                (3, ["-Dprofile=true"]),
+            ]:
+                source = f"pub const revision = {revision};".encode()
+                (root / "input.zig").write_bytes(source)
+                self.assertEqual(gc.run(zig, build, cache=cache), 0)
+                profiled = any(arg.startswith("-Dprofile") for arg in flags)
+                expected = hashlib.sha256(source).digest()[0] + 256 * profiled
+                self.assertEqual(
+                    subprocess.check_output(
+                        [root / "zig-out/bin/probe"], stderr=subprocess.STDOUT
+                    ),
+                    str(expected).encode(),
+                )
+                current = artifacts()
+                if revision == 1 and previous:
+                    self.assertLessEqual(previous.items(), current.items())
+                if revision > 1:
+                    # Replace exactly one library/executable pair per edit.
+                    self.assertEqual(len(previous.items() & current.items()), 2)
+                self.assertEqual(len(current), 4 if previous else 2)
+                previous = current
 
     @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
     def test_linked_rebuild_hit_and_revert(self):

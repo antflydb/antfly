@@ -19,7 +19,40 @@ const std = @import("std");
 const paths = @import("source_paths.zig");
 const Compile = std.Build.Step.Compile;
 
-fn identity(b: *std.Build, artifact: *Compile) [32]u8 {
+const Profile = [32]u8;
+const Profiles = std.AutoHashMap(*Compile, ?Profile);
+
+/// The root configurator receives -D flags, scalars and repeated values.
+/// Generated source can also contain revision-specific data (e.g. grepaf's
+/// parser digest). Keep that data in Zig's cache key only.
+fn configuration(b: *std.Build) ?Profile {
+    const keys = b.allocator.dupe([]const u8, b.user_input_options.keys()) catch @panic("OOM");
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn less(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.less);
+    var hash: std.Build.Cache.HashHelper = .{};
+    for (keys) |key| {
+        if (std.mem.eql(u8, key, "record-compiler-outputs") or std.mem.eql(u8, key, "memory-overrides")) continue;
+        hash.addBytes(key);
+        switch (b.user_input_options.get(key).?) {
+            .flag => hash.addListOfBytes(&.{"true"}),
+            .scalar => |value| hash.addListOfBytes(&.{value}),
+            .list => |values| hash.addListOfBytes(values.items),
+            .map, .lazy_path, .lazy_path_list => return null,
+        }
+    }
+    return hash.final();
+}
+
+fn identity(b: *std.Build, artifact: *Compile, config: Profile, memo: *Profiles) ?Profile {
+    // Shared dependencies are common. A null entry marks a cycle or an
+    // unidentifiable dependency, in which case leave the target alone.
+    const slot = memo.getOrPut(artifact) catch @panic("OOM");
+    if (slot.found_existing) return slot.value_ptr.*;
+    slot.value_ptr.* = null;
+
     // Scheduler flags and the choice of top-level gate are not target inputs.
     var hash: std.Build.Cache.HashHelper = .{};
     hash.addBytes(artifact.out_filename);
@@ -45,36 +78,35 @@ fn identity(b: *std.Build, artifact: *Compile) [32]u8 {
     hash.addOptional(root.link_libcpp);
     hash.addOptional(root.sanitize_thread);
     hash.addOptional(root.error_tracing);
+    var generated = false;
     for (root.getGraph().modules) |module| {
         const source = module.root_source_file orelse continue;
         if (paths.authored(b, source)) |path| {
             hash.addBytes(path);
         } else if (paths.producer(b, source)) |producer| {
-            // Generated indices depend on graph construction order. Use the
-            // producer and configured values, never the transient file index.
+            generated = true;
             hash.add(producer.tag);
             hash.addBytes(producer.name);
             hash.add(source.generated.up);
             hash.addBytes(source.generated.sub_path);
-            if (producer.cast(std.Build.Step.Options)) |options| {
-                hash.addBytes(options.contents.items);
-            } else if (producer.cast(std.Build.Step.WriteFile)) |files| {
-                const config = &producer.owner.graph.wip_configuration;
-                for (files.embeds.items) |file| {
-                    if (std.mem.eql(u8, config.stringSlice(file.sub_path), source.generated.sub_path))
-                        hash.addBytes(config.string_bytes.items[file.contents.index..][0..file.contents.len]);
-                }
-            }
-        }
+        } else return null;
     }
+    if (generated) hash.addBytes(&config);
     for (artifact.step.dependencies.items) |dep| {
-        if (dep.cast(Compile)) |other| hash.addBytes(other.out_filename);
+        const other = dep.cast(Compile) orelse continue;
+        const linked = identity(b, other, config, memo) orelse return null;
+        hash.addBytes(&linked);
     }
-    return hash.final();
+    const profile = hash.final();
+    // Recursion can reallocate the map, invalidating the original slot.
+    memo.getPtr(artifact).?.* = profile;
+    return profile;
 }
 
 pub fn add(b: *std.Build) void {
     if (!(b.option(bool, "record-compiler-outputs", "Record completed compiler outputs for the bounded launcher") orelse false)) return;
+    const config = configuration(b) orelse return;
+    var memo = Profiles.init(b.allocator);
     var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
     for (b.top_level_steps.values()) |root|
         @import("../compile_memory.zig").collectSteps(&root.step, &steps, true);
@@ -84,12 +116,13 @@ pub fn add(b: *std.Build) void {
     // semantic checks or header-only steps to emit a binary.
     // Two distinct nodes with the same profile can be selected independently.
     // Don't let one replace the other just because only one gate ran today.
-    var unique = std.AutoHashMap([32]u8, ?*Compile).init(b.allocator);
+    var unique = std.AutoHashMap(Profile, ?*Compile).init(b.allocator);
     var it = steps.keyIterator();
     while (it.next()) |entry| {
         const artifact = entry.*.cast(Compile) orelse continue;
         if (artifact.generated_bin == .none) continue;
-        const slot = unique.getOrPut(identity(b, artifact)) catch @panic("OOM");
+        const profile = identity(b, artifact, config, &memo) orelse continue;
+        const slot = unique.getOrPut(profile) catch @panic("OOM");
         slot.value_ptr.* = if (slot.found_existing) null else artifact;
     }
     var records = std.AutoHashMap(*std.Build.Step, *std.Build.Step).init(b.allocator);
