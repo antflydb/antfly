@@ -26,6 +26,7 @@ const extensions = @import("../extensions/mod.zig");
 const indexes_api = @import("../api/indexes.zig");
 const table_api = @import("../api/tables.zig");
 const readiness = @import("catalog_readiness.zig");
+const Signal = @import("catalog_watch.zig").Signal;
 const json_helpers = @import("antfly_local_sources").api_json_helpers;
 
 pub const LifecycleReconcileHook = struct {
@@ -237,13 +238,18 @@ fn Local(comptime Ptr: type) type {
     return struct {
         service: Ptr,
         context: operation.RequestContext,
+        progress: ?*Signal,
+        observed: u64 = 0,
 
         pub fn nowNs(_: @This()) u64 {
             return platform_time.monotonicNs();
         }
 
-        pub fn observe(self: @This(), name: []const u8, demand: Demand, _: bool, deadline: u64) !bool {
+        pub fn observe(self: *@This(), name: []const u8, demand: Demand, _: bool, deadline: u64) !bool {
             try self.context.ensureActive();
+            // A commit can race the read itself. Capture first so a stale
+            // observation cannot sleep past the matching projection.
+            if (self.progress) |progress| self.observed = progress.snapshot();
             if (demand == .committed_schema) {
                 // Prove identity on a fresh cut before calling a different
                 // table ID a superseding commit. Reuse the narrow table read.
@@ -263,9 +269,19 @@ fn Local(comptime Ptr: type) type {
             return demand.matches(self.service.alloc, &snapshot, name, .local);
         }
 
-        pub fn advance(self: @This(), name: []const u8, delay: u64, assist: bool) !void {
+        pub fn advance(self: @This(), _: []const u8, delay: u64, assist: bool) !void {
             try self.context.ensureActive();
-            try awaitLifecycleProgress(self.service, name, delay, assist);
+            if (self.progress) |progress| {
+                progress.wait(self.observed, delay);
+                try self.context.ensureActive();
+                if (progress.snapshot() != self.observed) return;
+            }
+            // In-process drivers can assist after an idle wait. Hosts
+            // with their own control tasks need no extra read barrier.
+            if (assist and @hasDecl(@TypeOf(self.service.*), "runLifecycleRound"))
+                try self.service.runLifecycleRound();
+            if (self.progress == null)
+                platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), @divFloor(delay + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
         }
     };
 }
@@ -273,31 +289,12 @@ fn Local(comptime Ptr: type) type {
 pub fn waitLocal(service: anytype, request: Request) !void {
     const context = try request.context.platformDeadline();
     try context.ensureActive();
-    const driver = Local(@TypeOf(service)){ .service = service, .context = context };
-    return wait(driver, request.name, request.demand, .{ .deadline_ns = context.deadline_ns });
-}
-
-fn awaitLifecycleProgress(service: anytype, table_name: ?[]const u8, wait_ns: u64, assist: bool) !void {
-    const ServiceType = @TypeOf(service);
-    const ServiceDeclType = switch (@typeInfo(ServiceType)) {
-        .pointer => |pointer| pointer.child,
-        else => ServiceType,
+    var driver = Local(@TypeOf(service)){
+        .service = service,
+        .context = context,
+        .progress = service.lifecycleProgress(),
     };
-
-    if (@hasDecl(ServiceDeclType, "captureLifecycleSignal") and @hasDecl(ServiceDeclType, "waitForLifecycleSignal")) {
-        const observed = service.captureLifecycleSignal(table_name);
-        service.waitForLifecycleSignal(observed, wait_ns);
-        const current = service.captureLifecycleSignal(table_name);
-        if (current.global_epoch != observed.global_epoch or current.table_epoch != observed.table_epoch) return;
-    }
-
-    // Some services make progress in a dedicated control task. Their
-    // observation already obtained a certified cut. An extra barrier here
-    // doubles the work and adds a second point of failure.
-    if (assist and @hasDecl(ServiceDeclType, "runLifecycleRound")) try service.runLifecycleRound();
-    if (!(@hasDecl(ServiceDeclType, "captureLifecycleSignal") and @hasDecl(ServiceDeclType, "waitForLifecycleSignal"))) {
-        platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), @divFloor(wait_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-    }
+    return wait(&driver, request.name, request.demand, .{ .deadline_ns = context.deadline_ns });
 }
 
 fn schemaEqual(lhs_json: []const u8, rhs_json: []const u8) bool {
@@ -455,4 +452,46 @@ test "metadata lifecycle reconciles hidden generation after a transient control 
     try std.testing.expect(!signal.pending.load(.acquire));
     try signal.pump();
     try std.testing.expectEqual(@as(usize, 3), capture.calls);
+}
+
+test "catalog convergence observes progress during the read before assisting an idle driver" {
+    const Host = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        signal: Signal = .{},
+        notify: bool = true,
+        assists: u32 = 0,
+
+        pub fn adminSnapshot(self: *@This()) !metadata_api.AdminSnapshot {
+            // A concurrent apply publishes just after the snapshot's cut.
+            if (self.notify) self.signal.notify();
+            return .{
+                .status = .{ .metadata_group_id = 1, .metadata_epoch = 1, .metrics = .{} },
+                .tables = &.{},
+                .ranges = &.{},
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+        }
+
+        pub fn freeAdminSnapshot(_: *@This(), _: *metadata_api.AdminSnapshot) void {}
+        pub fn ensureLinearizableReadWithContext(_: *@This(), _: operation.RequestContext) !void {
+            unreachable;
+        }
+        pub fn tableRecord(_: *@This(), _: std.mem.Allocator, _: []const u8) !?metadata_table_manager.TableRecord {
+            unreachable;
+        }
+        pub fn runLifecycleRound(self: *@This()) !void {
+            self.assists += 1;
+        }
+    };
+    var host: Host = .{};
+    var driver = Local(*Host){ .service = &host, .context = .{}, .progress = &host.signal };
+    for ([_]bool{ true, false }) |notify| {
+        host.notify = notify;
+        try std.testing.expect(!try driver.observe("docs", .{ .lifecycle = .present }, false, std.math.maxInt(u64)));
+        try driver.advance("docs", 0, true);
+        try std.testing.expectEqual(@as(u32, @intFromBool(!notify)), host.assists);
+    }
 }

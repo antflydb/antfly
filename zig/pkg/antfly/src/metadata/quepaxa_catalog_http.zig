@@ -339,9 +339,9 @@ fn AdapterFor(comptime Group: type) type {
 
         fn localRoutingToken(self: *Group) !api.CatalogRoutingChangeToken {
             const cfg = self.peer.log.config;
-            const point = try self.store.captureCatalogCursor(cfg.group);
+            const point = try @import("catalog_watch.zig").routingToken(cfg.group, self.store);
             if (!std.meta.eql(point.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
-            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = point.metadata_incarnation, .revision = point.revision };
+            return point;
         }
 
         fn budget(request: operation.RequestContext) !RoutingBudget {
@@ -588,6 +588,11 @@ fn AdapterFor(comptime Group: type) type {
             pub fn acquireCatalogWork(self: *@This(), request: operation.RequestContext) !WorkToken {
                 try request.ensureActive();
                 return self.group.localWork() orelse error.NotLeader;
+            }
+
+            pub fn lifecycleProgress(self: *@This()) ?*@import("catalog_watch.zig").Signal {
+                const watch = self.group.routing_watch orelse return null;
+                return &watch.notifications.visibility;
             }
 
             pub fn catalogRoutingChangeToken(self: *@This()) !api.CatalogRoutingChangeToken {
@@ -1878,11 +1883,9 @@ fn AdapterFor(comptime Group: type) type {
 
         fn head(raw: *anyopaque) !api.MetadataHead {
             const self: *Group = @ptrCast(@alignCast(raw));
-            const cfg = self.peer.log.config;
-            const point = try self.store.captureCatalogCursor(cfg.group);
-            if (!std.meta.eql(point.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
+            const point = try localRoutingToken(self);
             return .{
-                .metadata_group_id = cfg.group,
+                .metadata_group_id = point.metadata_group_id,
                 .metadata_incarnation = point.metadata_incarnation,
                 .metadata_epoch = point.revision,
             };

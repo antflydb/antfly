@@ -2509,125 +2509,8 @@ test "table topology protocol probes share matching success and bounded failure"
     try std.testing.expect(coordinator.reusableOutcome(changed, 100, failure_completion_epoch) == null);
 }
 
-const LifecycleSignal = struct {
-    alloc: std.mem.Allocator,
-    mutex: std.Io.Mutex = .init,
-    wake_epoch: std.atomic.Value(u32) = .init(0),
-    epoch: u64 = 0,
-    table_epochs: std.StringHashMapUnmanaged(u64) = .empty,
-
-    const Snapshot = struct {
-        global_epoch: u64,
-        table_name: ?[]const u8 = null,
-        table_epoch: u64 = 0,
-    };
-
-    fn init(alloc: std.mem.Allocator) LifecycleSignal {
-        return .{ .alloc = alloc };
-    }
-
-    fn current(self: *const LifecycleSignal) u32 {
-        const mutable: *LifecycleSignal = @constCast(self);
-        mutable.lock();
-        defer mutable.unlock();
-        return @intCast(mutable.epoch);
-    }
-
-    fn currentEpoch(self: *const LifecycleSignal) u64 {
-        const mutable: *LifecycleSignal = @constCast(self);
-        mutable.lock();
-        defer mutable.unlock();
-        return mutable.epoch;
-    }
-
-    fn snapshot(self: *LifecycleSignal, table_name: ?[]const u8) Snapshot {
-        self.lock();
-        defer self.unlock();
-        return .{
-            .global_epoch = self.epoch,
-            .table_name = table_name,
-            .table_epoch = if (table_name) |name| self.table_epochs.get(name) orelse 0 else 0,
-        };
-    }
-
-    fn notify(self: *LifecycleSignal, table_name: ?[]const u8) void {
-        self.lock();
-        self.epoch +%= 1;
-        if (table_name) |name| {
-            const owned_name = self.table_epochs.getKey(name) orelse blk: {
-                const duped = self.alloc.dupe(u8, name) catch {
-                    self.unlockAndWake();
-                    return;
-                };
-                self.table_epochs.put(self.alloc, duped, 0) catch {
-                    self.alloc.free(duped);
-                    self.unlockAndWake();
-                    return;
-                };
-                break :blk self.table_epochs.getKey(name).?;
-            };
-            const current_epoch = self.table_epochs.get(owned_name) orelse 0;
-            self.table_epochs.putAssumeCapacity(owned_name, current_epoch +% 1);
-        }
-        self.unlockAndWake();
-    }
-
-    fn wait(self: *LifecycleSignal, observed: Snapshot, timeout_ns: u64) void {
-        const start_ns = platform_time.monotonicNs();
-        while (true) {
-            self.lock();
-            if (self.changedLocked(observed)) {
-                self.unlock();
-                return;
-            }
-            const wake_epoch = self.wake_epoch.load(.acquire);
-            self.unlock();
-
-            const elapsed_ns = platform_time.monotonicNs() -| start_ns;
-            if (elapsed_ns >= timeout_ns) return;
-            const remaining_ns = timeout_ns - elapsed_ns;
-            std.Io.futexWaitTimeout(
-                std.Options.debug_io,
-                u32,
-                &self.wake_epoch.raw,
-                wake_epoch,
-                .{ .duration = .{
-                    .clock = .awake,
-                    .raw = .fromNanoseconds(@intCast(remaining_ns)),
-                } },
-            ) catch return;
-        }
-    }
-
-    fn changedLocked(self: *const LifecycleSignal, observed: Snapshot) bool {
-        if (self.epoch != observed.global_epoch) return true;
-        if (observed.table_name) |name| {
-            return (self.table_epochs.get(name) orelse 0) != observed.table_epoch;
-        }
-        return false;
-    }
-
-    pub fn deinit(self: *LifecycleSignal) void {
-        var it = self.table_epochs.iterator();
-        while (it.next()) |entry| self.alloc.free(entry.key_ptr.*);
-        self.table_epochs.deinit(self.alloc);
-        self.* = undefined;
-    }
-
-    fn lock(self: *LifecycleSignal) void {
-        self.mutex.lockUncancelable(std.Options.debug_io);
-    }
-
-    fn unlock(self: *LifecycleSignal) void {
-        self.mutex.unlock(std.Options.debug_io);
-    }
-
-    fn unlockAndWake(self: *LifecycleSignal) void {
-        self.unlock();
-        _ = self.wake_epoch.fetchAdd(1, .release);
-        std.Io.futexWake(std.Options.debug_io, u32, &self.wake_epoch.raw, std.math.maxInt(u32));
-    }
-};
+const catalog_watch = @import("catalog_watch.zig");
+const LifecycleSignal = catalog_watch.Signal;
 
 pub const LifecycleReconcileHook = convergence.LifecycleReconcileHook;
 
@@ -6164,139 +6047,8 @@ const LinearizableMetadataReadTracker = struct {
     }
 };
 
-fn projectionSignalChangesCatalog(kind: metadata_storage.raft_apply_store.ProjectionSignalKind) bool {
-    return switch (kind) {
-        .metadata_incarnation, .table, .range => true,
-        else => false,
-    };
-}
-
-fn durableCatalogRoutingToken(
-    metadata_group_id: u64,
-    store: ?*metadata_storage.RaftApplyStore,
-) !metadata_api.CatalogRoutingChangeToken {
-    const projected_store = store orelse return .{ .metadata_group_id = metadata_group_id };
-    const cursor = try projected_store.captureCatalogCursor(metadata_group_id);
-    return .{
-        .metadata_group_id = metadata_group_id,
-        .metadata_incarnation = cursor.metadata_incarnation,
-        .revision = cursor.revision,
-    };
-}
-
-fn catalogRoutingDisposition(
-    observed: metadata_api.CatalogRoutingChangeToken,
-    current: metadata_api.CatalogRoutingChangeToken,
-) ?metadata_api.CatalogRoutingChangeResult.Disposition {
-    // A zero group is the rolling-upgrade representation emitted by older
-    // clients; revision comparison remains safe on the server they selected.
-    if (observed.metadata_group_id != 0 and !observed.authorityEql(current)) {
-        return .authority_changed;
-    }
-    if (current.revision > observed.revision) return .advanced;
-    if (current.revision < observed.revision) return .replica_behind;
-    return null;
-}
-
-fn catalogRoutingChangeResult(
-    token: metadata_api.CatalogRoutingChangeToken,
-    disposition: metadata_api.CatalogRoutingChangeResult.Disposition,
-) metadata_api.CatalogRoutingChangeResult {
-    return .{
-        .token = token,
-        .disposition = disposition,
-        .changed = disposition != .unchanged,
-    };
-}
-
-const catalog_routing_confirmation_reserve_ns: u64 = 25 * std.time.ns_per_ms;
-
-/// A hosted catalog without a local reconciliation loop subscribes only
-/// to durable routing changes. The notification is advisory. The cursor
-/// and, when requested, the backend's read barrier establish the result.
-pub const CatalogRoutingWatch = struct {
-    signal: LifecycleSignal,
-    group: u64,
-    registration: metadata_storage.apply_store.LifecycleListenerRegistration,
-
-    pub fn attach(self: *@This(), alloc: std.mem.Allocator, group: u64, store: *metadata_storage.ApplyStore) !void {
-        self.* = .{ .signal = .init(alloc), .group = group, .registration = undefined };
-        errdefer self.signal.deinit();
-        self.registration = try store.addLifecycleListeners(
-            .{ .ptr = self, .vtable = &.{ .on_projection_signal = observe } },
-            .{ .ptr = self, .vtable = &.{ .matches_key = noKeys, .on_committed_key = unusedKey } },
-        );
-    }
-
-    pub fn detach(self: *@This(), store: *metadata_storage.ApplyStore) void {
-        if (!store.removeLifecycleListeners(self.registration)) unreachable;
-        self.signal.deinit();
-    }
-
-    fn observe(ptr: *anyopaque, event: metadata_storage.apply_store.ProjectionSignal) void {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (self.group == event.metadata_group_id and projectionSignalChangesCatalog(event.kind))
-            self.signal.notify(null);
-    }
-
-    fn noKeys(_: *anyopaque, _: metadata_storage.apply_store.CommittedKeySignal) bool {
-        return false;
-    }
-
-    fn unusedKey(_: *anyopaque, _: metadata_storage.apply_store.CommittedKeySignal) void {
-        unreachable;
-    }
-
-    pub fn wait(self: *@This(), session: anytype, observed: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, confirm_absence: bool) !metadata_api.CatalogRoutingChangeResult {
-        return waitForCatalogRoutingChangeImpl(session, &self.signal, observed, deadline_ns, confirm_absence);
-    }
-};
-
-fn waitForCatalogRoutingChangeImpl(
-    svc: anytype,
-    lifecycle_signal: *LifecycleSignal,
-    observed_token: metadata_api.CatalogRoutingChangeToken,
-    deadline_ns: u64,
-    confirm_absence: bool,
-) !metadata_api.CatalogRoutingChangeResult {
-    const started_ns = platform_time.monotonicNs();
-    if (started_ns >= deadline_ns) return error.CatalogRoutingSnapshotTimeout;
-    const watch_deadline_ns = if (confirm_absence) blk: {
-        const remaining_ns = deadline_ns - started_ns;
-        const reserve_ns = @min(catalog_routing_confirmation_reserve_ns, @max(@as(u64, 1), remaining_ns / 2));
-        break :blk deadline_ns - reserve_ns;
-    } else deadline_ns;
-
-    while (true) {
-        const current = try svc.catalogRoutingChangeToken();
-        if (catalogRoutingDisposition(observed_token, current)) |disposition| {
-            return catalogRoutingChangeResult(current, disposition);
-        }
-        const now_ns = platform_time.monotonicNs();
-        if (now_ns >= watch_deadline_ns) break;
-        const signal = lifecycle_signal.snapshot(null);
-        const after_capture = try svc.catalogRoutingChangeToken();
-        if (catalogRoutingDisposition(observed_token, after_capture)) |disposition| {
-            return catalogRoutingChangeResult(after_capture, disposition);
-        }
-        const wait_started_ns = platform_time.monotonicNs();
-        if (wait_started_ns >= watch_deadline_ns) break;
-        lifecycle_signal.wait(signal, watch_deadline_ns - wait_started_ns);
-    }
-
-    if (confirm_absence) {
-        svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-            error.DeadlineExceeded,
-            error.MetadataLinearizableReadTimeout,
-            => return error.CatalogRoutingSnapshotTimeout,
-            else => return err,
-        };
-    }
-    // A publication may race the final timed wait. Classify the actual
-    // token returned to the caller, even on an observational probe.
-    const final = try svc.catalogRoutingChangeToken();
-    return catalogRoutingChangeResult(final, catalogRoutingDisposition(observed_token, final) orelse .unchanged);
-}
+const projectionSignalChangesCatalog = catalog_watch.changesCatalog;
+pub const CatalogRoutingWatch = catalog_watch.RoutingWatch;
 
 fn projectionSignalChangesProjectedCore(kind: metadata_storage.raft_apply_store.ProjectionSignalKind) bool {
     return switch (kind) {
@@ -6339,34 +6091,6 @@ test "metadata service catalog validation epoch ignores non-catalog projection t
     try std.testing.expect(!projectionSignalChangesProjectedCore(.split_transition));
     try std.testing.expect(!projectionSignalChangesProjectedCore(.merge_transition));
     try std.testing.expect(!projectionSignalChangesProjectedCore(.restore_job));
-}
-
-test "catalog routing disposition is authority scoped and restart stable" {
-    const first_incarnation: metadata_api.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
-    const second_incarnation: metadata_api.MetadataClusterIncarnation = "22222222222222222222222222222222".*;
-    const observed: metadata_api.CatalogRoutingChangeToken = .{
-        .metadata_group_id = 7,
-        .metadata_incarnation = first_incarnation,
-        .revision = 41,
-    };
-
-    try std.testing.expectEqual(
-        @as(?metadata_api.CatalogRoutingChangeResult.Disposition, null),
-        catalogRoutingDisposition(observed, observed),
-    );
-    var advanced = observed;
-    advanced.revision += 1;
-    try std.testing.expectEqual(
-        metadata_api.CatalogRoutingChangeResult.Disposition.advanced,
-        catalogRoutingDisposition(observed, advanced).?,
-    );
-    var restarted = observed;
-    restarted.metadata_incarnation = second_incarnation;
-    restarted.revision = 1;
-    try std.testing.expectEqual(
-        metadata_api.CatalogRoutingChangeResult.Disposition.authority_changed,
-        catalogRoutingDisposition(observed, restarted).?,
-    );
 }
 
 // Backfill marker discovery does not need sub-second polling when the system is
@@ -6424,7 +6148,7 @@ fn proposeUntracked(self: anytype, command: metadata_storage.TransitionCommand, 
         try self.raft.host.http_host.propose(self.metadata_group_id, encoded)
     else
         try self.raft.host.host.propose(self.metadata_group_id, encoded);
-    self.lifecycle_signal.notify(null);
+    self.lifecycle_signal.notify();
 }
 
 fn runResolverNamespaceRound(service: anytype) !void {
@@ -7904,7 +7628,8 @@ pub const MetadataService = struct {
     // service does: one waiter drives Raft while the others sleep on a
     // generation signal instead of polling independently.
     proposal_progress_driver: MetadataProposalProgressDriver = .{},
-    lifecycle_signal: LifecycleSignal,
+    lifecycle_signal: LifecycleSignal = .{},
+    catalog_notifications: catalog_watch.Notifications = .{},
     lifecycle_reconcile: convergence.ReconcileSignal = .{},
     local_replica_root_reconcile_hook: ?LocalReplicaRootReconcileHook = null,
     local_replica_root_reconcile_permit_hook: ?LocalReplicaRootReconcilePermitHook = null,
@@ -7977,7 +7702,6 @@ pub const MetadataService = struct {
             .local_schema_progress_group_ids_fingerprint = null,
             .last_local_schema_progress_refresh_at_ms = 0,
             .reconcile_lease = metadata_reconcile_lease.State.init(host_cfg.host.local_node_id, cfg.reconcile_lease),
-            .lifecycle_signal = LifecycleSignal.init(alloc),
             .backend_runtime = cfg.backend_runtime,
             .secret_store = cfg.secret_store,
             .internal_service_secret = cfg.internal_service_secret,
@@ -8011,7 +7735,6 @@ pub const MetadataService = struct {
         self.catalog_projection_reader.deinit(self.alloc);
         self.store_status_backfill_marker_cache.deinit(self.alloc);
         self.cdc_backfill_registry.deinit(self.alloc);
-        self.lifecycle_signal.deinit();
         self.linearizable_read_tracker.deinit();
         self.alloc.destroy(self.linearizable_read_tracker);
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
@@ -8123,20 +7846,12 @@ pub const MetadataService = struct {
         return error.MetadataLinearizableReadTimeout;
     }
 
-    pub fn lifecycleSignalCurrent(self: *const MetadataService) u32 {
-        return self.lifecycle_signal.current();
-    }
-
-    pub fn captureLifecycleSignal(self: *MetadataService, table_name: ?[]const u8) LifecycleSignal.Snapshot {
-        return self.lifecycle_signal.snapshot(table_name);
-    }
-
-    pub fn waitForLifecycleSignal(self: *MetadataService, observed: LifecycleSignal.Snapshot, timeout_ns: u64) void {
-        self.lifecycle_signal.wait(observed, timeout_ns);
+    pub fn lifecycleProgress(self: *MetadataService) ?*LifecycleSignal {
+        return &self.catalog_notifications.visibility;
     }
 
     pub fn catalogRoutingChangeToken(self: *MetadataService) !metadata_api.CatalogRoutingChangeToken {
-        return try durableCatalogRoutingToken(self.metadata_group_id, self.projectedStore());
+        return try catalog_watch.routingToken(self.metadata_group_id, self.projectedStore());
     }
 
     /// Wait for the durable catalog cursor to advance. The cursor is checked
@@ -8148,7 +7863,7 @@ pub const MetadataService = struct {
         confirm_absence: bool,
     ) !metadata_api.CatalogRoutingChangeResult {
         try self.ensureLifecycleListenerRegistered();
-        return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
+        return catalog_watch.waitForRoutingChange(self, &self.catalog_notifications.routing, observed_token, deadline_ns, confirm_absence);
     }
 
     pub fn acquireCatalogWork(self: *MetadataService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
@@ -8295,20 +8010,25 @@ pub const MetadataService = struct {
             .split_transition, .merge_transition => _ = self.transition_epoch.fetchAdd(1, .monotonic),
             else => {},
         }
+        self.catalog_notifications.observe(signal);
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(signal.table_name);
+        self.lifecycle_signal.notify();
     }
 
     fn metadataServiceLifecycleKeyMatches(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.CommittedKeySignal) bool {
         const self: *MetadataService = @ptrCast(@alignCast(ptr));
-        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal);
+        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal) or catalog_watch.extensionKey(self.metadata_group_id, signal);
     }
 
-    fn metadataServiceCommittedKeySignal(ptr: *anyopaque, _: metadata_storage.raft_apply_store.CommittedKeySignal) void {
+    fn metadataServiceCommittedKeySignal(ptr: *anyopaque, signal: metadata_storage.apply_store.CommittedKeySignal) void {
         const self: *MetadataService = @ptrCast(@alignCast(ptr));
+        if (catalog_watch.extensionKey(self.metadata_group_id, signal)) {
+            self.catalog_notifications.visibility.notify();
+            return;
+        }
         self.lifecycle_reconcile.request();
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
     }
 
     pub fn medianKeyLookup(self: *MetadataService) ?metadata_reconciler.MedianKeyLookup {
@@ -8508,7 +8228,7 @@ pub const MetadataService = struct {
                 .{ self.metadata_group_id, index, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -8561,7 +8281,7 @@ pub const MetadataService = struct {
                 .{ self.metadata_group_id, raft_status.hard.current_term, first_index, index, commands.len, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -8610,7 +8330,7 @@ pub const MetadataService = struct {
             // Capture both generations before observing Raft so neither an
             // apply notification nor a driver handoff can be lost between the
             // observation and the corresponding wait.
-            const lifecycle_observation = self.lifecycle_signal.snapshot(null);
+            const lifecycle_observation = self.lifecycle_signal.snapshot();
             const progress_driver_epoch = self.proposal_progress_driver.currentEpoch();
             self.lockRuntime();
             const maybe_raft_status = self.raft.host.host.raftStatus(self.metadata_group_id);
@@ -9389,7 +9109,7 @@ pub const MetadataService = struct {
         self.control_round_mutex.lockUncancelable(std.Options.debug_io);
         defer self.control_round_mutex.unlock(std.Options.debug_io);
         try self.ensureLifecycleListenerRegistered();
-        defer self.lifecycle_signal.notify(null);
+        defer self.lifecycle_signal.notify();
         if (advance_raft) {
             self.lockRuntime();
             {
@@ -9430,7 +9150,7 @@ pub const MetadataService = struct {
         self.control_round_mutex.lockUncancelable(std.Options.debug_io);
         defer self.control_round_mutex.unlock(std.Options.debug_io);
         try self.ensureLifecycleListenerRegistered();
-        defer self.lifecycle_signal.notify(null);
+        defer self.lifecycle_signal.notify();
         self.lockRuntime();
         {
             defer self.unlockRuntime();
@@ -9668,7 +9388,7 @@ pub const MetadataService = struct {
         return .{
             .metadata_group_id = self.metadata_group_id,
             .metadata_incarnation = self.metadataIncarnation() catch null,
-            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.currentEpoch(),
+            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.snapshot(),
         };
     }
 
@@ -9690,7 +9410,7 @@ pub const MetadataService = struct {
 
     pub fn status(self: *MetadataService) !MetadataStatus {
         var current_status = try snapshotStatus(self.alloc, self.metadata_group_id, self, self.metrics());
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         return current_status;
     }
 
@@ -9698,7 +9418,7 @@ pub const MetadataService = struct {
         var current_status = try snapshotStatusWithOptions(self.alloc, self.metadata_group_id, self, self.metrics(), .{
             .include_reconciliation_planning = true,
         });
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         return current_status;
     }
 
@@ -10701,7 +10421,8 @@ pub const MetadataHttpService = struct {
     // avoiding a per-waiter Raft round and false lifecycle epoch changes.
     proposal_progress_driver: MetadataProposalProgressDriver = .{},
     table_topology_protocol_probe: TableTopologyProtocolProbeCoordinator = .{},
-    lifecycle_signal: LifecycleSignal,
+    lifecycle_signal: LifecycleSignal = .{},
+    catalog_notifications: catalog_watch.Notifications = .{},
     lifecycle_reconcile: convergence.ReconcileSignal = .{},
     local_replica_root_reconcile_hook: ?LocalReplicaRootReconcileHook = null,
     local_replica_root_reconcile_permit_hook: ?LocalReplicaRootReconcilePermitHook = null,
@@ -10812,7 +10533,6 @@ pub const MetadataHttpService = struct {
             .local_schema_progress_group_ids_fingerprint = null,
             .last_local_schema_progress_refresh_at_ms = 0,
             .reconcile_lease = metadata_reconcile_lease.State.init(host_cfg.http.host.local_node_id, cfg.reconcile_lease),
-            .lifecycle_signal = LifecycleSignal.init(alloc),
             .backend_runtime = backend_runtime,
             .owned_backend_runtime = owned_backend_runtime,
             .secret_store = cfg.secret_store,
@@ -10861,7 +10581,6 @@ pub const MetadataHttpService = struct {
         self.transition_readiness_cache.deinit(self.alloc);
         self.store_status_backfill_marker_cache.deinit(self.alloc);
         self.cdc_backfill_registry.deinit(self.alloc);
-        self.lifecycle_signal.deinit();
         self.linearizable_read_tracker.deinit();
         self.alloc.destroy(self.linearizable_read_tracker);
         if (self.owned_backend_runtime) |*runtime| runtime.deinit();
@@ -10886,20 +10605,12 @@ pub const MetadataHttpService = struct {
         return runtime.apiIoImpl();
     }
 
-    pub fn lifecycleSignalCurrent(self: *const MetadataHttpService) u32 {
-        return self.lifecycle_signal.current();
-    }
-
-    pub fn captureLifecycleSignal(self: *MetadataHttpService, table_name: ?[]const u8) LifecycleSignal.Snapshot {
-        return self.lifecycle_signal.snapshot(table_name);
-    }
-
-    pub fn waitForLifecycleSignal(self: *MetadataHttpService, observed: LifecycleSignal.Snapshot, timeout_ns: u64) void {
-        self.lifecycle_signal.wait(observed, timeout_ns);
+    pub fn lifecycleProgress(self: *MetadataHttpService) ?*LifecycleSignal {
+        return &self.catalog_notifications.visibility;
     }
 
     pub fn catalogRoutingChangeToken(self: *MetadataHttpService) !metadata_api.CatalogRoutingChangeToken {
-        return try durableCatalogRoutingToken(self.metadata_group_id, self.projectedStore());
+        return try catalog_watch.routingToken(self.metadata_group_id, self.projectedStore());
     }
 
     pub fn waitForCatalogRoutingChange(
@@ -10909,7 +10620,7 @@ pub const MetadataHttpService = struct {
         confirm_absence: bool,
     ) !metadata_api.CatalogRoutingChangeResult {
         try self.ensureLifecycleListenerRegistered();
-        return waitForCatalogRoutingChangeImpl(self, &self.lifecycle_signal, observed_token, deadline_ns, confirm_absence);
+        return catalog_watch.waitForRoutingChange(self, &self.catalog_notifications.routing, observed_token, deadline_ns, confirm_absence);
     }
 
     pub fn tryAcquireCatalogWork(self: *MetadataHttpService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
@@ -11090,20 +10801,25 @@ pub const MetadataHttpService = struct {
             .reconcile_lease => _ = self.reconcile_lease_epoch.fetchAdd(1, .monotonic),
             .split_transition, .merge_transition => _ = self.transition_epoch.fetchAdd(1, .monotonic),
         }
+        self.catalog_notifications.observe(signal);
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(signal.table_name);
+        self.lifecycle_signal.notify();
     }
 
     fn metadataHttpServiceLifecycleKeyMatches(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.CommittedKeySignal) bool {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal);
+        return lifecycleKeyMatchesMetadataNamespace(self.metadata_group_id, signal) or catalog_watch.extensionKey(self.metadata_group_id, signal);
     }
 
-    fn metadataHttpServiceCommittedKeySignal(ptr: *anyopaque, _: metadata_storage.raft_apply_store.CommittedKeySignal) void {
+    fn metadataHttpServiceCommittedKeySignal(ptr: *anyopaque, signal: metadata_storage.apply_store.CommittedKeySignal) void {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
+        if (catalog_watch.extensionKey(self.metadata_group_id, signal)) {
+            self.catalog_notifications.visibility.notify();
+            return;
+        }
         self.lifecycle_reconcile.request();
         self.proposal_progress_driver.notifyWaiters();
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
     }
 
     pub fn medianKeyLookup(self: *MetadataHttpService) ?metadata_reconciler.MedianKeyLookup {
@@ -11272,7 +10988,7 @@ pub const MetadataHttpService = struct {
                 .{ self.metadata_group_id, raft_status.hard.current_term, first_index, index, commands.len, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -11379,7 +11095,7 @@ pub const MetadataHttpService = struct {
                 .{ self.metadata_group_id, index, @errorName(err) },
             );
         }
-        self.lifecycle_signal.notify(null);
+        self.lifecycle_signal.notify();
         return .{ .term = raft_status.hard.current_term, .index = index };
     }
 
@@ -11420,7 +11136,7 @@ pub const MetadataHttpService = struct {
             try request.ensureActive();
             // Capture before observing Raft so an apply notification between
             // the observation and wait cannot be lost.
-            const lifecycle_observation = self.lifecycle_signal.snapshot(null);
+            const lifecycle_observation = self.lifecycle_signal.snapshot();
             const progress_driver_epoch = self.proposal_progress_driver.currentEpoch();
             self.lockRuntime();
             const maybe_raft_status = self.raft.host.http_host.host.raftStatus(self.metadata_group_id);
@@ -11666,7 +11382,7 @@ pub const MetadataHttpService = struct {
         const projected = self.projectedStore() orelse return error.MissingMetadataStore;
         while (true) {
             try request.ensureActive();
-            const observed = self.lifecycle_signal.snapshot(null);
+            const observed = self.lifecycle_signal.snapshot();
             const result = result: {
                 var txn = try projected.openSessionRead(self.alloc, self.metadata_group_id);
                 defer txn.abort();
@@ -11893,7 +11609,7 @@ pub const MetadataHttpService = struct {
                 // A lower common version is useful too: status ingestion can
                 // immediately project optional fields to it while the newer
                 // capability remains on the bounded re-probe schedule.
-                if (common_version != null) ctx.service.lifecycle_signal.notify(null);
+                if (common_version != null) ctx.service.lifecycle_signal.notify();
             }
 
             pub fn deinit(ptr: *anyopaque) void {
@@ -13728,7 +13444,7 @@ pub const MetadataHttpService = struct {
         }
         defer {
             const lifecycle_signal_phase_start_ns = platform_time.monotonicNs();
-            self.lifecycle_signal.notify(null);
+            self.lifecycle_signal.notify();
             run_round_trace.recordSince("lifecycle_signal_notify", lifecycle_signal_phase_start_ns);
         }
         var raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
@@ -13847,7 +13563,7 @@ pub const MetadataHttpService = struct {
     pub fn runLifecycleRound(self: *MetadataHttpService) !void {
         try self.ensureLifecycleListenerRegistered();
         defer self.refreshMetadataStatusCacheIfDue();
-        defer self.lifecycle_signal.notify(null);
+        defer self.lifecycle_signal.notify();
         self.lockRuntime();
         {
             defer self.unlockRuntime();
@@ -14099,7 +13815,7 @@ pub const MetadataHttpService = struct {
         return .{
             .metadata_group_id = self.metadata_group_id,
             .metadata_incarnation = self.metadataIncarnation() catch null,
-            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.currentEpoch(),
+            .metadata_epoch = projectedProvisioningFingerprint(self.alloc, self) catch self.lifecycle_signal.snapshot(),
         };
     }
 
@@ -14125,7 +13841,7 @@ pub const MetadataHttpService = struct {
             .reallocation_barrier_protocol_version = metadata_reallocation_request.barrier_protocol_version,
             .table_topology_protocol_version = metadata_topology_protocol.current_version,
             .runtime_status_record_version = metadata_runtime_status_protocol.current_record_version,
-            .metadata_epoch = self.lifecycle_signal.currentEpoch(),
+            .metadata_epoch = self.lifecycle_signal.snapshot(),
             .metrics = self.metrics(),
         };
         self.applyRuntimeStatusProtocolDiagnostics(&fallback);
@@ -14200,7 +13916,7 @@ pub const MetadataHttpService = struct {
             std.log.warn("metadata status cache refresh failed err={s}", .{@errorName(err)});
             return;
         };
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         self.applyRuntimeStatusProtocolDiagnostics(&current_status);
         self.storeMetadataStatusCache(current_status, now_ms + metadata_status_cache_refresh_interval_ms);
     }
@@ -14220,7 +13936,7 @@ pub const MetadataHttpService = struct {
             );
             break :blk fallback;
         };
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         current_status.metrics = self.metrics();
         self.applyRuntimeStatusProtocolDiagnostics(&current_status);
         self.storeMetadataStatusCache(current_status, now_ms + metadata_status_cache_refresh_interval_ms);
@@ -14248,7 +13964,7 @@ pub const MetadataHttpService = struct {
         var current_status = try snapshotStatusWithOptions(self.alloc, self.metadata_group_id, self, self.metrics(), .{
             .include_reconciliation_planning = true,
         });
-        current_status.metadata_epoch = self.lifecycle_signal.currentEpoch();
+        current_status.metadata_epoch = self.lifecycle_signal.snapshot();
         current_status.metrics = self.metrics();
         self.applyRuntimeStatusProtocolDiagnostics(&current_status);
         current_status.managed_iceberg_sources = self.cdc_lake_owner != null and self.replica_root_dir != null;

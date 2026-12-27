@@ -93,7 +93,7 @@ pub fn Server(comptime voters: usize) type {
         alloc: std.mem.Allocator,
         host: *Host,
         admin: *routes.MetadataHttpServer,
-        routing_watch: @import("service.zig").CatalogRoutingWatch = undefined,
+        routing_watch: @import("catalog_watch.zig").RoutingWatch = undefined,
         registration: @import("node_operations.zig").RegistrationBackend,
         http_server: httpx.Server,
         admin_listener: httpx.ListenerTask,
@@ -180,7 +180,7 @@ pub fn Server(comptime voters: usize) type {
             errdefer self.admin.destroyHosted();
             errdefer self.http_server.deinit();
             const catalog = &host.voter.catalog;
-            try self.routing_watch.attach(a, catalog.peer.log.config.group, catalog.store);
+            try self.routing_watch.attach(catalog.peer.log.config.group, catalog.store);
             errdefer self.routing_watch.detach(catalog.store);
             catalog.routing_watch = &self.routing_watch;
             errdefer catalog.routing_watch = null;

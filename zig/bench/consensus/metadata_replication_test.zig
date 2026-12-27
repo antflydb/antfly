@@ -424,7 +424,7 @@ test "QuePaxa HTTP managed routing and enrollment reads require admin and a live
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, query.*));
     }
     var watch: antfly.metadata.CatalogRoutingWatch = undefined;
-    try watch.attach(a, group, &store);
+    try watch.attach(group, &store);
     first.routing_watch = &watch;
     defer {
         first.routing_watch = null;
@@ -1435,7 +1435,7 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         try std.testing.expectEqual(1, plan.ranges.len);
         try std.testing.expectEqual(range_id, plan.ranges[0].range_id);
         var watch: antfly.metadata.CatalogRoutingWatch = undefined;
-        try watch.attach(a, group, &store);
+        try watch.attach(group, &store);
         mounted.routing_watch = &watch;
         defer {
             mounted.routing_watch = null;

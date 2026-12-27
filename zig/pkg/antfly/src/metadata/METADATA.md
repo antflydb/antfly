@@ -252,6 +252,13 @@ checks both table ID and committed version, so a same-name replacement cannot
 trigger a repair against the wrong table. An extension that committed before
 observation failed returns a pending result. Dry runs skip observation.
 
+[Catalog watches](catalog_watch.zig) use fixed-size per-group counters.
+Both hosts capture the visibility counter before reading. If the projection
+changes during the read, they recheck immediately. Placement, restore and
+store progress can wake visibility waits without waking routing clients.
+Only the durable cursor and the requested read barrier establish routing
+changes. A notification alone cannot prove a table is ready.
+
 [Placement readiness](catalog_readiness.zig) is shared by lifecycle waits,
 write quorum checks and replication backfill. Each engine checks fresh
 data-voter reports against the roster and relocation generation. A routed

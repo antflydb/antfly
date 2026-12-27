@@ -346,7 +346,7 @@ pub fn Group(comptime Peer: type) type {
         max_entries: usize = 128,
         max_rounds: usize = 128,
         replica_transport: ?@import("managed_cohort_coordinator.zig").ReplicaTransport = null,
-        routing_watch: ?*@import("service.zig").CatalogRoutingWatch = null,
+        routing_watch: ?*@import("catalog_watch.zig").RoutingWatch = null,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
         managed_iceberg_sources: bool = false,
