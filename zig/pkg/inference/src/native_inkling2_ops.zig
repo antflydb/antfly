@@ -313,6 +313,7 @@ fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model:
         defer cb.free(logits);
         const values = try hostLogits(cb, allocator, logits);
         try reference.append(allocator, values);
+        std.debug.print("check-rows: reference position {d}\n", .{position});
         if (position + 1 == tokens.items.len and tokens.items.len < total) {
             var best: usize = 0;
             for (values[0..vocab], 0..) |v, index| if (v > values[best]) {
