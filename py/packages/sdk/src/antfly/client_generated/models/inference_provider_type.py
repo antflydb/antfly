@@ -11,6 +11,7 @@ class InferenceProviderType(StrEnum):
     OLLAMA = "ollama"
     OPENAI = "openai"
     OPENROUTER = "openrouter"
+    TRUSTEDROUTER = "trustedrouter"
     VERTEX = "vertex"
 
     def __str__(self) -> str:

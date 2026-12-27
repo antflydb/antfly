@@ -15297,6 +15297,7 @@ pub const EmbedderProvider = enum {
     ollama,
     openai,
     openrouter,
+    trustedrouter,
     bedrock,
     cohere,
     antfly,
@@ -15309,6 +15310,7 @@ pub const EmbedderProvider = enum {
             .ollama => "ollama",
             .openai => "openai",
             .openrouter => "openrouter",
+            .trustedrouter => "trustedrouter",
             .bedrock => "bedrock",
             .cohere => "cohere",
             .antfly => "antfly",
@@ -15328,6 +15330,7 @@ pub const EmbedderProvider = enum {
             .{ "ollama", .ollama },
             .{ "openai", .openai },
             .{ "openrouter", .openrouter },
+            .{ "trustedrouter", .trustedrouter },
             .{ "bedrock", .bedrock },
             .{ "cohere", .cohere },
             .{ "antfly", .antfly },
@@ -23636,6 +23639,7 @@ pub const GeneratorProvider = enum {
     openai,
     chatgpt,
     openrouter,
+    trustedrouter,
     antfly,
     apple,
 
@@ -23650,6 +23654,7 @@ pub const GeneratorProvider = enum {
             .openai => "openai",
             .chatgpt => "chatgpt",
             .openrouter => "openrouter",
+            .trustedrouter => "trustedrouter",
             .antfly => "antfly",
             .apple => "apple",
         };
@@ -23671,6 +23676,7 @@ pub const GeneratorProvider = enum {
             .{ "openai", .openai },
             .{ "chatgpt", .chatgpt },
             .{ "openrouter", .openrouter },
+            .{ "trustedrouter", .trustedrouter },
             .{ "antfly", .antfly },
             .{ "apple", .apple },
         });
@@ -30701,6 +30707,7 @@ pub const IndexEmbedderConfig = union(enum) {
     ollama_embedder_config: OllamaEmbedderConfig,
     open_ai_embedder_config: OpenAIEmbedderConfig,
     open_router_embedder_config: OpenRouterEmbedderConfig,
+    trusted_router_embedder_config: TrustedRouterEmbedderConfig,
     bedrock_embedder_config: BedrockEmbedderConfig,
     cohere_embedder_config: CohereEmbedderConfig,
     google_embedder_config: GoogleEmbedderConfig,
@@ -30736,6 +30743,9 @@ pub const IndexEmbedderConfig = union(enum) {
         }
         if (std.mem.eql(u8, disc_str, "openrouter")) {
             return .{ .open_router_embedder_config = try std.json.parseFromSliceLeaky(OpenRouterEmbedderConfig, allocator, input, options) };
+        }
+        if (std.mem.eql(u8, disc_str, "trustedrouter")) {
+            return .{ .trusted_router_embedder_config = try std.json.parseFromSliceLeaky(TrustedRouterEmbedderConfig, allocator, input, options) };
         }
         if (std.mem.eql(u8, disc_str, "bedrock")) {
             return .{ .bedrock_embedder_config = try std.json.parseFromSliceLeaky(BedrockEmbedderConfig, allocator, input, options) };
@@ -30781,6 +30791,9 @@ pub const IndexEmbedderConfig = union(enum) {
         if (std.mem.eql(u8, disc_str, "openrouter")) {
             return .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) };
         }
+        if (std.mem.eql(u8, disc_str, "trustedrouter")) {
+            return .{ .trusted_router_embedder_config = try std.json.parseFromValueLeaky(TrustedRouterEmbedderConfig, allocator, source, options) };
+        }
         if (std.mem.eql(u8, disc_str, "bedrock")) {
             return .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) };
         }
@@ -30805,6 +30818,7 @@ pub const IndexEmbedderConfig = union(enum) {
             .ollama_embedder_config => |v| try jw.write(v),
             .open_ai_embedder_config => |v| try jw.write(v),
             .open_router_embedder_config => |v| try jw.write(v),
+            .trusted_router_embedder_config => |v| try jw.write(v),
             .bedrock_embedder_config => |v| try jw.write(v),
             .cohere_embedder_config => |v| try jw.write(v),
             .google_embedder_config => |v| try jw.write(v),
@@ -36410,6 +36424,7 @@ pub const InferenceProviderType = enum {
     ollama,
     openai,
     openrouter,
+    trustedrouter,
     bedrock,
     cohere,
     anthropic,
@@ -36423,6 +36438,7 @@ pub const InferenceProviderType = enum {
             .ollama => "ollama",
             .openai => "openai",
             .openrouter => "openrouter",
+            .trustedrouter => "trustedrouter",
             .bedrock => "bedrock",
             .cohere => "cohere",
             .anthropic => "anthropic",
@@ -36443,6 +36459,7 @@ pub const InferenceProviderType = enum {
             .{ "ollama", .ollama },
             .{ "openai", .openai },
             .{ "openrouter", .openrouter },
+            .{ "trustedrouter", .trustedrouter },
             .{ "bedrock", .bedrock },
             .{ "cohere", .cohere },
             .{ "anthropic", .anthropic },
@@ -65667,6 +65684,136 @@ pub const TraversalRules = struct {
         }
         if (self.deduplicate_nodes) |value| {
             try jw.objectField("deduplicate_nodes");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Configuration for the TrustedRouter embedding provider. TrustedRouter provides an OpenAI-compatible API for embedding models from different providers. API key via `api_key` field or `TRUSTEDROUTER_API_KEY` environment variable. Antfly currently supports dense text embeddings through this provider. **Example Models:** openai/text-embedding-3-small (default), openai/text-embedding-3-large, qwen/qwen3-embedding-8b **Docs:** https://trustedrouter.com/docs?utm_source=antfly
+pub const TrustedRouterEmbedderConfig = struct {
+    provider: []const u8,
+    /// The TrustedRouter model identifier (e.g., 'openai/text-embedding-3-small', 'qwen/qwen3-embedding-8b').
+    model: []const u8,
+    /// The TrustedRouter API base URL. Defaults to TRUSTEDROUTER_BASE_URL or https://api.trustedrouter.com/v1.
+    url: ?[]const u8 = null,
+    /// The TrustedRouter API key. Can also be set via TRUSTEDROUTER_API_KEY environment variable.
+    api_key: ?[]const u8 = null,
+    /// Output dimension for the embedding (if supported by the model).
+    dimensions: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "url", "url", true },
+        .{ "api_key", "api_key", true },
+        .{ "dimensions", "dimensions", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        if (self.url) |value| {
+            try jw.objectField("url");
+            try jw.write(value);
+        }
+        if (self.api_key) |value| {
+            try jw.objectField("api_key");
+            try jw.write(value);
+        }
+        if (self.dimensions) |value| {
+            try jw.objectField("dimensions");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Configuration for the TrustedRouter generative AI provider.
+pub const TrustedRouterGeneratorConfig = struct {
+    provider: []const u8,
+    /// The TrustedRouter model identifier to use.
+    model: []const u8,
+    /// The URL of the TrustedRouter API endpoint.
+    url: ?[]const u8 = null,
+    /// The TrustedRouter API key.
+    api_key: ?[]const u8 = null,
+    /// Controls randomness in generation (0.0-2.0).
+    temperature: ?f32 = null,
+    /// Maximum number of tokens to generate in the response.
+    max_tokens: ?i64 = null,
+    /// Nucleus sampling parameter (0.0-1.0).
+    top_p: ?f32 = null,
+    /// Penalty for token frequency (-2.0 to 2.0).
+    frequency_penalty: ?f32 = null,
+    /// Penalty for token presence (-2.0 to 2.0).
+    presence_penalty: ?f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "url", "url", true },
+        .{ "api_key", "api_key", true },
+        .{ "temperature", "temperature", true },
+        .{ "max_tokens", "max_tokens", true },
+        .{ "top_p", "top_p", true },
+        .{ "frequency_penalty", "frequency_penalty", true },
+        .{ "presence_penalty", "presence_penalty", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        if (self.url) |value| {
+            try jw.objectField("url");
+            try jw.write(value);
+        }
+        if (self.api_key) |value| {
+            try jw.objectField("api_key");
+            try jw.write(value);
+        }
+        if (self.temperature) |value| {
+            try jw.objectField("temperature");
+            try jw.write(value);
+        }
+        if (self.max_tokens) |value| {
+            try jw.objectField("max_tokens");
+            try jw.write(value);
+        }
+        if (self.top_p) |value| {
+            try jw.objectField("top_p");
+            try jw.write(value);
+        }
+        if (self.frequency_penalty) |value| {
+            try jw.objectField("frequency_penalty");
+            try jw.write(value);
+        }
+        if (self.presence_penalty) |value| {
+            try jw.objectField("presence_penalty");
             try jw.write(value);
         }
         try jw.endObject();

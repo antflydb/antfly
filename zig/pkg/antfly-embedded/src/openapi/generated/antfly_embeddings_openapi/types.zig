@@ -461,6 +461,7 @@ pub const EmbedderProvider = enum {
     ollama,
     openai,
     openrouter,
+    trustedrouter,
     bedrock,
     cohere,
     antfly,
@@ -473,6 +474,7 @@ pub const EmbedderProvider = enum {
             .ollama => "ollama",
             .openai => "openai",
             .openrouter => "openrouter",
+            .trustedrouter => "trustedrouter",
             .bedrock => "bedrock",
             .cohere => "cohere",
             .antfly => "antfly",
@@ -492,6 +494,7 @@ pub const EmbedderProvider = enum {
             .{ "ollama", .ollama },
             .{ "openai", .openai },
             .{ "openrouter", .openrouter },
+            .{ "trustedrouter", .trustedrouter },
             .{ "bedrock", .bedrock },
             .{ "cohere", .cohere },
             .{ "antfly", .antfly },
@@ -642,6 +645,7 @@ pub const IndexEmbedderConfig = union(enum) {
     ollama_embedder_config: OllamaEmbedderConfig,
     open_ai_embedder_config: OpenAIEmbedderConfig,
     open_router_embedder_config: OpenRouterEmbedderConfig,
+    trusted_router_embedder_config: TrustedRouterEmbedderConfig,
     bedrock_embedder_config: BedrockEmbedderConfig,
     cohere_embedder_config: CohereEmbedderConfig,
     google_embedder_config: GoogleEmbedderConfig,
@@ -677,6 +681,9 @@ pub const IndexEmbedderConfig = union(enum) {
         }
         if (std.mem.eql(u8, disc_str, "openrouter")) {
             return .{ .open_router_embedder_config = try std.json.parseFromSliceLeaky(OpenRouterEmbedderConfig, allocator, input, options) };
+        }
+        if (std.mem.eql(u8, disc_str, "trustedrouter")) {
+            return .{ .trusted_router_embedder_config = try std.json.parseFromSliceLeaky(TrustedRouterEmbedderConfig, allocator, input, options) };
         }
         if (std.mem.eql(u8, disc_str, "bedrock")) {
             return .{ .bedrock_embedder_config = try std.json.parseFromSliceLeaky(BedrockEmbedderConfig, allocator, input, options) };
@@ -722,6 +729,9 @@ pub const IndexEmbedderConfig = union(enum) {
         if (std.mem.eql(u8, disc_str, "openrouter")) {
             return .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) };
         }
+        if (std.mem.eql(u8, disc_str, "trustedrouter")) {
+            return .{ .trusted_router_embedder_config = try std.json.parseFromValueLeaky(TrustedRouterEmbedderConfig, allocator, source, options) };
+        }
         if (std.mem.eql(u8, disc_str, "bedrock")) {
             return .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) };
         }
@@ -746,6 +756,7 @@ pub const IndexEmbedderConfig = union(enum) {
             .ollama_embedder_config => |v| try jw.write(v),
             .open_ai_embedder_config => |v| try jw.write(v),
             .open_router_embedder_config => |v| try jw.write(v),
+            .trusted_router_embedder_config => |v| try jw.write(v),
             .bedrock_embedder_config => |v| try jw.write(v),
             .cohere_embedder_config => |v| try jw.write(v),
             .google_embedder_config => |v| try jw.write(v),
@@ -895,6 +906,57 @@ pub const OpenRouterEmbedderConfig = struct {
 };
 
 pub const RateLimitConfig = antfly_provider_openapi.RateLimitConfig;
+
+/// Configuration for the TrustedRouter embedding provider. TrustedRouter provides an OpenAI-compatible API for embedding models from different providers. API key via `api_key` field or `TRUSTEDROUTER_API_KEY` environment variable. Antfly currently supports dense text embeddings through this provider. **Example Models:** openai/text-embedding-3-small (default), openai/text-embedding-3-large, qwen/qwen3-embedding-8b **Docs:** https://trustedrouter.com/docs?utm_source=antfly
+pub const TrustedRouterEmbedderConfig = struct {
+    provider: []const u8,
+    /// The TrustedRouter model identifier (e.g., 'openai/text-embedding-3-small', 'qwen/qwen3-embedding-8b').
+    model: []const u8,
+    /// The TrustedRouter API base URL. Defaults to TRUSTEDROUTER_BASE_URL or https://api.trustedrouter.com/v1.
+    url: ?[]const u8 = null,
+    /// The TrustedRouter API key. Can also be set via TRUSTEDROUTER_API_KEY environment variable.
+    api_key: ?[]const u8 = null,
+    /// Output dimension for the embedding (if supported by the model).
+    dimensions: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "url", "url", true },
+        .{ "api_key", "api_key", true },
+        .{ "dimensions", "dimensions", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        if (self.url) |value| {
+            try jw.objectField("url");
+            try jw.write(value);
+        }
+        if (self.api_key) |value| {
+            try jw.objectField("api_key");
+            try jw.write(value);
+        }
+        if (self.dimensions) |value| {
+            try jw.objectField("dimensions");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
 
 /// Configuration for Google Cloud Vertex AI embedding models (enterprise-grade). Uses Application Default Credentials (ADC) for authentication. Requires IAM role `roles/aiplatform.user`. **Example Model:** gemini-embedding-2 (default, 3072 dims) Antfly's Vertex embedder currently supports text inputs. Binary media is rejected instead of being flattened or silently discarded. **Docs:** https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/get-text-embeddings
 pub const VertexEmbedderConfig = struct {

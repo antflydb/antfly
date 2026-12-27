@@ -9276,7 +9276,7 @@ export interface components {
          * @description The embedding provider to use.
          * @enum {string}
          */
-        EmbedderProvider: "cloudflare" | "gemini" | "vertex" | "ollama" | "openai" | "openrouter" | "bedrock" | "cohere" | "antfly";
+        EmbedderProvider: "cloudflare" | "gemini" | "vertex" | "ollama" | "openai" | "openrouter" | "trustedrouter" | "bedrock" | "cohere" | "antfly";
         /**
          * @description A unified configuration for an embedding provider.
          *
@@ -9415,7 +9415,7 @@ export interface components {
          *       "model": "text-embedding-3-small"
          *     }
          */
-        EmbedderConfig: (components["schemas"]["CloudflareEmbedderConfig"] | components["schemas"]["GoogleEmbedderConfig"] | components["schemas"]["VertexEmbedderConfig"] | components["schemas"]["OllamaEmbedderConfig"] | components["schemas"]["OpenAIEmbedderConfig"] | components["schemas"]["OpenRouterEmbedderConfig"] | components["schemas"]["BedrockEmbedderConfig"] | components["schemas"]["CohereEmbedderConfig"] | components["schemas"]["AntflyEmbedderConfig"]) & {
+        EmbedderConfig: (components["schemas"]["CloudflareEmbedderConfig"] | components["schemas"]["GoogleEmbedderConfig"] | components["schemas"]["VertexEmbedderConfig"] | components["schemas"]["OllamaEmbedderConfig"] | components["schemas"]["OpenAIEmbedderConfig"] | components["schemas"]["OpenRouterEmbedderConfig"] | components["schemas"]["TrustedRouterEmbedderConfig"] | components["schemas"]["BedrockEmbedderConfig"] | components["schemas"]["CohereEmbedderConfig"] | components["schemas"]["AntflyEmbedderConfig"]) & {
             /** @description This named embedder produces sparse index/value vectors. */
             sparse?: boolean;
             rate_limit?: components["schemas"]["RateLimitConfig"];
@@ -9449,7 +9449,7 @@ export interface components {
          *     canonical provider configurations; it does not define a second provider
          *     namespace.
          */
-        IndexEmbedderConfig: components["schemas"]["CloudflareEmbedderConfig"] | components["schemas"]["OllamaEmbedderConfig"] | components["schemas"]["OpenAIEmbedderConfig"] | components["schemas"]["OpenRouterEmbedderConfig"] | components["schemas"]["BedrockEmbedderConfig"] | components["schemas"]["CohereEmbedderConfig"] | components["schemas"]["GoogleEmbedderConfig"] | components["schemas"]["VertexEmbedderConfig"] | components["schemas"]["AntflyEmbedderConfig"];
+        IndexEmbedderConfig: components["schemas"]["CloudflareEmbedderConfig"] | components["schemas"]["OllamaEmbedderConfig"] | components["schemas"]["OpenAIEmbedderConfig"] | components["schemas"]["OpenRouterEmbedderConfig"] | components["schemas"]["TrustedRouterEmbedderConfig"] | components["schemas"]["BedrockEmbedderConfig"] | components["schemas"]["CohereEmbedderConfig"] | components["schemas"]["GoogleEmbedderConfig"] | components["schemas"]["VertexEmbedderConfig"] | components["schemas"]["AntflyEmbedderConfig"];
         /**
          * @description Overall health status of the cluster
          * @enum {string}
@@ -9554,7 +9554,7 @@ export interface components {
          * @description Inference provider type for a connection.
          * @enum {string}
          */
-        InferenceProviderType: "gemini" | "vertex" | "ollama" | "openai" | "openrouter" | "bedrock" | "cohere" | "anthropic" | "antfly" | "mock";
+        InferenceProviderType: "gemini" | "vertex" | "ollama" | "openai" | "openrouter" | "trustedrouter" | "bedrock" | "cohere" | "anthropic" | "antfly" | "mock";
         /**
          * @description Model task type. Mirrors the inference registry taxonomy; "other" is
          *     used for models whose task type the provider's listing API does not
@@ -18551,6 +18551,46 @@ export interface components {
              */
             presence_penalty?: number;
         };
+        /** @description Configuration for the TrustedRouter generative AI provider. */
+        TrustedRouterGeneratorConfig: {
+            /** @enum {string} */
+            provider: "trustedrouter";
+            /**
+             * @description The TrustedRouter model identifier to use.
+             * @example deepseek/deepseek-v4-flash
+             */
+            model: string;
+            /**
+             * Format: uri
+             * @description The URL of the TrustedRouter API endpoint.
+             * @default https://api.trustedrouter.com/v1
+             */
+            url?: string;
+            /** @description The TrustedRouter API key. */
+            api_key?: string;
+            /**
+             * Format: float
+             * @description Controls randomness in generation (0.0-2.0).
+             */
+            temperature?: number;
+            /** @description Maximum number of tokens to generate in the response. */
+            max_tokens?: number;
+            /**
+             * Format: float
+             * @description Nucleus sampling parameter (0.0-1.0).
+             */
+            top_p?: number;
+            /**
+             * Format: float
+             * @description Penalty for token frequency (-2.0 to 2.0).
+             */
+            frequency_penalty?: number;
+            /**
+             * Format: float
+             * @description Penalty for token presence (-2.0 to 2.0).
+             */
+            presence_penalty?: number;
+        };
         /** @description On-device Apple Foundation Models generation. Requires a macOS Apple provider build, Apple Intelligence enabled, and its system model ready. Supports text conversations; tool calling and media attachments are not supported. */
         AppleGeneratorConfig: {
             /** @enum {string} */
@@ -18605,7 +18645,7 @@ export interface components {
          * @description Generator providers implemented by Antfly's generation runtime.
          * @enum {string}
          */
-        GeneratorProvider: "cloudflare" | "gemini" | "vertex" | "bedrock" | "anthropic" | "ollama" | "openai" | "chatgpt" | "openrouter" | "antfly" | "apple";
+        GeneratorProvider: "cloudflare" | "gemini" | "vertex" | "bedrock" | "anthropic" | "ollama" | "openai" | "chatgpt" | "openrouter" | "trustedrouter" | "antfly" | "apple";
         /**
          * @description A unified configuration for a generative AI provider.
          * @example {
@@ -18615,7 +18655,7 @@ export interface components {
          *       "max_tokens": 2048
          *     }
          */
-        GeneratorConfig: (components["schemas"]["CloudflareGeneratorConfig"] | components["schemas"]["GoogleGeneratorConfig"] | components["schemas"]["VertexGeneratorConfig"] | components["schemas"]["BedrockGeneratorConfig"] | components["schemas"]["AnthropicGeneratorConfig"] | components["schemas"]["OllamaGeneratorConfig"] | components["schemas"]["AntflyGeneratorConfig"] | components["schemas"]["ChatGPTGeneratorConfig"] | components["schemas"]["OpenAIGeneratorConfig"] | components["schemas"]["OpenRouterGeneratorConfig"] | components["schemas"]["AppleGeneratorConfig"]) & {
+        GeneratorConfig: (components["schemas"]["CloudflareGeneratorConfig"] | components["schemas"]["GoogleGeneratorConfig"] | components["schemas"]["VertexGeneratorConfig"] | components["schemas"]["BedrockGeneratorConfig"] | components["schemas"]["AnthropicGeneratorConfig"] | components["schemas"]["OllamaGeneratorConfig"] | components["schemas"]["AntflyGeneratorConfig"] | components["schemas"]["ChatGPTGeneratorConfig"] | components["schemas"]["OpenAIGeneratorConfig"] | components["schemas"]["OpenRouterGeneratorConfig"] | components["schemas"]["TrustedRouterGeneratorConfig"] | components["schemas"]["AppleGeneratorConfig"]) & {
             /**
              * Format: int64
              * @description Conservative input-token ceiling per image. Required for image calls when tokens_per_minute is configured; choose a bound valid for the model and image policy.
@@ -18974,6 +19014,46 @@ export interface components {
              */
             url?: string;
             /** @description The OpenRouter API key. Can also be set via OPENROUTER_API_KEY environment variable. */
+            api_key?: string;
+            /** @description Output dimension for the embedding (if supported by the model). */
+            dimensions?: number;
+        };
+        /**
+         * @description Configuration for the TrustedRouter embedding provider.
+         *
+         *     TrustedRouter provides an OpenAI-compatible API for embedding models from different providers.
+         *     API key via `api_key` field or `TRUSTEDROUTER_API_KEY` environment variable.
+         *
+         *     Antfly currently supports dense text embeddings through this provider.
+         *
+         *     **Example Models:** openai/text-embedding-3-small (default), openai/text-embedding-3-large,
+         *     qwen/qwen3-embedding-8b
+         *
+         *     **Docs:** https://trustedrouter.com/docs?utm_source=antfly
+         * @example {
+         *       "provider": "trustedrouter",
+         *       "model": "openai/text-embedding-3-small",
+         *       "api_key": "sk-tr-..."
+         *     }
+         */
+        TrustedRouterEmbedderConfig: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            provider: "trustedrouter";
+            /**
+             * @description The TrustedRouter model identifier (e.g., 'openai/text-embedding-3-small', 'qwen/qwen3-embedding-8b').
+             * @default openai/text-embedding-3-small
+             * @example openai/text-embedding-3-small
+             */
+            model: string;
+            /**
+             * Format: uri
+             * @description The TrustedRouter API base URL. Defaults to TRUSTEDROUTER_BASE_URL or https://api.trustedrouter.com/v1.
+             */
+            url?: string;
+            /** @description The TrustedRouter API key. Can also be set via TRUSTEDROUTER_API_KEY environment variable. */
             api_key?: string;
             /** @description Output dimension for the embedding (if supported by the model). */
             dimensions?: number;

@@ -36,5 +36,6 @@ pub const SourceContentPart = types.SourceContentPart;
 pub const TextContentPart = types.TextContentPart;
 pub const ToolCall = types.ToolCall;
 pub const ToolCallFunction = types.ToolCallFunction;
+pub const TrustedRouterGeneratorConfig = types.TrustedRouterGeneratorConfig;
 pub const VertexGeneratorConfig = types.VertexGeneratorConfig;
 pub const VideoSamplingPolicy = types.VideoSamplingPolicy;
