@@ -75,6 +75,7 @@ class Member:
             self.checkpoint,
             operator_secret=read_secret(self.operator),
             store=self.store.identity,
+            pin_predecessor=self.store.pin_predecessor,
             check_current=check_current or self.store.check,
             checkpoint_pin=checkpoint_pin,
             reclaim=reclaim,

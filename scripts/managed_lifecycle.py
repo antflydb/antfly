@@ -207,6 +207,7 @@ def run(argv=None):
         args.checkpoint,
         operator_secret=secret,
         check_current=check,
+        pin_predecessor=store_pin.pin_predecessor,
         **flags,
     )
 

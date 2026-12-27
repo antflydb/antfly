@@ -148,6 +148,36 @@ class StorePin:
         self.owner = owner
         self.migration = migration
         self.identity, self.tables = self._observe(occupied, preview)
+        self.predecessor = None
+
+    @staticmethod
+    def _generation(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected independent managed predecessor")
+        return file_generation(info)
+
+    def pin_predecessor(self, table_id, version, presence, *, removed=False):
+        """Keep a read-only predecessor, or its absence, through the fleet cut."""
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        generation = self._generation(path)
+        if (generation is None) != (presence == "missing"):
+            raise ValueError("managed predecessor changed during verification")
+        if removed:
+            # Only the acknowledged native unlink can advance an existing pin.
+            if (
+                self.predecessor is None
+                or self.predecessor[0] != path
+                or self.predecessor[1] is None
+                or generation is not None
+            ):
+                raise ValueError("unexpected managed predecessor removal")
+        elif self.predecessor is not None and self.predecessor != (path, generation):
+            raise ValueError("managed predecessor changed during verification")
+        self.predecessor = path, generation
 
     def _observe(self, occupied, preview):
         if (
@@ -172,6 +202,10 @@ class StorePin:
         ):
             raise ValueError("managed store changed during operation")
         self.tables = tables
+        if self.predecessor is not None:
+            path, generation = self.predecessor
+            if self._generation(path) != generation:
+                raise ValueError("managed predecessor changed during verification")
 
 
 def store_identity(directory, owner, *, migration=False, preview=False, occupied=None):

@@ -959,7 +959,7 @@ def _verify_successor(table, plan, file_id, secret):
     return keys
 
 
-def _predecessor_observation(table, plan, secret):
+def _predecessor_observation(table, plan, secret, pin=None, *, removed=False):
     version = plan["version"]
     active, files, policy = _active(table, plan["expected_file_id"], secret)
     history = policy.get("retired_generations") or {}
@@ -979,12 +979,19 @@ def _predecessor_observation(table, plan, secret):
         and _raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
         "predecessor digest changed",
     )
-    return matches[0]["presence"], active
+    presence = matches[0]["presence"]
+    if pin is not None:
+        pin(policy["policy"]["table_id"], version, presence, removed=removed)
+    return presence, active
 
 
-def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
+def _historical(
+    table, plan, state, secret, reclaim, save, before_reclaim=None, pin_predecessor=None
+):
     version = plan["version"]
-    observation = _predecessor_observation(table, plan, secret)
+    # A fleet may spend minutes opening other stores before the next
+    # publication or unlink. Pin the exact generation before authenticating it.
+    observation = _predecessor_observation(table, plan, secret, pin_predecessor)
     presence, active = observation
     state = _bind_active(state, active)
     if plan["operation"] == "retire" and state["phase"] == "complete":
@@ -995,7 +1002,8 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
         # A large predecessor may take much longer to authenticate than the
         # inventory read. Never certify a different generation on return.
         _require(
-            _predecessor_observation(table, plan, secret) == observation,
+            _predecessor_observation(table, plan, secret, pin_predecessor)
+            == observation,
             "predecessor changed during verification",
         )
     else:
@@ -1012,7 +1020,10 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
             operator_secret=secret,
         )
         _require(
-            _predecessor_observation(table, plan, secret) == ("missing", active),
+            _predecessor_observation(
+                table, plan, secret, pin_predecessor, removed=removed is True
+            )
+            == ("missing", active),
             "reclaim not confirmed",
         )
         # Only an interrupted unlink may resume with no file. A native
@@ -1201,6 +1212,7 @@ def advance_offline(
     reclaim=False,
     verify_phase=None,
     before_reclaim=None,
+    pin_predecessor=None,
 ):
     """Keep the same authority and receipt around each blocking SDK boundary."""
     plan = deepcopy(plan)
@@ -1246,6 +1258,7 @@ def advance_offline(
             reclaim=reclaim,
             verify_phase=verify_phase,
             before_reclaim=before_reclaim,
+            pin_predecessor=pin_predecessor,
         )
 
 
@@ -1263,6 +1276,7 @@ def advance(
     before_reclaim=None,
     verify_phase=None,
     checkpoint_pin=None,
+    pin_predecessor=None,
 ):
     """Validate a plan or advance one durable step. Cancel only before publication."""
     # The caller may retain and edit the plan while opening a table or
@@ -1352,7 +1366,8 @@ def advance(
                 dict(state, phase="reclaiming"), "reclaim intent changed"
             )
             _require(
-                _predecessor_observation(table, plan, operator_secret) == observation,
+                _predecessor_observation(table, plan, operator_secret, pin_predecessor)
+                == observation,
                 "predecessor changed before reclaim",
             )
             check()
@@ -1418,7 +1433,15 @@ def advance(
                 )
                 _bind_active(state, active)
             else:
-                _historical(table, plan, state, operator_secret, False, save)
+                _historical(
+                    table,
+                    plan,
+                    state,
+                    operator_secret,
+                    False,
+                    save,
+                    pin_predecessor=pin_predecessor,
+                )
             return confirm_terminal()
         _require_resume_action(state["phase"], cancel, reclaim)
         if cancel:
@@ -1461,6 +1484,7 @@ def advance(
                 reclaim,
                 save,
                 confirm_intent,
+                pin_predecessor,
             )
         return save(result)
     finally:

@@ -3227,6 +3227,141 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
     step.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "kind,version,fault",
+    [
+        ("recover", None, "replace"),
+        ("retire", "ee" * 16, "modify"),
+        ("retire", None, "reappear"),
+    ],
+)
+def test_fleet_rechecks_physical_predecessors_across_cold_opens(
+    tmp_path, monkeypatch, kind, version, fault
+):
+    from recovery import lifecycle
+
+    call, rows, state = mock_fleet(tmp_path)
+    plan = dict(
+        operation=kind,
+        table="docs",
+        expected_file_id="ab" * 16,
+        version=version,
+        envelope_sha256="cd" * 32,
+    )
+    (tmp_path / "rotate").write_text(json.dumps(plan))
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    stores = {}
+    af.open.side_effect = lambda directory, **_: nullcontext(stores[directory])
+    files = []
+    removals = []
+
+    def prepare(directory, table_id):
+        tables = directory / "embedded/tables"
+        tables.mkdir()
+        path = tables / (str(table_id) + ("-" + version if version else "") + ".aflite")
+        path.write_bytes(b"retained")
+        db = stores[directory] = Mock()
+        table = db.protected_table.return_value
+        table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+        table.policy.return_value = dict(
+            policy=dict(table_id=table_id),
+            retired_generations=dict(
+                files=[
+                    dict(
+                        version=bytes.fromhex(version) if version else None,
+                        keys=dict(
+                            file_envelope_sha256=bytes.fromhex(plan["envelope_sha256"])
+                        ),
+                    )
+                ]
+            ),
+        )
+        table.file_inventory.side_effect = lambda **_: dict(
+            table_id=table_id,
+            file_generations=[
+                dict(role="active", version="ab" * 16, presence="file"),
+                dict(
+                    role="retired",
+                    version=version,
+                    presence="file" if path.exists() else "missing",
+                ),
+            ],
+        )
+
+        def remove(*args, **kwargs):
+            if not path.exists():
+                return False
+            path.unlink()
+            removals.append(path)
+            if fault == "reappear" and len(removals) == 1:
+                raise OSError("lost unlink reply")
+            return True
+
+        table.reclaim_retired_file.side_effect = remove
+        files.append(path)
+        return table
+
+    left, right = (
+        prepare(tmp_path / row["directory"], n) for n, row in enumerate(rows, 5)
+    )
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    if fault == "replace":
+        # A peer can lose the exact generation even with identical bytes,
+        # signed catalog, mount, file inventory and member receipt.
+        def replace(*args, **kwargs):
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(files[0].read_bytes())
+            replacement.replace(files[0])
+
+        right.verify_retired_file.side_effect = replace
+        with pytest.raises(ValueError, match="managed predecessor changed"):
+            call()
+        assert call("--dry-run")["phase"] == "verifying"
+        right.verify_retired_file.side_effect = None
+        assert call()["phase"] == "complete"
+        assert not removals
+        return
+
+    assert call()["phase"] == "verified"
+    if fault == "modify":
+        save = lifecycle._save
+
+        def change_peer(path, directory, progress, *args):
+            result = save(path, directory, progress, *args)
+            if progress["operation"] == "retire" and progress["phase"] == "reclaiming":
+                files[1].write_bytes(b"changed")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_save", change_peer)
+            with pytest.raises(ValueError, match="managed predecessor changed"):
+                call("--reclaim")
+        left.reclaim_retired_file.assert_not_called()
+        files[1].write_bytes(b"retained")
+    else:
+        with pytest.raises(OSError, match="lost unlink reply"):
+            call("--reclaim")
+        assert removals == files[:1]
+    assert call("--dry-run", "--reclaim")["cursor"] == 0
+    assert call("--reclaim")["cursor"] == 1
+    if fault == "reappear":
+        # The completed member's verified absence must survive the next
+        # member's cold check and the actual unlink admission.
+        right.verify_retired_file.side_effect = lambda *a, **k: files[0].write_bytes(
+            b"retained"
+        )
+        with pytest.raises(ValueError, match="managed predecessor changed"):
+            call("--reclaim")
+        right.reclaim_retired_file.assert_not_called()
+        right.verify_retired_file.side_effect = None
+        files[0].unlink()
+    assert call("--reclaim")["phase"] == "confirming"
+    assert call("--reclaim")["phase"] == "complete"
+    assert removals == files
+
+
 def test_fleet_reclaim_preserves_verified_dependencies(tmp_path, monkeypatch):
     import managed_fleet
 
@@ -3589,6 +3724,7 @@ def test_managed_verify_rechecks_receipt_without_progress(
     keys = dict(file_id=active, file_wrapping_key_id="new", field_wrapping_key_id="new")
     table.key_dependencies.return_value = keys
     table.file_inventory.return_value = dict(
+        table_id=5,
         file_generations=[
             dict(role="active", presence="file", version=active),
             dict(
@@ -3598,13 +3734,17 @@ def test_managed_verify_rechecks_receipt_without_progress(
                 else "file",
                 version=None,
             ),
-        ]
+        ],
     )
     table.policy.return_value = dict(
+        policy=dict(table_id=5),
         retired_generations=dict(
             files=[dict(version=None, keys=dict(file_envelope_sha256=bytes(32)))]
-        )
+        ),
     )
+    predecessor = directory / "embedded/tables/5.aflite"
+    if kind == "recover" or phase == "verified":
+        predecessor.write_bytes(b"retained")
 
     with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
         managed_lifecycle.run(args)
@@ -3666,6 +3806,22 @@ def test_managed_verify_rechecks_receipt_without_progress(
     if phase == "verified":
         assert managed_lifecycle.run(resume) == state
         assert table.verify_retired_file.call_count == 2
+    if kind in ("recover", "retire"):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def change_on_close(*args, **kwargs):
+            yield db
+            predecessor.write_bytes(b"changed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(af.open, "side_effect", change_on_close)
+            with pytest.raises(ValueError, match="managed predecessor changed"):
+                managed_lifecycle.run(args)
+        if kind == "retire" and phase == "complete":
+            predecessor.unlink()
+        else:
+            predecessor.write_bytes(b"retained")
     keys["key_dependencies"] = {"field": {"envelope_sha256": "cd" * 32}}
     with pytest.raises(ValueError, match="active dependencies changed"):
         managed_lifecycle.run(args)
