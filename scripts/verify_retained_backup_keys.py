@@ -1497,6 +1497,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             if fmt == "auth_seed":
                 if (
                     report["format"] != fmt
+                    or report.get("credentials_validated") is not True
                     or report["generation"] != copy["generation"]
                     or report["size_bytes"] != initial.st_size
                 ):
@@ -1508,7 +1509,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
                         )
                     compaction["topology_sha256"] = copy["topology_sha256"]
                 compaction.update(
-                    generation=copy["generation"], payload_bytes=report["payload_bytes"]
+                    generation=copy["generation"],
+                    payload_bytes=report["payload_bytes"],
+                    credentials_validated=True,
                 )
             elif report["format"] != "afe":
                 return {"status": "unverified", "reason": "unexpected_format"}

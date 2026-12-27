@@ -125,24 +125,6 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
-    const restore_verifiers = std.mem.eql(u8, kind, "restore-checkpoint-verifiers");
-    const verify_verifiers = std.mem.eql(u8, kind, "verify-checkpoint-verifiers");
-    if (restore_verifiers or verify_verifiers or std.mem.eql(u8, kind, "archive-checkpoint-verifiers")) {
-        const input = iterator.next() orelse return error.InvalidArguments;
-        const archive = if (restore_verifiers or verify_verifiers) iterator.next() orelse return error.InvalidArguments else null;
-        const output = if (verify_verifiers) null else iterator.next() orelse return error.InvalidArguments;
-        const digest = iterator.next() orelse return error.InvalidArguments;
-        if (iterator.next() != null) return error.InvalidArguments;
-        const expected = @import("../metadata/store_root_enrollment.zig").decodeHex(32, digest) catch return error.InvalidArguments;
-        const verifiers = @import("../metadata/verifier_archive.zig");
-        const report = if (output) |dest|
-            try verifiers.run(init.gpa, init.io, input, archive, dest, expected)
-        else
-            try verifiers.verify(init.gpa, init.io, input, archive.?, expected);
-        const json = try std.json.Stringify.valueAlloc(init.gpa, report, .{});
-        defer init.gpa.free(json);
-        return printVerification(init.io, json);
-    }
     const rewrap_snapshot = std.mem.eql(u8, kind, "rewrap-raft-snapshot");
     if (rewrap_snapshot or std.mem.eql(u8, kind, "verify-raft-snapshot")) {
         const path = iterator.next() orelse return error.InvalidArguments;
@@ -569,6 +551,24 @@ fn readCohortCut(iterator: *std.process.Args.Iterator) !@import("../data/storage
 
 /// Local directory and artifact operations do not require the server runtime.
 pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.process.Args.Iterator) !void {
+    const restore_verifiers = std.mem.eql(u8, kind, "restore-checkpoint-verifiers");
+    const verify_verifiers = std.mem.eql(u8, kind, "verify-checkpoint-verifiers");
+    if (restore_verifiers or verify_verifiers or std.mem.eql(u8, kind, "archive-checkpoint-verifiers")) {
+        const input = iterator.next() orelse return error.InvalidArguments;
+        const archive = if (restore_verifiers or verify_verifiers) iterator.next() orelse return error.InvalidArguments else null;
+        const output = if (verify_verifiers) null else iterator.next() orelse return error.InvalidArguments;
+        const digest = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        const expected = @import("../metadata/store_root_enrollment.zig").decodeHex(32, digest) catch return error.InvalidArguments;
+        const verifiers = @import("../metadata/verifier_archive.zig");
+        const report = if (output) |dest|
+            try verifiers.run(init.gpa, init.io, input, archive, dest, expected)
+        else
+            try verifiers.verify(init.gpa, init.io, input, archive.?, expected);
+        const json = try std.json.Stringify.valueAlloc(init.gpa, report, .{});
+        defer init.gpa.free(json);
+        return printVerification(init.io, json);
+    }
     const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
     const verify_index_checkpoint = std.mem.eql(u8, kind, "verify-directory-index-checkpoint");
     const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
@@ -730,7 +730,7 @@ pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.
         const path = iterator.next() orelse return error.InvalidArguments;
         const generation = iterator.next() orelse return error.InvalidArguments;
         const keyring = iterator.next() orelse return error.InvalidArguments;
-        const report = try @import("antfly_local_sources").common_backup_files.verifyAuthSeed(init.gpa, init.io, path, generation, keyring, try parseInputLimit(iterator));
+        const report = try @import("antfly_local_sources").common_backup_files.verifyAuthSeed(@import("../usermgr/portable_seed_contract.zig").validateStream, init.gpa, init.io, path, generation, keyring, try parseInputLimit(iterator));
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }

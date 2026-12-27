@@ -386,6 +386,7 @@ def local_copy_bindings(copy):
                 "key_dependency",
                 "size_bytes",
                 "payload_bytes",
+                "credentials_validated",
                 "archive_cipher",
                 "envelope_cipher",
             )

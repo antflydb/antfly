@@ -2484,6 +2484,7 @@ def _audit_auth_seed(binary, root, seed, generation):
     (row,) = json.loads(result.stdout)["copies"]
     assert row["status"] == "requires_key"
     assert row["topology_sha256"] == item["topology_sha256"]
+    assert row["credentials_validated"] is True
     assert row["generation"] == generation
     assert (
         row["key_dependency"]["member"]
@@ -2527,9 +2528,29 @@ def test_standby_auth_seed_offline_retirement(tmp_path):
         result = subprocess.run(
             [binary, "storage", "verify-auth-seed", seed, generation, keyring],
             capture_output=True,
+            check=False,
             timeout=30,
         )
-        assert result.returncode != 0 and not result.stdout
+        assert result.returncode > 0 and not result.stdout
+
+    for fault, expected in (
+        ("generation", b"AuthSeedGenerationMismatch"),
+        ("deletion", b"InvalidPortableAuthSeed"),
+    ):
+        invalid = tmp_path / f"{fault}.afe"
+        invalid.write_bytes(
+            subprocess.check_output(
+                [binary, "storage", "fixture-auth-seed", ring, fault], timeout=30
+            )
+        )
+        result = subprocess.run(
+            [binary, "storage", "verify-auth-seed", invalid, "auth-seed-1", ring],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode > 0 and not result.stdout
+        assert expected in result.stderr
 
 
 def _start_context_primary(cluster, monkeypatch, *, sources=()):

@@ -7759,6 +7759,7 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
         generation="ha-1",
         size_bytes=9,
         payload_bytes=3,
+        credentials_validated=True,
         stream_id="aa" * 16,
         sha256=item["sha256"],
         cipher="aes256-gcm",
@@ -7793,6 +7794,8 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
         ("generation", "ha-2"),
         ("size_bytes", 7),
         ("payload_bytes", True),
+        ("credentials_validated", 1),
+        ("credentials_validated", False),
         ("sha256", "aa" * 32),
         ("format", "afe"),
         ("cipher", "unknown"),
@@ -7802,6 +7805,9 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setitem(proof, field, bad)
             assert retention.verify(item, args, {})["status"] == "unverified", field
+    with monkeypatch.context() as patch:
+        patch.delitem(proof, "credentials_validated")
+        assert retention.verify(item, args, {})["status"] == "unverified"
     del proof["key_dependency"]
     assert retention.verify(item, args, {})["status"] == "unverified"
 

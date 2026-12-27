@@ -971,6 +971,8 @@ fn checkPortableAuthSeed(split: bool) !void {
     const artifact = try source.exportPortableSeedWithLease(alloc, "seed-auth-7", &lease);
     lease.release();
     defer alloc.free(artifact);
+    var streamed = std.Io.Reader.fixed(artifact);
+    try portable_seed_contract.validateStream(alloc, "seed-auth-7", &streamed, artifact.len);
     try @import("../storage/hot_standby/seed_topology.zig").validatePortableAuthSeedBody(alloc, "seed-auth-7", artifact);
 
     var tmp = std.testing.tmpDir(.{});
@@ -1063,6 +1065,8 @@ fn checkPortableAuthSeed(split: bool) !void {
     } else return error.MissingInstance;
     const inconsistent = try std.json.Stringify.valueAlloc(alloc, PortableSeed{ .generation = "seed-auth-7", .entries = rows }, .{});
     defer alloc.free(inconsistent);
+    var mismatch = std.Io.Reader.fixed(inconsistent);
+    try std.testing.expectError(error.InvalidPortableAuthSeed, portable_seed_contract.validateStream(alloc, "seed-auth-7", &mismatch, inconsistent.len));
     const rejected = try std.fs.path.join(alloc, &.{ root, "rejected-auth" });
     defer alloc.free(rejected);
     try std.testing.expectError(error.InvalidPortableAuthSeed, @import("../storage/hot_standby/seed_topology.zig").validatePortableAuthSeedBody(alloc, "seed-auth-7", inconsistent));

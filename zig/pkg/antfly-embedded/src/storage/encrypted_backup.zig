@@ -395,6 +395,18 @@ pub const Verification = struct {
     payload_bytes: u64,
     payload_format: PayloadFormat,
 
+    fn fromVerified(header: *const Header, key_id: []u8, manifest_len: usize, payload_bytes: u64, payload_format: PayloadFormat) Verification {
+        return .{
+            .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
+            .cipher = header.cipher,
+            .envelope_cipher = header.envelope_cipher,
+            .wrapping_key_id = key_id,
+            .manifest_bytes = manifest_len,
+            .payload_bytes = payload_bytes,
+            .payload_format = payload_format,
+        };
+    }
+
     pub fn deinit(self: Verification, alloc: Allocator) void {
         alloc.free(self.wrapping_key_id);
     }
@@ -418,15 +430,7 @@ pub fn verifyScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.
     var prefix: PayloadPrefix = .{};
     defer std.crypto.secureZero(u8, &prefix.bytes);
     const payload_bytes = try transferFrames(alloc, &header, input, .{ .inspect = &prefix }, max_plaintext_bytes - manifest_len);
-    return .{
-        .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
-        .cipher = header.cipher,
-        .envelope_cipher = header.envelope_cipher,
-        .wrapping_key_id = key_id,
-        .manifest_bytes = manifest_len,
-        .payload_bytes = payload_bytes,
-        .payload_format = prefix.format(),
-    };
+    return Verification.fromVerified(&header, key_id, manifest_len, payload_bytes, prefix.format());
 }
 
 const Output = union(enum) {
@@ -513,12 +517,62 @@ pub const Opener = struct {
         self.* = undefined;
     }
 
+    /// Stream a length-delimited scoped payload through a format validator.
+    /// Only issue evidence after the validator consumes all plaintext and
+    /// the authenticated terminator and physical EOF have been observed.
+    fn verifyPayload(self: *Opener, alloc: Allocator, key_id: []u8, context: []const u8, validate: PayloadValidator) !Verification {
+        if (self.manifest.bytes.len != 8 or self.frame.index != 1 or self.frame.ended) return error.InvalidEncryptedBackup;
+        const length = std.mem.readInt(u64, self.manifest.bytes[0..8], .little);
+        if (length == 0 or length > self.frame.remaining) return error.InvalidEncryptedBackup;
+        var buffer: [8192]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
+        var payload = PayloadReader{
+            .opener = self,
+            .remaining = length,
+            .reader = .{ .vtable = &.{ .stream = PayloadReader.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+        };
+        validate(alloc, context, &payload.reader, @intCast(length)) catch |err| return self.failure orelse err;
+        if (payload.reader.bufferedLen() != 0 or payload.remaining != 0 or payload.pending.len != 0 or try self.nextFrame() != null)
+            return error.InvalidEncryptedBackup;
+        return Verification.fromVerified(&self.header, key_id, self.manifest.bytes.len, length, .other);
+    }
+
     pub fn nextFrame(self: *Opener) !?[]const u8 {
         if (self.failure) |err| return err;
         return self.frame.next(&self.header, &self.epoch, self.input, self.buffer, .verify) catch |err| {
             self.failure = err;
             return err;
         };
+    }
+};
+
+pub const PayloadValidator = *const fn (Allocator, []const u8, *std.Io.Reader, usize) anyerror!void;
+
+pub fn verifyScopedPayload(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: record.Identity, max_plaintext_bytes: u64, context: []const u8, validate: PayloadValidator) !Verification {
+    var key_id: []u8 = undefined;
+    var opener = try Opener.initScopedWithKeyId(alloc, provider, input, expected, max_plaintext_bytes, &key_id);
+    defer opener.deinit(alloc);
+    errdefer alloc.free(key_id);
+    return opener.verifyPayload(alloc, key_id, context, validate);
+}
+
+const PayloadReader = struct {
+    reader: std.Io.Reader,
+    opener: *Opener,
+    pending: []const u8 = &.{},
+    remaining: u64,
+
+    fn stream(reader: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *PayloadReader = @alignCast(@fieldParentPtr("reader", reader));
+        if (limit == .nothing) return 0;
+        if (self.pending.len == 0) {
+            self.pending = (self.opener.nextFrame() catch return error.ReadFailed) orelse return error.EndOfStream;
+            if (self.pending.len > self.remaining) return error.ReadFailed;
+        }
+        const n = try writer.write(limit.sliceConst(self.pending));
+        self.pending = self.pending[n..];
+        self.remaining -= n;
+        return n;
     }
 };
 

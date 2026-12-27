@@ -145,3 +145,58 @@ def test_live_directory_requires_seed_receipts(captures):
         {root: local.directory_envelope_members(root)}, [], [], root
     )
     assert result[0]["reason"] == "unlisted_standby_credentials"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "retained/generations/old/content/auth/auth-seed.afe",
+        "generations/old/content/saved/auth/auth-seed.json",
+        "generations/public/content/saved/auth-seed.afe",
+        "generations/new/leftovers/auth-seed.json",
+    ],
+)
+def test_unlisted_physical_capture_blocks_collection_and_replay(captures, location):
+    root, seed, copies = captures
+    extra = root / location
+    extra.parent.mkdir(parents=True)
+    extra.write_bytes(seed.read_bytes())
+    with pytest.raises(ValueError, match="unlisted standby credential"):
+        discover(root, {})
+    with pytest.raises(ValueError, match="unlisted standby credential"):
+        local.inventory(json.dumps({"version": 1, "copies": copies}), mount_pins={})
+
+
+def test_standby_physical_subtrees_remain_pinned(captures):
+    root, _, copies = captures
+    nested = root / "generations/old/content/tables/table-1"
+    nested.mkdir(parents=True)
+    (nested / "data").touch()
+    pins = {}
+    raw = json.dumps({"version": 1, "copies": copies})
+    assert local.inventory(raw, mount_pins=pins) == copies
+    assert nested in pins and nested / "data" not in pins
+    (nested / "auth").mkdir()
+    with pytest.raises(ValueError, match="changed during inventory"):
+        discover(root, pins)
+
+
+def test_capture_does_not_follow_retained_directory_alias(captures):
+    root, seed, _ = captures
+    (root / "retained").symlink_to(seed.parents[2], target_is_directory=True)
+    with pytest.raises(ValueError, match="physical"):
+        discover(root, {})
+
+
+def test_capture_rejects_seed_linked_outside_root(captures):
+    root, seed, _ = captures
+    (root.parent / "untracked").hardlink_to(seed)
+    with pytest.raises(ValueError, match="physical"):
+        discover(root, {})
+
+
+def test_pending_gc_generation_is_never_an_inventory_identity(captures):
+    root, _, _ = captures
+    capture(root, ".gc-stale")
+    with pytest.raises(ValueError, match="invalid standby capture generation"):
+        discover(root, {})

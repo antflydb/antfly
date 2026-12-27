@@ -3647,6 +3647,39 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             capture.index("identities.observe("), capture.index("identities.finish()")
         )
 
+    def test_standby_retirement_and_install_share_credential_validation(self):
+        root = ROOT / "antfly/src"
+        embedded = ROOT / "antfly-embedded/src"
+        contract = (root / "usermgr/portable_seed_contract.zig").read_text()
+        for function in ("validateStream", "validateEntries"):
+            flow = function_flow(contract, function)
+            self.assertLess(
+                flow.index("validateEntry(&identities,"),
+                flow.index("identities.finish()"),
+            )
+        cli = function_flow((root / "cmd/storage.zig").read_text(), "runLocalStorage")
+        self.assertIn(
+            'verifyAuthSeed(@import("../usermgr/portable_seed_contract.zig").validateStream,',
+            cli,
+        )
+        files = (embedded / "common/backup_files.zig").read_text()
+        audit = function_flow(files, "verifyAuthSeed")
+        self.assertLess(
+            audit.index("verifyStream("), audit.index(".credentials_validated=true")
+        )
+        self.assertIn(
+            "codec.verifyScopedPayload(", function_flow(files, "verifyStream")
+        )
+        codec = (embedded / "storage/encrypted_backup.zig").read_text()
+        verify = function_flow(codec, "verifyPayload")
+        self.assertLess(
+            verify.index("validate(alloc,"), verify.index("tryself.nextFrame()")
+        )
+        self.assertLess(
+            verify.index("tryself.nextFrame()"),
+            verify.index("Verification.fromVerified("),
+        )
+
     def test_auth_directory_validates_credentials_before_publish_and_receipt(self):
         source = (ROOT / "antfly/src/storage/auth_directory.zig").read_text()
         migration = function_flow(source, "migrate")

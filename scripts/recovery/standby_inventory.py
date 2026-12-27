@@ -31,19 +31,17 @@ from .generations import path_absent
 AUTH = "auth/auth-seed.afe"
 TOPOLOGY = "TOPOLOGY.json"
 MAX_TOPOLOGY = 64 * 1024 * 1024
+SEED_NAMES = ("auth-seed.afe", "auth-seed.json")
 
 
 def credential_member(path):
-    return path.parent.name == "auth" and path.name in (
-        "auth-seed.afe",
-        "auth-seed.json",
-    )
+    return path.parent.name == "auth" and path.name in SEED_NAMES
 
 
 def _pin(path, pins, directory=False):
     info = path.lstat()
     kind = stat.S_ISDIR if directory else stat.S_ISREG
-    if not kind(info.st_mode):
+    if not kind(info.st_mode) or (not directory and info.st_nlink != 1):
         raise ValueError("expected physical standby capture member")
     generation = file_generation(info)
     if pins.setdefault(path, generation) != generation:
@@ -52,7 +50,12 @@ def _pin(path, pins, directory=False):
 
 
 def _identifier(name):
-    if name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", name):
+    # local_generation_gc.zig reserves .gc- for interrupted deletion.
+    if (
+        name in (".", "..")
+        or name.startswith(".gc-")
+        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", name)
+    ):
         raise ValueError("invalid standby capture generation")
 
 
@@ -107,6 +110,35 @@ def _generation(path, pins):
     }
 
 
+def _check_physical_roster(root, copies, pins):
+    """Account for retained seed names outside the published topology paths."""
+    expected = {Path(row["path"]) for row in copies}
+    pending = [root]
+    visited = set()
+    while pending:
+        directory = pending.pop()
+        identity = _pin(directory, pins, True)[:2]
+        if identity in visited:
+            raise ValueError("duplicate physical standby directory")
+        visited.add(identity)
+        # Pin the enclosing directories through publication. Unrelated table
+        # payloads need no reads or per-file pins for a credential audit.
+        with os.scandir(directory) as members:
+            for member in members:
+                if member.is_dir(follow_symlinks=False):
+                    pending.append(directory / member.name)
+                elif not member.is_file(follow_symlinks=False):
+                    raise ValueError("expected physical standby capture member")
+                elif member.name.casefold() in SEED_NAMES:
+                    path = directory / member.name
+                    if path not in expected:
+                        raise ValueError("unlisted standby credential artifact")
+                    _pin(path, pins)
+                    expected.remove(path)
+    if expected:
+        raise ValueError("missing physical standby credential artifact")
+
+
 def discover(root, pins):
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise ValueError("expected a physical standby capture root")
@@ -122,6 +154,7 @@ def discover(root, pins):
             row = _generation(generations / child.name, pins)
             if row:
                 copies.append(row)
+    _check_physical_roster(root, copies, pins)
     return sorted(copies, key=lambda row: row["generation"])
 
 

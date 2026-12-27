@@ -18828,6 +18828,8 @@ def test_tenant_reads_exact_preflight_generation(
         "missing_inventory",
         "topology",
         "omitted_topology",
+        "unchecked_credentials",
+        "missing_validation",
         "size",
     ],
 )
@@ -18860,6 +18862,7 @@ def test_standby_auth_retirement_requires_pinned_generation(
         object_id="ab" * 16,
         size_bytes=256,
         payload_bytes=100,
+        credentials_validated=True,
         wrapping_key_id="previous",
         archive_cipher="aes256-gcm",
         envelope_cipher="aes256-gcm",
@@ -18869,6 +18872,10 @@ def test_standby_auth_retirement_requires_pinned_generation(
         row["generation"] = "ha-2"
     elif fault == "topology":
         row["topology_sha256"] = "ab" * 32
+    elif fault == "unchecked_credentials":
+        row["credentials_validated"] = 1
+    elif fault == "missing_validation":
+        del row["credentials_validated"]
     elif fault == "omitted_topology":
         del row["topology_sha256"]
     elif fault == "size":

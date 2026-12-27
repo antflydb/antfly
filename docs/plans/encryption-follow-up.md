@@ -2157,3 +2157,38 @@ and parsed records, and capture still sorts all rows in memory.
 Stripped Debug on macOS arm64 passed 87 user manager, storage and
 auth directory tests with no reported leaks. All 198 architecture
 checks passed. Peak RSS remains unmeasured.
+
+### Standby credential validation for key retirement
+
+Regenerate standby receipts with `antfly storage verify-auth-seed`
+before reconciling a retirement plan. The command checks the authenticated
+length, embedded generation and credential rows as it reads the stream.
+It uses the installer's ordering and identity checks for accounts, API key
+owners and row filters. It retains the current row, previous key and
+cross-record identity maps. It requires the authenticated terminator,
+EOF and unchanged source and keyring before emitting evidence.
+
+The local and fleet verifiers require `credentials_validated: true`.
+Earlier receipts that only authenticated the stream must be reissued.
+This changes the evidence requirement without changing encrypted bytes.
+A verified receipt still leaves destination installation, cold reopen,
+effective permissions and quorum checks to the recovery drill.
+
+On macOS arm64 the stripped Debug user manager and auth directory tests
+passed 88 cases. The offline storage CLI passed both v0.3.10 upgrade
+cases and the standby inventory drill. Validly sealed credentials with
+an incorrect inner generation or a deletion marker returned the expected
+errors and no receipt. Native tests covered length discrepancies, terminal
+damage and a reassigned API key. Seven Python recovery suites passed
+3,368 tests with 22 skips.
+
+Standby inventory now rescans registered capture roots for reserved seed
+filenames and pins enclosing directories, including retained subtrees.
+It rejects unlisted copies, symbolic links, multiply linked seed and
+topology files, and pending deletion generations. Copies outside that
+root or stored under arbitrary names still need explicit inventory.
+
+The backup-stream and standby verifiers use one constructor for key
+evidence. The stripped Debug stream suite passed 15 tests and all 199
+architecture checks passed. Offline storage dispatch now includes
+checkpoint archive, verification and restore for local qualification.

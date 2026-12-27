@@ -215,27 +215,89 @@ pub const Identities = struct {
     }
 };
 
+fn validateEntry(identities: *Identities, previous_namespace: []const u8, previous_key: []const u8, entry: PortableAuthSeedEntry) !void {
+    const alloc = identities.alloc;
+    const order = std.mem.order(u8, previous_namespace, entry.namespace);
+    if (previous_namespace.len > 0 and (order == .gt or
+        (order == .eq and std.mem.order(u8, previous_key, entry.key_base64) != .lt)))
+        return error.NonCanonicalPortableAuthSeed;
+    const key = decodeBase64Alloc(alloc, entry.key_base64) catch return error.InvalidPortableAuthSeed;
+    defer {
+        std.crypto.secureZero(u8, key);
+        alloc.free(key);
+    }
+    const value = decodeBase64Alloc(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
+    defer {
+        std.crypto.secureZero(u8, value);
+        alloc.free(value);
+    }
+    try identities.observe(entry.namespace, key, value);
+}
+
 fn validateEntries(alloc: std.mem.Allocator, entries: []const PortableAuthSeedEntry) !void {
     var identities = Identities.init(alloc);
     defer identities.deinit();
     var previous_namespace: []const u8 = "";
     var previous_key: []const u8 = "";
     for (entries) |entry| {
-        const order = std.mem.order(u8, previous_namespace, entry.namespace);
-        if (previous_namespace.len > 0 and (order == .gt or
-            (order == .eq and std.mem.order(u8, previous_key, entry.key_base64) != .lt)))
-            return error.NonCanonicalPortableAuthSeed;
-        const key = decodeBase64Alloc(alloc, entry.key_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(key);
-        const value = decodeBase64Alloc(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
-        defer {
-            std.crypto.secureZero(u8, value);
-            alloc.free(value);
-        }
-        try identities.observe(entry.namespace, key, value);
+        try validateEntry(&identities, previous_namespace, previous_key, entry);
         previous_namespace = entry.namespace;
         previous_key = entry.key_base64;
     }
+    try identities.finish();
+}
+
+/// Retirement inspects one row at a time. Retain only ordering state and
+/// the account, instance and policy references needed by the installer.
+pub fn validateStream(alloc: std.mem.Allocator, generation: []const u8, input: *std.Io.Reader, length: usize) !void {
+    if (generation.len == 0) return error.InvalidPortableAuthSeed;
+    var reader = std.json.Reader.init(alloc, input);
+    defer reader.deinit();
+    const options = std.json.ParseOptions{ .allocate = .alloc_always, .max_value_len = length };
+    var header = std.heap.ArenaAllocator.init(alloc);
+    defer header.deinit();
+    var identities = Identities.init(alloc);
+    defer identities.deinit();
+    if (try reader.next() != .object_begin) return error.InvalidPortableAuthSeed;
+    var version_seen = false;
+    var generation_seen = false;
+    var entries_seen = false;
+    while (try reader.peekNextTokenType() != .object_end) {
+        const field = try std.json.innerParse([]const u8, header.allocator(), &reader, options);
+        if (std.mem.eql(u8, field, "format_version") and !version_seen) {
+            if (try std.json.innerParse(u16, header.allocator(), &reader, options) != format_version) return error.InvalidPortableAuthSeed;
+            version_seen = true;
+        } else if (std.mem.eql(u8, field, "generation") and !generation_seen) {
+            const actual = try std.json.innerParse([]const u8, header.allocator(), &reader, options);
+            if (!std.mem.eql(u8, generation, actual)) return error.AuthSeedGenerationMismatch;
+            generation_seen = true;
+        } else if (std.mem.eql(u8, field, "entries") and !entries_seen) {
+            if (try reader.next() != .array_begin) return error.InvalidPortableAuthSeed;
+            entries_seen = true;
+            var previous_namespace: []const u8 = "";
+            var previous_key: std.ArrayList(u8) = .empty;
+            defer {
+                std.crypto.secureZero(u8, previous_key.allocatedSlice());
+                previous_key.deinit(alloc);
+            }
+            var row = std.heap.ArenaAllocator.init(alloc);
+            defer row.deinit();
+            while (try reader.peekNextTokenType() != .array_end) {
+                defer _ = row.reset(.retain_capacity);
+                const entry = try std.json.innerParse(PortableAuthSeedEntry, row.allocator(), &reader, options);
+                defer std.crypto.secureZero(u8, @constCast(entry.value_base64));
+                defer std.crypto.secureZero(u8, @constCast(entry.key_base64));
+                try validateEntry(&identities, previous_namespace, previous_key.items, entry);
+                previous_namespace = if (std.mem.eql(u8, entry.namespace, users_namespace)) users_namespace else casbin_namespace;
+                std.crypto.secureZero(u8, previous_key.items);
+                previous_key.clearRetainingCapacity();
+                try previous_key.appendSlice(alloc, entry.key_base64);
+            }
+            _ = try reader.next();
+        } else return error.InvalidPortableAuthSeed;
+    }
+    _ = try reader.next();
+    if (!version_seen or !generation_seen or !entries_seen or try reader.next() != .end_of_document) return error.InvalidPortableAuthSeed;
     try identities.finish();
 }
 

@@ -261,10 +261,11 @@ test "auth directory protection survives seed installation and rejects unprotect
     const hex = std.fmt.bytesToHex(digest, .lower);
     const artifact = topology.AuthArtifact{ .path = topology.authPath(path), .size_bytes = wire.len, .sha256 = &hex };
     try std.testing.expectError(error.AuthSeedArtifactMismatch, topology.parseAuthWithKeyring(a, "seed", artifact, wire, null));
-    const audit = try local.common_backup_files.verifyAuthSeed(a, io, sealed, "seed", path, wire.len);
+    const audit = try local.common_backup_files.verifyAuthSeed(contract.validateStream, a, io, sealed, "seed", path, wire.len);
     defer a.free(audit);
     const evidence = try std.json.parseFromSlice(std.json.Value, a, audit, .{});
     defer evidence.deinit();
+    try std.testing.expect(evidence.value.object.get("credentials_validated").?.bool);
     try std.testing.expectEqualStrings(&hex, evidence.value.object.get("sha256").?.string);
     try std.testing.expectEqualStrings("a", evidence.value.object.get("wrapping_key_id").?.string);
     try std.testing.expectEqualStrings("antfly/standby/auth-seed/v1", evidence.value.object.get("key_dependency").?.object.get("scope").?.string);
@@ -311,6 +312,55 @@ test "auth directory protection survives seed installation and rejects unprotect
     defer read.abort();
     try std.testing.expectEqualStrings("x", try read.get(.{ .name = contract.users_namespace }, "userpass:test"));
     try std.testing.expectEqualStrings("x", try read.get(.{ .name = contract.casbin_namespace }, "p::test"));
+}
+
+test "auth directory protection withholds retirement evidence for length and terminal mismatches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "keys" });
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    var keys = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = path };
+    const member = files.authSeedMember("seed");
+    const body =
+        \\{"entries":[{"namespace":"usermgr_users","key_base64":"dXNlcnBhc3M6dGVzdA==","value_base64":"eA=="}],"generation":"seed","format_version":1}
+    ;
+    const sealed = try std.fs.path.join(a, &.{ root, "seed.afe" });
+    defer a.free(sealed);
+    for ([_]usize{ body.len - 1, body.len + 1, body.len }) |declared| {
+        var size: [8]u8 = undefined;
+        std.mem.writeInt(u64, &size, declared, .little);
+        var wire = std.Io.Writer.Allocating.init(a);
+        defer wire.deinit();
+        var sealer = try local.storage_encrypted_backup.Sealer.initScoped(a, io, keys.provider(), .{
+            .scope = files.auth_seed_scope,
+            .key = &member,
+            .revision = 1,
+        }, &size, &wire.writer);
+        defer sealer.deinit(a);
+        try sealer.interface.writeAll(body);
+        try sealer.finish();
+        const bytes = wire.written();
+        if (declared == body.len) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "seed.afe", .data = bytes });
+            const ok = try files.verifyAuthSeed(contract.validateStream, a, io, sealed, "seed", path, bytes.len);
+            a.free(ok);
+            bytes[bytes.len - 1] ^= 1;
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "seed.afe", .data = bytes });
+        if (files.verifyAuthSeed(contract.validateStream, a, io, sealed, "seed", path, bytes.len)) |report| {
+            a.free(report);
+            return error.UnexpectedRetirementReceipt;
+        } else |err| {
+            try std.testing.expect(err == error.InvalidEncryptedBackup or err == error.ReadFailed);
+        }
+    }
 }
 
 test "auth directory protection rejects inconsistent account instances before publication and after reopen" {

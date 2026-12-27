@@ -404,7 +404,8 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 complete = complete and type(unknown) is int and unknown == 0
     elif fmt == "auth_seed":
         if (
-            copy["archive_cipher"] != "aes256-gcm"
+            copy.get("credentials_validated") is not True
+            or copy["archive_cipher"] != "aes256-gcm"
             or copy["envelope_cipher"] != "aes256-gcm"
             or not re.fullmatch("[0-9a-f]{32}", copy["object_id"])
             or type(copy["size_bytes"]) is not int
