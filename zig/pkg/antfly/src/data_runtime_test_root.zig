@@ -2672,6 +2672,19 @@ test "QuePaxa shard work transfers between voters" {
     try scenario.await(io);
 }
 
+test "QuePaxa shard work transfers between voters preserve committed context support" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    defer a.free(root);
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.runContextActivation, .{ io, dir.dir, root });
+    try scenario.await(io);
+}
+
 test "QuePaxa index owner controls require current shard work" {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
@@ -5148,6 +5161,68 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(receipt.term, persisted.position.raft.term);
     }
 
+    fn runContextActivation(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+        var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
+        var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
+        var catalog_fixture = Catalog{ .snapshot = .{
+            .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        } };
+        const catalog = catalog_fixture.source();
+        var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+        defer routing.deinit(a);
+        const fence = routing.fenceForRoute(routing.resolveRouteForKey("doc").?);
+
+        var network = Network{ .router = .{ .alloc = a, .io = io } };
+        defer network.router.deinit();
+        var voters: [3]Voter = undefined;
+        var opened: usize = 0;
+        defer for (voters[0..opened]) |*voter| voter.deinit();
+        for (&voters, 0..) |*voter, index| {
+            try voter.init(io, dir, root, &network, catalog, index);
+            opened += 1;
+        }
+        const original = voters[0].table_host;
+        const before = try original.claimWork(group, 0, .none);
+        network.isolated.store(members[2].node_id, .release);
+        try std.testing.expectError(error.ReadCapabilityUnavailable, original.acquireContextWork(group, .none));
+        try std.testing.expect(!original.contextOwner(group));
+        network.isolated.store(0, .release);
+        const activated = try original.acquireContextWork(group, .none);
+        try std.testing.expect(activated.generation > before.generation);
+        try std.testing.expect(activated.equals(try original.acquireContextWork(group, .none)));
+        var write: [1]app.db.types.BatchWrite = undefined;
+        const req = batch("{\"id\":1}", &write);
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, req, .none, before));
+
+        // Reopen both survivors with no mount-local observations. The
+        // unavailable voter participated in the committed activation.
+        network.isolated.store(members[2].node_id, .release);
+        while (opened != 0) {
+            opened -= 1;
+            voters[opened].deinit();
+        }
+        for (0..2) |index| {
+            try voters[index].init(io, dir, root, &network, catalog, index);
+            opened += 1;
+        }
+        const recovered = voters[0].table_host;
+        const replacement = voters[1].table_host;
+        try std.testing.expect(activated.equals(try recovered.acquireContextWork(group, .none)));
+        const moved = try replacement.claimWork(group, activated.generation, .none);
+        try std.testing.expect(moved.equals(try replacement.acquireContextWork(group, .none)));
+        try std.testing.expectError(error.ShardWorkChanged, recovered.batchOwned(a, fence, binding.table, req, .none, activated));
+        const returned = try recovered.claimWork(group, moved.generation, .none);
+        try std.testing.expect(returned.equals(try recovered.acquireContextWork(group, .none)));
+        try std.testing.expectError(error.ShardWorkChanged, recovered.batchOwned(a, fence, binding.table, req, .none, activated));
+        try recovered.batchOwned(a, fence, binding.table, req, .none, returned);
+    }
+
     fn run(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
         var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
@@ -5201,8 +5276,10 @@ const QuePaxaWorkHandoff = struct {
         const proposal = try local.storage_db_artifact_catalog_proposal.encode(a, admit.artifact_catalog.?);
         defer a.free(proposal);
         const original_port = original_dispatch.server.artifactPublicationPort();
+        // Activate the decoder before taking the token that the producer
+        // must keep through publication. Activation itself is an assignment.
+        const suspended = try original.acquireContextWork(group, .none);
         const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
-        const suspended = try original.acquireWork(group, .none);
         try std.testing.expectEqual(suspended.encode(), producer_before);
         // An unowned control job obtains authority when it runs. Queue
         // this result with the producer's current token before the handoff.
@@ -5305,13 +5382,17 @@ const QuePaxaWorkHandoff = struct {
         try successor.batchOwned(a, fence, binding.table, graph_cleanup, .none, replacement);
         try voters[1].expectRow(io, "{\"count\":2}");
 
+        try std.testing.expect(replacement.equals(try successor.acquireContextWork(group, .none)));
         const context_plan: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .reads = &.{.{ .key = "00" }} } };
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, context_plan, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, context_plan, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement);
         const inbox: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .inbox = &.{"context-notice"} } };
-        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
-        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
+        // Only the destination owner may append a forwarded inbox notice.
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, inbox, .none, suspended));
+        try successor.batchOwned(a, fence, binding.table, inbox, .none, replacement);
+        try successor.batchOwned(a, fence, binding.table, inbox, .none, replacement);
 
         const retirement: app.db.types.BatchRequest = .{ .relational_topology = .{
             .action = .begin,

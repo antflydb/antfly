@@ -2145,17 +2145,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn acquireContextWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
-            const token = try self.acquireAvailableWork(cancellation);
-            // Members in earlier builds advertise higher, unrelated decoder
-            // numbers. Require explicit context support once per mount, even
-            // when the protected snapshot floor already exceeds this floor.
+            var token = try self.acquireAvailableWork(cancellation);
+            // A high decoder number alone does not imply context support.
+            // Reuse the all-voter decision only inside the exact configuration
+            // that made it, even when the original owner is now unavailable.
             if (!self.context_activated.load(.acquire)) {
                 const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                 const quorum = self.workWait(cancellation);
-                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, context_capability });
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
                 const random = entropy.interface();
-                const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                var observation: WorkObservation = .{ .mount = self };
+                var prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
+                if (!token.equals(try self.requireLocalWork(observation))) return error.ShardWorkChanged;
+                const ready = observation.assignment.?.contextReady(token.configuration);
+                if (!ready) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, context_capability });
                 const active = try projection.raftBatchProtocolVersionForRequest(token.group);
                 if (!validActivatedWriteProtocol(active) or active < row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
                 if (active < context_protocol) {
@@ -2163,8 +2166,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, context_protocol);
                     defer self.peer.alloc.free(barrier);
                     _ = try quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds });
-                    _ = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                    prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
                     if (try projection.raftBatchProtocolVersionForRequest(token.group) < context_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                }
+                if (!ready) {
+                    // An intervening handoff or write invalidates the prefix.
+                    // Publish only with the new generation bound to the proof.
+                    token = try self.commitClaim(.{
+                        .previous = token.generation,
+                        .node = token.node,
+                        .context_ready = true,
+                    }, prefix, quorum, random);
                 }
                 self.context_activated.store(true, .release);
             }
@@ -2255,7 +2267,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (assignment.token(config, observation.decision)) |token| return token;
             }
             if (expected_generation != previous) return error.ShardWorkChanged;
-            const claim = shard_work.Claim{ .previous = previous, .node = config.node };
+            return self.commitClaim(.{
+                .previous = previous,
+                .node = config.node,
+                .context_ready = if (observation.assignment) |prior| prior.contextReady(config.epoch) else false,
+            }, prefix, quorum, random);
+        }
+
+        fn commitClaim(self: *Self, claim: shard_work.Claim, prefix: u64, quorum: ConsensusWait, random: std.Random) !WorkToken {
             const command = claim.encode();
             const nonce = random.int(u64);
             const index = quorum.run(.admission, Peer.submitSlotBoundResultAfter, .{
@@ -2264,9 +2283,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 error.PrefixChanged => return error.ShardWorkChanged,
                 else => return err,
             };
+            var observation: WorkObservation = .{ .mount = self };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
             const token = try self.requireLocalWork(observation);
-            if (token.generation != index) return error.ShardWorkChanged;
+            if (token.generation != index or !std.meta.eql(observation.assignment.?.claim, claim)) return error.ShardWorkChanged;
             return token;
         }
 

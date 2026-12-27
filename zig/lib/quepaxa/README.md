@@ -896,6 +896,14 @@ The [mounted restore test](../../pkg/antfly/src/data_runtime_test_root.zig)
 changes ownership during validation and verifies that only the current
 worker can resolve at the current prefix, then reopens the voter.
 
+The first context worker requires explicit support from every voter, even
+if unrelated features have advanced the decoder version. After applying
+the required barrier it records activation in the
+[shard assignment](../../pkg/antfly/src/data/quepaxa_work.zig). This advances
+the generation and fences work captured before activation. Within that
+configuration a cold majority can recover the decision and transfer ownership.
+A successor configuration must obtain its own all-voter confirmation.
+
 Context maintenance captures shard authority before planning. The worker
 uses the same token for source proposals and outbox acknowledgments. Raft
 checks the local incarnation and term at proposal. QuePaxa validates the
