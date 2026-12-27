@@ -237,9 +237,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             for ([_]bool{ false, true }) |drafting| {
                 if (!drafting and !baseline) continue;
                 var g = try generate(cb, plan, allocator, &model, if (drafting) &draft else null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k, rowwise);
-                std.debug.print("inkling2-ops: backend={s} plan={} round={d} arm={s} prompt_tokens={d} prefill_s={d:.2} generated={d} decode_s={d:.3} decode_tok_per_s={d:.3} passes={d} proposed={d} accepted={d} acceptance={d:.3} tokens_per_pass={d:.3}\n", .{
+                std.debug.print("inkling2-ops: backend={s} plan={} round={d} arm={s} prompt_tokens={d} prefill_s={d:.2} generated={d} decode_s={d:.3} decode_tok_per_s={d:.3} passes={d} proposed={d} accepted={d} acceptance={d:.3} tokens_per_pass={d:.3} draft_s={d:.3} target_s={d:.3}\n", .{
                     @tagName(backend), use_plan,   round,      if (drafting) "dspark" else "greedy",                                                                  prompt.suffix.len,                                                                                      g.prefill_s, g.ids.items.len, g.decode_s, @as(f64, @floatFromInt(g.ids.items.len)) / @max(g.decode_s, 1e-9),
-                    g.passes,          g.proposed, g.accepted, if (g.proposed == 0) 0 else @as(f64, @floatFromInt(g.accepted)) / @as(f64, @floatFromInt(g.proposed)), if (g.passes == 0) 0 else @as(f64, @floatFromInt(g.ids.items.len)) / @as(f64, @floatFromInt(g.passes)),
+                    g.passes,          g.proposed, g.accepted, if (g.proposed == 0) 0 else @as(f64, @floatFromInt(g.accepted)) / @as(f64, @floatFromInt(g.proposed)), if (g.passes == 0) 0 else @as(f64, @floatFromInt(g.ids.items.len)) / @as(f64, @floatFromInt(g.passes)), g.draft_s,   g.target_s,
                 });
                 if (drafting) {
                     speculative.deinit(allocator);
@@ -404,6 +404,10 @@ const Generated = struct {
     passes: usize = 0,
     proposed: usize = 0,
     accepted: usize = 0,
+    /// Decode time in the drafter (proposals and context) and in target
+    /// steps.
+    draft_s: f64 = 0,
+    target_s: f64 = 0,
 
     fn deinit(self: *Generated, allocator: std.mem.Allocator) void {
         self.ids.deinit(allocator);
@@ -462,6 +466,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         const remaining = max_tokens - result.ids.items.len;
         tokens[0] = pending_token;
         var rows: usize = 1;
+        const pass_started = now();
         if (draft) |d| if (remaining > 1) {
             const count: u32 = @intCast(@min(k, remaining - 1));
             if (plan) |p| {
@@ -492,6 +497,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             rows += count;
             result.proposed += count;
         };
+        const proposed_at = now();
+        result.draft_s += @as(f64, @floatFromInt(proposed_at - pass_started)) / 1e9;
+        var context_ns: u64 = 0;
         var kept: usize = 1;
         if (rowwise and rows > 1) {
             // One-row target steps, stopping at the first disagreement:
@@ -503,7 +511,11 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
                 const values = try cb.toFloat32(step.logits.?, allocator);
                 defer allocator.free(values);
                 try step.commit(1);
-                if (draft) |d| try stageDraft(cb, plan, d, @intCast(seq.position() - 1), 1);
+                if (draft) |d| {
+                    const staged = now();
+                    try stageDraft(cb, plan, d, @intCast(seq.position() - 1), 1);
+                    context_ns += now() - staged;
+                }
                 pending_token = greedyRow(values, 0, vocab);
                 kept += 1;
                 if (kept == rows or pending_token != tokens[kept]) break;
@@ -515,11 +527,17 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             defer allocator.free(values);
             while (kept < rows and greedyRow(values, kept - 1, vocab) == tokens[kept]) kept += 1;
             try step.commit(@intCast(kept));
-            if (draft) |d| try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
+            if (draft) |d| {
+                const staged = now();
+                try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
+                context_ns += now() - staged;
+            }
             pending_token = greedyRow(values, kept - 1, vocab);
         }
         result.passes += 1;
         result.accepted += kept - 1;
+        result.draft_s += @as(f64, @floatFromInt(context_ns)) / 1e9;
+        result.target_s += @as(f64, @floatFromInt(now() - proposed_at - context_ns)) / 1e9;
         if (progress) std.debug.print("generate: arm={s} pass={d} rows={d} kept={d} generated={d}\n", .{ if (draft != null) "dspark" else "greedy", result.passes, rows, kept, result.ids.items.len + kept });
         for (tokens[0..kept]) |t| {
             try result.ids.append(allocator, t);
