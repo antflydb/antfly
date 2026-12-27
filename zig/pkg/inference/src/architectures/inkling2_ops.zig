@@ -343,6 +343,10 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     errdefer layer.gate_up.deinit(cb);
     layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2), text.n_routed_experts);
     errdefer layer.down.deinit(cb);
+    // The backend's tile order for routed projections of many rows (a
+    // prompt's), as the resident decoder packs them at load.
+    _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.gate_up.values, .scales = layer.gate_up.scales, .format = layer.format, .in_width = text.hidden_size, .out_width = 2 * @as(u32, text.intermediate_size), .experts = text.n_routed_experts });
+    _ = try cb.prepareBlockScaledExperts(&.{ .values = layer.down.values, .scales = layer.down.scales, .format = layer.format, .in_width = text.intermediate_size, .out_width = text.hidden_size, .experts = text.n_routed_experts });
     layer.owned = try owned.toOwnedSlice(allocator);
     return layer;
 }

@@ -167,6 +167,9 @@ pub const CudaTensor = struct {
     storage_retirement: ?*CudaStorageRetirement = null,
     immutable_cache_backing: bool = false,
     immutable_graph_input: bool = false,
+    /// Block-scaled expert values and scales in the routed projection's
+    /// tile order (`prepareBlockScaledExperts`).
+    block_scaled_interleaved: bool = false,
     uploaded_index_bounds: ?@import("../index_metadata.zig").Bounds = null,
     strict_resident_training: bool = false,
     gliner25_encoder_projection: bool = false,
@@ -31775,6 +31778,7 @@ fn routedExpertsSeparateGateUp(self: *CudaCompute, request: *const ops.MoeRouted
             return .{
                 .values = tensorFromCt(values).buffer,
                 .scales = tensorFromCt(scales orelse return null).buffer,
+                .interleaved = tensorFromCt(values).block_scaled_interleaved,
                 .amax = if (amax) |t| tensorFromCt(t).buffer else .{},
                 .denominator = if (denominator) |t| tensorFromCt(t).buffer else .{},
             };
@@ -32016,6 +32020,7 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
             return .{
                 .values = tensorFromCt(values).buffer,
                 .scales = tensorFromCt(scales orelse return null).buffer,
+                .interleaved = tensorFromCt(values).block_scaled_interleaved,
                 .amax = if (amax) |t| tensorFromCt(t).buffer else .{},
                 .denominator = if (denominator) |t| tensorFromCt(t).buffer else .{},
             };
@@ -32238,6 +32243,42 @@ fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.De
             try blas.matmulBf16WeightBf16Out(&self.ctx, output_rows, input_rows, weight, workspace, count, in_width, out_width);
         }
     }
+}
+
+/// Packs a copy of the bank into tiles, then copies the tiles back over the
+/// tensors' own storage, so their allocations and leases are untouched.
+fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlockScaledExpertsRequest) anyerror!bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const block = @import("routed_block_scaled_projection.zig");
+    const values = tensorFromCt(request.values);
+    const scales = tensorFromCt(request.scales);
+    if (values.block_scaled_interleaved) return true;
+    if (self.ctx.info.compute_major != 12) return false;
+    var copy: block.PackedWeights = .{
+        .values = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, values.buffer.len, .model_cache),
+        .scales = undefined,
+    };
+    errdefer copy.values.free(&self.ctx);
+    copy.scales = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, scales.buffer.len, .model_cache);
+    errdefer copy.scales.free(&self.ctx);
+    try copy.values.copyFromDevice(&self.ctx, values.buffer, values.buffer.len);
+    try copy.scales.copyFromDevice(&self.ctx, scales.buffer, scales.buffer.len);
+    try self.block_scaled_experts.interleaveWeights(&self.ctx, &copy, switch (request.format) {
+        .nvfp4 => .nvfp4,
+        .mxfp8 => .mxfp8,
+    }, request.in_width, request.out_width, request.experts);
+    defer {
+        copy.values.free(&self.ctx);
+        copy.scales.free(&self.ctx);
+    }
+    if (!copy.interleaved) return false;
+    if (copy.values.len > values.buffer.len or copy.scales.len > scales.buffer.len) return error.InvalidShape;
+    try values.buffer.copyFromDevice(&self.ctx, copy.values, copy.values.len);
+    try scales.buffer.copyFromDevice(&self.ctx, copy.scales, copy.scales.len);
+    try self.ctx.synchronize();
+    values.block_scaled_interleaved = true;
+    scales.block_scaled_interleaved = true;
+    return true;
 }
 
 /// `bf16Linear`'s activation, in place on the projection's own output.
@@ -39898,6 +39939,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .pagedRelativeAttention = &pagedRelativeAttentionOp,
     .bf16Linear = &bf16LinearOp,
     .patchTransformerStage = &patchTransformerStageOp,
+    .prepareBlockScaledExperts = &prepareBlockScaledExpertsOp,
     .elementView = &elementViewOp,
     .indexedRowRms = &indexedRowRmsOp,
     .copyElements = &copyElementsOp,

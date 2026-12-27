@@ -1349,6 +1349,20 @@ pub const GroupedAttentionRequest = struct {
 
 pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
 
+/// Reorder a block-scaled expert bank (`values` and `scales` of `experts`
+/// experts, each `[out_width, in_width]`) in place into the tile layout the
+/// backend's `moeRoutedExperts` prefers, once at load. Values and their
+/// products are unchanged; only the byte order is. Returns false where the
+/// backend keeps the checkpoint order.
+pub const PrepareBlockScaledExpertsRequest = struct {
+    values: CT,
+    scales: CT,
+    format: BlockScaledFormat,
+    in_width: u32,
+    out_width: u32,
+    experts: u32,
+};
+
 /// Depth mix of a residual stack ("attention residuals"). For each row, every
 /// source (the `sources - 1` earlier blocks, then `last` plus `addend`) is
 /// scored `dot(x, query / sqrt(width)) / rms(x)` (rms with `epsilon`); the
@@ -4542,6 +4556,7 @@ pub const ComputeBackend = struct {
         /// BF16-weight projection (`Bf16LinearRequest`).
         bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
         patchTransformerStage: ?*const fn (ctx: *anyopaque, request: *const PatchTransformerStageRequest) anyerror!?CT = null,
+        prepareBlockScaledExperts: ?*const fn (ctx: *anyopaque, request: *const PrepareBlockScaledExpertsRequest) anyerror!bool = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
         pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
         /// Three-way BF16 residual sum (`ResidualSum3Request`).
@@ -9021,6 +9036,11 @@ pub const ComputeBackend = struct {
 
     pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
         const op = self.vtable.bf16Linear orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn prepareBlockScaledExperts(self: *const ComputeBackend, request: *const PrepareBlockScaledExpertsRequest) !bool {
+        const op = self.vtable.prepareBlockScaledExperts orelse return false;
         return op(self.ptr, request);
     }
 
