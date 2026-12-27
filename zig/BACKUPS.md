@@ -374,6 +374,19 @@ The JSON reports median elapsed time and archive MiB per second, along
 with the highest process RSS for each operation. Fixture setup and
 restored-value validation run outside the timed operations.
 
+For large restores, use `--min-archive-bytes 1073741824` to require at
+least 1 GiB in each archive file. The check uses the measured file size.
+The throughput calculation still includes companion files. Choose enough
+rows to reach the target after encoding and compression.
+
+Set `--max-peak-rss-bytes N` for the highest restore process peak. With
+`--index-searches`, `--max-cold-reopen-rss-bytes N` checks the independent
+SDK reader through both query passes. With `--restore-baseline` these
+limits apply only to the candidate. Otherwise they cover every restored
+variant. These optional checks enable full row verification and report
+the observed sizes in JSON before exiting unsuccessfully on a missed
+target. They run after the processes finish and do not cap memory use.
+
 Three trials per format on encrypted APFS used the stripped macOS arm64
 Debug CLI `c2935ef189f2`. The 256-document fixture used 16 KiB of seeded
 random input per document and produced archives of about 5.38 MiB. Restore

@@ -65,6 +65,8 @@ def test_balances_order_and_compares_all_processes(trials):
         {"role": "local"},
         {"mode": "plain"},
         {"queries": 1},
+        {"queries": 16.0},
+        {"ranking_sha256": None},
         {"graph_bytes": 1010},
         {"peak_rss_bytes": 0},
         {"ranking_sha256": "b" * 64},
@@ -95,3 +97,41 @@ def test_rejects_rebuilt_executable(trials, monkeypatch):
     monkeypatch.setattr(bench, "run_trial", replace)
     with pytest.raises(ValueError, match="executable changed"):
         bench.compare(*args)
+
+
+def test_rejects_identical_binary_replacement_before_next_trial(trials, monkeypatch):
+    args, seen = trials
+    run = bench.run_trial
+
+    def replace(binary, *rest):
+        result = run(binary, *rest)
+        if len(seen) == 1:
+            replacement = binary.with_suffix(".new")
+            replacement.write_bytes(binary.read_bytes())
+            replacement.replace(binary)
+        return result
+
+    monkeypatch.setattr(bench, "run_trial", replace)
+    with pytest.raises(ValueError, match="executable changed"):
+        bench.compare(*args)
+    assert len(seen) == 1
+
+
+def test_peak_rss_is_the_largest_process_even_when_median_fits(trials, monkeypatch):
+    args, _ = trials
+    run = bench.run_trial
+    gib = 1 << 30
+
+    def outlier(*params):
+        row = run(*params)
+        if row["build_ns"] == 7:
+            row["peak_rss_bytes"] = gib + 1
+        return row
+
+    monkeypatch.setattr(bench, "run_trial", outlier)
+    report = bench.compare(*args)
+    assert report["medians"][-1]["peak_rss_bytes"] < gib
+    assert report["max_peak_rss_bytes"] == {
+        "local": {"plain": 400, "encrypted": 400},
+        "replicated": {"plain": 400, "encrypted": gib + 1},
+    }

@@ -14,7 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare direct and replicated LEANN persistence with the same synthetic corpus."""
+"""Compare direct and replicated LEANN persistence with the same synthetic corpus.
+
+Peak RSS covers the whole process, including the resident vector dataset.
+The medians retain the median peak for each group. max_peak_rss_bytes
+records the highest individual process peak for each role and mode.
+"""
 
 import argparse
 import json
@@ -23,7 +28,7 @@ import statistics
 import tempfile
 from pathlib import Path
 
-from lite_backup_encryption import archive_sha256, measure
+from lite_backup_encryption import archive_sha256, generation_guard, measure
 
 ROLES = ("local", "replicated")
 MODES = ("plain", "encrypted")
@@ -64,11 +69,14 @@ def run_trial(binary, directory, role, mode, rows, dims, queries):
 def compare(binary, directory, rows, dims, queries, pairs):
     if rows < 10 or dims < 2 or queries < 1 or pairs < 1:
         raise ValueError("invalid LEANN trial dimensions or count")
+    check_binary = generation_guard([binary], "benchmark executable")
     digest = archive_sha256(binary)
     baselines = {}
     results = []
     for role, mode in schedule(pairs):
+        check_binary()
         row = run_trial(binary, directory, role, mode, rows, dims, queries)
+        check_binary()
         expected = {
             "role": role,
             "mode": mode,
@@ -78,8 +86,12 @@ def compare(binary, directory, rows, dims, queries, pairs):
             "k": 10,
         }
         if (
-            any(row.get(field) != value for field, value in expected.items())
-            or not re.fullmatch("[0-9a-f]{64}", row.get("ranking_sha256", ""))
+            any(
+                type(row.get(field)) is not type(value) or row[field] != value
+                for field, value in expected.items()
+            )
+            or not isinstance(row.get("ranking_sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", row["ranking_sha256"])
             or any(
                 type(row.get(field)) is not int or row[field] <= 0
                 for field in (*METRICS, "vector_reads")
@@ -94,17 +106,25 @@ def compare(binary, directory, rows, dims, queries, pairs):
         results.append(row)
     if archive_sha256(binary) != digest:
         raise ValueError("benchmark executable changed during comparison")
+    check_binary()
     medians = []
+    peaks = {role: {} for role in ROLES}
     for role in ROLES:
         for mode in MODES:
             group = [r for r in results if (r["role"], r["mode"]) == (role, mode)]
             if len({r["graph_bytes"] for r in group}) != 1:
                 raise ValueError(f"unstable {role} {mode} graph size")
+            peaks[role][mode] = max(row["peak_rss_bytes"] for row in group)
             medians.append(
                 {"role": role, "mode": mode}
                 | {k: statistics.median(r[k] for r in group) for k in METRICS}
             )
-    return {"binary_sha256": digest, "medians": medians, "trials": results}
+    return {
+        "binary_sha256": digest,
+        "medians": medians,
+        "max_peak_rss_bytes": peaks,
+        "trials": results,
+    }
 
 
 def main():

@@ -13,6 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
 import lite_backup_encryption as bench
 import pytest
 from lite_backup_encryption import DEFAULT_TEXT_INDEX, verified_text_count
@@ -237,3 +242,167 @@ def test_fixture_pages_limit_large_values_to_one_row():
     assert bench.fixture_page_size(1024, 64) == 64
     assert bench.fixture_page_size(1024 * 1024, 64) == 2
     assert bench.fixture_page_size(8 * 1024 * 1024, 512) == 1
+
+
+@pytest.fixture
+def paired_kit(tmp_path, monkeypatch):
+    """Exercise the real CLI orchestration without launching a process."""
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"tool")
+    argv = [
+        "bench",
+        "--binary",
+        str(binary),
+        "--work-dir",
+        str(tmp_path),
+        "--compare-file-encryption",
+        "--rows",
+        "1",
+        "--value-bytes",
+        "4",
+        "--repeats",
+        "2",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    calls = []
+
+    def run(command, **kwargs):
+        if "backup" in command:
+            Path(command[command.index("--out") + 1]).write_bytes(b"retained")
+        elif "init" in command:
+            Path(command[command.index("init") + 1]).touch()
+        elif "lookup" in command:
+            return SimpleNamespace(returncode=1)
+        else:
+            assert "batch" in command or "run-until-idle" in command
+
+    def scan(command):
+        assert "scan" in command
+        return json.dumps(
+            {
+                "documents": [
+                    {"_id": "0", "_source": {"payload": bench.fixture_payload(0, 4)}}
+                ]
+            }
+        )
+
+    def measure(command):
+        assert "restore" in command
+        calls.append(command)
+        Path(command[command.index("--out") + 1]).write_bytes(b"restored")
+        return {"seconds": 1.0, "peak_rss_bytes": 20 if len(calls) == 3 else 10}
+
+    monkeypatch.setattr(bench.subprocess, "run", run)
+    monkeypatch.setattr(bench.subprocess, "check_output", scan)
+    monkeypatch.setattr(bench, "measure", measure)
+    return argv, calls
+
+
+@pytest.mark.parametrize("field", ["restore", "--keyring", "executable"])
+def test_pair_rejects_replacement_before_next_restore(paired_kit, monkeypatch, field):
+    _, calls = paired_kit
+    original = bench.measure
+
+    def swapped(command):
+        cost = original(command)
+        if len(calls) == 1:
+            path = Path(
+                command[0 if field == "executable" else command.index(field) + 1]
+            )
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+        return cost
+
+    monkeypatch.setattr(bench, "measure", swapped)
+    with pytest.raises(ValueError, match="changed"):
+        bench.main()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("minimum,limit", [(8, 20), (9, 20), (8, 19)])
+def test_paired_checks_report_results_even_on_failure(
+    paired_kit, capsys, minimum, limit
+):
+    argv, calls = paired_kit
+    argv.extend(
+        ["--min-archive-bytes", str(minimum), "--max-peak-rss-bytes", str(limit)]
+    )
+    if minimum == 8 and limit == 20:
+        bench.main()
+    else:
+        with pytest.raises(SystemExit):
+            bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 4
+    assert report["archive_size_check"] == {
+        "minimum_bytes": minimum,
+        "min_archive_bytes": 8,
+        "passed": minimum <= 8,
+    }
+    assert report["memory_check"] == {
+        "limit_bytes": limit,
+        "max_peak_rss_bytes": 20,
+        "passed": limit >= 20,
+    }
+
+
+def test_large_archive_qualification_excludes_companions_and_counts_each_worker():
+    gib = 1 << 30
+    samples = [
+        {
+            "archive_file_bytes": gib + n,
+            "archive_bytes": gib + n + 200,
+            "restore": {"peak_rss_bytes": gib - n},
+            "indexed_read": {"process_peak_rss_bytes": gib + n},
+        }
+        for n in (-1, 0)
+    ]
+    checks = bench.restore_checks({"samples": samples}, gib, gib, gib)
+    assert checks["archive_size_check"] == {
+        "minimum_bytes": gib,
+        "min_archive_bytes": gib - 1,
+        "passed": False,
+    }
+    assert checks["memory_check"]["max_peak_rss_bytes"] == gib + 1
+    assert not checks["memory_check"]["passed"]
+    assert checks["cold_reopen_memory_check"]["max_peak_rss_bytes"] == gib
+    assert checks["cold_reopen_memory_check"]["passed"]
+
+
+def test_build_control_does_not_set_candidate_peak():
+    report = {
+        "archive_bytes": 8,
+        "samples": [
+            {"build": "candidate", "peak_rss_bytes": 10},
+            {"build": "baseline", "peak_rss_bytes": 11},
+        ],
+    }
+    assert bench.restore_checks(report, None, 10, None)["memory_check"]["passed"]
+
+
+@pytest.mark.parametrize("bad", [None, True, 0, -1, 1.0])
+def test_missing_or_invalid_archive_and_reader_evidence(bad):
+    trial = {"archive_file_bytes": bad, "indexed_read": {"process_peak_rss_bytes": bad}}
+    for thresholds in ((1, None, None), (None, None, 1)):
+        with pytest.raises(ValueError, match="byte count"):
+            bench.restore_checks({"samples": [trial]}, *thresholds)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--min-archive-bytes", "0"],
+        ["--max-peak-rss-bytes", "-1"],
+        ["--max-cold-reopen-rss-bytes", "1"],
+        ["--rotation", "--max-peak-rss-bytes", "1"],
+    ],
+)
+def test_invalid_restore_checks_fail_before_setup(paired_kit, flags):
+    argv, calls = paired_kit
+    argv.remove("--compare-file-encryption")
+    argv.extend(flags)
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+    assert not calls

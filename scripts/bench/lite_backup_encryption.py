@@ -89,6 +89,71 @@ def archive_operation_costs(samples_by_variant, rows, value_bytes):
     return summaries
 
 
+def generation_guard(paths, label):
+    # Keep the recovery imports out of the fresh, measured SDK reader.
+    scripts = str(Path(__file__).resolve().parents[1])
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from recovery.evidence import file_generation
+
+    generations = {path: file_generation(path.stat()) for path in paths}
+
+    def check():
+        for path, generation in generations.items():
+            if file_generation(path.stat()) != generation:
+                raise ValueError(f"{label} changed during comparison")
+
+    return check
+
+
+def restore_checks(report, minimum, limit, cold_limit):
+    """Use the smallest individual archive and worst independent process peaks."""
+    checks = {}
+    trials = [
+        row for row in report["samples"] if row.get("build", "candidate") == "candidate"
+    ]
+
+    def checked(values):
+        if not values or any(type(value) is not int or value <= 0 for value in values):
+            raise ValueError("missing or invalid benchmark byte count")
+        return values
+
+    if minimum is not None:
+        sizes = [
+            trial.get("archive_file_bytes", report.get("archive_bytes"))
+            for trial in trials
+        ]
+        smallest = min(checked(sizes))
+        checks["archive_size_check"] = {
+            "minimum_bytes": minimum,
+            "min_archive_bytes": smallest,
+            "passed": smallest >= minimum,
+        }
+
+    def memory_check(peaks, bound):
+        peak = max(checked(peaks))
+        return {
+            "limit_bytes": bound,
+            "max_peak_rss_bytes": peak,
+            "passed": peak <= bound,
+        }
+
+    if limit is not None:
+        checks["memory_check"] = memory_check(
+            [trial.get("restore", trial).get("peak_rss_bytes") for trial in trials],
+            limit,
+        )
+    if cold_limit is not None:
+        checks["cold_reopen_memory_check"] = memory_check(
+            [
+                trial.get("indexed_read", {}).get("process_peak_rss_bytes")
+                for trial in trials
+            ],
+            cold_limit,
+        )
+    return checks
+
+
 def archive_sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -285,7 +350,13 @@ def verify_fixture_pages(fetch, rows, size, indexed):
         raise ValueError(f"restored database omitted {rows - count} documents")
 
 
-def benchmark(args, root):
+def benchmark(args, root, check_inputs):
+    def timed(*args, **kwargs):
+        check_inputs()
+        result = measure(*args, **kwargs)
+        check_inputs()
+        return result
+
     lite = [str(args.binary.resolve()), "lite"]
     source = root / "source.aflite"
     key = root / "key.json"
@@ -315,7 +386,7 @@ def benchmark(args, root):
         if not args.index_searches:
             return {}
         with tempfile.TemporaryFile(dir=root) as report:
-            worker = measure(
+            worker = timed(
                 [
                     sys.executable,
                     str(Path(__file__).resolve()),
@@ -423,8 +494,8 @@ def benchmark(args, root):
         ]
         if args.build_text_index_after_load == "deferred":
             create.append("--deferred")
-        create_cost = measure(create)
-        drain_cost = measure(drain)
+        create_cost = timed(create)
+        drain_cost = timed(drain)
         verify_index_configuration(source, source_credentials)
         source_index_cost = {
             "source_index_build": {
@@ -523,6 +594,9 @@ def benchmark(args, root):
             stdout=subprocess.DEVNULL,
         )
 
+        check_archive = generation_guard(
+            (archive, key, source_key, destination_key), "retained archive or keyring"
+        )
         before = archive_sha256(archive)
         if args.restore_baseline:
             variation = "build"
@@ -543,7 +617,8 @@ def benchmark(args, root):
                     restored = destination / "restored.aflite"
                     scratch = destination / "unusable-scratch"
                     scratch.touch()
-                    cost = measure(
+                    check_archive()
+                    cost = timed(
                         [
                             *cli,
                             *file_credentials,
@@ -557,6 +632,7 @@ def benchmark(args, root):
                             *restore_cipher_flags,
                         ]
                     )
+                    check_archive()
                     indexed_read = verify_index_reads(
                         restored, file_credentials, cli=cli
                     )
@@ -577,6 +653,7 @@ def benchmark(args, root):
                     )
         if archive_sha256(archive) != before:
             raise ValueError("restore changed the retained archive")
+        check_archive()
         archive_bytes = archive.stat().st_size
         costs = archive_operation_costs(
             {
@@ -619,7 +696,7 @@ def benchmark(args, root):
                     rotation = (
                         ["--new-keyring", target_key] if mode != "snapshot" else []
                     )
-                    cost = measure(
+                    cost = timed(
                         [
                             *lite,
                             *source_credentials,
@@ -672,7 +749,7 @@ def benchmark(args, root):
                 if mode == "afe" and args.encrypted_files:
                     staging = destination / "unusable-scratch"
                     staging.touch()
-                export = measure(
+                export = timed(
                     [
                         *lite,
                         *source_credentials,
@@ -684,12 +761,11 @@ def benchmark(args, root):
                         *(["--cipher", archive_cipher] if archive_cipher else []),
                     ]
                 )
-                archive_bytes = sum(
-                    p.stat().st_size
-                    for p in destination.glob("backup.*")
-                    if p.is_file()
-                )
-                restore = measure(
+                files = [p for p in destination.glob("backup.*") if p.is_file()]
+                check_archive = generation_guard(files, "exported archive")
+                archive_bytes = sum(p.stat().st_size for p in files)
+                archive_file_bytes = archive.stat().st_size
+                restore = timed(
                     [
                         *lite,
                         *destination_credentials,
@@ -703,10 +779,11 @@ def benchmark(args, root):
                         *file_cipher_flags,
                     ]
                 )
+                check_archive()
                 verification = None
                 if args.compare_archive_formats and archive_cipher is not None:
                     with tempfile.TemporaryFile(dir=destination) as report:
-                        verification = measure(
+                        verification = timed(
                             [
                                 lite[0],
                                 "backup",
@@ -738,6 +815,7 @@ def benchmark(args, root):
                     "trial": trial + 1,
                     "format": mode,
                     "archive_bytes": archive_bytes,
+                    "archive_file_bytes": archive_file_bytes,
                     "restored_file_bytes": restored.stat().st_size,
                     "export": export,
                     "restore": restore,
@@ -749,7 +827,7 @@ def benchmark(args, root):
                         sample["verify"] = verification
                 if args.inspect:
                     with tempfile.TemporaryFile(dir=destination) as report:
-                        sample["inspect"] = measure(
+                        sample["inspect"] = timed(
                             [
                                 str(args.binary.resolve()),
                                 "backup",
@@ -775,6 +853,7 @@ def benchmark(args, root):
                     and staging.stat().st_size != 0
                 ):
                     raise ValueError("the reserved staging path was modified")
+                check_archive()
                 samples.append(sample)
     samples_by_variant = {}
     for sample in samples:
@@ -878,6 +957,21 @@ def main():
         choices=("deferred", "inline"),
         help="Time source full-text index creation and drain after loading unindexed documents",
     )
+    parser.add_argument(
+        "--min-archive-bytes",
+        type=int,
+        help="Require every restored archive file to reach this size, excluding companions",
+    )
+    parser.add_argument(
+        "--max-peak-rss-bytes",
+        type=int,
+        help="Check every restore process peak (candidate only for --restore-baseline)",
+    )
+    parser.add_argument(
+        "--max-cold-reopen-rss-bytes",
+        type=int,
+        help="Check each isolated SDK reader peak with --index-searches",
+    )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
@@ -906,6 +1000,19 @@ def main():
         parser.error("--index-searches must be between zero and the row count")
     if args.index_searches and args.without_text_index:
         parser.error("--index-searches requires the text index")
+    limits = (
+        args.min_archive_bytes,
+        args.max_peak_rss_bytes,
+        args.max_cold_reopen_rss_bytes,
+    )
+    if any(limit is not None for limit in limits):
+        if args.rotation or any(limit is not None and limit <= 0 for limit in limits):
+            parser.error(
+                "restore checks require positive byte counts and cannot be used with rotation"
+            )
+        if args.max_cold_reopen_rss_bytes is not None and not args.index_searches:
+            parser.error("--max-cold-reopen-rss-bytes requires --index-searches")
+        args.verify_all = True
     artifacts = {"binary_sha256": args.binary}
     if args.restore_baseline:
         artifacts["baseline_binary_sha256"] = args.restore_baseline
@@ -920,14 +1027,24 @@ def main():
     def fingerprints():
         return {name: archive_sha256(path) for name, path in artifacts.items()}
 
+    check_inputs = generation_guard(
+        artifacts.values(), "benchmark executable or library"
+    )
     before = fingerprints()
+    check_inputs()
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
-        report = benchmark(args, Path(directory).resolve())
+        report = benchmark(args, Path(directory).resolve(), check_inputs)
     if fingerprints() != before:
         raise RuntimeError("A benchmark executable or library changed during the run")
     report["payload_generator"] = "base64-mt19937-per-row-1977-v1"
+    check_inputs()
     report.update(before)
+    checks = restore_checks(report, *limits)
+    report.update(checks)
     print(json.dumps(report, indent=2))
+    failures = [name for name, check in checks.items() if not check["passed"]]
+    if failures:
+        raise SystemExit("failed restore checks: " + ", ".join(failures))
 
 
 if __name__ == "__main__":
