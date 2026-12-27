@@ -9786,14 +9786,56 @@ class DatabaseFilePolicy(unittest.TestCase):
             .split("const BuildSpools = struct", 1)[1]
         )
         create = function_flow(vectors, "init")
-        self.assertIn("if(store.directoryScope())|owner|", create)
-        self.assertIn("scope=.initForDirectory(owner.io,&secret,build_id)", create)
+        self.assertIn(
+            "if(store.directoryScope()!=nullorstore.protected_scratch)", create
+        )
+        self.assertIn("if(store.directoryScope())|owner|owner.io", create)
+        self.assertIn("tryio.randomSecure(&secret);", create)
+        self.assertIn("scope=.initForDirectory(io,&secret,build_id)", create)
+        self.assertIn("returnprotected_wal.readSpool(", function_flow(vectors, "read"))
         flush = function_flow(vectors, "flush")
         self.assertLess(
             flush.index("if(self.scope)|*scope|"),
             flush.index("tryprotected_wal.append("),
         )
         self.assertIn("}elsetryself.store.storage.appendFileAbsolute(", flush)
+
+    def test_vector_builds_keep_scratch_policy_without_a_directory_key(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        policy = function_flow((storage / "db/protection.zig").read_text(), "vectors")
+        self.assertIn(".directory=self.directoryParent()", policy)
+        self.assertIn(".protected_scratch=self.protectScratch()", policy)
+        blocks = (storage / "vector_block_store.zig").read_text()
+        self.assertIn(
+            ".protected_scratch=binding.protected_scratch",
+            function_flow(blocks, "openInternalWithState"),
+        )
+        self.assertIn(
+            "previous.store.protection()",
+            function_flow(blocks, "openWithBlocksReusing"),
+        )
+        self.assertIn(
+            ".protected_scratch=self.protected_scratch",
+            function_flow(blocks, "protection"),
+        )
+        self.assertIn(
+            ".protected_scratch=self.protected_scratch",
+            function_flow(blocks, "prepareStagedGenerationMode"),
+        )
+        db = (storage / "db/db.zig").read_text()
+        self.assertIn(
+            "source_policy.protection=protection.vectors();",
+            function_flow(db, "openSourceVectorsObserved"),
+        )
+        source = function_flow(
+            (storage / "vector_payload_store.zig").read_text(), "openWithPolicy"
+        )
+        self.assertIn("varbinding=policy.protection;", source)
+        self.assertIn("native.Store.openReaders(", source)
+        self.assertEqual(
+            source.count("native.Store.openReaders(alloc,storage,root,binding,"),
+            source.count("native.Store.openReaders("),
+        )
 
     def test_borrowed_metadata_checkpoints_follow_the_physical_mount(self):
         storage = ROOT / "antfly-embedded/src/storage"

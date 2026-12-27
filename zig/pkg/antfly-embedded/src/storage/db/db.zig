@@ -6127,7 +6127,8 @@ pub const DB = struct {
         // Only a read-only decoder with an authenticated immutable lease
         // may consume released plaintext vectors inside an encrypted spool.
         const protection = self.core.index_manager.protection;
-        source_policy.directory_parent = if (self.restore_source_vector_lease != null) protection.owner() else protection.vectors();
+        source_policy.protection = protection.vectors();
+        if (self.restore_source_vector_lease != null) source_policy.protection.directory = protection.owner();
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
             self.start_index_workers and self.start_independent_maintenance;
@@ -29351,7 +29352,7 @@ pub const DB = struct {
             defer self.alloc.free(vector_current);
             if (try snapshotPathExists(io, vector_current)) {
                 var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
-                source_policy.directory_parent = self.core.index_manager.protection.vectors();
+                source_policy.protection = self.core.index_manager.protection.vectors();
                 vector_source = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, null, vector_storage.storage(), vector_root, true, source_policy);
                 store.configurePayloadPolicy(vector_source.?.interface(), false, null);
             }
@@ -110045,7 +110046,7 @@ test "db directory encryption binds index protection to the mounted primary acro
             const protection = db.core.index_manager.protection;
             try std.testing.expect(protection.protectScratch());
             try protection.openIndex(.algebraic, "scalar");
-            try std.testing.expect(protection.vectors() == mounted);
+            try std.testing.expect(protection.vectors().directory == mounted);
             if (format == .primary) {
                 try std.testing.expect(db.core.index_manager.generationContext().parent == mounted);
                 const denied = protection.bindRebuild(.init(dir.path()), "derived", .full_text);
@@ -110090,7 +110091,8 @@ test "db directory encryption binds index protection to the mounted primary acro
         try std.testing.expectEqual(policy.protectScratch(), actual.protectScratch());
         try std.testing.expectEqual(policy.protectScratch(), plain.index_backends.protection.protectScratch());
         try std.testing.expectEqual(policy.protectScratch(), (try actual.openIndex(.full_text, "docs")).protected_scratch);
-        try std.testing.expect(actual.vectors() == null);
+        try std.testing.expect(actual.vectors().directory == null);
+        try std.testing.expectEqual(policy.protectScratch(), actual.vectors().protected_scratch);
     }
 }
 
@@ -137933,7 +137935,7 @@ fn testProgressiveDenseSplitSurplus(
             opened = true;
             manager = db.core.index_manager;
             const mounted = db.core.primary_store_owner.lsmBackend().?.owned_directory_protection.?;
-            try t.expect(manager.protection.vectors() == mounted);
+            try t.expect(manager.protection.vectors().directory == mounted);
             try t.expect(db.pendingWorkStats().generated_range_surplus_pending);
             try t.expect(try db.generatedCoverageReplayNeeded(a));
             try t.expect((try db.orderedGeneratedRangeTarget(a, cfg)) == null);

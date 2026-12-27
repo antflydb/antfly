@@ -21102,7 +21102,7 @@ pub const IndexManager = struct {
         const storage = self.vector_block_storage orelse return;
         const root = try self.vectorBlockRootAlloc();
         defer self.alloc.free(root);
-        try vector_block_store_mod.Store.requirePrimaryRebuild(self.alloc, storage, root, self.protection.vectors());
+        try vector_block_store_mod.Store.requirePrimaryRebuild(self.alloc, storage, root, self.protection.vectors().directory);
         self.vector_block_rebuild_persisted = true;
     }
 
@@ -60974,12 +60974,12 @@ fn exerciseSplitMatrix(duplicates: bool, protected: bool) !void {
     for ([_][]const u8{ root, payload_root }, 0..) |dir, plane| {
         if (direct and plane == 1) break;
         {
-            var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), dir, owner);
+            var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), dir, .{ .directory = owner });
             defer writer.deinit();
             try writer.publishEmptyBase(1, 0, .{ .encoding = if (!direct and plane == 0) .artifact_reference else .float32 });
             try writer.appendBatch(1, if (plane == 0) &records else source_records, 1, .{});
         }
-        var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), dir, owner, false, null);
+        var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), dir, .{ .directory = owner }, false, null);
         defer builder.deinit();
         try std.testing.expect(try builder.compactDeltasToBaseWithShardCount(128, 64 * 1024));
     }
@@ -60996,24 +60996,24 @@ fn exerciseSplitMatrix(duplicates: bool, protected: bool) !void {
                 record.* = .{ .kind = .upsert, .key = digest, .source_sequence = sequence, .revision = sequence, .vector = v };
             }
             {
-                var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), payload_root, owner);
+                var writer = try vector_block_store_mod.Store.openWriter(alloc, native.storage(), payload_root, .{ .directory = owner });
                 defer writer.deinit();
                 try writer.appendBatch(sequence, source_records, sequence, .{});
             }
-            var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, owner, false, null);
+            var builder = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, .{ .directory = owner }, false, null);
             defer builder.deinit();
             try std.testing.expect(try builder.checkpointWalToDeltaWithPolicy(true, true));
         }
     }
     {
         const generation = generation: {
-            var opened = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, owner, false, null);
+            var opened = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, .{ .directory = owner }, false, null);
             errdefer opened.deinit();
             break :generation try manager.createVectorBlockGeneration(opened);
         };
         errdefer generation.release();
         if (!direct) {
-            generation.source_snapshot = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, owner, false, null);
+            generation.source_snapshot = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), payload_root, .{ .directory = owner }, false, null);
             const source = &generation.source_snapshot.?;
             if (source_deltas != 0) {
                 const manifest = source.store.manifest.?;

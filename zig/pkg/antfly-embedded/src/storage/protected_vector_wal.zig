@@ -84,13 +84,25 @@ pub fn readSource(a: Allocator, parent: *const cipher.Protection, storage: stora
     return readBacking(a, &scope, .{ .ranges = source }, source.len(), generation, mode, true, frame_magic, null);
 }
 
+/// Disposable spools may live on a virtual store with no host path. Read
+/// their authenticated frames through the writer's own storage adapter.
+pub fn readSpool(a: Allocator, parent: *const cipher.Protection, storage: storage_io.Storage, path: []const u8, shard: u64, length: usize) ![]u8 {
+    if (storage.supportsHostPathGenerationPublication()) return (try read(a, parent, path, shard, .{ .exact = length }, true)).bytes;
+    var scope = vectorScope(parent);
+    defer scope.deinit();
+    const source: Backing = .{ .spool = .{ .storage = storage, .alloc = a, .path = path } };
+    return (try readBacking(a, &scope, source, try storage.fileSize(path), shard, .{ .exact = length }, true, frame_magic, null)).bytes;
+}
+
 const Backing = union(enum) {
     file: std.Io.File,
     ranges: Source,
+    spool: struct { storage: storage_io.Storage, alloc: Allocator, path: []const u8 },
     fn readAt(self: Backing, io: std.Io, out: []u8, offset: u64) !void {
         switch (self) {
             .file => |file| if (try file.readPositionalAll(io, out, offset) != out.len) return error.EndOfStream,
             .ranges => |source| try source.readInto(offset, out),
+            .spool => |spool| try spool.storage.readFileRangeInto(spool.alloc, spool.path, offset, out),
         }
     }
 };

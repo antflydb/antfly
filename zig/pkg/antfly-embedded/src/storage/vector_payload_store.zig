@@ -1500,7 +1500,7 @@ pub const Store = struct {
     }
 
     pub const OpenPolicy = struct {
-        directory_parent: ?*const lsm.WalProtection = null,
+        protection: native.Protection = .{},
         checkpoint_receipts: bool = false,
         inventory_read_only: bool = true,
         managed_checkpoint: bool = false,
@@ -1548,13 +1548,14 @@ pub const Store = struct {
     }
 
     fn openWithPolicy(alloc: Allocator, storage: lsm.Storage, root: []const u8, read_only: bool, encoding: vector_block.Encoding, policy: OpenPolicy) !Store {
-        var scope = if (policy.directory_parent) |parent| parent.deriveSourceVectors() orelse return error.LsmDirectoryIndexProtectionRequired else null;
+        var scope = if (policy.protection.directory) |parent| parent.deriveSourceVectors() orelse return error.LsmDirectoryIndexProtectionRequired else null;
         defer if (scope) |*key| key.deinit();
-        const owner = if (scope) |*key| key else null;
+        var binding = policy.protection;
+        binding.directory = if (scope) |*key| key else null;
         const sizing = try SegmentSizing.fromEnvironment();
         const snapshot_reads = experimentEnabled("ANTFLY_SOURCE_VECTOR_SNAPSHOT_READS");
         if (read_only) {
-            var result: Store = .{ .alloc = alloc, .opened = try native.Store.openReaders(alloc, storage, root, owner, true, null), .read_only = true, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| parent.* else null };
+            var result: Store = .{ .alloc = alloc, .opened = try native.Store.openReaders(alloc, storage, root, binding, true, null), .read_only = true, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.protection.directory) |parent| parent.* else null };
             errdefer result.deinit();
             if (policy.inventory_read_only and !try result.loadCheckpointReceipt() and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
             try result.configureLocationCache();
@@ -1565,13 +1566,13 @@ pub const Store = struct {
         const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
         const start = if (profile_open) time.monotonicNs() else 0;
         const opened = blk: {
-            var current = try native.Store.openReaders(alloc, storage, root, owner, false, null);
+            var current = try native.Store.openReaders(alloc, storage, root, binding, false, null);
             if (current.store.manifest != null) break :blk current;
             defer current.deinit();
             try current.store.publishEmptyBase(1, 0, .{ .shard_count = if (sizing.target_bytes == 0) 128 else sizing.min_shards, .encoding = encoding });
-            break :blk try native.Store.openReaders(alloc, storage, root, owner, false, null);
+            break :blk try native.Store.openReaders(alloc, storage, root, binding, false, null);
         };
-        var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| parent.* else null };
+        var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.protection.directory) |parent| parent.* else null };
         errdefer result.deinit();
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
         if (restart_trace) |*trace| trace.mark("source_blocks");
@@ -3196,7 +3197,7 @@ pub const Store = struct {
         marking.ann_tracker = tracker;
         const reader_alloc = if (marking.ann_tracker) |*t| t.allocator() else self.alloc;
         var ann: ?native.Opened = if (self.ann_reference_root) |root|
-            native.Store.openReaders(reader_alloc, self.opened.store.storage, root, if (self.ann_owner) |*parent| parent else null, true, null) catch |err| switch (err) {
+            native.Store.openReaders(reader_alloc, self.opened.store.storage, root, .{ .directory = if (self.ann_owner) |*parent| parent else null, .protected_scratch = self.opened.store.protected_scratch }, true, null) catch |err| switch (err) {
                 error.FileNotFound, error.MissingVectorBlockManifest => null,
                 error.OutOfMemory => {
                     if (marking.ann_tracker) |t| if (t.last_failure == .admission) return error.CollectionWorkspaceUnavailable;
@@ -4754,7 +4755,7 @@ test "source vector payloads defer collection until a fenced ANN generation is r
     try std.testing.expect(!source.collectionPending());
     try std.testing.expectEqual(1, source.stats.retained_payloads);
     {
-        var repair = try native.Store.openRepairWriter(alloc, memory.storage(), root, null);
+        var repair = try native.Store.openRepairWriter(alloc, memory.storage(), root, .{});
         defer repair.deinit();
         _ = try repair.buildBaseFromArtifacts(&primary, 2, 0, .{ .shard_count = 2, .encoding = .artifact_reference });
     }
@@ -8510,6 +8511,20 @@ test "source vector payloads session duplicate insertion at capacity does not gr
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
 }
 
+test "enrolled source vector payloads retain scratch-only protection without a durable vector key" {
+    const t = std.testing;
+    var memory = lsm.MemoryStorage.init(t.allocator);
+    defer memory.deinit();
+    for ([_]bool{ false, true }) |read_only| {
+        var source = try Store.openWithPolicy(t.allocator, memory.storage(), "/scratch-source", read_only, .float32, .{
+            .protection = .{ .protected_scratch = true },
+        });
+        defer source.deinit();
+        try t.expect(source.opened.store.directoryScope() == null);
+        try t.expect(source.opened.store.protected_scratch);
+    }
+}
+
 test "enrolled source vector payloads reopen encrypted maintenance controls and recover an exact query cut" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -8528,7 +8543,7 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     const storage = storage_owner.storage();
     var parent = lsm.WalProtection.initForDirectory(io, &@splat(17), @splat(41));
     defer parent.deinit();
-    const opts: Store.OpenPolicy = .{ .directory_parent = &parent, .checkpoint_receipts = true };
+    const opts: Store.OpenPolicy = .{ .protection = .{ .directory = &parent }, .checkpoint_receipts = true };
     for ([_]bool{ false, true }) |read_only| {
         try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openWithPolicy(a, storage, root, read_only, .float32, opts));
     }
@@ -8676,7 +8691,7 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));
     defer wrong.deinit();
     wrong.index_format = .graph;
-    try std.testing.expectError(error.AuthenticationFailed, Store.openWithPolicy(a, storage, target, true, .float32, .{ .directory_parent = &wrong }));
+    try std.testing.expectError(error.AuthenticationFailed, Store.openWithPolicy(a, storage, target, true, .float32, .{ .protection = .{ .directory = &wrong } }));
 }
 
 test "source checkpoint foreground write latency benchmark" {

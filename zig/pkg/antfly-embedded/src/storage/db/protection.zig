@@ -90,10 +90,10 @@ pub const IndexProtection = union(enum) {
         };
     }
 
-    /// Pass through even a primary-only owner. Both vector stores must
-    /// reject that role before opening files. Null selects unscoped storage.
-    pub fn vectors(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
-        return self.directoryParent();
+    /// Spills may require protection even without durable vector keys.
+    /// Preserve primary-only owners so both stores reject that role.
+    pub fn vectors(self: IndexProtection) @import("../vector_block_store.zig").Protection {
+        return .{ .directory = self.directoryParent(), .protected_scratch = self.protectScratch() };
     }
 
     // Preserve the primary-only role through physical admission. Null
