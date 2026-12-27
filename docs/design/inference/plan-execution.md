@@ -9768,6 +9768,125 @@ reference logits for this synthetic image exist (`qualify_logits.py`
 covers a 57×62 image only), so which of 71467 and 72 is right was not
 checked.
 
+### Inkling 2 images on the ops forward, 2026-12-27
+
+The image path now exists on the plan side end to end: a wide append in
+`inkling2_ops.zig`, the vision tower as an ops forward, a prompt builder
+that joins text and image rows, the `inkling2-ops --image` CLI and an
+opt-in serving session. It is not the default and the resident image
+path is not deleted: on the GB10 it is 1.7–1.8 times slower than the
+resident session (cause below; its fix crashes and is opt-in). Metal was
+not built or run: stinkbug had 9.6 to 17 GB free all day (the brief's
+bound is 20 GB) and the laptop may not build.
+
+What changed (code, read and measured as noted):
+
+- **Wide appends.** `append`/`appendPlanned` take `Input` (token ids or
+  BF16 input rows, `[count, hidden]`), run all rows through the 48 visits
+  at once and commit them all; `Sequence.initAppend(.., max_rows,
+  max_append_rows)` sizes the stack, prelude and bank for the widest
+  append without the row-prefix windows of `stepRows`. The step shares
+  `Step` with `stepRows` (rebased onto the DSpark agent's multi-row step);
+  a `wide` flag skips the windows and the row-by-row attention, so
+  attention is one `pagedRelativeAttention` call over all rows. Only the
+  last row is unembedded. The plan key carries the row count and input
+  kind. `embedTokens` and `joinRows` build mixed text and image inputs.
+- **Vision tower on ops** (`inkling2_vision_ops.zig`): one new backend op,
+  `patchTransformerStage` (patches, positions, norm, attention with the
+  grid rotary, residual, gelu, merge), over the existing
+  `patch_transformer_bf16` tile entries on both backends (no tile body
+  changed); stages that update in place run on a copy. `bf16Linear` gained
+  `activation = .gelu` on top of the DSpark agent's bias. The layer order
+  is the resident encoders'. `encodePlanned` records one plan per grid.
+- **Prompt prefill** (`inkling2_ops_prompt.zig`): images through the tower,
+  text through `embedTokens`, one joined row tensor, appends of up to 2,304
+  rows across text and image boundaries, the last token as a step.
+- **Serving** (`inkling2_ops_session.zig`): `ANTFLY_INKLING2_OPS_SESSION=1`
+  loads Inkling 2 on the ops forward instead of the resident session
+  (CUDA or Metal, safetensors only), through a plan by default
+  (`ANTFLY_INKLING2_OPS_PLAN=0` turns the plan off). One request at a
+  time; no DSpark, prompt lookup or KV matching yet.
+- **Backend fixes found on the way:** CUDA `indexedRowRms` norms each run
+  of consecutive ids in one launch (a block of stack rows was one launch a
+  row) and gathers long scattered id lists by device ids; Metal's takes
+  more than 512 ids; CUDA `pagedRelativeAttention` takes the tensor-core
+  prefill tiles from 128 rows and `moeRoutedExperts` the pipelined grouped
+  projection, as the resident prefill does; `kv.Append.abort` is now
+  deferred after commit too (`Rows.deinit` included), which released the
+  staging metadata a wide append allocates (a leak of 68 to 164 bytes an
+  append, found by the released-weight check).
+
+### Results on the GB10
+
+ReleaseFast `-Dstrip=true` CUDA build, one engine at a time under the GPU
+lock, `images.sh` (same fixtures, prompts and method as the 2026-12-25
+section), medians of three, ms. "Plan" rows are the ops session
+(`ANTFLY_INKLING2_OPS_SESSION=1`, plan on); "non-plan" rows are the
+resident session from the same build. vLLM and llama.cpp were re-measured
+in this session:
+
+| Image (prompt tokens) | Ops session, plan: first / total | Resident, non-plan | vLLM 0.35 (SDPA vision) | llama.cpp v1.2.0 |
+| --- | --- | --- | --- | --- |
+| 640×480 (225) | 2,196 / 4,528 | 1,262 / 2,592 | **183** / 1,863 | 412 / 1,778 |
+| 1000×750, padded (508) | 4,944 / 6,455 | 2,841 / 3,696 | **290** / 1,404 | 617 / 1,522 |
+| 1200×360 RGBA invoice (296) | 2,885 / 3,584 | 1,756 / 2,181 | **223** / 751 | 475 / 913 |
+| two images (275) | 2,691 / 2,853 | 1,567 / 1,656 | **200** / 339 | 565 / 686 |
+| 1280×960 (801) | 7,953 / 9,495 | 4,551 / 5,404 | **406** / 1,530 | 929 / 1,855 |
+| 2048×1536 (2,061) | 21,191 / 23,633 | see below | **1,043** / 2,185 | 2,389 / 3,342 |
+| 4096×4096 (10,642) | 136,363 / 138,461 | see below | 6,373 / 7,796 | **5,491** / 6,648 at 4,129 tokens (resized) |
+
+The resident rows past 1280×960 were not recorded in this session; the
+2026-12-25 section has them for the same session code (12,640 and 95,365).
+Device memory peak of the ops session: 20.7 GB at 640×480, 24.3 GB at
+1280×960, 30.9 GB at 2048×1536 (the resident session: 20.0–20.2 GB;
+llama.cpp 19.5 GB). The growth is the wide append's activations at 2,304
+rows; the 10,642-token row peaked at 22.8 GB.
+
+Answers (`image_agreement.py`, read from the bench JSON): the ops session's
+texts read as the resident's and vLLM's: the same scene description, the
+invoice transcription, "42, 9" for the two images. A token-level agreement
+count against vLLM was not computed for this build because of the slowdown
+below.
+
+### What was slow, cause, and the open crash
+
+The ops session was 1.7–1.8 times slower than the resident session at
+every size, and the eager CLI (`inkling2-ops --image ... --append-rows
+2304`, no plan) took the same 2.2 s at 640×480, so the plan is not the
+cost. The cost grows by about 10 ms a prompt row at every size. Cause
+(read in code): the CUDA routed experts use their grouped tensor-core routes
+only for banks in the packed tile order (`PackedWeights.interleaved`),
+which the resident decoder produces at load (`interleaveWeights`); the ops
+model uploads the checkpoint order, so every routed row runs its own
+expert matvec and reads a whole expert per route. A new backend op,
+`prepareBlockScaledExperts`, packs each bank once at load in place and
+marks the tensor so `moeRoutedExperts` takes the grouped routes. With it
+the CUDA forward fails with `CUDA_ERROR_INVALID_HANDLE` on the first image
+request (eager and planned, 640×480 and 2048×1536); the cause was not
+isolated. The packing is therefore opt-in
+(`ANTFLY_INKLING2_OPS_TILED_EXPERTS=1`) and the ops session stays slower
+than the resident one.
+
+### Not done
+
+- **Parity.** Not reached on CUDA: the expert tile order (above) is the
+  first gap; after it, the per-part attention projections of a wide append
+  (one GEMM a part instead of one stacked projection), the fused relative
+  projection of the resident prefill attention, and the copies the vision
+  stages make for in-place tile entries (rotary, residual) remain to be
+  compared per kernel. The vision attention itself (about 29 s of 23 layers
+  at 42,437 rows) is the lib/tile agent's.
+- **Default and deletion.** The resident image path is the default and was
+  not deleted.
+- **Metal.** Not built or run (stinkbug short of disk all day; the laptop
+  may not build). The Metal ops implement every new op
+  (`patchTransformerStage`, `bf16Linear` GELU, `indexedRowRms` past 512
+  ids); `zig build check` passes on the laptop.
+- **Answer agreement counts** for the ops session against vLLM and
+  llama.cpp, and the GGUF/mmproj pair on the ops path (safetensors only).
+- **Serving features** of the resident session absent from the ops one:
+  DSpark, prompt lookup, KV matching, concurrent requests, admission.
+
 ## Decider and DiffusionGemma at depth on the GB10, 2026-12-25
 
 Follow-up to the references above, on the same GB10 (glowworm) with
