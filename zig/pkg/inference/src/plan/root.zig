@@ -2276,7 +2276,7 @@ test "plan compute CUDA defers packed gated delta and head norm M-RoPE with the 
         const planned = pass == 1;
         const cb = if (planned) planner.backend() else eager;
         if (planned) planner.begin(91);
-        var tensors: [8]CT = undefined;
+        var tensors: [8]ops.CT = undefined;
         for (&tensors, host, 0..) |*t, values, i| t.* = if (i < 4)
             try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(values.len / n) })
         else
