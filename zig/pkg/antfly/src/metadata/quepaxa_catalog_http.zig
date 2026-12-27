@@ -388,7 +388,6 @@ fn AdapterFor(comptime Group: type) type {
             /// Adapter methods here supply protocol-specific projections
             /// and ownership proofs. The public operation list is shared.
             pub const PublicProjection = struct {
-                pub const systemCatalog = Adapter.systemCatalog;
                 pub const status = Adapter.status;
                 pub const adminSnapshot = Adapter.adminSnapshot;
                 pub const controlSnapshot = Adapter.adminSnapshot;
@@ -1642,14 +1641,6 @@ fn AdapterFor(comptime Group: type) type {
             return result;
         }
 
-        fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            var session = CatalogMutation.openPublicSession(raw, request);
-            if (session.catalog_worker) |owner| {
-                if (!request.setting_admin or owner.group != session.metadata_group_id) return error.Forbidden;
-            }
-            return @import("../system_catalog/operations.zig").call(&session, a, request, input);
-        }
-
         fn reseedReplicationSource(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, ordinal: u32) !http.ReseedExactCutoverResult {
             const group: *Group = @ptrCast(@alignCast(raw));
             // A mounted worker is required to finish destination retirement.
@@ -1667,16 +1658,6 @@ fn AdapterFor(comptime Group: type) type {
             try @import("native_source_stream.zig").awaitReseedRetirement(&session, a, table, ordinal, request);
             try retryUnapplied(&session, request, CatalogMutation.replaceTableDefinition, .{ table, updated.table });
             return .{ .slot_name = updated.slot_name, .publication_name = updated.publication_name };
-        }
-
-        fn createTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, definition: tables.CreateTableRequest) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return retryUnapplied(&session, request, topology.create, .{ a, request, name, definition });
-        }
-
-        fn dropTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8) !topology.DropResult {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return retryUnapplied(&session, request, topology.drop, .{ a, request, name });
         }
 
         fn requestSplit(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, req: http.SplitRequest) !void {
@@ -1817,20 +1798,7 @@ fn AdapterFor(comptime Group: type) type {
             var session = CatalogMutation.init(group, .{});
             // Keep the original fence through cut retries and conditional publication.
             session.catalog_worker = authority.replicated;
-            _ = try retryUnapplied(&session, .{}, http.AdminSource.replaceTableDefinitionOnServiceStamped, .{ expected, replacement });
-        }
-
-        fn replaceTableDefinition(raw: *anyopaque, request: operation.RequestContext, expected: manager.TableRecord, replacement: manager.TableRecord) !api.CatalogMutationStamp {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            // An unrelated catalog slot can invalidate the cut. Revalidate
-            // the original compare-and-replace pair, including its expected
-            // generation, only when the proposal provably did not apply.
-            return retryUnapplied(&session, request, http.AdminSource.replaceTableDefinitionOnServiceStamped, .{ expected, replacement });
-        }
-
-        fn mutateSchema(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, mode: tables.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables.SchemaMutationResult {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return http.AdminSource.mutateSchemaOnService(&session, a, name, mode, body, expected_version);
+            _ = try retryUnapplied(&session, .{}, @import("table_definition_mutations.zig").replaceStamped, .{ expected, replacement });
         }
 
         fn upsertSchemaProgressBatch(raw: *anyopaque, request: operation.RequestContext, records: []const manager.SchemaProgressRecord) !void {
@@ -1841,26 +1809,6 @@ fn AdapterFor(comptime Group: type) type {
 
         fn upsertSchemaProgress(raw: *anyopaque, _: std.mem.Allocator, record: manager.SchemaProgressRecord) !void {
             return upsertSchemaProgressBatch(raw, .{}, &.{record});
-        }
-
-        fn updateSchema(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, body: []const u8) !void {
-            var result = try mutateSchema(raw, a, .{}, name, .replace, body, null);
-            result.deinit(a);
-        }
-
-        fn mutateIndex(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, definition: ?[]const u8) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return retryUnapplied(&session, request, http.AdminSource.mutateIndexOnService, .{ a, table_name, index_name, definition });
-        }
-
-        fn putArtifactEnrichment(raw: *anyopaque, a: std.mem.Allocator, table_name: []const u8, name: []const u8, definition: []const u8) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), .{});
-            return retryUnapplied(&session, session.request, http.AdminSource.mutateArtifactEnrichmentOnService, .{ a, table_name, name, @as(?[]const u8, definition) });
-        }
-
-        fn deleteArtifactEnrichment(raw: *anyopaque, a: std.mem.Allocator, table_name: []const u8, name: []const u8) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), .{});
-            return retryUnapplied(&session, session.request, http.AdminSource.mutateArtifactEnrichmentOnService, .{ a, table_name, name, @as(?[]const u8, null) });
         }
 
         fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {
@@ -2251,7 +2199,6 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .upsert_schema_progress = Adapter.upsertSchemaProgress,
             .report_store_baseline = Adapter.reportStoreBaseline,
             .catalog_identity = Adapter.catalogIdentity,
-            .system_catalog = Adapter.systemCatalog,
             .provisioning_snapshot = Adapter.provisioningSnapshot,
             .restore_staging_authority = Adapter.restoreStagingAuthority,
             .admin_snapshot = Adapter.adminSnapshot,
@@ -2277,17 +2224,9 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .decision_admission = Adapter.decisionAdmission,
             .validate_publication = Adapter.validatePublication,
             .validate_table_publication = Adapter.validateTablePublication,
-            .create_table_with_context = Adapter.createTable,
             .request_split = Adapter.requestSplit,
             .request_merge = Adapter.requestMerge,
-            .drop_table_exact_with_context = Adapter.dropTable,
-            .replace_table_definition_stamped_with_context = Adapter.replaceTableDefinition,
-            .update_schema = Adapter.updateSchema,
-            .mutate_schema_with_context = Adapter.mutateSchema,
-            .mutate_index_with_context = Adapter.mutateIndex,
             .reseed_replication_source_exact_cutover = Adapter.reseedReplicationSource,
-            .put_artifact_enrichment = Adapter.putArtifactEnrichment,
-            .delete_artifact_enrichment = Adapter.deleteArtifactEnrichment,
         });
     };
     return .{

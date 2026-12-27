@@ -14,13 +14,11 @@
 // limitations under the License.
 
 const std = @import("std");
-const table_mutations = @import("table_definition_mutations.zig");
 const store_report_baseline = @import("store_report_baseline.zig");
 const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
 const store_report_update = @import("store_report_update.zig");
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
-const system_catalog_operations = @import("../system_catalog/operations.zig");
 const ant_json = @import("antfly-json");
 const httpx = @import("httpx");
 const group_ids = @import("antfly_local_sources").common_group_ids;
@@ -102,75 +100,6 @@ pub const ReplaceTableDefinitionRequest = struct {
 };
 
 pub const ReseedExactCutoverResult = table_operations.ReseedExactCutoverResult;
-
-fn systemCatalogServiceCall(comptime Service: type) *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
-    return struct {
-        fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            const svc: *Service = @ptrCast(@alignCast(ptr));
-            // Metadata service internals use native CPU deadlines. Keep the
-            // borrowed ingress clock until this concrete service boundary.
-            var native = context;
-            native.deadline_ns = (api_table_catalog.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-            native.deadline_io = null;
-            if (comptime Service == service.MetadataHttpService) {
-                switch (input) {
-                    .transaction_session_read, .transaction_session_compare => return transactionSessionCall(svc, alloc, native, input),
-                    else => {},
-                }
-            }
-            return system_catalog_operations.call(svc, alloc, native, input);
-        }
-    }.call;
-}
-
-fn transactionSessionCall(svc: *service.MetadataHttpService, a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-    if (!request.setting_admin) return error.Forbidden;
-    const wire = @import("transaction_session_wire.zig");
-    const catalog = try svc.catalogIdentity();
-    const identity: wire.Identity = .{ .group = catalog.metadata_group_id, .incarnation = catalog.metadata_incarnation };
-    switch (call) {
-        .transaction_session_read => |query| {
-            if (query.cut == null) try svc.ensureSessionLinearizableRead(request);
-            try request.ensureActive();
-            const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
-            var txn = try projected.openSessionRead(a, identity.group);
-            defer txn.abort();
-            return wire.read(a, &txn, identity, query);
-        },
-        .transaction_session_compare => |compare| {
-            if (!std.meta.eql(compare.identity, identity)) return error.CatalogGenerationChanged;
-            const record = @import("transaction_session_record.zig");
-            const frame = try wire.decodeBytes(a, compare.frame, wire.max_compare_bytes);
-            defer a.free(frame);
-            const changes = try record.decode(a, frame);
-            defer a.free(changes.changes);
-            try svc.ensureSessionLinearizableRead(request);
-            {
-                const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
-                var txn = try projected.openSessionRead(a, identity.group);
-                defer txn.abort();
-                if (!try record.matches(&txn, a, identity.group, changes)) return a.dupe(u8, "false");
-            }
-            const command: @import("storage/mod.zig").TransitionCommand = .{ .apply_transaction_sessions = frame };
-            const version = try service.transitionRequiredCoordinatedDecoderVersion(a, command);
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, version);
-            const term = (try svc.localSessionLeadershipTerm(request)) orelse return error.NotLeader;
-            const accepted = try a.dupe(u8, "true");
-            errdefer a.free(accepted);
-            const rejected = try a.dupe(u8, "false");
-            errdefer a.free(rejected);
-            var submitted = false;
-            // The read and decoder enrollment above cannot mutate the session.
-            // Preserve the Raft admission evidence even if result lookup fails.
-            defer if (submitted) request.markSQLSubmission();
-            const applied = svc.proposeSessionCommandObserved(frame, term, &submitted, request) catch |err|
-                return if (submitted) error.MetadataMutationOutcomeUnknown else err;
-            a.free(if (applied) rejected else accepted);
-            return if (applied) accepted else rejected;
-        },
-        else => unreachable,
-    }
-}
 
 fn systemCatalogIdentityCall(comptime Service: type) *const fn (*anyopaque) anyerror!metadata_api.CatalogIdentity {
     return struct {
@@ -441,7 +370,7 @@ pub const AdminSource = struct {
         mutate_schema_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.SchemaMutationMode, []const u8, ?u32) anyerror!tables_api.SchemaMutationResult = null,
         create_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) anyerror!void = null,
         drop_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!void = null,
-        mutate_index_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, []const u8, ?[]const u8) anyerror!void = null,
+        mutate_index_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, []const u8, ?[]const u8) anyerror!?metadata_api.CatalogMutationStamp = null,
         put_artifact_enrichment: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) anyerror!void = null,
         delete_artifact_enrichment: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) anyerror!void = null,
         upsert_node: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.NodeRecord) anyerror!void = null,
@@ -764,46 +693,7 @@ pub const AdminSource = struct {
     /// Bind shared application handlers once. host contains the operations
     /// that depend on how this service observes or advances its projection.
     pub fn withCatalogSession(comptime Session: type, comptime host: VTable) VTable {
-        const Call = @import("catalog_session.zig").PublicCall(Session);
-        const Binding = struct {
-            fn restoreTable(
-                ptr: *anyopaque,
-                alloc: std.mem.Allocator,
-                table_name: []const u8,
-                location_uri: []const u8,
-                connection: []const u8,
-                artifact_backup_id: []const u8,
-                manifest: *const backups_api.TableBackupManifest,
-            ) !void {
-                return @This().restoreTableWithContext(ptr, alloc, .{}, table_name, location_uri, connection, artifact_backup_id, manifest);
-            }
-
-            fn restoreTableWithContext(
-                ptr: *anyopaque,
-                alloc: std.mem.Allocator,
-                request: operation.RequestContext,
-                table_name: []const u8,
-                location_uri: []const u8,
-                connection: []const u8,
-                artifact_backup_id: []const u8,
-                manifest: *const backups_api.TableBackupManifest,
-            ) !void {
-                return Call.invoke(ptr, request, table_mutations.persistRestoreTableIntent, .{ alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest });
-            }
-
-            fn progress(ptr: *anyopaque, _: std.mem.Allocator, request: operation.RequestContext, sync: metadata_table_manager.RestoreProgressSync) !void {
-                // A batch may have applied a prefix. Only the session can
-                // decide whether to retry the current entry.
-                var call = Call.init(ptr, request);
-                return service.syncRestoreProgressWithContext(call.servicePtr(), request, sync);
-            }
-        };
-        var methods = host;
-        methods.restore_table = Binding.restoreTable;
-        methods.restore_table_with_context = Binding.restoreTableWithContext;
-        methods.sync_restore_progress = Binding.progress;
-        methods.extension_mutation = extension_operations.forService(Session);
-        return methods;
+        return @import("catalog_admin.zig").bind(VTable, Session, host);
     }
 
     pub fn fromMetadataService(svc: *service.MetadataService) AdminSource {
@@ -812,7 +702,6 @@ pub const AdminSource = struct {
             .source_scopes = @import("../api/source_scope_metadata.zig").Port.fromService(svc),
             .changefeeds = @import("../api/changefeed_metadata.zig").Port.fromService(svc),
             .vtable = &comptime withCatalogSession(service.MetadataService, .{
-                .system_catalog = systemCatalogServiceCall(service.MetadataService),
                 .catalog_identity = systemCatalogIdentityCall(service.MetadataService),
                 .head = metadataServiceHead,
                 .linearizable_head = metadataServiceLinearizableHead,
@@ -843,19 +732,6 @@ pub const AdminSource = struct {
                 .validate_group_retirement = metadataServiceValidateGroupRetirement,
                 .free_admin_snapshot = metadataServiceFreeAdminSnapshot,
                 .preflight_table_mutation_authority = metadataServicePreflightTableMutationAuthority,
-                .create_table = metadataServiceCreateTable,
-                .create_table_with_context = metadataServiceCreateTableWithContext,
-                .replace_table_definition = metadataServiceReplaceTableDefinition,
-                .replace_table_definition_stamped = metadataServiceReplaceTableDefinitionStamped,
-                .drop_table = metadataServiceDropTable,
-                .drop_table_with_context = metadataServiceDropTableWithContext,
-                .drop_table_exact_with_context = metadataServiceDropTableExactWithContext,
-                .update_schema = metadataServiceUpdateSchema,
-                .mutate_schema = metadataServiceMutateSchema,
-                .create_index = metadataServiceCreateIndex,
-                .drop_index = metadataServiceDropIndex,
-                .put_artifact_enrichment = metadataServicePutArtifactEnrichment,
-                .delete_artifact_enrichment = metadataServiceDeleteArtifactEnrichment,
                 .upsert_node = metadataServiceUpsertNode,
                 .request_node_shutdown = metadataServiceRequestNodeShutdown,
                 .cancel_node_shutdown = metadataServiceCancelNodeShutdown,
@@ -879,7 +755,6 @@ pub const AdminSource = struct {
             .source_scopes = @import("../api/source_scope_metadata.zig").Port.fromService(svc),
             .changefeeds = @import("../api/changefeed_metadata.zig").Port.fromService(svc),
             .vtable = &comptime withCatalogSession(service.MetadataHttpService, .{
-                .system_catalog = systemCatalogServiceCall(service.MetadataHttpService),
                 .catalog_identity = systemCatalogIdentityCall(service.MetadataHttpService),
                 .head = metadataHttpServiceHead,
                 .linearizable_head = metadataHttpServiceLinearizableHead,
@@ -913,19 +788,6 @@ pub const AdminSource = struct {
                 .free_admin_snapshot = metadataHttpServiceFreeAdminSnapshot,
                 .preflight_table_mutation_authority = metadataHttpServicePreflightTableMutationAuthority,
                 .recover_table_mutation_authority = metadataHttpServiceRecoverTableMutationAuthority,
-                .create_table = metadataHttpServiceCreateTable,
-                .create_table_with_context = metadataHttpServiceCreateTableWithContext,
-                .replace_table_definition = metadataHttpServiceReplaceTableDefinition,
-                .replace_table_definition_stamped = metadataHttpServiceReplaceTableDefinitionStamped,
-                .drop_table = metadataHttpServiceDropTable,
-                .drop_table_with_context = metadataHttpServiceDropTableWithContext,
-                .drop_table_exact_with_context = metadataHttpServiceDropTableExactWithContext,
-                .update_schema = metadataHttpServiceUpdateSchema,
-                .mutate_schema = metadataHttpServiceMutateSchema,
-                .create_index = metadataHttpServiceCreateIndex,
-                .drop_index = metadataHttpServiceDropIndex,
-                .put_artifact_enrichment = metadataHttpServicePutArtifactEnrichment,
-                .delete_artifact_enrichment = metadataHttpServiceDeleteArtifactEnrichment,
                 .upsert_node = metadataHttpServiceUpsertNode,
                 .request_node_shutdown = metadataHttpServiceRequestNodeShutdown,
                 .cancel_node_shutdown = metadataHttpServiceCancelNodeShutdown,
@@ -1255,143 +1117,37 @@ pub const AdminSource = struct {
         svc.freeAdminSnapshot(snapshot);
     }
 
-    fn flushMetadataServiceMutation(svc: *service.MetadataService) !void {
-        _ = svc;
-    }
-
-    fn flushMetadataHttpServiceMutation(svc: *service.MetadataHttpService) !void {
-        _ = svc;
-    }
-
-    fn replaceTableDefinitionOnService(
-        svc: anytype,
-        expected: metadata_table_manager.TableRecord,
-        replacement: metadata_table_manager.TableRecord,
-    ) !void {
-        _ = try replaceTableDefinitionOnServiceStamped(svc, expected, replacement);
-    }
-
-    pub const replaceTableDefinitionOnServiceStamped = table_mutations.replaceStamped;
-
-    fn metadataServiceCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) !void {
-        return metadataServiceCreateTableWithContext(ptr, alloc, .{}, table_name, req);
-    }
-
-    fn metadataServiceCreateTableWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try table_topology_mutations.create(svc, alloc, request, table_name, req);
-    }
-
-    fn metadataServiceReplaceTableDefinition(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try replaceTableDefinitionOnService(svc, expected, replacement);
-        try flushMetadataServiceMutation(svc);
-    }
-
-    fn metadataServiceReplaceTableDefinitionStamped(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !metadata_api.CatalogMutationStamp {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        const stamp = try replaceTableDefinitionOnServiceStamped(svc, expected, replacement);
-        try flushMetadataServiceMutation(svc);
-        return stamp;
-    }
-
-    fn metadataServiceDropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) !void {
-        return metadataServiceDropTableWithContext(ptr, alloc, .{}, table_name);
-    }
-
-    fn metadataServiceDropTableWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8) !void {
-        var result = try metadataServiceDropTableExactWithContext(ptr, alloc, request, table_name);
-        defer result.deinit(alloc);
-    }
-
-    fn metadataServiceDropTableExactWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8) !table_topology_mutations.DropResult {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        return try table_topology_mutations.drop(svc, alloc, request, table_name);
-    }
-
-    pub const mutateSchemaOnService = table_mutations.mutateSchema;
-
-    fn metadataServiceUpdateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) !void {
-        var result = try metadataServiceMutateSchema(ptr, alloc, table_name, .replace, schema_json, null);
-        result.deinit(alloc);
-    }
-
-    fn metadataServiceMutateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables_api.SchemaMutationResult {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        const result = try mutateSchemaOnService(svc, alloc, table_name, mode, body, expected_version);
-        errdefer {
-            var owned = result;
-            owned.deinit(alloc);
-        }
-        try flushMetadataServiceMutation(svc);
-        return result;
-    }
-
-    pub const mutateIndexOnService = table_mutations.mutateIndex;
-
-    fn metadataServiceCreateIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try mutateIndexOnService(svc, alloc, table_name, index_name, index_json);
-        try flushMetadataServiceMutation(svc);
-    }
-
-    fn metadataServiceDropIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try mutateIndexOnService(svc, alloc, table_name, index_name, null);
-        try flushMetadataServiceMutation(svc);
-    }
-
-    pub const mutateArtifactEnrichmentOnService = table_mutations.mutateArtifactEnrichment;
-
-    fn metadataServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, enrichment_json);
-        try flushMetadataServiceMutation(svc);
-    }
-
-    fn metadataServiceDeleteArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, null);
-        try flushMetadataServiceMutation(svc);
-    }
-
     fn metadataServiceUpsertStore(ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.StoreRecord) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         defer metadata_table_manager.freeStore(alloc, record);
         try svc.registerStore(record);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceUpsertNode(ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.NodeRecord) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         defer metadata_table_manager.freeNode(alloc, record);
         try svc.registerNode(record);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceRequestNodeShutdown(ptr: *anyopaque, node_id: u64) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.requestNodeShutdown(node_id);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceCancelNodeShutdown(ptr: *anyopaque, node_id: u64) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.cancelNodeShutdown(node_id);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceFinalizeNodeShutdown(ptr: *anyopaque, node_id: u64) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.finalizeNodeShutdown(node_id);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceReportStoreStatus(ptr: *anyopaque, alloc: std.mem.Allocator, report: metadata_table_manager.StoreStatusReport) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         defer freeStoreStatusReport(alloc, report);
         try svc.reportStoreStatus(report);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceUpsertSchemaProgressBatch(ptr: *anyopaque, context: operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
@@ -1402,23 +1158,21 @@ pub const AdminSource = struct {
     fn metadataServiceUpsertSchemaProgress(ptr: *anyopaque, _: std.mem.Allocator, record: metadata_table_manager.SchemaProgressRecord) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.upsertSchemaProgress(record);
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceTriggerReallocate(ptr: *anyopaque) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.requestReallocation(platform_clock.Clock.real().nowRealtimeMs());
-        try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceRequestSplit(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: SplitRequest) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        return requestTableSplitOnService(svc, alloc, table_name, req, flushMetadataServiceMutation);
+        return requestTableSplitOnService(svc, alloc, table_name, req);
     }
 
     fn metadataServiceRequestMerge(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: MergeRequest) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        return requestTableMergeOnService(svc, alloc, table_name, req, flushMetadataServiceMutation);
+        return requestTableMergeOnService(svc, alloc, table_name, req);
     }
 
     // Split admission acknowledges the durable proposal. Status reads observe apply.
@@ -1427,7 +1181,6 @@ pub const AdminSource = struct {
         alloc: std.mem.Allocator,
         table_name: []const u8,
         req: SplitRequest,
-        comptime finish: anytype,
     ) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
@@ -1436,7 +1189,6 @@ pub const AdminSource = struct {
         var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
         defer workflow.deinit();
         _ = try workflow.requestSplit(svc, intent);
-        try finish(svc);
     }
 
     fn requestTableMergeOnService(
@@ -1444,7 +1196,6 @@ pub const AdminSource = struct {
         alloc: std.mem.Allocator,
         table_name: []const u8,
         req: MergeRequest,
-        comptime finish: anytype,
     ) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
@@ -1463,14 +1214,13 @@ pub const AdminSource = struct {
             .receiver_group_id = req.receiver_group_id,
             .allow_doc_identity_reassignment = req.allow_doc_identity_reassignment,
         });
-        try finish(svc);
     }
 
     fn metadataServiceReseedReplicationSourceExactCutover(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, source_ordinal: u32) !ReseedExactCutoverResult {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         svc.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
         defer svc.cdc_runtime_mutex.unlock(std.Options.debug_io);
-        return try reseedReplicationSourceExactCutoverForService(service.MetadataService, svc, alloc, table_name, source_ordinal, flushMetadataServiceMutation);
+        return try reseedReplicationSourceExactCutoverForService(service.MetadataService, svc, alloc, table_name, source_ordinal);
     }
 
     fn metadataServiceRecordJsonResponseAllocation(ptr: *anyopaque, bytes: usize) void {
@@ -1644,113 +1394,31 @@ pub const AdminSource = struct {
         }
     }
 
-    fn metadataHttpServiceCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) !void {
-        return metadataHttpServiceCreateTableWithContext(ptr, alloc, .{}, table_name, req);
-    }
-
-    fn metadataHttpServiceCreateTableWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try table_topology_mutations.create(svc, alloc, request, table_name, req);
-    }
-
-    fn metadataHttpServiceReplaceTableDefinition(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try replaceTableDefinitionOnService(svc, expected, replacement);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
-    fn metadataHttpServiceReplaceTableDefinitionStamped(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !metadata_api.CatalogMutationStamp {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        const stamp = try replaceTableDefinitionOnServiceStamped(svc, expected, replacement);
-        try flushMetadataHttpServiceMutation(svc);
-        return stamp;
-    }
-
-    fn metadataHttpServiceDropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) !void {
-        return metadataHttpServiceDropTableWithContext(ptr, alloc, .{}, table_name);
-    }
-
-    fn metadataHttpServiceDropTableWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var result = try table_topology_mutations.drop(svc, alloc, request, table_name);
-        defer result.deinit(alloc);
-    }
-
-    fn metadataHttpServiceDropTableExactWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8) !table_topology_mutations.DropResult {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return try table_topology_mutations.drop(svc, alloc, request, table_name);
-    }
-
-    fn metadataHttpServiceUpdateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) !void {
-        var result = try metadataHttpServiceMutateSchema(ptr, alloc, table_name, .replace, schema_json, null);
-        result.deinit(alloc);
-    }
-
-    fn metadataHttpServiceMutateSchema(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables_api.SchemaMutationResult {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        const result = try mutateSchemaOnService(svc, alloc, table_name, mode, body, expected_version);
-        errdefer {
-            var owned = result;
-            owned.deinit(alloc);
-        }
-        try flushMetadataHttpServiceMutation(svc);
-        return result;
-    }
-
-    fn metadataHttpServiceCreateIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try mutateIndexOnService(svc, alloc, table_name, index_name, index_json);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
-    fn metadataHttpServiceDropIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try mutateIndexOnService(svc, alloc, table_name, index_name, null);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
-    fn metadataHttpServicePutArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, enrichment_json);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
-    fn metadataHttpServiceDeleteArtifactEnrichment(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) !void {
-        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        try mutateArtifactEnrichmentOnService(svc, alloc, table_name, enrichment_name, null);
-        try flushMetadataHttpServiceMutation(svc);
-    }
-
     fn metadataHttpServiceUpsertStore(ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.StoreRecord) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         defer metadata_table_manager.freeStore(alloc, record);
         try svc.registerStore(record);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceUpsertNode(ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.NodeRecord) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         defer metadata_table_manager.freeNode(alloc, record);
         try svc.registerNode(record);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceRequestNodeShutdown(ptr: *anyopaque, node_id: u64) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.requestNodeShutdown(node_id);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceCancelNodeShutdown(ptr: *anyopaque, node_id: u64) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.cancelNodeShutdown(node_id);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceFinalizeNodeShutdown(ptr: *anyopaque, node_id: u64) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.finalizeNodeShutdown(node_id);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceReportStoreBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, context: operation.RequestContext, bytes: []const u8) !store_report_baseline.Progress {
@@ -1766,7 +1434,6 @@ pub const AdminSource = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         defer freeStoreStatusReport(alloc, report);
         try svc.reportStoreStatus(report);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceUpsertSchemaProgressBatch(ptr: *anyopaque, context: operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
@@ -1777,28 +1444,26 @@ pub const AdminSource = struct {
     fn metadataHttpServiceUpsertSchemaProgress(ptr: *anyopaque, _: std.mem.Allocator, record: metadata_table_manager.SchemaProgressRecord) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.upsertSchemaProgress(record);
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceTriggerReallocate(ptr: *anyopaque) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.requestReallocation(platform_clock.Clock.real().nowRealtimeMs());
-        try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceRequestSplit(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: SplitRequest) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return requestTableSplitOnService(svc, alloc, table_name, req, flushMetadataHttpServiceMutation);
+        return requestTableSplitOnService(svc, alloc, table_name, req);
     }
 
     fn metadataHttpServiceRequestMerge(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: MergeRequest) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return requestTableMergeOnService(svc, alloc, table_name, req, flushMetadataHttpServiceMutation);
+        return requestTableMergeOnService(svc, alloc, table_name, req);
     }
 
     fn metadataHttpServiceReseedReplicationSourceExactCutover(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, source_ordinal: u32) !ReseedExactCutoverResult {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        return try reseedReplicationSourceExactCutoverForService(service.MetadataHttpService, svc, alloc, table_name, source_ordinal, flushMetadataHttpServiceMutation);
+        return try reseedReplicationSourceExactCutoverForService(service.MetadataHttpService, svc, alloc, table_name, source_ordinal);
     }
 
     fn metadataHttpServiceRecordJsonResponseAllocation(ptr: *anyopaque, bytes: usize) void {
@@ -3505,12 +3170,15 @@ pub const MetadataHttpServer = struct {
         return self.source.dropIndex(alloc, table_name, index_name);
     }
 
-    fn mutateTableIndexOperationWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, index_json: ?[]const u8) !void {
+    fn mutateTableIndexOperationWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, index_json: ?[]const u8) !?metadata_api.CatalogMutationStamp {
         const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
         if (self.source.vtable.mutate_index_with_context) |mutate|
             return mutate(self.source.ptr, alloc, request, table_name, index_name, index_json);
-        if (index_json) |definition| return self.source.createIndex(alloc, table_name, index_name, definition);
-        return self.source.dropIndex(alloc, table_name, index_name);
+        if (index_json) |definition|
+            try self.source.createIndex(alloc, table_name, index_name, definition)
+        else
+            try self.source.dropIndex(alloc, table_name, index_name);
+        return null;
     }
 
     fn putTableEnrichmentOperation(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
@@ -3878,7 +3546,7 @@ pub const MetadataHttpServer = struct {
     fn metadataDropTableIndex(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
         const index_name = requiredParam(ctx, "index_name") catch return ctx.status(400).text("invalid index name");
-        self.tableOperations().dropIndex(ctx.allocator, requestContext(ctx), table_name, index_name) catch |err| {
+        const stamp = self.tableOperations().dropIndexStamped(ctx.allocator, requestContext(ctx), table_name, index_name) catch |err| {
             if (isArtifactDependencyConflict(err)) return artifactDependencyConflict(ctx);
             return switch (err) {
                 error.TableNotFound, error.IndexNotFound => ctx.status(404).text("index not found"),
@@ -3889,6 +3557,11 @@ pub const MetadataHttpServer = struct {
                 else => metadataMutationError(ctx, err),
             };
         };
+        if (stamp) |position| {
+            const encoded = try std.json.Stringify.valueAlloc(ctx.allocator, position, .{});
+            defer ctx.allocator.free(encoded);
+            try ctx.setHeader(routes.Routes.catalog_mutation_stamp_header, encoded);
+        }
         return ctx.status(204).text("");
     }
 
@@ -4858,7 +4531,6 @@ fn reseedReplicationSourceExactCutoverForService(
     alloc: std.mem.Allocator,
     table_name: []const u8,
     source_ordinal: u32,
-    comptime flushFn: fn (*ServiceType) anyerror!void,
 ) !ReseedExactCutoverResult {
     var snapshot = try svc.adminSnapshot();
     defer svc.freeAdminSnapshot(&snapshot);
@@ -4881,7 +4553,6 @@ fn reseedReplicationSourceExactCutoverForService(
     // The replacement runtime claims a new authority and cleans up the
     // superseded provider resources under the same provider lock.
     try svc.replaceTableDefinition(table.*, updated.table);
-    try flushFn(svc);
     return .{
         .slot_name = updated.slot_name,
         .publication_name = updated.publication_name,

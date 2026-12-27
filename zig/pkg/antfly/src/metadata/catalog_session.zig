@@ -62,6 +62,18 @@ pub fn PublicCall(comptime Service: type) type {
             return if (scoped) &self.storage else self.storage;
         }
 
+        /// Both public and internal RPCs enter through this boundary.
+        /// The shared dispatcher selects the retry policy for the command.
+        pub fn systemCatalog(ptr: *anyopaque, alloc: @import("std").mem.Allocator, request: Request, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
+            const native = try request.platformDeadline();
+            var call = init(ptr, native);
+            const svc = call.servicePtr();
+            if (native.metadata_work) |owner| {
+                if (!native.setting_admin or owner.group != svc.metadata_group_id) return error.Forbidden;
+            }
+            return @import("../system_catalog/operations.zig").call(svc, alloc, native, input);
+        }
+
         /// Only a backend with proof that an attempt was never applied may
         /// re-enter a handler. Never replay a timeout or ambiguous admission.
         pub fn invoke(ptr: *anyopaque, request: Request, comptime handler: anytype, args: anytype) anyerror!@typeInfo(@TypeOf(@call(.auto, handler, .{@as(*Service, undefined)} ++ args))).error_union.payload {

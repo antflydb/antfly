@@ -5160,6 +5160,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog convergence ",
             "catalog receipt observation ",
             "catalog journal recovers",
+            "catalog index drop reads",
             "metadata lifecycle reconciles hidden generation",
             "metadata http server maps source split merge doc identity conflicts",
             "metadata extension operations stop canceled requests",

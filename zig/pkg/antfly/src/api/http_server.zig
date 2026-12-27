@@ -2673,7 +2673,7 @@ pub const StatusSource = struct {
         mutate_schema: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) anyerror!tables_api.SchemaMutationResult = null,
         create_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) anyerror!void = null,
         drop_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!void = null,
-        drop_index_stamped: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!metadata_api.CatalogMutationStamp = null,
+        drop_index_stamped: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!?metadata_api.CatalogMutationStamp = null,
         put_artifact_enrichment: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8, enrichment_json: []const u8) anyerror!void = null,
         delete_artifact_enrichment: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8) anyerror!void = null,
         wait_table_lifecycle: ?*const fn (ptr: *anyopaque, table_name: []const u8, expected: TableVisibility) anyerror!void = null,
@@ -3188,10 +3188,6 @@ pub const StatusSource = struct {
                 return @ptrCast(@alignCast(ptr));
             }
 
-            fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
-                return system_catalog_operations.call(cast(ptr), alloc, context, input);
-            }
-
             fn status(ptr: *anyopaque) anyerror!metadata_api.MetadataStatus {
                 return try cast(ptr).status();
             }
@@ -3362,7 +3358,7 @@ pub const StatusSource = struct {
                 return try Call.invoke(ptr, .{}, dropIndexOnService, .{ alloc, table_name, index_name });
             }
 
-            fn dropIndexStamped(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!metadata_api.CatalogMutationStamp {
+            fn dropIndexStamped(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!?metadata_api.CatalogMutationStamp {
                 return try Call.invoke(ptr, .{}, dropIndexOnServiceStamped, .{ alloc, table_name, index_name });
             }
 
@@ -3468,7 +3464,7 @@ pub const StatusSource = struct {
         // service installs the operations below from the same definition.
         const Projection = if (@hasDecl(T, "PublicProjection")) T.PublicProjection else Gen;
         return metadata_api.catalog_capabilities.bind(VTable, metadata_api.catalog_capabilities.hosted(command_ownership), .{
-            .system_catalog = Projection.systemCatalog,
+            .system_catalog = Call.systemCatalog,
             .status = Projection.status,
             .admin_snapshot = Projection.adminSnapshot,
             .native_owner_data_uri = Projection.nativeOwnerDataUri,
@@ -59475,7 +59471,7 @@ test "api http server exposes ambiguous index mutations without a replay signal"
             _: std.mem.Allocator,
             _: []const u8,
             _: []const u8,
-        ) !metadata_api.CatalogMutationStamp {
+        ) !?metadata_api.CatalogMutationStamp {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.drop_calls += 1;
             return self.drop_failure;

@@ -10779,6 +10779,8 @@ pub const MetadataService = struct {
 };
 
 pub const MetadataHttpService = struct {
+    pub const protocolCommand = @import("transaction_session_store.zig").raftProtocolCommand;
+
     pub fn catalogReplicaTransport(self: *@This()) ReplicaTransport {
         return .{ .executor = self.raft.host.http_host.request_executor, .secret = self.internal_service_secret, .issuer = self.internal_service_issuer };
     }

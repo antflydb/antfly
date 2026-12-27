@@ -89,6 +89,7 @@ pub const Routes = struct {
     pub const internal_extension_disable_suffix = "/disable";
     pub const internal_extension_config_suffix = "/config";
     pub const table_mutation_protocol_version: u16 = 3;
+    pub const catalog_mutation_stamp_header = "X-Antfly-Catalog-Mutation-Stamp";
     pub const raft_mutation_remaining_ms_header = "X-Antfly-Raft-Mutation-Remaining-Ms";
     pub const raft_mutation_forwards_remaining_header = "X-Antfly-Raft-Mutation-Forwards-Remaining";
     pub const raft_mutation_campaign_allowed_header = "X-Antfly-Raft-Mutation-Campaign-Allowed";

@@ -2522,6 +2522,10 @@ pub const MetadataHttpClient = struct {
     }
 
     pub fn dropIndexWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, index_name: []const u8, budget: ?RequestBudget) !void {
+        _ = try self.dropIndexStampedWithBudget(base_uri, table_name, index_name, budget);
+    }
+
+    pub fn dropIndexStampedWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, index_name: []const u8, budget: ?RequestBudget) !?metadata_api.CatalogMutationStamp {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
@@ -2529,7 +2533,19 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound, budget);
+        var scoped = self.*;
+        scoped.table_mutation_budget = budget;
+        var response = try scoped.executeLifecycleMutation(base_uri, .DELETE, path, null, null, error.IndexNotFound, error.TableTransitionActive);
+        defer response.deinit(self.alloc);
+        // A legacy metadata server can commit the drop without a stamp.
+        // Reconcile in that case. Never send a second DELETE to get a stamp.
+        const encoded = response.header(routes.Routes.catalog_mutation_stamp_header) orelse return null;
+        var parsed = parseJson(metadata_api.CatalogMutationStamp, self.alloc, encoded) catch return error.MetadataMutationOutcomeUnknown;
+        defer parsed.deinit();
+        const stamp = parsed.value;
+        if (stamp.metadata_group_id == 0 or stamp.index == 0 or stamp.term == 0 or std.mem.allEqual(u8, &stamp.metadata_incarnation, 0))
+            return error.MetadataMutationOutcomeUnknown;
+        return stamp;
     }
 
     /// The routing layer owns failover. Only a proven unsent request or
@@ -2567,6 +2583,21 @@ pub const MetadataHttpClient = struct {
         not_found_err: ?anyerror,
         conflict: ?anyerror,
     ) !(if (T == void) void else std.json.Parsed(T)) {
+        var response = try self.executeLifecycleMutation(base_uri, method, path, body, bad_request, not_found_err, conflict);
+        defer response.deinit(self.alloc);
+        if (T != void) return parseJson(T, self.alloc, response.body) catch return error.MetadataMutationOutcomeUnknown;
+    }
+
+    fn executeLifecycleMutation(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        method: http_common.Method,
+        path: []const u8,
+        body: ?[]const u8,
+        bad_request: ?anyerror,
+        not_found_err: ?anyerror,
+        conflict: ?anyerror,
+    ) !http_common.HttpResponse {
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
         var response = try self.executeTableMutationOnce(.{
@@ -2576,12 +2607,12 @@ pub const MetadataHttpClient = struct {
             .content_type = if (body != null) "application/json" else null,
             .timeout_ms = default_request_timeout_ms,
         }, self.table_mutation_budget);
-        defer response.deinit(self.alloc);
+        errdefer response.deinit(self.alloc);
         mapResponseStatus(response, bad_request, not_found_err, conflict) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
             else => return err,
         };
-        if (T != void) return parseJson(T, self.alloc, response.body) catch return error.MetadataMutationOutcomeUnknown;
+        return response;
     }
 
     pub fn putArtifactEnrichment(
@@ -7539,4 +7570,42 @@ test "index alias and table definition replacements retry only proved non-applic
         try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition"));
         try std.testing.expectEqual(@as(usize, 1), executor.calls);
     }
+}
+
+test "catalog index drop reads one exact position or falls back without redelivery" {
+    const a = std.testing.allocator;
+    const stamp: metadata_api.CatalogMutationStamp = .{ .metadata_group_id = 9, .metadata_incarnation = @splat(8), .term = 42, .index = 63 };
+    const wire = try std.json.Stringify.valueAlloc(a, stamp, .{});
+    defer a.free(wire);
+    const Executor = struct {
+        calls: usize = 0,
+        value: ?[]const u8 = null,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(.DELETE, req.method);
+            try std.testing.expect(std.mem.endsWith(u8, req.uri, "/tables/books/indexes/body"));
+            self.calls += 1;
+            var result: http_common.HttpResponse = .{ .status = 204, .body = try alloc.dupe(u8, "") };
+            errdefer result.deinit(alloc);
+            if (self.value) |value| {
+                const headers = try alloc.alloc(http_common.Header, 1);
+                errdefer alloc.free(headers);
+                const name = try alloc.dupe(u8, routes.Routes.catalog_mutation_stamp_header);
+                errdefer alloc.free(name);
+                headers[0] = .{ .name = name, .value = try alloc.dupe(u8, value) };
+                result.headers = headers;
+            }
+            return result;
+        }
+    };
+    var executor = Executor{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const base = "http://metadata";
+    try std.testing.expectEqual(null, try client.dropIndexStampedWithBudget(base, "books", "body", null));
+    executor.value = wire;
+    try std.testing.expectEqualDeep(stamp, (try client.dropIndexStampedWithBudget(base, "books", "body", null)).?);
+    executor.value = "{}";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.dropIndexStampedWithBudget(base, "books", "body", null));
+    try std.testing.expectEqual(3, executor.calls);
 }

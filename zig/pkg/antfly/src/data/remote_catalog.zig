@@ -50,6 +50,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             result.mutate_schema = remoteMutateSchema;
             result.create_index = remoteCreateIndex;
             result.drop_index = remoteDropIndex;
+            result.drop_index_stamped = remoteDropIndexStamped;
             result.put_artifact_enrichment = remotePutArtifactEnrichment;
             result.delete_artifact_enrichment = remoteDeleteArtifactEnrichment;
             result.wait_table_lifecycle = remoteWaitTableLifecycle;
@@ -674,17 +675,21 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             self.invalidateCache();
         }
 
-        fn remoteDropIndex(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
+        fn remoteDropIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
+            _ = try remoteDropIndexStamped(ptr, alloc, table_name, index_name);
+        }
+
+        fn remoteDropIndexStamped(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !?antfly.metadata_api.CatalogMutationStamp {
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-            try self.withMetadataMutationApiClient(void, struct {
-                fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !void {
-                    try client.dropIndexWithBudget(base_uri, ctx.table_name, ctx.index_name, .{
+            defer self.invalidateCache();
+            return self.withMetadataMutationApiClient(?antfly.metadata_api.CatalogMutationStamp, struct {
+                fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !?antfly.metadata_api.CatalogMutationStamp {
+                    return client.dropIndexStampedWithBudget(base_uri, ctx.table_name, ctx.index_name, .{
                         .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
                         .io = source.io,
                     });
                 }
             }.call, .{ .table_name = table_name, .index_name = index_name });
-            self.invalidateCache();
         }
 
         fn remotePutArtifactEnrichment(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8, enrichment_json: []const u8) !void {

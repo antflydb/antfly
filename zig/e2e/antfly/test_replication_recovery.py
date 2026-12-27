@@ -16,6 +16,7 @@
 """Run document and catalog recovery workloads against both distributed engines."""
 
 import hashlib
+import json
 import os
 import time
 from pathlib import Path
@@ -144,6 +145,37 @@ def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
         assert wait_until(lambda: observe(index_path, 404), timeout_s=30), (
             cluster.debug_logs()
         )
+
+        # Exercise both the forwarding client and the internal response
+        # independently. A successful DELETE may not be delivered twice.
+        for name in ("gateway", "position"):
+            suffix = f"/indexes/{name}"
+            created = session.post(
+                data_url + suffix, json={"type": "full_text"}, timeout=30
+            )
+            assert created.status_code == 201, created.text
+            assert wait_until(
+                lambda suffix=suffix: observe(suffix, 200), timeout_s=30
+            ), cluster.debug_logs()
+            if name == "gateway":
+                deleted = session.delete(data_url + suffix, timeout=30)
+                assert deleted.status_code == 201, deleted.text
+            else:
+                owner = cluster.wait_for_metadata_work_owner()
+                deleted = requests.delete(
+                    cluster.metadata_admin_urls[owner] + "/internal/v1" + path + suffix,
+                    headers=backups.internal_service_headers(),
+                    timeout=30,
+                )
+                assert deleted.status_code == 204, deleted.text
+                stamp = json.loads(deleted.headers["X-Antfly-Catalog-Mutation-Stamp"])
+                assert stamp["metadata_group_id"] > 0
+                assert len(stamp["metadata_incarnation"]) == 32
+                assert any(stamp["metadata_incarnation"])
+                assert stamp["term"] > 0 and stamp["index"] > 0
+            assert wait_until(
+                lambda suffix=suffix: observe(suffix, 404), timeout_s=30
+            ), cluster.debug_logs()
 
         def enrichment_present():
             current = session.get(data_url, timeout=10)
