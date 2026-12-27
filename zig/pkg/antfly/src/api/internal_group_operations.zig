@@ -721,6 +721,19 @@ pub const Operations = struct {
         input: db_mod.types.BatchRequest,
         forwarding: internal_batch_forwarding.Context,
     ) Error!batch_api.BatchResult {
+        return self.routedBatchWithReceipt(alloc, request, group_id, table_name, input, forwarding, null);
+    }
+
+    pub fn routedBatchWithReceipt(
+        self: Operations,
+        alloc: std.mem.Allocator,
+        request: operation.RequestContext,
+        group_id: u64,
+        table_name: []const u8,
+        input: db_mod.types.BatchRequest,
+        forwarding: internal_batch_forwarding.Context,
+        receipt: ?*?metadata_api.CatalogRouteFence.DecisionReceipt,
+    ) Error!batch_api.BatchResult {
         if (request.batch_identity) |identity| {
             if (identity.group != group_id or identity.id == 0 or request.catalog_route_fence_json.len == 0 or
                 input.sync_level != .write or !input.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
@@ -776,6 +789,10 @@ pub const Operations = struct {
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
             parsed_fence.?.value.admission_deadline_io = request.deadline_io;
             parsed_fence.?.value.admission_cancellation = request.cancellation;
+            if (input.transaction) |txn| {
+                if (txn == .resolve and txn.resolve.status == .committed and input.sync_level == .write and
+                    txn.resolve.external_decision_owner == null) parsed_fence.?.value.admission_decision = receipt;
+            }
             break :fence .{ .catalog = parsed_fence.?.value };
         } else if (input.sql_lock != null) lock: {
             @import("antfly_local_sources").storage_pessimistic_lock_control.validateBatch(input) catch return error.InvalidArgument;

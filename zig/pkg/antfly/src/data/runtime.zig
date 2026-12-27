@@ -510,6 +510,7 @@ const DataRaftBatchRoute = struct {
     test_cold_merge_probe: if (@import("builtin").is_test) ?*bool else void = if (@import("builtin").is_test) null else {},
     row_dispatch: ?*RowDispatch = null,
     local_write: ?*LocalWriteObservation = null,
+    decision_receipt: ?*?antfly.metadata_api.CatalogRouteFence.DecisionReceipt = null,
     admission_deadline_ns: ?u64 = null,
     // Private to local maintenance. Never serialize or forward timeout authority.
     forwarded_participant_only: bool = false,
@@ -550,6 +551,12 @@ const DataRaftBatchRoute = struct {
     publication_capture_context: ?antfly.public_api.operation.RequestContext = null,
     index_owner_work: ?IndexOwnerWork = null,
     index_owner_permission: ?IndexOwnerPermission = null,
+
+    fn collectDecisionReceipt(self: *const @This(), a: std.mem.Allocator, body: []const u8) void {
+        const out = self.decision_receipt orelse return;
+        const receipt = antfly.metadata_api.CatalogRouteFence.DecisionReceipt.readResponse(a, body) orelse return;
+        out.* = receipt;
+    }
 };
 
 const DataRaftBatchForwardState = struct {
@@ -12602,6 +12609,10 @@ pub const DataServer = struct {
     fn observeRoutedDecision(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64, cancellation: antfly.db.types.CancellationToken) !u128 {
         try cancellation.check();
         const server: *DataServer = @ptrCast(@alignCast(ptr));
+        if (comptime statement_test_faults) server.requireTestDelivery("ANTFLY_TEST_DISABLE_DECISION_HANDOFF") catch |err| {
+            std.log.warn("statement test disabled decision probe", .{});
+            return err;
+        };
         var peers = StatementPeers{ .server = server, .alloc = alloc, .table = table, .fence = fence, .deadline = deadline, .cancellation = cancellation };
         defer peers.deinit();
         const group = fence.route.group_id;
@@ -12616,6 +12627,10 @@ pub const DataServer = struct {
     fn submitRoutedDecision(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64, cancellation: antfly.db.types.CancellationToken) !u128 {
         try cancellation.check();
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (comptime statement_test_faults) self.requireTestDelivery("ANTFLY_TEST_DISABLE_DECISION_HANDOFF") catch |err| {
+            std.log.warn("statement test disabled decision handoff", .{});
+            return err;
+        };
         const group = fence.route.group_id;
         const observed = try self.observeControlRouteOwner(group, .{ .deadline_ns = deadline });
         if (observed.local) return submitCommittedDecision(ptr, alloc, table, fence, id, version, groups, deadline, cancellation);
@@ -12875,18 +12890,20 @@ pub const DataServer = struct {
 
         // Only the final, linearizable participant read can bind the
         // projection barrier. The earlier admission sample is merely a hint.
-        confirmed_root: ?u128 = null,
+        confirmed: ?ParticipantOwner = null,
 
         pub fn readCurrent(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
             const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer timer.end(.terminal_confirmation_ns);
             const current = try readStatementParticipantOwner(self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation);
-            self.confirmed_root = current.root;
+            self.confirmed = current;
             return current.participant;
         }
 
-        fn replay(self: *const @This()) !StatementAdmission {
-            return .{ .replayed = self.confirmed_root orelse return error.ReadUnavailable };
+        fn replay(self: *const @This(), route: DataRaftBatchRoute, req: antfly.db.types.BatchRequest) !StatementAdmission {
+            const current = self.confirmed orelse return error.ReadUnavailable;
+            confirmDecisionReceipt(route.decision_receipt, self.fence, req, &current.participant);
+            return .{ .replayed = current.root };
         }
 
         fn deinit(self: *@This()) void {
@@ -13143,6 +13160,32 @@ pub const DataServer = struct {
     // the proven decision across release of the acquisition leases.
     const StatementAdmission = union(enum) { proposal: StatementWrite, replayed: u128 };
 
+    // Output belongs to this synchronous resolve only. The applied plan
+    // and a confirmed terminal replay carry the same coordinator clock.
+    // Never fill it on prepare, on a follower, or on proposal acceptance.
+    fn confirmDecisionReceipt(
+        slot: ?*?antfly.metadata_api.CatalogRouteFence.DecisionReceipt,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        req: antfly.db.types.BatchRequest,
+        proof: anytype,
+    ) void {
+        const out = slot orelse return;
+        const txn = req.transaction orelse return;
+        if (req.sync_level != .write or txn != .resolve or txn.resolve.status != .committed or
+            proof.ordinal != 0 or proof.timestamp != txn.resolve.commit_version or proof.count > proof.groups.len) return;
+        if (comptime @hasField(@TypeOf(proof.*), "id")) {
+            if (!std.meta.eql(txn.resolve.txn_id, proof.id)) return;
+        } else if (proof.phase != .committed) return;
+        const logical: ?[16]u8 = proof.logical;
+        out.* = antfly.metadata_api.CatalogRouteFence.DecisionReceipt.fromCommitted(
+            fence,
+            txn.resolve.txn_id,
+            proof.timestamp,
+            proof.groups[0..proof.count],
+            logical orelse return,
+        );
+    }
+
     // No mutation has been submitted while sampling the owner and its peers.
     fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !StatementAdmission {
         // Charge each attempt, including a stale prefix or a terminal
@@ -13188,7 +13231,9 @@ pub const DataServer = struct {
             var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation };
             defer peers.deinit();
             const ordered = @import("statement_entry.zig");
-            if (try ordered.confirmReplay(alloc, table_name, group_id, req, held, null, &peers)) return peers.replay();
+            if (try ordered.confirmReplay(alloc, table_name, group_id, req, held, null, &peers)) {
+                return peers.replay(route, req);
+            }
             var decisions = DecisionReader{ .peers = &peers, .roster = &held, .id = id };
             if (txn == .resolve) {
                 const timer = WorkerTimer.begin();
@@ -13213,7 +13258,7 @@ pub const DataServer = struct {
                 const purge = try @import("statement_entry.zig").Purge.collect(id, group_id, held, cutoff, &peers);
                 sample.decision = .{ .id = id, .timestamp = held.timestamp, .groups = held.groups, .count = held.count, .ordinal = held.ordinal, .purge = purge };
             } else if (txn == .acknowledge or txn == .acknowledge_many) {
-                sample.decision = try ordered.DecisionPlan.completionOrReplay(alloc, table_name, group_id, req, held, &decisions, &peers) orelse return peers.replay();
+                sample.decision = try ordered.DecisionPlan.completionOrReplay(alloc, table_name, group_id, req, held, &decisions, &peers) orelse return peers.replay(route, req);
             }
             // Peer reads may span idle closes on this leader. Refresh the
             // local proof after fanout, retaining votes only for the same
@@ -13240,7 +13285,9 @@ pub const DataServer = struct {
                     const observed = refreshed.participant orelse return error.ReadUnavailable;
                     // Recovery may have won the race while we read the other
                     // participants. Discard the plan even if proof fails.
-                    if (try ordered.confirmReplay(alloc, table_name, group_id, req, observed, &sample.decision.?, &peers)) return peers.replay();
+                    if (try ordered.confirmReplay(alloc, table_name, group_id, req, observed, &sample.decision.?, &peers)) {
+                        return peers.replay(route, req);
+                    }
                     return error.ReadUnavailable;
                 }
                 try sample.refreshDecision(refreshed, group_id, barrier, probe_deadline);
@@ -31214,13 +31261,16 @@ pub const DataServer = struct {
         self: *DataServer,
         mounted: *@import("quepaxa_table.zig").TableHost,
         alloc: std.mem.Allocator,
-        fence: antfly.metadata_api.CatalogRouteFence,
+        admitted_fence: antfly.metadata_api.CatalogRouteFence,
         table: []const u8,
         incoming: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
         id: ?u128,
         authority: MountedAdmission,
     ) !void {
+        var fence = admitted_fence;
+        const decision_receipt = fence.admission_decision;
+        fence.admission_decision = null;
         var req = incoming;
         req.seed_report = null;
         if (req.transaction) |txn| {
@@ -31265,6 +31315,7 @@ pub const DataServer = struct {
             };
             const admission = self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
                 .discovery = .catalog,
+                .decision_receipt = decision_receipt,
                 .visibility_cancellation = cancellation,
                 .write_route_fence = candidate,
                 .allow_remote_forward = false,
@@ -31332,6 +31383,7 @@ pub const DataServer = struct {
             if (req.transaction == null) {
                 self.statement_closes.changed(table);
             } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
+                if (input.decision) |*decision| confirmDecisionReceipt(decision_receipt, candidate, req, decision);
                 const logical = if (input.decision) |*decision| decision.logical else null;
                 if (logical) |commit| self.statement_closes.committed(table, commit) else self.statement_closes.changed(table);
             }
@@ -31492,12 +31544,15 @@ pub const DataServer = struct {
     fn proposeRoutedRaftBatch(
         self: *DataServer,
         alloc: std.mem.Allocator,
-        fence: antfly.metadata_api.CatalogRouteFence,
+        admitted_fence: antfly.metadata_api.CatalogRouteFence,
         table_name: []const u8,
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
         local_work: ?RaftLocalWork,
     ) !void {
+        var fence = admitted_fence;
+        const decision_receipt = fence.admission_decision;
+        fence.admission_decision = null;
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
         const deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
@@ -31516,6 +31571,7 @@ pub const DataServer = struct {
         self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, wire, .{
             .admission_deadline_ns = deadline,
             .row_dispatch = if (fresh_rows) &dispatch else null,
+            .decision_receipt = decision_receipt,
             .discovery = .catalog,
             .required_local_work = local_work,
             .allow_remote_forward = local_work == null,
@@ -32327,10 +32383,12 @@ pub const DataServer = struct {
             break :blk deadline -| now;
         } else dataRaftForwardedLeaderWaitNs(forwarding);
         if (remaining == 0) return error.DeadlineExceeded;
-        const write_route_fence: ?antfly.metadata_api.CatalogRouteFence = switch (authority) {
+        var write_route_fence: ?antfly.metadata_api.CatalogRouteFence = switch (authority) {
             .catalog => |fence| fence,
             .transaction, .split_replication, .merge_replication, .relational_topology => null,
         };
+        const decision_receipt = if (write_route_fence) |fence| fence.admission_decision else null;
+        if (write_route_fence) |*fence| fence.admission_decision = null;
         if (write_route_fence) |fence| if (fence.route.execution == .native_local) {
             if (fence.route.group_id != group_id) return error.TopologyChanged;
             try batchGroupRoutedWithCancellation(ptr, alloc, fence, table_name, req, cancellation_token);
@@ -32360,6 +32418,7 @@ pub const DataServer = struct {
                 .cancellation = if (cancellation_token.ptr != null) &cancellation else null,
                 .visibility_cancellation = cancellation_token,
                 .write_route_fence = write_route_fence,
+                .decision_receipt = decision_receipt,
             },
             leader_wait_ns,
         ) catch |err| {
@@ -35914,6 +35973,9 @@ pub const DataServer = struct {
                     };
                     if (route.local_write) |observed| observed.result = result;
                     _ = try result.requireSuccess();
+                    if (stamped) |*write| if (write.decision) |*decision| {
+                        confirmDecisionReceipt(route.decision_receipt, proposal_fence.?, proposal_req, decision);
+                    };
                     self.reachDataRequestLifecycle(.{
                         .phase = .apply_confirmed,
                         .sql_lock_command = if (proposal_req.sql_lock) |*command| command else null,
@@ -36074,6 +36136,7 @@ pub const DataServer = struct {
                                         .terminal => return err,
                                     }
                                 };
+                                route.collectDecisionReceipt(alloc, response.body);
                                 reportForwardedSeedOutcomes(alloc, incoming_req.seed_report, response.body);
                                 response.deinit(alloc);
                                 self.reachDataRequestLifecycle(.{
@@ -36502,6 +36565,7 @@ pub const DataServer = struct {
                 .terminal => return err,
             }
         };
+        route.collectDecisionReceipt(alloc, response.body);
         reportForwardedSeedOutcomes(alloc, req.seed_report, response.body);
         response.deinit(alloc);
         self.reachDataRequestLifecycle(.{

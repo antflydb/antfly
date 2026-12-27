@@ -142,6 +142,69 @@ pub const CatalogRouteFence = struct {
     admission_deadline_ns: ?u64 = null,
     admission_deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow = null,
     admission_cancellation: CancellationToken = .none,
+    /// Synchronous return slot. Like the deadline and cancellation above
+    /// this never enters a replicated entry, cached route or wire fence.
+    admission_decision: ?*?DecisionReceipt = null,
+
+    /// Evidence returned by the coordinator AFTER successful application.
+    /// Bind the logical instant to the same ordered participant set as the
+    /// durable decision. This is an identity check on a trusted control
+    /// reply, not a grant to deliver, skip delivery, or authorize a read.
+    pub const DecisionReceipt = struct {
+        logical_hex: [32]u8,
+        identity_hex: [64]u8,
+
+        /// The resolve RPC carries a receipt alone. A forwarded group batch
+        /// can carry the same receipt alongside its ordinary counts. Older
+        /// owners omit the field. No optional parse can turn an applied
+        /// decision into a transport failure.
+        pub fn readResponse(a: std.mem.Allocator, bytes: []const u8) ?@This() {
+            if (bytes.len == 0 or bytes.len > 1024) return null;
+            const Reply = struct { decision_receipt: DecisionReceipt };
+            const decoded = std.json.parseFromSlice(Reply, a, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+            defer decoded.deinit();
+            return decoded.value.decision_receipt;
+        }
+
+        pub fn fromCommitted(
+            fence: CatalogRouteFence,
+            id: [16]u8,
+            version: u64,
+            groups: []const u64,
+            logical: [16]u8,
+        ) ?@This() {
+            const timeline = fence.statement_timeline orelse return null;
+            const value = std.mem.readInt(u128, &logical, .big);
+            if (value == 0 or value == std.math.maxInt(u128) or version == 0 or
+                groups.len == 0 or groups.len > 64 or groups[0] != fence.route.group_id)
+                return null;
+            var h = std.crypto.hash.Blake3.init(.{});
+            h.update("antfly/committed-statement-receipt/v1");
+            h.update(&timeline.lineage);
+            h.update(&id);
+            h.update(&logical);
+            var bytes: [8]u8 = undefined;
+            for ([_]u64{ fence.table_id, version }) |part| {
+                std.mem.writeInt(u64, &bytes, part, .big);
+                h.update(&bytes);
+            }
+            for (groups) |group| {
+                std.mem.writeInt(u64, &bytes, group, .big);
+                h.update(&bytes);
+            }
+            var digest: [32]u8 = undefined;
+            h.final(&digest);
+            return .{ .logical_hex = std.fmt.bytesToHex(logical, .lower), .identity_hex = std.fmt.bytesToHex(digest, .lower) };
+        }
+
+        pub fn instant(self: @This(), fence: CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64) ?u128 {
+            var logical: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&logical, &self.logical_hex) catch return null;
+            const expected = fromCommitted(fence, id, version, groups, logical) orelse return null;
+            if (!std.meta.eql(expected, self)) return null;
+            return std.mem.readInt(u128, &logical, .big);
+        }
+    };
 
     // Version one recipients reject this before dispatch. Ordinary routed
     // operations retain their existing wire version throughout an upgrade.

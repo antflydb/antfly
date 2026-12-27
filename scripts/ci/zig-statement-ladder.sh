@@ -30,7 +30,8 @@ for key in "${!ANTFLY_EXPERIMENT_@}" "${!ANTFLY_BENCH_@}" "${!ANTFLY_STATEMENT_@
     "${!ANTFLY_HOURLY_@}" "${!ANTFLY_COMPARISON_@}"; do
     unset "$key"
 done
-unset ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
+unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
+    ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_LOG_FLIGHT_RECORDER ANTFLY_SLOW_OPERATION_MS ANTFLY_READER_PERIOD_MS
 targets=(statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
@@ -472,7 +473,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
 [[ "$stage" != isolation ]] || exit 0
 # Require read-your-writes from a durable proposal through live rotations
 # and after losing the process before delivery. Never replay the mutation.
-for phase in live restart restart-visible restart-indexed restart-coalesced; do
+for phase in live live-inline restart restart-visible restart-indexed restart-coalesced; do
     ANTFLY_COMPARISON_ARM=fresh run_case "test_hourly_decision_floor[$phase]" "proposal-$phase" test_hourly_comparison
 done
 # Exercise idle ranges and confirm ordinary seed and rotation decisions

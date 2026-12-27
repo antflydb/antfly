@@ -25193,6 +25193,7 @@ pub const ProvisionedTableWriteSource = struct {
                 };
                 fence.admission_deadline_ns = budget.deadline_ns;
                 fence.admission_deadline_io = budget.io;
+                fence.admission_decision = request.decision_receipt;
                 fence.admission_cancellation = cancellation;
                 try batcher.batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
             } else {

@@ -125,6 +125,7 @@ pub const TxnPrepareRequest = struct {
 pub const TxnResolveRequest = contract.TxnResolveRequest;
 
 const StatementFence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
+pub const DecisionReceipt = StatementFence.DecisionReceipt;
 const StatementInstallAck = @import("../metadata/storage/statement_activation.zig").Ack;
 
 const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
@@ -654,6 +655,47 @@ test "retained read client search cohort binds participant readback to transacti
     try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
     try std.testing.expectEqual(5, proof_calls);
     try std.testing.expectEqual(@as(u128, 124), floor.?.instant);
+
+    // A confirmed coordinator reply survives a dropped handoff AND
+    // unavailable observations. Neither failure authorizes async delivery.
+    floor = null;
+    options.external_deadline_ns = null;
+    options.decision_handoff.?.submit = Handoff.lose;
+    var logical: [16]u8 = undefined;
+    std.mem.writeInt(u128, &logical, 125, .big);
+    const committed = DecisionReceipt.fromCommitted(req.fence, @splat(255), 42, &.{ 6, 9 }, logical).?;
+    const payload = try std.json.Stringify.valueAlloc(a, .{ .decision_receipt = committed }, .{});
+    defer a.free(payload);
+    const response_ack = DecisionReceipt.readResponse(a, payload).?;
+    try std.testing.expect(DecisionReceipt.readResponse(a, "{}") == null);
+    try std.testing.expect(DecisionReceipt.readResponse(a, "invalid") == null);
+    const forwarded = try std.json.Stringify.valueAlloc(a, .{
+        .inserted = 0,
+        .deleted = 0,
+        .transformed = 0,
+        .decision_receipt = committed,
+    }, .{});
+    defer a.free(forwarded);
+    try std.testing.expectEqualDeep(response_ack, DecisionReceipt.readResponse(a, forwarded).?);
+    var invalid = response_ack;
+    invalid.logical_hex[0] = 'x';
+    bindDecisionReceipt(options, &participants, @splat(255), 42, invalid);
+    try std.testing.expect(floor == null);
+    bindDecisionReceipt(options, &participants, @splat(255), 43, response_ack);
+    bindDecisionReceipt(options, &participants, @splat(254), 42, response_ack);
+    bindDecisionReceipt(options, participants[0..1], @splat(255), 42, response_ack);
+    var wrong = participants;
+    wrong[1].group_id = 10;
+    bindDecisionReceipt(options, &wrong, @splat(255), 42, response_ack);
+    wrong = participants;
+    wrong[0].route_fence.?.statement_timeline = try Timeline.derive(incarnation, 3, 2);
+    bindDecisionReceipt(options, &wrong, @splat(255), 42, response_ack);
+    try std.testing.expect(floor == null);
+    bindDecisionReceipt(options, &participants, @splat(255), 42, response_ack);
+    try std.testing.expectEqual(@as(u128, 125), floor.?.instant);
+    try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
+    try std.testing.expectEqual(6, proof_calls);
+    try std.testing.expectEqual(@as(u128, 125), floor.?.instant);
     try std.testing.expectError(error.InvalidParticipantResponse, accepted.decode(bytes));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 5, "docs", bytes, deadline));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "other", bytes, deadline));
@@ -1595,23 +1637,18 @@ pub const HostedParticipantWorker = struct {
                 // ambiguous, the coordinator probes the same transaction ID
                 // before deciding whether abort is still legal.
                 var request_cancellation = http_common.RequestCancellation.fromToken(operation_cancellation);
-                var response = if (deadline_ns) |deadline|
-                    client.fetchGroupTxnResolveWithControlAndTimeout(
-                        remote.base_uri,
-                        group_id,
-                        table_name,
-                        body,
-                        try remainingDeadlineTimeoutMs(deadline),
-                        &request_cancellation,
-                    ) catch |err| try self.recoverRemoteDecision(false, alloc, group_id, table_name, req, remote.node_id, body, deadline, &request_cancellation, err)
+                var response = client.fetchGroupTxnResolveReceipt(
+                    remote.base_uri,
+                    group_id,
+                    table_name,
+                    body,
+                    if (deadline_ns) |deadline| try remainingDeadlineTimeoutMs(deadline) else null,
+                    if (deadline_ns != null or operation_cancellation.ptr != null) &request_cancellation else null,
+                    req.decision_receipt,
+                ) catch |err| if (deadline_ns) |deadline|
+                    try self.recoverRemoteDecision(false, alloc, group_id, table_name, req, remote.node_id, body, deadline, &request_cancellation, err)
                 else
-                    try client.fetchGroupTxnResolveWithControl(
-                        remote.base_uri,
-                        group_id,
-                        table_name,
-                        body,
-                        if (operation_cancellation.ptr != null) &request_cancellation else null,
-                    );
+                    return err;
                 response.deinit(alloc);
             },
         }
@@ -1715,7 +1752,7 @@ pub const HostedParticipantWorker = struct {
             return (if (status)
                 client.fetchGroupTxnStatusWithTimeout(uri, group_id, table_name, body, remaining)
             else
-                client.fetchGroupTxnResolveWithControlAndTimeout(uri, group_id, table_name, body, remaining, cancellation)) catch |err| {
+                client.fetchGroupTxnResolveReceipt(uri, group_id, table_name, body, remaining, cancellation, req.decision_receipt)) catch |err| {
                 if (decisionRouteUnavailable(err)) continue;
                 // A negative reply describes only this delivery. The original
                 // voter may have committed before losing its connection.
@@ -4589,12 +4626,19 @@ fn executeMultiTableCommitOnce(
         !special_routes and !resume_committed and worker.owned_prepare == null and
         !options.retain_terminal and !options.report_post_commit_failure and worker.vtable.resolve_group_until != null and
         (sync_level == .full_index or sync_level == .enrichments or sync_level == .full_text);
+    var confirmed: ?DecisionReceipt = null;
     if (participants.items.len > 0) {
         // Even proposal-only callers need one durable decision before
         // another participant can learn the outcome.
         const participant = participants.items[0];
         const coordinator_sync_level: db_mod.types.SyncLevel = if (sync_level == .propose or defer_visibility) .write else sync_level;
-        const decision = participant.commitRequest(txn_id, commit_version, coordinator_sync_level, resume_committed);
+        var decision = participant.commitRequest(txn_id, commit_version, coordinator_sync_level, resume_committed);
+        if (native_timeline and !special_routes and !resume_committed and eligibleDecisionHandoff(options, participants.items.len, sync_level)) {
+            // Keep the output on synchronous, identical decision recovery too.
+            // A retry must never inherit the previous attempt's floor.
+            options.completion_context.batch_decision.?.* = null;
+            decision.decision_receipt = &confirmed;
+        }
         var submission = decision;
         submission.admission_deadline_ns = terminalDeadline(options);
         // Expiry proves non-submission only before calling the worker. A
@@ -4712,6 +4756,7 @@ fn executeMultiTableCommitOnce(
         // commits, all remaining retries are commit-only and must never enter
         // the abort cleanup path.
         abort_on_error = false;
+        if (confirmed) |receipt| bindDecisionReceipt(options, participants.items, txn_id, commit_version, receipt);
     }
 
     timing.lap("decision", participants.items.len);
@@ -7964,6 +8009,17 @@ const AbortFollowerFanoutTask = struct {
     }
 };
 
+fn bindDecisionReceipt(options: ExecuteOptions, participants: []const ParticipantTxn, id: [16]u8, version: u64, ack: DecisionReceipt) void {
+    const output = options.completion_context.batch_decision orelse return;
+    if (participants.len == 0 or participants.len > 64) return;
+    const fence = participants[0].route_fence orelse return;
+    const timeline = fence.statement_timeline orelse return;
+    var groups: [64]u64 = undefined;
+    for (participants, 0..) |part, i| groups[i] = part.group_id;
+    const instant = ack.instant(fence, id, version, groups[0..participants.len]) orelse return;
+    output.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
+}
+
 fn eligibleDecisionHandoff(options: ExecuteOptions, count: usize, level: db_mod.types.SyncLevel) bool {
     return level == .propose and !options.retain_terminal and !options.report_post_commit_failure and
         count >= 2 and count <= 64 and options.decision_handoff != null and options.completion_context.batch_decision != null;
@@ -7987,9 +8043,17 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     // Verification establishes the floor even if the caller lost time
     // after the acknowledgement. A late proof cannot defer delivery.
     if (accepted) |instant| {
+        if (instant == 0 or instant == std.math.maxInt(u128)) return false;
+        if (receipt.*) |confirmed| {
+            if (confirmed.table_id != fence.table_id or !std.meta.eql(confirmed.lineage, timeline.lineage) or
+                confirmed.instant != instant) return false;
+        }
         receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
         return platform_time.monotonicNs() < deadline;
     }
+    // The commit acknowledgement proves the floor, not a recovery
+    // reservation. Finish delivery inline without another leader probe.
+    if (receipt.* != null) return false;
 
     // A lost reply or saturated recovery lane says nothing about the
     // logical instant. Recover only that fact from the coordinator before

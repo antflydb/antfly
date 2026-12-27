@@ -5395,6 +5395,21 @@ pub const ApiHttpClient = struct {
         return try fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_resolve_suffix, body, null, cancellation);
     }
 
+    /// Collect an applied coordinator receipt while the underlying response
+    /// is still owned. A missing receipt falls back to the ordinary probe.
+    pub fn fetchGroupTxnResolveReceipt(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+        out: ?*?txn_contract.DecisionReceipt,
+    ) !EmptyResponse {
+        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_resolve_suffix, body, timeout_ms, cancellation, false, out);
+    }
+
     pub fn fetchGroupTxnResolveWithControlAndTimeout(
         self: *ApiHttpClient,
         base_uri: []const u8,
@@ -5429,7 +5444,7 @@ pub const ApiHttpClient = struct {
         cancellation: ?*const http_common.RequestCancellation,
     ) !EmptyResponse {
         // Only a definite capability miss permits the idempotent single-ACK path.
-        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, timeout_ms, cancellation, true);
+        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, timeout_ms, cancellation, true, null);
     }
 
     pub fn fetchGroupPublicationCapture(self: *ApiHttpClient, base_uri: []const u8, group: u64, table_name: []const u8, request: @import("logical_replication_capture_worker.zig").Capture.Request, timeout_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("logical_replication_capture_worker.zig").Receipt {
@@ -5943,7 +5958,7 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
     ) !EmptyResponse {
-        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, suffix_name, body, timeout_ms, cancellation, false);
+        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, suffix_name, body, timeout_ms, cancellation, false, null);
     }
 
     fn fetchInternalPostEmptyWithCapabilities(
@@ -5956,6 +5971,7 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
         unsupported_route: bool,
+        decision: ?*?txn_contract.DecisionReceipt,
     ) !EmptyResponse {
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
@@ -6004,7 +6020,12 @@ pub const ApiHttpClient = struct {
             if (resp.status == 503 and std.mem.eql(u8, resp.body, "storage read temporarily unavailable")) return error.StorageReadTemporarilyUnavailable;
         }
         switch (resp.status) {
-            200 => return .{},
+            200 => {
+                if (decision) |out| if (txn_contract.DecisionReceipt.readResponse(self.alloc, resp.body)) |receipt| {
+                    out.* = receipt;
+                };
+                return .{};
+            },
             202 => {
                 if (std.mem.eql(u8, resp.body, "committed_repair_required"))
                     return error.EnrichmentWorkerFailed;
@@ -9420,9 +9441,28 @@ fn consumerTests() type {
                 }
             };
 
-            var executor = CompletionExecutor{ .body = "committed_visibility_pending" };
-            var client = ApiHttpClient.init(std.testing.allocator, executor.executor());
+            const a = std.testing.allocator;
+            const proof = txn_contract.DecisionReceipt{ .logical_hex = @splat('1'), .identity_hex = @splat('2') };
+            const reply = try std.json.Stringify.valueAlloc(a, .{ .decision_receipt = proof }, .{});
+            defer a.free(reply);
+            var executor = CompletionExecutor{ .status = 200, .body = reply };
+            var client = ApiHttpClient.init(a, executor.executor());
             var cancellation = http_common.RequestCancellation{};
+            var receipt: ?txn_contract.DecisionReceipt = null;
+            // The transport frees its response immediately, including on a
+            // successful recovery via another voter.
+            _ = try client.fetchGroupTxnResolveReceipt("http://127.0.0.1:1", 7, "docs", "{}", null, &cancellation, &receipt);
+            try std.testing.expectEqualDeep(proof, receipt.?);
+            receipt = null;
+            executor.expected_timeout_ms = 100;
+            executor.body = "{}";
+            _ = try client.fetchGroupTxnResolveReceipt("http://127.0.0.1:1", 7, "docs", "{}", 100, &cancellation, &receipt);
+            try std.testing.expect(receipt == null);
+            executor.body = reply;
+            executor.unknown = true;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupTxnResolveReceipt("http://127.0.0.1:1", 7, "docs", "{}", 100, &cancellation, &receipt));
+            try std.testing.expect(receipt == null);
+            executor = .{ .body = "committed_visibility_pending" };
             try std.testing.expectError(
                 error.CommitVisibilityNotSatisfied,
                 client.fetchGroupTxnResolveWithControl("http://127.0.0.1:1", 7, "docs", "{}", &cancellation),

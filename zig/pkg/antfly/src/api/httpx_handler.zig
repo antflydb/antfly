@@ -7104,13 +7104,15 @@ pub const AntflyApiHandler = struct {
             .id = key.id,
             .windowed_incarnation = if (windowed_scope) |scope| scope.incarnation else null,
         };
-        const result = self.internalGroupOperations().routedBatch(
+        var decision_receipt: ?metadata_api.CatalogRouteFence.DecisionReceipt = null;
+        const result = self.internalGroupOperations().routedBatchWithReceipt(
             ctx.allocator,
             request,
             params.group_id,
             params.table_name,
             routed_req,
             forwarding_context,
+            &decision_receipt,
         ) catch |err| return switch (err) {
             error.RetainedEffectsFull => retainedPressureResponse(ctx, true),
             error.HistoryFull => historyPressureResponse(ctx),
@@ -7171,6 +7173,12 @@ pub const AntflyApiHandler = struct {
             else => internalBatchFailureResponse(ctx, err),
         };
         _ = ctx.status(201);
+        if (decision_receipt) |confirmed| return ctx.json(.{
+            .inserted = result.inserted,
+            .deleted = result.deleted,
+            .transformed = result.transformed,
+            .decision_receipt = confirmed,
+        });
         if (seed_collector.json != null) {
             const counts = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .inserted = result.inserted, .deleted = result.deleted, .transformed = result.transformed }, .{});
             const relayed = try seed_collector.spliceAlloc(ctx.allocator, counts);
@@ -7308,13 +7316,17 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid transaction request");
-        const input = distributed_txn.parseTxnResolveRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid transaction request");
+        var input = distributed_txn.parseTxnResolveRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid transaction request");
         if (input.route_fence) |fence| if (fence.route.execution == .native_local) {
             self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
             if (input.external_decision_owner == null) return textResponse(ctx, 403, "external decision authority required");
         };
+        var receipt: ?distributed_txn.DecisionReceipt = null;
+        if (input.status == .committed and input.sync_level == .write and input.external_decision_owner == null)
+            input.decision_receipt = &receipt;
         self.internalGroupOperations().txnResolve(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return internalTxnErrorResponse(ctx, err, .resolve);
+        if (receipt) |confirmed| return ctx.json(.{ .decision_receipt = confirmed });
         return ctx.json(struct {}{});
     }
 

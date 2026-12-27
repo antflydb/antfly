@@ -4250,12 +4250,27 @@ def test_hourly_comparison(stateful_api):
 )
 @pytest.mark.parametrize(
     "crash",
-    [None, "propose", "write", "full_index", "coalesced"],
-    ids=["live", "restart", "restart-visible", "restart-indexed", "restart-coalesced"],
+    [None, "inline", "propose", "write", "full_index", "coalesced"],
+    ids=[
+        "live",
+        "live-inline",
+        "restart",
+        "restart-visible",
+        "restart-indexed",
+        "restart-coalesced",
+    ],
 )
 def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     """One proposal, one minimum read. Never retry an acknowledged mutation."""
     marker = tmp_path / "hold-decision-delivery"
+    inline = crash == "inline"
+    if inline:
+        if os.getenv("ANTFLY_HOURLY_RETIREMENT") != "1":
+            pytest.skip("requires statement terminal tracing")
+        # Refuse both the recovery reservation and a second proof RPC.
+        # Only the in-band coordinator acknowledgment can supply the floor.
+        monkeypatch.setenv("ANTFLY_TEST_DISABLE_DECISION_HANDOFF", str(marker))
+        crash = None
     if crash:
         if os.getenv("ANTFLY_HOURLY_RETIREMENT") != "1":
             pytest.skip("requires statement terminal tracing")
@@ -4288,15 +4303,19 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     query = hourly_query(hours, "h", 0, False, False)
     initial_groups = fresh_roster(api.s.post(url, json=query, timeout=10), 4)
 
-    if crash:
+    if crash or inline:
         marker.touch()
         offset = api._server.data_log_path.stat().st_size
     docs = hourly_documents(hours, prefixes, range(96), 0)
     level = "full_index" if crash == "coalesced" else (crash or "propose")
     result = api.batch_write(name, inserts=docs, sync_level=level)
-    assert result["status"] == (
-        "committed_pending" if level == "propose" else "committed"
-    ), result
+    if level == "propose" and crash:
+        # The restart must interrupt a real outstanding delivery.
+        assert result["status"] == "committed_pending", result
+    elif level != "propose" or inline:
+        assert result["status"] == "committed", result
+    else:
+        assert result["status"] in ("committed", "committed_pending"), result
     if level == "propose":
         token = result["revision_token"]
     else:
@@ -4380,7 +4399,10 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         receipt = api.batch_write(name, inserts=docs, sync_level="propose")
         acknowledged = time.monotonic_ns()
         proposals[(acknowledged - started + 999999) // 1000000] += 1
-        assert receipt["status"] in ("committed", "committed_pending"), receipt
+        if inline:
+            assert receipt["status"] == "committed", (shift, receipt)
+        else:
+            assert receipt["status"] in ("committed", "committed_pending"), receipt
         assert "revision_token" in receipt, (shift, receipt)
         floor = receipt["revision_token"]
         assert floor.startswith("rev3_") and floor not in seen
@@ -4411,6 +4433,13 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         f"minimum_read_p99_ms={percentile_99_ms(floors)}",
         flush=True,
     )
+    if inline:
+        with api._server.data_log_path.open("rb") as trace:
+            trace.seek(offset)
+            evidence = trace.read()
+        assert b"statement test disabled decision handoff" in evidence
+        assert b"statement test disabled decision probe" not in evidence
+        assert evidence.count(b" event=commit") == len(seen)
     if os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
         require_retirement(api, len(seen))
 
