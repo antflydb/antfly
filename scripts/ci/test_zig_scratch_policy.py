@@ -6658,6 +6658,43 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             publication.index(check), publication.index("meta.aggregation_results=")
         )
 
+    def test_agent_tree_roots_admit_and_recheck_the_graph_producers(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        flow = function_flow(server, "probeRetrievalIncomingEdges")
+        dispatch = flow.index("distributed_graph.probeIncomingEdgesForKeysWithOptions(")
+        for required in (
+            "hasEffectiveRowFilter(",
+            "self.requireContextIndexQueryRead(",
+            "audience=selector.recorded_context_audience;",
+            "scoped.coordinator_release=release.checkpoint();",
+            "scoped.artifact_source=",
+        ):
+            self.assertIn(required, flow[:dispatch])
+        self.assertEqual(flow[dispatch:].count("trygrant.revalidate();"), 2)
+        for source in (server, (api / "httpx_handler.zig").read_text()):
+            probe = function_flow(source, "probeIncomingEdges")
+            self.assertIn("keys,catalog_identity,", probe)
+        storage = ROOT / "antfly-embedded/src/storage"
+        for path, function in (
+            (api / "table_reads.zig", "graphHydrateOnPreparedDb"),
+            (storage / "query.zig", "executeStorageKernelGraphHydrate"),
+        ):
+            transport = function_flow(path.read_text(), function)
+            incoming = transport.split(
+                "graphHasIncomingEdgesForInternalReadBoundedAt("
+            )[1]
+            self.assertIn("req.recorded_context_audience", incoming.split("else")[0])
+        owner = function_flow(
+            (storage / "db/db.zig").read_text(),
+            "graphHasIncomingEdgesForInternalReadBoundedAt",
+        )
+        guard = owner.index("tryself.requireRecordedContextAudience(")
+        self.assertLess(
+            owner.index("tryself.lockApplySharedForPortableRuntime();"), guard
+        )
+        self.assertLess(guard, owner.index(".hasIncomingEdgesManyAllocBoundedAt("))
+
     def test_graph_workers_revalidate_before_consuming_results(self):
         source = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
         for method, dispatch in (
@@ -6749,6 +6786,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     ("http_server.zig", "authorizeProjection"): 1,
                     # Authorization selector only, never executed.
                     ("http_server.zig", "resolveQueryKind"): 1,
+                    ("http_server.zig", "probeRetrievalIncomingEdges"): 1,
                     (
                         "http_server.zig",
                         "encodeForeignPublicTableQueryResponseAlloc",

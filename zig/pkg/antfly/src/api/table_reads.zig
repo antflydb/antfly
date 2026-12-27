@@ -11167,6 +11167,7 @@ fn graphHydrateOnPreparedDb(
             req.identity_read_generation,
             req.incoming_ttl_now_ns,
             @min(req.incoming_max_scanned_rows, graph_pattern_mod.default_max_explored_edges),
+            req.recorded_context_audience,
         )
     else
         null;

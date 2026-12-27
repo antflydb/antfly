@@ -435,7 +435,7 @@ pub const VTable = struct {
     beginRawGraphReadLease: *const fn (self: *DB) Outcome(@import("raw_graph_read_lease.zig").Handle),
     beginQueryReadLease: *const fn (self: *DB) Outcome(DB.QueryReadLease.Protocol.Handle),
     searchRequestAtCurrentIdentityGeneration: *const fn (self: *DB, req: types.SearchRequest) Outcome(types.SearchRequest),
-    graphHasIncomingEdgesForInternalReadBoundedAt: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize) Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult),
+    graphHasIncomingEdgesForInternalReadBoundedAt: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize, audience: ?types.RecordedContextAudience) Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult),
     catchUpPendingDerivedReplayWithProgress: *const fn (*DB, *anyopaque, db.ReplayProgressHook, @import("named_callback.zig").Dispatch) Outcome(void),
     captureRelationalStatementSnapshot: *const fn (self: *DB) Outcome(session_contract.Statement),
     beginRelationalRows: *const fn (self: *DB, alloc: std.mem.Allocator, request: @import("read_reader_values.zig").Request) Outcome(session_contract.Handle),

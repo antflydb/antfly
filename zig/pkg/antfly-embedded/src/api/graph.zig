@@ -222,6 +222,23 @@ pub const GraphHydrateRequest = struct {
     execution_deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
 
+    /// A context audience admits either a document projection or a pinned
+    /// reverse existence probe. Neither can grant the other or metric reads.
+    pub fn validateRecordedAudience(self: GraphHydrateRequest) !void {
+        const audience = self.recorded_context_audience orelse return;
+        try audience.validate();
+        if (self.legacy_wire_request or self.metric_reads.len != 0 or self.metric_index_name.len != 0)
+            return error.InvalidQueryRequest;
+        if (self.incoming_index_name.len == 0) {
+            if (!self.include_hits) return error.InvalidQueryRequest;
+            return;
+        }
+        if (self.include_hits or self.include_stored or self.fields.len != 0 or
+            self.filter_query_json.len != 0 or self.exclusion_query_json.len != 0 or
+            self.resolved_doc_filter != null or !self.incoming_index_identity.valid())
+            return error.InvalidQueryRequest;
+    }
+
     pub fn deinit(self: *GraphHydrateRequest, alloc: std.mem.Allocator) void {
         if (self.recorded_context_audience_owned) freeRecordedAudience(alloc, self.recorded_context_audience.?);
         for (self.keys) |key| alloc.free(key);
@@ -572,10 +589,10 @@ pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !Gra
     errdefer freeGraphMetricReads(alloc, metric_reads);
 
     const audience = if (parsed.value._recorded_context_audience) |scope| blk: {
-        if (parsed.value.metric_reads == null or !parsed.value.include_hits or metric_reads.len != 0 or incoming_index_name.len != 0)
-            return error.InvalidQueryRequest;
+        if (parsed.value.metric_reads == null) return error.InvalidQueryRequest;
         break :blk try cloneRecordedAudience(alloc, scope);
     } else null;
+    errdefer if (audience) |scope| freeRecordedAudience(alloc, scope);
     const out = GraphHydrateRequest{
         .recorded_context_audience = audience,
         .recorded_context_audience_owned = audience != null,
@@ -611,6 +628,7 @@ pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !Gra
         .resolved_doc_filter_owned = parsed_filter != null,
         .resolved_doc_filter_wire_context = if (parsed_filter) |filter| filter.context else null,
     };
+    try out.validateRecordedAudience();
     parsed_filter = null;
     return out;
 }

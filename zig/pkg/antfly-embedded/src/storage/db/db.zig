@@ -66953,7 +66953,7 @@ pub const DB = struct {
         expected: index_manager_mod.IndexManager.CoverageIdentity,
         identity_read_generation: ?u64,
     ) ![]bool {
-        const result = try self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, 0, @import("../../graph/work_budget.zig").default_max_explored_edges);
+        const result = try self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, 0, @import("../../graph/work_budget.zig").default_max_explored_edges, null);
         alloc.free(result.has_physical_incoming);
         return result.has_incoming;
     }
@@ -66967,8 +66967,9 @@ pub const DB = struct {
         identity_read_generation: ?u64,
         ttl_now_ns: u64,
         max_scanned_rows: usize,
+        audience: ?types.RecordedContextAudience,
     ) !graph_mod.GraphIndex.IncomingProbeResult {
-        if (comptime storage_engine.enabled) return storage_engine.call("graphHasIncomingEdgesForInternalReadBoundedAt", .{ self, alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows });
+        if (comptime storage_engine.enabled) return storage_engine.call("graphHasIncomingEdgesForInternalReadBoundedAt", .{ self, alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows, audience });
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRaw();
         defer row_policy_lease.release();
         try self.lockApplySharedForPortableRuntime();
@@ -66984,6 +66985,9 @@ pub const DB = struct {
             return error.IndexGenerationMismatch;
         if (actual.generation != expected.generation or actual.config_fingerprint != expected.config_fingerprint)
             return error.IndexGenerationMismatch;
+        // A negative answer also discloses graph membership. Check the
+        // publication under the same apply lease as the reverse snapshot.
+        if (audience) |scope| try self.requireRecordedContextAudience(scope);
         try self.requireGraphProjectionReady(index_name);
         // Reverse-only probes skip document hydration, but their routing
         // cache keys still bind the source shard's document/read generation.
@@ -193129,7 +193133,12 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
         .artifact_scope = .{ .incarnation = edge_generation, .audience = scoped.recorded_context_audience.? },
     };
     try std.testing.expectError(error.Forbidden, db.graphEdgesForInternalRead(alloc, edge_request));
+    const reverse_identity = db.core.index_manager.coverageIdentityForIndex("derived_edges").?;
+    try std.testing.expectError(error.Forbidden, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, scoped.recorded_context_audience));
     edge_request.artifact_scope.?.audience.allowed_source_ids = recorded_tables.value;
+    const reverse = try db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, edge_request.artifact_scope.?.audience);
+    defer reverse.deinit(alloc);
+    try std.testing.expectEqualSlices(bool, &.{false}, reverse.has_incoming);
     var admitted_edges = try db.graphEdgesForInternalRead(alloc, edge_request);
     defer admitted_edges.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), admitted_edges.edges.len);

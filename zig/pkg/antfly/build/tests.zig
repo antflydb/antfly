@@ -283,6 +283,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "enrolled vector WAL protects sealed and active vectors",
             "vector block rebuild fence survives encrypted",
             "enrolled source vector payloads reopen encrypted",
+            "db context sources evaluate antfly filter trees with storage row filters",
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -3817,6 +3818,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "api http server join partition worker tracks matched right ids",
         "query builder runtime preflight injects mandatory row filter",
         "artifact graph expansion",
+        "distributed graph root probe retires resolved keys between shard waves",
         "reranker templates render media into image documents",
         "artifact repair body",
         "artifact repair query params",

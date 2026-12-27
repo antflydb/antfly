@@ -1677,8 +1677,8 @@ fn searchRequestAtCurrentIdentityGeneration(self: *DB, req: types.SearchRequest)
     return .{ .value = result };
 }
 
-fn graphHasIncomingEdgesForInternalReadBoundedAt(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize) engine.Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult) {
-    return .{ .value = self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn graphHasIncomingEdgesForInternalReadBoundedAt(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize, audience: ?types.RecordedContextAudience) engine.Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult) {
+    return .{ .value = self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows, audience) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn authorizeOfflineVectorMigrationCandidate(self: *DB, stage: *const @import("db/generation_lifecycle.zig").StagedGeneration) engine.Outcome(void) {

@@ -11843,18 +11843,14 @@ pub const ApiHttpServer = struct {
             defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
             const table_name = try runner.server.resolveCatalogNameAlloc(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, &catalog_identity);
             defer inner_alloc.free(table_name);
-            if (catalog_identity) |identity| {
-                if (!permissionsAllow(identity.permissions, .table, table_name, .read))
-                    return error.Forbidden;
-                if (hasEffectiveRowFilter(identity, table_name))
-                    return error.Forbidden;
-            }
             return try runner.server.probeRetrievalIncomingEdges(
                 inner_alloc,
                 runner.source,
                 table_name,
                 index_name,
                 keys,
+                catalog_identity,
+                .{ .deadline_ns = runner.deadline_ns },
             );
         }
     };
@@ -12177,6 +12173,8 @@ pub const ApiHttpServer = struct {
                     table_name,
                     index_name,
                     keys,
+                    null,
+                    .{ .deadline_ns = runner.deadline_ns },
                 );
             }
         };
@@ -13124,21 +13122,52 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         index_name: []const u8,
         keys: []const []const u8,
+        authenticated_identity: ?AuthenticatedIdentity,
+        request: api_operation.RequestContext,
     ) ![]bool {
+        try request.ensureActive();
+        if (authenticated_identity) |identity| {
+            // A physical parent can be outside the candidate's row filter.
+            if (!permissionsAllow(identity.permissions, .table, table_name, .read) or
+                hasEffectiveRowFilter(identity, table_name)) return error.Forbidden;
+        }
         var alias_arena = std.heap.ArenaAllocator.init(alloc);
         defer alias_arena.deinit();
         const scratch = alias_arena.allocator();
+        var resolver = CatalogQueryResolver{ .arena = scratch };
         var concrete_index = index_name;
         var selected_identity: ?distributed_graph.GraphIndexIdentity = null;
-        if (try self.queryTableDefinition(scratch, null, table_name, .{})) |table| {
+        var audience: ?db_mod.types.RecordedContextAudience = null;
+        var source_grant: ?ArtifactRead = null;
+        if (try self.queryTableDefinition(scratch, &resolver, table_name, request)) |table| {
             const compact = try self.index_alias_cache.project(self.alloc, scratch, table.indexes_json);
             const alias_catalog = try std.json.parseFromSliceLeaky(std.json.Value, scratch, compact, .{});
             concrete_index = try @import("antfly_local_sources").api_index_metadata.aliases.resolve(alias_catalog, index_name);
-            if (!std.mem.eql(u8, concrete_index, index_name)) {
-                const identity = (try indexes_api.indexRuntimeIdentity(scratch, concrete_index, alias_catalog.object.get(concrete_index).?)) orelse return error.IndexNotFound;
-                selected_identity = .{ .incarnation = identity.incarnation, .config_hash = identity.config_hash };
+            // Bind direct names as well as aliases to the catalog used for
+            // admission. A generated replacement needs a fresh producer check.
+            if (authenticated_identity != null or !std.mem.eql(u8, concrete_index, index_name)) {
+                const config = alias_catalog.object.get(concrete_index) orelse return error.IndexNotFound;
+                if (indexes_api.inferIndexType(concrete_index, config) != .graph) return error.IndexNotFound;
+                const selected = (try indexes_api.indexRuntimeIdentity(scratch, concrete_index, config)) orelse return error.IndexNotFound;
+                selected_identity = .{ .incarnation = selected.incarnation, .config_hash = selected.config_hash };
             }
-        }
+            if (authenticated_identity) |identity| {
+                // This selector never executes. Root membership consumes the
+                // same generated edges and historical grants as traversal.
+                var selector = db_mod.types.SearchRequest{
+                    .include_all_fields = false,
+                    .query = .{ .graph = .{
+                        .query_type = .neighbors,
+                        .index_name = concrete_index,
+                        .start_nodes = .{ .keys = keys },
+                    } },
+                    .execution_deadline_ns = request.deadline_ns,
+                    .cancellation = request.cancellation,
+                };
+                source_grant = try self.requireContextIndexQueryRead(&resolver, source, table_name, &selector, identity);
+                audience = selector.recorded_context_audience;
+            }
+        } else if (authenticated_identity != null) return error.TableNotFound;
         const SourceWorker = struct {
             server: *ApiHttpServer,
             source: table_reads.TableReadSource,
@@ -13213,20 +13242,38 @@ pub const ApiHttpServer = struct {
         };
 
         const catalog = self.catalogSource();
-        const topology_epoch = try table_catalog.topologyEpoch(
-            alloc,
-            catalog,
-            table_name,
-        );
+        const topology_epoch = try table_catalog.topologyEpochUntil(alloc, catalog, table_name, request.deadline_ns);
         if (topology_epoch == 0) return error.TableNotFound;
         var worker = SourceWorker{
             .server = self,
             .source = source,
         };
-        return try distributed_graph.probeIncomingEdgesForKeysWithOptions(
+        const qa = @import("query_authorization.zig");
+        var foreign = qa.ForeignReads.init(alloc, null);
+        defer foreign.deinit();
+        const root = LiveRootRead.init(&authenticated_identity, table_name, request);
+        var release = qa.Release(DerivedRead){
+            .grant = if (root != null or source_grant != null) .{
+                .alloc = alloc,
+                .root = root,
+                .source = source_grant,
+                .foreign = &foreign,
+                .catalog = null,
+            } else null,
+        };
+        var scoped = worker.iface();
+        scoped.execution_deadline_ns = request.deadline_ns;
+        scoped.cancellation = request.cancellation;
+        scoped.coordinator_release = release.checkpoint();
+        if (audience) |scope| scoped.artifact_source = .{
+            .table = table_name,
+            .index = concrete_index,
+            .scope = .{ .incarnation = selected_identity.?.incarnation, .audience = scope },
+        };
+        const result = distributed_graph.probeIncomingEdgesForKeysWithOptions(
             alloc,
             catalog,
-            worker.iface(),
+            scoped,
             table_name,
             topology_epoch,
             null,
@@ -13234,7 +13281,13 @@ pub const ApiHttpServer = struct {
             keys,
             .read_index,
             .{ .index_identity = selected_identity },
-        );
+        ) catch |err| {
+            if (scoped.coordinator_release) |grant| try grant.revalidate();
+            return err;
+        };
+        errdefer alloc.free(result);
+        if (scoped.coordinator_release) |grant| try grant.revalidate();
+        return result;
     }
 
     pub fn tableExists(self: *ApiHttpServer, table_name: []const u8) !bool {
@@ -59149,12 +59202,37 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         },
         audience_reads: usize = 0,
         preflights: usize = 0,
+        probes: usize = 0,
+        revoke_during_probe: bool = false,
         permissions: ?*[2]usermgr.Permission = null,
-
         replace_during_lookup: bool = false,
         ranges: [1]metadata_table_manager.RangeRecord = .{
             .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
         },
+
+        fn probe(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, req: distributed_graph.GraphHydrateRequest, _: raft_mod.ReadConsistency) anyerror!?distributed_graph.GraphHydrateResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("entities", table);
+            try std.testing.expectEqual(@as(u64, 32), group);
+            try std.testing.expectEqualStrings("links", req.incoming_index_name);
+            try std.testing.expect(req.incoming_index_identity.valid());
+            try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, req.recorded_context_audience orelse return error.TestUnexpectedResult);
+            self.probes += 1;
+            if (self.revoke_during_probe) {
+                const grants = self.permissions orelse return error.TestUnexpectedResult;
+                grants[1] = grants[0];
+                if (self.probes == 3) return error.TableNotFound;
+            }
+            const mask = try a.dupe(bool, &.{false});
+            errdefer a.free(mask);
+            return .{
+                .has_incoming = mask,
+                .has_physical_incoming = try a.dupe(bool, mask),
+                .incoming_ttl_now_ns = req.incoming_ttl_now_ns,
+                .incoming_scanned_rows = 0,
+                .incoming_index_identity = req.incoming_index_identity,
+            };
+        }
 
         const routing = table_catalog.TestAdminRoutingAdapter(snapshot, release);
         fn preflight(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, work: u32) anyerror!?db_mod.RuntimePreflightSummary {
@@ -59218,7 +59296,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         .identity = .{ .username = @constCast("reader"), .permissions = permissions[0..1] },
         .resolver = &resolver,
         .context = .{},
-        .reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local = Fixture.lookupGroup, .preflight_query = Fixture.preflight, .scan = undefined, .query = undefined } },
+        .reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local = Fixture.lookupGroup, .preflight_query = Fixture.preflight, .graph_hydrate_group_local = Fixture.probe, .scan = undefined, .query = undefined } },
     };
     const authorize = ApiHttpServer.CatalogGraphReadContext.authorizeProjection;
     // A current declaration must reject the request even when the
@@ -59327,9 +59405,30 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(arena.allocator(), "private", "{\"term\":{\"tenant\":\"acme\"}}")};
     binding.identity.?.row_filter = &filters;
     try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", fields));
+    // Tree roots expose the absence of a physical parent even when no
+    // document is returned. The original producer is now historical only.
+    fixture.tables[0].indexes_json =
+        \\{"links":{"type":"graph","source":{"artifact":"summary"}},"_index_aliases":{"parents":{"index":"links"}}}
+    ;
+    try std.testing.expectError(error.Forbidden, server.probeRetrievalIncomingEdges(a, binding.reads.?, "entities", "links", &.{"child"}, binding.identity, .{}));
+    binding.identity.?.row_filter = &.{};
+    permissions[1] = permissions[0];
+    try std.testing.expectError(error.Forbidden, server.probeRetrievalIncomingEdges(a, binding.reads.?, "entities", "parents", &.{"child"}, binding.identity, .{}));
+    try std.testing.expectEqual(@as(usize, 0), fixture.probes);
+    permissions[1] = prior;
+    const roots = try server.probeRetrievalIncomingEdges(a, binding.reads.?, "entities", "parents", &.{"child"}, binding.identity, .{});
+    defer a.free(roots);
+    try std.testing.expectEqualSlices(bool, &.{false}, roots);
+    fixture.revoke_during_probe = true;
+    for ([_][]const u8{ "links", "parents" }) |name| {
+        try std.testing.expectError(error.Forbidden, server.probeRetrievalIncomingEdges(a, binding.reads.?, "entities", name, &.{"child"}, binding.identity, .{}));
+        permissions[1] = prior;
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.probes);
+
     // The original grant still covers the old shard's answer. A change
     // in membership during the read invalidates that evidence.
-    binding.identity.?.row_filter = &.{};
+    fixture.tables[0].indexes_json = "{}";
     fixture.replace_during_lookup = true;
     try std.testing.expectError(error.TopologyChanged, authorize(&binding, "entities", fields));
 }

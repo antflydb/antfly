@@ -870,7 +870,7 @@ jobs:
           zig build antfly-sql-managed-relation-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
-          antfly-resolver-adjudication-api-test
+          antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
           antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Verify managed Raft proofs and terminal journal retirement
@@ -902,7 +902,8 @@ jobs:
         run: |
           flags=(-Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all)
           zig build antfly-retrieval-test "${flags[@]}" \
-            -Dtest-filter='retrieval agent revocation stops remote' \
+            -Dtest-filter='retrieval agent revocation' \
+            -Dtest-filter='research agent revocation' \
             -Dtest-filter='research job store survives reopen'
           zig build antfly-data-storage-test "${flags[@]}" \
             -Dtest-filter='QuePaxa packages protected native snapshots' \

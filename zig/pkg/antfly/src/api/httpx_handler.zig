@@ -1185,18 +1185,17 @@ const AgentQueryRunner = struct {
             .cancellation = runner.request_context.cancellation orelse .none,
         }, logical_name, &catalog_identity);
         defer a.free(table_name);
-        if (catalog_identity) |identity| {
-            if (!http_server_mod.permissionsAllow(identity.permissions, .table, table_name, .read))
-                return error.Forbidden;
-            if (http_server_mod.hasEffectiveRowFilter(identity, table_name))
-                return error.Forbidden;
-        }
         return try runner.server.probeRetrievalIncomingEdges(
             a,
             runner.source,
             table_name,
             index_name,
             keys,
+            catalog_identity,
+            .{
+                .deadline_ns = runner.request_context.deadline_ns,
+                .cancellation = runner.request_context.cancellation orelse .none,
+            },
         );
     }
 };
