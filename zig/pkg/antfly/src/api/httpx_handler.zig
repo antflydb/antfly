@@ -883,6 +883,8 @@ const CachedAuthenticatedIdentity = struct {
 /// event. Synchronous writes provide bounded transport backpressure while
 /// the handler retains its request, identity, and query-admission lifetimes.
 const RetrievalSseSink = struct {
+    const denied_event = "{\"error\":\"Forbidden\"}";
+
     admission: ?ApiHttpServer.ManagedReadFence = null,
     context: *httpx.Context,
     writer: ?httpx.Context.StreamWriter = null,
@@ -896,7 +898,7 @@ const RetrievalSseSink = struct {
             // Headers may already be committed. Never forward an upstream
             // diagnostic or leave a client waiting for the final chunk.
             if (self.writer) |*writer| {
-                try writer.writeEvent("error", "{\"error\":\"Forbidden\"}");
+                try writer.writeEvent("error", denied_event);
                 try self.close();
                 self.revoked = true;
             }
@@ -921,6 +923,11 @@ const RetrievalSseSink = struct {
     }
 
     fn emitError(self: *@This(), err: anyerror) !void {
+        // A source grant can be withdrawn while the request credential is
+        // still valid. Once headers are committed, terminate the stream with
+        // the same public denial as a revoked credential.
+        if (retrieval_agent.isReadPolicyError(err))
+            return emitJson(self, self.context.allocator, "error", denied_event);
         if (@import("agent_context.zig").failure(err)) |detail| {
             const json = try std.json.Stringify.valueAlloc(self.context.allocator, detail.payload(err), .{});
             defer self.context.allocator.free(json);
@@ -29093,7 +29100,7 @@ test "httpx agent generation output failures preserve context errors across stre
         }
     };
     const a = std.testing.allocator;
-    for ([_]anyerror{ error.AgentContextBudgetExceeded, error.ContextSummaryMissingCitation, error.InvalidContextRequest, error.TestPrivateProviderFailure }) |err| {
+    for ([_]anyerror{ error.AgentContextBudgetExceeded, error.ContextSummaryMissingCitation, error.InvalidContextRequest, error.TestPrivateProviderFailure, error.Forbidden, error.RowPolicyDenied, error.StaleAuthorization }) |err| {
         var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/retrieval");
         defer request.deinit();
         var ctx = httpx.Context.init(a, std.testing.io, &request);
@@ -29109,7 +29116,9 @@ test "httpx agent generation output failures preserve context errors across stre
         try std.testing.expectEqual(@as(usize, 1), transport.starts);
         try std.testing.expect(transport.closed);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transport.bytes.items, "event: error\n"));
-        if (@import("agent_context.zig").failure(err)) |detail| {
+        if (err == error.Forbidden or err == error.RowPolicyDenied or err == error.StaleAuthorization) {
+            try std.testing.expect(std.mem.endsWith(u8, transport.bytes.items, "event: error\ndata: {\"error\":\"Forbidden\"}\n\n"));
+        } else if (@import("agent_context.zig").failure(err)) |detail| {
             try std.testing.expect(std.mem.indexOf(u8, transport.bytes.items, @errorName(err)) != null);
             var json_ctx = httpx.Context.init(a, std.testing.io, &request);
             defer json_ctx.deinit();
