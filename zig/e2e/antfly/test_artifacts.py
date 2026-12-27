@@ -1177,7 +1177,7 @@ def _rotation_generator(
     return api, server, table, path, model, calls, rotate, wait_for, insert
 
 
-@pytest.mark.parametrize("during", ["none", "rotate", "put", "recreate"])
+@pytest.mark.parametrize("during", ["none", "rotate", "put", "recreate", "same_recipe"])
 def test_generator_rotation_admits_without_waiting_for_inference(
     stateful_api, pdf_ocr_e2e_server, during
 ):
@@ -1209,18 +1209,24 @@ def test_generator_rotation_admits_without_waiting_for_inference(
             assert job["phase"] == "succeeded" and job["reprocessed"] == 1, job
             assert api._request("GET", doc).headers["X-Antfly-Version"] == version
             assert current() == "First suggestion"
-            if during in {"rotate", "put", "recreate"}:
-                server.generator_model = model("c")
+            if during in {"rotate", "put", "recreate", "same_recipe"}:
+                server.generator_model = model("f" if during == "same_recipe" else "c")
                 server.generator_text = "new recipe"
-                if during == "recreate":
+                if during in {"recreate", "same_recipe"}:
                     api._request("DELETE", path + "/enrichment").raise_for_status()
                 if during != "rotate":
-                    initial = model("e" if api.uses_stateful_raft else "c")
+                    if during == "same_recipe":
+                        initial = model("f" if api.uses_stateful_raft else "a")
+                    else:
+                        initial = model("e" if api.uses_stateful_raft else "c")
                     api.put(
                         path + "/enrichment",
                         _rotation_generator_config(server, initial),
                     )
-                if api.uses_stateful_raft:
+                if during == "same_recipe":
+                    if not api.uses_stateful_raft:
+                        assert rotate("f").status_code == 200
+                elif api.uses_stateful_raft:
                     _activate_ordered_generator(api, path, rotate, "c")
                 elif during == "rotate":
                     assert rotate("c").status_code == 200
@@ -1232,6 +1238,17 @@ def test_generator_rotation_admits_without_waiting_for_inference(
         assert api._request("GET", doc).headers["X-Antfly-Version"] == version
     else:
         # Drain the same shard past the blocked invocation.
+        if during == "same_recipe":
+            # Delete/recreate can coalesce to the same ordered recipe.
+            # The override has reset to zero even when the epoch survives.
+            insert("later", "f")
+            later = _document_artifact_path(table, "later", "advice") + "?detail=raw"
+            assert api.get(later)["manifest_json"] == "new recipe"
+            assert calls()[:2] == [model("a"), model("b")]
+            assert set(calls()[2:]) == {model("f")}
+            assert current() in {"First suggestion", "new recipe"}
+            assert api._request("GET", doc).headers["X-Antfly-Version"] == version
+            return
         revision = "c"
         insert("later", revision)
         if api.uses_stateful_raft and during in {"put", "recreate"}:
@@ -1366,6 +1383,49 @@ def test_generator_rotation_superseded_by_explicit_producer(
     stale = api._request("POST", endpoint + "/advance", {})
     assert stale.status_code == 400, stale.text
     assert api.get(endpoint)["phase"] == "failed"
+
+
+def test_generator_rotation_reuses_results_under_publication_pressure(
+    stateful_api, pdf_ocr_e2e_server
+):
+    # Two provider batches and a tail exceed the ordered producer queue.
+    # Queue admission can retry independently of the provider invocation.
+    api, server, table, path, model, _, rotate, _, _ = _rotation_generator(
+        stateful_api, pdf_ocr_e2e_server
+    )
+    docs = {f"row-{i}": {"body": f"body {i}"} for i in range(17)}
+
+    def published(text):
+        pending = set(docs)
+
+        def ready():
+            for key in tuple(pending):
+                url = _document_artifact_path(table, key, "advice")
+                response = api._request("GET", url + "?detail=raw")
+                if response.ok and response.json()["manifest_json"] == text:
+                    pending.remove(key)
+            return not pending
+
+        assert wait_until(ready, timeout_s=60), (pending, api.debug_logs())
+
+    server.generator_text = "initial"
+    api.batch_write(table, inserts=docs, sync_level="write")
+    published("initial")
+    server.generator_model = model("b")
+    server.generator_text = "replacement"
+    queued = rotate("b", reprocess={"selection": "previous_model"})
+    assert queued.status_code == 202, queued.text
+    endpoint = path + f"/reprocess-jobs/{queued.json()['job_id']}/advance"
+    job = _advance_generator_job(api, endpoint)
+    assert job["reprocessed"] == len(docs) and job["failed"] == 0, job
+    published("replacement")
+    actual = [
+        (call["model"], call["messages"][-1]["content"])
+        for call in server.generator_calls
+    ]
+    assert sorted(actual) == sorted(
+        (model(rev), doc["body"]) for rev in ("a", "b") for doc in docs.values()
+    )
 
 
 def test_generator_rotation_replays_attributed_outputs_only(

@@ -20823,7 +20823,7 @@ pub const DB = struct {
         }
         if (req.selection == .previous_model and model_binding == null) return error.InvalidArgument;
         if (model_binding) |binding| {
-            switch (types.ModelRotation.deployment(&binding, cfg.producer_json, cfg.execution orelse types.EnrichmentExecutionConfig{})) {
+            switch (types.ModelRotation.admission(&binding, cfg.producer_json, cfg.execution orelse types.EnrichmentExecutionConfig{}, self.local_execution.artifact_publication_dispatcher != null)) {
                 .pending => return error.ArtifactPublicationPending,
                 .superseded => return error.InvalidArgument,
                 .current => {},
@@ -21099,12 +21099,14 @@ pub const DB = struct {
     ) !@import("artifact_publication.zig").ReplayProbe {
         const publication = @import("artifact_publication.zig");
         if (self.enrichment_runtime == null or generation != self.core.index_manager.writePlanGeneration()) return error.ArtifactPublicationPending;
-        const command = publication.Command.requestInvocation(owner, name, page);
+        const dispatcher = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactPublicationPending;
+        var selected = page;
+        selected.catalog_revision = dispatcher.catalogRevision();
+        const command = publication.Command.requestInvocation(owner, name, selected);
         const encoded = try @import("artifact_publication_transport_codec.zig").encodeAlloc(alloc, command);
         defer alloc.free(encoded);
         var probe = publication.ReplayProbe.init(&command);
         probe.after = try self.observeModelReplay(probe);
-        const dispatcher = self.local_execution.artifact_publication_dispatcher orelse return error.ArtifactPublicationPending;
         var ticket = try dispatcher.submitTracked(command.namespace, encoded);
         defer ticket.release();
         return probe;

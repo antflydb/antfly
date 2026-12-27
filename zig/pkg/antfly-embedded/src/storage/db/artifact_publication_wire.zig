@@ -156,7 +156,7 @@ test "ordered artifact inventory model replay page preserves ordered identities 
         .{ .document = "doc\x00\xff", .target = @splat(2) },
     };
     const owner: publication.Authority = .{ .namespace = @splat(1), .epoch = 2, .catalog_digest = @splat(3) };
-    var command = publication.Command.requestInvocation(owner, "brief", .{ .generation = 19, .rows = &rows });
+    var command = publication.Command.requestInvocation(owner, "brief", .{ .generation = 19, .catalog_revision = 71, .rows = &rows });
     try command.validate(a);
     try std.testing.expect(command.requiresModelReader());
     const json = try std.json.Stringify.valueAlloc(a, command, .{});
@@ -167,12 +167,15 @@ test "ordered artifact inventory model replay page preserves ordered identities 
     const payload = try codec.encodeAlloc(a, command);
     defer a.free(payload);
     try std.testing.expect(codec.controlAdmissionHint(payload));
-    const single = publication.Command.requestInvocation(owner, "brief", .{ .generation = 19, .rows = rows[0..1] });
+    const single = publication.Command.requestInvocation(owner, "brief", .{ .generation = 19, .catalog_revision = 71, .rows = rows[0..1] });
     try std.testing.expectEqual((try codec.encodedLength(single)) + 4 + rows[1].document.len + 32, payload.len);
     var decoded = try codec.decodeBorrowed(a, payload);
     defer decoded.deinit();
     try std.testing.expectEqualDeep(command, decoded.command);
 
+    command.invocation_replay.?.catalog_revision -= 1;
+    try std.testing.expectError(error.InvalidBatchRequest, command.validate(a));
+    command.invocation_replay.?.catalog_revision += 1;
     command.invocation_replay.?.generation += 1;
     try std.testing.expectError(error.InvalidBatchRequest, command.validate(a));
     command.invocation_replay.?.generation -= 1;

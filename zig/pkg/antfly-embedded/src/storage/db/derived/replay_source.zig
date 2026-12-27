@@ -2296,9 +2296,9 @@ test "content aware OCR model replay page keeps per-row targets through a partia
         .{ .document = "doc\xff", .target = @splat(3) },
     };
     {
-        const payload = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .rows = &rows });
+        const payload = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .catalog_revision = 71, .rows = &rows });
         defer a.free(payload);
-        const single = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .rows = rows[0..1] });
+        const single = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .catalog_revision = 71, .rows = rows[0..1] });
         defer a.free(single);
         // The per-row growth is exactly a length-prefixed ID and a digest.
         try std.testing.expectEqual(single.len + 2 * (4 + 4 + 32), payload.len);
@@ -2333,6 +2333,7 @@ test "content aware OCR model replay page keeps per-row targets through a partia
         try std.testing.expectEqual(row.target, selected.digest);
         try std.testing.expectEqual(@as(u64, 7), selected.epoch);
         try std.testing.expectEqual(@as(u64, 19), selected.generation);
+        try std.testing.expectEqual(@as(u64, 71), selected.catalog_revision);
         try std.testing.expect(group.modelTarget("other") == null);
     }
     const retry = try a.alloc(PendingDocumentGroup, 1);

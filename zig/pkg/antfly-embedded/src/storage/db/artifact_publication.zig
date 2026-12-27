@@ -224,6 +224,7 @@ pub const ChunkGeneration = struct {
 /// before dispatch, even after leadership changes.
 pub const InvocationPage = struct {
     generation: u64,
+    catalog_revision: u64 = 0,
     rows: []const Row,
 
     pub const Row = struct { document: []const u8, target: Digest };
@@ -431,6 +432,10 @@ pub const Command = struct {
         bytes(&hash, @tagName(self.mode));
         if (self.invocation_replay) |page| {
             number(&hash, page.generation);
+            if (page.catalog_revision != 0) {
+                hash.update("invocation-catalog-revision\x00");
+                number(&hash, page.catalog_revision);
+            }
             number(&hash, page.rows.len);
             for (page.rows) |row| {
                 bytes(&hash, row.document);
@@ -652,6 +657,9 @@ pub const Command = struct {
             // A single long key may fill a page. Bound the aggregate of
             // normal keys and reject duplicate or out-of-order witnesses.
             var remaining: usize = if (page.rows.len == 1) max_cursor_bytes + InvocationPage.retainedBytes(self.producer_name, "") else InvocationPage.page_bytes;
+            // Previously admitted, unstamped pages used a 48-byte target.
+            // Preserve that wire limit when recovering an old log.
+            if (page.catalog_revision == 0 and page.rows.len > 1) remaining += page.rows.len * @sizeOf(u64);
             var previous: ?[]const u8 = null;
             for (page.rows) |row| {
                 if (previous) |key| if (std.mem.order(u8, key, row.document) != .lt) return error.InvalidBatchRequest;
@@ -1269,6 +1277,10 @@ pub const UploadRecovery = struct {
 pub const DispatchReceipt = @import("kernel_owner_abi").ArtifactDispatchReceipt;
 
 pub const Dispatcher = struct {
+    pub fn catalogRevision(self: Dispatcher) u64 {
+        return @atomicLoad(u64, self.catalog_revision orelse return 0, .acquire);
+    }
+
     const named = @import("../named_callback.zig");
     const native = @import("antfly_runtime_abi").native_abi;
     const RecoveryInvocation = struct {
@@ -1281,6 +1293,7 @@ pub const Dispatcher = struct {
     const EnqueueCallback = *const fn (*anyopaque, Namespace, []const u8) anyerror!void;
     const NativeCallbacks = struct { enqueue: EnqueueCallback, recover: RecoveryReceiver };
     const NativeBoundary = named.Boundary(NativeCallbacks);
+    catalog_revision: ?*const u64 = null,
     callback_dispatch: named.Dispatch = NativeBoundary.local_dispatch,
     recovery_receiver: RecoveryReceiver = receiveRecovery,
 

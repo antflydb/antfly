@@ -82,6 +82,7 @@ pub fn encodedLength(command: publication.Command) !usize {
     if (command.invocation_input != null) try add(&size, 32);
     if (command.invocation_replay) |page| {
         try add(&size, 8 + 4);
+        if (page.catalog_revision != 0) try add(&size, 8);
         for (page.rows) |row| {
             try blobSize(&size, row.document);
             try add(&size, row.target.len);
@@ -272,6 +273,7 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
             writer.blob(row.document);
             writer.write(&row.target);
         }
+        if (page.catalog_revision != 0) writer.writeU64(page.catalog_revision);
     }
     const checksum = digest(out[0..writer.pos]);
     writer.write(&checksum);
@@ -490,7 +492,8 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         const rows = try alloc.alloc(publication.InvocationPage.Row, count);
         errdefer alloc.free(rows);
         for (rows) |*row| row.* = .{ .document = try cursor.blob(), .target = (try cursor.take(32))[0..32].* };
-        break :blk .{ .generation = generation, .rows = rows };
+        const revision = if (cursor.pos == cursor.bytes.len) 0 else try cursor.readU64();
+        break :blk .{ .generation = generation, .catalog_revision = revision, .rows = rows };
     } else null;
     errdefer if (replay) |page| alloc.free(page.rows);
     const chunk_generation: ?publication.ChunkGeneration = if (cursor.pos != cursor.bytes.len) blk: {
