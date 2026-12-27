@@ -880,6 +880,23 @@ def test_delivery_diagnostics_keep_ambiguity_separate_from_deadlines():
     }
 
 
+def test_resolution_diagnostics_accept_only_complete_known_context():
+    prefix = "warning: transaction resolution failed group_id=17 "
+    timeout = "err=Timeout mapped=DeadlineExceeded"
+    assert admission_wait_counts(
+        [
+            prefix + "sync_level=write status=committed " + timeout,
+            prefix + "sync_level=full_index status=committed " + timeout + "\r\n",
+            prefix + "sync_level=write status=aborted err=Unknown mapped=Internal",
+            prefix + "sync_level=write " + timeout,
+            prefix + "status=committed " + timeout,
+            prefix + "sync_level=private status=committed " + timeout,
+            prefix + "sync_level=write status=private " + timeout,
+            prefix + "sync_level=write status=committed " + timeout + " body=private",
+        ]
+    ) == {"resolution_Timeout": 2, "resolution_unclassified": 1}
+
+
 def test_recovery_trace_counts_only_known_stages():
     assert admission_wait_counts(
         [
@@ -980,6 +997,9 @@ def admission_wait_counts(lines):
         if "transaction resolution failed " in line:
             resolution = re.search(
                 r"transaction resolution failed group_id=[0-9]{1,20} "
+                # Older resolvers omitted both fields. Require the pair when present.
+                r"(?:sync_level=(?:propose|write|full_text|enrichments|full_index) "
+                r"status=(?:pending|committed|aborted) )?"
                 r"err=([A-Za-z0-9_]{1,96}) mapped=(DeadlineExceeded|RaftBatchWriteOutcomeUnknown|Internal)$",
                 line.rstrip("\r\n"),
             )

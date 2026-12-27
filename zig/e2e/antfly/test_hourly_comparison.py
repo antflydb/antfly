@@ -3736,8 +3736,8 @@ def test_hourly_comparison(stateful_api):
 )
 @pytest.mark.parametrize(
     "crash",
-    [None, "propose", "write", "full_index"],
-    ids=["live", "restart", "restart-visible", "restart-indexed"],
+    [None, "propose", "write", "full_index", "coalesced"],
+    ids=["live", "restart", "restart-visible", "restart-indexed", "restart-coalesced"],
 )
 def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     """One proposal, one minimum read. Never retry an acknowledged mutation."""
@@ -3751,7 +3751,11 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
             else "ANTFLY_TEST_HOLD_COORDINATOR_SEAL"
         )
         monkeypatch.setenv(hook, str(marker))
-        if crash in ("write", "full_index"):
+        if crash == "coalesced":
+            # Reserve and drop a competing recovery hint before dispatch.
+            # The seal remains held until the original process is gone.
+            monkeypatch.setenv("ANTFLY_TEST_LOSE_RETIREMENT_HINT", str(marker))
+        if crash in ("write", "full_index", "coalesced"):
             monkeypatch.setenv("ANTFLY_SLOW_OPERATION_MS", "0")
             monkeypatch.setenv("ANTFLY_STATEMENT_PHASES", "1")
     api = request.getfixturevalue("stateful_api")
@@ -3774,7 +3778,7 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         marker.touch()
         offset = api._server.data_log_path.stat().st_size
     docs = hourly_documents(hours, prefixes, range(96), 0)
-    level = crash or "propose"
+    level = "full_index" if crash == "coalesced" else (crash or "propose")
     result = api.batch_write(name, inserts=docs, sync_level=level)
     assert result["status"] == (
         "committed_pending" if level == "propose" else "committed"
@@ -3821,7 +3825,13 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
             )["transaction_commit"]
             check_projection_boundary(span, level)
             handoff = span["retirement"]
-            assert handoff["outcome"] == "background"
+            if crash == "coalesced":
+                assert handoff["outcome"] == "deferred_duplicate", handoff
+            else:
+                # An actual resolver can reserve the key before submission.
+                assert handoff["outcome"] in ("background", "deferred_duplicate"), (
+                    handoff
+                )
             assert 0 <= handoff["occupied"] < handoff["capacity"]
         marker.unlink()
         api.s.close()

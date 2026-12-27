@@ -259,7 +259,10 @@ def test_pending_indexed_seed_preserves_delivery_evidence(tmp_path, capsys):
 
     path = tmp_path / "owner.log"
     path.write_text(
-        "transaction resolution failed group_id=19011 err=CatalogRoutingSnapshotTimeout mapped=DeadlineExceeded\n"
+        "transaction resolution failed group_id=19011 sync_level=full_index status=committed "
+        "err=CatalogRoutingSnapshotTimeout mapped=DeadlineExceeded\n"
+        "transaction resolution failed group_id=19011 sync_level=write status=committed "
+        "err=RaftBatchWriteOutcomeUnknown mapped=RaftBatchWriteOutcomeUnknown\n"
         '{"event":"slow_operation","operation":"transaction_commit",'
         '"wall_ns":600,"commit":{"delivery_projection_ns":513},'
         '"body":"private-body"}\n'
@@ -274,6 +277,7 @@ def test_pending_indexed_seed_preserves_delivery_evidence(tmp_path, capsys):
     assert "indexed seed failed" in output
     assert "commit_delivery_projection_ns': 513" in output
     assert "resolution_CatalogRoutingSnapshotTimeout" in output
+    assert "resolution_outcome_unknown" in output
     assert "group_id=19011" not in output
     assert "private-body" not in output
     reply.status_code = 201

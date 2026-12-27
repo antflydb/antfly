@@ -205,6 +205,7 @@ for required in \
     "data runtime repair backoff allows discovery alongside parked debt" \
     "data runtime repair queue rotates a retained head and resumes only interrupted debt" \
     "data runtime background worker capacity attributes completed and interrupted owner visits" \
+    "data runtime background worker capacity never defers duplicate retirement without durable recovery" \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
@@ -241,7 +242,11 @@ for required in \
     "aggregation completeness over pinned ranked rows pushes late temporal declines only to uncovered owners" \
     "aggregation completeness over pinned ranked rows keeps matching non-scalar dates out of exact bins" \
     "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" \
+    "data raft read safety barrier tracker failure cannot unlock the next publication owner" \
+    "data raft read safety barrier parks a published reader only until its own applied epoch changes" \
     "retained read client search cohort preserves hot ranges across slower idle closes" \
+    "retained read client search cohort closes rejected remote replacements once and orders mixed refresh failures" \
+    "retained read client search cohort treats a limiting applied wake as a hint only" \
     "retained read client search cohort releases all owners when selective alignment stalls" \
     "retained read client search cohort bounds recovery fanout independently of hint hash" \
     "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" \
@@ -261,6 +266,7 @@ for required in \
     "recovery rejects busy driver before catalog discovery" \
     "ordered worker drains overlapping readers without blocking driver" \
     "ordered late publication contention preserves the staged batch before WAL" \
+    "docstore statement timeline current primary verifies receipt once and rejects a stale cut" \
     "docstore statement timeline skips retired votes and rejects a missing head" \
     "docstore statement timeline bounds resolution scans to one transaction" \
     "docstore statement timeline reserves and resolves with real transaction intents" \
@@ -290,6 +296,12 @@ for required in \
     "retained read client search cohort preserves idle close slices across lookup timeouts" \
     "retained read client search cohort checks idle close leadership and active ownership" \
     "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback" \
+    "time series projected batches share the hourly range instant only with its histogram field" \
+    "statement repair rejects invalid live cursors and closes on ordered lookup failure" \
+    "statement repair advances one pinned live cursor across page resets and reseeks across gaps" \
+    "statement repair cancels and retries paired primary and live cursors across persisted LSM pages" \
+    "statement repair resumes replica local temporal replacement at replay 2 of 2 without a new write" \
+    "statement repair reports observed primary and replay capture conflicts separately" \
     "statement repair folds untouched temporal owners on their original empty cut" \
     "statement repair folds untouched temporal owners on their original empty cut on Lite" \
     "time series RFC3339 fields preserve signed instants and reject nondecimal bytes" \
@@ -423,7 +435,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
 [[ "$stage" != isolation ]] || exit 0
 # Require read-your-writes from a durable proposal through live rotations
 # and after losing the process before delivery. Never replay the mutation.
-for phase in live restart restart-visible restart-indexed; do
+for phase in live restart restart-visible restart-indexed restart-coalesced; do
     ANTFLY_COMPARISON_ARM=fresh run_case "test_hourly_decision_floor[$phase]" "proposal-$phase" test_hourly_comparison
 done
 # Exercise idle ranges and confirm ordinary seed and rotation decisions

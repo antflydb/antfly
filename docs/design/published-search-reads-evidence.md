@@ -9,6 +9,32 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2108 on `425ab6d9c2` used the serial component commands in
+  `scripts/ci/zig-statement-ladder.sh`, with terminal tracing, fault hooks,
+  fresh tables and stripped Debug artifacts. The Raft and data filters
+  passed 8 and 36 tests respectively. The ten-target suite passed
+  444 of 446. Both `statement repair folds untouched temporal owners`
+  variants failed with `InvalidArgument`. The exact filter compiled
+  only numeric field names while the range planner also accepted
+  `start` and `end`. Retain this negative control. Separate totals,
+  routes and revision checks must pass before using the new plan for
+  latency comparisons.
+- Run 2107cpu2 on the balanced four-shard Debug fixture returned 335
+  correct reads over 20 indexed replacements. Of 253 materialized
+  requests, 182 completed on their first outer attempt despite internal
+  misses, 65 completed on their first attempt without misses and six
+  retried with misses. The other 82 forced a scan. There were 405 owner
+  and 636 native fence misses. Report internal misses, outer retries and
+  actual queue, capture and alignment time separately. A sampled gate
+  is evidence of overlap, not proof of the waiting cause.
+- Run 2107tr on the same shape completed 240 reads and retired the
+  decisions. Two duplicate retirement paths spent 119 and 129 ms
+  inline despite zero occupied worker slots out of 24. The 18 ordinary
+  handoffs took at most 0.60 ms. Run 2107hot found one 6,000-row
+  shard using 82.4 ms of CPU including 39.6 ms in identity lookup
+  and 34.8 ms in filter and fold. These traced Debug observations
+  motivate controlled experiments. They do not qualify optimized p99.
+
 - Run 2104quiet used Debug server 2103. Setting only the drain option
   must reserve the health endpoint even with operation tracing disabled.
   Four isolated streams completed 80 correct reads. All 20 replacements

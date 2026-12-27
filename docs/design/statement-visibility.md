@@ -363,6 +363,14 @@ receipt, first fence retries and verify the coordinator's exact retired
 decision. Until all followers finish reclamation the coordinator must
 retain the evidence. Absence never proves delivery or retirement.
 
+After delivery, a duplicate cleanup hint may share an existing job only
+when a durable recovery scan can find the work again. The job may have
+already passed the decision or may disappear before dispatch. The seal
+and participant receipts remain authoritative through process loss.
+Do not defer participant delivery or the requested index barrier on
+this basis. Capacity exhaustion, failed dispatch and owners without
+recovery still require an explicit fallback.
+
 ### Cold recovery and coverage
 
 In the participant-coordinator protocol the durable BEGIN roster fixes
@@ -525,6 +533,15 @@ the exact rows of the pinned primary, distinguishing a missing index from
 a repair in progress. After a restart, resume the durable cursor under
 the current ownership fence. No new write or reader is required for
 progress. Check physical replicas independently of frontend routing.
+
+An exact temporal scan can walk the primary and live ordinal directory
+with two cursors from one pinned transaction. Require full encoded key
+equality for each identity. Seek again after a gap or ordering change.
+Do not infer an ordinal from position or share borrowed key bytes past
+cursor advancement. Release both cursors and their current blocks on
+failure or cancellation. A projected row can share a parsed instant
+between a predicate and a bucket only for the same field value. Preserve
+array and nested predicate semantics on fallback.
 
 ### Aligning participating readers
 
@@ -846,6 +863,14 @@ maximum interval or near the operation deadline, ignore the signal and
 perform a full capture. Revalidate replacements against the original
 table, range and generation. Only the common interval of pinned readers
 can admit the statement.
+
+A local reader waiting for a limiting range may park against that
+group's applied epoch. Check the position and arm the wait under the
+same publication mutex, then drop the mutex before parking. Charge
+elapsed wait to the existing budget. An epoch change permits another
+capture. Only a fresh pinned receipt and a common interval authorize
+a read. Keep bounded polling for other ranges, replay-only progress
+and missing watches. Never use the hint as evidence of commit.
 
 ### Routed row admission
 

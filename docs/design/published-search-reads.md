@@ -58,20 +58,21 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-- [x] Run 2104 on `6a2410988a` passed four local Raft tests for grouped
-  counts and minimum revisions. The small workload passed 305 reads.
-- [ ] Require exact hourly counts and materialization before and after
-  the first write. Run 2104 returned correct totals but scanned the 12
-  untouched ranges out of 16 at 5k, 10k and 12k rows. Recheck Lite,
-  LSM and distributed execution including retained empty readers.
-- [ ] Requalify statement admission, profiled hybrid reads and LSM
-  retirement. Run 2107 passed adjacent seeks, page resets, grouped
-  corrections and bounded parallel reduction. Repeat after resolving
-  the four named-filter failures on Lite and LSM, idle-close assertions,
-  runtime filter selection and two QuePaxa fixture build failures.
-- [ ] Block a sparse refresh and require the final owner to progress.
-  Check partial replacement, cancellation, failed joins and tied
-  frontiers. A scheduler hint must never change the admitted cut.
+- [x] Run 2108 on `425ab6d9c2` executed all 123 required component
+  checks. Both cohort suites passed, including sparse refresh, tied
+  frontiers and cancellation. The QuePaxa mounted suite passed all 52
+  tests. Across all suites 488 tests passed, two failed and none leaked.
+- [ ] Fix the two empty-shard comparisons on LSM and Lite. Check
+  equivalent date bounds in the index and pinned scan before and after
+  the first write. A cold distributed table must materialize all 16
+  ranges, including the 12 that remain empty at 5k, 10k and 12k rows.
+- [ ] Recheck selective wakeups, mixed remote refresh failures and
+  cancellation with two pinned cursors. One applied change can trigger
+  another probe but cannot certify a cut.
+- [ ] Verify that losing the final duplicate retirement hint after an
+  indexed acknowledgement still leads to recovery after process death
+  without resubmission. Interrupt a replacement at replay 2/2 and verify
+  follower publication without another write.
 - [ ] Recheck the optimized control and candidate at the same cadence.
   Report close attempts and acceptances per replacement, descriptor
   reuse, time aligning readers, critical shard CPU and queue delay.
@@ -93,7 +94,8 @@ workloads and report outliers separately from correctness failures.
   repair debt, a single wake after overlapping structural leases and no
   early retry of actual failures. Return unused capacity on partial
   retirement dispatch even when inline work is canceled.
-- [x] Run 2107py2 passed 110 offline checks. Failed attempts count toward
+- [x] Run 2109py5 passed 116 offline checks. Six more checks covered
+  participant diagnostics and lost replies. Failed attempts count toward
   client latency. Incomplete native samples cannot qualify admission.
   Unidentified routes invalidate materialized timing. A pending receipt,
   a partial sample or a write-only run cannot qualify indexed commit. Debug runs cover the
