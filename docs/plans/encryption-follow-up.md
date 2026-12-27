@@ -2367,3 +2367,37 @@ and observed receipts in independently trusted storage. The 775 transport
 and runner tests used local fixtures. No hosted provider was contacted.
 GCP still needs an approved retained copy, isolated restore target and
 real client, proxy, service and identity observations. AWS remains offline.
+
+### Reopening protected LEANN graphs
+
+The page reader at `0a0ff083ad` reuses the last authenticated page
+when adjacent frames share that page. All 43 stripped Debug tests passed,
+including a split-frame read of 16,623 bytes that previously read 49,519.
+Reproduce the comparison from the repository root with Zig 0.17.0.
+
+```sh
+(cd zig && zig build leann-storage-bench -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dcuda=false -j1)
+python3 scripts/bench/leann_storage_encryption.py
+```
+
+Each row is the median of four processes on an Apple M4 running macOS
+27.0.1. Each built a graph of 100,000 synthetic 128-dimensional vectors,
+synced and reopened the file, and ran 512 top-ten queries. The order of
+plain and encrypted trials alternated. Query times cover the whole batch.
+
+| Path | File | Build (s) | Sync (ms) | Reopen (ms) | Queries (ms) | Peak RSS (MiB) | Graph (bytes) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local | Plain | 21.020 | 11.54 | 13.36 | 136.18 | 272.81 | 16,935,385 |
+| Local | Encrypted | 21.000 | 16.20 | 19.67 | 135.80 | 264.91 | 17,001,609 |
+| Replicated | Plain | 47.941 | 45.42 | 51.64 | 156.85 | 309.98 | 25,334,917 |
+| Replicated | Encrypted | 47.966 | 53.32 | 61.23 | 158.55 | 310.44 | 25,433,957 |
+
+Compared with `77db842dcb` (binary SHA-256 prefix `afeef388d148`),
+the optimized binary `d21b7a6a6602` reduced median encrypted reopen
+time from 26.45 to 19.67 ms locally and 78.20 to 61.23 ms for replicated
+graphs. Plain times changed from 13.23 to 13.36 ms and 52.30 to 51.64 ms.
+Within each path all 16 trials across both revisions agreed on the ranking
+digest and vector reads (120,156 local and 120,131 replicated). Both used
+a resident vector loader and warm filesystem caches. The replicated path
+planned and applied committed records in one process. These measurements
+exclude network traffic and consensus latency.
