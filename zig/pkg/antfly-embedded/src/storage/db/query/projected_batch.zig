@@ -34,7 +34,7 @@ const ScalarObject = struct {
         return true;
     }
 
-    fn prepare(self: *@This(), view: *View) !bool {
+    fn prepare(self: *@This(), view: *View, selector: *const Selector) !bool {
         const raw = view.root.raw;
         // The fast path has exactly one level of JSON nesting. Only the
         // scanner uses scratch. Dense entries borrow keys for this row.
@@ -66,9 +66,21 @@ const ScalarObject = struct {
                     self.strings[n] = s;
                     node.logical = .{ .string = &self.strings[n] };
                 },
-                // Leave numeric conversion lazy. Exact ranges consume
-                // the original spelling, including integers beyond i64.
-                .number => {},
+                // Dynamic JSON parsing would allocate a copy of this
+                // token before converting it. Only decode projected fields.
+                // The scanner validated the spelling, which remains in
+                // node.raw for exact predicates and out-of-range integers.
+                .number => |s| if (selector.fields.contains(name)) {
+                    node.logical = switch (std.json.Value.parseFromNumberSlice(s)) {
+                        .integer => |i| .{ .integer = i },
+                        .float => |f| .{ .float = f },
+                        .number_string => |text| blk: {
+                            self.strings[n] = text;
+                            break :blk .{ .number_string = &self.strings[n] };
+                        },
+                        else => unreachable,
+                    };
+                },
                 .true, .false => node.logical = .{ .bool = token == .true },
                 .null => node.logical = .null,
                 else => return false,
@@ -161,7 +173,7 @@ fn Batch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?Scalar, co
             // Bound speculative work on nested or wide documents. Even
             // exhaustion of the local buffer retries ordinary preparation.
             var object: ScalarObject = undefined;
-            if (self.scalar_object and raw.len <= 4096 and (object.prepare(&view) catch false))
+            if (self.scalar_object and raw.len <= 4096 and (object.prepare(&view, self.selector) catch false))
                 return self.collect(filters, scratch, id, &view);
             var scanner = std.json.Scanner.initCompleteInput(scratch, raw);
             defer scanner.deinit();
@@ -306,7 +318,11 @@ test "time series projected scalar rows borrow strings and decline invalid docum
         ,
         \\{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7}
         ,
-    }, [_]?i128{ 19, 20, null }) |row, expected| {
+        \\{"at": -9223372036854775809 }
+        ,
+        \\{"at":1.5}
+        ,
+    }, [_]?i128{ 19, 20, null, -9223372036854775809, null }) |row, expected| {
         @memcpy(bytes[0..row.len], row);
         try std.testing.expect((try batch.project(&filters, std.testing.failing_allocator, "c", bytes[0..row.len])).?);
         @memset(&bytes, 0);
