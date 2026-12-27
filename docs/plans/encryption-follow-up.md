@@ -2812,3 +2812,89 @@ For a fresh write followed by recovery, `s3-tls` additionally accepts
 `plan` and `evidence` with a corresponding `_sha256` field for each.
 The writer response must identify the version recovered. Keep AWS
 qualification offline until an environment is explicitly approved.
+
+### December 27 retained generations and cold quorum checks
+
+The two mixed-buffer lost-volume cases at `eb2cce0ea2` saved the stopped
+table and its journal on a separate encrypted APFS volume. After the live
+stores rotated keys, the retained files still required the predecessor.
+The unavailable disk prevented retirement even with a verified retained
+copy. Both Raft and QuePaxa passed in 293 seconds total on spiderbeetle
+with stripped Debug CLI `98a17de3b49a` and fixture seed 683.
+
+At `2702d245ec`, a voter missed a LEANN replacement and a generated
+ranking change while offline. Only this voter moved to successor keys.
+The test interrupted journal publication and required that voter in two
+consecutive cold majorities. It checked the recovered rankings, envelope
+identities and stopped file inventory without another embedding request.
+Both backends passed in 60 seconds with the same binary. The
+`encrypted-replica-recovery` selection at `6513bd854c` requires both
+cases, bringing that selection to 56 cases. These focused runs do not
+establish a full 56-case pass.
+
+The clustered managed range workload also passed with 256 rows, dense
+matches and wide joins in 864 seconds. This was a Debug correctness run.
+
+### Released catalogs and retirement decisions
+
+At `19483c1f8c`, the pinned v0.3.12 metadata tests generated the pending
+catalog, committed ACK and completed catalog for an actual canceled FK
+reservation. Python checked the release signature and both index changes.
+The stripped baseline metadata proof target passed 63 tests at
+`0e5a65d3df`. The current engine rejects a classical-only proposal against
+the pending reservation, restores the completed state and verifies its
+receipt after a cold reopen. Raft snapshot and standby recovery check both
+indexes and reject a reversal. This fixture does not cover a customer log.
+
+At `e40080347d`, cancellation records the reserved successor even before
+the first page receipt. The offline lifecycle and historical receipt suites
+passed 379 tests with the local embedded library. Coverage includes a
+lost cleanup response, changed reservation and released plaintext column
+publication. The simulated GCS and S3 checks at `e9d622c7c0` passed 294
+focused cases. A recovery request cannot stand for different objects or
+principals across scopes. S3 also binds each CloudTrail event ID to one
+event digest. These checks use synthetic provider evidence.
+
+The stripped Debug CLI with SHA-256 prefix `afa57497c2ff` passed all 19
+`checkpoint-verifier-archive` cases. The ranked graph promotion case at
+`f97ff3d8ce` passed on this binary in 90 seconds. After an inherited row
+filter changed, both buffered and streamed research rejected the prior
+state before another model call, including after promotion. The same API
+key could create and resume a fresh plan. This exercises interactive
+research state, separate from durable research jobs.
+
+### Cold rejoin, membership and recovery checks
+
+The same stripped Debug server passed remote document grant revocation
+and shuffled join revocation on both backends. It passed regrant during
+ranked QuePaxa retrieval and context vector promotion. A three-shard
+graph run reached the SSH process's open-file limit during setup.
+With the soft limit set to 8,192 for the test process, the graph tests
+passed on both backends. The AES relational compacted catch-up case
+passed with strict hybrid TLS in 684 seconds on spiderbeetle.
+These were loopback tests with disposable clusters.
+
+A forced stop in the mixed LEANN rejoin drill left a QuePaxa vector WAL
+that needed writer replay. Since `eab17449cd`, a physical scan may request
+up to three more cold recoveries. The stopped inventory must still pass
+after recovery, and each reopen checks the expected results without
+another embedding call. Raft and QuePaxa passed together in 57 seconds
+with server `afa57497c2ff`. An invalid scan, a persistent replay request
+and an inventory error each fail the offline tests.
+
+At `de481ce72a`, the proof suite passed 30 prerequisites and 39 focused
+cases, including the ordered learner, joint and exit intents and both
+committed configuration entries. The separate FK suite passed one
+placement check and 33 admission cases after increasing the stack for
+two Debug test binaries at `d793f7c7b2`. The production stack is unchanged.
+This verifies local proof construction and mounted WAL observations.
+Live managed replacement still requires a coordinated file installation
+and a metadata publication that retains the previous enrollment.
+
+At `aa0a429326`, a cancelled rewrap pins the reserved version and file
+presence across retries. The embedded test uses filesystem errors before
+and after the copy rename and loses the reply to cancellation. It reopens
+without issuing another cancellation, checks and reclaims an installed
+copy and finishes a new rewrap. The local lifecycle, simulated cloud,
+transport, kind fixture and recovery suites passed 3,746 tests and 310
+subtests. These checks used local binaries and simulated provider evidence.
