@@ -30,7 +30,6 @@ const Program = embedded.EmbeddedModule(struct {
 }, catalog.bf16_rows_projection_entries);
 
 const threads = 256;
-const outputs_per_block = threads / 32 * description.columns;
 
 pub const Module = struct {
     program: Program = .{},
@@ -56,8 +55,16 @@ pub const Module = struct {
         var n: u32 = @intCast(out_width);
         var has_bias: u32 = @intFromBool(bias != null);
         var args = [_]?*anyopaque{ &dst, &x, &w, &bias_ptr, &row_count, &k, &n, &has_bias };
-        const blocks = std.math.divCeil(u32, n, outputs_per_block) catch unreachable;
-        try self.program.launch(ctx, if (f32_output) .f32 else .bf16, blocks, 1, threads, &args);
+        const schedule = description.Schedule.choose(rows, out_width);
+        const blocks = std.math.divCeil(u32, n, schedule.outputsPerBlock()) catch unreachable;
+        const entry: Program.Entry = if (schedule.split != 1)
+            (if (f32_output) .f32_c2_split8 else .bf16_c2_split8)
+        else switch (schedule.columns) {
+            2 => if (f32_output) .f32_c2 else .bf16_c2,
+            4 => if (f32_output) .f32_c4 else .bf16_c4,
+            else => if (f32_output) .f32_c8 else .bf16_c8,
+        };
+        try self.program.launch(ctx, entry, blocks, 1, threads, &args);
     }
 
     pub fn deinit(self: *Module, ctx: *Context) void {
@@ -78,7 +85,11 @@ test "BF16 rows projection gives every row the bits of its one-row projection an
     var module: Module = .{};
     defer module.deinit(&ctx);
     const k = 2304;
-    const n = 1027;
+    for ([_]usize{ 1027, 200 }) |n| try checkRows(allocator, &ctx, &module, k, n);
+}
+
+fn checkRows(allocator: std.mem.Allocator, ctx: *Context, module: *Module, k: usize, n: usize) !void {
+    const split = description.Schedule.choose(1, n).split;
     var prng = std.Random.DefaultPrng.init(7);
     const x = try allocator.alloc(u16, 8 * k);
     defer allocator.free(x);
@@ -89,34 +100,34 @@ test "BF16 rows projection gives every row the bits of its one-row projection an
     testBits(&prng, x, 4);
     testBits(&prng, w, 0.2);
     testBits(&prng, bias, 1);
-    var dx = try DeviceBuffer.allocWithPurpose(&ctx, x.len * 2, .command_workspace);
-    defer dx.free(&ctx);
-    var dw = try DeviceBuffer.allocWithPurpose(&ctx, w.len * 2, .command_workspace);
-    defer dw.free(&ctx);
-    var db = try DeviceBuffer.allocWithPurpose(&ctx, bias.len * 2, .command_workspace);
-    defer db.free(&ctx);
-    try dx.copyFromHost(&ctx, std.mem.sliceAsBytes(x));
-    try dw.copyFromHost(&ctx, std.mem.sliceAsBytes(w));
-    try db.copyFromHost(&ctx, std.mem.sliceAsBytes(bias));
-    var many = try DeviceBuffer.allocWithPurpose(&ctx, 8 * n * 4, .command_workspace);
-    defer many.free(&ctx);
-    var one = try DeviceBuffer.allocWithPurpose(&ctx, n * 4, .command_workspace);
-    defer one.free(&ctx);
+    var dx = try DeviceBuffer.allocWithPurpose(ctx, x.len * 2, .command_workspace);
+    defer dx.free(ctx);
+    var dw = try DeviceBuffer.allocWithPurpose(ctx, w.len * 2, .command_workspace);
+    defer dw.free(ctx);
+    var db = try DeviceBuffer.allocWithPurpose(ctx, bias.len * 2, .command_workspace);
+    defer db.free(ctx);
+    try dx.copyFromHost(ctx, std.mem.sliceAsBytes(x));
+    try dw.copyFromHost(ctx, std.mem.sliceAsBytes(w));
+    try db.copyFromHost(ctx, std.mem.sliceAsBytes(bias));
+    var many = try DeviceBuffer.allocWithPurpose(ctx, 8 * n * 4, .command_workspace);
+    defer many.free(ctx);
+    var one = try DeviceBuffer.allocWithPurpose(ctx, n * 4, .command_workspace);
+    defer one.free(ctx);
     const got_many = try allocator.alloc(f32, 8 * n);
     defer allocator.free(got_many);
     const got_one = try allocator.alloc(f32, n);
     defer allocator.free(got_one);
     for (1..9) |rows| {
-        try module.project(&ctx, many, dx, dw, db, rows, k, n, true);
-        try many.copyToHost(&ctx, std.mem.sliceAsBytes(got_many[0 .. rows * n]));
+        try module.project(ctx, many, dx, dw, db, rows, k, n, true);
+        try many.copyToHost(ctx, std.mem.sliceAsBytes(got_many[0 .. rows * n]));
         for (0..rows) |r| {
-            try module.project(&ctx, one, try dx.borrowRange(r * k * 2, k * 2), dw, db, 1, k, n, true);
-            try one.copyToHost(&ctx, std.mem.sliceAsBytes(got_one));
+            try module.project(ctx, one, try dx.borrowRange(r * k * 2, k * 2), dw, db, 1, k, n, true);
+            try one.copyToHost(ctx, std.mem.sliceAsBytes(got_one));
             for (0..n) |c| {
                 try std.testing.expectEqual(@as(u32, @bitCast(got_one[c])), @as(u32, @bitCast(got_many[r * n + c])));
                 if (rows == 1) {
                     const bias_value: f32 = @bitCast(@as(u32, bias[c]) << 16);
-                    const expected = description.referenceDot(x[r * k ..][0..k], w[c * k ..][0..k]) + bias_value;
+                    const expected = description.referenceDot(x[r * k ..][0..k], w[c * k ..][0..k], split) + bias_value;
                     try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got_one[c])));
                 }
             }
