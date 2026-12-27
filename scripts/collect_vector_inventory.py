@@ -460,11 +460,12 @@ def _collect_vectors(
             sha256=digest,
         )
     ]
-    marker = inherited_journal_marker(envelope)
-    if not path_absent(marker) and path_absent(marker.with_name("directory.key")):
-        if marker.stat().st_size != 64:
+    journal_marker = inherited_journal_marker(envelope)
+    journal_key = journal_marker.with_name("directory.key")
+    if not path_absent(journal_marker) and path_absent(journal_key):
+        if journal_marker.stat().st_size != 64:
             raise ValueError("invalid inherited journal marker")
-        copies[0]["inherited_journal_marker_sha256"] = file_sha256(marker).hex()
+        copies[0]["inherited_journal_marker_sha256"] = file_sha256(journal_marker).hex()
     if files is None:
         files = native_vector_files(primary)
     linked = {}
@@ -486,11 +487,11 @@ def _collect_vectors(
         report = _probe(binary, key_root, owner, ring, item, "index-control")
         item["sha256"] = report["sha256"]
         if item["kind"] == "hbc_posting":
-            marker = path.with_name("AUTHORITY")
-            if not path_absent(marker):
+            authority = path.with_name("AUTHORITY")
+            if not path_absent(authority):
                 if (
-                    marker.lstat().st_size != 32
-                    or report.get("authority_sha256") != file_sha256(marker).hex()
+                    authority.lstat().st_size != 32
+                    or report.get("authority_sha256") != file_sha256(authority).hex()
                 ):
                     raise ValueError(
                         "posting authority differs from authenticated control"
@@ -580,16 +581,15 @@ def _collect_vectors(
     if standalone is not None:
         generations = directory_envelope_members(primary)[2]
         if journal_owner is not None:
-            key = marker.with_name("directory.key")
-            if not journal_owner.strip() or key not in generations:
+            if not journal_owner.strip() or journal_key not in generations:
                 raise ValueError("expected independent journal envelope and owner")
             journal = dict(
                 common,
                 ref=ref_prefix + "change_journal/directory.key",
                 format="directory_key",
                 owner=journal_owner,
-                path=str(key),
-                sha256=file_sha256(key).hex(),
+                path=str(journal_key),
+                sha256=file_sha256(journal_key).hex(),
             )
             if journal_profile is not None:
                 journal["recovery_profile"] = journal_profile

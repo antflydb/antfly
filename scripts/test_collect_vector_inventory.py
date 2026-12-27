@@ -201,7 +201,8 @@ def test_standalone_inherited_journal_covers_every_lane_without_vectors(
         retention.check_secondary_coverage(*args)
 
 
-def test_standalone_journal_needs_explicit_owner(tmp_path):
+@pytest.mark.parametrize("with_posting", [False, True])
+def test_standalone_journal_needs_explicit_owner(tmp_path, monkeypatch, with_posting):
     root = tmp_path.resolve()
     primary = root / "primary"
     journal = primary / "change_journal"
@@ -214,6 +215,27 @@ def test_standalone_journal_needs_explicit_owner(tmp_path):
     (journal / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
     (journal / "wal/index").write_bytes(bytes(68))
     args = binary, primary, "primary", ring
+    if with_posting:
+        posting = primary / "indexes/dense/posting-segments"
+        posting.mkdir(parents=True)
+        for name in ("CURRENT", "AUTHORITY", "segment-1.afps"):
+            (posting / name).write_bytes(bytes(32))
+
+        def probe(_cli, directory, owner, _ring, index, command, path, kind, *_):
+            assert (directory, owner, index) == (primary, "primary", "dense")
+            assert command == "index-control" and kind == "hbc_posting"
+            assert path == posting / "CURRENT"
+            return dict(
+                kind=kind,
+                sha256=collector.file_sha256(path).hex(),
+                envelope_sha256=collector.file_sha256(primary / "directory.key").hex(),
+                authority_sha256=collector.file_sha256(posting / "AUTHORITY").hex(),
+                active_extent=dict(generation=2, committed_bytes=0),
+                sealed_extents=[],
+                segments=[dict(generation=1, segment_checksum=7)],
+            )
+
+        monkeypatch.setattr(collector, "_verify_index_file", probe)
     with pytest.raises(ValueError, match="independent journal"):
         collector.collect(*args, journal_owner="journal")
     # An inherited journal cannot present an independently keyed checkpoint.
@@ -228,7 +250,13 @@ def test_standalone_journal_needs_explicit_owner(tmp_path):
         rows = collector.collect(
             *args, profile="default", journal_owner="journal", journal_profile=override
         )["copies"]
+        if with_posting:
+            vector_rows = [row for row in rows if row.get("index_name") == "dense"]
+            assert len(vector_rows) == 2
+            assert all(row["envelope"] == rows[0]["path"] for row in vector_rows)
+            rows = [row for row in rows if row.get("index_name") != "dense"]
         assert len(rows) == 5
+        assert rows[1]["path"] == str(journal / "directory.key")
         assert all(
             row["owner"] == "journal"
             and row["recovery_profile"] == (override or "default")
