@@ -933,6 +933,139 @@ def _bind_index_owners(rows):
 
 
 @pytest.mark.parametrize("replicated", [False, True])
+def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replicated):
+    from recovery import encrypted_indexes as indexes
+
+    binary, ring = tmp_path / "cli", tmp_path / "keyring"
+    binary.touch()
+    ring.touch()
+    primary = tmp_path / "table-db"
+    canonical = primary / "indexes/profiles"
+    selected = primary / ".repair-shadow-11-2/indexes/profiles"
+    stale = primary / ".repair-shadow-22-3/indexes/profiles"
+    filename = "leann.replica" if replicated else "leann.store"
+    for directory in (canonical, selected, stale):
+        directory.mkdir(parents=True)
+    pointer = canonical / indexes.ROOT_POINTER
+    manifest = selected / indexes.GENERATION
+    graph = selected / filename
+    files = [
+        (pointer, "active_index_root"),
+        (manifest, "index_generation"),
+        (graph, "leann_graph"),
+        (stale / filename, "leann_graph"),
+    ]
+    copies = []
+    for path, kind in files:
+        path.write_bytes(str(path).encode())
+        copies.append(
+            dict(
+                path=str(path),
+                envelope=str(primary / "directory.key"),
+                format="directory_index_artifact",
+                index_name="profiles",
+                artifact_id=int(replicated and kind == "leann_graph"),
+                kind=kind,
+            )
+        )
+    (parent,) = _bind_index_owners(copies)
+    target = hashlib.sha256(str(selected.relative_to(primary)).encode()).hexdigest()
+    reports = {
+        Path(row["path"]): dict(
+            row, index_cipher="aes256-gcm", target_sha256=target, native_v2=False
+        )
+        for row in copies
+    }
+    probed = []
+
+    def probe(cli, root, owner, keyring, name, command, path, kind, role, scope):
+        assert (cli, root, owner, keyring) == (binary, primary, parent["owner"], ring)
+        assert command == "index-artifact" and name == scope == "profiles"
+        probed.append(path)
+        return reports[path]
+
+    monkeypatch.setattr(indexes, "_verify_index_file", probe)
+    args = (binary, primary, parent["owner"], ring, "profiles")
+
+    def active():
+        return indexes.verify_active_leann(*args, replicated=replicated)
+
+    def inventory(rows):
+        indexes.verify_leann_inventory(
+            [primary],
+            [parent, *rows],
+            "profiles",
+            replicated=replicated,
+            binary=binary,
+            keyring_profiles={parent["recovery_profile"]: {"keyring": ring}},
+        )
+
+    # Unpublished shadows alone never supply an active file. Without a
+    # pointer, only the canonical file is eligible, and it must authenticate.
+    staged = pointer.rename(pointer.with_suffix(".staged"))
+    assert active() is None
+    canonical_graph = graph.rename(canonical / filename)
+    reports[canonical_graph] = reports[graph]
+    assert active() == canonical_graph
+    assert probed == [canonical_graph]
+    canonical_graph.rename(graph)
+    staged.rename(pointer)
+    probed.clear()
+    assert active() == graph
+    assert probed == [pointer, manifest, graph]
+    probed.clear()
+    indexes.verify_leann_files(*args, replicated=replicated)
+    assert probed == [pointer, manifest, graph, stale / filename]
+    inventory(copies)
+    with pytest.raises(ValueError, match="missing authenticated LEANN control"):
+        inventory(copies[1:])
+    with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
+        inventory(copies[:-1])
+    with pytest.raises(ValueError, match="unexpected LEANN control"):
+        inventory(
+            [
+                dict(copies[0], envelope=str(tmp_path / "other/directory.key")),
+                *copies[1:],
+            ]
+        )
+
+    # A retained canonical file must never mask a missing published graph.
+    (canonical / filename).touch()
+    graph.unlink()
+    assert active() is None
+    with pytest.raises(ValueError, match="missing live LEANN"):
+        indexes.verify_leann_files(*args, replicated=replicated)
+    graph.symlink_to(stale / filename)
+    with pytest.raises(ValueError, match="invalid LEANN member"):
+        active()
+    graph.unlink()
+    graph.touch()
+    for path, field, bad in (
+        (pointer, "target_sha256", "ab" * 32),
+        (manifest, "target_sha256", "cd" * 32),
+        (pointer, "native_v2", True),
+        (manifest, "native_v2", True),
+        (graph, "artifact_id", int(not replicated)),
+        (graph, "index_cipher", "plaintext"),
+    ):
+        previous = reports[path][field]
+        reports[path][field] = bad
+        with pytest.raises(ValueError):
+            active()
+        reports[path][field] = previous
+
+    def change_selection(*args):
+        result = probe(*args)
+        if result["kind"] == "leann_graph":
+            pointer.write_bytes(b"another selection")
+        return result
+
+    monkeypatch.setattr(indexes, "_verify_index_file", change_selection)
+    with pytest.raises(ValueError, match="changed during verification"):
+        active()
+
+
+@pytest.mark.parametrize("replicated", [False, True])
 def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
     from recovery.encrypted_indexes import verify_leann_inventory
 

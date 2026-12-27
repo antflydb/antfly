@@ -133,6 +133,7 @@ with pytest.MonkeyPatch.context() as patch:
         verify_graph_inventory,
         verify_index_lsm,
         verify_index_repair,
+        verify_active_leann,
         verify_leann_files,
         verify_leann_inventory,
         verify_sparse_inventory,
@@ -7107,6 +7108,28 @@ def test_encrypted_vector_indexes_cold_restart(
             cluster.stop()
 
 
+def _wait_for_active_leann(cluster, group, node, name):
+    replica = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+    identity = (replica / "root_identity.checkpoint").read_bytes()
+    primary, owner = _table_directory_stores(replica, group, identity, cluster.backend)[
+        0
+    ]
+    ring = cluster.voter_primary_keyrings.get(
+        node,
+        Path(cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]),
+    )
+    probe = partial(
+        verify_active_leann,
+        cluster.cli_binary,
+        primary,
+        owner,
+        ring,
+        name,
+        replicated=cluster.backend == "quepaxa",
+    )
+    assert wait_until(probe, timeout_s=30), (primary, name, cluster.debug_logs())
+
+
 def _exercise_encrypted_leann(cluster, session):
     from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
 
@@ -7130,7 +7153,6 @@ def _exercise_encrypted_leann(cluster, session):
     # DataServer.enablesReplicatedLeann selects the committed graph for
     # QuePaxa. Raft rebuilds the graph locally on each shard owner.
     replicated = cluster.backend == "quepaxa"
-    filename = "leann.replica" if replicated else "leann.store"
 
     def verify(binary, primary, owner, ring):
         verify_leann_files(binary, primary, owner, ring, index, replicated=replicated)
@@ -7161,11 +7183,7 @@ def _exercise_encrypted_leann(cluster, session):
         ]
         _check_vector_probes(cluster, session, table, probes)
         for node in cluster.data_node_ids:
-            primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
-            assert wait_until(
-                lambda: (primary / "indexes" / index / filename).is_file(),
-                timeout_s=30,
-            ), cluster.debug_logs()
+            _wait_for_active_leann(cluster, group, node, index)
         previous = _restart_index_voters(
             cluster, group, markers, verify, rotate=True, previous=previous
         )
@@ -9848,16 +9866,8 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
                 assert coverage["skipped"] == total - produced, coverage
                 assert coverage["healthy"] is True, coverage
         if leann:
-            filename = (
-                "leann.replica" if cluster.backend == "quepaxa" else "leann.store"
-            )
             for node in voters:
-                primary = (
-                    cluster.data_volumes[node - 4]
-                    / f"data-{node}-replicas/group-{group}/table-db"
-                )
-                path = primary / "indexes" / "profiles" / filename
-                assert wait_until(path.is_file, timeout_s=30), cluster.debug_logs()
+                _wait_for_active_leann(cluster, group, node, "profiles")
         if graph:
             _assert_document_terms(
                 cluster, session, table, [n - 4 for n in voters], terms, expected
@@ -10716,7 +10726,12 @@ def _audit_replacement_primaries(
     if leann:
         # LEANN stores a graph artifact without a dense posting WAL.
         verify_leann_inventory(
-            primaries, copies, "profiles", replicated=cluster.backend == "quepaxa"
+            primaries,
+            copies,
+            "profiles",
+            replicated=cluster.backend == "quepaxa",
+            binary=cluster.cli_binary,
+            keyring_profiles={"rotated": {"keyring": successor}},
         )
     if generated:
         verify_vector_inventory(primaries, copies)
@@ -21747,7 +21762,12 @@ def _lose_voter_volume(
         _assert_graph_and_text_inventory(copies)
     if leann:
         verify_leann_inventory(
-            primaries, copies, "profiles", replicated=cluster.backend == "quepaxa"
+            primaries,
+            copies,
+            "profiles",
+            replicated=cluster.backend == "quepaxa",
+            binary=cluster.cli_binary,
+            keyring_profiles=profiles,
         )
     if generated:
         verify_vector_inventory(primaries, copies)
