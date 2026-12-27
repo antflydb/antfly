@@ -52,28 +52,64 @@ def test_distributed_extraction_replay_rejected_before_rotation(
     assert change("b").status_code == 200
 
 
-def _advance_rotation(api, path, response, cluster, count=1):
+def _advance_rotation(
+    api, path, response, cluster, count=1, *, shards=1, restart=False
+):
     assert response.status_code == 202, response.text
     job = response.json()
-    endpoint = path + f"/reprocess-jobs/{job['job_id']}/advance"
+    status = path + f"/reprocess-jobs/{job['job_id']}"
+    scanned, pending = 0, shards
+    restarted = False
 
-    scanned = 0
+    if restart:
+        # This gateway has a different job on the same table and artifact.
+        # A misrouted retry must never operate on that job.
+        peer = cluster.data_api_urls[1] + path + "/reprocess-jobs"
+        created = api.s.post(peer, json={"advance": False}, timeout=10)
+        assert created.status_code == 202, created.text
+        other = created.json()["job_id"]
+        assert 0 < other < 2**53 and 0 < job["job_id"] < 2**53
+        wrong = api.s.post(f"{peer}/{job['job_id']}/cancel", json={}, timeout=10)
+        assert wrong.status_code == 404, wrong.text
+        assert api.s.get(f"{peer}/{other}", timeout=10).json()["phase"] == "queued"
+        assert api.s.post(f"{peer}/{other}/cancel", json={}, timeout=10).ok
+
+    def recovered():
+        check = api._request("GET", status)
+        if check.status_code in (404, 502, 503, 504):
+            return None
+        check.raise_for_status()
+        return check.json()
 
     def advance():
-        nonlocal scanned
-        result = api.post(endpoint, {})
-        assert 0 <= result["scanned"] - scanned <= job["limit"], result
+        nonlocal scanned, pending, restarted
+        result = api.post(status + "/advance", {})
+        assert 0 <= result["scanned"] - scanned <= pending * job["limit"], result
         scanned = result["scanned"]
         assert result["reprocessed"] == scanned and result["failed"] == 0, result
         if result["phase"] == "queued":
             # Installing the binding can defer the shard before admission.
             # A larger shard can also make partial progress on each advance.
-            assert result["pending_shards"] == 1 and scanned <= count, result
+            assert 0 < result["pending_shards"] <= pending and scanned <= count, result
+            pending = result["pending_shards"]
+            if restart and scanned and not restarted:
+                # The accepting gateway owns this job, including the
+                # independent resume key of each unfinished shard.
+                issuer = cluster.data_procs[0]
+                issuer.kill()
+                issuer.wait(timeout=10)
+                cluster.restart_crashed_node(metadata=False, index=0)
+                restored = wait_until(recovered, timeout_s=30, interval_s=0.25)
+                assert restored == result and "model_binding" not in restored
+                restarted = True
             return None
         assert result["phase"] == "succeeded" and scanned == count, result
         return result
 
-    assert wait_until(advance, timeout_s=30, interval_s=0.25), cluster.debug_logs()
+    assert wait_until(advance, timeout_s=90 if restart else 30, interval_s=0.25), (
+        cluster.debug_logs()
+    )
+    assert not restart or restarted
 
 
 @pytest.mark.parametrize("mirror", [False, True], ids=["leaf", "downstream"])
@@ -81,8 +117,9 @@ def test_distributed_generator_rotation(
     three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server, mirror
 ):
     cluster = three_by_three_backup_cluster
+    shards = 1 if mirror else 3
     api, server, table, path, model, calls, rotate, _, _ = _rotation_generator(
-        replicated_api, pdf_ocr_e2e_server
+        replicated_api, pdf_ocr_e2e_server, num_shards=shards
     )
     outputs = ["advice"]
     if mirror:
@@ -97,7 +134,10 @@ def test_distributed_generator_rotation(
         )
         outputs.append("mirror")
 
-    docs = {key: {"body": "example " + key} for key in ("one", "two", "three")}
+    keys = ["one", "two", "three"]
+    if not mirror:
+        keys += ["A-prefix", "B-prefix", "a", "b", "z", "J", "9", "0", "Z"]
+    docs = {key: {"body": "example " + key} for key in keys}
 
     def published(revision, *, replay=None):
         observed = {}
@@ -131,7 +171,15 @@ def test_distributed_generator_rotation(
         server.generator_model = model(revision)
         server.generator_text = f"suggestion {revision}"
         response = rotate(revision, reprocess={"selection": selection, "limit": 2})
-        _advance_rotation(api, path, response, cluster, count=len(docs))
+        _advance_rotation(
+            api,
+            path,
+            response,
+            cluster,
+            count=len(docs),
+            shards=shards,
+            restart=not mirror and revision == "b",
+        )
         published(revision)
 
     # A manual request for a single key must run the current model again

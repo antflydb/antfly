@@ -1986,7 +1986,7 @@ pub fn resolveGroupForKeyPinnedUntil(
     };
 }
 
-fn findTableByName(
+pub fn findTableByName(
     tables: []const metadata_table_manager.TableRecord,
     table_name: []const u8,
 ) ?*const metadata_table_manager.TableRecord {
@@ -2228,6 +2228,26 @@ pub fn tableGroupDescriptorProjectionControlled(
     return null;
 }
 
+/// All publishers affected by one catalog update must use the same
+/// physical definition. A compact, catalog-wide projection omits it.
+pub fn captureOwnerTable(catalog: CatalogSource, table: []const u8, budget: RoutingBudget) !OwnedRoutingSnapshot {
+    try budget.checkpoint();
+    const capture = catalog.vtable.linearizable_table_routing_snapshot orelse return error.CatalogRoutingUnavailable;
+    if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot) return error.CatalogRoutingUnavailable;
+    return .{
+        .source = .{ .ptr = catalog.ptr, .snapshot = unsupportedRoutingSnapshot, .free_snapshot = catalog.vtable.free_routing_snapshot },
+        .value = try capture(catalog.ptr, table, budget.deadline_ns),
+    };
+}
+
+pub fn ownerObservation(snapshot: metadata_api.CatalogRoutingSnapshot) metadata_api.CatalogRoutingChangeToken {
+    return .{
+        .metadata_group_id = snapshot.metadata_group_id,
+        .metadata_incarnation = snapshot.metadata_incarnation,
+        .revision = snapshot.catalog_revision,
+    };
+}
+
 fn descriptorProjectionFromRoutingSnapshot(
     alloc: std.mem.Allocator,
     snapshot: metadata_api.CatalogRoutingSnapshot,
@@ -2237,25 +2257,26 @@ fn descriptorProjectionFromRoutingSnapshot(
     const table = findTableByName(snapshot.tables, table_name) orelse return null;
     for (snapshot.ranges) |range| {
         if (range.table_id != table.table_id or range.group_id != group_id) continue;
-        var projection = try descriptorProjectionFromValues(
-            alloc,
-            table.table_id,
-            metadata_table_manager.rangeDocIdentityShardId(range),
-            metadata_table_manager.rangeDocIdentityRangeId(range),
-            table.schema_json,
-            if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json,
-            table.storage,
-            .{ .start = range.start_key, .end = range.end_key orelse "" },
-            restoreIdentityFromRange(range),
-        );
-        projection.catalog_observation = .{
-            .metadata_group_id = snapshot.metadata_group_id,
-            .metadata_incarnation = snapshot.metadata_incarnation,
-            .revision = snapshot.catalog_revision,
-        };
+        var projection = try descriptorProjectionFromTableRange(alloc, table.*, range);
+        projection.catalog_observation = ownerObservation(snapshot);
         return projection;
     }
     return null;
+}
+
+pub fn descriptorProjectionFromTableRange(alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord) !TableGroupDescriptorProjection {
+    if (range.table_id != table.table_id) return error.IdentityNamespaceMismatch;
+    return descriptorProjectionFromValues(
+        alloc,
+        table.table_id,
+        metadata_table_manager.rangeDocIdentityShardId(range),
+        metadata_table_manager.rangeDocIdentityRangeId(range),
+        table.schema_json,
+        if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json,
+        table.storage,
+        .{ .start = range.start_key, .end = range.end_key orelse "" },
+        restoreIdentityFromRange(range),
+    );
 }
 
 test "owner descriptor projection retains the catalog observation with the physical definition" {

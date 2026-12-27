@@ -326,7 +326,14 @@ pub const Operations = struct {
             error.UnknownGroup,
             error.ReadUnavailable,
             => error.GroupLeaderUnavailable,
-            error.StorageReadTemporarilyUnavailable => error.StorageReadTemporarilyUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.ConcurrencyUnavailable,
+            error.ResourceTemporarilyUnavailable,
+            error.StorageKernelOwnerStaleDescriptor,
+            error.StorageBusy,
+            error.StorageOwnerAdmissionPending,
+            error.WriterLocked,
+            => error.StorageReadTemporarilyUnavailable,
             // A bounded Raft quorum/apply wait is a retryable availability
             // outcome, independent of the caller's request deadline. Preserve
             // its identity so remote and local reads have the same contract.
@@ -2346,6 +2353,11 @@ fn consumerTests() type {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.algebraicPartials(alloc, .{}, 7, "docs", "{}"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "chunks"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifests(alloc, .{}, 7, "docs", "doc:a"));
+            for ([_]anyerror{ error.ConcurrencyUnavailable, error.StorageKernelOwnerStaleDescriptor, error.StorageBusy }) |failure| {
+                fake.artifact_error = failure;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "chunks"));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifests(alloc, .{}, 7, "docs", "doc:a"));
+            }
             fake.artifact_error = error.ResourceBudgetExceeded;
             try std.testing.expectError(error.ResourceBudgetExceeded, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "dense"));
             try std.testing.expectEqual(error.GroupLeaderUnavailable, mapLookupError(error.NotLeader));
