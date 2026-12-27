@@ -162,6 +162,36 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
     assert row["matched_by_role"] == {"metadata": jobs, "data": reads}
 
 
+def _add_catalog_dispatch(routes, matrix):
+    for role, operations in matrix.CATALOG_ROLES.items():
+        for operation in operations:
+            row = routes.setdefault(
+                operation, {"matched": [matrix.CATALOG_DISPATCH], "matched_by_role": {}}
+            )
+            row["matched_by_role"][role] = [matrix.CATALOG_DISPATCH]
+
+
+def test_catalog_dispatch_matrix_requires_each_listener_on_both_engines():
+    import replication_matrix as matrix
+
+    assert matrix.CATALOG_DISPATCH in matrix.scenarios()
+    routes = {}
+    _add_catalog_dispatch(routes, matrix)
+    assert not list(matrix.catalog_dispatch_failures(routes))
+    operation = "DELETE /db/v1/tables/{tableName}/indexes/{indexName}"
+    for role in ("metadata", "data"):
+        roles = routes[operation]["matched_by_role"]
+        original = roles.pop(role)
+        assert list(matrix.catalog_dispatch_failures(routes)) == [
+            f"Missing paired {role} dispatch for {operation}"
+        ]
+        roles[role] = ["unrelated scenario"]
+        assert list(matrix.catalog_dispatch_failures(routes))
+        roles[role] = original
+    del routes[operation]
+    assert len(list(matrix.catalog_dispatch_failures(routes))) == 2
+
+
 def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     import replication_matrix as matrix
 
@@ -185,6 +215,7 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
         }
         for operation, status in matrix.REJECTIONS.items()
     }
+    _add_catalog_dispatch(routes, matrix)
     routes[DOCUMENT] = {"matched": list(cases)}
     report = {"routes": routes, "builds": [build], "excluded_binary_changes": []}
 

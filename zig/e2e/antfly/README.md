@@ -502,7 +502,7 @@ root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
 each scenario. Keep the selected executable unchanged throughout the run.
 
 ```bash
-(cd zig && zig build antfly -Doptimize=ReleaseFast -Dstrip=true)
+(cd zig && zig build antfly -Dstrip=true)
 cd zig/e2e/antfly
 uv run --with PyYAML python replication_matrix.py \
   --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
@@ -514,6 +514,10 @@ pairs, or any route without a paired success, except for the eight explicit
 data gateway rejections in [the checker](replication_matrix.py). These require
 a paired assertion of the expected error and must have no successful response.
 Every scenario must contribute a common operation on the same role.
+The catalog lifecycle scenario requires seven metadata operations and four
+data gateway operations on both engines. Exercising a route only through
+one listener cannot satisfy the other listener's check.
+
 The runner atomically replaces the report at startup and after each teardown.
 Only passing cases contribute observations. During the run, `matrix.passed`
 stays false and `matrix.pytest_exit_code` is null. An interruption leaves

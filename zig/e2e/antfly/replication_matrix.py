@@ -39,6 +39,36 @@ REJECTIONS = {
 }
 
 
+# A gateway can take a different path from the metadata public listener.
+# Require the same lifecycle on each role on the two copies of the binary.
+CATALOG_DISPATCH = (
+    "test_replication_recovery.py::test_public_metadata_catalog_dispatch[{engine}]"
+)
+_TABLE = "/db/v1/tables/{tableName}"
+_INDEX = _TABLE + "/indexes/{indexName}"
+_ENRICHMENT = _TABLE + "/artifacts/{artifactName}/enrichment"
+CATALOG_ROLES = {
+    "metadata": (
+        f"POST {_TABLE}",
+        f"PUT {_TABLE}/schema",
+        f"POST {_INDEX}",
+        f"DELETE {_INDEX}",
+        f"PUT {_ENRICHMENT}",
+        f"DELETE {_ENRICHMENT}",
+        f"DELETE {_TABLE}",
+    ),
+    "data": (f"GET {_TABLE}", f"POST {_INDEX}", f"GET {_INDEX}", f"DELETE {_INDEX}"),
+}
+
+
+def catalog_dispatch_failures(routes):
+    for role, operations in CATALOG_ROLES.items():
+        for operation in operations:
+            matches = routes.get(operation, {}).get("matched_by_role", {})
+            if CATALOG_DISPATCH not in matches.get(role, ()):
+                yield f"Missing paired {role} dispatch for {operation}"
+
+
 def scenarios(include_recovery=False):
     cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
     if include_recovery:
@@ -77,6 +107,9 @@ def failures(report, cases, digest):
             yield f"Missing passing case {node}"
         for node in sorted(observed - expected):
             yield f"Unexpected case {node}"
+
+    if CATALOG_DISPATCH in cases:
+        yield from catalog_dispatch_failures(report["routes"])
 
     paired = set()
     for operation, row in report["routes"].items():
