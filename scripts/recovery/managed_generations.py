@@ -34,6 +34,9 @@ from recovery.key_dependency import (
 from recovery.replica_directories import MANAGED_GENERATION_DIRS as GENERATION_DIRS
 
 
+CHECKPOINT_STAGING = "managed-checkpoint-staging"
+
+
 class ManagedCoverageError(ValueError):
     """Stable refusal reason shared by local collection and mounted replay."""
 
@@ -244,6 +247,8 @@ def track_managed_member(path):
     """Pin controls even when the generic envelope walk skips regular files."""
     return (
         path.name in GENERATION_DIRS
+        or path.name == CHECKPOINT_STAGING
+        or path.parent.name == CHECKPOINT_STAGING
         or path.parent.name in GENERATION_DIRS
         or path.name
         in (
@@ -455,7 +460,13 @@ def check_managed_generations(generations, receipts):
     for path, version in generations.items():
         parent = path.parent
         name = path.name
-        if name in GENERATION_DIRS:
+        # Donor receipts and incoming partials wrap transfer keys independently
+        # of the selected generation. No existing ordinary-state or envelope
+        # receipt can discharge those dependencies. Pin the empty directory,
+        # and refuse even a lone partial until the owner finishes cleanup.
+        if parent.name == CHECKPOINT_STAGING:
+            raise ManagedCoverageError("managed_checkpoint_staging_incomplete")
+        if name == CHECKPOINT_STAGING or name in GENERATION_DIRS:
             info = path.lstat()
             if not stat.S_ISDIR(info.st_mode) or file_generation(info) != version:
                 raise ManagedCoverageError("invalid_managed_generation_layout")

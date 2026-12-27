@@ -885,3 +885,30 @@ def test_managed_ordinary_transfer_scope_is_not_the_apply_scope(tmp_path):
     desc["scope"] = desc["apply_scope"]
     with pytest.raises(ValueError, match="transfer_scope"):
         managed.check_voter_binding(state, Path(state["path"]))
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+@pytest.mark.parametrize(
+    "member",
+    [
+        "source-" + "ab" * 32 + "/manifest",
+        "converted-73-" + "cd" * 32 + "/receipt",
+        "source-" + "ef" * 32 + ".partial/projection",
+        "incoming.part",
+    ],
+)
+def test_managed_checkpoint_staging_blocks_key_retirement(tmp_path, mounted, member):
+    retained = Retained(tmp_path)
+    retained.generation("incoming", 5)
+    stage = retained.root / "managed-checkpoint-staging"
+    stage.mkdir()
+    retained.verify(mounted)
+    path = stage / member
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"pending transfer")
+    with pytest.raises(ValueError, match="managed_checkpoint_staging_incomplete"):
+        retained.verify(mounted)
+    path.unlink()
+    if path.parent != stage:
+        path.parent.rmdir()
+    retained.verify(mounted)
