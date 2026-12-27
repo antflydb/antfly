@@ -3383,6 +3383,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const index = chosen: {
                 _ = projection.legacyBatchProtocolVersionForRequest(prefix.config.group) catch |err| {
                     if (err != error.TopologyChanged) return err;
+                    if (comptime !linked_storage) return error.TopologyChanged;
                     break :chosen self.claimInstalledWork(quorum, prefix, claim, nonce, random) catch |failure| switch (failure) {
                         error.PrefixChanged => return error.ShardWorkChanged,
                         else => return failure,
@@ -3408,7 +3409,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         // position. Reassert the existing closed time in the very same slot.
         // The caller retains the mount and the original assignment prefix.
         fn claimInstalledWork(self: *Self, quorum: ConsensusWait, expected: Peer.AppliedPrefix, claim: shard_work.Claim, id: u64, random: std.Random) !u64 {
-            if (comptime !linked_storage) return error.TopologyChanged;
             const group = expected.config.group;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const a = self.peer.alloc;
