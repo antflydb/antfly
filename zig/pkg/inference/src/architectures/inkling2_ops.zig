@@ -517,12 +517,13 @@ pub const Sequence = struct {
     }
 };
 
-/// Steps of several rows attend one row at a time, each row the call a
-/// one-row step at its position makes, unless
-/// `ANTFLY_INKLING2_VERIFY_ATTENTION=rows` asks for one call over all rows.
+/// Steps of several rows attend all their rows in one call (on Metal each
+/// row's result equals a one-row step's bit for bit, `--check-rows`), or
+/// one row at a time, each the call a one-row step at its position makes,
+/// under `ANTFLY_INKLING2_VERIFY_ATTENTION=each`.
 fn attentionRowByRow() bool {
-    const chosen = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_VERIFY_ATTENTION") orelse return true;
-    return !std.mem.eql(u8, chosen, "rows");
+    const chosen = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_VERIFY_ATTENTION") orelse return false;
+    return std.mem.eql(u8, chosen, "each");
 }
 
 /// Synchronized stage times of eager forwards under
