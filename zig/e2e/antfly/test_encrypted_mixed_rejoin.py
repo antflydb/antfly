@@ -28,7 +28,7 @@ from conftest import DEFAULT_ANTFLY_BIN, resolve_binary_path
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
-from recovery_files import assert_voter_no_cleartext, embedded_markers, file_sha256
+from recovery_files import assert_voter_no_cleartext, file_sha256, vector_markers
 from test_encrypted_volume_recovery import keyring
 from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
 
@@ -148,7 +148,7 @@ def _recover_mixed_indexes(cluster, session, provider):
     old, new, anchor, extra, first_source, second_source = keys
     markers = backups._retained_row_markers(dict(enumerate(keys)))
     for i in (7, 31, 13):
-        markers.extend(embedded_markers(struct.pack("<8f", *_leann_vector(i))))
+        markers.extend(vector_markers(struct.pack("<8f", *_leann_vector(i))))
     profiles = {old: 7, anchor: 31}
     retired = set()
     generated = {}

@@ -27,7 +27,7 @@ from conftest import DEFAULT_ANTFLY_BIN, resolve_binary_path
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
-from recovery_files import assert_voter_no_cleartext, embedded_markers
+from recovery_files import assert_voter_no_cleartext, vector_markers
 from test_encrypted_mixed_rejoin import (
     _check_generated_coverage,
     _interrupt_journal_publication,
@@ -227,7 +227,7 @@ def _merge_and_rejoin(cluster, session, provider):
     )
     markers = backups._retained_row_markers(dict(enumerate([old, new])))
     markers.extend(backups._retained_row_markers(documents["0:small"]))
-    markers.extend(embedded_markers(struct.pack("<8f", *_leann_vector(profiles[new]))))
+    markers.extend(vector_markers(struct.pack("<8f", *_leann_vector(profiles[new]))))
 
     def scan():
         for member in cluster.data_node_ids:
