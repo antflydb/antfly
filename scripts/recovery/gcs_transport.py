@@ -56,10 +56,11 @@ def generation_digest(bucket, name, generation):
     return hashlib.sha256(resource.encode()).hexdigest()
 
 
-def verify(config, restores, observations, now):
+def verify(config, restores, observations, now, bindings):
     """Consume only successful restores already replayed against the audited inventory."""
     plan, verified = object_transport.verify(config, observations, now)
     requests = object_transport.requests(plan, verified, "storage.objects.get")
+    matched = []
     for resource, start, end, media in restores:
         row = requests.pop(resource, None)
         if (
@@ -84,8 +85,24 @@ def verify(config, restores, observations, now):
             for side in ("client", "server")
         ):
             raise ValueError("GCS request outside media download interval")
+        # Distinct fleet scopes can pin separate transport plans for one
+        # deployment run. A repeated media GET observation must still refer
+        # to the same generation and authenticated service principal.
+        matched.append(
+            (
+                (
+                    "gcs_media",
+                    config["deployment"],
+                    config["run_id"],
+                    media["request_id_sha256"],
+                ),
+                (resource, row["principal_sha256"]),
+            )
+        )
     if requests:
         raise ValueError("GCS transport inventory includes unmatched generations")
-    return object_transport.receipt(
+    receipt = object_transport.receipt(
         config, plan, verified, [row[1] for row in restores], now
     )
+    bindings.extend(matched)
+    return receipt

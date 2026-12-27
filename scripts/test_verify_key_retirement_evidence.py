@@ -8271,6 +8271,86 @@ def test_gcs_fleet_matches_actual_download_to_deployed_route(
         assert verified["evidence_sha256"] == pins["evidence_sha256"]
 
 
+@pytest.mark.parametrize(
+    "case", ["overlap", "distinct", "changed_generation", "changed_principal"]
+)
+def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, case):
+    from test_verify_gcs_backup_recovery import (
+        gcs_transport_documents,
+        pin_gcs_transport,
+    )
+
+    plan, reports, write, now = inventories
+    entry, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    other = deepcopy(entry)
+    other.update(id="other", report="other.json", inventory="other.inventory")
+    plan.update(scopes=[entry, other], fleet_retiring_keys=entry["retiring_keys"])
+    duplicate = reports["other"] = deepcopy(audit)
+    same_object = case in ("overlap", "changed_principal")
+    other["scope"]["prefix"] = duplicate["prefix"] = "" if same_object else "warm/"
+    if not same_object:
+        duplicate["copies"][0].update(name="warm/one", generation="13")
+    item = duplicate["copies"][0]
+    inventory = tmp_path / other["inventory"]
+    inventory.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                **other["scope"],
+                copies=[{k: item[k] for k in ("name", "generation", "state")}],
+            )
+        )
+    )
+    duplicate["inventory_sha256"] = other["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    for scope, report, copy, request in (
+        (entry, audit, source, "media-42"),
+        (other, duplicate, item, "media-43" if case == "distinct" else "media-42"),
+    ):
+        folder = tmp_path / scope["id"]
+        folder.mkdir()
+        receipt, restore = pin_gcs_lite_recovery(folder, scope, report, copy)
+        pins = scope["recovery_transport"] = dict(deployment="fixture", run_id="run")
+        when = restore["started_at"]
+        restore.update(
+            environment="gcs",
+            media_request=dict(
+                **pins,
+                started_at=when,
+                completed_at=when,
+                request_id_sha256=hashlib.sha256(request.encode()).hexdigest(),
+            ),
+        )
+        receipt.write_text(json.dumps(restore))
+        scope["archive_recoveries"][0].update(
+            report=str(receipt.relative_to(tmp_path)),
+            report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        )
+        route, events = gcs_transport_documents(
+            pins,
+            when,
+            "storage.googleapis.com:443",
+            f"gs://test/{copy['name']}#{copy['generation']}",
+            request,
+        )
+        if scope is other and case == "changed_principal":
+            for document in (route, events):
+                for side in ("client_request", "server_request"):
+                    document["hops"][0][side]["principal_sha256"] = "aa" * 32
+        pin_gcs_transport(folder, pins, route, events)
+        for field in ("plan", "evidence"):
+            pins[field] = str((folder / pins[field]).relative_to(tmp_path))
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    conflict = case.startswith("changed_")
+    assert result["status"] == (evidence.UNVERIFIED if conflict else evidence.CLEAR), (
+        result
+    )
+    assert ("dependency_manifest" in result) is not conflict
+    if conflict:
+        assert set(result["fleet"]["unverified_scopes"]) == {"gcs", "other"}
+
+
 @pytest.mark.parametrize("managed", [False, True])
 def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
     voter_plan, tmp_path, managed
