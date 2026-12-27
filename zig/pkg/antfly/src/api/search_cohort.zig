@@ -859,11 +859,27 @@ pub const PositionHint = struct {
     load: *const fn (*anyopaque) ?u64,
     last_retry: u64 = 0,
 
+    fn watchAt(self: *const PositionHint, pinned: u64) u64 {
+        // Non-row progress can advance the completion cursor without
+        // changing this reader's visibility window. After probing it, arm
+        // at that cursor so a later close can interrupt the next delay.
+        return @max(pinned, self.last_retry);
+    }
+
     fn advanced(self: *PositionHint, ctx: *anyopaque, pinned: u64) bool {
         const current = self.load(ctx) orelse return false;
-        if (current <= pinned or current <= self.last_retry) return false;
+        if (current <= self.watchAt(pinned)) return false;
         self.last_retry = current;
         return true;
+    }
+
+    /// Called only for an optional probe. Record the position *before*
+    /// pinning. A close racing capture must still cause another probe.
+    fn stationary(self: *PositionHint, ctx: *anyopaque, pinned: u64) bool {
+        const current = self.load(ctx) orelse return false;
+        if (current == self.watchAt(pinned)) return true;
+        if (current > self.watchAt(pinned)) self.last_retry = current;
+        return false;
     }
 };
 
@@ -1576,8 +1592,9 @@ const Alignment = struct {
             opts.floor_time != null or opts.minimums.len != 0) return null;
         const part = parts[self.slot];
         const wait = part.wait_position orelse return null;
-        const position = readers[self.slot].proof.visibility_window.?.applied_position;
-        if (position == 0) return null;
+        const pinned = readers[self.slot].proof.visibility_window.?.applied_position;
+        if (pinned == 0) return null;
+        const position = if (part.position_hint) |hint| hint.watchAt(pinned) else pinned;
         return .{ .ctx = part.ctx, .position_hint = part.position_hint, .position = position, .wait = wait };
     }
 
@@ -1723,7 +1740,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             if (allow_hint and !(woke and index == round.slot) and lag == 0 and upper != 0) {
                 if (part.position_hint) |position| {
                     const applied = prior.visibility_window.?.applied_position;
-                    if (applied != 0 and position.load(part.ctx) == applied) {
+                    if (applied != 0 and position.stationary(part.ctx, applied)) {
                         if (opts.capture_turn) |turn| turn.alignment_unchanged +|= 1;
                         continue;
                     }
@@ -2350,6 +2367,15 @@ test "retained read client search cohort treats a limiting applied wake as a hin
         fn completed(raw: *anyopaque) ?u64 {
             return Fixture.Owner.get(raw).initial;
         }
+
+        fn watchAfterNonRow(raw: *anyopaque, cursor: u64, _: u64) !?bool {
+            const owner = Fixture.Owner.get(raw);
+            try std.testing.expectEqual(@as(?u64, 42), owner.initial);
+            try std.testing.expectEqual(42, cursor);
+            // The next ordered close arrives while the waiter is armed.
+            owner.initial = 43;
+            return true;
+        }
     };
     var state: Fixture = .{};
     var hot = Fixture.Owner{ .state = &state, .id = 10 };
@@ -2400,6 +2426,23 @@ test "retained read client search cohort treats a limiting applied wake as a hin
     }
     try std.testing.expectEqual(2, turn.alignment_parks);
     try std.testing.expectEqual(1, turn.alignment_wakes);
+
+    // A capture at prefix 42 can still return the old window at 41.
+    // Defer a repeat pin, but watch the actual completion cursor. No
+    // hint, even the closing entry at 43, can change the statement cut.
+    position.last_retry = 0;
+    idle.initial = 42;
+    try std.testing.expect(!position.stationary(&idle, 41));
+    try std.testing.expect(position.stationary(&idle, 41));
+    parts[1].wait_position = Probe.watchAfterNonRow;
+    const resumed = round.progressWait(&parts, &readers, opts).?;
+    try std.testing.expect(try opts.sleep(.init(null), AlignmentPace.ceiling, .alignment, resumed));
+    try std.testing.expect(!position.stationary(&idle, 41));
+    try std.testing.expectEqualDeep(round, Alignment.inspect(&readers, 0));
+    idle.initial = null;
+    try std.testing.expect(!position.stationary(&idle, 41));
+    idle.initial = 40;
+    try std.testing.expect(!position.stationary(&idle, 41));
     state.signal.store(true, .release);
     try std.testing.expectError(error.Canceled, opts.sleep(.init(null), 1, .alignment, hint));
 
