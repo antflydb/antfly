@@ -894,8 +894,9 @@ jobs:
             -Dtest-filter='sparse owner range' \
             -Dtest-filter='sparse score search fetches offset' \
             -Dtest-filter='db document _embeddings stale replay'
+          zig test pkg/antfly-embedded/src/storage/db/target_advance_tracker.zig -O Debug -mcpu=baseline -fstrip
 
-      - name: Verify agent revocation and protected QuePaxa staging
+      - name: Verify agent revocation and protected consensus checkpoints
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig
         run: |
@@ -904,7 +905,10 @@ jobs:
             -Dtest-filter='retrieval agent revocation stops remote' \
             -Dtest-filter='research job store survives reopen'
           zig build antfly-data-storage-test "${flags[@]}" \
-            -Dtest-filter='QuePaxa packages protected native snapshots'
+            -Dtest-filter='QuePaxa packages protected native snapshots' \
+            -Dtest-filter='data raft apply store verifies transfer keys'
+          zig build antfly-raft-storage-test "${flags[@]}" \
+            -Dtest-filter='raft snapshot rewrap authenticates source and retry'
 
       - name: Check offline standby recovery and verifier archive admission
         if: needs.changes.outputs.zig_tests == 'true'

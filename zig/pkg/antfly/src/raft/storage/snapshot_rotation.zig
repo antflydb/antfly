@@ -26,10 +26,7 @@ const A = std.mem.Allocator;
 
 const apply_snapshot = @import("../../data/storage/managed_apply_snapshot.zig");
 
-pub const Transfer = struct {
-    keyring: []const u8,
-    scope: [16]u8,
-};
+pub const Transfer = apply_snapshot.RetainedCheckpoint.Transfer;
 
 pub const Input = struct {
     transfer: ?Transfer = null,
@@ -85,29 +82,31 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
 }
 
 const TransferInspection = struct {
-    retained: apply_snapshot.RetainedTransfer,
+    checkpoint: *apply_snapshot.RetainedCheckpoint,
     group: u64,
     input: Input,
-    keys: ?apply_snapshot.TransferKeys = null,
 
     pub fn inspect(self: *@This(), reader: *std.Io.Reader, witness: []const u8) !void {
-        self.keys = try self.retained.verify(.raft, self.group, self.input.index, self.input.term, reader, witness, self.input.max_bytes);
+        try self.checkpoint.verifyTransfer(self.group, self.input.index, self.input.term, reader, witness, self.input.max_bytes);
     }
 };
 
 pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
+    var checkpoint = try apply_snapshot.RetainedCheckpoint.begin(a, io, .raft, .{
+        .journal = input.keyring,
+        .replacement = input.replacement,
+        .transfer = input.transfer,
+    });
+    defer checkpoint.deinit();
     var inspection: TransferInspection = undefined;
-    const inspector: ?*TransferInspection = if (input.transfer) |transfer| blk: {
+    const inspector: ?*TransferInspection = if (input.transfer != null) blk: {
         inspection = .{
             .group = (try RaftOwner.parse(input.owner)).group,
-            .retained = try apply_snapshot.RetainedTransfer.begin(a, io, transfer.keyring, transfer.scope),
+            .checkpoint = &checkpoint,
             .input = input,
         };
         break :blk &inspection;
     } else null;
-    defer if (inspector) |visitor| {
-        if (visitor.keys) |keys| keys.deinit(a);
-    };
     const current: encrypted.Config = .{ .owner = input.owner, .keyring_path = input.keyring };
     const replacement = input.replacement orelse {
         var before: File.Stat = undefined;
@@ -115,7 +114,8 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         defer file.close(io);
         const verified = try encrypted.verifyInspected(a, io, file, input.index, input.term, current, inspector);
         try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        return encode(a, input, &verified, before.size, if (inspector) |v| v.keys.? else null);
+        try checkpoint.requireStable(false);
+        return encode(a, input, &verified, before.size, checkpoint.keys);
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -170,6 +170,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     };
     try requireSameFile(original, try dir.statFile(io, name, .{ .follow_symlinks = false }));
     try requireSameFile(candidate, try snapshots.statFile(io, tmp, .{ .follow_symlinks = false }));
+    try checkpoint.requireStable(result.changed);
     if (result.changed) {
         try Dir.rename(snapshots, tmp, dir, name, io);
     } else {
@@ -179,5 +180,6 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     // Retry both directory barriers even if a previous rename succeeded.
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
-    return encode(a, input, &result, if (result.changed) candidate.size else original.size, if (inspector) |v| v.keys.? else null);
+    try checkpoint.requireStable(result.changed);
+    return encode(a, input, &result, if (result.changed) candidate.size else original.size, checkpoint.keys);
 }
