@@ -112,11 +112,11 @@ const HttpRoutedTableMutations = struct {
     }
 
     pub fn dropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!void {
-        var result = try HttpRoutedTableMutations.dropTableExact(ptr, alloc, table_name);
+        var result = try HttpRoutedTableMutations.dropTableExact(ptr, alloc, .{ .name = table_name });
         defer result.deinit(alloc);
     }
 
-    fn dropTableExact(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!metadata_table_topology_mutations.DropResult {
+    fn dropTableExact(ptr: *anyopaque, alloc: std.mem.Allocator, target: @import("../metadata/topology_protocol.zig").DropTarget) anyerror!metadata_table_topology_mutations.DropResult {
         const svc = cast(ptr);
         const deadline_ns = platform_time.monotonicNs() +|
             @as(u64, raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
@@ -125,7 +125,7 @@ const HttpRoutedTableMutations = struct {
             .svc = svc,
             .alloc = alloc,
             .request = .{ .deadline_ns = deadline_ns },
-            .table_name = table_name,
+            .target = target,
             .result = &result,
         };
         try runRoutedTableMutation(svc, ops);
@@ -211,7 +211,7 @@ const HttpRoutedTableMutations = struct {
         svc: *metadata_service.MetadataHttpService,
         alloc: std.mem.Allocator,
         request: api_operation.RequestContext,
-        table_name: []const u8,
+        target: @import("../metadata/topology_protocol.zig").DropTarget,
         result: *?metadata_table_topology_mutations.DropResult,
 
         pub fn local(self: @This()) anyerror!void {
@@ -219,7 +219,7 @@ const HttpRoutedTableMutations = struct {
                 self.svc,
                 self.alloc,
                 self.request,
-                self.table_name,
+                self.target,
             );
         }
 
@@ -229,11 +229,11 @@ const HttpRoutedTableMutations = struct {
             forwarding: raft_mutation_forwarding.Context,
         ) anyerror!void {
             const orchestration_url = peer.orchestration_url orelse return error.NotLeader;
-            std.log.info("forwarding table drop to metadata leader table={s} leader={d}", .{ self.table_name, peer.node_id });
+            std.log.info("forwarding table drop to metadata leader table={s} leader={d}", .{ self.target.name, peer.node_id });
             var client = self.svc.tableMutationForwardClient();
-            self.result.* = try client.forwardTableDropMutationExact(
+            self.result.* = try client.forwardBoundTableDrop(
                 orchestration_url,
-                self.table_name,
+                self.target,
                 forwarding,
             );
         }

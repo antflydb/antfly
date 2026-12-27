@@ -5263,6 +5263,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http server serves table create and drop",
             "api http server table visibility helper prefers",
             "api http server drop table observes metadata absence",
+            "api http server retries only pre-admission public table drop failures",
             "catalog receipt observation ",
             "catalog journal recovers an exact outcome",
             "catalog journal recovers SQL DDL before preview",

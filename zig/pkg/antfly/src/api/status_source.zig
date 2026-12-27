@@ -150,7 +150,7 @@ pub const StatusSource = struct {
             manifest: *const backups_api.TableBackupManifest,
         ) anyerror!void = null,
         drop_table: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!void = null,
-        drop_table_exact: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!metadata_table_topology_mutations.DropResult = null,
+        drop_table_exact: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, target: @import("../metadata/topology_protocol.zig").DropTarget) anyerror!metadata_table_topology_mutations.DropResult = null,
         update_schema: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) anyerror!void = null,
         update_schema_versioned: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) anyerror!u32 = null,
         update_schema_versioned_expected: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8, expected_version: ?u32) anyerror!u32 = null,
@@ -496,10 +496,19 @@ pub const StatusSource = struct {
     /// snapshot after this point. A failing legacy callback has no admission
     /// receipt, so authority errors are conservatively reported as ambiguous.
     pub fn dropTableExact(self: StatusSource, alloc: std.mem.Allocator, table_name: []const u8) !metadata_table_topology_mutations.DropResult {
-        try tables_api.validateInternalTableMutationName(table_name);
-        if (self.vtable.drop_table_exact) |fn_ptr|
-            return try BoundaryAbi.call("drop_table_exact", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name });
-        self.dropTable(alloc, table_name) catch |err|
+        return self.dropTableBound(alloc, .{ .name = table_name });
+    }
+
+    pub fn dropTableBound(self: StatusSource, alloc: std.mem.Allocator, target: @import("../metadata/topology_protocol.zig").DropTarget) !metadata_table_topology_mutations.DropResult {
+        try tables_api.validateInternalTableMutationName(target.name);
+        if (self.vtable.drop_table_exact) |fn_ptr| {
+            var receipt = try BoundaryAbi.call("drop_table_exact", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, target });
+            errdefer receipt.deinit(alloc);
+            target.check(receipt.table_id) catch return error.MetadataMutationOutcomeUnknown;
+            return receipt;
+        }
+        if (target.expected_table_id != null) return error.TableTopologyProtocolUpgradeRequired;
+        self.dropTable(alloc, target.name) catch |err|
             return metadata_authority.afterPossibleAdmission(err);
         return .{ .table_id = 0, .expected_transition_generation = 0, .group_ids = try alloc.alloc(u64, 0) };
     }

@@ -5646,19 +5646,20 @@ const LocalStandaloneMetadata = struct {
     }
 
     pub fn dropTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8) !void {
-        var result = try dropTableExact(ptr, std.heap.page_allocator, table_name);
+        var result = try dropTableExact(ptr, std.heap.page_allocator, .{ .name = table_name });
         result.deinit(std.heap.page_allocator);
     }
 
     fn dropTableExact(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
-        table_name: []const u8,
+        target: antfly.metadata.topology_protocol.DropTarget,
     ) !antfly.metadata.topology_protocol.DropResult {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked = try self.lockMutation();
         defer locked.deinit();
-        const table = self.findTableByNameLocked(table_name) orelse return error.TableNotFound;
+        const table = self.findTableByNameLocked(target.name) orelse return if (target.expected_table_id != null) error.TableDropBindingChanged else error.TableNotFound;
+        target.check(table.table_id) catch return error.TableDropBindingChanged;
         if (table.storage_migration != null) return error.VectorMigrationActive;
         const table_id = table.table_id;
         const ranges = try self.manager.listRanges(alloc);
@@ -20230,7 +20231,7 @@ test "standalone table storage defaults persist for object tables across reopen 
         defer metadata.deinit();
         try std.testing.expectEqual(.object, metadata.manager.findTableByName("objects").?.storage.engine);
         try std.testing.expectEqual(previous_generation, metadata.manager.findTableByName("objects").?.object_storage_generation);
-        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, "objects");
+        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, .{ .name = "objects" });
         defer dropped.deinit(a);
         try LocalStandaloneMetadata.createTable(&metadata, a, "objects", .{ .storage = .{ .engine = .object } });
         const recreated = metadata.manager.findTableByName("objects").?;

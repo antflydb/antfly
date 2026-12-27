@@ -364,7 +364,7 @@ pub const AdminSource = struct {
         ) anyerror!void = null,
         drop_table: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) anyerror!void = null,
         drop_table_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8) anyerror!void = null,
-        drop_table_exact_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8) anyerror!table_topology_mutations.DropResult = null,
+        drop_table_exact_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, target: @import("topology_protocol.zig").DropTarget) anyerror!table_topology_mutations.DropResult = null,
         update_schema: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) anyerror!void = null,
         mutate_schema: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) anyerror!tables_api.SchemaMutationResult = null,
         mutate_schema_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.SchemaMutationMode, []const u8, ?u32) anyerror!tables_api.SchemaMutationResult = null,
@@ -580,11 +580,12 @@ pub const AdminSource = struct {
         self: AdminSource,
         alloc: std.mem.Allocator,
         request: operation.RequestContext,
-        table_name: []const u8,
+        target: @import("topology_protocol.zig").DropTarget,
     ) !table_topology_mutations.DropResult {
         if (self.vtable.drop_table_exact_with_context) |drop|
-            return try drop(self.ptr, alloc, request, table_name);
-        try self.dropTableWithContext(alloc, request, table_name);
+            return try drop(self.ptr, alloc, request, target);
+        if (target.expected_table_id != null) return error.TableTopologyProtocolUpgradeRequired;
+        try self.dropTableWithContext(alloc, request, target.name);
         return .{ .table_id = 0, .expected_transition_generation = 0, .group_ids = try alloc.alloc(u64, 0) };
     }
 
@@ -3318,7 +3319,11 @@ pub const MetadataHttpServer = struct {
             .{ .allocate = .alloc_always },
         ) catch return ctx.status(400).text("invalid forwarded table mutation");
         defer forwarded.deinit();
-        if (forwarded.value.protocol_version != routes.Routes.table_mutation_protocol_version)
+        const expected_version = if (forwarded.value.expected_table_id != null) routes.Routes.bound_drop_protocol_version else routes.Routes.table_mutation_protocol_version;
+        if (forwarded.value.expected_table_id) |id| {
+            if (id == 0 or forwarded.value.kind != .drop_table) return ctx.status(400).text("invalid drop identity");
+        }
+        if (forwarded.value.protocol_version != expected_version)
             return ctx.status(426).text("unsupported table mutation protocol");
         if (forwarded.value.kind == .drop_table) {
             tables_api.validateInternalTableMutationName(forwarded.value.table_name) catch
@@ -3362,7 +3367,7 @@ pub const MetadataHttpServer = struct {
                 forwarded.value.table_name,
                 create_request.?,
             ),
-            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, forwarded.value.table_name),
+            .drop_table => try self.executeMetadataDropTable(ctx, forwarded_request, .{ .name = forwarded.value.table_name, .expected_table_id = forwarded.value.expected_table_id }),
         };
         if (response.status.code >= 200 and response.status.code < 300) {
             try response.headers.set(
@@ -3461,21 +3466,26 @@ pub const MetadataHttpServer = struct {
     fn metadataDropTable(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
-        return self.executeMetadataDropTable(ctx, requestContext(ctx), table_name);
+        return self.executeMetadataDropTable(ctx, requestContext(ctx), .{ .name = table_name });
     }
 
     fn executeMetadataDropTable(
         self: *MetadataHttpServer,
         ctx: *httpx.Context,
         request_context: operation.RequestContext,
-        table_name: []const u8,
+        target: @import("topology_protocol.zig").DropTarget,
     ) !httpx.Response {
         var result = self.source.dropTableExactWithContext(
             ctx.allocator,
             request_context,
-            table_name,
+            target,
         ) catch |err| switch (err) {
             error.TableNotFound => return ctx.status(404).text("table not found"),
+            error.TableDropBindingChanged => {
+                try ctx.setHeader(routes.Routes.table_mutation_error_header, routes.Routes.table_mutation_error_binding_changed);
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                return ctx.status(409).text("table generation changed");
+            },
             error.TableTransitionActive => return ctx.status(409).text("table transition active"),
             // Both checks run in captureTableDropAdmission before submission.
             error.ConstraintRetirementRequired, error.ExtensionOwnedObject => {

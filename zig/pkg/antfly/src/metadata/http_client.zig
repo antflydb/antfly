@@ -2077,7 +2077,7 @@ pub const MetadataHttpClient = struct {
         var result = try self.forwardTableMutationResult(
             base_uri,
             kind,
-            table_name,
+            .{ .name = table_name },
             definition_json,
             forwarding,
         );
@@ -2090,10 +2090,14 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         forwarding: raft_mutation_forwarding.Context,
     ) !topology_protocol.DropResult {
+        return self.forwardBoundTableDrop(base_uri, .{ .name = table_name }, forwarding);
+    }
+
+    pub fn forwardBoundTableDrop(self: *MetadataHttpClient, base_uri: []const u8, target: topology_protocol.DropTarget, forwarding: raft_mutation_forwarding.Context) !topology_protocol.DropResult {
         return (try self.forwardTableMutationResult(
             base_uri,
             .drop_table,
-            table_name,
+            target,
             null,
             forwarding,
         )) orelse error.MetadataMutationOutcomeUnknown;
@@ -2103,12 +2107,15 @@ pub const MetadataHttpClient = struct {
         self: *MetadataHttpClient,
         base_uri: []const u8,
         kind: routes.TableMutationKind,
-        table_name: []const u8,
+        target: topology_protocol.DropTarget,
         definition_json: ?[]const u8,
         forwarding: raft_mutation_forwarding.Context,
     ) !?topology_protocol.DropResult {
+        const table_name = target.name;
         if (kind == .drop_table) try tables_api.validateInternalTableMutationName(table_name) else try tables_api.validateTableMutationName(table_name);
         const body = try std.json.Stringify.valueAlloc(self.alloc, routes.ForwardedTableMutation{
+            .protocol_version = if (target.expected_table_id != null) routes.Routes.bound_drop_protocol_version else routes.Routes.table_mutation_protocol_version,
+            .expected_table_id = target.expected_table_id,
             .kind = kind,
             .table_name = table_name,
             .definition_json = definition_json,
@@ -2198,6 +2205,7 @@ pub const MetadataHttpClient = struct {
                 .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
             ) catch return error.MetadataMutationOutcomeUnknown;
             defer parsed.deinit();
+            target.check(parsed.value.table_id) catch return error.MetadataMutationOutcomeUnknown;
             return .{
                 .table_id = parsed.value.table_id,
                 .expected_transition_generation = parsed.value.expected_transition_generation,
@@ -2215,7 +2223,9 @@ pub const MetadataHttpClient = struct {
             else if (kind == .create_table)
                 error.TableAlreadyExists
             else if (responseHeader(resp, routes.Routes.table_mutation_error_header)) |value|
-                if (std.mem.eql(u8, value, routes.Routes.table_mutation_error_extension_owned))
+                if (std.mem.eql(u8, value, routes.Routes.table_mutation_error_binding_changed))
+                    error.TableDropBindingChanged
+                else if (std.mem.eql(u8, value, routes.Routes.table_mutation_error_extension_owned))
                     error.ExtensionOwnedObject
                 else if (std.mem.eql(u8, value, routes.Routes.table_mutation_error_constraint_retirement))
                     error.ConstraintRetirementRequired

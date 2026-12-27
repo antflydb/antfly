@@ -264,7 +264,10 @@ That request carries the caller's deadline and cancellation. A timeout never
 starts a second observation through a weaker source. HTTP and MCP share the
 create result, including visibility and repair outcomes. Schema confirmation
 checks both table ID and committed version, so a same-name replacement cannot
-trigger a repair against the wrong table. A committed drop waits for the
+trigger a repair against the wrong table. REST and MCP retain the resolved
+table ID through drop forwarding and pre-admission retries. The catalog
+checks that ID under the mutation lock, and only a matching commit receipt
+authorizes cleanup. A committed drop waits for the
 retired table ID to leave the projection. The name may already belong to
 a new table. Even after a request timeout, HTTP and MCP pass storage the
 exact cleanup contract. Only a fresh ownership proof permits physical

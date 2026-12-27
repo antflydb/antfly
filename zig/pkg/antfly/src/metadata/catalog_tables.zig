@@ -84,16 +84,16 @@ pub fn Callbacks(comptime Session: type, comptime projection: Projection) type {
         }
 
         pub fn dropWithContext(ptr: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table: []const u8) !void {
-            var result = try dropExact(ptr, a, request, table);
+            var result = try dropExact(ptr, a, request, .{ .name = table });
             result.deinit(a);
         }
 
-        pub fn dropExact(ptr: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table: []const u8) !table_topology_mutations.DropResult {
-            return Call.invoke(ptr, request, table_topology_mutations.drop, .{ a, request, table });
+        pub fn dropExact(ptr: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, target: @import("topology_protocol.zig").DropTarget) !table_topology_mutations.DropResult {
+            return Call.invoke(ptr, request, table_topology_mutations.drop, .{ a, request, target });
         }
 
-        pub fn dropTableExact(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8) !table_topology_mutations.DropResult {
-            return dropExact(ptr, a, .{}, table);
+        pub fn dropTableExact(ptr: *anyopaque, a: std.mem.Allocator, target: @import("topology_protocol.zig").DropTarget) !table_topology_mutations.DropResult {
+            return dropExact(ptr, a, .{}, target);
         }
 
         pub fn updateSchema(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, body: []const u8) !void {

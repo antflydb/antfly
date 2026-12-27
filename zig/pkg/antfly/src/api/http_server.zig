@@ -28782,7 +28782,7 @@ pub const ApiHttpServer = struct {
                 return contextual_operations.json(body, false);
             },
             .create_table => |request| return try self.executeMcpCreateTable(request.table_name, request.body, authenticated_identity),
-            .drop_table => |request| return try self.executeMcpDropTable(request.table_name),
+            .drop_table => |request| return try self.executeMcpDropTable(.{ .name = request.table_name, .expected_table_id = resolved_table_id }),
             .describe_table => |request| {
                 const target = try system_catalog.Target.parse(request.table_name);
                 const label = try target.displayNameAlloc(self.alloc);
@@ -29127,12 +29127,13 @@ pub const ApiHttpServer = struct {
         return contextual_operations.json(try projectCatalogStatusAlloc(self.alloc, response_body, logical_name), false);
     }
 
-    fn executeMcpDropTable(self: *ApiHttpServer, table_name: []const u8) !contextual_operations.OwnedResponse {
-        var drop_result = self.source.dropTableExact(self.alloc, table_name) catch |err| return switch (err) {
+    fn executeMcpDropTable(self: *ApiHttpServer, target: @import("../metadata/topology_protocol.zig").DropTarget) !contextual_operations.OwnedResponse {
+        var drop_result = self.source.dropTableBound(self.alloc, target) catch |err| return switch (err) {
             error.VectorMigrationActive => try contextual_operations.textAlloc(self.alloc, 409, "table storage migration is active"),
             error.InvalidTableName => try contextual_operations.textAlloc(self.alloc, 400, "invalid table name"),
             error.TableNotFound => try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             error.MetadataTopologyCommandTooLarge => try contextual_operations.textAlloc(self.alloc, 413, "table topology exceeds the 3 MiB metadata command limit; reduce the initial shard count or table definition size"),
+            error.TableDropBindingChanged => try contextual_operations.textAlloc(self.alloc, 409, "the original table identity is no longer current"),
             error.TableTransitionActive, error.TableGenerationChanged => try contextual_operations.textAlloc(self.alloc, 409, "table topology changed; retry with the current table state"),
             error.TableTopologyProtocolUpgradeRequired => try contextualRetryableTextResponse(self.alloc, 503, "metadata cluster upgrade in progress; retry later"),
             error.RaftMutationDeadlineExceeded => try contextualRetryableTextResponse(self.alloc, 503, "metadata mutation deadline exceeded before admission; retry later"),
@@ -29150,7 +29151,7 @@ pub const ApiHttpServer = struct {
                 return err,
         };
         defer drop_result.deinit(self.alloc);
-        if (catalog_observation.afterDrop(self, self.alloc, table_name, drop_result.cleanupContract(), .{})) |outcome|
+        if (catalog_observation.afterDrop(self, self.alloc, target.name, drop_result.cleanupContract(), .{})) |outcome|
             return contextualCommittedMutationResponse(self.alloc, outcome);
         return try contextual_operations.textAlloc(self.alloc, 204, "");
     }
@@ -58453,7 +58454,7 @@ test "api http server reports exhausted table mutation authority consistently" {
         fn dropTableExact(
             ptr: *anyopaque,
             _: std.mem.Allocator,
-            _: []const u8,
+            _: @import("../metadata/topology_protocol.zig").DropTarget,
         ) !metadata_table_topology_mutations.DropResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.drop_calls += 1;
@@ -58489,7 +58490,7 @@ test "api http server reports exhausted table mutation authority consistently" {
     try std.testing.expectEqual(@as(u16, 503), mcp_create.status);
     try std.testing.expectEqualStrings("1", mcp_create.headers[0].value);
 
-    var mcp_drop = try server.executeMcpDropTable("docs");
+    var mcp_drop = try server.executeMcpDropTable(.{ .name = "docs" });
     defer mcp_drop.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 503), mcp_drop.status);
     try std.testing.expectEqualStrings("1", mcp_drop.headers[0].value);
@@ -58522,7 +58523,7 @@ test "api http server marks every proven table mutation pre-admission failure" {
         fn dropTableExact(
             ptr: *anyopaque,
             _: std.mem.Allocator,
-            _: []const u8,
+            _: @import("../metadata/topology_protocol.zig").DropTarget,
         ) !metadata_table_topology_mutations.DropResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.mutation_error;
@@ -58583,6 +58584,8 @@ test "api http server retries only pre-admission public table drop failures" {
     const alloc = std.testing.allocator;
     const FailureMode = enum {
         transient_then_success,
+        replacement,
+        wrong_receipt,
         superseded,
         explicit_ambiguous,
         linearizable_timeout,
@@ -58591,12 +58594,22 @@ test "api http server retries only pre-admission public table drop failures" {
     const FakeSource = struct {
         mode: FailureMode,
         drop_calls: usize = 0,
+        resolves: usize = 0,
+        current_id: u64 = 7,
 
         fn iface(self: *@This()) StatusSource {
             return .{ .ptr = self, .vtable = &.{
                 .status = status,
+                .system_catalog = resolve,
                 .drop_table_exact = dropTableExact,
             } };
+        }
+
+        fn resolve(raw: *anyopaque, a: std.mem.Allocator, _: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (call != .resolve) return error.UnsupportedOperation;
+            self.resolves += 1;
+            return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedTable{ .table_id = self.current_id, .name = "docs" }, .{});
         }
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
@@ -58606,19 +58619,26 @@ test "api http server retries only pre-admission public table drop failures" {
         fn dropTableExact(
             ptr: *anyopaque,
             result_alloc: std.mem.Allocator,
-            _: []const u8,
+            target: @import("../metadata/topology_protocol.zig").DropTarget,
         ) !metadata_table_topology_mutations.DropResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.drop_calls += 1;
+            target.check(self.current_id) catch return error.TableDropBindingChanged;
             switch (self.mode) {
                 .transient_then_success => if (self.drop_calls == 1) return error.NotLeader,
+                .replacement => {
+                    try std.testing.expectEqual(@as(?u64, 7), target.expected_table_id);
+                    self.current_id = 8;
+                    return error.NotLeader;
+                },
+                .wrong_receipt => {},
                 .superseded => return error.MetadataMutationNotApplied,
                 .explicit_ambiguous => return error.MetadataMutationOutcomeUnknown,
                 .linearizable_timeout => return error.MetadataLinearizableReadTimeout,
                 .unexpected_http_status => return error.UnexpectedHttpStatus,
             }
             return .{
-                .table_id = 7,
+                .table_id = if (self.mode == .wrong_receipt) 8 else 7,
                 .expected_transition_generation = 1,
                 .group_ids = try result_alloc.alloc(u64, 0),
             };
@@ -58636,6 +58656,21 @@ test "api http server retries only pre-admission public table drop failures" {
     defer recovered.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 204), recovered.status);
     try std.testing.expectEqual(@as(usize, 2), recovered_source.drop_calls);
+
+    var replacement_source = FakeSource{ .mode = .replacement };
+    var replacement_server = ApiHttpServer.init(alloc, .{}, replacement_source.iface(), null, null);
+    defer replacement_server.deinit();
+    replacement_server.metadata_mutation_retry_policy = .{ .poll_ns = 0, .max_attempts = 3 };
+    var rejected = try executeHttpxTestRequest(&replacement_server, .{ .method = .DELETE, .uri = "/tables/docs" });
+    defer rejected.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 409), rejected.status);
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_not_proposed, rejected.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqual(@as(usize, 1), replacement_source.resolves);
+    try std.testing.expectEqual(@as(usize, 2), replacement_source.drop_calls);
+    try std.testing.expectEqual(@as(u64, 8), replacement_source.current_id);
+
+    var mismatched = FakeSource{ .mode = .wrong_receipt };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, mismatched.iface().dropTableBound(alloc, .{ .name = "docs", .expected_table_id = 7 }));
 
     var superseded_source = FakeSource{ .mode = .superseded };
     var superseded_server = ApiHttpServer.init(alloc, .{}, superseded_source.iface(), null, null);
@@ -58671,7 +58706,7 @@ test "api http server retries only pre-admission public table drop failures" {
         try expectPublicMetadataMutationOutcomeUnknownResponse(ambiguous);
         try std.testing.expectEqual(@as(usize, 1), ambiguous_source.drop_calls);
 
-        var mcp_response = try ambiguous_server.executeMcpDropTable("docs");
+        var mcp_response = try ambiguous_server.executeMcpDropTable(.{ .name = "docs" });
         defer mcp_response.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 409), mcp_response.status);
         try std.testing.expectEqual(@as(usize, 1), mcp_response.headers.len);
@@ -60915,8 +60950,9 @@ test "api http server drop table observes metadata absence before local cleanup"
             self.created = false;
         }
 
-        fn dropTableExact(ptr: *anyopaque, inner_alloc: std.mem.Allocator, table_name: []const u8) !metadata_table_topology_mutations.DropResult {
-            try dropTable(ptr, inner_alloc, table_name);
+        fn dropTableExact(ptr: *anyopaque, inner_alloc: std.mem.Allocator, target: @import("../metadata/topology_protocol.zig").DropTarget) !metadata_table_topology_mutations.DropResult {
+            target.check(1) catch return error.TableDropBindingChanged;
+            try dropTable(ptr, inner_alloc, target.name);
             return .{
                 .table_id = 1,
                 .expected_transition_generation = 4,
@@ -61004,7 +61040,7 @@ test "api http server drop table observes metadata absence before local cleanup"
 
     source.created = true;
     writes.expected_lifecycle_wait_calls = 3;
-    var mcp_response = try server.executeMcpDropTable("docs");
+    var mcp_response = try server.executeMcpDropTable(.{ .name = "docs" });
     defer mcp_response.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 202), mcp_response.status);
     try std.testing.expectEqualStrings(repair_response.body, mcp_response.body);

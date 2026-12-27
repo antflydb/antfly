@@ -13771,7 +13771,7 @@ pub const AntflyApiHandler = struct {
         var drop_result: metadata_table_topology_mutations.DropResult = undefined;
         while (true) {
             metadata_drop_attempts += 1;
-            drop_result = self.api_server.source.dropTableExact(alloc, decoded_table_name) catch |err| switch (err) {
+            drop_result = self.api_server.source.dropTableBound(alloc, .{ .name = decoded_table_name, .expected_table_id = binding.table_id }) catch |err| switch (err) {
                 error.VectorMigrationActive => return textResponse(ctx, 409, "table storage migration is active"),
                 error.TableNotFound => {
                     _ = ctx.status(404);
@@ -13788,6 +13788,10 @@ pub const AntflyApiHandler = struct {
                 error.MetadataTopologyCommandTooLarge => {
                     _ = ctx.status(413);
                     return ctx.text("table topology exceeds the 3 MiB metadata command limit; reduce the initial shard count or table definition size");
+                },
+                error.TableDropBindingChanged => {
+                    try ctx.setHeader(metadata_http_routes.Routes.raft_mutation_outcome_header, metadata_http_routes.Routes.raft_mutation_outcome_not_proposed);
+                    return textResponse(ctx, 409, "the original table identity is no longer current");
                 },
                 error.TableTransitionActive, error.TableGenerationChanged, error.ExtensionOwnedObject => {
                     _ = ctx.status(409);

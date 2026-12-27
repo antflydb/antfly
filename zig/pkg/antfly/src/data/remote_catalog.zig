@@ -502,18 +502,18 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         }
 
         fn remoteDropTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8) !void {
-            var result = try remoteDropTableExact(ptr, std.heap.page_allocator, table_name);
+            var result = try remoteDropTableExact(ptr, std.heap.page_allocator, .{ .name = table_name });
             result.deinit(std.heap.page_allocator);
         }
 
         fn remoteDropTableExact(
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
-            table_name: []const u8,
+            target: antfly.metadata.topology_protocol.DropTarget,
         ) !antfly.metadata.topology_protocol.DropResult {
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
             const Context = struct {
-                table_name: []const u8,
+                target: antfly.metadata.topology_protocol.DropTarget,
                 result_alloc: std.mem.Allocator,
             };
             const result = try self.withMetadataMutationApiClient(
@@ -526,9 +526,9 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         forwarding: antfly.public_api.raft_mutation_forwarding.Context,
                         ctx: Context,
                     ) !antfly.metadata.topology_protocol.DropResult {
-                        var remote = try client.forwardTableDropMutationExact(
+                        var remote = try client.forwardBoundTableDrop(
                             base_uri,
-                            ctx.table_name,
+                            ctx.target,
                             forwarding,
                         );
                         defer remote.deinit(client.alloc);
@@ -539,7 +539,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         };
                     }
                 }.call,
-                Context{ .table_name = table_name, .result_alloc = alloc },
+                Context{ .target = target, .result_alloc = alloc },
             );
             self.invalidateCache();
             return result;
