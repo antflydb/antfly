@@ -151,6 +151,9 @@ Both a catalog transition and a prepared transaction can carry a logical
 capture proof. [Decoder admission](service.zig) checks the proof in the
 encoded command and applies the higher of the operation and proof floors
 before submission. Each backend certifies the activated decoder set.
+[Managed enrollment](catalog_lifecycle.zig) checks publication readiness at
+reservation. A successor must be able to finish publishing a sealed cohort
+even when the former owner is unavailable for decoder activation.
 
 [Post-commit observation](../api/catalog_observation.zig) sends one
 [convergence request](catalog_convergence.zig) through the mounted source.

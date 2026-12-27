@@ -103,15 +103,11 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
     };
 }
 
-/// QuePaxa has no pre-confirmation release. Publishing a managed table
-/// requires both live document revocation and SQL grants bound to a cut,
-/// even though the older publication command itself is wire compatible.
-pub fn activationFloor(version: u16) u16 {
-    return if (version == topology_protocol.managed_table_publish_version)
-        topology_protocol.managed_document_confirmation_version
-    else
-        version;
-}
+/// The first QuePaxa release requires live document confirmation and
+/// cut-bound SQL grants for all new managed publications.
+pub const lifecycle_activation: @import("catalog_lifecycle.zig").ActivationPolicy = .{
+    .managed_publication = topology_protocol.managed_document_confirmation_version,
+};
 
 pub fn topologyActivationDecoder(version: u16) ?u16 {
     if (@import("catalog_lifecycle.zig").supportsDecoder(version)) return version;
@@ -1334,7 +1330,7 @@ pub fn Group(comptime Peer: type) type {
             if (try preparedCatalogDecoder(self.peer.alloc, command)) |decoder| {
                 if (prefix == null) return error.WrongCatalogCut;
                 const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
-                if (!active.satisfies(self.topologyActivation(activationFloor(decoder)))) return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(lifecycle_activation.required(std.meta.activeTag(command), decoder)))) return error.ApplicationDecoderUnavailable;
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {

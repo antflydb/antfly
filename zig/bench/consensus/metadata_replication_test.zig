@@ -192,7 +192,23 @@ test "QuePaxa HTTP managed publication requires an authorized cut and every vote
     const seal: Call = .{ .seal_managed_table = .{ .table_id = 42, .policy_id = @splat(1), .installation = @splat(2), .evidence = @splat(3), .catalog_epoch = 1, .ranges = 1, .copies = 1 } };
     const grant: Call = .{ .advance_managed_table_grants = .{ .table_id = 42, .policy_id = @splat(1), .installation = @splat(2), .expected_revision = 1 } };
     const publish: Call = .{ .publish_managed_table = .{ .table_id = 42, .policy_id = @splat(1), .installation = @splat(2) } };
-    for ([_]Call{ seal, grant, publish }) |operation| {
+    const reserve: Call = .{ .reserve_managed_table = .{
+        .namespace_id = 700001,
+        .logical_name = "reports",
+        .issuer = "operator",
+        .policy_id = @splat(3),
+        .primary_policy = @splat(4),
+        .schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"field":"patient.notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
+        ,
+    } };
+    const policy = catalog.lifecycle_activation;
+    inline for (.{ protocol.managed_table_range_reservation_version, protocol.managed_sql_reservation_version, protocol.managed_field_roles_version, protocol.managed_table_file_cipher_version, protocol.managed_initial_wrapping_keys_version }) |wire| {
+        try std.testing.expectEqual(protocol.managed_document_confirmation_version, policy.required(.reserve_managed_table, wire));
+        try std.testing.expectEqual(wire, policy.required(.apply_managed_replica_cohort, wire));
+    }
+    try std.testing.expectEqual(protocol.current_version, policy.required(.reserve_managed_table, protocol.current_version));
+    for ([_]Call{ reserve, seal, grant, publish }) |operation| {
         try std.testing.expectError(error.Forbidden, call(source.ptr, tmp, .{}, operation));
     }
     try std.testing.expectError(error.WrongCatalogCut, first.propose(1234, .{ .seal_managed_table = seal.seal_managed_table }));
@@ -208,6 +224,9 @@ test "QuePaxa HTTP managed publication requires an authorized cut and every vote
     }
     try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, seal));
     try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, grant));
+    // The lagging decoder can read a reservation but could strand the
+    // operation after sealing. Refuse it before creating any work.
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, reserve));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, publish));
     try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_table_grant_revision_version), (try store.topologyActivation(group)).?);
     {
@@ -216,6 +235,10 @@ test "QuePaxa HTTP managed publication requires an authorized cut and every vote
         defer peer.mutex.unlock(peer.io);
         peer.config.decoder_version = protocol.current_version;
     }
+    // This namespace is absent. Reaching name validation proves admission
+    // first committed the floor needed by a surviving enrollment worker.
+    try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, reserve));
+    try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_document_confirmation_version), (try store.topologyActivation(group)).?);
     try std.testing.expectError(error.CatalogOccupancyNotReady, call(source.ptr, tmp, admin, publish));
     try std.testing.expectError(error.CatalogGenerationChanged, call(source.ptr, tmp, admin, seal));
     try std.testing.expectEqualDeep(first.topologyActivation(protocol.managed_document_confirmation_version), (try store.topologyActivation(group)).?);

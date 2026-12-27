@@ -54,6 +54,26 @@ pub fn dispatch(session: anytype, a: std.mem.Allocator, request: Request, compti
     return handler(session, a, request, payload);
 }
 
+/// An enrollment can outlive the caller and any one voter. Protect the
+/// decoder needed to finish it before reserving files. The command itself
+/// retains its exact wire version. Other commands sharing a wire version
+/// (including cohort attestations) do not inherit this requirement.
+pub const ActivationPolicy = struct {
+    managed_publication: u16 = 0,
+
+    pub fn forSession(backend: anytype) ActivationPolicy {
+        const Session = @TypeOf(backend.*);
+        return if (@hasDecl(Session, "lifecycle_activation")) Session.lifecycle_activation else .{};
+    }
+
+    pub fn required(self: ActivationPolicy, tag: std.meta.Tag(Command), wire: u16) u16 {
+        return switch (tag) {
+            .reserve_managed_table, .publish_managed_table => @max(wire, self.managed_publication),
+            else => wire,
+        };
+    }
+};
+
 /// These versions identify storage protocols. Reserved and unrelated
 /// versions must never become admissible through this registry.
 pub fn supportsDecoder(version: u16) bool {

@@ -784,10 +784,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
         def observed_leader():
             nonlocal last_reports
-            metadata = self.metadata_leader_id_once(request_timeout_s=1)
+            metadata = self.metadata_work_owner_once(request_timeout_s=1)
             if metadata is None:
                 return None
-            stores = self.metadata_snapshot(metadata - 1)["stores"]
+            stores = self.metadata_snapshot(metadata)["stores"]
             reports = [
                 (int(store["store_id"]), report)
                 for store in stores
@@ -839,8 +839,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert route is not None, self.debug_logs()
         assert int(route["scope"]["table_id"]) == table_id, route
         group = int(route["range"]["group_id"])
-        metadata_leader = self.current_metadata_leader()
-        snapshot = self.metadata_snapshot(metadata_leader - 1)
+        snapshot = self.metadata_snapshot(self.wait_for_metadata_work_owner())
         self.checkpoint_data_leader(group)
         request = {
             "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
@@ -856,11 +855,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         return request, active
 
     def request_checkpoint_rollout(self, request: dict) -> requests.Response | None:
-        leader = self.metadata_leader_id_once(request_timeout_s=1)
-        if leader is None:
+        worker = self.metadata_work_owner_once(request_timeout_s=1)
+        if worker is None:
             return None
         return requests.post(
-            self.metadata_public_urls[leader - 1] + "/raft/checkpoint-policy/activate",
+            self.metadata_public_urls[worker] + "/raft/checkpoint-policy/activate",
             json=request,
             auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
             timeout=5,
@@ -893,9 +892,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert active is not None, (last, self.debug_logs())
         return active
 
-    def current_metadata_leader(self):
-        origin = self.metadata_stable_leader_id(timeout_s=30)
-        assert origin is not None, self.debug_logs()
+    def current_metadata_worker_id(self):
+        origin = self.wait_for_metadata_work_owner() + 1
         if (
             self.previous_metadata_package
             and origin == self.previous_metadata_index + 1
@@ -903,12 +901,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             process = self.metadata_procs[self.previous_metadata_index]
             process.kill()
             process.wait(timeout=10)
-            origin = self.metadata_stable_leader_id(timeout_s=30)
-            assert origin is not None and origin != self.previous_metadata_index + 1, (
-                self.debug_logs()
-            )
+            origin = self.wait_for_metadata_work_owner() + 1
+            assert origin != self.previous_metadata_index + 1, self.debug_logs()
             self.restart_crashed_node(metadata=True, index=self.previous_metadata_index)
-            assert self.metadata_stable_leader_id(timeout_s=30) == origin
+            assert self.wait_for_metadata_work_owner() + 1 == origin
         return origin
 
     def upgrade_metadata_follower(self, origin):
@@ -917,16 +913,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self.metadata_procs[index].wait(timeout=10)
         self.previous_metadata_package = None
         self.restart_crashed_node(metadata=True, index=index)
-        assert self.metadata_stable_leader_id(timeout_s=30) == origin
+        assert self.wait_for_metadata_work_owner() + 1 == origin
 
     def catalog_read(self, call: dict, *, purpose: str = "admin") -> dict | None:
-        if self.backend == "quepaxa":
-            voter = self.wait_for_metadata_work_owner()
-        else:
-            leader = self.metadata_leader_id_once(request_timeout_s=2)
-            if leader is None:
-                return None
-            voter = leader - 1
+        voter = self.metadata_work_owner_once()
+        if voter is None:
+            return None
         body = json.dumps(call).encode()
         try:
             response = requests.post(
@@ -1274,13 +1266,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         return local_urls.index(url), verify_receipt
 
     def checkpoint_voter_applied(self, group: int, voter: int) -> int | None:
-        metadata = self.metadata_leader_id_once(request_timeout_s=1)
+        metadata = self.metadata_work_owner_once(request_timeout_s=1)
         if metadata is None:
             return None
         return next(
             (
                 int(report["raft_applied_index"])
-                for store in self.metadata_snapshot(metadata - 1)["stores"]
+                for store in self.metadata_snapshot(metadata)["stores"]
                 if int(store["store_id"]) == voter
                 for report in store.get("group_statuses", ())
                 if int(report["group_id"]) == group and report["local_voter"]
@@ -1469,7 +1461,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         _, cut_index, cut_term = artifact.stem.split("-")
 
         def reopened():
-            metadata = self.metadata_leader_id_once(request_timeout_s=1)
+            metadata = self.metadata_work_owner_once(request_timeout_s=1)
             if metadata is None:
                 return False
             return any(
@@ -1477,7 +1469,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 and report["local_voter"]
                 and int(report["raft_term"]) > int(cut_term)
                 and int(report["raft_applied_index"]) >= int(cut_index)
-                for store in self.metadata_snapshot(metadata - 1)["stores"]
+                for store in self.metadata_snapshot(metadata)["stores"]
                 if int(store["store_id"]) == donor
                 for report in store.get("group_statuses", ())
             )
@@ -1830,14 +1822,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                                 self, route, artifact, compacted_voter
                             )
                 else:
-                    metadata_leader = self.current_metadata_leader()
-                    self.metadata_procs[metadata_leader - 1].kill()
-                    self.metadata_procs[metadata_leader - 1].wait(timeout=10)
-                    assert self.metadata_leader_id(timeout_s=30) not in (
-                        None,
-                        metadata_leader,
-                    )
-                    self.restart_crashed_node(metadata=True, index=metadata_leader - 1)
+                    worker = self.wait_for_metadata_work_owner()
+                    self.metadata_procs[worker].kill()
+                    self.metadata_procs[worker].wait(timeout=10)
+                    assert self.wait_for_metadata_work_owner() != worker
+                    self.restart_crashed_node(metadata=True, index=worker)
                     assert (
                         self.wait_for_checkpoint_policy(activation_request) == activated
                     )
@@ -2096,6 +2085,9 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         previous_package = os.environ.get("ANTFLY_PRE_FIELD_ROLES_BIN")
     elif mixed_relational:
         previous_package = os.environ.get("ANTFLY_PRE_RELATIONAL_COLUMNS_BIN")
+    # Pre-feature binaries in this fixture use the released Raft format.
+    if getattr(request, "param", {}).get("backend") == "quepaxa":
+        previous_package = None
     if previous_package:
         previous = Path(previous_package).resolve(strict=True)
         assert previous.is_file() and not previous.samefile(binary)
@@ -2143,7 +2135,8 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             else _document_confirmation_cluster(resources)
             if callspec is not None and callspec.id in ("document", "document-quepaxa")
             else _delayed_duplicate_cluster(resources)
-            if callspec is not None and callspec.id == "relational"
+            if callspec is not None
+            and callspec.id in ("relational", "relational-quepaxa")
             else ManagedEnrollmentCluster
         )
         cluster = cluster_type(
@@ -4034,8 +4027,36 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
     return StrictTlsEnrollmentCluster
 
 
+def _enrollment_variants(
+    test_id,
+    *,
+    storage_mode="protected_document",
+    failover=False,
+    multiple_fields=False,
+    independent_roles=False,
+    strict_pq=False,
+    checkpoint_compaction=None,
+    file_cipher=None,
+):
+    # Preserve the Raft case IDs used by the transport qualification runner.
+    settings = (
+        storage_mode,
+        failover,
+        multiple_fields,
+        independent_roles,
+        strict_pq,
+        checkpoint_compaction,
+        file_cipher,
+    )
+    return (
+        pytest.param({"backend": "raft"}, *settings, id=test_id),
+        _quepaxa_backend(*settings, test_id=f"{test_id}-quepaxa"),
+    )
+
+
 @pytest.mark.parametrize(
     (
+        "managed_enrollment_cluster",
         "storage_mode",
         "failover",
         "multiple_fields",
@@ -4045,120 +4066,55 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
         "file_cipher",
     ),
     [
-        pytest.param(
-            "protected_document", False, False, False, False, None, None, id="document"
+        *_enrollment_variants("document"),
+        *_enrollment_variants("document-aes", file_cipher="aes256-gcm"),
+        *_enrollment_variants("document-strict-pq", strict_pq=True),
+        *_enrollment_variants(
+            "document-strict-pq-compaction",
+            strict_pq=True,
+            checkpoint_compaction="local",
         ),
-        pytest.param(
-            "protected_document",
-            False,
-            False,
-            False,
-            False,
-            None,
-            "aes256-gcm",
-            id="document-aes",
+        *_enrollment_variants(
+            "document-strict-pq-compacted-catchup",
+            strict_pq=True,
+            checkpoint_compaction="transfer",
         ),
-        pytest.param(
-            "protected_document",
-            False,
-            False,
-            False,
-            True,
-            None,
-            None,
-            id="document-strict-pq",
+        *_enrollment_variants(
+            "document-field-roles-strict-pq-catchup",
+            multiple_fields=True,
+            independent_roles=True,
+            strict_pq=True,
+            checkpoint_compaction="transfer",
+            file_cipher="aes256-gcm",
         ),
-        pytest.param(
-            "protected_document",
-            False,
-            False,
-            False,
-            True,
-            "local",
-            None,
-            id="document-strict-pq-compaction",
+        *_enrollment_variants("document-leader-failover", failover=True),
+        *_enrollment_variants(
+            "document-multiple-fields",
+            failover=True,
+            multiple_fields=True,
         ),
-        pytest.param(
-            "protected_document",
-            False,
-            False,
-            False,
-            True,
-            "transfer",
-            None,
-            id="document-strict-pq-compacted-catchup",
+        *_enrollment_variants(
+            "document-field-roles",
+            failover=True,
+            multiple_fields=True,
+            independent_roles=True,
         ),
-        pytest.param(
-            "protected_document",
-            False,
-            True,
-            True,
-            True,
-            "transfer",
-            "aes256-gcm",
-            id="document-field-roles-strict-pq-catchup",
+        *_enrollment_variants("relational", storage_mode="protected_relational"),
+        *_enrollment_variants(
+            "relational-strict-pq-compacted-catchup",
+            storage_mode="protected_relational",
+            strict_pq=True,
+            checkpoint_compaction="transfer",
         ),
-        pytest.param(
-            "protected_document",
-            True,
-            False,
-            False,
-            False,
-            None,
-            None,
-            id="document-leader-failover",
-        ),
-        pytest.param(
-            "protected_document",
-            True,
-            True,
-            False,
-            False,
-            None,
-            None,
-            id="document-multiple-fields",
-        ),
-        pytest.param(
-            "protected_document",
-            True,
-            True,
-            True,
-            False,
-            None,
-            None,
-            id="document-field-roles",
-        ),
-        pytest.param(
-            "protected_relational",
-            False,
-            False,
-            False,
-            False,
-            None,
-            None,
-            id="relational",
-        ),
-        pytest.param(
-            "protected_relational",
-            False,
-            False,
-            False,
-            True,
-            "transfer",
-            None,
-            id="relational-strict-pq-compacted-catchup",
-        ),
-        pytest.param(
-            "protected_relational",
-            False,
-            False,
-            False,
-            True,
-            "transfer",
-            "aes256-gcm",
-            id="relational-aes-strict-pq-compacted-catchup",
+        *_enrollment_variants(
+            "relational-aes-strict-pq-compacted-catchup",
+            storage_mode="protected_relational",
+            strict_pq=True,
+            checkpoint_compaction="transfer",
+            file_cipher="aes256-gcm",
         ),
     ],
+    indirect=["managed_enrollment_cluster"],
 )
 def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     managed_enrollment_cluster,
@@ -4170,46 +4126,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     checkpoint_compaction,
     file_cipher,
 ):
-    _exercise_disconnected_enrollment(
-        managed_enrollment_cluster,
-        storage_mode,
-        failover,
-        multiple_fields,
-        independent_roles,
-        strict_pq,
-        checkpoint_compaction,
-        file_cipher,
-    )
-
-
-@pytest.mark.parametrize(
-    "managed_enrollment_cluster",
-    [_quepaxa_backend(test_id="document-quepaxa")],
-    indirect=True,
-)
-def test_quepaxa_disconnected_enrollment(managed_enrollment_cluster):
-    _exercise_disconnected_enrollment(
-        managed_enrollment_cluster,
-        "protected_document",
-        failover=False,
-        multiple_fields=False,
-        independent_roles=False,
-        strict_pq=False,
-        checkpoint_compaction=None,
-        file_cipher=None,
-    )
-
-
-def _exercise_disconnected_enrollment(
-    cluster,
-    storage_mode,
-    failover,
-    multiple_fields,
-    independent_roles,
-    strict_pq,
-    checkpoint_compaction,
-    file_cipher,
-):
+    cluster = managed_enrollment_cluster
     psycopg = pytest.importorskip("psycopg")
     primary_policy = secrets.token_hex(16)
     enrollment_id = secrets.token_hex(16)
@@ -4225,11 +4142,7 @@ def _exercise_disconnected_enrollment(
             connect_timeout=10,
         )
 
-    origin = (
-        cluster.wait_for_metadata_work_owner() + 1
-        if cluster.backend == "quepaxa"
-        else cluster.current_metadata_leader()
-    )
+    origin = cluster.current_metadata_worker_id()
 
     # Crossing the four-range work page exercises the successor's sweep.
     ranges = 5 if failover else 1
@@ -4333,23 +4246,37 @@ def _exercise_disconnected_enrollment(
         receipt = _reserve_enrollment_through_pgwire(conn, sql, enrollment_id)
 
     def status_in(state):
-        return wait_until(
-            lambda: cluster.catalog_read(enrollment_read),
+        transitions = []
+
+        def observe():
+            status = cluster.catalog_read(enrollment_read)
+            if status is not None:
+                current = status["state"]
+                if not transitions or current != transitions[-1]:
+                    transitions.append(current)
+            return status
+
+        matched = wait_until(
+            observe,
             ready_when=lambda status: status is not None and status["state"] == state,
             timeout_s=120,
         )
+        assert matched is not None, (
+            f"waiting for enrollment {state}, observed {transitions}",
+            cluster.debug_logs(),
+        )
+        return matched
 
     reserved = status_in("reserved")
-    assert reserved, cluster.debug_logs()
     assert str(reserved["table_id"]) == receipt["table_id"]
 
     if failover:
-        assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
-        old_leader = cluster.metadata_procs[origin - 1]
-        old_leader.kill()
-        old_leader.wait(timeout=10)
-        successor = cluster.metadata_leader_id(timeout_s=30)
-        assert successor is not None and successor != origin, cluster.debug_logs()
+        assert cluster.wait_for_metadata_work_owner() == origin - 1
+        original_worker = cluster.metadata_procs[origin - 1]
+        original_worker.kill()
+        original_worker.wait(timeout=10)
+        successor = cluster.wait_for_metadata_work_owner() + 1
+        assert successor != origin, cluster.debug_logs()
         assert status_in("reserved") == reserved, cluster.debug_logs()
 
     # The owner key becomes available with no SQL session connected. Only
@@ -4365,13 +4292,12 @@ def _exercise_disconnected_enrollment(
         staged_ids=("managed-disk",) if pinned_wrapping_keys else (),
     )
     published = status_in("published")
-    assert published, cluster.debug_logs()
     assert published["table_id"] == reserved["table_id"]
     installation = _binary_hex(published["installation"])
     assert len(installation) == 64 and int(installation, 16) != 0
 
     if failover:
-        assert cluster.metadata_leader_id(timeout_s=30) == successor
+        assert cluster.wait_for_metadata_work_owner() == successor - 1
         with (
             connect(successor) as conn,
             pytest.raises(psycopg.errors.InsufficientPrivilege),
@@ -5946,7 +5872,7 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
             decrypt_role=roles[2],
         )
     )
-    leader = cluster.current_metadata_leader()
+    leader = cluster.current_metadata_worker_id()
     with (
         psycopg.connect(
             host=cluster.host,
@@ -6358,7 +6284,7 @@ def test_clustered_relational_column_replacement(
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
-    origin = cluster.current_metadata_leader()
+    origin = cluster.current_metadata_worker_id()
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
     writer = ("column_writer", secrets.token_hex(16))
     reader = ("column_reader", secrets.token_hex(16))
@@ -6942,7 +6868,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         dense_join = os.environ.get("ANTFLY_MANAGED_JOIN_DENSE") == "1"
     pause_seconds = int(os.environ.get("ANTFLY_MANAGED_RANGE_PAUSE_SECONDS", "0"))
     cluster = managed_enrollment_cluster
-    origin = cluster.current_metadata_leader()
+    origin = cluster.current_metadata_worker_id()
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
     writer = ("range_writer", secrets.token_hex(16))
     reader = ("range_reader", secrets.token_hex(16))

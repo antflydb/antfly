@@ -692,6 +692,8 @@ fn AdapterFor(comptime Group: type) type {
                 if (self.cut == null) try self.ensureLinearizableReadWithContext(request);
             }
 
+            pub const lifecycle_activation = Catalog.lifecycle_activation;
+
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
                 try self.ensureCatalogMutationReadWithContext(request);
                 _ = try self.ensureDecoderActivation(if (required == topology_protocol.sql_external_completion_version) Catalog.graph_topology_version else required);
@@ -893,8 +895,7 @@ fn AdapterFor(comptime Group: type) type {
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
-                const floor = Catalog.activationFloor(required_version);
-                const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, floor) else floor);
+                const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, required_version) else required_version);
                 if (Catalog.catalogDecoderVersion(required.version) == null) return error.TableTopologyProtocolUpgradeRequired;
                 if (current) |activation| if (activation.satisfies(required)) return activation.version;
                 const a = self.group.peer.alloc;

@@ -19,6 +19,7 @@
 //! construct an executor scoped to a single operation.
 const std = @import("std");
 const CatalogSession = @import("catalog_session.zig");
+const ActivationPolicy = @import("catalog_lifecycle.zig").ActivationPolicy;
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const metadata_api = @import("api.zig");
 const metadata_topology_protocol = @import("topology_protocol.zig");
@@ -34,7 +35,8 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     try context.ensureActive();
     const group = service.metadata_group_id;
     const version = try request.reservationProtocolVersion(a);
-    try CatalogSession.ensureDecoderActivation(service, context, version);
+    const required = ActivationPolicy.forSession(service).required(.reserve_managed_table, version);
+    try CatalogSession.ensureDecoderActivation(service, context, required);
     const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
@@ -117,7 +119,8 @@ pub fn publishManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     try context.ensureActive();
     try publish.validate();
     const group = service.metadata_group_id;
-    try CatalogSession.ensureDecoderActivation(service, context, metadata_topology_protocol.managed_table_publish_version);
+    const required = ActivationPolicy.forSession(service).required(.publish_managed_table, metadata_topology_protocol.managed_table_publish_version);
+    try CatalogSession.ensureDecoderActivation(service, context, required);
     const store = try CatalogSession.readConsistent(service, context);
     service.lockCatalogMutation();
     var locked = true;
