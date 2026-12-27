@@ -781,6 +781,36 @@ test "plan compute without rewrites runs every node" {
     try std.testing.expectEqual(@as(u64, 0), plan.stats.fused_nodes);
 }
 
+test "plan compute keeps a weight prefetch hint inside the pending segment" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator) ![]f32 {
+            const x = try backend.fromFloat32Shape(&.{ 1, -2, 3, -4 }, &.{ 2, 2 });
+            defer backend.free(x);
+            const first = try backend.relu(x);
+            defer backend.free(first);
+            // A decode layer hints its next weights between its calls.
+            backend.prefetchWeightHint("model.layers.1.mlp.down_proj.weight", 64);
+            const second = try backend.add(first, first);
+            defer backend.free(second);
+            return backend.toFloat32(second, allocator);
+        }
+    };
+    plan.begin(3);
+    const values = try Forward.run(&cb, a);
+    defer a.free(values);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 2, 0, 6, 0 }, values);
+    // One segment, ended by the readback: the hint did not end one.
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.segments);
+    try std.testing.expectEqual(@as(u64, 0), plan.eager_by_op[@backingInt(compute.Op.prefetchWeightHint)]);
+}
+
 /// The native backend plus two optional entries it lacks, built from its
 /// own operators: a fused `linearRelu` and `zeroTensor`. Stands in for an
 /// accelerated backend's capability set.

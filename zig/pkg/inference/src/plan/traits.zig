@@ -52,7 +52,9 @@ pub fn entry(comptime op: Op) Entry {
         .freeTensor => .{ .behavior = .free, .trace = "freeTensor" },
         .getWeight => .{ .behavior = .weight, .trace = "getWeight" },
         .acquireWeight => .{ .trace = "getWeight" },
-        .prefetchWeightHint => .{ .trace = "prefetchWeightHint" },
+        // A host-side hint by name: it reads no tensor, so it runs at once
+        // without ending the pending segment.
+        .prefetchWeightHint => .{ .behavior = .query, .trace = "prefetchWeightHint" },
         .drainPrefetchBudget => .{ .trace = "drainPrefetchBudget" },
         .embeddingLookupTensor => .{ .tensor = .fused_embedding_lookup },
         .scaledDotProductAttentionFull => .{ .tensor = .fused_sdpa },
